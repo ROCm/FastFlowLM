@@ -1,4 +1,42 @@
 {
+    "sweep-next-edit:1.5b": [
+        {
+            "type": "file",
+            "oid": "e94e77dd61b7dbd3380ebf7263edc95d9e87e9fe",
+            "size": 72,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "a124ae9dda4d84adcfb45cb86100142a873698e5",
+            "size": 492,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "82067ae64704ec94cbd8d3668e5f517f4ec011f9",
+            "size": 1657150552,
+            "lfs": {
+                "oid": "ea588e20ae058ebb0a4be216093951a55370d099829e016b89d6fadd4de60639",
+                "size": 1657150552,
+                "pointerSize": 135
+            },
+            "xetHash": "aa00b61d77e71a2983ed699b2d3a95655cbe4478625a4e4d97fa08fd9545772a",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "a1cd0a8abd4858b57ee1575547eec118a5b0e75d",
+            "size": 3063306,
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "df9a9b6750eb6ce8410754cc62dda39482806c34",
+            "size": 353,
+            "path": "tokenizer_config.json"
+        }
+    ],
     "nanbeige4.1:3b": [
         {
             "type": "file",

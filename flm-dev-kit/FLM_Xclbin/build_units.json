@@ -1261,6 +1261,20 @@
         "xclbins-VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW"
       ]
     },
+    "Sweep_Next_Edit/decoding": {
+      "model_types": [
+        "SWEEP_NEXT_EDIT_1_5B"
+      ],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B"
+      ]
+    },
+    "Sweep_Next_Edit/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_prefill_switches"
+      ]
+    },
     "Whisper/decoder_mv_dequant_mv": {
       "model_types": [],
       "artifacts": [

@@ -1514,6 +1514,8 @@ ENGINES = {
     ("nanbeige",):                           ("nanbeige",),
     # Bonsai-8B (1-bit Qwen3-8B): its own engine and frontend.
     ("bonsai",):                             ("bonsai",),
+    # A copy of the qwen3 engine with the QKV bias, Q8_0 weights and 4 KV heads.
+    ("sweep_next_edit",):                    ("sweep-next-edit",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("embedding_gemma2",):                   ("embed-gemma2",),

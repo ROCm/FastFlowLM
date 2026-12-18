@@ -464,6 +464,15 @@
       ],
       "uses": []
     },
+    "sweep_next_edit_npu": {
+      "families": [
+        "sweep-next-edit"
+      ],
+      "models": [
+        "sweep-next-edit:1.5b"
+      ],
+      "uses": []
+    },
     "whisper_npu": {
       "families": [
         "whisper-v3",

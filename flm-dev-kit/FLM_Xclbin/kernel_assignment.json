@@ -389,6 +389,15 @@
       },
       "vlm": true
     },
+    "sweep-next-edit:1.5b": {
+      "folder": "Sweep-Next-Edit-1.5B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B",
+        "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
+        "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches"
+      }
+    },
     "gemma3:1b": {
       "folder": "Gemma3-1B-NPU2",
       "kernels": {

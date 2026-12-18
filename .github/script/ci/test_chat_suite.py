@@ -2,25 +2,30 @@
 # Portions of this file consist of AI-generated content.
 """Tests for npu_test/suites/chat.py: python3 .github/script/ci/test_chat_suite.py
 
-The token budget of a model that always reasons: the cases that pass on
-reasoning alone (stream-two-turns, non-stream) get less on the pr tier, but
-not for a model the change touches or adds, and the answer case and the
-full tier keep the whole budget."""
+The token budget of a model that always reasons: stream-two-turns, the case
+that passes on reasoning alone, gets less on the pr tier, but not for a model
+the change touches or adds, and the answer case and the full tier keep the
+whole budget. Turn 1 of stream-two-turns is not streamed and has its usage
+checked, a single-turn model's too. A vision model's vision case is skipped
+only when vision-stale, which runs before it, passed with the model naming
+both colours, red from the cache of the red square sent alone."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from npu_test.client import ChatResult  # noqa: E402
-from npu_test.harness import FAIL, Context  # noqa: E402
+from npu_test.client import ChatResult, Client  # noqa: E402
+from npu_test.harness import ASSETS, FAIL, PASS, SKIP, WARN, Context, KnownFailures  # noqa: E402
 from npu_test.plan import Model, Plan  # noqa: E402
 from npu_test.suites import chat  # noqa: E402
 
@@ -31,18 +36,112 @@ CATALOG = {m.id: m for m in (
     Model(id="deepseek-r1:8b", family="deepseek-r1", size=8e9),
 )}
 
+# The models of the case tests (Cases), beside CATALOG: a vision model, one
+# that always reasons, single-turn ones and translators.
+CASE_CATALOG = dict(CATALOG, **{m.id: m for m in (
+    Model(id="gemma3:4b", family="gemma3", vlm=True, size=4e9),
+    Model(id="nanbeige-vl:3b", family="nanbeige", vlm=True, size=3e9),
+    Model(id="flash:1b", family="flash", labels=["single-turn"], size=1e9),
+    Model(id="qwen3vl-flash:4b", family="qwen3vl-flash", vlm=True, labels=["vision", "single-turn"], size=4e9),
+    Model(id="hy-mt2-flash:1.8b", family="hunyuan", labels=["translation", "single-turn"], size=1.8e9),
+    Model(id="translategemma:4b", family="gemma3", vlm=True, size=4e9),
+)})
+
+
+def _image_url(path: Path) -> str:
+    return chat._image_message(path, "")["content"][1]["image_url"]["url"]
+
+
+# The colour of each square as the suite sends it.
+SQUARES = {_image_url(ASSETS / relative): color for color, relative in chat.COLOR_IMAGES.items()}
+
 
 class FakeClient:
-    """Answers every chat request as a model that ends on "Paris." would,
-    recording (stream, max_tokens) per request."""
+    """Answers every chat request as a good model would: "Paris." to text,
+    "Merci beaucoup." to a translation, `look` to LOOK_PROMPT and the colour
+    of the conversation's square to COLOR_PROMPT. Records (stream,
+    max_tokens), a copy of the messages and (question, square, message
+    count) per request. Each message is 10 prompt tokens, and the cache
+    holds the previous request: one that extends its messages (images
+    included, as a fixed engine compares them) reports cached tokens, all
+    of the previous prompt (cached=True), none (False) or that many (an int).
 
-    def __init__(self) -> None:
+    usage: the usage of every non-streamed reply instead of a right one.
+    stale: a colour question that follows an earlier turn is answered from
+    the previous request's square, as an engine that kept turn 1's image
+    after it was replaced would (#959). crash_at: the request (0-based)
+    under which flm serve dies."""
+
+    def __init__(self, usage=None, look="OK", stale=False, cached=True, crash_at=None) -> None:
         self.requests: list[tuple[bool, int]] = []
+        self.messages: list[list] = []
+        self.asked: list[tuple[str, str | None, int]] = []
+        self.usage, self.look, self.stale, self.cached, self.crash_at = usage, look, stale, cached, crash_at
+        self.crashed = False
+        self.previous = None
 
     def chat(self, model, messages, *, stream=True, **extra) -> ChatResult:
+        if len(self.requests) == self.crash_at:
+            self.crashed = True
+            raise ConnectionResetError("flm serve went away")
         self.requests.append((stream, extra["max_tokens"]))
-        return ChatResult(content="Paris.", reasoning="Let me think.", finish_reason="stop",
-                          usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+        cache = self.messages[-1] if self.messages else []
+        # A copy: the suite extends a conversation's list in place for its next turn.
+        self.messages.append(copy.deepcopy(messages))
+        square = next((SQUARES.get(part["image_url"]["url"], "photo")
+                       for m in messages if isinstance(m["content"], list)
+                       for part in m["content"] if part["type"] == "image_url"), None)
+        last = messages[-1]["content"]
+        question = last if isinstance(last, str) else next(p["text"] for p in last if p["type"] == "text")
+        self.asked.append((question, square, len(messages)))
+        if question == chat.COLOR_PROMPT:
+            color = self.previous if self.stale and len(messages) > 1 else square
+            content = f"{color.capitalize()}."
+        elif question == chat.LOOK_PROMPT:
+            content = self.look
+        elif "French" in question:
+            content = "Merci beaucoup."
+        else:
+            content = "Paris."
+        self.previous = square
+        prompt = 10 * len(messages)
+        usage = {"prompt_tokens": prompt, "completion_tokens": 5, "total_tokens": prompt + 5}
+        if self.cached is not False and cache and len(messages) > len(cache) and messages[:len(cache)] == cache:
+            hit = 10 * len(cache) if self.cached is True else self.cached
+            usage["prompt_tokens_details"] = {"cached_tokens": hit}
+        if not stream and self.usage is not None:
+            usage = self.usage
+        return ChatResult(content=content, reasoning="Let me think.", finish_reason="stop", usage=usage)
+
+
+class FakeServer:
+    """What _model_cases and the harness's Case read of flm serve: it is dead
+    after a request the client crashed under, until a restart."""
+
+    def __init__(self, client: FakeClient) -> None:
+        self.client = client
+        self.restarts = 0
+        self.proc = SimpleNamespace(returncode=-9)
+
+    def alive(self) -> bool:
+        return not self.client.crashed
+
+    def died(self, grace: float = 0.0) -> bool:
+        return self.client.crashed
+
+    def restart(self) -> bool:
+        self.restarts += 1
+        self.client.crashed = False
+        return True
+
+    def log_tail(self) -> str:
+        return ""
+
+
+def run_model(ctx: Context, model_id: str, client: FakeClient) -> None:
+    with contextlib.redirect_stdout(io.StringIO()):
+        # Both kinds rejected already: the reject sweep sends no chat request.
+        chat._model_cases(ctx, FakeServer(client), ctx.plan.model(model_id), {"text", "vision"})
 
 
 class ReasoningOnlyBudget(unittest.TestCase):
@@ -98,16 +197,13 @@ class ReasoningOnlyBudget(unittest.TestCase):
     def requests(self, model_id: str, tier="pr", **kw) -> list[tuple[bool, int]]:
         """The (stream, max_tokens) of each request _model_cases sends."""
         client = FakeClient()
-        server = SimpleNamespace(client=client, restarts=0, alive=lambda: True, died=lambda grace=0.0: False)
         ctx = self.ctx(tier, **kw)
-        with contextlib.redirect_stdout(io.StringIO()):
-            # Both kinds rejected already: the reject sweep sends no chat request.
-            chat._model_cases(ctx, server, ctx.plan.model(model_id), {"text", "vision"})
+        run_model(ctx, model_id, client)
         self.assertFalse([r for r in ctx.results if r.status == FAIL], ctx.results)
         return client.requests
 
     def test_the_budget_reaches_the_requests(self):
-        """answer, the two turns of stream-two-turns, non-stream."""
+        """answer (streamed), then stream-two-turns: turn 1 not streamed, turn 2 streamed."""
         thinking = chat.THINKING_TOKENS
         for model_id, kw, budget in (
             ("nanbeige4.1:3b", {}, 64),
@@ -116,11 +212,223 @@ class ReasoningOnlyBudget(unittest.TestCase):
         ):
             with self.subTest(model=model_id, **kw):
                 self.assertEqual(self.requests(model_id, **kw),
-                                 [(True, thinking), (True, budget), (True, budget), (False, budget)])
+                                 [(True, thinking), (False, budget), (True, budget)])
         # A model that does not always reason keeps its own short budgets.
         self.assertEqual(self.requests("qwen3:0.6b"),
-                         [(True, chat.ANSWER_TOKENS), (True, chat.TURN_TOKENS), (True, chat.TURN_TOKENS),
-                          (False, chat.TURN_TOKENS)])
+                         [(True, chat.ANSWER_TOKENS), (False, chat.TURN_TOKENS), (True, chat.TURN_TOKENS)])
+
+
+class Cases(unittest.TestCase):
+    """What _model_cases sends and records for one model on the pr tier."""
+
+    def run_cases(self, model_id: str, client: FakeClient | None = None,
+                  known: list | None = None) -> tuple[Context, FakeClient]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctx = Context(flm_bin="flm", label="t", tier="pr", plan=Plan(CASE_CATALOG, "pr", []),
+                      out_dir=Path(tmp.name), request_timeout=1)
+        ctx.known = KnownFailures(known or [])
+        client = client or FakeClient()
+        run_model(ctx, model_id, client)
+        return ctx, client
+
+    @staticmethod
+    def outcomes(ctx: Context) -> list[tuple[str, str]]:
+        return [(r.case, r.status) for r in ctx.results]
+
+    @staticmethod
+    def result(ctx: Context, case: str):
+        return next(r for r in ctx.results if r.case == case)
+
+    # -- stream-two-turns: turn 1 not streamed ---------------------------------
+
+    def test_turn_1_is_not_streamed_and_has_its_usage_checked(self):
+        """The usage checks of the non-stream case it replaces, on a reply
+        turn 2 is then built on; no non-stream case is left, run or not."""
+        ctx, client = self.run_cases("qwen3:0.6b")
+        self.assertEqual(self.outcomes(ctx), [("answer", PASS), ("stream-two-turns", PASS)])
+        self.assertEqual(client.requests,
+                         [(True, chat.ANSWER_TOKENS), (False, chat.TURN_TOKENS), (True, chat.TURN_TOKENS)])
+        self.assertEqual([q for q, _, _ in client.asked], [chat.ANSWER_PROMPT, *chat.TURNS])
+        self.assertEqual(client.messages[1], [{"role": "user", "content": chat.TURNS[0]}])
+        self.assertEqual(client.messages[2][1], {"role": "assistant", "content": "Paris."})
+        self.assertEqual(ctx.deselected, [])
+        for usage, detail in (
+            ({"completion_tokens": 5, "total_tokens": 5}, "turn 1: usage.prompt_tokens is None"),
+            ({"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+             "turn 1: usage.completion_tokens is 0"),
+            ({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 16},
+             "turn 1: usage.total_tokens 16 != 10 + 5"),
+            ({"prompt_tokens": 10, "completion_tokens": 5}, "turn 1: usage.total_tokens None != 10 + 5"),
+        ):
+            with self.subTest(usage=usage):
+                ctx, client = self.run_cases("qwen3:0.6b", FakeClient(usage=usage))
+                result = self.result(ctx, "stream-two-turns")
+                self.assertEqual((result.status, result.detail), (FAIL, detail))
+                # A turn 1 that fails sends no turn 2.
+                self.assertEqual(client.requests, [(True, chat.ANSWER_TOKENS), (False, chat.TURN_TOKENS)])
+
+    def test_turn_2_is_built_from_turn_1s_reasoning_when_it_has_no_content(self):
+        """A model that always reasons and spends turn 1's budget on reasoning:
+        the non-streamed reply's reasoning is turn 2's history."""
+        client = FakeClient()
+        reply = client.chat
+
+        def reasoning_only(model, messages, **kw):
+            result = reply(model, messages, **kw)
+            if messages[-1]["content"] == chat.TURNS[0]:
+                result.content, result.finish_reason = "", "length"
+            return result
+
+        client.chat = reasoning_only
+        ctx, client = self.run_cases("nanbeige4.1:3b", client)
+        self.assertEqual(self.outcomes(ctx), [("answer", PASS), ("stream-two-turns", PASS)])
+        self.assertEqual(client.messages[2][1], {"role": "assistant", "content": "Let me think."})
+
+    def test_a_single_turn_model_gets_the_usage_checks(self):
+        """It stops after turn 1, which is now the only non-streamed request it gets."""
+        ctx, client = self.run_cases("flash:1b")
+        result = self.result(ctx, "stream-two-turns")
+        self.assertEqual((result.status, result.detail),
+                         (SKIP, "turn 1 passed; turn 2 not sent to a single-turn model"))
+        self.assertEqual(client.requests, [(True, chat.ANSWER_TOKENS), (False, chat.TURN_TOKENS)])
+        ctx, client = self.run_cases("flash:1b", FakeClient(usage={"prompt_tokens": 10, "completion_tokens": 5,
+                                                                   "total_tokens": 0}))
+        result = self.result(ctx, "stream-two-turns")
+        self.assertEqual((result.status, result.detail), (FAIL, "turn 1: usage.total_tokens 0 != 10 + 5"))
+
+    def test_a_translators_turn_1_is_the_translation_the_non_stream_case_sent(self):
+        ctx, client = self.run_cases("hy-mt2-flash:1.8b")
+        self.assertEqual(self.outcomes(ctx), [("answer", PASS), ("stream-two-turns", SKIP)])
+        prompt = chat._translate_prompt("hy-mt2-flash:1.8b", chat.TRANSLATE_TEXT)
+        self.assertEqual(chat.TRANSLATE_TURNS[0], chat.TRANSLATE_TEXT)
+        self.assertEqual(client.asked[1], (prompt, None, 1))
+        self.assertEqual(client.requests[1], (False, chat.TURN_TOKENS))
+
+    # -- vision after vision-stale ---------------------------------------------
+
+    TEXT = [("answer", PASS), ("stream-two-turns", PASS)]
+    # vision-stale's four requests: turn 1, resent with blue, turn 1 again, the control.
+    STALE = [(chat.LOOK_PROMPT, "red", 1), (chat.COLOR_PROMPT, "blue", 3),
+             (chat.LOOK_PROMPT, "red", 1), (chat.COLOR_PROMPT, "red", 3)]
+    VISION = [(chat.COLOR_PROMPT, "red", 1), (chat.COLOR_PROMPT, "blue", 1)]
+    PHOTO = [(chat.PHOTO_PROMPT, "photo", 1)]
+
+    def test_vision_is_skipped_after_a_passing_vision_stale(self):
+        """The control's cached tokens cover the prompt of `again`, the red
+        square sent alone, so its red came from that square as vision sends it."""
+        ctx, client = self.run_cases("gemma3:4b")
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", PASS), ("vision", SKIP),
+                                                          ("vision-photo", PASS)])
+        self.assertIn("vision-stale saw the model name blue and red", self.result(ctx, "vision").detail)
+        self.assertEqual(client.asked[3:], self.STALE + self.PHOTO)
+        self.assertEqual(len(client.requests), 3 + 4 + 1)
+        self.assertEqual(self.result(ctx, "vision-stale").data["control"]["cached_tokens"], 10)
+
+    def test_vision_runs_when_the_controls_red_is_not_from_the_cache_of_the_square_sent_alone(self):
+        """vision-stale named both colours, but the control missed the cache
+        (a warning: four models did in every job that ran them in the
+        2026-12-18 nightly), reused only part of the prompt of `again`, or
+        followed a resend that reported cached tokens over the replaced image
+        (a warning that leaves the count no proof of reuse)."""
+
+        def resend_reports_cached(client: FakeClient) -> FakeClient:
+            reply = client.chat
+
+            def resend_cached(model, messages, **kw):
+                result = reply(model, messages, **kw)
+                if client.asked[-1] == (chat.COLOR_PROMPT, "blue", 3):
+                    result.usage = dict(result.usage, prompt_tokens_details={"cached_tokens": 30})
+                return result
+
+            client.chat = resend_cached
+            return client
+
+        for why, client, status, detail in (
+            ("control missed", FakeClient(cached=False), WARN, "control reported cached_tokens=None"),
+            ("part reused", FakeClient(cached=4), PASS, ""),
+            ("resend reported cached", resend_reports_cached(FakeClient()), WARN,
+             "resent with blue reported cached_tokens=30"),
+        ):
+            with self.subTest(why):
+                ctx, client = self.run_cases("gemma3:4b", client)
+                stale = self.result(ctx, "vision-stale")
+                self.assertEqual(stale.status, status)
+                self.assertIn(detail, stale.detail)
+                self.assertEqual(self.outcomes(ctx)[-2:], [("vision", PASS), ("vision-photo", PASS)])
+                self.assertEqual(client.asked[3:], self.STALE + self.VISION + self.PHOTO)
+
+    def test_vision_runs_after_a_failing_vision_stale(self):
+        """A stale engine answers the resent conversation from turn 1's red square."""
+        ctx, client = self.run_cases("gemma3:4b", FakeClient(stale=True))
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", FAIL), ("vision", PASS),
+                                                          ("vision-photo", PASS)])
+        self.assertIn("stale red image state reused", self.result(ctx, "vision-stale").detail)
+        self.assertEqual(client.asked[3:], self.STALE[:2] + self.VISION + self.PHOTO)
+
+    def test_vision_runs_after_a_known_failing_vision_stale(self):
+        """The report shows the known failure as a warning; vision still runs."""
+        known = [{"suite": "chat", "case": "vision-stale", "models": ["gemma3:4b"], "owner": "someone",
+                  "issue": "https://github.com/ROCm/FastFlowLM/issues/1", "expires": "2099-12-31",
+                  "why": "a stale image"}]
+        ctx, client = self.run_cases("gemma3:4b", FakeClient(stale=True), known)
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", WARN), ("vision", PASS),
+                                                          ("vision-photo", PASS)])
+        self.assertIn("known failure", self.result(ctx, "vision-stale").detail)
+        self.assertEqual(client.asked[3:], self.STALE[:2] + self.VISION + self.PHOTO)
+
+    def test_vision_runs_after_a_skipped_vision_stale(self):
+        for model_id, client, why, asked in (
+            ("gemma3:4b", FakeClient(look="OK, a red square."), "turn 1 named a colour", self.STALE[:1]),
+            ("qwen3vl-flash:4b", FakeClient(), "single-turn model", []),
+            ("nanbeige-vl:3b", FakeClient(look=""), "turn 1 had only reasoning", self.STALE[:1]),
+        ):
+            with self.subTest(model=model_id, why=why):
+                ctx, client = self.run_cases(model_id, client)
+                stale = self.result(ctx, "vision-stale")
+                self.assertEqual(stale.status, SKIP)
+                self.assertIn(why, stale.detail)
+                self.assertEqual(self.outcomes(ctx)[-2:], [("vision", PASS), ("vision-photo", PASS)])
+                text = 2 if model_id == "qwen3vl-flash:4b" else 3
+                self.assertEqual(client.asked[text:], asked + self.VISION + self.PHOTO)
+
+    def test_a_translator_skips_both_colour_cases(self):
+        ctx, client = self.run_cases("translategemma:4b")
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", SKIP), ("vision", SKIP),
+                                                          ("vision-photo", PASS)])
+        for case in ("vision-stale", "vision"):
+            self.assertEqual(self.result(ctx, case).detail,
+                             "translation model: does not answer questions about images")
+        self.assertEqual(client.asked[3:], self.PHOTO)
+
+    def test_a_crash_under_vision_stale_ends_the_models_cases(self):
+        """The crashed() guards stay: no vision, no photo after a restart."""
+        ctx, client = self.run_cases("gemma3:4b", FakeClient(crash_at=4))
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", FAIL), ("server-crash", FAIL)])
+        self.assertEqual(client.asked[3:], self.STALE[:1])
+
+
+class NonStreamedReply(unittest.TestCase):
+    def test_it_has_the_fields_stream_two_turns_reads(self):
+        """client.chat folds a non-streamed reply into the same ChatResult as
+        a stream: turn 2's history (content, else reasoning) and the usage
+        checks read the same fields from turn 1 either way."""
+        usage = {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19,
+                 "prompt_tokens_details": {"cached_tokens": 0}}
+        body = {"choices": [{"message": {"role": "assistant", "content": "Red.", "reasoning_content": "Hmm."},
+                             "finish_reason": "stop"}], "usage": usage}
+        chunks = [{"choices": [{"delta": {"reasoning_content": "Hmm."}}]},
+                  {"choices": [{"delta": {"content": "Red."}}]},
+                  {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                  {"choices": [], "usage": usage}]
+        client = Client("http://127.0.0.1:9")
+        with mock.patch.object(Client, "post_json", return_value=body) as post, \
+                mock.patch.object(Client, "stream_events", return_value=iter(chunks)):
+            plain = client.chat("m", [{"role": "user", "content": "hi"}], stream=False)
+            streamed = client.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+        self.assertFalse(post.call_args.args[1]["stream"])
+        for name in ("content", "reasoning", "finish_reason", "usage", "cached_tokens"):
+            self.assertEqual(getattr(plain, name), getattr(streamed, name), name)
 
 
 if __name__ == "__main__":
