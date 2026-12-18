@@ -198,7 +198,11 @@ as a *swap commit*.
    maintainer (write access or more, not the author) approving the pull request at exactly the
    tested commit makes the bot run the same `fetch` (main's copy of the script) and push the swap
    commit; when Build and Test passes on it, the bot merges the pull request (`gh pr merge
-   --match-head-commit`, squash unless `DEVKIT_AUTO_SWAP_MERGE_METHOD` says otherwise). It works on
+   --match-head-commit`, squash unless `DEVKIT_AUTO_SWAP_MERGE_METHOD` says otherwise). A draft is
+   left alone until it is marked ready for review, which wakes the bot too: when a run under the
+   `run-npu` label already NPU-tested the commit and asks for the swap, it swaps from that run at
+   once, without waiting for the run that marking it ready starts (a draft's run without the label
+   tests nothing on the NPU, so that new run decides). It works on
    branches of this repository only, does nothing while any maintainer's latest review requests
    changes, checks the approval again before it pushes and before it merges, and merges only a head
    that main's `devkit_swap.py verify` accepts as a swap commit, after a `pull_request` run of it
