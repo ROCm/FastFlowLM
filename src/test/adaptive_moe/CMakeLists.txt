@@ -11,12 +11,15 @@ endfunction()
 
 adaptive_test(package package.cpp)
 adaptive_test(prompt text_prompt.cpp)
+adaptive_test(attention attention.cpp)
 adaptive_test(admission admission.cpp)
 adaptive_test(placement placement.cpp)
 adaptive_test(ir routed_ir.cpp)
 
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
-    target_include_directories(test_adaptive_moe_ir PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
-    target_compile_definitions(test_adaptive_moe_ir PRIVATE FLM_TEST_HIPEP_DESCRIPTORS)
+    foreach(target IN ITEMS test_adaptive_moe_ir test_adaptive_moe_attention)
+        target_include_directories(${target} PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
+        target_compile_definitions(${target} PRIVATE FLM_TEST_HIPEP_DESCRIPTORS)
+    endforeach()
 endif()
