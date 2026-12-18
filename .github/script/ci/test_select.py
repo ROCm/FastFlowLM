@@ -720,6 +720,47 @@ class Rules(unittest.TestCase):
                 self.assertEqual((ours["families"], ours["one_model_families"]),
                                  (",".join(sorted(full)), ",".join(sorted(fams - full))))
 
+    def test_code_and_kernel_families(self):
+        # changes.add_family_hit decides for both, with the head catalog's kernel folders
+        # (changes.xclbin_folder_models): on a pull request and a merge queue entry, an engine's
+        # library or headers and a subsystem's code reach their families through one model each
+        # (one_model_families), a kernel folder the models that load it (kernel_models), a draft
+        # family of two kinds of drafter in full; every other event names them all in families.
+        s = Shared.load()
+        cat = changes.load_catalog(s.catalog)
+        folders = changes.xclbin_folder_models(cat)
+        draft = changes.TWO_DRAFTER_FAMILIES
+        cases = ((["src/lib/xrt/libqwen3_5vl_npu.so"], s.engines.families("qwen3_5vl_npu"), ()),
+                 (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), ()),
+                 (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, ()),
+                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",)),
+                 (["src/xclbins/Qwen3.5-4B-NPU2/attn.xclbin", "src/xclbins/D3-Edge-NPU2/attn.xclbin"], set(),
+                  ("Qwen3.5-4B-NPU2", "D3-Edge-NPU2")),
+                 (["src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin"], set(), ("Gemma4-E4B-MTP-NPU2",)))
+        for files, code, kernel_folders in cases:
+            loaded = {m: f for folder in kernel_folders for m, f in folders[folder].items()}
+            reached = code | set(loaded.values())
+            self.assertTrue(reached)
+            kernels = sorted(m for m, f in loaded.items() if f not in draft)
+            for event in ("pull_request", "merge_group", "push", "schedule"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    a, b = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                    if event in ("pull_request", "merge_group"):
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached & draft)), ",".join(sorted(code - draft)),
+                                          ",".join(kernels)))
+                    else:
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached)), "", ""))
+
     def test_the_build_and_test_line_rules(self):
         # changes.py's job-level rules for build-and-test.yml, which no path
         # rule can say (the dev-kit jobs, Test Windows HIPEP's path, the
@@ -853,8 +894,12 @@ class Rules(unittest.TestCase):
                     if pull_request:
                         self.assertEqual(ours["panel"], panels.get(name, "server"))
                     if pull_request and name in speech:
-                        self.assertEqual((ours["families"], ours["asr_full"], kinds),
-                                         ("r2t2", "true", {"speech"} | ({"shared"} if name in shared else set())))
+                        # r2t2: its engine's wiring, one model; its catalog entry, among the files when
+                        # the wiring fails closed, every model.
+                        full = name in also
+                        self.assertEqual((ours["families"], ours["one_model_families"], ours["asr_full"], kinds),
+                                         ("r2t2" if full else "", "" if full else "r2t2", "true",
+                                          {"speech"} | ({"shared"} if name in shared else set())))
                     elif name in speech:
                         # Every other event: the path's rules alone, no ASR set for the registry.
                         self.assertEqual((ours["asr_full"], kinds - {"shared"}), ("false", set()))
