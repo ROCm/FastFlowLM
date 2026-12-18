@@ -24,7 +24,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -36,6 +37,8 @@ import ci_select  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 from test_devkit_swap import MERGE_TREE, NEEDS_MERGE_TREE, rmtree  # noqa: E402
 from test_merge_queue import EVENTS, context, evaluate, job, permissions, read, step, truthy, value  # noqa: E402
+sys.path.insert(0, str(HERE.parent))
+from npu_test import harness  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]
 WORKFLOW = REPO_ROOT / ".github/workflows/build-and-test.yml"
@@ -78,21 +81,61 @@ def jobs(summary: str = "success", npu: bool = True) -> list:
                   else [{"name": n, "conclusion": "skipped"} for n in skipped])
 
 
+def stopped(name: str, job_id: int) -> dict:
+    """A job the cancel of its run stopped once a runner had taken it, as
+    the API lists it: with its runner and its steps."""
+    return {"id": job_id, "name": name, "conclusion": "cancelled", "runner_name": "npu-runner",
+            "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test", "conclusion": "cancelled"}]}
+
+
+def logged(*lines: str, end: str = "\n") -> str:
+    """A job's log as GitHub serves it: the runner's timestamp before each
+    line (end "\r\n" for a Windows runner's)."""
+    return "".join(f"2026-12-16T10:00:{i:02d}.1234567Z {line}{end}" for i, line in enumerate(lines))
+
+
+# Lines of an NPU test job's log: cases the npu_test harness recorded, as it
+# prints them (HarnessLines checks they are its own), a known failure as a
+# WARN.
+CASE_PASS = "  PASS chat/stream-two-turns [qwen3:0.6b] (2.1s)"
+CASE_SKIP = "  SKIP chat/vision-photo [qwen3:0.6b] (0.0s): pr tier: the photo case of this family runs nightly"
+CASE_WARN = "  WARN asr/wer [whisper-v3:turbo] (12.0s): WER 0.31 above the expected 0.25"
+CASE_KNOWN = ("  WARN api/test_reasoning.think_on_nonstream [qwen3:0.6b] (3.4s): known failure until 2026-12-31 "
+              "(https://github.com/o/r/issues/1, @o): the model stopped after thinking without an answer")
+CASE_FAIL = "  FAIL api/test_tool_calls.parallel [qwen3:0.6b] (5.2s): no tool call in the reply"
+FIRST_FAIL = "FAIL api/test_tool_calls.parallel [qwen3:0.6b]"
+
+
 class FakeApi(cv.Api):
     """carry_verdict.Api whose _get answers its two requests from a list of
     runs and, by run id, the jobs of each attempt (a job's run_attempt, 1
-    when unset). The runs: those of the branch, the newest first, whatever
-    their event, workflow or age, which GitHub's filters would leave out,
-    so that find_anchor's own checks of them are tested too
+    when unset), and whose _text answers the third, a job's log, from logs
+    (job id -> its text, or the error reading it raises; GitHub has no log
+    for a job not there). The runs: those of the branch, the newest first,
+    whatever their event, workflow or age, which GitHub's filters would
+    leave out, so that find_anchor's own checks of them are tested too
     (test_what_it_asks_github checks the filters asked for). A run's jobs,
     as GitHub lists them: of its latest attempt (filter=latest, the
     default: each job's last run) or of every attempt, the oldest first
     (filter=all). Records each request as (path, params) and each call as
-    ("runs", branch) or ("jobs", run id)."""
+    ("runs", branch), ("jobs", run id) or ("log", job id)."""
 
     def __init__(self):
         super().__init__(REPO, "token")
-        self.runs, self.jobs_by_run, self.calls, self.requests = [], {}, [], []
+        self.runs, self.jobs_by_run, self.logs, self.calls, self.requests = [], {}, {}, [], []
+
+    def _text(self, path):
+        self.requests.append((path, {}))
+        job_id = path.removeprefix("actions/jobs/").removesuffix("/logs")
+        if path != f"actions/jobs/{job_id}/logs" or not job_id.isdigit():
+            raise AssertionError(f"FakeApi: no text at {path}")
+        self.calls.append(("log", int(job_id)))
+        text = self.logs.get(int(job_id))
+        if isinstance(text, Exception):
+            raise text
+        if text is None:
+            raise ds.SwapError(f"GitHub API {path}: HTTP 404")
+        return text
 
     def _get(self, path, params=None):
         params = dict(params or {})
@@ -271,6 +314,19 @@ class Anchor(Case):
             (f"actions/workflows/{cv.WORKFLOW}/runs",
              {"event": "pull_request", "branch": "feature", "created": ">=2026-12-09", "per_page": 100, "page": 1}),
             ("actions/runs/100/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1})])
+        # Past a run cancelled while an NPU test job ran, the log of that
+        # job too, by its id.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        self.api.jobs_by_run["150"] = [stopped(j["name"], 1501) if j["name"] == "Test Windows XRT" else j
+                                       for j in jobs("failure")]
+        self.api.logs[1501] = logged(CASE_PASS)
+        self.api.requests.clear()
+        self.assert_carries()
+        self.assertEqual(self.api.requests[1:], [
+            ("actions/runs/150/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1}),
+            ("actions/jobs/1501/logs", {}),
+            ("actions/runs/100/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1})])
 
     def test_the_newest_earlier_run_that_passed(self):
         self.commit({"docs/notes.md": b"x\n"}, "docs")
@@ -423,6 +479,94 @@ class Anchor(Case):
         self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) ran no NPU test job (a draft without "
                              "run-npu, a verified swap, or nothing to test); run 100 (head ")
 
+    def cancelled_mid_test(self, logs: dict) -> str:
+        """Run 150 of a docs push, cancelled while its Test Linux XRT
+        portable (job 1501), Test Windows XRT (job 1502) and MSI smoke test
+        (job 1503, no NPU test) ran and before a runner took its Test
+        Windows HIPEP, its chat parts done: its summary failed on them.
+        logs: job id -> its log. The head, as the report names it."""
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        ids = {"Test Linux XRT portable": 1501, "Test Windows XRT": 1502, "MSI smoke test (hosted)": 1503}
+        self.api.jobs_by_run["150"] = [
+            stopped(j["name"], ids[j["name"]]) if j["name"] in ids
+            else dict(j, conclusion="cancelled") if j["name"].startswith("Test Windows HIPEP") else j
+            for j in jobs("failure")]
+        self.api.logs.update(logs)
+        return self.head()[:10]
+
+    def test_a_case_failed_before_the_cancel_ends_the_search(self):
+        # A test job that had failed a case concludes cancelled when the
+        # cancel lands before its last suite ran: the npu_test harness fails
+        # its job only once every suite has run. What it tested failed, so
+        # no older run's verdict is carried past it. Only the logs of the
+        # NPU test jobs the cancel stopped are read, up to the first FAIL.
+        second = CASE_FAIL.replace("parallel", "required")
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_KNOWN, CASE_FAIL, second),
+                                        1502: logged(CASE_PASS, end="\r\n")})
+        report = self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled after its Test Linux XRT "
+                                      f"portable (job 1501) had failed a case ({FIRST_FAIL}): no older run's verdict "
+                                      "is carried past it)")
+        self.assertIsNone(report["anchor"])
+        self.assertEqual(self.api.calls, [("runs", "feature"), ("jobs", 150), ("log", 1501)])
+        # In a Windows job's log (CRLF), with a case name with spaces and no
+        # detail, after a log with none.
+        self.api.logs.update({1501: logged(CASE_PASS, CASE_SKIP),
+                              1502: logged(CASE_WARN, "  FAIL setup/new model [x:1] (0.0s)", end="\r\n")})
+        self.assert_no_carry(f"run 150 (head {head}) was cancelled after its Test Windows XRT (job 1502) had failed a "
+                             "case (FAIL setup/new model [x:1]): no older run's verdict is carried past it")
+
+    def test_a_cancelled_run_whose_test_jobs_failed_no_case_is_passed_over(self):
+        # PASS, SKIP and WARN lines only, a known failure among them (the
+        # harness records it as a WARN): the run was cancelled before
+        # anything failed.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_KNOWN, CASE_WARN),
+                                        1502: logged(CASE_SKIP, CASE_PASS, end="\r\n")})
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        self.assertEqual(self.api.calls, [("runs", "feature"), ("jobs", 150), ("log", 1501), ("log", 1502),
+                                          ("jobs", 100)])
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled before any job failed (its summary "
+                             "job: failure; no FAIL in the logs of the 2 NPU test job(s) it stopped); run 100 (head ")
+
+    def test_a_log_that_cannot_be_read_ends_the_search(self):
+        # Whether a case had failed is not known: GitHub has no log (it
+        # expired), the API failed, or the jobs list gave no job id.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS)})
+        self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled, and the log of its Test Windows XRT "
+                             "(job 1502), which the cancel stopped, cannot be read to tell whether a case had failed "
+                             "(GitHub API actions/jobs/1502/logs: HTTP 404): no older run's verdict is carried past "
+                             "it)")
+        self.api.logs[1502] = ds.SwapError("GitHub API actions/jobs/1502/logs: HTTP 502")
+        self.assert_no_carry("(job 1502), which the cancel stopped, cannot be read to tell whether a case had failed "
+                             "(GitHub API actions/jobs/1502/logs: HTTP 502): no older run's")
+        self.api.logs[1502] = logged(CASE_PASS)
+        del next(j for j in self.api.jobs_by_run["150"] if j["name"] == "Test Windows XRT")["id"]
+        self.assert_no_carry("the log of its Test Windows XRT (job None), which the cancel stopped, cannot be read to "
+                             "tell whether a case had failed (the jobs list gives no id)")
+
+    def test_at_most_twenty_job_logs_are_read(self):
+        # Each run cancelled by the next push while eight NPU test jobs ran.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        tests = ["Test Linux XRT portable", "Test Linux XRT portable (chat)", "Test Linux HRX portable",
+                 "Test Linux HRX portable (chat)", "Test Windows XRT", "Test Windows XRT (chat)", "Test Windows HRX",
+                 "Test Windows HRX (chat)"]
+        for run_id in (101, 102, 103):
+            self.ran(run_id, summary="failure", conclusion="cancelled")
+            self.api.jobs_by_run[str(run_id)] = [j for j in jobs("failure") if not j["name"].startswith("Test ")] + [
+                stopped(name, run_id * 10 + i) for i, name in enumerate(tests)]
+            self.api.logs.update({run_id * 10 + i: logged(CASE_PASS) for i in range(len(tests))})
+        head = self.head()[:10]
+        self.assertEqual(cv.MAX_LOGS, 20)
+        self.assert_no_carry(f"run 102 (head {head}) was cancelled before any job failed (its summary job: failure; no "
+                             f"FAIL in the logs of the 8 NPU test job(s) it stopped); run 101 (head {head}) and older: "
+                             "no more than 20 job logs are read (the run's cancel stopped 8 NPU test job(s))")
+        self.assertEqual([c for c in self.api.calls if c[0] == "log"],
+                         [("log", i) for i in [*range(1030, 1038), *range(1020, 1028)]])
+        with mock.patch.object(cv, "MAX_LOGS", 24):
+            self.assert_carries(100)
+
     @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
     def test_a_run_that_failed_with_mains_change(self):
         # Main changes a file the pull request does not touch, and breaks
@@ -549,6 +693,154 @@ class Anchor(Case):
         self.assert_no_carry("run 100's merge commit 0123456789 cannot be fetched")
         self.api.runs[0]["referenced_workflows"][0]["sha"] = self.base
         self.assert_no_carry(f"run 100's merge commit {self.base[:10]} is no merge of its head")
+
+
+class HarnessLines(unittest.TestCase):
+    """FAIL_LINE against what the npu_test harness prints for each case it
+    records (harness.Context.record), as a job log has it."""
+
+    def printed(self, *results) -> list:
+        """The lines the harness prints for results, with one known
+        failure: api test_reasoning.* on qwen3:0.6b, until 2026-12-31."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        ctx = harness.Context(flm_bin="flm", label="linux-xrt-portable", tier="pr", plan=None, out_dir=tmp,
+                              request_timeout=1)
+        ctx.known = harness.KnownFailures([{"suite": "api", "case": "test_reasoning.*", "models": ["qwen3:0.6b"],
+                                            "owner": "o", "issue": "https://github.com/o/r/issues/1",
+                                            "expires": "2026-12-31", "why": "w"}], date(2026, 12, 17))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for result in results:
+                ctx.record(result)
+        return out.getvalue().splitlines()
+
+    def test_the_anchor_tests_log_what_the_harness_prints(self):
+        Result = harness.Result
+        self.assertEqual(self.printed(
+            Result("chat", "stream-two-turns", harness.PASS, "qwen3:0.6b", seconds=2.1),
+            Result("chat", "vision-photo", harness.SKIP, "qwen3:0.6b",
+                   "pr tier: the photo case of this family runs nightly"),
+            Result("asr", "wer", harness.WARN, "whisper-v3:turbo", "WER 0.31 above the expected 0.25", 12.0),
+            Result("api", "test_reasoning.think_on_nonstream", harness.FAIL, "qwen3:0.6b",
+                   "the model stopped after thinking without an answer", 3.4),
+            Result("api", "test_tool_calls.parallel", harness.FAIL, "qwen3:0.6b", "no tool call in the reply", 5.2)),
+            [CASE_PASS, CASE_SKIP, CASE_WARN, CASE_KNOWN, CASE_FAIL])
+
+    def test_a_known_failure_is_no_fail_line(self):
+        # The harness records it as a WARN, and fails nothing.
+        lines = self.printed(harness.Result("api", "test_reasoning.think_on_stream", harness.FAIL, "qwen3:0.6b",
+                                            "leaked", 1.0), harness.Result("serving", "queue", harness.PASS))
+        self.assertEqual([line.split()[0] for line in lines], ["WARN", "PASS"])
+        self.assertEqual(cv.first_failure(logged(*lines)), "")
+
+    def test_a_failed_case_is_a_fail_line(self):
+        # With or without a model and a detail, a case name with spaces or
+        # slashes, a detail over several lines.
+        Result, FAIL = harness.Result, harness.FAIL
+        for result, want in (
+                (Result("api", "test_tool_calls.parallel", FAIL, "qwen3:0.6b", "no tool call"), FIRST_FAIL),
+                (Result("setup", "new model", FAIL, "x:1", "not listed"), "FAIL setup/new model [x:1]"),
+                (Result("chat", "server-gone", FAIL, detail="could not be restarted"), "FAIL chat/server-gone"),
+                (Result("chat", "stream-two-turns", FAIL, "qwen3:0.6b"), "FAIL chat/stream-two-turns [qwen3:0.6b]"),
+                (Result("chat", "reject-model:/api/generate:no-such-model:missing", FAIL, "qwen3:0.6b", "HTTP 200"),
+                 "FAIL chat/reject-model:/api/generate:no-such-model:missing [qwen3:0.6b]"),
+                (Result("api", "test_errors.unknown_model", FAIL, "qwen3:0.6b", "status 500\nTraceback (most recent "
+                        "call last):\n  FAIL x"), "FAIL api/test_errors.unknown_model [qwen3:0.6b]")):
+            with self.subTest(want=want):
+                lines = self.printed(harness.Result("chat", "answer", harness.PASS, "qwen3:0.6b"), result)
+                for end in ("\n", "\r\n"):
+                    self.assertEqual(cv.first_failure(logged(*lines, end=end)), want)
+                self.assertEqual(cv.first_failure("\n".join(lines)), want)
+
+
+class JobLog(unittest.TestCase):
+    """Api.job_log: GitHub answers with a redirect to the log in its
+    storage, followed without the token. A local server stands in for the
+    API, urlopen for the storage."""
+
+    def serve(self, codes: list, location: str = "https://results.example/log?sig=1") -> tuple:
+        """(an Api of a local server, the path and Authorization header of
+        each request it got). The server answers each request with the
+        next of codes, a redirect with location."""
+        import http.server
+        import threading
+        seen, codes = [], list(codes)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                code = codes.pop(0)
+                self.send_response(code)
+                if code in (301, 302, 303, 307, 308):
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = mock.patch.object(ds.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return cv.Api(REPO, "secret", base=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def storage(self, *answers):
+        """urlopen as the storage: each call answers with the next of
+        answers, bytes or an exception to raise; the requests in .asked."""
+        answers = list(answers)
+
+        def urlopen(req, timeout):
+            urlopen.asked.append((req.full_url, req.get_header("Authorization")))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(answer)
+        urlopen.asked = []
+        return mock.patch.object(cv.urllib.request, "urlopen", urlopen), urlopen
+
+    def test_the_redirect_is_followed_without_the_token(self):
+        api, seen = self.serve([302])
+        text = logged(CASE_PASS, CASE_FAIL, end="\r\n")
+        patch, urlopen = self.storage(("\ufeff" + text).encode())
+        with patch:
+            self.assertEqual(api.job_log(1501), text)
+        self.assertEqual(seen, [(f"/repos/{REPO}/actions/jobs/1501/logs", "Bearer secret")])
+        self.assertEqual(urlopen.asked, [("https://results.example/log?sig=1", None)])
+
+    def test_a_server_error_asks_for_the_redirect_again(self):
+        # Retried as devkit_swap.Api retries, the redirect asked for again:
+        # its address expires.
+        api, seen = self.serve([302, 302])
+        busy = urllib.error.HTTPError("https://results.example/log?sig=1", 503, "busy", None, None)
+        patch, urlopen = self.storage(busy, logged(CASE_PASS).encode())
+        with patch, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(api.job_log(1501), logged(CASE_PASS))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(urlopen.asked), 2)
+
+    def test_what_cannot_be_read(self):
+        # An API error, no log in the storage (a job no runner took: the
+        # API redirects, and the storage answers 404), no redirect, a
+        # redirect elsewhere than https, or more than LOG_LIMIT.
+        gone = urllib.error.HTTPError("https://results.example/log?sig=1", 404, "BlobNotFound", None, None)
+        path = "GitHub API actions/jobs/7/logs: "
+        for codes, location, answer, want in (
+                ([410], "", None, "HTTP 410"),
+                ([302], "https://results.example/log?sig=1", gone, "HTTP 404"),
+                ([200], "", None, "no redirect to the file"),
+                ([302], "http://results.example/log", None, "a redirect elsewhere than https"),
+                ([302], "https://results.example/log?sig=1", b"x" * ((1 << 20) + 1), "larger than 1 MB")):
+            with self.subTest(want=want):
+                api, _ = self.serve(codes, location)
+                patch, urlopen = self.storage(answer)
+                with patch, mock.patch.object(cv, "LOG_LIMIT", 1 << 20), self.assertRaises(ds.SwapError) as raised:
+                    api.job_log(7)
+                self.assertEqual(str(raised.exception), path + want)
 
 
 class Delta(Case):
