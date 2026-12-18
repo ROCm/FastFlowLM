@@ -3521,7 +3521,17 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             chosen |= areas
             if new:
                 d.reasons.append(f"{path}: linked by the dev kit -> {', '.join(sorted(new))}")
-    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen
+    # The engine build CI (ENGINE_BUILD_CI: devkit-engines.yml, the
+    # devkit-build-lib-* actions, the shard planner and its timings, the
+    # symbol-clash check, the Windows dependencies) changes how every engine
+    # builds: its flags reach every engine and its sharding only shows with
+    # many of them, so it keeps the full build. The rest of the dev-kit CI
+    # gets the smoke build.
+    engine_ci = next((p for p in d.devkit_ci if ENGINE_BUILD_CI.match(p)), None)
+    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen and engine_ci is None
+    if engine_ci is not None and "dll" not in chosen:
+        d.reasons.append(f"{engine_ci}: the engine build CI changes how every engine builds -> every engine "
+                         "(ENGINE_BUILD_CI), no smoke build")
     if d.devkit_smoke:
         d.reasons.append("only the dev-kit CI selected the dll area: a smoke build (devkit_engines smoke: the "
                          "fastest engines, one job per XRT build and two shards per HRX build, assembled; the "

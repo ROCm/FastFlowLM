@@ -660,7 +660,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["devkit_runtimes"], "hrx")
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
-        self.assertEqual(both([".github/workflows/devkit-engines.yml"])[1]["devkit_engines"], "smoke")
+        # The dev-kit CI alone is a smoke build; the engine build CI keeps every engine.
+        legacy, ours = both([".github/workflows/devkit-xclbins.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("smoke", "smoke"))
+        legacy, ours = both([".github/workflows/devkit-engines.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("all", "all"))
         self.assertEqual(both([".github/script/ci/changes.py"])[1]["devkit"], "false")
 
     def test_hipep_smoke(self):

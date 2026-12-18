@@ -745,8 +745,11 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.devkit_areas |= m.link_areas
             d.source_areas |= m.link_areas
             chosen |= m.link_areas
-    # changes.py devkit_smoke: the dev-kit CI alone selected the dll area.
-    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen
+    # changes.py devkit_smoke: the dev-kit CI alone selected the dll area,
+    # and none of it is the engine build CI (engine-build-ci), which keeps
+    # the full build.
+    d.devkit_smoke = (bool(d.devkit_ci) and "dll" not in chosen
+                      and not any("engine-build-ci" in matches[p].tags for p in d.devkit_ci))
     shipped = [f for f in code if "shipped-kernel" in matches[f].tags]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")

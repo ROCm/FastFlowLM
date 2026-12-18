@@ -156,14 +156,14 @@ class Planner(unittest.TestCase):
 
     def test_knob_change_runs_the_devkit_builds(self):
         # The knob lives in the planner, CI the dev-kit jobs run (budgets.yml,
-        # outside Build and Test, would run nothing): alone it gets the smoke
-        # build, which splits and assembles the HRX builds, beside engine
-        # source every engine (ENGINE_BUILD_CI); the split it makes of every
-        # engine is tested here and run by the nightly.
+        # outside Build and Test, would run nothing). The planner is engine
+        # build CI (ENGINE_BUILD_CI): alone it builds every engine, so the
+        # split it makes runs on its own pull request, as in the nightly; the
+        # smoke plan below is what the rest of the dev-kit CI gets.
         import changes
         path = ".github/script/ci/devkit_engine_shards.py"
         self.assertTrue(changes.DEVKIT_CI.match(path) and changes.ENGINE_BUILD_CI.match(path))
-        self.assertEqual(changes.decide([path]).outputs()["devkit_engines"], "smoke")
+        self.assertEqual(changes.decide([path]).outputs()["devkit_engines"], "all")
         self.assertEqual(des.outputs(des.plan("smoke", "xrt,hrx", des.ENGINE_SHARDS), "smoke")["assemble-needed"],
                          "true")
         self.assertNotIn("engine_shards", (REPO / ".github/ci/budgets.yml").read_text(encoding="utf-8"))

@@ -1642,8 +1642,9 @@ class WorkflowWiring(unittest.TestCase):
     """What a job of build-and-test.yml reads from another is what that one
     sets: every needs.<job>.outputs.<key> is an output of the job (or of the
     workflow it calls), every steps.detect.outputs.<key> an output of
-    detect-changes, and every steps.changes.outputs.<key> there an output of
-    changes.py. Checked here on every run, the wiring between the code that
+    detect-changes, every steps.changes.outputs.<key> there an output of
+    changes.py, and every steps.<id>.outputs.<key> in the changes job a step
+    of that job. Checked here on every run, the wiring between the code that
     decides what runs and the jobs it starts needs no dev-kit build of its
     own (changes.py DECIDERS)."""
 
@@ -1686,6 +1687,19 @@ class WorkflowWiring(unittest.TestCase):
         for key in sorted(set(re.findall(r"steps\.changes\.outputs\.([A-Za-z0-9_]+)", self.detect))):
             with self.subTest(changes_py=key):
                 self.assertIn(key, printed)
+
+    def test_changes_job_step_outputs(self):
+        # Every steps.<id>.outputs.<key> the changes job reads (its outputs:
+        # mapping, which the dev-kit jobs read too, and its later steps) names
+        # a step of that job: a renamed or dropped step cannot leave an output
+        # empty without failing here.
+        changes_job = "\n".join(self.jobs["changes"])
+        ids = set(re.findall(r"^\s+id: ([A-Za-z0-9_-]+)\s*$", changes_job, re.M))
+        read = set(re.findall(r"steps\.([A-Za-z0-9_-]+)\.outputs\.", changes_job))
+        self.assertTrue(read)
+        for step in sorted(read):
+            with self.subTest(step=step):
+                self.assertIn(step, ids)
 
 
 class Decide(unittest.TestCase):
@@ -2744,7 +2758,17 @@ class DevKitEngineBuild(unittest.TestCase):
                       ("src/lib/xrt/libaiebu.a",),
                       ("hrx-integration/hrx-release.env",),
                       # Beside the dev-kit CI, which alone is a smoke build.
-                      ("hrx-integration/hrx-release.env", ".github/workflows/devkit-engines.yml"),
+                      ("hrx-integration/hrx-release.env", ".github/workflows/devkit-xclbins.yml"),
+                      # The engine build CI alone: it changes how every engine builds.
+                      (".github/workflows/devkit-engines.yml",),
+                      (".github/actions/devkit-build-lib-lin/action.yml",),
+                      (".github/actions/devkit-build-lib-win/action.yml",),
+                      (".github/actions/devkit-build-lib-assemble/action.yml",),
+                      (".github/actions/devkit-build-lib-check/action.yml",),
+                      (".github/script/ci/devkit_engine_shards.py",),
+                      (".github/script/ci/devkit_engine_seconds.json",),
+                      (".github/script/ci/devkit_symbol_clash.py",),
+                      (".github/script/ci/setup_windows_deps.ps1",),
                       # Files that build into no engine library: no families, no staging.
                       ("flm-dev-kit/FLM_DLL/build_qwen3vl.sh",),
                       ("flm-dev-kit/FLM_DLL/tests/hrx_executable_ownership_test.cpp",),
@@ -2838,12 +2862,16 @@ class DevKitSmoke(unittest.TestCase):
               # OUTSIDE_BUILD_AND_TEST, or CI no dev-kit job runs.
               ".github/script/ci/ci_select.py", ".github/ci/manifest.yml", ".github/script/ci/carry_verdict.py",
               ".github/script/ci/test_changes.py", ".github/script/npu_test/harness.py")
-    RUN = (".github/workflows/devkit-engines.yml", ".github/workflows/devkit-xclbins.yml",
-           ".github/actions/devkit-build-lib-lin/action.yml", ".github/actions/devkit-build-lib-win/action.yml",
-           ".github/actions/devkit-build-lib-assemble/action.yml", ".github/actions/devkit-xclbin-plan/action.yml",
-           ".github/script/ci/devkit_engine_shards.py", ".github/script/ci/devkit_engine_seconds.json",
-           ".github/script/ci/devkit_check.py", ".github/script/ci/devkit_symbol_clash.py",
-           ".github/script/ci/aie_image_hash.py", ".github/script/ci/setup_windows_deps.ps1")
+    # The dev-kit CI but the engine build CI (ENGINE_BUILD_CI), which keeps
+    # the full build (test_the_engine_build_ci_builds_every_engine).
+    RUN = (".github/workflows/devkit-xclbins.yml", ".github/actions/devkit-xclbin-plan/action.yml",
+           ".github/script/ci/devkit_check.py", ".github/script/ci/aie_image_hash.py")
+    ENGINE_CI = (".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-lin/action.yml",
+                 ".github/actions/devkit-build-lib-win/action.yml",
+                 ".github/actions/devkit-build-lib-assemble/action.yml",
+                 ".github/actions/devkit-build-lib-check/action.yml", ".github/script/ci/devkit_engine_shards.py",
+                 ".github/script/ci/devkit_engine_seconds.json", ".github/script/ci/devkit_symbol_clash.py",
+                 ".github/script/ci/setup_windows_deps.ps1")
     ENGINE = "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp"
 
     def test_deciders_select_no_devkit_area(self):
@@ -2870,6 +2898,20 @@ class DevKitSmoke(unittest.TestCase):
         out = cli("--files", *self.RUN, *self.DECIDE)
         self.assertEqual((out["devkit_engines"], out["devkit_stage"]), ("smoke", "false"))
 
+    def test_the_engine_build_ci_builds_every_engine(self):
+        # Its flags reach every engine and its shards and their assembly only
+        # show with many engines: alone, and beside the rest of the CI, it
+        # builds every engine, staging nothing.
+        for path in self.ENGINE_CI:
+            with self.subTest(path=path):
+                self.assertTrue(changes.ENGINE_BUILD_CI.match(path))
+                d = changes.decide([path])
+                self.assertEqual((d.devkit_smoke, d.outputs()["devkit_engines"], d.outputs()["devkit_stage"]),
+                                 (False, "all", "false"))
+                self.assertTrue(any("ENGINE_BUILD_CI" in r for r in d.reasons), d.reasons)
+        out = cli("--files", *self.ENGINE_CI[:1], *self.RUN, *self.DECIDE)
+        self.assertEqual((out["devkit_engines"], out["devkit_stage"]), ("all", "false"))
+
     def test_devkit_source_keeps_its_build(self):
         alone = cli("--files", self.ENGINE)["devkit_engines"]
         self.assertNotIn(alone, ("", "smoke", "all"))
@@ -2884,8 +2926,11 @@ class DevKitSmoke(unittest.TestCase):
                 ((ci, "flm-dev-kit/FLM_DLL/tests/hrx_executable_ownership_test.cpp"), "all"),
                 ((ci, "hrx-integration/hrx-release.env"), "all"),
                 ((ci, "src/lib/xrt/libaiebu.a"), "all"),
-                # Kernel source selects no engine: the engines stay a smoke build, the kernels stage.
-                ((ci, "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"), "smoke")):
+                # Kernel source selects no engine: beside the engine build CI
+                # every engine builds; beside the rest of the dev-kit CI the
+                # engines stay a smoke build. The kernels stage either way.
+                ((ci, "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"), "all"),
+                ((".github/workflows/devkit-xclbins.yml", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"), "smoke")):
             with self.subTest(files=files):
                 out = cli("--files", *files)
                 self.assertEqual(out["devkit_engines"], engines)
@@ -3646,14 +3691,19 @@ class AfterSwap(unittest.TestCase):
 
     def test_a_later_devkit_ci_change_is_a_smoke_build(self):
         # Before the swap the engine beside the engine build CI builds every
-        # engine; after it, only the CI changed since: the smoke build.
+        # engine; after it, only the CI changed since: the smoke build for the
+        # dev-kit CI, every engine again for the engine build CI.
         self.commit({".github/workflows/devkit-engines.yml": "x\n"}, "the engine build")
         self.assertEqual(self.decide().outputs()["devkit_engines"], "all")
         self.swap()
-        self.commit({".github/workflows/devkit-engines.yml": "y\n"}, "review fix")
+        self.commit({".github/workflows/devkit-xclbins.yml": "y\n"}, "review fix")
         d = self.decide()
         self.assertFalse(d.devkit_stage())
         self.assertEqual((d.devkit_areas, d.outputs()["devkit_engines"]), (changes.ALL_DEVKIT_AREAS, "smoke"))
+        self.commit({".github/workflows/devkit-engines.yml": "y\n"}, "another review fix")
+        d = self.decide()
+        self.assertFalse(d.devkit_stage())
+        self.assertEqual((d.devkit_areas, d.outputs()["devkit_engines"]), (changes.ALL_DEVKIT_AREAS, "all"))
 
     def test_no_swap_commit(self):
         self.commit({"docs/a.md": "x\n"}, "docs")
