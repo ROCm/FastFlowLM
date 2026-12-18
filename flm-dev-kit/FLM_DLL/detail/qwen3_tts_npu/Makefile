@@ -96,9 +96,11 @@ $(OBJ_DIR)/%.o: %.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXX_FLAGS) -c $< -o $@
 
+# The prefill shared with qwen3_asr_npu is built hidden: its methods are virtual, and -Bsymbolic-functions does not
+# cover vtables, so in flm the calls went to libqwen3_asr_npu.so's -ffast-math copy and changed the audio.
 $(OBJ_DIR)/shared/%.o: ../%.cpp
 	@mkdir -p $(@D)
-	$(CXX) $(CXX_FLAGS) -c $< -o $@
+	$(CXX) $(CXX_FLAGS) -fvisibility=hidden -c $< -o $@
 
 $(TARGET): $(OBJECTS)
 	@mkdir -p $(@D)

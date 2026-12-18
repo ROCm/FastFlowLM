@@ -106,6 +106,9 @@ angles stay small on long streams. Pushing frames in any chunk size gives the sa
   `speech.audio.delta` event (base64 16-bit PCM, 24 kHz mono, whatever `response_format` says), then
   `speech.audio.done` with the usage (input tokens, frames) and the frame cap.
 - A Base package answers every request with HTTP 400 until the voice-clone path is in the app.
+- The prompt prefill shared with `qwen3_asr_npu` is compiled with `-fvisibility=hidden`. Its methods are virtual, and
+  `-Bsymbolic-functions` does not bind vtables, so inside `flm` (which loads `libqwen3_asr_npu.so` first) the calls
+  went to the ASR library's `-ffast-math` copy, and the audio no longer matched the engine run alone.
 
 ## Debug switches
 
