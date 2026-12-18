@@ -225,7 +225,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #   push to main  unchanged: a bypass push runs the variant cases on every
 #                 variant, as the queue would have (the env below is true on
 #                 a pull request only); a queue-tested push runs no NPU
-#                 test job whatever the value (above).
+#                 test job but Test Windows HIPEP on a kind the queue left
+#                 out, whatever the value (above).
 #   anything else unchanged: the nightly, the weekly run, a dispatch (a
 #                 pr-tier one too), a tag and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a

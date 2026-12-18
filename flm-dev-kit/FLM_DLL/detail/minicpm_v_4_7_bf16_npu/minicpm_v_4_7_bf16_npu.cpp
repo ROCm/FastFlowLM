@@ -933,15 +933,14 @@ void minicpm_v_4_7_bf16_npu::Impl::npu_recover(const char* where){
     try{
         if (!this->npu->is_preemption_enabled()) this->layers_run.reset();
         // The persistent run may still be in flight (an exception between start() and wait()): XRT aborts the process when a run object is destroyed
-        // while its command is in progress. It is waited for first (XRT builds) and then parked instead of destroyed.
-        static std::vector<flm_rt::run> parked;
+        // while its command is in progress. It is waited for first (XRT builds) and then given up (release_failed_run) instead of destroyed.
 #if !defined(FLM_USE_HRX)
         try{
             const ert_cmd_state st = this->lm_head_run.state();
             if (st == ERT_CMD_STATE_QUEUED || st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_SUBMITTED) flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
         } catch (const std::exception&){}
 #endif
-        parked.push_back(std::move(this->lm_head_run));
+        flm::npu::release_failed_run(this->lm_head_run);
         this->make_lm_head_run();
         this->npu_recoveries++;
         header_print_r("WARNING", "minicpm_v: a request failed in " << where << "; the persistent NPU runs were recreated (recovery " << this->npu_recoveries << "), the next request starts clean");

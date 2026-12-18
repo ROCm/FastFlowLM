@@ -130,6 +130,18 @@ void test_adapter_prepares_prefills_and_generates() {
     TEST_REQUIRE(meta.stop_reason == EOT_DETECTED);
 }
 
+void test_text_completion_keeps_provider_payload() {
+    flm_rt::device device;
+    auto frontend = LoadedFrontend(device);
+    const int released = flm_test_event_count(kPreparedReleased);
+    chat_meta_info_t meta;
+    meta.text_completion = true;
+    auto input = Prompt("hello");
+    TEST_REQUIRE(frontend->insert(meta, input));
+    TEST_REQUIRE(meta.prompt_tokens == 2);
+    TEST_REQUIRE(flm_test_event_count(kPreparedReleased) == released + 1);
+}
+
 void test_adapter_reports_provider_cancellation() {
     flm_rt::device device;
     auto frontend = LoadedFrontend(device);
@@ -187,6 +199,7 @@ int main() {
             "adapter loads and exposes provider traits");
     RunTest(test_adapter_prepares_prefills_and_generates,
             "adapter prepares, prefills and generates");
+    RunTest(test_text_completion_keeps_provider_payload, "text completion keeps provider payload");
     RunTest(test_adapter_reports_provider_cancellation,
             "adapter reports provider cancellation");
     RunTest(test_adapter_rejects_requests_after_backend_poisoning,

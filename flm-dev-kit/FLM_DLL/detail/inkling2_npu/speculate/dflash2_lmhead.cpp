@@ -5,6 +5,7 @@
 /// \brief see dflash2_lmhead.hpp. Layout and shim sequence: FLM_Xclbin/Inkling2/lm_head8 (x = [hi tiles][lo tiles], a tile =
 ///        [token 8][exponent byte + 8 int8], hi = bfp(bf16(x)), lo = bfp(bf16(x - hi)); y bf16 [round][col][core][row tile 4][token 8][row 8])
 #include "dflash2_lmhead.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -187,7 +188,10 @@ void npu_lm_head8::run(const float* hn, int T, float* logits, size_t ld) {
         }
     } else {
     run.start();
-    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 lm_head8: run did not complete");
+    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) {
+        flm::npu::release_failed_run(run);   // freeing a run still in progress aborts the process (XRT)
+        throw std::runtime_error("dflash2 lm_head8: run did not complete");
+    }
     }
     s.y.sync_from_device();
     const auto t2 = std::chrono::steady_clock::now();

@@ -212,7 +212,7 @@ bool Qwen3_8MTP::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
         nlohmann::ordered_json ordered_messages = qwenvl_message;
         templated_text = this->apply_chat_template(ordered_messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         if (host_images.empty()) {
             messages.push_back({ {"role", "user"}, {"content", input.prompt} });
@@ -236,7 +236,7 @@ bool Qwen3_8MTP::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // The template emits ONE <|image_pad|> per image; the model wants one per
     // MERGED patch, which is grid_h * grid_w / merge^2. Expand in place.
@@ -384,7 +384,7 @@ bool Qwen3_8MTP::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     // A continued message has no generation prompt: its last tokens are the
     // client's own text, which the output must not repeat.
     this->preamble_to_stream.clear();
-    if (this->enable_think && !meta_info.continue_final_message && tokens.size() >= 2)
+    if (this->enable_think && !meta_info.preserve_prompt_tokens() && tokens.size() >= 2)
         this->preamble_to_stream.assign(tokens.end() - 2, tokens.end());
 
     if (slot_mode) {

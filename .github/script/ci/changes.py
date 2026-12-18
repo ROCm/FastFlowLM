@@ -748,11 +748,11 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
-    r"|build-container|release|signing-test|ci-alert)\.yml$"
+    r"|build-container|release|signing-test|ci-alert|mq-sweep)\.yml$"
     # ci_alert.py runs only in ci-alert.yml; build-and-test.yml names it in a
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
-    r"|ci_alert\.py)$"
+    r"|ci_alert\.py|mq_sweep\.py)$"
     # The manifest selector in shadow (ci_select.py, its Windows hunk
     # detector, the manifest and the unit tests' fixtures): the changes job
     # runs it beside this file for its step summary only, and no job reads
