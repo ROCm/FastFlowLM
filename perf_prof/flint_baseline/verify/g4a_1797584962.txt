@@ -1,0 +1,4 @@
+stage=0 iter=0 prompt_tokens=45 gen_tokens=32 | <think>The user wants a summary of a technical note about "deterministic FastFlowLM validation through the HRX amdxdna runtime" with a list of Greek
+stage=0 iter=1 prompt_tokens=45 gen_tokens=32 | <think>The user wants a summary of a technical note about deterministic FastFlowLM validation through the HRX amdxdna runtime. The tricky part is the list of
+stage=0 iter=2 prompt_tokens=45 gen_tokens=32 | <think>The user is asking me to summarize a technical note about "deterministic FastFlowLM validation through the HRX amdxdna runtime" with a list of
+stage=0 iter=3 prompt_tokens=45 gen_tokens=32 | <think>The user is asking me to summarize a technical note about "deterministic FastFlowLM validation through the HRX amdxdna runtime" with a list of

@@ -157,3 +157,62 @@ or remove the thing that *prevents* the existing overlap from working:
 
 Each candidate: implement → rebuild engine → `FLINT_DUMP_LOGITS_HASH` must match baseline →
 20-iter `[hrxphase]` + wedge scan → record delta here and in `task.md`.
+
+---
+
+## ROOT CAUSE of the per-dispatch tax: flint prefill never batches stream submissions
+
+Found while scoping #3, by reading the submit path end to end instead of only the engine.
+This supersedes the "characterize the ELF rebuild" framing above: the sequence+ELF build is
+**already hidden** (677 ms of build behind 1321 ms of device runs at G=1), so it is not the
+lever. The lever is that **every single matmul is its own submit-and-drain round-trip.**
+
+### The path, per dispatch
+
+`overlay::run_batch` -> `npu_app::run_for_state` (`npu_utils.hpp:331`) ->
+
+```
+hrx::run run = _create_hrx_run();   // acquire executable
+run.add_binding(...) x3;
+run.start();                        // hrx_stream_dispatch + hrx_stream_flush
+return run.wait();                  // hrx_stream_wait  <-- drains the WHOLE stream
+```
+
+`hrx::run::start()` flushes the stream and `hrx::run::wait()` waits for it to go idle
+(`src/include/hrx_cpp/hrx_cpp.hpp:970-989`). So the stream is submitted and fully drained
+once **per matmul**. There is no stream-level pipelining anywhere in flint prefill.
+
+### HRX already supports batching this -- flint just doesn't use it
+
+`hrx::runlist` (`hrx_cpp.hpp:993`) records N dispatches (`record()` = `hrx_stream_dispatch`)
+and then does **one** `hrx_stream_flush` and **one** `hrx_stream_wait` for all of them.
+
+`llama_npu`, `hunyuan_npu` and `qwen3_5_omni` all use it. `llama_prefill.hpp:124-143` is
+explicit that the per-run path is the degraded fallback:
+
+> `// preemption is enabled: the runlist is unavailable, so the first three are serialized`
+> `// and only the last one overlaps the caller.`
+
+**flint prefill is permanently in that serialized fallback.** That is where the measured
+~2.8 ms/dispatch comes from, and it explains every negative result so far: #1 (G=4 loses to
+G=1) and #2 (shared/router overlap loses) are both just "an extra dispatch costs a full
+host<->device round-trip". It is not a kernel or a padding problem.
+
+### The concrete fix (#3, next): one runlist for up+down
+
+In `_moe_batched` with the fused GLU, `up_sync == down_sync == SYNC_NONE`
+(`flint_prefill.cpp:586-587`): the hidden rows are the NPU's alone, so **there is no host
+dependency between a group's up and its down**. They are two dispatches separated by a
+flush+wait for no reason. Putting them in one `runlist` halves the round-trips in the expert
+path, and more groups can likely be chained after that (group g's buffers are disjoint from
+g+1's).
+
+Work needed in `flint_prefill_overlay`:
+1. split `run_batch` into enqueue (`create_run` + `runlist::add`) and `wait`;
+2. advance the op-chain state (`configured = after(OP_DQ)`) at **enqueue** time, not run time
+   -- the stream is in-order so the op sequencing stays valid;
+3. rework `run_again_on_failure`, which today assumes failure is known synchronously; with a
+   runlist it is only known at `wait()`.
+
+Keep `FLINT_BATCH_GROUPS=4` while doing this: the whole point is that grouping should pay
+once a dispatch stops costing a round-trip.
