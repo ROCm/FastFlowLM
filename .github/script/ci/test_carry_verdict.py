@@ -568,6 +568,36 @@ class Anchor(Case):
         with mock.patch.object(cv, "MAX_LOGS", 24):
             self.assert_carries(100)
 
+    def test_a_run_that_has_not_completed_ends_the_search(self):
+        # A newer run of the pull request cancels it as it starts, and the
+        # run completes once its jobs have stopped and its summary job ran,
+        # which can be after this run's judge reads it: whether it failed
+        # (here a case had) is not known yet, so no older run's verdict is
+        # carried past it, and nothing of it is read.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_FAIL), 1502: logged(CASE_PASS)})
+        self.api.runs[-1].update(status="in_progress", conclusion=None)
+        report = self.assert_no_carry(f"(newest first: run 150 (head {head}) has not completed (in_progress; a newer "
+                                      "run is cancelling it), so whether it failed is not known yet: no older run's "
+                                      "verdict is carried past it)")
+        self.assertIsNone(report["anchor"])
+        self.assertEqual(self.api.calls, [("runs", "feature")])
+        # Once it has completed, it is judged.
+        self.api.runs[-1].update(status="completed", conclusion="cancelled")
+        self.assert_no_carry(f"run 150 (head {head}) was cancelled after its Test Linux XRT portable (job 1501) had "
+                             f"failed a case ({FIRST_FAIL})")
+        # One not of the pull request is passed over, completed or not:
+        # another pull request's on the branch, or one of a head
+        # force-pushed away.
+        self.api.runs[-1].update(status="queued", conclusion=None)
+        for w in self.api.runs[-1]["referenced_workflows"]:
+            w["ref"] = "refs/pull/8/merge"
+        self.assert_carries(100)
+        for w in self.api.runs[-1]["referenced_workflows"]:
+            w["ref"] = f"refs/pull/{PR}/merge"
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.commit({"docs/notes.md": b"y\n"}, "docs, again")
+        self.assert_carries(100)
+
     @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
     def test_a_run_that_failed_with_mains_change(self):
         # Main changes a file the pull request does not touch, and breaks
@@ -651,7 +681,7 @@ class Anchor(Case):
 
     def test_a_run_still_going_or_of_another_kind_is_no_anchor(self):
         self.api.runs[0]["status"] = "in_progress"
-        self.assert_no_carry("has not completed (in_progress)")
+        self.assert_no_carry("run 100 (head ", "has not completed (in_progress; a newer run is cancelling it)")
         self.api.runs[0].update(status="completed", event="workflow_dispatch")
         self.assert_no_carry("is a workflow_dispatch run")
         self.api.runs[0].update(event="pull_request", path=".github/workflows/other.yml")

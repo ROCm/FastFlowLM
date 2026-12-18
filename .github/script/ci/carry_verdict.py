@@ -22,21 +22,27 @@ known_failures.json need).
 The anchor (find_anchor): the newest run of Build and Test for this pull
 request before this one (a lower run id) that
   - is a pull_request run of this repository's build-and-test.yml on a
-    branch of this repository (no fork's), completed, on the pull
-    request's head branch, created at most MAX_AGE ago, and whose called
-    workflows GitHub loaded from refs/pull/<n>/merge (its
-    referenced_workflows: one commit, the merge M_G it tested);
+    branch of this repository (no fork's), on the pull request's head
+    branch, created at most MAX_AGE ago, and whose called workflows GitHub
+    loaded from refs/pull/<n>/merge (its referenced_workflows: one
+    commit, the merge M_G it tested);
   - has a head G that is a commit of this pull request (an ancestor of
     --head: none after a force-push);
+  - has completed;
   - passed its summary job (the required check) in its latest attempt (the
     jobs API's filter=latest: a re-run's result is the run's), and ran some
     NPU test job (NPU_TEST_JOB) that passed. A draft's run (npu-gate holds
     every NPU job until it is marked ready or gets run-npu) passes summary
     having tested nothing on an NPU; so does a verified swap's.
-A run that passes the first two checks but whose summary job failed in
-its latest attempt (FAILED: a failure or a time-out) ends the search: no
-older run's verdict is carried past a failure, which may be the one run
-that tested the pull request with main's latest change. A run whose
+A run that passes the first two checks but has not completed ends the
+search: a newer run of the pull request is cancelling it (Build and
+Test's concurrency group), and it completes once its jobs have stopped
+and its summary job ran, which can be after this run's carry-verdict job
+read it, so whether it failed is not known yet. A run that passes the
+first three checks but whose summary job failed in its latest attempt
+(FAILED: a failure or a time-out) ends the search too: no older run's
+verdict is carried past a failure, which may be the one run that tested
+the pull request with main's latest change. A run whose
 summary was cancelled, skipped, not finished or not listed tells nothing
 of what it tested and is passed over, as is one that passed without an NPU
 test. So is a run cancelled before any of its jobs failed: a newer push
@@ -283,18 +289,20 @@ def merge_of(run: dict, repo: str, number: int) -> Optional[str]:
 
 def run_problems(run: dict, repo: str, pull: Pull) -> list[str]:
     """Why a run cannot be the anchor, from its API record alone (its age
-    aside), each said of the run ("is ...", "has ...")."""
+    and whether it completed aside: find_anchor asks those), each said of
+    the run ("is ...", "has ...")."""
     head = run.get("head_sha")
     if not (isinstance(head, str) and ds.SHA1.match(head)):
         return ["names no head commit"]
     if run.get("event") != "pull_request":
         return [f"is a {run.get('event')} run"]
-    # devkit_swap's check of a swap's run: this repository's Build and Test,
-    # on a branch of it, completed, on the head branch, of this pull request
-    # when it lists one.
+    # devkit_swap's check of a swap's run, but whether it completed: this
+    # repository's Build and Test, on a branch of it, on the head branch, of
+    # this pull request when it lists one.
     prefix = f"run {run.get('id')} "
-    why = [w[len(prefix):].removesuffix(": wait for it") if w.startswith(prefix) else w
-           for w in ds.check_run(run, repo, head, ds.Pr(pull.number, pull.head_ref, pull.head, pull.head_repo))]
+    why = [w[len(prefix):] if w.startswith(prefix) else w
+           for w in ds.check_run(dict(run, status="completed"), repo, head,
+                                 ds.Pr(pull.number, pull.head_ref, pull.head, pull.head_repo))]
     if not why and merge_of(run, repo, pull.number) is None:
         why.append(f"did not load its workflows from refs/pull/{pull.number}/merge (another pull request's run)")
     return why
@@ -387,9 +395,11 @@ def job_problems(jobs: list) -> list[str]:
 def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
                 now: datetime) -> tuple[Optional[Anchor], list[str], str]:
     """(the anchor or None, why each newer run is not, where the search
-    stopped short of the oldest run listed, if it did: at a run that
-    failed, at one too old, or once MAX_CANDIDATES runs' jobs or MAX_LOGS
-    job logs were read): see the docstring."""
+    stopped short of the oldest run listed, if it did). It stops at a run
+    that has not completed, that failed (a job, or a case before its
+    cancel) or one of whose stopped test jobs' logs cannot be read, at one
+    too old, and before reading the jobs of more than MAX_CANDIDATES runs
+    or more than MAX_LOGS job logs. See the docstring."""
     runs = api.pr_runs(pull.head_ref, now - MAX_AGE - timedelta(days=1))
     earlier = sorted((r for r in runs if isinstance(r, dict) and isinstance(r.get("id"), int) and r["id"] < run_id),
                      key=lambda r: r["id"], reverse=True)
@@ -402,6 +412,13 @@ def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
         why = run_problems(run, repo, pull)
         if not why and not git.is_ancestor(run["head_sha"], pull.head):
             why = ["has a head that is no commit of the pull request (force-pushed since)"]
+        if not why and run.get("status") != "completed":
+            # A newer run of the pull request cancels it (Build and Test's
+            # concurrency group), and it completes once its jobs have
+            # stopped and its summary job ran, which may be after this
+            # judge reads it.
+            return None, rejected, (f"{name} has not completed ({run.get('status')}; a newer run is cancelling it), "
+                                    "so whether it failed is not known yet: no older run's verdict is carried past it")
         if not why:
             if read == MAX_CANDIDATES:
                 return None, rejected, f"{name} and older: no more than {MAX_CANDIDATES} runs' jobs are read"
