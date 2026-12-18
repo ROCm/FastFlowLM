@@ -130,10 +130,11 @@ the other suites keeping their lists (`asr_chat` its panel one,
 `PANEL_ASR_CHAT`: `gemma4-it:e2b`); and a model change whose reach beyond
 its families is code no family owns alone (a new model's pull request that
 also fixes `src/include/minja/minja.hpp`, say) runs the stand-in panel,
-`model`: `gemma4-it:e2b` in `chat`, `api` and `prefix_cache` on both OSes in
-place of the panel and those suites' lists, beside its families and new
-models (in `prefix_cache` the new models only, as with any panel), and no
-other suite's fixed models, `serving`'s included. With the HTTP plumbing
+`model`: `qwen3:0.6b` in `chat`, `api` and `prefix_cache` on both OSes in
+place of the panel and those suites' lists (so the `api` cases gated on it
+run on both), beside its families and new models (in `prefix_cache` the new
+models only, as with any panel), and no other suite's fixed models,
+`serving`'s included. With the HTTP plumbing
 among that code (`changes.py` `HTTP_PANEL`'s four headers) the change keeps
 the `http` panel, or `server` beside other code no family owns, and the
 suites their fixed models; the rest of the server code `serving` tests (the

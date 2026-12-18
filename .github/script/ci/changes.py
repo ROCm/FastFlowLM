@@ -382,7 +382,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              plumbing (HTTP_PANEL's four headers), which keeps "http" alone
              and "server" beside other such code, so the suites keep their
              fixed models for it: the product test jobs run one stand-in
-             model, gemma4-it:e2b (PANELS["model"]), in chat, api and
+             model, qwen3:0.6b (PANELS["model"]), in chat, api and
              prefix_cache, beside the touched families and the new models
              (in prefix_cache the new models only), and no other suite's
              fixed models, serving's included: the rest of the server code
@@ -2335,11 +2335,12 @@ class Decision:
         src/include/minja/minja.hpp, the Jinja engine every chat template
         goes through, which a new model's template may need fixed. The
         product test jobs then run one stand-in model for that code
-        (npu_test plan.py PANELS["model"], gemma4-it:e2b, which has vision,
-        reasoning and tool calling; its audio is the asr suites', which this
-        panel leaves out) in chat, api and prefix_cache, beside the touched
-        families and the new models (in prefix_cache the new models only),
-        and leave the other suites' fixed models out, as families_only does:
+        (npu_test plan.py PANELS["model"], qwen3:0.6b, a 0.6 GB model that
+        reasons with a switch; pictures and tools are the touched families'
+        own models', audio the asr suites', which this panel leaves out) in
+        chat, api and prefix_cache, beside the touched families and the new
+        models (in prefix_cache the new models only), and leave the other
+        suites' fixed models out, as families_only does:
         a model change whose shared code another model would show broken is
         the merge queue's to find, which runs the whole tier before main has
         it. A test or harness file
@@ -4951,7 +4952,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             decision.reasons.append(f"not families_only: {decision.unconfined or 'every dev-kit engine is rebuilt'}")
         if decision.panel() == "model":
             decision.reasons.append("a model change that reaches beyond its families only through code no family "
-                                    "owns: one stand-in model, gemma4-it:e2b, tests that code in chat, api and "
+                                    "owns: one stand-in model, qwen3:0.6b, tests that code in chat, api and "
                                     "prefix_cache beside the touched families and the new models (in prefix_cache "
                                     "the new models only), and no other suite runs its fixed models, serving's "
                                     "included (panel model, npu_test plan.py PANELS); the merge queue runs the "

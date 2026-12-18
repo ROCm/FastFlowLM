@@ -976,7 +976,7 @@ class ModelPanel(unittest.TestCase):
                              capture_output=True, text=True, check=True)
         self.assertIn(f"changes: not families_only: {self.MINJA} belongs to no model family\n", res.stdout)
         self.assertIn("changes: a model change that reaches beyond its families only through code no family owns: "
-                      "one stand-in model, gemma4-it:e2b, tests that code in chat, api and prefix_cache", res.stdout)
+                      "one stand-in model, qwen3:0.6b, tests that code in chat, api and prefix_cache", res.stdout)
         self.assertNotIn("chat suite runs the", res.stdout)
 
     def test_tests_the_harness_and_speech_code_keep_the_server_panel(self):

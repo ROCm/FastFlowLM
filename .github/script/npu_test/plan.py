@@ -269,12 +269,17 @@ SUITE_MODELS = {
 # OS per pull request and on both nightly (the full tier keeps every model;
 # its Windows XRT job runs gemma4-it:e2b's image modules in full, and its
 # core and OS-sensitive cases: suites/api.py NIGHTLY_WINDOWS_FULL_API):
-# Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
-# server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
-# nested thinking switch) touch OS-dependent file and HTTP handling; Linux
-# takes gemma4-it:e2b, whose gated cases are image decoding (test_images, the
-# image-input listing). A Plan with no host_os (the unit tests) or a run that
-# names its models (--models) keeps the full pr list.
+# Windows takes qwen3:0.6b, whose gated pr-tier cases (messages_pr_budget
+# reading the server log; resident_prompt, the /health, /apply-template and
+# /tokenize routes and the qwen3 alias; text_completion_uses_supplied_prefix;
+# the nested thinking switch) touch OS-dependent file and HTTP handling;
+# Linux takes gemma4-it:e2b, whose gated cases are image decoding
+# (test_images, the image-input listing). A pull request that runs the
+# stand-in panel (PANELS["model"], STAND_IN_SUITES) runs qwen3:0.6b on both
+# OSes instead, so its gated cases run on both and gemma4-it:e2b's on
+# neither, but for a touched gemma4e family's own models. A Plan with no
+# host_os (the unit tests) or a run that names its models (--models) keeps
+# the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 # A pull request whose change reaches beyond the families it names (changes.py
@@ -293,13 +298,18 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 # model: the stand-in for a model change (changes.py model_panel: the pull
 # request touches model families, a new model's as a rule, and reaches beyond
 # them only through code no family owns, such as src/include/minja/minja.hpp,
-# the Jinja engine every chat template goes through). gemma4-it:e2b alone
-# stands in for that code: it has vision, reasoning (a switch) and tool
-# calling, so the shared paths such a change edits (the chat template, tool
-# calls, the reasoning split, pictures) meet one model that uses them all.
-# Its audio is the asr suites', which this panel leaves out: speech code, and
-# audio lines in the shared server files (asr_full), keep the server panel
-# (changes.py model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
+# the Jinja engine every chat template goes through). qwen3:0.6b alone
+# stands in for that code: a 0.6 GB model, in every other panel too, with
+# reasoning and its switch, so the chat template and the reasoning split
+# such a change edits meet it, and the api cases gated on it
+# (API_PR_BY_OS: messages_pr_budget, resident_prompt,
+# text_completion_uses_supplied_prefix) run on both OSes. It shows no
+# pictures and is shown no tools (no vlm or tools in the catalog): those
+# paths are the touched families' own models' to test (a vision model's
+# pull request runs its models), and the nightly's. Audio is the asr
+# suites', which this panel leaves out: speech code, and audio lines in the
+# shared server files (asr_full), keep the server panel (changes.py
+# model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
 # headers) keeps its panel too (http alone, server beside other code no
 # family owns), and so the suites their fixed lists, serving's among them,
 # which runs none with this one; the rest of the server code the serving
@@ -318,7 +328,7 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
-    "model": ["gemma4-it:e2b"],
+    "model": ["qwen3:0.6b"],
 }
 # The suites besides chat in which the stand-in panel's model replaces the
 # fixed pr list (API_PR_BY_OS, SUITE_MODELS), on both OSes.

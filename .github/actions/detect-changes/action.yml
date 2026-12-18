@@ -261,7 +261,7 @@ outputs:
       "model" instead of "server" when the change touches model families
       and reaches beyond them through code no family owns alone (a model's
       pull request that also edits the chat template engine, say): one
-      stand-in model, gemma4-it:e2b, runs chat, api and prefix_cache beside
+      stand-in model, qwen3:0.6b, runs chat, api and prefix_cache beside
       the touched families and the new models (in prefix_cache the new
       models only), and no other suite runs its fixed models, serving's
       included. Not when some of that code is the HTTP plumbing (changes.py

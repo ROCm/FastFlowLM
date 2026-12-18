@@ -1949,7 +1949,7 @@ jobs:
   # family; the merge queue runs the whole tier. A model change whose reach
   # beyond its families is code no family owns alone (panel "model": a new
   # model's pull request that also fixes the chat template engine, say)
-  # runs one stand-in model, gemma4-it:e2b, in chat, api and prefix_cache
+  # runs one stand-in model, qwen3:0.6b, in chat, api and prefix_cache
   # instead, beside the touched families and the new models (in
   # prefix_cache the new models only), and no other suite's fixed models
   # (serving, asr, embedding, rerank, decision); with the HTTP plumbing
