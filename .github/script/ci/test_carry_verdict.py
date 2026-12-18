@@ -352,6 +352,43 @@ class Anchor(Case):
         self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) did not pass its summary job (not "
                              "found); run 100 (head ", "did not pass its summary job (cancelled))")
 
+    def test_a_run_cancelled_before_a_job_failed_is_passed_over(self):
+        # As GitHub lists a run a newer push cancelled: the run concluded
+        # cancelled, its test jobs cancelled, and summary, which runs
+        # whatever happens, failed on them.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        cancelled = [dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j for j in jobs("failure")]
+        self.api.jobs_by_run["150"] = cancelled
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        # A failed bench job does not count: summary only warns about it.
+        self.api.jobs_by_run["150"] = cancelled + [{"name": f"{ds.BENCH_JOB_PREFIX}bench", "conclusion": "failure"}]
+        self.assert_carries(100)
+        # Named among the runs passed over when nothing older qualifies.
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) was cancelled before any job failed "
+                             "(its summary job: failure); run 100 (head ")
+
+    def test_a_cancelled_run_in_which_a_job_failed_ends_the_search(self):
+        # The cancel came after a test job had failed (or timed out): what
+        # the run tested failed, so no older run's verdict is carried past
+        # it, cancelled or not.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        head = self.head()[:10]
+        for how in ("failure", "timed_out"):
+            with self.subTest(job=how):
+                self.api.jobs_by_run["150"] = [
+                    dict(j, conclusion=how) if j["name"] == "Test Linux XRT portable"
+                    else dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j
+                    for j in jobs("failure")]
+                self.assert_no_carry(f"run 150 (head {head}) failed its summary job (failure): no older run's")
+        # A run that concluded failure, not cancelled, ends it as before.
+        self.api.runs[-1]["conclusion"] = "failure"
+        self.api.jobs_by_run["150"] = jobs("failure")
+        self.assert_no_carry(f"run 150 (head {head}) failed its summary job (failure): no older run's")
+
     @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
     def test_a_run_that_failed_with_mains_change(self):
         # Main changes a file the pull request does not touch, and breaks
