@@ -183,7 +183,9 @@ as a *swap commit*.
    own GitHub access (the `gh` login, or `GH_TOKEN`; read access is enough), checks the run (this pull
    request's Build and Test at your `HEAD`, completed, every job passed one by one, the only failure
    allowed being the *Dev-kit swap pending* step; a failed bench job does not count unless a model
-   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*; the product test job of every system and runtime it staged files into passed;
+   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*, and a failed `carry-verdict`
+   job (the carried verdict's shadow, which decides nothing) never does; the product test job of
+   every system and runtime it staged files into passed;
    and no commit on main since the run's base touches `FLM_DLL/`, `FLM_Xclbin/`, `../src/lib/` or
    `../src/xclbins/` (documentation under `FLM_DLL/` and `FLM_Xclbin/`, what `changes.py`
    `NON_CODE` calls non-code such as `*.md`, does not count; `devkit_swap.py` keeps a copy pinned equal

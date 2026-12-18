@@ -945,10 +945,15 @@ jobs:
   # and reads this repository's runs (actions: read).
   #
   # A job of its own beside changes, which no job needs: it decides nothing,
-  # so neither the builds nor summary wait for it. It never fails the run:
-  # its steps and the job itself continue on error. Its checkout is
-  # changes' (the run's commit, the whole history, blob:none, no prebuilt
-  # binaries in the work tree).
+  # so neither the builds nor summary wait for it. Its steps continue on
+  # error and time out on their own, together within the job's timeout, so
+  # the job itself fails only outside its steps (Set up job, a lost
+  # runner). Such a failure shows as a failed carry-verdict check, but the
+  # job continues on error, so the run passes, and devkit_swap.py's
+  # check_jobs passes over the job (CARRY_VERDICT_JOB): a dev-kit swap
+  # (fetch, verify, the auto-swap) does not wait for a re-run of it. Its
+  # checkout is changes' (the run's commit, the whole history, blob:none,
+  # no prebuilt binaries in the work tree), which takes seconds in changes.
   #
   # CI_CARRY_VERDICT (repository variable) is the switch: unset or
   # "shadow" reports, "off" skips this job. Values off|shadow, default
@@ -972,6 +977,7 @@ jobs:
       - name: Checkout code
         id: checkout
         continue-on-error: true
+        timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0

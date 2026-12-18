@@ -802,6 +802,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(value(self.step, "if", 8), "steps.checkout.outcome == 'success'")
         self.assertEqual(value(self.step, "continue-on-error", 8), "true")
         self.assertEqual(value(self.step, "timeout-minutes", 8), "5")
+        # A hung step times out on its own, which its continue-on-error
+        # covers, before the job's timeout would fail the job. What fails
+        # the job still (Set up job, a lost runner) blocks no dev-kit swap:
+        # devkit_swap.py's check_jobs passes over it (test_devkit_swap.py).
+        self.assertEqual(value(checkout, "timeout-minutes", 8), "3")
+        self.assertLess(sum(int(value(s, "timeout-minutes", 8)) for s in (checkout, self.step)),
+                        int(value(self.job, "timeout-minutes", 4)))
         # The run's commit as changes checks it out: the whole history,
         # blob:none, no prebuilt binaries in the work tree.
         changes_checkout = step(job(self.wf, "changes"), "Checkout code")
