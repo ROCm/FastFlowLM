@@ -29,6 +29,9 @@ concurrency:
 jobs:
   pressure-lin:
     name: Pressure Linux (${{ matrix.slot }})
+    # the Linux jobs of ffe6a35a2's run (50313253571) go on; this push reruns Windows (a client hang-up line was
+    # taken for a fault there)
+    if: false
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 330
     permissions:
