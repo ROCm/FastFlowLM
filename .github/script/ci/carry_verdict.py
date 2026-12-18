@@ -107,6 +107,7 @@ Standard library only; its tests are test_carry_verdict.py.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -184,8 +185,8 @@ class Api(ds.Api):
         devkit_swap.Api.download_artifact follows an artifact's. SwapError
         when it cannot be had whole: none there (a job no runner took has
         no log, and a log expires with the repository's retention), an API
-        or network error, a redirect elsewhere than https, or more than
-        LOG_LIMIT bytes."""
+        or network error, a redirect elsewhere than https, a download that
+        broke off, or more than LOG_LIMIT bytes."""
         opener = urllib.request.build_opener(ds._NoRedirect)
 
         def attempt() -> bytes:
@@ -200,20 +201,34 @@ class Api(ds.Api):
                 raise ds.SwapError(f"GitHub API {path}: a redirect elsewhere than https")
             data = bytearray()
             req = urllib.request.Request(location, headers={"User-Agent": "carry-verdict"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                while True:
-                    chunk = resp.read(ds.CHUNK)
-                    if not chunk:
-                        return bytes(data)
-                    data += chunk
-                    if len(data) > LOG_LIMIT:
-                        raise ds.SwapError(f"GitHub API {path}: larger than {LOG_LIMIT >> 20} MB")
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    while True:
+                        chunk = resp.read(ds.CHUNK)
+                        if not chunk:
+                            break
+                        data += chunk
+                        if len(data) > LOG_LIMIT:
+                            raise ds.SwapError(f"GitHub API {path}: larger than {LOG_LIMIT >> 20} MB")
+                    # http.client's read ends quietly where the storage
+                    # closed the connection short of its Content-Length, and
+                    # the response keeps the bytes still to come (length): a
+                    # FAIL line among them would go unseen.
+                    if getattr(resp, "length", None):
+                        raise ConnectionError(f"the download broke off after {len(data)} of "
+                                              f"{len(data) + resp.length} bytes")
+            except http.client.HTTPException as exc:
+                # A chunked download that broke off (IncompleteRead), or
+                # another protocol error: tried again, as a dropped
+                # connection is.
+                raise ConnectionError(f"the download broke off ({exc!r})") from None
+            return bytes(data)
         try:
             # Each try asks for the redirect again: its address expires.
             data = ds._retrying(f"GitHub API {path}", attempt)
         except urllib.error.HTTPError as exc:
             raise ds.SwapError(f"GitHub API {path}: HTTP {exc.code}") from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             raise ds.SwapError(f"GitHub API {path}: {exc}") from None
         return data.decode("utf-8-sig", errors="replace")
 

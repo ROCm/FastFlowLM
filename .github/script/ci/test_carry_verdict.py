@@ -15,6 +15,7 @@ test_merge_queue.py's evaluator."""
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -791,7 +792,8 @@ class JobLog(unittest.TestCase):
 
     def storage(self, *answers):
         """urlopen as the storage: each call answers with the next of
-        answers, bytes or an exception to raise; the requests in .asked."""
+        answers, bytes, an exception to raise or a response (sent); the
+        requests in .asked."""
         answers = list(answers)
 
         def urlopen(req, timeout):
@@ -799,9 +801,20 @@ class JobLog(unittest.TestCase):
             answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
-            return io.BytesIO(answer)
+            return io.BytesIO(answer) if isinstance(answer, bytes) else answer
         urlopen.asked = []
         return mock.patch.object(cv.urllib.request, "urlopen", urlopen), urlopen
+
+    @staticmethod
+    def sent(raw: bytes) -> http.client.HTTPResponse:
+        """The storage's response as http.client reads it from a connection
+        that closes after raw (its status line, headers and body)."""
+        class Connection:
+            def makefile(self, mode):
+                return io.BytesIO(raw)
+        resp = http.client.HTTPResponse(Connection())
+        resp.begin()
+        return resp
 
     def test_the_redirect_is_followed_without_the_token(self):
         api, seen = self.serve([302])
@@ -822,6 +835,31 @@ class JobLog(unittest.TestCase):
             self.assertEqual(api.job_log(1501), logged(CASE_PASS))
         self.assertEqual(len(seen), 2)
         self.assertEqual(len(urlopen.asked), 2)
+
+    def test_a_download_that_broke_off_is_no_log(self):
+        # The storage closed the connection short of the Content-Length it
+        # sent (http.client's read then ends quietly) or within a chunk
+        # (IncompleteRead): part of the log, whose FAIL may be in the rest.
+        # Tried again, the redirect asked for again, then a SwapError.
+        text = logged(CASE_PASS, CASE_FAIL).encode()
+        whole = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(text), text)
+        short = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(text), text[:50])
+        chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s" % (len(text), text[:50])
+        api, seen = self.serve([302, 302])
+        patch, _ = self.storage(self.sent(short), self.sent(whole))
+        with patch, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(api.job_log(1501), text.decode())
+        self.assertEqual(len(seen), 2)
+        path = "GitHub API actions/jobs/7/logs: "
+        for raw, want in ((short, f"the download broke off after 50 of {len(text)} bytes"),
+                          (chunked, "the download broke off (IncompleteRead(")):
+            with self.subTest(want=want):
+                api, seen = self.serve([302] * 4)
+                patch, _ = self.storage(*(self.sent(raw) for _ in range(4)))
+                with patch, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ds.SwapError) as raised:
+                    api.job_log(7)
+                self.assertTrue(str(raised.exception).startswith(path + want), raised.exception)
+                self.assertEqual(len(seen), 4)
 
     def test_what_cannot_be_read(self):
         # An API error, no log in the storage (a job no runner took: the
