@@ -31,7 +31,7 @@ UBUNTU_IMAGE=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29
 # version there, so the image build fails at this pin once it is superseded:
 # bump it to the version apt-cache policy shows. PYTHON312 pins python3.12 and
 # -venv.
-PYTHON312_VERSION=3.12.3-1ubuntu0.17
+PYTHON312_VERSION=3.12.3-1ubuntu0.19
 
 # The pip ironenv installs everything with.
 PIP_VERSION=26.3.1
