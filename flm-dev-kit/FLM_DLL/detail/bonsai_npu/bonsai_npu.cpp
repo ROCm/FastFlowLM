@@ -9,7 +9,10 @@
 ///        array's layout; BONSAI_PREFILL=host runs it on the host (bonsai_host.hpp). BONSAI_HOST=1 runs
 ///        everything on the host (the reference path; no xclbin is loaded).
 #include <omp.h>
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include "bonsai_npu_detail.hpp"
 #include "npu_utils/runtime_wait.hpp"
@@ -19,18 +22,24 @@ static bool bonsai_env_flag(const char* name, bool fallback) {
     return v ? std::atoi(v) != 0 : fallback;
 }
 
-static int bonsai_env_threads(const char* name) {
+/// @return the positive whole number in @p name, else 0 (unset, empty, 0, negative or not a number);
+///         list_ok: a list like OMP_NUM_THREADS=16,8 gives its first entry
+static int bonsai_env_threads(const char* name, bool list_ok) {
     const char* v = std::getenv(name);
     if (!v || !*v) return 0;
-    const int n = std::atoi(v);
-    return n > 0 ? n : 0;
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    const bool whole = *end == '\0' || (list_ok && *end == ',');
+    if (end == v || !whole || errno == ERANGE || n <= 0 || n > INT_MAX) return 0;
+    return (int)n;
 }
 
 static int bonsai_pick_host_threads() {
-    const int forced = bonsai_env_threads("BONSAI_HOST_THREADS");
-    if (forced > 0) return forced;
     const int omp_max = omp_get_max_threads();
-    if (bonsai_env_threads("OMP_NUM_THREADS") > 0) return omp_max;
+    const int forced = bonsai_env_threads("BONSAI_HOST_THREADS", false);
+    if (forced > 0) return std::min(forced, omp_max);
+    if (bonsai_env_threads("OMP_NUM_THREADS", true) > 0) return omp_max;
     const int half = omp_max / 2;
     return half > 1 ? half : 1;
 }
