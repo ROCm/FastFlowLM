@@ -10,6 +10,7 @@ function(adaptive_test name source)
 endfunction()
 
 adaptive_test(package package.cpp)
+adaptive_test(prompt text_prompt.cpp)
 adaptive_test(admission admission.cpp)
 adaptive_test(placement placement.cpp)
 adaptive_test(ir routed_ir.cpp)
