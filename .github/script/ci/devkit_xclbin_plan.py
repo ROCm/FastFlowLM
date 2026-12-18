@@ -15,7 +15,14 @@ count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
               "artifact_name" (xclbins-<unit, / as _>[_<MODEL_TYPE>])}, ...],
    "shards": [[<unit entry>, ...], ...],
    "touched_models": [<kernel_assignment.json models using a built artifact>],
-   "bench_models": [<the models worth benching: see below>]}
+   "bench_models": [<the models worth benching: see below>],
+   "skipped": [<unit entries left out: not ported to upstream mlir-aie>]}
+
+Ported builds: flm-dev-kit/FLM_Xclbin/upstream_ported.json lists the
+artifacts known to build with upstream mlir-aie. In every mode, a planned
+build it does not list is moved to "skipped" (not built, so not a failure).
+Without the file nothing is skipped. Porting a unit means adding its
+artifacts to that file.
 
 bench_models: in mode changed, the models
 using a build selected because its source (or its build_units.json entry)
@@ -46,6 +53,8 @@ build_units.json ("make bitstream [MODEL_TYPE=...]" in that unit).
             - rtp_addresses.lock.txt: the artifacts whose stanzas were
               added, changed or removed (every artifact the lock names when
               the base's lock is unknown), so the RTP check runs on them
+            - upstream_ported.json: the artifacts added to it, exactly
+              (a newly ported build gets built); nothing for one removed
             - build_units.json: the units whose entry was added or changed:
               the MODEL_TYPEs added to a unit, or when none was (a new unit
               without MODEL_TYPEs, one removed), as for a changed unit
@@ -103,6 +112,7 @@ from devkit_rtp_lock import LOCK_REL as RTP_LOCK, changed_artifacts  # noqa: E40
 XCLBIN = "flm-dev-kit/FLM_Xclbin"
 BUILD_UNITS = f"{XCLBIN}/build_units.json"
 ASSIGNMENT = f"{XCLBIN}/kernel_assignment.json"
+PORTED = f"{XCLBIN}/upstream_ported.json"
 PINS = "docker/aie-build.pdi.sha256"
 MODES = ("changed", "assigned", "all")
 
@@ -146,6 +156,18 @@ def load_assignment(text: Optional[str]) -> dict[str, dict]:
         return models if isinstance(models, dict) else {}
     except (ValueError, KeyError, TypeError):
         return {}
+
+
+def load_ported(text: Optional[str]) -> Optional[set[str]]:
+    """Artifacts upstream_ported.json lists; None when there is no file.
+    Raises ValueError when the file is not {"artifacts": [<name>, ...]}."""
+    if text is None:
+        return None
+    data = json.loads(text)
+    names = data.get("artifacts") if isinstance(data, dict) else None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise ValueError(f'{PORTED} must be {{"artifacts": [<artifact name>, ...]}}')
+    return set(names)
 
 
 def used_artifacts(assignment: dict[str, dict]) -> set[str]:
@@ -257,7 +279,8 @@ class Plan:
 
 def changed_plan(plan: Plan, files: list[str], base_units: dict[str, list],
                  base_assignment: Optional[dict], canary: list,
-                 base_lock: Optional[str] = None, head_lock: Optional[str] = None) -> None:
+                 base_lock: Optional[str] = None, head_lock: Optional[str] = None,
+                 base_ported: Optional[set] = None, ported: Optional[set] = None) -> None:
     # Units removed or renamed: their old paths select nothing (a walk-up
     # from them finds no Makefile at head).
     gone = set(base_units) - set(plan.units)
@@ -285,6 +308,12 @@ def changed_plan(plan: Plan, files: list[str], base_units: dict[str, list],
             changed = changed_artifacts(base_lock, head_lock)
             plan.reasons.append(f"{path}: RTP stanzas changed: {', '.join(changed) or 'none'}")
             for a in changed:
+                if not plan.add_artifact(a):
+                    plan.reasons.append(f"warning: {path} names {a}, which no build unit produces")
+        elif path == PORTED:
+            added = sorted((ported or set()) - (base_ported or set()))
+            plan.reasons.append(f"{path}: artifacts added: {', '.join(added) or 'none'}")
+            for a in added:
                 if not plan.add_artifact(a):
                     plan.reasons.append(f"warning: {path} names {a}, which no build unit produces")
         elif path == BUILD_UNITS:
@@ -349,6 +378,7 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
               files: Optional[list[str]] = None, base_units: Optional[dict] = None,
               base_assignment: Optional[dict] = None, canary: Optional[list] = None,
               base_lock: Optional[str] = None, head_lock: Optional[str] = None,
+              base_ported: Optional[set] = None, ported: Optional[set] = None,
               max_shards: int = 4, per_shard: int = 0, fallback_shards: int = 16) -> dict:
     plan = Plan(units, assignment)
     if mode == "changed" and files is None:
@@ -359,18 +389,39 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
     if mode == "changed":
         changed_plan(plan, files, base_units or {}, base_assignment,
                      canary if canary is not None else load_canary(None, units),
-                     base_lock, head_lock)
+                     base_lock, head_lock, base_ported, ported)
     else:
         plan.add_all(only_used=(mode == "assigned"))
-    builds = plan.builds()
+    builds, skipped = split_ported(plan, ported)
     touched = touched_models(assignment, builds)
     if mode == "changed":
         bench = sorted(m for m, e in assignment.items()
-                       if m in plan.assign_models or plan.source & set((e.get("kernels") or {}).values()))
+                       if m in plan.assign_models
+                       or plan.source & built_names(builds) & set((e.get("kernels") or {}).values()))
     else:
         bench = touched
     return {"mode": mode, "units": builds, "shards": shard(builds, max_shards, per_shard),
-            "touched_models": touched, "bench_models": bench, "reasons": plan.reasons}
+            "touched_models": touched, "bench_models": bench, "skipped": skipped, "reasons": plan.reasons}
+
+
+def built_names(builds: list[dict]) -> set[str]:
+    return {b["artifact_name"] for b in builds}
+
+
+def split_ported(plan: Plan, ported: Optional[set]) -> tuple[list[dict], list[dict]]:
+    """(builds to make, builds skipped as not ported); no list skips nothing."""
+    builds = plan.builds()
+    if ported is None:
+        return builds, []
+    skipped = [b for b in builds if b["artifact_name"] not in ported]
+    if skipped:
+        plan.reasons.append(f"{len(skipped)} builds not ported to upstream mlir-aie: skipped ({PORTED})")
+    known = {b["artifact_name"] for u, mts in plan.units.items() for b in builds_of(u, mts)}
+    unknown = sorted(ported - known)
+    if unknown:
+        plan.reasons.append(f"warning: {PORTED} names {len(unknown)} artifacts no build unit produces: "
+                            f"{', '.join(unknown)}")
+    return [b for b in builds if b["artifact_name"] in ported], skipped
 
 
 def read(repo: Path, path: str) -> Optional[str]:
@@ -411,6 +462,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     units = load_units(head_text(BUILD_UNITS))
     assignment = load_assignment(head_text(ASSIGNMENT))
+    try:
+        ported = load_ported(head_text(PORTED))
+        base_ported = load_ported(git.show(git.base, PORTED)) if git else None
+    except ValueError as err:
+        print(f"devkit_xclbin_plan: error: {PORTED}: {err}", file=sys.stderr)
+        return 1
     if not units:
         print(f"devkit_xclbin_plan: error: {BUILD_UNITS} has no units", file=sys.stderr)
         return 1
@@ -435,13 +492,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     result = make_plan(args.mode, units, assignment, files=files, base_units=base_units,
                        base_assignment=base_assignment, canary=canary,
                        base_lock=base_lock, head_lock=head_lock,
+                       base_ported=base_ported, ported=ported,
                        max_shards=args.shards, per_shard=args.per_shard,
                        fallback_shards=args.fallback_shards)
     for reason in result.pop("reasons"):
         print(f"devkit_xclbin_plan: {reason}", file=sys.stderr)
     print(f"devkit_xclbin_plan: mode {result['mode']}: {len(result['units'])} builds in "
           f"{len(result['shards'])} shards, {len(result['touched_models'])} models served, "
-          f"{len(result['bench_models'])} to bench", file=sys.stderr)
+          f"{len(result['bench_models'])} to bench, {len(result['skipped'])} skipped (not ported)",
+          file=sys.stderr)
     text = json.dumps(result, separators=(",", ":"))
     print(text)
     if args.github_output:

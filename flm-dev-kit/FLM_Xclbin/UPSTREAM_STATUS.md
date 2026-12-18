@@ -37,6 +37,11 @@ Two words used throughout:
 
 ## 2. What is still unported
 
+`upstream_ported.json` (in this folder) lists, by artifact name, every build
+known to build with upstream mlir-aie. The `devkit-xclbins` CI builds only
+those and lists the rest as skipped, so an unported unit is not a CI failure.
+Porting a unit includes adding its artifacts to that file: CI then builds them.
+
 **112 units are not ported.** They split like this:
 
 | Category | Units |

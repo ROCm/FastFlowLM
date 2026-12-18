@@ -398,7 +398,9 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc` → `.x
    needs 256 more stack bytes than the core tile physically has. `toolchain.lock` has the arithmetic.
 8. **The migration is not finished.** `FLM_Xclbin/UPSTREAM_STATUS.md` says which units are ported and
    which are not, and lists the open defects. `FLM_Xclbin/UPSTREAM_PORT.md` is the how-to for moving
-   one of the rest. Do not assume an unported unit builds.
+   one of the rest. Do not assume an unported unit builds. `FLM_Xclbin/upstream_ported.json` lists the
+   ported builds by artifact name; `devkit-xclbins` builds only those and reports the rest as skipped.
+   Add a unit's artifacts there when you port it.
 9. **RTP addresses move silently.** An engine writes run-time parameters to addresses compiled into
    it; nothing checks the kernel's buffer is still there. Upstream removed
    `--alloc-scheme=basic-sequential`, and raising a core's `stack_size` slides every unpinned buffer

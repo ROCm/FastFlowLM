@@ -263,6 +263,61 @@ class Canary(unittest.TestCase):
             self.assertTrue(mt is None or mt in units[unit])
 
 
+class Ported(unittest.TestCase):
+    """upstream_ported.json: builds it does not list are skipped, not built."""
+    PORTED = {"xclbins-Dequant", "xclbins-Fam_decoding_A", "xclbins-MM_host_GENERIC"}
+
+    def test_no_list_skips_nothing(self):
+        r = plan("all")
+        self.assertEqual(r["skipped"], [])
+        self.assertEqual(len(r["units"]), 8)
+
+    def test_all_builds_only_ported(self):
+        r = plan("all", ported=self.PORTED)
+        self.assertEqual(builds(r), [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
+        self.assertEqual(len(r["skipped"]), 5)
+        self.assertIn({"unit": "Fam/prefill", "model_type": None, "artifact_name": "xclbins-Fam_prefill"},
+                      r["skipped"])
+        # m:3b uses only skipped builds: nothing of it was built.
+        self.assertEqual(r["touched_models"], ["m:1b"])
+        self.assertEqual(sum(len(s) for s in r["shards"]), 3)
+
+    def test_assigned_and_changed_skip_too(self):
+        self.assertEqual(builds(plan("assigned", ported=self.PORTED)),
+                         [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
+        r = plan("changed", [f"{X}/Fam/prefill/kernel.cc", f"{X}/Dequant/k.cc"], ported=self.PORTED)
+        self.assertEqual(builds(r), [("Dequant", None)])
+        self.assertEqual([b["artifact_name"] for b in r["skipped"]], ["xclbins-Fam_prefill"])
+        self.assertEqual(r["bench_models"], ["m:1b"])
+
+    def test_newly_ported_builds_are_built(self):
+        head = self.PORTED | {"xclbins-Fam_prefill"}
+        r = plan("changed", [xp.PORTED], base_ported=self.PORTED, ported=head)
+        self.assertEqual(builds(r), [("Fam/prefill", None)])
+        # Removing one builds nothing.
+        r = plan("changed", [xp.PORTED], base_ported=head, ported=self.PORTED)
+        self.assertEqual(builds(r), [])
+
+    def test_unknown_names_warn(self):
+        r = plan("all", ported=self.PORTED | {"xclbins-Nope"})
+        self.assertTrue(any("xclbins-Nope" in reason for reason in r["reasons"]))
+
+    def test_load_ported(self):
+        self.assertIsNone(xp.load_ported(None))
+        self.assertEqual(xp.load_ported('{"artifacts": ["a", "b"]}'), {"a", "b"})
+        for bad in ('[]', '{"artifacts": "a"}', '{"artifacts": [1]}', '{}', 'not json'):
+            with self.assertRaises(ValueError):
+                xp.load_ported(bad)
+
+    def test_real_list_names_real_builds(self):
+        text = xp.read(xp.REPO_ROOT, xp.PORTED)
+        if text is None:
+            self.skipTest("no upstream_ported.json")
+        units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
+        known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
+        self.assertEqual(sorted(xp.load_ported(text) - known), [])
+
+
 class Cli(unittest.TestCase):
     """End to end in a scratch repository: base...head, GITHUB_OUTPUT."""
 

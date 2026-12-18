@@ -94,4 +94,13 @@ runs:
                 for b in shard:
                     print(f"| {i} | `{b['unit']}` | {b['model_type'] or '—'} |")
             print(f"\nModels using them: {len(plan['touched_models'])}; to bench: {len(plan['bench_models'])}")
+        skipped = plan.get("skipped") or []
+        if skipped:
+            print(f"\n{len(skipped)} builds skipped: not ported to upstream mlir-aie yet "
+                  "(not in `flm-dev-kit/FLM_Xclbin/upstream_ported.json`).\n")
+            print("<details><summary>Skipped builds</summary>\n")
+            print("| Unit | MODEL_TYPE |\n|---|---|")
+            for b in skipped:
+                print(f"| `{b['unit']}` | {b['model_type'] or '—'} |")
+            print("\n</details>")
         PY
