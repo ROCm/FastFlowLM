@@ -110,7 +110,13 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # pushes it. The changes job verifies a swap commit at the head
 # (devkit_swap.py verify: its parent is the tested commit, it holds only the
 # manifests' files, byte for byte, and that run passed); a verified one
-# builds and tests nothing again and runs devkit-static only. A new model
+# builds and tests nothing again and runs devkit-static only. So does a
+# later head that carries the newest swap commit's verdict (verify --carry,
+# swap-carried): that swap commit still verifies as it would as the head,
+# the head is that commit or git's clean merge of main into it but for
+# files no job here uses (docs, the CI unit tests), and the pull request
+# changes neither the swap CI nor changes.py. The auto-swap merges only a
+# head that is the swap commit itself. A new model
 # gets through the same way: its engine and kernels are staged before they
 # exist in src/ (devkit_check.py reports them as pending on a pull request,
 # an error anywhere else). devkit_swap.py check fails, on every pull
@@ -159,6 +165,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # push to main or a nightly keeps its Linux portable tarballs 14 days for
 # that.
 #
+# Carried verdict, in shadow: the changes job says whether a pull request's
+# run could carry the verdict of an earlier run of it that tested the same
+# content, but for files no job here uses and main's own changes (changes'
+# "Carried verdict (shadow)", which documents the rule and its switch,
+# CI_CARRY_VERDICT). It only reports: every run builds and tests as before.
+#
 # Merge queue: once the main ruleset requires a merge queue, each queue entry
 # gets a merge_group run on its gh-readonly-queue/main/pr-<n>-<sha> ref, the
 # exact tree main will have: main plus the entries ahead of it plus the pull
@@ -186,8 +198,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # for size (the standby STX Halo, for a gpt-oss or step3.5 model larger
 # than the shared runners hold), which the push still runs ("Pick HIPEP
 # machines", --queue-tested). The builds still run and keep their packages
-# for reuse. A push that did not come through the queue (a bypass) runs
-# them all as before and says so in a warning ci_alert.py can read.
+# for reuse, and summary names that merge_group run ("Queue-tested push").
+# A push that did not come through the queue (a bypass) runs them all as
+# before and says so in a warning ci_alert.py can read.
 # CI_PUSH_RETEST (repository variable; unset is false) set to "true"
 # re-tests a queue-tested push as well, the rollback.
 # This was CI_MQ_LIVE's until 2026-12-17: of the 50 pushes to main from the
@@ -196,7 +209,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # on all 50.
 #
 # CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
-# coverage to the queue once it is required and its exit criteria hold:
+# coverage to the queue once it is required and its exit criteria hold
+# (the comment above switches: in .github/ci/manifest.yml says where they
+# are and when to roll it back):
 #   pull request  the pr tier runs the variant cases on the primary
 #                 variant's jobs only (npu_test/harness.py). Job selection
 #                 does not change: Windows XRT and HRX still run every suite
@@ -207,13 +222,13 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
 #                 cases; the queue runs their variant cases.
 #   merge_group   unchanged: every variant, as above.
-#   push to main  a bypass push runs its NPU test jobs with the pr tier
-#                 narrowed as a pull request's (the env is true on every
-#                 event but merge_group); a queue-tested push runs none
-#                 but Test Windows HIPEP on a kind the queue left out,
-#                 whatever the value (above).
-#   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
-#                 and a release.
+#   push to main  unchanged: a bypass push runs the variant cases on every
+#                 variant, as the queue would have (the env below is true on
+#                 a pull request only); a queue-tested push runs no NPU
+#                 test job but Test Windows HIPEP on a kind the queue left
+#                 out, whatever the value (above).
+#   anything else unchanged: the nightly, the weekly run, a dispatch (a
+#                 pr-tier one too), a tag and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
 # merge_group run's Linux and Windows NPU test jobs ask for, beside npu,
 # instead of sweep: ci-mq once the runners reserved for the queue carry it
@@ -316,12 +331,15 @@ concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
-# Whether the merge queue is live (repository variable; unset is false). Until
-# it is, the pr tier runs the variant cases on every NPU job; after, on the
-# primary variant's only (npu_test/harness.py). A merge queue entry's run
-# (merge_group) is where the rest run, so there it is always false: every
-# job runs the variant cases. An environment variable, so the npu-test
-# action, which cannot read vars, sees it. The summary job's
+# Whether the merge queue is live (repository variable; unset is false), on
+# a pull request only. Until it is, the pr tier runs the variant cases on
+# every NPU job; after, a pull request runs them on the primary variant's
+# only (npu_test/harness.py), and its merge queue entry's run (merge_group)
+# runs the rest. Every other event gets false whatever the variable says:
+# the queue's run tests every variant, and so do a push to main the queue
+# did not test (a bypass: no merge_group run tested its tree on every
+# variant) and a dispatch, a pr-tier one too. An environment variable, so
+# the npu-test action, which cannot read vars, sees it. The summary job's
 # merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
 # only where it is true.
 #
@@ -333,14 +351,15 @@ concurrency:
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
 env:
-  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name == 'pull_request' }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
   changes:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
-    # the Build and Test run a swap commit names (release.yml grants it).
+    # the Build and Test run a swap commit names, and carry_verdict.py the
+    # pull request's earlier runs (release.yml grants it).
     permissions:
       contents: read
       actions: read
@@ -404,8 +423,12 @@ jobs:
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
       # Which models it benches (JSON list; changes.py devkit_bench_models).
       devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}
-      # "true": the head is a verified dev-kit swap commit; nothing builds.
+      # "true": the head is a verified dev-kit swap commit, or carries the
+      # verdict of one; nothing builds.
       swap-verified: ${{ steps.detect.outputs.swap-verified }}
+      # The swap commit whose verdict the head carries (devkit_swap.py verify
+      # --carry); empty when the head is the swap commit or nothing carries.
+      swap-carried: ${{ steps.detect.outputs.swap-carried }}
       # "true" on a dev-kit full refresh dispatch (see the top).
       devkit-full-refresh: ${{ steps.refresh.outputs.full-refresh }}
       # The main commit the dev-kit binaries were built on, for the staging
@@ -432,8 +455,15 @@ jobs:
       reuse-sha: ${{ steps.reuse.outputs.sha }}
       # "true" on a push to main that is the head of a merge queue entry's
       # run whose summary job concluded success (see "Merge queue
-      # provenance"); empty otherwise.
+      # provenance"); empty otherwise. mq-run: that run's id, which
+      # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
+      mq-run: ${{ steps.provenance.outputs.run }}
+      # The carried verdict in shadow (see "Carried verdict (shadow)"):
+      # carry, no-carry, n/a or error, and the earlier run whose verdict
+      # would carry. No job reads them.
+      carry-verdict: ${{ steps.carry.outputs.verdict }}
+      carry-run: ${{ steps.carry.outputs.run }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -454,11 +484,65 @@ jobs:
             !/src/lib/
             !/src/xclbins/
 
+      # What the NPU test jobs run besides the package: the npu_test harness,
+      # the npu-test and install-package actions, the API tests and the
+      # decision suite's clip. The Linux test jobs check out this list
+      # (&checkout-tests); the Windows ones download what this step collects,
+      # the test-scripts artifact (see "Windows tests"). A cone-mode
+      # checkout, as the Linux jobs' is, also holds the files directly inside
+      # each directory above a listed one (the root's, .github's, src's with
+      # src/model_list.json, src/test's), so they are collected too and both
+      # get the same files. git checkout-index writes the tracked files as a
+      # checkout does.
+      - name: Collect test scripts
+        env:
+          DIRS: &test-scripts |
+            .github/actions
+            .github/script
+            src/test/openai_api_test
+            src/test/openai_usage
+            src/test/d3_video/fixtures
+        run: |
+          specs=()
+          while IFS= read -r dir; do
+            [ -n "${dir}" ] || continue
+            specs+=("${dir}/")
+            parent="${dir}"
+            while [ "${parent}" != . ]; do
+              parent=$(dirname "${parent}")
+              if [ "${parent}" = . ]; then specs+=(':(glob)*'); else specs+=(":(glob)${parent}/*"); fi
+            done
+          done <<< "${DIRS}"
+          out="${RUNNER_TEMP}/test-scripts"
+          git ls-files -z -- "${specs[@]}" | git checkout-index -z --stdin --prefix="${out}/"
+          echo "Collected $(find "${out}" -type f | wc -l) files into ${out}"
+
+      # Kept as long as the Windows packages (the repository's default), so a
+      # late "Re-run failed jobs" still finds it; a re-run of this job
+      # replaces it. include-hidden-files: .github is hidden. A failed upload
+      # fails this job before anything else runs, so "Re-run failed jobs"
+      # runs it again. Its name matches no download's pattern: summary takes
+      # every npu-test-* artifact as a test report (merge_reports.py reads
+      # each results.json in them).
+      - name: Upload test scripts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-scripts
+          path: ${{ runner.temp }}/test-scripts/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
       # A swap commit (devkit_swap.py fetch) at the head of a pull request:
       # its parent's Build and Test run built and NPU-tested exactly these
-      # binaries, so verified, nothing is built or tested again. Prints why
-      # not otherwise; never fails the job (a crash leaves the output empty,
-      # which is not verified).
+      # binaries, so verified, nothing is built or tested again. --carry: a
+      # later head carries the newest swap commit's verdict (swap-carried)
+      # when that commit still verifies as it would as the head (against the
+      # base) and the head is that commit or git's clean merge of main into
+      # it but for files no job here uses (docs, CI unit tests), so a merge
+      # of main or a docs fix does not rebuild and re-test everything. Prints
+      # why not otherwise; never fails the job (a crash leaves the output
+      # empty, which is not verified).
       - name: Verify a dev-kit swap commit
         id: swap
         if: github.event_name == 'pull_request'
@@ -472,7 +556,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: >-
           python3 .github/script/ci/devkit_swap.py verify --head "${HEAD_SHA}" --base "${BASE_SHA}"
-          --pr "${PR_NUMBER}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" --github-output
+          --pr "${PR_NUMBER}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" --carry --github-output
 
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
@@ -483,6 +567,7 @@ jobs:
         with:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
+          swap-carried: ${{ steps.swap.outputs.swap-carried }}
 
       # The manifest selector in shadow (.github/ci/manifest.yml, read by
       # ci_select.py): the same outputs from the manifest's path rules, for
@@ -499,10 +584,67 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
+          SWAP_CARRIED: ${{ steps.swap.outputs.swap-carried }}
           EVENT: ${{ github.event_name }}
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
-          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}"
+          --compare --report "${GITHUB_STEP_SUMMARY}" || true
+
+      # The carried verdict in shadow (.github/script/ci/carry_verdict.py,
+      # whose docstring has the rules): whether this pull request's run
+      # could carry the verdict of an earlier run of it that tested the same
+      # content. The anchor is the newest earlier pull_request run of the
+      # pull request (a branch of this repository, its head a commit of the
+      # pull request, at most 7 days old) whose summary passed and whose NPU
+      # test jobs ran (a draft's did not); there is none when a newer such
+      # run's summary failed, as no verdict is carried past a failure (a
+      # cancelled run is passed over). The delta is every file this run's
+      # merge commit holds otherwise than the anchor's did, but for main's
+      # changes alone (as git's merge of main writes them); it would
+      # carry when every file of it is one no job here uses (documentation,
+      # the CI unit tests), and never one that changes a verdict
+      # (known_failures.json, merge_reports.py). It only reports: a line in
+      # this log, the step summary and the outputs carry-verdict and
+      # carry-run, which no job reads; every job runs as it would anyway.
+      # Another event and a fork's pull request are n/a. It runs main's
+      # copy of the CI scripts (git archive origin/main), so a pull request
+      # that changes them does not judge itself; it reads this repository's
+      # runs (actions: read) and never fails the job.
+      #
+      # CI_CARRY_VERDICT (repository variable) is the switch: unset or
+      # "shadow" reports, "off" skips this step. Values off|shadow, default
+      # shadow, legacy off. It merges in shadow and is observed until
+      # 2026-12-31; by 2027-01-14 the step and the variable are deleted,
+      # unless a reviewed pull request gives them new dates. The "on" mode,
+      # in which a run that would carry skips the builds and tests it need
+      # not run again, is a later change, made on the shadow data.
+      - name: Carried verdict (shadow)
+        id: carry
+        if: vars.CI_CARRY_VERDICT != 'off'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ vars.CI_CARRY_VERDICT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          judge="${RUNNER_TEMP}/carry-verdict"
+          mkdir -p "${judge}"
+          if ! git archive origin/main .github/script/ci | tar -x -C "${judge}" \
+              || [ ! -f "${judge}/.github/script/ci/carry_verdict.py" ]; then
+            echo "carried verdict: main has no .github/script/ci/carry_verdict.py to judge with: nothing reported"
+            exit 0
+          fi
+          python3 -I "${judge}/.github/script/ci/carry_verdict.py" --event "${EVENT}" --mode "${MODE}" \
+            --repo-root "${GITHUB_WORKSPACE}" --repository "${GITHUB_REPOSITORY}" --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}" --merge "${GITHUB_SHA}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" \
+            --run-id "${GITHUB_RUN_ID}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --summary "${GITHUB_STEP_SUMMARY}" --github-output
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -605,9 +747,10 @@ jobs:
       # success. Not the whole run's conclusion (a job summary does not
       # judge can fail while the entry merges), not a run with the same
       # tree, and not any conclusion (main moves to the commit the queue
-      # tested). Then tested is "true", and the NPU test jobs skip the push
-      # unless CI_PUSH_RETEST is "true" (see "Merge queue" at the top): the
-      # entry's run tested this exact tree. A push the queue requires but did not
+      # tested). Then tested is "true" and run is that run's id, and the NPU
+      # test jobs skip the push unless CI_PUSH_RETEST is "true" (see "Merge
+      # queue" at the top): the entry's run tested this exact tree, and
+      # summary names it. A push the queue requires but did not
       # test (a bypass, or a main that does not move to the tested commit)
       # warns with the words "merge queue bypass", for ci_alert.py, and
       # tests as before; so does any answer the API does not give. Main's
@@ -640,6 +783,7 @@ jobs:
               fi
               if [ -n "${ok}" ]; then
                 echo "tested=true" >> "$GITHUB_OUTPUT"
+                echo "run=${id}" >> "$GITHUB_OUTPUT"
                 echo "merge_group run ${id} on ${GITHUB_SHA}: its summary passed, the merge queue tested this push"
                 exit 0
               fi
@@ -1746,12 +1890,9 @@ jobs:
           # Self-hosted runners outlive the job: leave no token in .git/config
           # for the pull request's code to find. Nothing here fetches again.
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions
-            .github/script
-            src/test/openai_api_test
-            src/test/openai_usage
-            src/test/d3_video/fixtures
+          # The list changes' "Collect test scripts" collects for the Windows
+          # test jobs, in cone mode (the default), as that step assumes.
+          sparse-checkout: *test-scripts
           filter: blob:none
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
@@ -2149,6 +2290,18 @@ jobs:
           mode: ${{ steps.package.outputs.mode }}
 
   # ── Windows tests ────────────────────────────────────────────────────────
+  # The test scripts come from the test-scripts artifact (changes'
+  # "Collect test scripts": the files the Linux jobs check out), not from a
+  # checkout, which took these runners 17-70 s a job (actions/checkout's git
+  # submodule passes, slower where an old full checkout left submodules)
+  # against a few seconds. Each job first clears its workspace, as the
+  # checkout's git clean -ffdx did, so nothing an earlier job left (its
+  # package, model extension, reports, bench results, an old .git) mixes
+  # in. The three steps are anchored in test-win-xrt and used by every
+  # Windows test job but install-win-msi (weekly), which still checks out;
+  # a part with nothing to run (PART_RUNS "false") skips them, a job
+  # without parts runs them. In test-win-hipep, a `- *name` step alias is
+  # the only alias form changes.py's hipep_bat_view follows.
 
   # Two parts, chat and the rest, as each portable test job (see
   # test-lin-xrt-portable); windows-xrt-chat is still a windows-xrt label
@@ -2206,7 +2359,64 @@ jobs:
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
     steps:
-      - *checkout-tests
+      # A runner takes one job at a time, so an flm left running from an
+      # earlier job's workspace is stale: it holds the NPU and keeps its
+      # package's files open, so it is stopped first (only processes under
+      # the runner's work directory; the npu-test action checks again). A
+      # file that cannot be deleted fails the step, after three tries for
+      # one a scanner still holds in a deep tree such as an old .git.
+      - &clear-workspace
+        name: Clear the workspace
+        if: env.PART_RUNS != 'false'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $stale = Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }
+          if ($stale) {
+            Write-Host "::warning::Killing flm left over from an earlier job: $($stale | ForEach-Object { "$($_.Id) $($_.Path)" })"
+            $stale | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+            $left = $stale | Where-Object { -not $_.HasExited }
+            if ($left) {
+              Write-Host "::error::flm from an earlier job survived Stop-Process and holds the NPU; reboot this runner ($env:RUNNER_NAME): $($left.Id)"
+              exit 1
+            }
+          }
+          foreach ($attempt in 1..3) {
+            try {
+              Get-ChildItem -Force -LiteralPath $env:GITHUB_WORKSPACE | Remove-Item -Recurse -Force
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Host "Clearing the workspace failed, trying again: $($_.Exception.Message)"
+              Start-Sleep -Seconds 5
+            }
+          }
+      # This run's test scripts (no run-id), also when the package is main's
+      # (reuse-run), as the checkout gave.
+      - &download-test-scripts
+        name: Download test scripts
+        if: env.PART_RUNS != 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-scripts
+      # One file of each directory of the list: a test whose file is missing
+      # would skip rather than fail (decision's track case without its clip).
+      - &check-test-scripts
+        name: Check the test scripts
+        if: env.PART_RUNS != 'false'
+        shell: powershell
+        run: |
+          $missing = @('.github/actions/npu-test/action.yml', '.github/script/npu_test/__main__.py',
+                       'src/test/openai_api_test/run_all.py', 'src/test/openai_usage/test_usage_contract.py',
+                       'src/test/d3_video/fixtures/h264.mp4') |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $_) -PathType Leaf) }
+          if ($missing) {
+            Write-Host "::error::The test-scripts artifact lacks $($missing -join ', ')"
+            exit 1
+          }
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2325,7 +2535,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2487,7 +2699,9 @@ jobs:
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat' }}
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2554,7 +2768,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2607,7 +2823,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2666,7 +2884,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2920,7 +3140,8 @@ jobs:
   # counts as passing. A merge queue entry's run is judged as a pull
   # request's (the queue merges only on its pass). A push to main is not
   # judged: it only reports, so the NPU test jobs a queue-tested push skips
-  # (skipped counts as passed in the verdict) cannot fail it.
+  # (skipped counts as passed in the verdict) cannot fail it; its
+  # "Queue-tested push" step names the merge_group run that tested it.
   summary:
     needs:
       - changes
@@ -2990,6 +3211,52 @@ jobs:
 
       - name: Summarize
         run: python3 .github/script/ci/merge_reports.py reports >> "$GITHUB_STEP_SUMMARY"
+
+      # A push to main the merge queue tested (changes mq-tested, "Merge
+      # queue provenance") skipped its NPU test jobs, so the table above has
+      # no report but Test Windows HIPEP's on a kind of machine the queue
+      # left out. This says so, as a notice and in the job summary, and
+      # names the merge_group run that tested this exact commit (changes
+      # mq-run), whose reports are the ones to read. With CI_PUSH_RETEST
+      # "true" the jobs ran again, and it says that instead. A change that
+      # selects no product build (changes run not "true": documentation, CI
+      # no build uses or the dev kit alone) built no package and ran no NPU
+      # test job, whatever the switch says, and it says that. It names the
+      # HIPEP kinds (changes hipep-machines) only when Test Windows HIPEP
+      # did not skip (it also needs changes hipep and Windows XRT's
+      # package), and as cancelled when it was (a newer push to main
+      # cancels it). Not when changes failed: the jobs were skipped for
+      # that, and the run is red.
+      - name: Queue-tested push
+        if: >-
+          ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && needs.changes.result == 'success' && needs.changes.outputs.mq-tested == 'true' }}
+        env:
+          MQ_RUN: ${{ needs.changes.outputs.mq-run }}
+          RETEST: ${{ vars.CI_PUSH_RETEST == 'true' }}
+          RUN: ${{ needs.changes.outputs.run }}
+          HIPEP: ${{ needs.changes.outputs.hipep-machines }}
+          HIPEP_RESULT: ${{ needs.test-win-hipep.result }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${MQ_RUN}"
+          msg="The merge queue tested ${GITHUB_SHA}: merge_group run ${MQ_RUN} (${url}) has it as its head and its summary passed."
+          if [ "${RUN}" != true ]; then
+            msg="${msg} This push built no package and ran no NPU test job: its change selects none (changes run is \"${RUN}\")."
+          elif [ "${RETEST}" = true ]; then
+            msg="${msg} CI_PUSH_RETEST is \"true\", so this push ran its NPU test jobs again."
+          else
+            kinds=$(jq -r 'map(.id) | join(", ")' <<<"${HIPEP:-[]}" 2>/dev/null) || kinds=""
+            msg="${msg} This push ran its builds and none of its NPU test jobs (their reports are in that run)"
+            if [ -n "${kinds}" ]; then
+              case "${HIPEP_RESULT}" in
+                success|failure) msg="${msg} but Test Windows HIPEP on ${kinds}, a kind of machine the queue left out" ;;
+                cancelled) msg="${msg}; Test Windows HIPEP on ${kinds}, a kind of machine the queue left out, was cancelled" ;;
+              esac
+            fi
+            msg="${msg}. CI_PUSH_RETEST \"true\" (a repository variable) re-tests such a push."
+          fi
+          echo "::notice title=Queue-tested push::${msg}"
+          { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
 
       # What release.yml publishes on: every package of a backend built and
       # passed its tests. A test job skipped because the change did not touch
@@ -3163,8 +3430,9 @@ jobs:
       # API) only warns; skipped, they pass (nothing to bench, or a build or
       # the gate held them, which the checks above already report). The
       # dev-kit full refresh is checked the same way. A verified swap commit
-      # (swap-verified) requests no build or staging, so only changes and
-      # devkit-static count for it. A merge queue entry is checked the same
+      # (swap-verified), or a head carrying its verdict (swap-carried),
+      # requests no build or staging, so only changes and devkit-static
+      # count for it. A merge queue entry is checked the same
       # way: it builds and stages no dev-kit file, so changes and
       # devkit-static (whose catalog rules allow no pending binary there)
       # are what count. Other runs only show the dev-kit jobs' own results:
@@ -3176,6 +3444,7 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}
+          SWAP_CARRIED: ${{ needs.changes.outputs.swap-carried }}
           BINARIES: ${{ needs.changes.outputs.binaries-check }}
           DEVKIT_STATIC: ${{ needs.devkit-static.result }}
           PENDING: ${{ needs.devkit-static.outputs.pending }}
@@ -3200,7 +3469,7 @@ jobs:
             test-win-hrx=${{ needs.test-win-hrx.result }}
         run: |
           echo "changes: ${CHANGES}; devkit-static: ${DEVKIT_STATIC}; devkit-engines: ${DEVKIT_ENGINES}; devkit-xclbins: ${DEVKIT_XCLBINS}; devkit-engines-check: ${DEVKIT_ENGINES_CHECK}; devkit-xclbins-check: ${DEVKIT_XCLBINS_CHECK}; devkit-stage: ${DEVKIT_STAGE} (requested: ${STAGE_REQUESTED}, staged: ${STAGED:-false}); devkit-bench: ${DEVKIT_BENCH} (hard gate: ${DEVKIT_BENCH_GATE:-not reported})"
-          echo "${STAGED_TESTS}; verified swap: ${SWAP_VERIFIED:-false}; pending binaries: ${PENDING:-none}; binaries check: ${BINARIES:-not run}"
+          echo "${STAGED_TESTS}; verified swap: ${SWAP_VERIFIED:-false}${SWAP_CARRIED:+ (carried from swap ${SWAP_CARRIED})}; pending binaries: ${PENDING:-none}; binaries check: ${BINARIES:-not run}"
           rc=0
           case "${CHANGES}" in success) ;; *) echo "::error::changes did not succeed, so the dev-kit and build jobs were skipped"; rc=1 ;; esac
           if [ "${BINARIES}" = failure ]; then

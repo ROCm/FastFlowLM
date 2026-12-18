@@ -184,10 +184,11 @@ class Coverage(unittest.TestCase):
         # What a few paths are, as the manifest's comments say.
         expect = {
             "docs/index.md": "docs",
-            ".github/ci/MERGE_QUEUE.md": "docs",                 # the merge queue runbook: no CI reads it
+            ".github/script/npu_test/README.md": "docs",         # the harness's README: no CI reads it
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
+            ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
@@ -672,17 +673,21 @@ class Rules(unittest.TestCase):
                     self.assertEqual(ours["hipep_families"], touched)
 
     def test_frontend_families(self):
-        # changes.add_family_hit decides for both: a frontend's families are one model each on a
-        # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
-        # draft (every model, so both kinds run); the lfm3 frontend is not d1's. The gemma4e
-        # frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
-        for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
-                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4-moe,gemma4e,gemma4e-flash"),
-                                 (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
+        # changes.add_family_hit decides for both: a frontend's families (changes.family_tables)
+        # are one model each on a pull request, bar the draft families, whose frontend serves an
+        # MTP assistant and a DFlash draft (every model, so both kinds run); the lfm3 frontend is
+        # not d1's. The gemma4e frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
+        tables = changes.family_tables(Shared.load().engines, changes.load_catalog(Shared.catalog))
+        gemma4e, lfm3 = set(tables.frontend("gemma4e")), set(tables.frontend("lfm3"))
+        self.assertEqual(("gemma4-moe" in gemma4e, "d1" in lfm3), (True, False))
+        for files, fams in ((["src/common/AutoModel/modeling_gemma4e.cpp"], gemma4e),
+                            (["src/common/AutoModel/modeling_lfm3.cpp"], lfm3)):
             with self.subTest(files=files):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
-                self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
+                full = fams & changes.TWO_DRAFTER_FAMILIES
+                self.assertEqual((ours["families"], ours["one_model_families"]),
+                                 (",".join(sorted(full)), ",".join(sorted(fams - full))))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the
@@ -711,6 +716,31 @@ class Rules(unittest.TestCase):
                     ci_select.decide = real
                 self.assertEqual(calls, [since])
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+
+    def test_a_carried_swap_agrees(self):
+        # devkit_swap.py verify --carry: both skip everything for a head that
+        # carries a swap's verdict, and name the swap commit, summary included.
+        s = Shared.load()
+        files = ["src/server/server.cpp", "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp", "docs/a.md"]
+        swap = "c0ffee1234" + "0" * 30
+        inp = ci_select.Inputs(files, None, s.catalog, s.engines, s.libs, REPO, True, pull_request=True,
+                               swap_carried=swap)
+        legacy = ci_select.finish(changes.decide(files, None, s.catalog, s.engines, s.libs), inp, changes.decide)
+        ours = ci_select.finish(ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs), inp,
+                                lambda f, g, c, e, l, r: ci_select.decide(f, s.manifest, g, c, e, l, r))
+        self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+        self.assertEqual((ours["swap_verified"], ours["swap_carried"], ours["run_tests"]), ("true", swap, "false"))
+        self.assertIn("carried from swap c0ffee1234", ours["summary"])
+        args = SimpleNamespace(base="", head="HEAD", files=files, repo=REPO, swap_verified="true",
+                               swap_carried=swap, event="pull_request")
+        self.assertEqual(ci_select.gather(args).swap_carried, swap)
+        # The changes job's shadow step.
+        res = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", *files, "--swap-verified", "true",
+                              "--swap-carried", swap, "--event", "pull_request", "--compare"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(f"swap_carried={swap}", res.stdout.splitlines())
+        self.assertIn("compare: 0 output(s) differ from changes.py", res.stdout)
 
     def test_the_selector_alone_runs_the_unit_tests_only(self):
         for f in (".github/ci/manifest.yml", ".github/script/ci/ci_select.py",

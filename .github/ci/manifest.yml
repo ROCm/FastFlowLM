@@ -107,6 +107,9 @@ rules:
   # The manifest selector in shadow: its answer is read by no job yet.
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
+  # The carried verdict in shadow: the changes job runs main's copy, never
+  # the pull request's, and no job reads its answer.
+  - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
@@ -220,7 +223,7 @@ rules:
   - {paths: ["src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2,Confucius4-R2T2-NPU2}/**"],
      impact: asr, families: by-path}
 
-  # One family's code (changes.py SUBSYSTEMS, ENGINES, CORE_FAMILIES).
+  # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,
@@ -415,9 +418,22 @@ quarantine: []
 # once the commit under test is dated past delete_by (warning a week
 # before), and fails on a vars.X a workflow reads that
 # is in neither this list nor variables: below. A later delete_by needs a
-# pull request a code owner approves. CI_MQ_LIVE is the one exception: its
-# dates follow the merge queue's P6 exit criteria, so they are null until
-# P6d is set.
+# pull request a code owner approves.
+#
+# CI_MQ_LIVE is the one exception: its dates are null until P6d, the day an
+# admin sets it to "true":
+#   gh variable set CI_MQ_LIVE -R ROCm/FastFlowLM --body true
+# That waits until the merge queue's exit criteria have held for a week,
+# measured on its runs and the pushes to main since P6c (the queue
+# required, 2026-12-15). They are in the deleted merge queue runbook,
+# under "Exit criteria (P6c to P6d)":
+#   git show e13fd2442:.github/ci/MERGE_QUEUE.md
+# Roll back (--body false) when, in any week up to delete_by, the queue
+# removes more than 2 entries for a failure in a Windows or Linux HRX job
+# (either part) that had passed in the pull request's run: a variant case
+# the pull request no longer runs there. Tag the case sensitive=("os",)
+# where it is Windows-specific or sensitive=("runtime",) where it is
+# HRX-specific, then set it to "true" again.
 switches:
   CI_TRUST_MODE:
     values: [list, same-repo]
@@ -472,6 +488,18 @@ switches:
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
     owner: zaneni6
+  # The carried verdict's shadow run in Build and Test's changes job
+  # (carry_verdict.py: would a pull request's run carry an earlier run's
+  # verdict). "off" skips it; the "on" mode, which skips what a carried run
+  # need not test again, is a later change, made on the shadow data.
+  CI_CARRY_VERDICT:
+    values: ["off", shadow]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
+    owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
     default: "false"
@@ -482,15 +510,15 @@ switches:
     # Not a dual path until the merge queue goes live: "false" keeps today's
     # pull request coverage. What "true" changes is in build-and-test.yml
     # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. The push to main the queue tested no longer reads it (CI_PUSH_RETEST, since 2026-12-17): it runs no NPU test job but Test Windows HIPEP on a kind the queue left out. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Only a pull request reads it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
   # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
   # 21 were queue-tested and re-ran every NPU test job, and the provenance
-  # step agreed with an independent check on all 50 (MERGE_QUEUE.md has the
-  # numbers). Rollback: gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM
-  # --body true.
+  # step agreed with an independent check on all 50 (the numbers are in the
+  # deleted runbook: git show ac08f3933:.github/ci/MERGE_QUEUE.md). Rollback:
+  # gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM --body true.
   CI_PUSH_RETEST:
     values: ["false", "true"]
     default: "false"

@@ -343,11 +343,12 @@ class ApiCaseSelection(unittest.TestCase):
     """What api.case_selection() asks run_all.py for, per tier and package."""
 
     def setUp(self) -> None:
-        # Neither switch from the runner leaks in.
+        # Neither switch from the runner leaks in, nor the event of the run
+        # that runs these tests (the nightly's Windows XRT rule reads it).
         patcher = mock.patch.dict(os.environ, {}, clear=False)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in ("CI_MQ_LIVE", "FLM_CASE_TIERS"):
+        for name in ("CI_MQ_LIVE", "FLM_CASE_TIERS", "GITHUB_EVENT_NAME"):
             os.environ.pop(name, None)
 
     def test_pr_tier_runs_core_and_variant_everywhere_until_the_merge_queue(self) -> None:
@@ -472,6 +473,94 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertTrue(sel.runs_usage("full"))
         with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
             self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).args(), EVERY_CI_TIER)
+
+    def test_the_nightly_windows_xrt_job_runs_every_case_on_two_models(self) -> None:
+        """The scheduled nightly's Windows XRT job runs every case on
+        NIGHTLY_WINDOWS_FULL_API; its other models run their core cases and
+        the job's sensitivities (the full-tier #1160 guard among them), and
+        gemma4-it:e2b its image modules in full, which no other Windows job
+        runs. The Linux XRT nightly runs every case on every model."""
+        os_core = ["--tier", "core", "--sensitive", "os"]
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+            for ctx in (_ctx(tier="full", label="windows-xrt", sensitive={"os"}),
+                        # Without the harness's set, the label's sensitivities.
+                        _ctx(tier="full", label="windows-xrt")):
+                with self.subTest(sensitive=getattr(ctx, "sensitive", None)):
+                    sel = api.case_selection(ctx, "qwen3:4b")
+                    self.assertEqual((sel.args(), sel.why), (os_core, api.NIGHTLY_WINDOWS_WHY))
+                    self.assertTrue(sel.runs_usage("core"))
+                    self.assertEqual(api.case_selection(ctx, "gemma4-it:e2b").args(),
+                                     os_core + ["--all-tiers", "test_images,test_models"])
+                    for model in api.NIGHTLY_WINDOWS_FULL_API:
+                        self.assertEqual(api.case_selection(ctx, model).args(), EVERY_CI_TIER)
+            # Linux XRT, Windows HIPEP, the install tier and no model: every case.
+            for ctx, model in ((_ctx(tier="full"), "qwen3:4b"),
+                               (_ctx(tier="full", label="windows-hipep-halo"), "qwen3.8-oga-hipep:27b"),
+                               (_ctx(tier="install", label="windows-xrt"), "qwen3:4b"),
+                               (_ctx(tier="full", label="windows-xrt"), "")):
+                with self.subTest(label=ctx.label, tier=ctx.tier, model=model):
+                    self.assertEqual(api.case_selection(ctx, model).args(), EVERY_CI_TIER)
+        # A dispatch on the full tier, or no event (a run by hand): every case.
+        for event in ("workflow_dispatch", "push", ""):
+            with self.subTest(event=event), mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": event}):
+                self.assertEqual(api.case_selection(_ctx(tier="full", label="windows-xrt"), "qwen3:4b").args(),
+                                 EVERY_CI_TIER)
+
+    def test_the_nightly_windows_rule_yields_to_the_run_and_the_change(self) -> None:
+        """Named models (--models), required ones, a model the change adds,
+        the rollback switch: every case. A changed module still runs every
+        case of its own."""
+        job = dict(tier="full", label="windows-xrt", sensitive={"os"})
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+            for extra in ({"plan": SimpleNamespace(only_models=["qwen3:4b"], required=[])},
+                          {"plan": SimpleNamespace(only_models=None, required=["new:1b"])},
+                          {"added": lambda m: m == "qwen3:4b"},
+                          {"case_tiers": False}):
+                with self.subTest(extra=sorted(extra)):
+                    self.assertEqual(api.case_selection(_ctx(**job, **extra), "qwen3:4b").args(), EVERY_CI_TIER)
+            with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+                self.assertEqual(api.case_selection(_ctx(**job), "qwen3:4b").args(), EVERY_CI_TIER)
+            ctx = _ctx(**job, api_modules=["test_errors"])
+            self.assertEqual(api.case_selection(ctx, "qwen3:4b").args(),
+                             ["--tier", "core", "--sensitive", "os", "--all-tiers", "test_errors"])
+            self.assertEqual(api.case_selection(ctx, "gemma4-it:e2b").args(),
+                             ["--tier", "core", "--sensitive", "os", "--all-tiers",
+                              "test_errors,test_images,test_models"])
+
+    def test_the_nightly_windows_lists_follow_the_plan(self) -> None:
+        from npu_test.plan import SUITE_MODELS
+        full = SUITE_MODELS["api"]["full"]
+        self.assertLessEqual(set(api.NIGHTLY_WINDOWS_FULL_API), set(full))
+        self.assertLessEqual(set(api.NIGHTLY_WINDOWS_EVERY_TIER), set(full) - set(api.NIGHTLY_WINDOWS_FULL_API))
+        modules = api.run_all_modules(API_TESTS / "run_all.py")
+        for model, names in api.NIGHTLY_WINDOWS_EVERY_TIER.items():
+            with self.subTest(model=model):
+                self.assertLessEqual(set(names), modules)
+
+    def test_the_nightly_windows_rule_reports_its_own_reason(self) -> None:
+        """On the real modules: the cases the rule leaves out say why, the
+        #1160 guard and every os-sensitive case still run, and so do
+        gemma4-it:e2b's image cases."""
+        run_all = API_TESTS / "run_all.py"
+        every = api.list_cases(run_all, [])
+        sensitive = set(api.list_cases(run_all, ["--sensitive", "os"]))
+        ctx = _ctx(tier="full", label="windows-xrt", sensitive={"os"}, deselected=[])
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+            for model in ("qwen3:4b", "gemma4-it:e2b"):
+                sel = api.case_selection(ctx, model)
+                api.deselect(ctx, model, every, api.list_cases(run_all, sel.args()), why=sel.why)
+        left = {(d["model"], d["case"]) for d in ctx.deselected}
+        for model in ("qwen3:4b", "gemma4-it:e2b"):
+            with self.subTest(model=model):
+                self.assertFalse({(model, n) for n in sensitive} & left)
+                self.assertIn((model, "test_reasoning.nested_thinking_ignored_elsewhere"), left)
+        self.assertIn("test_device_load.activity_belongs_to_the_serving_process", sensitive)
+        images = {n for n, t in every.items() if n.startswith(("test_images.", "test_models.")) and t != "manual"}
+        self.assertFalse({("gemma4-it:e2b", n) for n in images} & left)
+        self.assertLessEqual({("qwen3:4b", n) for n in images if every[n] != "core" and n not in sensitive}, left)
+        for d in ctx.deselected:
+            self.assertNotEqual(d["tier"], "core")
+            self.assertEqual(d["why"], api.MANUAL_WHY if d["tier"] == "manual" else api.NIGHTLY_WINDOWS_WHY)
 
     def test_a_release_runs_every_case(self) -> None:
         # release.yml calls build-and-test.yml on the pr tier with release:
@@ -613,6 +702,240 @@ class ApiCaseSelection(unittest.TestCase):
         "print('== test_connections')\n"
         "print('PASS  test_connections.server_still_serves (0.1s)')\n"
         "print('1 passed, 0 failed, 0 skipped')\n")
+
+    @staticmethod
+    def selecting_run_all(cases: dict[str, tuple[str, str]],
+                          outcomes: dict[str, dict[str, str]] | None = None) -> str:
+        """A run_all.py with these cases (name -> (tier, scope)), in this
+        order, that picks them by --tier, --all-tiers and --skip-once as the
+        real one does and lists them as its --list does. Run for a model, it
+        passes each case it picks, but those outcomes[model] names: "fail",
+        "skip", or "unreachable" (a FAIL that never reached the server)."""
+        modules = list(dict.fromkeys(n.split(".")[0] for n in cases))
+        return (
+            "import json, sys\n"
+            f"{' = '.join(modules)} = None\n"
+            f"MODULES = [{', '.join(modules)}]\n"
+            f"CASES = {cases!r}\n"
+            f"OUTCOMES = {outcomes or {}!r}.get(sys.argv[1], {{}})\n"
+            "def arg(name):\n"
+            "    return sys.argv[sys.argv.index(name) + 1].split(',') if name in sys.argv else []\n"
+            "tiers, every_tier = arg('--tier') or ['core', 'variant', 'full', 'manual'], arg('--all-tiers')\n"
+            "skip = arg('--skip-once')\n"
+            "picked = [n for n, (tier, scope) in CASES.items() if not (scope == 'once' and n in skip)\n"
+            "          and tier in (['core', 'variant', 'full'] if n.split('.')[0] in every_tier else tiers)]\n"
+            "if '--list' in sys.argv:\n"
+            "    for n in picked:\n"
+            "        print(f'{n} tier={CASES[n][0]} scope={CASES[n][1]}')\n"
+            "    print(f'{len(picked)} cases')\n"
+            "    sys.exit(0)\n"
+            "print('ARGV ' + json.dumps(sys.argv[2:]))\n"
+            "LINES = {'fail': 'FAIL  {} (0.1s): broken', 'skip': 'SKIP  {}: not this model',\n"
+            "         'unreachable': 'FAIL  {}: cannot reach the server: refused'}\n"
+            "last = None\n"
+            "for n in picked:\n"
+            "    if n.split('.')[0] != last:\n"
+            "        last = n.split('.')[0]\n"
+            "        print('== ' + last)\n"
+            "    print(LINES.get(OUTCOMES.get(n), 'PASS  {} (0.1s)').format(n))\n"
+            "failed = sum(OUTCOMES.get(n) in ('fail', 'unreachable') for n in picked)\n"
+            "skipped = sum(OUTCOMES.get(n) == 'skip' for n in picked)\n"
+            "print(f'{len(picked) - failed - skipped} passed, {failed} failed, {skipped} skipped')\n"
+            "sys.exit(1 if failed else 0)\n")
+
+    def _run_models(self, run_all_source: str, models: list[str],
+                    **extra) -> tuple[SimpleNamespace, dict[str, list[str] | None]]:
+        """api.run() for these models, by default on a pull request's Windows
+        XRT job (extra sets the ctx's fields): the job's ctx and the
+        arguments each model's run_all.py got (None: it did not run)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            tests = root / "src" / "test"
+            (tests / "openai_api_test").mkdir(parents=True)
+            (tests / "openai_usage").mkdir(parents=True)
+            (tests / "openai_api_test" / "run_all.py").write_text(run_all_source, encoding="utf-8")
+            (tests / "openai_api_test" / "test_auto_model.py").write_text("", encoding="utf-8")
+            (tests / "openai_usage" / "test_usage_contract.py").write_text(
+                'TIER = "core"\nprint("Test 1: non-stream")\nprint("Test 1 PASSED")\n'
+                'print("Test 2: stream")\nprint("Test 2 PASSED")\n', encoding="utf-8")
+
+            @contextmanager
+            def fake_server(name: str, args: list[str] | None = None, env: dict | None = None):
+                log = out_dir / f"server-{name}.log"
+                log.write_text("", encoding="utf-8")
+                yield _FakeServer(log, env=env, args=args)
+
+            results: list = []
+            fields = dict(
+                tier="pr", label="windows-xrt", out_dir=out_dir, flm_bin="flm", request_timeout=30.0,
+                repo_root=root, results=results, server=fake_server, record=results.append,
+                deselected=[], case=lambda *a, **kw: _FakeCase(),
+                not_attempted=lambda *a, **kw: self.fail(f"unexpected not_attempted: {a}"),
+                plan=SimpleNamespace(suite=lambda name: list(models),
+                                     model=lambda m: SimpleNamespace(always_thinks=False,
+                                                                     reasoning_budget=None)))
+            ctx = SimpleNamespace(**{**fields, **extra})
+            with mock.patch.object(api, "test_auto_model_rules_only"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                api.run(ctx)
+            argv: dict[str, list[str] | None] = {}
+            for model in models:
+                log = out_dir / f"api-run_all-{model.replace(':', '_')}.log"
+                argv[model] = (json.loads(next(l for l in log.read_text(encoding="utf-8").splitlines()
+                                               if l.startswith("ARGV "))[5:]) if log.is_file() else None)
+            return ctx, argv
+
+    def test_the_nightly_windows_rule_reaches_run_all_and_the_report(self) -> None:
+        cases = {"test_errors.server_still_serves": ("core", "model"),
+                 "test_errors.unknown_model": ("variant", "model"),
+                 "test_images.webp_data_url": ("variant", "model"),
+                 "test_images.over_pixel_limit": ("full", "model")}
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+            ctx, argv = self._run_models(self.selecting_run_all(cases), ["qwen3:0.6b", "qwen3:4b", "gemma4-it:e2b"],
+                                         tier="full", sensitive={"os"})
+        os_core = ["--tier", "core", "--sensitive", "os"]
+        self.assertEqual(argv["qwen3:0.6b"][-2:], EVERY_CI_TIER)
+        self.assertEqual(argv["qwen3:4b"][-4:], os_core)
+        # test_models is not among this run_all.py's MODULES, so only test_images reaches --all-tiers.
+        self.assertEqual(argv["gemma4-it:e2b"][-6:], os_core + ["--all-tiers", "test_images"])
+        why = api.NIGHTLY_WINDOWS_WHY
+        self.assertEqual(sorted((d["model"], d["case"], d["tier"], d["why"]) for d in ctx.deselected), [
+            ("gemma4-it:e2b", "test_errors.unknown_model", "variant", why),
+            ("qwen3:4b", "test_errors.unknown_model", "variant", why),
+            ("qwen3:4b", "test_images.over_pixel_limit", "full", why),
+            ("qwen3:4b", "test_images.webp_data_url", "variant", why)])
+        # The usage script is core: it runs on every model.
+        self.assertEqual(sorted({r.model for r in ctx.results if r.case.startswith("usage.")}),
+                         ["gemma4-it:e2b", "qwen3:0.6b", "qwen3:4b"])
+        # The summary counts them apart: no other tier runs them, Linux XRT does.
+        from npu_test import harness
+        report = {"label": "windows-xrt", "tier": "full", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": ctx.deselected + [{"suite": "api", "case": "m", "model": "qwen3:4b",
+                                                   "tier": "manual", "why": api.MANUAL_WHY}]}
+        self.assertIn(" 1 manual cases no CI job runs and 3 cases left to the Linux XRT nightly on 2 models "
+                      "(results.json", harness.render_markdown(report))
+
+    # Cases of both scopes, for the scope-once runs below.
+    ONCE_CASES = {"test_errors.unknown_model": ("variant", "once"),
+                  "test_errors.refused": ("core", "once"),
+                  "test_errors.server_still_serves": ("core", "model"),
+                  "test_images.not_an_image": ("variant", "once"),
+                  "test_images.webp_data_url": ("variant", "model"),
+                  "test_images.vision_only": ("variant", "once"),
+                  "test_images.crashed": ("variant", "once")}
+
+    def once_rows(self, ctx) -> dict[tuple[str, str], str]:
+        """(model, case) -> why of the scope-once rows ctx.deselected has."""
+        return {(d["model"], d["case"]): d["why"] for d in ctx.deselected if d["why"].startswith("scope once:")}
+
+    def test_a_case_of_scope_once_runs_with_the_first_model_that_runs_it(self) -> None:
+        """Each case anchors on its own run: a PASS, or a FAIL that reached
+        the server. One that skipped (vision_only on a text model) or never
+        reached the server (crashed) runs on the next model; the later ones
+        leave each out naming the model it ran with."""
+        outcomes = {"text:1b": {"test_errors.refused": "fail", "test_images.vision_only": "skip",
+                                "test_images.crashed": "unreachable"}}
+        for tier in ("pr", "full"):
+            with self.subTest(tier=tier):
+                ctx, argv = self._run_models(self.selecting_run_all(self.ONCE_CASES, outcomes),
+                                             ["text:1b", "vision:2b", "third:3b"], tier=tier,
+                                             label="linux-xrt-portable")
+                self.assertNotIn("--skip-once", argv["text:1b"])
+                first = ["test_errors.refused", "test_errors.unknown_model", "test_images.not_an_image"]
+                self.assertEqual(argv["vision:2b"][-2:], ["--skip-once", ",".join(first)])
+                self.assertEqual(argv["third:3b"][-2:], ["--skip-once", ",".join(
+                    sorted(first + ["test_images.crashed", "test_images.vision_only"]))])
+                why = api.ONCE_WHY.format
+                self.assertEqual(self.once_rows(ctx), {
+                    **{(m, n): why(model="text:1b") for m in ("vision:2b", "third:3b") for n in first},
+                    ("third:3b", "test_images.vision_only"): why(model="vision:2b"),
+                    ("third:3b", "test_images.crashed"): why(model="vision:2b")})
+                # Every case of scope model runs on every model.
+                ran = {(r.model, r.case) for r in ctx.results}
+                for model in ("text:1b", "vision:2b", "third:3b"):
+                    self.assertIn((model, "test_images.webp_data_url"), ran)
+        # The summary counts them as run, with one model.
+        from npu_test import harness
+        report = {"label": "l", "tier": "full", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": ctx.deselected}
+        self.assertIn(" 5 cases of scope once run with one model only (results.json",
+                      harness.render_markdown(report))
+        self.assertNotIn("left to another tier", harness.render_markdown(report))
+
+    def test_a_cut_selection_anchors_nothing(self) -> None:
+        """A --core-only-models smoke model and a broad change's capped pick
+        run fewer cases than the job's other models: what they ran does not
+        stand for the job, so the next model runs it and anchors it."""
+        cases = self.selecting_run_all(self.ONCE_CASES)
+        for name, extra in (
+            ("core-only", {"label": "windows-hipep-npu-runners", "primary": True,
+                           "core_only_models": {"first:1b"}}),
+            ("capped", {"plan": SimpleNamespace(suite=lambda name: ["first:1b", "second:2b", "third:3b"],
+                                                model=lambda m: SimpleNamespace(always_thinks=False,
+                                                                                reasoning_budget=None),
+                                                api_capped=lambda: {"first:1b"})}),
+        ):
+            with self.subTest(name):
+                ctx, argv = self._run_models(cases, ["first:1b", "second:2b", "third:3b"], **extra)
+                self.assertNotIn("--skip-once", argv["second:2b"])
+                self.assertIn("--skip-once", argv["third:3b"])
+                self.assertEqual({why for (model, _), why in self.once_rows(ctx).items()},
+                                 {api.ONCE_WHY.format(model="second:2b")})
+
+    def test_an_added_model_and_a_changed_module_run_every_case(self) -> None:
+        cases = self.selecting_run_all(self.ONCE_CASES)
+        ctx, argv = self._run_models(cases, ["a:1b", "new:2b", "c:3b"], added=lambda m: m == "new:2b")
+        self.assertNotIn("--skip-once", argv["new:2b"])
+        self.assertEqual({m for m, _ in self.once_rows(ctx)}, {"c:3b"})
+        # A module the change touches runs every case on every model, its once cases too.
+        ctx, argv = self._run_models(cases, ["a:1b", "b:2b"], api_modules=["test_errors"])
+        self.assertEqual(argv["b:2b"][-2:], ["--skip-once", "test_images.crashed,test_images.not_an_image,"
+                                                            "test_images.vision_only"])
+        self.assertFalse({n for _, n in self.once_rows(ctx) if n.startswith("test_errors.")})
+
+    def test_without_the_case_tiers_every_model_runs_every_case(self) -> None:
+        """A release and the rollback (FLM_CASE_TIERS=off, ctx.case_tiers
+        False) run every case on every model, as the install tier does."""
+        cases = self.selecting_run_all(self.ONCE_CASES)
+        for extra, env in (({"case_tiers": False}, {}), ({}, {"FLM_CASE_TIERS": "off"}),
+                           ({"tier": "install"}, {})):
+            with self.subTest(extra=extra, env=env), mock.patch.dict(os.environ, env):
+                ctx, argv = self._run_models(cases, ["a:1b", "b:2b"], **extra)
+                self.assertNotIn("--skip-once", argv["b:2b"])
+                self.assertEqual(self.once_rows(ctx), {})
+
+    def test_once_per_job_follows_the_harness(self) -> None:
+        from npu_test import harness
+        with tempfile.TemporaryDirectory() as tmp:
+            for tier, case_tiers, expected in (("pr", True, True), ("full", True, True), ("install", True, False),
+                                               ("pr", False, False), ("full", False, False)):
+                with self.subTest(tier=tier, case_tiers=case_tiers):
+                    ctx = harness.Context(flm_bin="flm", label="x", tier=tier, plan=None, out_dir=Path(tmp),
+                                          request_timeout=1, case_tiers=case_tiers)
+                    self.assertEqual(ctx.once_only(), expected)
+                    self.assertEqual(api.once_per_job(ctx), expected)
+            ctx = harness.Context(flm_bin="flm", label="x", tier="full", plan=None, out_dir=Path(tmp),
+                                  request_timeout=1)
+            with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+                self.assertFalse(api.once_per_job(ctx))
+
+    def test_the_listing_carries_each_cases_scope(self) -> None:
+        tags = api.case_tags(API_TESTS / "run_all.py", [])
+        self.assertEqual(tags["test_errors.bad_tool_choice_string"], ("core", "once"))
+        self.assertEqual(tags["test_errors.server_still_serves"], ("core", "model"))
+        self.assertEqual(api.list_cases(API_TESTS / "run_all.py", []),
+                         {name: tier for name, (tier, _) in tags.items()})
+        sel = api.CaseSelection(None, None)
+        sel.skip_once = ["test_errors.bad_tool_choice_string", "test_errors.server_still_serves"]
+        self.assertEqual(sel.args(), EVERY_CI_TIER + ["--skip-once", ",".join(sel.skip_once)])
+        picked = api.list_cases(API_TESTS / "run_all.py", sel.args())
+        # Only a case of scope once leaves by being named.
+        self.assertNotIn("test_errors.bad_tool_choice_string", picked)
+        self.assertIn("test_errors.server_still_serves", picked)
 
     def test_only_modules_run_all_runs_reach_all_tiers(self) -> None:
         """A changed module run_all.py does not run (test_backend_metadata)
@@ -956,6 +1279,60 @@ class ApiCaseTags(unittest.TestCase):
     def test_the_usage_script_declares_a_tier(self) -> None:
         self.assertIn(api.usage_tier(USAGE_SCRIPT), self.flm_api.TIERS)
 
+    def test_the_cases_of_scope_once(self) -> None:
+        """A case of scope once runs with one model per job (suites/api.py
+        ONCE_WHY): the list is pinned, so a case joins or leaves it on
+        purpose. What each model's own code runs stays per model."""
+        once = {f"{m.__name__}.{f.__name__}" for m in self.modules for f in m.CASES if f.scope == "once"}
+        expected = {
+            "test_auto_model": ["off_by_default_contract"],
+            "test_aux_endpoints": ["discovery"],
+            # Tagged by #1404: no chat request, so no model's code.
+            "test_connections": ["closed_requests_and_errors_end_the_connection", "idle_and_malformed_connections"],
+            "test_device_load": ["activity_belongs_to_the_serving_process", "device_load_snapshot",
+                                 "legacy_npu_status_remains_available"],
+            "test_errors": ["bad_response_format_type", "bad_tool_choice_object", "bad_tool_choice_string",
+                            "function_without_tools", "invalid_generation_parameters",
+                            "invalid_parameters_precede_model_selection", "json_schema_without_schema",
+                            "required_without_tools", "shape_follows_route", "unknown_function", "unknown_model",
+                            "wrong_type_is_400"],
+            "test_http_safety": ["any_origin_mode_is_wildcard", "cancel_rejects_non_string_request_id",
+                                 "cors_off_writes_no_cors_headers", "foreign_host_refused", "foreign_origin_refused",
+                                 "local_page_preflight_passes", "missing_fields_are_400_and_the_server_lives",
+                                 "non_string_request_id_keeps_threads", "not_found_is_json",
+                                 "over_connection_cap_reply_follows_cors", "query_and_trailing_slash_route"],
+            "test_images": ["empty_url", "image_outside_user_message", "malformed_audio_fields",
+                            "malformed_known_text", "malformed_parts", "media_validation_precedes_model_load",
+                            "not_an_image", "not_base64", "one_bad_image_refuses_the_request", "over_pixel_limit",
+                            "remote_url", "truncated_png", "unsupported_formats"],
+            "test_logprobs": ["bad_logprobs", "bad_top_logprobs", "top_logprobs_needs_logprobs"],
+            "test_messages": ["messages_browser_preflight", "messages_errors", "messages_invalid_image",
+                              "messages_unknown_model", "messages_unsupported_budget"],
+            "test_models": ["a_vision_model_lists_images_and_a_text_model_does_not", "every_entry_has_the_fields"],
+            "test_request_id": ["cors_and_preflight_reuse", "log_join_under_concurrency",
+                                "normalized_scope_and_errors", "retry_and_stream"],
+            "test_responses": ["background_is_refused", "conversation_is_refused", "null_and_defaults_are_unset",
+                               "previous_response_id_is_refused", "rejects_mixed_tool_lists",
+                               "store_does_not_create_a_lookup_route", "unfinished_parallel_group_rejects_new_call",
+                               "unknown_model_is_not_a_route_miss", "unsupported_controls_are_refused"],
+            "test_sampling": ["bad_repeat_last_n", "bad_seed"],
+        }
+        self.assertEqual(once, {f"{m}.{f}" for m, names in expected.items() for f in names})
+        # The cases of test_connections that send a chat request reach each
+        # model's own code: its cancel checks (#608), the slots its requests
+        # hold, its Ollama route. So do continue_final_message, the grammar
+        # its tokenizer compiles and its route's logging.
+        per_model = {f"test_connections.{f.__name__}" for f in importlib.import_module("test_connections").CASES
+                     if f.scope != "once"} | {
+            "test_images.legacy_empty_media_is_unset", "test_errors.uncompilable_schema",
+            "test_log_privacy.test_generate_prompt_and_system_are_not_logged",
+            # It checks qwen3.5:4b alone.
+            "test_images.invalid_template_kwargs_still_precede_media"}
+        self.assertLessEqual({"test_connections.dropped_streams_release_their_slot",
+                              "test_connections.finished_requests_release_their_slot",
+                              "test_connections.ollama_failures_end_the_connection"}, per_model)
+        self.assertFalse(once & per_model)
+
 
 
 class ApiCaseRunner(unittest.TestCase):
@@ -1027,6 +1404,42 @@ class ApiCaseRunner(unittest.TestCase):
                 ran, tally = self._run(**kw)
                 self.assertEqual(ran, expected)
                 self.assertEqual(tally.passed, len(expected))
+
+    def test_skip_once_leaves_out_the_named_cases_of_scope_once(self) -> None:
+        f = self.flm_api
+
+        @f.case(tier="core", scope="once")
+        def once(api):
+            pass
+
+        @f.case(tier="core")
+        def per_model(api):
+            pass
+
+        names = [f.case_name(once), f.case_name(per_model)]
+        for kw in ({}, {"tiers": ["core"]}):
+            with self.subTest(**kw):
+                self.assertFalse(f.selected(once, skip_once=names, **kw))
+                self.assertTrue(f.selected(per_model, skip_once=names, **kw))
+                self.assertTrue(f.selected(once, skip_once=[], **kw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tally = f.run_cases([once, per_model], SimpleNamespace(), skip_once=names)
+        self.assertEqual((tally.passed, [l.split()[1] for l in out.getvalue().splitlines()]), (1, [names[1]]))
+        # run_all.py: in a module --all-tiers names too.
+        script = API_TESTS / "run_all.py"
+        listing = subprocess.run(
+            [sys.executable, str(script), "--list", "--tier", "core", "--all-tiers", "test_errors",
+             "--skip-once", "test_errors.unknown_model,test_errors.server_still_serves"],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        picked = {l.split()[0] for l in listing.splitlines()[:-1]}
+        self.assertNotIn("test_errors.unknown_model", picked)
+        self.assertIn("test_errors.server_still_serves", picked)
+        self.assertIn("test_errors.uncompilable_schema", picked)
+        bad = subprocess.run([sys.executable, str(script), "--list", "--skip-once", "unknown_model"],
+                             capture_output=True, text=True, cwd=str(API_TESTS))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("not a case name", bad.stderr)
 
     def test_result_lines_still_match_the_api_suite_parser(self) -> None:
         out = io.StringIO()

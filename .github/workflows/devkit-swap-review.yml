@@ -3,14 +3,19 @@
 
 name: Dev-kit swap review
 
-# A signal only: a review submitted on a pull request wakes
-# devkit-auto-swap.yml (workflow_run of this workflow's name), which runs from
-# the default branch and reads everything it decides from the API. This job
-# runs the pull request's own version of this file, so it holds no permission,
-# checks nothing out and reads no secret; what it does cannot matter.
+# A signal only: a review submitted on a pull request, or a draft marked
+# ready for review, wakes devkit-auto-swap.yml (workflow_run of this
+# workflow's name), which runs from the default branch and reads everything
+# it decides from the API. Marking a draft ready starts a new Build and Test
+# run of its head; the bot need not wait for it when an earlier run already
+# NPU-tested that head (devkit_auto_swap.py plan). This job runs the pull
+# request's own version of this file, so it holds no permission, checks
+# nothing out and reads no secret; what it does cannot matter.
 on:
   pull_request_review:
     types: [submitted]
+  pull_request:
+    types: [ready_for_review]
 
 permissions: {}
 
@@ -20,4 +25,4 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Signal the auto-swap
-        run: echo "A review was submitted; devkit-auto-swap.yml decides what to do."
+        run: echo "A review was submitted or a draft was marked ready; devkit-auto-swap.yml decides what to do."

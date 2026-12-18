@@ -228,7 +228,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              Devkit-Swap-Run trailer), false unless the files changed since
              it would stage something by themselves (after_swap): a review
              fix or a merge of main then tests the committed binaries
-             instead of rebuilding them
+             instead of rebuilding them, or nothing when the head carries
+             the swap's verdict (swap_carried)
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job
@@ -278,9 +279,18 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              true with --swap-verified true: the head is a dev-kit swap
              commit devkit_swap.py verify accepted (it holds exactly the
              binaries an earlier Build and Test run of its parent built and
-             NPU-tested). Everything else is then off: run_tests false,
+             NPU-tested), or carries the verdict of one (swap_carried).
+             Everything else is then off: run_tests false,
              suites "none", no family, model, dev-kit area, staging or bench;
              devkit_catalog true, so devkit-static still checks the catalog
+  swap_carried
+             with --swap-carried <sha>: the swap commit whose verdict the
+             head, no swap commit itself, carries (devkit_swap.py verify
+             --carry: that swap commit verifies, and nothing the head
+             changed since needs a test: main's content and git's clean merge
+             of main, documentation, CI unit tests and other files no Build
+             and Test job uses). The reasons and summary say "carried from
+             swap <sha>". Empty otherwise
   deb        true when a pull request's (or a merge queue entry's) run
              builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
@@ -358,6 +368,8 @@ MODEL_LIST = "src/model_list.json"
 MODEL_INFO = "src/model_info.json"
 # devkit_swap.py TRAILER_RUN: marks a swap commit (after_swap).
 SWAP_TRAILER = "Devkit-Swap-Run"
+# A full commit id (--swap-carried).
+SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # The path tables below also live in .github/ci/manifest.yml, which
 # ci_select.py runs in shadow until it replaces them: change a rule here and
@@ -749,6 +761,10 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"
+    # The carried verdict in shadow (the changes job's step "Carried verdict
+    # (shadow)"): it runs main's copy, never the pull request's, and no job
+    # reads its answer.
+    r"|\.github/script/ci/carry_verdict\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
@@ -828,9 +844,9 @@ def add_api_modules(d, files: list) -> None:
 
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
-# compiles), plus the shared detail/ units. ENGINES below maps the product's
-# src/ engine names; this maps the dev kit's directories, and test_changes.py
-# checks the two agree for every engine both have.
+# compiles), plus the shared detail/ units. It maps the dev kit's
+# directories, and family_tables the product's src/ engine names from it
+# (see BUILTIN_FRONTENDS below).
 DEVKIT_DLL = "flm-dev-kit/FLM_DLL/"
 DEVKIT_ENGINES = "flm-dev-kit/FLM_DLL/engines.json"
 # FLM_DLL files that build into no engine library. They keep the dll area
@@ -1035,16 +1051,65 @@ def devkit_extra_areas(path: str) -> set:
     return out
 
 
-# Engine -> the catalog families it serves, from the registry in
-# src/common/AutoModel/builtin_backends.cpp (RegisterFlm<engine>(family)) and
-# the frontends in src/include/AutoModel/modeling_*.hpp. An engine's name
-# appears in several spellings across the tree; every spelling below is the
-# engine's name with "_npu" and a "lib" prefix stripped:
+# Engine and frontend -> the catalog families they serve, derived from the
+# files a new model edits anyway (family_tables), so a new engine, frontend
+# or family needs no row here:
+#   engines    flm-dev-kit/FLM_DLL/engines.json: engine <name>[_npu] -> its
+#              families, what a change to the engine tests.
+#   frontends  src/common/AutoModel/builtin_frontends.cpp, Register<Class>(
+#              registry, "family"), and the modeling_<name>.hpp headers it
+#              includes: a header -> the families of the classes it declares
+#              and of every class derived from one of them (modeling_gemma4e
+#              reaches gemma4-moe: Gemma4_Moe derives from Gemma4e). A
+#              frontend serves only the families registered for it:
+#              modeling_lfm3 serves lfm3 and lfm3-dspark, not d1, which the
+#              lfm3 engine library also serves (d1 loads through
+#              AutoDecisionModel/d1_decision_model.cpp and d1_npu).
+# Both keep only the families the head catalog (src/model_list.json) lists:
+# qwen3.5-omni is registered but has no catalog entry, so its frontend
+# belongs to no family. An engine's name appears in several spellings across
+# the tree; engine_families looks each up with "_npu" and a "lib" prefix
+# stripped:
 #   src/lib/{xrt,hrx}/[lib]<name>_npu.{so,dll,lib}  prebuilt engine libraries
 #   src/include/models/<name>/flm/**              their headers
 #   src/include/AutoModel/modeling_<name>.hpp     frontends (and the .cpp
-#   src/common/AutoModel/modeling_<name>[_image|_audio].cpp  beside them)
+#   src/common/AutoModel/modeling_<name>[_image|_audio].cpp  beside them),
+#                                                 else the engine of the name
 #   src/test/<name>[_npu]/**                      engine unit tests
+# What those files cannot tell is in ENGINE_NAMES and FRONTEND_SOURCES.
+BUILTIN_FRONTENDS = "src/common/AutoModel/builtin_frontends.cpp"
+FRONTEND_HEADER = "src/include/AutoModel/modeling_{}.hpp"
+
+# Engine directory names (include/models/<name>, src/test/<name>[_npu]) that
+# no engines.json engine has, and the families they serve.
+ENGINE_NAMES = {
+    # The qwen4 corelib backend's headers (include/models/qwen4/core; qwen4
+    # has no CORE_FAMILIES row): the qwen4_moe engine's families.
+    "qwen4": ("qwen4", "qwen4-dflash2"),
+    # d1's engine interface (include/models/d1/flm/aie2p/d1_npu.hpp), which
+    # the lfm3 engine library implements for d1 alone (devkit_bench_select.py
+    # HEADERS).
+    "d1": ("d1",),
+}
+
+# Frontend sources with no header of their own -> the classes they
+# implement: modeling_gemma4e_dflash.cpp implements Gemma4e_DFlash and
+# Gemma4e_DFlash_Flash, and both run its _speculative_loop;
+# modeling_qwen3_asr_stream.cpp is Qwen3_ASR's streaming transcription.
+FRONTEND_SOURCES = {
+    "gemma4e_dflash": ("Gemma4e_DFlash", "Gemma4e_DFlash_Flash"),
+    "qwen3_asr_stream": ("Qwen3_ASR",),
+}
+
+# The tables as written by hand before family_tables derived them: ENGINES
+# and FRONTEND_FAMILIES (below). Kept while pull requests that add rows to
+# them are open (#1513, #1529, #1531, #1533): with_written_rows unions each
+# row with what family_tables derives, so a row can widen a lookup, never
+# narrow it. Add no row; test_changes.py keeps a copy of both as they stood
+# and checks the derivation alone still gives every row. Remove both, and
+# with_written_rows, once those have landed; then the tests that still name
+# the qwen3_asr engine's families ({"r2t2"}: #1531 edits those lines) can
+# read them from engines.json, as the other engine tests do.
 ENGINES = {
     # names                                  families
     ("llama", "llama3"):                     ("llama3", "deepseek-r1"),
@@ -1107,7 +1172,6 @@ ENGINES = {
     # Built but registered for no catalog family.
     ("qwen3_5_omni",):                       (),
 }
-ENGINE_FAMILIES = {name: fams for names, fams in ENGINES.items() for name in names}
 
 # The corelib backends (src/common/models/<name>/core, src/include/models/
 # <name>/core, src/test/<name>_core) serve only the family they register for
@@ -1120,14 +1184,8 @@ CORE_FAMILIES = {
     "qwen36": ("qwen3.6-moe",),
 }
 
-# Frontend sources whose families are not those of the engine of their name
-# (ENGINES): modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash,
-# and both run its _speculative_loop; modeling_qwen3_reranker is the
-# qwen3_rerank engine's; modeling_lfm3 serves lfm3 and lfm3-dspark
-# (builtin_frontends.cpp) but not d1, which the lfm3 engine library also
-# serves: d1 loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu,
-# never through LFM3. modeling_gemma4e[_image|_audio] is the base of every
-# Gemma4e wrapper, Gemma4_Moe (gemma4-moe, its own engine) included.
+# The hand-written frontend rows whose families were not those of the
+# engine of their name, kept with ENGINES (see there).
 FRONTEND_FAMILIES = {
     "gemma4e": ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"),
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
@@ -1595,6 +1653,18 @@ def unused_ci(path: str, closure: Optional[frozenset]) -> bool:
     return path not in closure
 
 
+def outside_build_and_test(files: list[str], repo: Path = REPO_ROOT) -> set:
+    """The files among files no Build and Test job uses: OUTSIDE_BUILD_AND_TEST,
+    and the CI outside build_and_test_closure (unused_ci), a changed script/ci
+    file the checkout lacks still counting as named. decide() sets them
+    aside; devkit_swap.py verify --carry lets a push after a swap commit
+    change them."""
+    gone = frozenset(f.rsplit("/", 1)[1] for f in files
+                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
+    closure = build_and_test_closure(repo, gone)
+    return {f for f in files if OUTSIDE_BUILD_AND_TEST.match(f) or unused_ci(f, closure)}
+
+
 # The workflows that build what goes into a product package: the product
 # builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
 # into the packages). build_closure follows them as build_and_test_closure
@@ -1837,6 +1907,9 @@ class Decision:
     xclbin_compare_only: bool = False
     # The head is a verified dev-kit swap commit (devkit_swap.py verify).
     swap_verified: bool = False
+    # The swap commit whose verdict the head carries, when it is no swap
+    # commit itself (devkit_swap.py verify --carry); "" otherwise.
+    swap_carried: str = ""
     # The API test modules the change adds or edits (api_modules, API_TEST_MODULE).
     api_modules: list = field(default_factory=list)
     # Why some changed product file reaches beyond the families it names
@@ -1896,6 +1969,10 @@ class Decision:
                 and (product or (not self.run_tests and bool(self.devkit_families)))
                 and bool(self.families or self.frontend_families or self.new_models or self.devkit_families))
     reasons: list = field(default_factory=list)
+    # How the change moves the derived engine and frontend tables, base ->
+    # head (family_table_changes), which main reports: in no output, and
+    # nothing here decides by it.
+    table_changes: list = field(default_factory=list)
 
     def full_families(self) -> set:
         """families (see the docstring): those the pr tier tests every model
@@ -1925,11 +2002,14 @@ class Decision:
                             "dev-kit source changed since (devkit_swap.py check verifies it): nothing staged "
                             "again; the product tests test the committed files")
 
-    def skip_for_swap(self) -> None:
+    def skip_for_swap(self, carried: str = "") -> None:
         """A verified swap commit: the run that tested its parent built and
         NPU-tested exactly these binaries, so nothing is built or tested
-        again; only devkit-static (the catalog check) runs."""
+        again; only devkit-static (the catalog check) runs. carried: the head
+        is no swap commit but carries the verdict of that one (devkit_swap.py
+        verify --carry: nothing it changed since needs a test)."""
         self.swap_verified = True
+        self.swap_carried = carried
         self.run_tests = False
         self.suites = set()
         self.families = set()
@@ -1951,6 +2031,11 @@ class Decision:
         self.deb = False
         self.msi = False
         self.api_modules = []
+        if carried:
+            self.reasons.append(f"verified dev-kit swap, carried from swap {carried[:10]}: the head is no swap commit, "
+                                "but nothing it changed since needs a test (devkit_swap.py verify --carry): no "
+                                "product build, NPU test, dev-kit build, staging or bench; devkit-static only")
+            return
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
 
@@ -2090,6 +2175,9 @@ class Decision:
         return bool(sel.shared) if sel.known else self.bench_source_changed()
 
     def summary(self) -> str:
+        if self.swap_verified and self.swap_carried:
+            return (f"verified dev-kit swap, carried from swap {self.swap_carried[:10]}: builds and NPU tests "
+                    "skipped; devkit-static runs")
         if self.swap_verified:
             return "verified dev-kit swap commit: builds and NPU tests skipped; devkit-static runs"
         devkit = f"; dev kit: {self.devkit_value().replace(',', ', ')}" if self.devkit_areas else ""
@@ -2210,6 +2298,7 @@ class Decision:
                 "devkit_bench_models": self.bench_models_value(),
                 "devkit_bench_shared": str(self.bench_shared()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
+                "swap_carried": self.swap_carried,
                 "deb": str(self.deb).lower(),
                 "msi": str(self.msi).lower(),
                 "build": str(self.builds()).lower(),
@@ -2507,8 +2596,263 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
     d.reasons.append(f"{path}: entries changed in {what}")
 
 
-def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tuple[str, tuple]]:
-    """(why, families) for a path inside one engine's code, else None."""
+# C++ string and character literals, and comments (cpp_code).
+CPP_SKIP = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.DOTALL)
+# A class or struct definition: its name and its base clause, if any.
+CPP_CLASS = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?(?::([^{;]*))?\{")
+# builtin_frontends.cpp: Register<Class>(registry, "family").
+FRONTEND_REGISTRATION = re.compile(r'\bRegister\s*<\s*([\w:]+)\s*>\s*\(\s*\w+\s*,\s*"([^"\\]+)"\s*\)')
+# Every Register<...> call in it, read by FRONTEND_REGISTRATION or not.
+FRONTEND_REGISTER_CALL = re.compile(r"\bRegister\s*<")
+# A quoted #include of a frontend header (FRONTEND_HEADER).
+FRONTEND_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"AutoModel/modeling_(\w+)\.hpp"', re.MULTILINE)
+
+
+def read_file(repo: Path, path: str) -> Optional[str]:
+    """A repository file's text in repo's checkout, None if unreadable."""
+    try:
+        return (repo / path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def cpp_code(text: str) -> str:
+    """C++ source with its backslash-newlines joined, as the compiler does
+    first, and its comments blanked, string literals kept: a registration,
+    class or #include in a comment is none."""
+    text = re.sub(r"\\\r?\n", "", text)
+    return CPP_SKIP.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", text)
+
+
+def base_classes(clause: Optional[str]) -> list:
+    """The classes a base clause names (": public A, private ns::B<T>": A, B)."""
+    clause = clause or ""
+    while True:
+        bare = re.sub(r"<[^<>]*>", "", clause)
+        if bare == clause:
+            break
+        clause = bare
+    return [words[-1] for words in (re.findall(r"\w+", part) for part in clause.split(",")) if words]
+
+
+def read_frontends(read) -> Optional[tuple]:
+    """The frontend registry (see BUILTIN_FRONTENDS): (class -> the
+    families builtin_frontends.cpp registers it for, frontend header name ->
+    the classes it declares, class -> the classes declared with it as a
+    base), from builtin_frontends.cpp and the modeling_<name>.hpp headers it
+    includes, and they include; read: path -> text, or None. None when one
+    of them cannot be read, or when builtin_frontends.cpp has a Register<...>
+    call FRONTEND_REGISTRATION does not read (an extra argument, a templated
+    class, a family named by a constant): its family would be left out of
+    its frontend's with no sign, and a later change to that frontend would
+    not test it."""
+    text = read(BUILTIN_FRONTENDS)
+    if text is None:
+        return None
+    code = cpp_code(text)
+    registrations = FRONTEND_REGISTRATION.findall(code)
+    if len(registrations) != len(FRONTEND_REGISTER_CALL.findall(code)):
+        return None
+    registered: dict = {}
+    for cls, family in registrations:
+        registered.setdefault(cls.rsplit("::", 1)[-1], set()).add(family)
+    declared: dict = {}
+    derived: dict = {}
+    todo = FRONTEND_INCLUDE.findall(code)
+    while todo:
+        name = todo.pop()
+        if name in declared:
+            continue
+        header = read(FRONTEND_HEADER.format(name))
+        if header is None:
+            return None
+        header = cpp_code(header)
+        todo += FRONTEND_INCLUDE.findall(header)
+        declared[name] = []
+        for cls, clause in CPP_CLASS.findall(header):
+            declared[name].append(cls)
+            for base in base_classes(clause):
+                derived.setdefault(base, set()).add(cls)
+    return registered, declared, derived
+
+
+@lru_cache(maxsize=None)
+def checkout_frontends(repo: Path = REPO_ROOT) -> Optional[tuple]:
+    """read_frontends of repo's checkout."""
+    return read_frontends(lambda path: read_file(repo, path))
+
+
+@dataclass
+class FamilyTables:
+    """The name -> families tables engine_families reads (family_tables):
+    engines for the engine libraries, headers and tests, frontends for the
+    AutoModel sources, which fall back to engines. frontends is None when
+    the frontend registry or the catalog cannot be read: every frontend
+    source then belongs to no family."""
+    engines: dict
+    frontends: Optional[dict]
+
+    def engine(self, name: str) -> Optional[tuple]:
+        return self.engines.get(name)
+
+    def frontend(self, name: str) -> Optional[tuple]:
+        if self.frontends is None:
+            return None
+        return self.frontends[name] if name in self.frontends else self.engines.get(name)
+
+
+def family_tables(engines: Optional[DevkitEngines], catalog: Optional[dict[str, dict]] = None,
+                  git: Optional[Git] = None, repo: Optional[Path] = None, side: str = "head") -> FamilyTables:
+    """engine_families' tables as derived (see BUILTIN_FRONTENDS), from
+    engines (the head's engines.json, parsed; None when unreadable: no
+    engine), catalog's families (the head catalog; empty or None: read as the
+    registry is) and the frontend registry, read at git's head, else in
+    repo's checkout (REPO_ROOT). side "base" reads them at git's base, and
+    nowhere else. with_written_rows adds ENGINES and FRONTEND_FAMILIES."""
+    root = repo or REPO_ROOT
+
+    def read(path: str) -> Optional[str]:
+        text = git.show(side, path) if git is not None else None
+        return text if text is not None or side == "base" else read_file(root, path)
+
+    known = {family_of(e) for e in (catalog or load_catalog(read(MODEL_LIST))).values()} - {""}
+
+    def listed(fams: Iterable[str]) -> tuple:
+        """fams the catalog lists, sorted (all of them without a catalog)."""
+        return tuple(sorted(set(fams) & known if known else set(fams)))
+
+    by_engine: dict = {}
+    for name, entry in (engines.engines.items() if engines is not None else ()):
+        name = name[:-4] if name.endswith("_npu") else name
+        by_engine[name] = listed(set(by_engine.get(name, ())) | set(entry["families"]))
+    for name, fams in ENGINE_NAMES.items():
+        by_engine.setdefault(name, listed(fams))
+    # The registry also names families no catalog entry has (qwen3.5-omni):
+    # without the catalog to tell them apart, no frontend is known.
+    registry = None
+    if known:
+        registry = checkout_frontends(root) if git is None else read_frontends(read)
+    by_frontend = None
+    if registry is not None:
+        registered, declared, derived = registry
+
+        def serves(classes: Iterable[str]) -> tuple:
+            """The families of these classes and of every class derived from one."""
+            seen, todo = set(), list(classes)
+            while todo:
+                cls = todo.pop()
+                if cls not in seen:
+                    seen.add(cls)
+                    todo += derived.get(cls, ())
+            return listed({f for cls in seen for f in registered.get(cls, ())})
+
+        by_frontend = {name: serves(classes) for name, classes in declared.items()}
+        for name, classes in FRONTEND_SOURCES.items():
+            by_frontend[name] = listed(set(by_frontend.get(name, ())) | set(serves(classes)))
+    return FamilyTables(by_engine, by_frontend)
+
+
+def with_written_rows(tables: FamilyTables) -> FamilyTables:
+    """tables with each row of ENGINES and FRONTEND_FAMILIES unioned in,
+    where engine_families looked it up: a frontend in FRONTEND_FAMILIES,
+    else in ENGINES, anything else in ENGINES (see ENGINES). A frontend
+    registry that cannot be read (frontends None) stays unread: a row would
+    narrow a frontend source from no family, every suite, to its own."""
+    old = {name: fams for names, fams in ENGINES.items() for name in names}
+
+    def union(a: Optional[tuple], b: Optional[tuple]) -> Optional[tuple]:
+        return None if a is None and b is None else tuple(sorted(set(a or ()) | set(b or ())))
+
+    engines = {name: union(tables.engine(name), old.get(name)) for name in set(tables.engines) | set(old)}
+    if tables.frontends is None:
+        return FamilyTables(engines, None)
+    return FamilyTables(engines, {name: union(tables.frontend(name), FRONTEND_FAMILIES.get(name, old.get(name)))
+                                  for name in set(tables.frontends) | set(FRONTEND_FAMILIES) | set(old)})
+
+
+@lru_cache(maxsize=None)
+def checkout_family_tables(repo: Path = REPO_ROOT) -> FamilyTables:
+    """family_tables of repo's checkout, with_written_rows: what
+    engine_families reads when given no tables."""
+    return with_written_rows(family_tables(DevkitEngines.parse(read_file(repo, DEVKIT_ENGINES)), None, None, repo))
+
+
+# What family_tables reads: a change to one can change what an engine's or
+# a frontend's files test, which main reports (family_table_changes).
+FAMILY_TABLE_INPUTS = re.compile(r"^(flm-dev-kit/FLM_DLL/engines\.json|src/model_list\.json"
+                                 r"|src/common/AutoModel/builtin_frontends\.cpp"
+                                 r"|src/include/AutoModel/modeling_\w+\.hpp)$")
+
+
+def family_table_changes(git: Git, engines: Optional[DevkitEngines], catalog: dict[str, dict],
+                         repo: Optional[Path] = None) -> list[tuple[str, bool]]:
+    """How family_tables differ between base and head (engines: the head's
+    engines.json; catalog: the head's): a (line, warn) pair per engine or
+    frontend ("frontend modeling_gemma4e: +gemma4-moe", False), warn when the
+    line takes a family away (a later change to those files no longer tests
+    it), the entry is gone or a side's frontend registry cannot be read. The
+    review a hand-written table row got, now that a new model adds none
+    (report_table_changes)."""
+    sides = (family_tables(DevkitEngines.parse(git.show("base", DEVKIT_ENGINES)),
+                           load_catalog(git.show("base", MODEL_LIST)), git, repo, "base"),
+             family_tables(engines, catalog, git, repo))
+    out = []
+    for what, (old, new) in (("engine ", [t.engines for t in sides]),
+                             ("frontend modeling_", [t.frontends for t in sides])):
+        if old is None or new is None:
+            if old is not new:
+                out.append((f"frontends: the frontend registry cannot be read at {'base' if old is None else 'head'} "
+                            "(a header missing, a Register<> call that does not parse, or no catalog)", True))
+            continue
+        for name in sorted(set(old) | set(new)):
+            was, now = old.get(name), new.get(name)
+            if was == now:
+                continue
+            if now is None:
+                change, warn = "gone", True
+            elif was is None:
+                change, warn = "new: " + (", ".join(now) or "no family"), False
+            else:
+                taken = [f for f in was if f not in now]
+                change = ", ".join([f"+{f}" for f in now if f not in was] + [f"-{f}" for f in taken])
+                warn = bool(taken)
+            out.append((f"{what}{name}: {change}", warn))
+    return out
+
+
+# The title of family_table_changes' annotations and step summary section.
+TABLE_CHANGES_TITLE = "Engine and frontend families (base -> head)"
+
+
+def report_table_changes(changes: list, summary: Optional[str] = None) -> None:
+    """Prints family_table_changes' (line, warn) pairs as annotations, a
+    warning where warn is set, else a notice, and appends them to summary
+    (the step summary file, when given) as a list: the review signal a
+    model pull request's table rows and literal test edits gave, before
+    family_tables derived the tables."""
+    for line, warn in changes:
+        data = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{'warning' if warn else 'notice'} title={TABLE_CHANGES_TITLE}::{data}")
+    if not (summary and changes):
+        return
+    text = (f"### {TABLE_CHANGES_TITLE}\n\n"
+            "This change moves the families a later change to these engines' or frontends' files tests "
+            "(changes.py family_tables, from engines.json, the frontend registry and the catalog). "
+            "A family marked - is no longer tested by such a change.\n\n"
+            + "".join(f"- `{line}`\n" for line, _ in changes) + "\n")
+    try:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        print(f"::warning::the step summary could not be written: {exc}")
+
+
+def engine_families(path: str, xclbin_families: dict[str, set],
+                    tables: Optional[FamilyTables] = None) -> Optional[tuple[str, tuple]]:
+    """(why, families) for a path inside one engine's code, else None;
+    tables are the head's family_tables (the checkout's when None)."""
+    if tables is None:
+        tables = checkout_family_tables()
     parts = path.split("/")
     if len(parts) < 3 or parts[0] != "src":
         return None
@@ -2524,32 +2868,28 @@ def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tupl
             if parts[3].endswith(".so") and stem.startswith("lib"):
                 stem = stem[3:]
             name = stem[:-4] if stem.endswith("_npu") else stem
-            if name in ENGINE_FAMILIES:
-                return f"engine library {name}", ENGINE_FAMILIES[name]
+            fams = tables.engine(name)
+            if fams is not None:
+                return f"engine library {name}", fams
         return f"library {parts[-1]}, not one engine's", ()
     if top == "include" and sub == "models" and len(parts) >= 5:
         name, kind = parts[3], parts[4]
         if kind == "core" and name in CORE_FAMILIES:
             return f"{name} core backend", CORE_FAMILIES[name]
-        if name in ENGINE_FAMILIES:
-            return f"engine headers {name}", ENGINE_FAMILIES[name]
-        return None
+        fams = tables.engine(name)
+        return None if fams is None else (f"engine headers {name}", fams)
     if top == "common" and sub == "models" and len(parts) >= 5 and parts[3] in CORE_FAMILIES:
         return f"{parts[3]} core backend", CORE_FAMILIES[parts[3]]
     if top in ("include", "common") and sub == "AutoModel" and len(parts) == 4:
         m = re.match(r"modeling_(\w+?)(_image|_audio)?\.(hpp|cpp)$", parts[3])
-        if m and m.group(1) in FRONTEND_FAMILIES:
-            return f"frontend modeling_{m.group(1)}", FRONTEND_FAMILIES[m.group(1)]
-        if m and m.group(1) in ENGINE_FAMILIES:
-            return f"frontend modeling_{m.group(1)}", ENGINE_FAMILIES[m.group(1)]
-        return None
+        fams = tables.frontend(m.group(1)) if m else None
+        return None if fams is None else (f"frontend modeling_{m.group(1)}", fams)
     if top == "test" and len(parts) >= 4:
         name = sub[:-4] if sub.endswith("_npu") else sub
         if name.endswith("_core") and name[:-5] in CORE_FAMILIES:
             return f"{name} tests", CORE_FAMILIES[name[:-5]]
-        if name in ENGINE_FAMILIES:
-            return f"{sub} tests", ENGINE_FAMILIES[name]
-        return None
+        fams = tables.engine(name)
+        return None if fams is None else (f"{sub} tests", fams)
     if top == "xclbins":
         # src/xclbins/<folder>/**: the families of the catalog entries that
         # load their kernels from that folder (see xclbin_folders).
@@ -2606,11 +2946,14 @@ def load_devkit_engines(text: Optional[str] = None) -> Optional[DevkitEngines]:
     return DevkitEngines.parse(text)
 
 
-def every_engine_family(engines: Optional[DevkitEngines]) -> set:
-    """Every dev-kit engine's families; ENGINES' if engines.json is unreadable."""
+def every_engine_family(engines: Optional[DevkitEngines], catalog_text: Optional[str] = None) -> set:
+    """Every dev-kit engine's families. When engines.json is unreadable, the
+    family of every NPU entry of the catalog (catalog_text, the head's;
+    None: the checkout's), each of which some engine serves."""
     if engines is not None:
         return engines.all_families()
-    return {f for fams in ENGINES.values() for f in fams}
+    catalog = load_catalog(catalog_text) or load_catalog(read_file(REPO_ROOT, MODEL_LIST))
+    return {family_of(e) for mid, e in catalog.items() if not runs_on_gpu(mid, e)} - {""}
 
 
 def engine_library_files(engines: Optional[DevkitEngines], repo: Path = REPO_ROOT) -> frozenset:
@@ -2676,9 +3019,10 @@ def devkit_wide(files: list[str], engines: Optional[DevkitEngines], git: Optiona
 
 def add_devkit_families(d: Decision, files: list[str], code: list[str],
                         engines: Optional[DevkitEngines], git: Optional[Git],
-                        engine_libs: frozenset = frozenset()) -> None:
+                        engine_libs: frozenset = frozenset(), catalog_text: Optional[str] = None) -> None:
     """d.devkit_families for the changed dev-kit files and the product files
-    that select the dll area (see devkit_families in the docstring)."""
+    that select the dll area (see devkit_families in the docstring);
+    catalog_text is the head catalog's (every_engine_family)."""
     # The first path that needs every engine's families; one whose reach is
     # not known keeps the whole tier (tier_block).
     everything, unknown, hit = devkit_wide(files, engines, git)
@@ -2688,7 +3032,7 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
         if not DEVKIT_CI.match(path) and "dll" in (devkit_from_product(path, engine_libs) or ()):
             everything = everything or f"{path} (linked by the dev-kit engines)"
     if everything:
-        d.devkit_families = every_engine_family(engines)
+        d.devkit_families = every_engine_family(engines, catalog_text)
         d.devkit_everything = True
         d.reasons.append(f"{everything}: every dev-kit engine's families")
         return
@@ -2805,7 +3149,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
-        d.devkit_families = every_engine_family(devkit_engines)
+        d.devkit_families = every_engine_family(devkit_engines, head_catalog_text)
         d.bench_source = "changed files unknown"
         d.bench_selection = bench_select().unknown("changed files unknown")
         d.reasons.append("changed files unknown (new branch, shallow clone or force-push): "
@@ -2847,17 +3191,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         return d
 
     root = repo or REPO_ROOT
-    gone = frozenset(f.rsplit("/", 1)[1] for f in files
-                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (root / f).exists())
-    closure = build_and_test_closure(root, gone)
-
-    def is_outside(f: str) -> bool:
-        return bool(OUTSIDE_BUILD_AND_TEST.match(f)) or unused_ci(f, closure)
-
-    outside = [f for f in files if is_outside(f) and not is_non_code(f)]
+    unused = outside_build_and_test(files, root)
+    outside = [f for f in files if f in unused and not is_non_code(f)]
     if outside:
         d.outside = outside
-        files = [f for f in files if not is_outside(f)]
+        files = [f for f in files if f not in unused]
         d.reasons.append(f"{len(outside)} file(s) no Build and Test job uses, e.g. {outside[0]}: "
                          "nothing built or tested for them here (OUTSIDE_BUILD_AND_TEST, or CI "
                          "outside build_and_test_closure)")
@@ -2920,7 +3258,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 
     in_devkit = set(devkit) | set(no_bitstream)
     code = [f for f in files if not is_non_code(f) and f not in in_devkit]
-    add_devkit_families(d, files, code, devkit_engines, git, engine_libs)
+    add_devkit_families(d, files, code, devkit_engines, git, engine_libs, head_catalog_text)
     d.suites = set()  # narrowed per file below; None once any file is unscoped
     if not code:
         d.run_tests = False
@@ -2970,6 +3308,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     gpu_fams = gpu_families(head_catalog)
     d.gpu_smallest = gpu_smallest_models(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
+    tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
 
     gpu_code = []
     for path in code:
@@ -2978,7 +3317,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.reasons.append(f"{path}: packaged or checks a package, which no NPU or GPU test "
                              "observes: packages build, no suite for it")
             continue
-        hit = None if SHARED_TESTS.match(path) else engine_families(path, xclbin_families)
+        hit = None if SHARED_TESTS.match(path) else engine_families(path, xclbin_families, tables)
         if hit is None:
             hit = next(((why, fams) for why, pattern, fams in SUBSYSTEMS
                         if re.match(pattern, path)), None)
@@ -3203,13 +3542,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "catalog diffs and changed lines still come from git.")
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
     parser.add_argument("--github-output", action="store_true",
-                        help="Also append the outputs to $GITHUB_OUTPUT.")
+                        help="Also append the outputs to $GITHUB_OUTPUT, and the change to the engine and "
+                             "frontend tables (family_table_changes) to $GITHUB_STEP_SUMMARY when that is set.")
     parser.add_argument("--event", default="",
                         help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"),
                         help="\"true\": the head is a verified dev-kit swap commit (devkit_swap.py verify), "
                              "so nothing is built or tested again")
+    parser.add_argument("--swap-carried", default="",
+                        help="with --swap-verified true: the head is no swap commit but carries the verdict "
+                             "of this one (devkit_swap.py verify --carry)")
     args = parser.parse_args(argv)
+    if args.swap_carried and not SHA.match(args.swap_carried):
+        parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
 
     known_base = bool(args.base.strip("0 "))
     git = Git(args.repo, args.base, args.head) if known_base else None
@@ -3241,7 +3586,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     decision.merge_group = args.event == "merge_group"
     decision.push = args.event == "push"
     if args.swap_verified == "true":
-        decision.skip_for_swap()
+        decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
     if decision.pull_request and (decision.run_tests or decision.devkit_families):
@@ -3260,8 +3605,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if decision.one_model_families():
         decision.reasons.append("reached through their frontend alone: the pr tier tests one model of each of "
                                 + ", ".join(sorted(decision.one_model_families())) + " (one_model_families)")
+    # Here, not in decide: it decides nothing, and ci_select.py's compare
+    # and the HRX pin's second decision would derive both sides' tables again.
+    if git and files and any(FAMILY_TABLE_INPUTS.match(f) for f in files):
+        decision.table_changes = family_table_changes(git, devkit_engines, load_catalog(head_catalog), args.repo)
     for reason in decision.reasons:
         print(f"changes: {reason}")
+    report_table_changes(decision.table_changes,
+                         os.environ.get("GITHUB_STEP_SUMMARY") if args.github_output else None)
     outputs = decision.outputs()
     for key, value in outputs.items():
         print(f"{key}={value}")

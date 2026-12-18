@@ -74,7 +74,7 @@ def required_without_tools(api: Api) -> None:
     expect_400(api, {"tool_choice": "required"}, "has no tools")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def function_without_tools(api: Api) -> None:
     """A forced function with no tools at all."""
     expect_400(api, {"tool_choice": function_choice("get_weather")}, "has no tools")
@@ -107,7 +107,7 @@ def uncompilable_schema(api: Api) -> None:
     expect_400(api, {"response_format": json_schema_format("bad", schema)}, "cannot build the decoding grammar")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def unknown_model(api: Api) -> None:
     """A model name the catalog does not have is a 404 on both endpoints, as OpenAI's."""
     model = "no-such-model:1b"
@@ -326,7 +326,7 @@ def shape_follows_route(api: Api) -> None:
     expect(parsed["error"]["param"] == "prompt", f"empty prompt param: {parsed!r:.200}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def wrong_type_is_400(api: Api) -> None:
     """Wrong field types return 400 on both /v1/* and /api/* instead of 500 or 200."""
     msgs = [{"role": "user", "content": "hi"}]
@@ -347,7 +347,7 @@ def wrong_type_is_400(api: Api) -> None:
         _check_ollama_err(st, parsed, 400, f"wrong type {path}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def invalid_generation_parameters(api: Api) -> None:
     """Reject invalid sampling inputs as JSON even when the caller requested SSE."""
     common = [("n", 2), ("n", 0), ("n", "1"), ("max_tokens", 0), ("max_completion_tokens", 0.5),
@@ -385,7 +385,7 @@ def generation_parameter_boundaries(api: Api) -> None:
             expect(reply["usage"]["completion_tokens"] == 1, f"{path}: budget ignored: {reply['usage']}")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def invalid_parameters_precede_model_selection(api: Api) -> None:
     """If validation moves past model selection this gets a model 404, not the parameter 400."""
     for url, prompt in ((api.url, {"messages": user("hi")}), (api.completions_url(), {"prompt": "hi"})):

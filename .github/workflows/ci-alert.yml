@@ -27,9 +27,8 @@ name: CI alert
 #           with exactly its SHA as head whose summary job concluded
 #           success, the rule Build and Test's provenance step applies
 #           too) opens or comments on the one "push to main bypassed the
-#           merge queue" issue; until
-#           then that run writes nothing. None of this happens before the
-#           queue is on (.github/ci/MERGE_QUEUE.md)
+#           merge queue" issue, which says what to check; until then that
+#           run writes nothing. None of this happens before the queue is on
 #
 # Trust: workflow_run runs this file and the script from the default branch,
 # never a pull request's version, and the run it reads is one of main or of
