@@ -1256,7 +1256,7 @@ class HipepSmoke(unittest.TestCase):
                      "src/include/qwen3_tts/modeling_qwen3_tts.hpp"):
             with self.subTest(path=path):
                 out = self.out(path)
-                self.assertEqual((families(out), out["suites"]), ({"qwen3-tts"}, "tts"))
+                self.assertEqual((families(out), one_model(out), out["suites"]), (set(), {"qwen3-tts"}, "tts"))
 
     def test_tts_engine_tests_the_tts_models(self):
         out = self.out("flm-dev-kit/FLM_DLL/detail/qwen3_tts_npu/qwen3_tts_npu.cpp")
