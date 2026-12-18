@@ -64,14 +64,14 @@ bool Nanbeige::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 

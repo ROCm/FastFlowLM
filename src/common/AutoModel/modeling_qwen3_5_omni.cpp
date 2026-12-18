@@ -264,7 +264,7 @@ bool Qwen3_5_Omni::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
         header_print("FLM", "Total images: " << total_images);
         templated_text = this->apply_chat_template(qwen_messages, input.tools, meta_info.continue_final_message);
     }
-    else { // CLI Processing
+    else if (!meta_info.text_completion) { // CLI Processing
         // ---- image preprocessing ----
         for (const auto& img_str : input.images) {
             qwen3_5_omni_image_t image = this->load_image(img_str);
@@ -321,7 +321,7 @@ bool Qwen3_5_Omni::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
     }
 
 
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // ---- expand soft-token placeholders ----
     int total_image_tokens = 0;
@@ -374,7 +374,7 @@ bool Qwen3_5_Omni::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
 
     size_t n = tokens.size();
     // a continued message keeps all its tokens: they are the client's text, not the generation prompt
-    tokens.resize(n - (meta_info.continue_final_message ? 0 : 4));
+    tokens.resize(n - (meta_info.preserve_prompt_tokens() ? 0 : 4));
     this->_begin_turn(meta_info, tokens);
 
     // where each image and audio clip sits in the prompt that is prefilled: images are runs of
@@ -552,8 +552,8 @@ std::string Qwen3_5_Omni::generate(chat_meta_info_t& meta_info, int length_limit
     // for the forward after an EOS). Keep that much room under MAX_L, or those
     // forwards write past the end of the engine's KV window and corrupt it for
     // every later request. A continued message has no preamble: no lead.
-    const uint32_t engine_lead = meta_info.continue_final_message ? 0 : 4;
-    if (!meta_info.continue_final_message && this->total_tokens + engine_lead >= this->MAX_L) {
+    const uint32_t engine_lead = meta_info.preserve_prompt_tokens() ? 0 : 4;
+    if (!meta_info.preserve_prompt_tokens() && this->total_tokens + engine_lead >= this->MAX_L) {
         header_print("WARNING", "Max length reached, stopping generation...");
         meta_info.stop_reason = MAX_LENGTH_REACHED;
         return result;
@@ -565,7 +565,7 @@ std::string Qwen3_5_Omni::generate(chat_meta_info_t& meta_info, int length_limit
     int sampled_token;
     int last_sampled_token;
 
-    if (meta_info.continue_final_message) {
+    if (meta_info.preserve_prompt_tokens()) {
         // the prompt ends inside the client's message (insert() trimmed nothing):
         // no empty think block, the output starts from insert()'s sample
         last_sampled_token = this->last_token;

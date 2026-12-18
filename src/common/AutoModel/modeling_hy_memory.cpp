@@ -144,9 +144,10 @@ bool HyMemory::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     }
 
     this->profiler_list[TKOEN_ENCODE_TIME].start();
-    std::string templated_text = this->apply_chat_template(messages, input.tools);
+    std::string templated_text;
+    if (!meta_info.text_completion) templated_text = this->apply_chat_template(messages, input.tools);
     // the template already starts with <bos>; encode() adds no second one
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     if (kHrxRuntime && (meta_info.max_prefill_len <= 0 || meta_info.max_prefill_len > kHrxMaxPrefillChunk)) {

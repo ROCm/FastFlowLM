@@ -114,10 +114,14 @@ class KnownFailures:
          "labels": ["*"], "owner": "<login>", "issue": "<url>", "expires": "YYYY-MM-DD",
          "why": "<one line>"}
     case, models and labels (the job's --label) are fnmatch patterns; models
-    and labels default to every one. A portable test job runs its chat suite
-    as a part of its own, labelled <label>-chat (build-and-test.yml): an
-    entry for that job's chat failures names <label>-chat, or <label>* for
-    both parts. A FAIL that matches an entry whose
+    and labels default to every one. A portable test job runs its chat
+    part (the chat suite, and on a pull request whose chat suite runs a
+    panel beside api also asr, embedding, rerank and decision: run.py
+    chat_part) as a job of its own, labelled <label>-chat
+    (build-and-test.yml): an entry for that part's failures names
+    <label>-chat, or <label>* for both parts. An entry for asr, embedding,
+    rerank or decision names <label>* (or "*"): which part runs them, and
+    so their label, depends on the run. A FAIL that matches an entry whose
     expires is today or later becomes a WARN that names the entry, so the
     run (the nightly above all) stays green and a new failure stands out. An
     expired entry is ignored: its failure fails the run again, and ci-alert

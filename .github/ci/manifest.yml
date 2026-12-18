@@ -112,12 +112,14 @@ rules:
   # a new script/ci file matches no rule until someone says which kind it is.
   - {paths: [".github/script/ci/test_*.py", ".github/script/ci/check_internal_refs.py",
              ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
+             ".github/script/ci/mq_sweep.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
              ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
+             ".github/workflows/mq-sweep.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
   # The oga-hipep bench: Test Windows HIPEP runs it on the full tier only
@@ -480,7 +482,23 @@ switches:
     # Not a dual path until the merge queue goes live: "false" keeps today's
     # pull request coverage. What "true" changes is in build-and-test.yml
     # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job; a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. The push to main the queue tested no longer reads it (CI_PUSH_RETEST, since 2026-12-17): it runs no NPU test job but Test Windows HIPEP on a kind the queue left out. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    owner: zaneni6
+  # A push to main the merge queue tested runs no NPU test job; "true"
+  # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
+  # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
+  # 21 were queue-tested and re-ran every NPU test job, and the provenance
+  # step agreed with an independent check on all 50 (MERGE_QUEUE.md has the
+  # numbers). Rollback: gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM
+  # --body true.
+  CI_PUSH_RETEST:
+    values: ["false", "true"]
+    default: "false"
+    legacy: "true"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
+    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

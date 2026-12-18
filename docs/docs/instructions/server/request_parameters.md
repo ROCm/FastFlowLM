@@ -20,6 +20,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [The Penalty Window](#-the-penalty-window)
 - [`seed` and Repeatable Output](#-seed-and-repeatable-output)
 - [Reasoning in `reasoning_content`](#-reasoning-in-reasoning_content)
+- [Pre-rendered text prompts](#pre-rendered-text-prompts)
 - [Completion response shape](#completion-response-shape)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
@@ -187,6 +188,12 @@ The tags (`<think>…</think>`, Gemma4's thought channel, gpt-oss's `analysis` c
 Reasoning tokens count toward `max_tokens` and `completion_tokens`, and they enter the [penalty window](#-the-penalty-window) like any other generated token. `/v1/completions` returns the raw text, tags included.
 
 Turning thinking on and off, streaming examples and the full message format: [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/).
+
+## Pre-rendered text prompts
+
+`POST /v1/completions` tokenizes the supplied text on both GPU and NPU, then generates a continuation. The caller supplies any model-specific formatting and generation markers. If the tokenizer requires a beginning-of-sequence token, FLM adds it only when the prefix lacks it. This route accepts text prefixes and rejects media placeholders.
+
+For a user message that FLM should format, send `{"messages": [{"role": "user", "content": "..."}]}` to `/v1/chat/completions`. Read `choices[0].message` in a non-streamed response or `choices[0].delta` in a stream.
 
 ## Completion response shape
 

@@ -29,6 +29,7 @@
 #include "launch/txn/elf.hpp"
 #endif
 #include "npu_utils/npu_utils.hpp"
+#include "npu_utils/runtime_wait.hpp"
 #include "qwen4_moe_attn_npu.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_hct.hpp"
@@ -365,6 +366,7 @@ struct npu_prefill::Impl {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "qwen4_moe prefill: switch run: %s\n", e.what());
         }
+        flm::npu::release_failed_run(*pre);   // a switch run that did not complete is not freed (XRT aborts the process)
         pre.reset();
     }
     ~Impl() {
@@ -601,6 +603,8 @@ struct npu_prefill::Impl {
                 for (size_t i = runq_done + 1; i < runq.size(); i++) {
                     try { runq[i].run.wait(); } catch (...) {}
                 }
+                // the runs are not used again; one that did not complete is not freed (XRT aborts the process)
+                for (size_t i = runq_done; i < runq.size(); i++) flm::npu::release_failed_run(runq[i].run);
                 std::vector<queued> again(std::make_move_iterator(runq.begin() + (std::ptrdiff_t)runq_done), std::make_move_iterator(runq.end()));
                 runq.clear();
                 runq_done = 0;
@@ -631,6 +635,7 @@ struct npu_prefill::Impl {
         queue_runs = false;
         for (size_t i = runq_done; i < runq.size(); i++) {
             try { runq[i].run.wait(); } catch (...) {}
+            flm::npu::release_failed_run(runq[i].run);   // one that did not complete is not freed (XRT aborts the process)
         }
         runq.clear();
         runq_done = 0;

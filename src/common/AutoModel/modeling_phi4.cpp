@@ -123,12 +123,12 @@ bool Phi4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
     if (!input.messages.empty())
         rendered = apply_chat_template(input.messages, nlohmann::ordered_json::object(),
                                        meta_info.continue_final_message);
-    else {
+    else if (!meta_info.text_completion) {
         nlohmann::ordered_json messages = nlohmann::ordered_json::array();
         messages.push_back({{"role", "user"}, {"content", input.prompt}});
         rendered = apply_chat_template(messages);
     }
-    std::vector<int> tokens = tokenizer->encode(rendered);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, rendered);
     profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     if (is_cancelled()) {

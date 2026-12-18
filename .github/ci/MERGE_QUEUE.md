@@ -5,18 +5,21 @@ Nothing in CI changes until an owner does the steps below: `merge_group`
 runs only exist once ruleset 27945553 has the merge queue rule, and
 everything keyed on the repository variable `CI_MQ_LIVE` keeps today's
 behaviour while it is unset or `false`. Until `CI_MQ_LIVE` is `true`, a
-pull request keeps today's coverage (the variant cases on every variant), and so
-does every push to main, queue-tested or not.
+pull request keeps today's coverage (the variant cases on every variant). A
+push to main the queue tested ([Queue-tested](#queue-tested)) runs no NPU
+test job whatever `CI_MQ_LIVE` says (except Test Windows HIPEP on a kind the
+queue left out); a bypass push runs them all, as before.
 
-**Current state (2026-12-16):**
+**Current state (2026-12-17):**
 - **The queue is on.** P2 and P6c are done: ruleset 27945553 has the merge queue rule, `summary` is required, and the bypass mode is `pull_request`.
 - **No runner is reserved.** The 5 runners went back to `sweep` the same day, `ci-mq` was taken off them and `CI_MQ_RUNNER_LABEL` is unset, so the queue's NPU jobs ask for `sweep` like everything else.
   - Why: the queue ran a few entries a day while the reserved machines, about a third of the NPU pool, sat idle and pull requests waited.
   - Step 3's runner part below is how to reserve them again if the queue's wait grows, for example once `CI_MQ_LIVE` moves the variant cases into it (see [Metrics to watch](#metrics-to-watch)).
 - **`CI_MQ_LIVE` is unset.**
-- **A pull request tests less than the queue.** On a pull request only, `changes.py` narrows the product tests: `families_only` (a change confined to its model families tests those families alone) and `panel` (a change that reaches beyond them, such as shared code, the NPU runtime, the harness or every dev-kit engine, runs the server panel of four small models in every product test job's chat suite, instead of one model of every family). The queue, like a push to main, runs the whole pr tier on every product test job, so a fault that only other models show is found there. Test Windows HIPEP runs its smoke test (`hipep_smoke`) on the pull request, in the queue and on the push to main: one small model, plus the smallest oga-hipep model of each GPU family the change touches (one with new weights is required on the kinds that take changed models instead); the small model runs its core cases alone when it stands in for shared code (`hipep_core_only`), and every case for the oga-hipep backend's own code or the tests of its suites. In the queue the standby STX Halo runs only when the change gives GPU models new weights or no other kind runs (`hipep_machines.py --merge-queue`), so a model larger than `npu-runners` holds (gpt-oss, step3.5) is tested on the pull request and nightly, not in the queue; the nightly is the backstop when a later change touches them. The whole GPU panel runs in the nightly, and for a diff whose reach is not known (changed files unknown, a catalog that cannot be compared or whose fields every model reads).
+- **A queue-tested push to main runs no NPU test job (since 2026-12-17)**, but Test Windows HIPEP on a kind of machine its queue entry left out for size (the standby STX Halo, for a gpt-oss or step3.5 model larger than `npu-runners` holds: `hipep_machines.py --queue-tested`), so such a change is still tested on main's tree before the nightly. This was P6d's push half, split out of `CI_MQ_LIVE`: of the 50 pushes to main from the queue going on to 12-17, 21 were queue-tested and re-ran every NPU test job, and the provenance step agreed with an independent check on all 50 (exit criterion 5). By the jobs API, push runs took 21% of the Windows NPU runners' busy time from 12-16 00:00 UTC to 12-17 08:00, and 13 of those 30 pushes were queue-tested: about 9% of that time went to re-tests. Its builds still run. The rollback re-tests such a push in full: `gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM --body true` (`.github/ci/manifest.yml` switches); `gh variable delete CI_PUSH_RETEST -R ROCm/FastFlowLM` undoes it.
+- **A pull request tests less than the queue.** On a pull request only, `changes.py` narrows the product tests: `families_only` (a change confined to its model families tests those families alone) and `panel` (a change that reaches beyond them, such as shared code, the NPU runtime, the harness or every dev-kit engine, runs the server panel of four small models in every product test job's chat suite, instead of one model of every family). The queue, like a push to main that runs its NPU tests (a bypass), runs the whole pr tier on every product test job, so a fault that only other models show is found there. Test Windows HIPEP runs its smoke test (`hipep_smoke`) on the pull request, in the queue and on a push to main that runs its NPU tests (a bypass; a queue-tested push only on the kinds the queue left out): one small model, plus the smallest oga-hipep model of each GPU family the change touches (one with new weights is required on the kinds that take changed models instead); the small model runs its core cases alone when it stands in for shared code (`hipep_core_only`), and every case for the oga-hipep backend's own code or the tests of its suites. In the queue the standby STX Halo runs only when the change gives GPU models new weights or no other kind runs (`hipep_machines.py --merge-queue`), so a model larger than `npu-runners` holds (gpt-oss, step3.5) is tested on the pull request and nightly, not in the queue; the nightly is the backstop when a later change touches them. The whole GPU panel runs in the nightly, and for a diff whose reach is not known (changed files unknown, a catalog that cannot be compared or whose fields every model reads).
 - **A broad change caps its api picks.** Past `API_BROAD_FAMILIES` (8) touched-family api picks, the pull request, its queue entry and the push to main alike keep the whole api contract on the OS pick, the server panel, the draft families and added models, and run only `test_response_shape` and the changed modules on the others (`plan.py` `api_capped`); otherwise a change across many frontends (#1371) needs three to four hours per XRT job. Most capped families' own tool-call, reasoning and format cases then run in neither the pull request nor the nightly (its api list is nine fixed models), so a broad change trades that coverage for fitting the queue.
-- **A run's portable test jobs take up to eight NPU runners at once.** Each of the four runs as two jobs, chat and the rest (`run.py --part`), besides Test Windows HIPEP and the source and extension jobs. With `max_entries_to_build` 3 the queue alone can ask for 24 of them; a part with no suite selected ends after its checkout. Watch the queue's and the pull requests' NPU queueing ([Metrics to watch](#metrics-to-watch)) before raising `max_entries_to_build`.
+- **A run's portable test jobs take up to eight NPU runners at once.** Each of the four runs as two jobs, chat and the rest (`run.py --part`; on a pull request whose chat suite runs the panel beside api, chat also takes asr, embedding, rerank and decision), besides Test Windows HIPEP and the source and extension jobs. With `max_entries_to_build` 3 the queue alone can ask for 24 of them; a part with no suite selected ends after its checkout. Watch the queue's and the pull requests' NPU queueing ([Metrics to watch](#metrics-to-watch)) before raising `max_entries_to_build`.
 
 What already follows the queue by itself, once the rule is on:
 
@@ -36,6 +39,10 @@ What already follows the queue by itself, once the rule is on:
   (environment `devkit-auto-swap`). A failure counts as open on main when
   an open `ci-failure` issue has the same case and the same error. Nothing
   is said on an entry the queue has rebuilt.
+- `mq-sweep.yml` cancels, every ten minutes, the Build and Test runs of
+  entries the queue dropped or rebuilt: their `gh-readonly-queue/...`
+  branch is gone or points at another commit (Q4 below,
+  `.github/script/ci/mq_sweep.py`).
 - `ci-alert.yml` reads every push run of main (first attempt). Once main's
   rules require the queue, a push that is not queue-tested (see
   [Queue-tested](#queue-tested)) opens or comments on the one issue "push
@@ -45,8 +52,8 @@ What already follows the queue by itself, once the rule is on:
 ### Queue-tested
 
 One rule, applied by both Build and Test's "Merge queue provenance" step
-(which decides whether a push to main skips its NPU tests once
-`CI_MQ_LIVE` is `true`) and ci-alert's bypass check: a push SHA counts as
+(which decides whether a push to main skips its NPU tests, unless
+`CI_PUSH_RETEST` is `true`) and ci-alert's bypass check: a push SHA counts as
 queue-tested if and only if a `merge_group` run of Build and Test has
 exactly that head SHA and its `summary` job concluded `success`. Not the
 whole run's conclusion (a job `summary` does not judge may fail while the
@@ -89,7 +96,7 @@ is measured on real `merge_group` runs, from P6c on. P6b only prepares.
 | 1 | P6a | Build and Test has `merge_group:`, `summary` judges it, `npu-gate` fails every fork entry closed, the push's "Merge queue provenance" step, `CI_MQ_RUNNER_LABEL`; ci-alert handles `merge_group` (on main with this runbook) | pull request | none: no `merge_group` event exists yet | 1–2 days | revert the pull request |
 | 2 | P6b | Preparation only: pick the 5 runners, write `ruleset-p6c.json` and check the live ruleset against "before" (or `ruleset-p2.json`), check the preconditions, announce the day. **No label, variable or ruleset change** | owner | none | — | nothing to undo |
 | 3 | P6c | One window: label the 5 runners `ci-mq` and take `sweep` off them, set `CI_MQ_RUNNER_LABEL=ci-mq`, then one ruleset PUT: the merge queue rule, `summary` required, bypass mode `pull_request` (`require_code_owner_review` is `true` already: P2 is a precondition). `CI_MQ_LIVE` stays unset. Answer the questions in [Q4](#what-to-verify-during-p6c-q4) | admin | every merge goes through the queue; a failing queue run removes the entry; fork entries fail at `npu-gate`; the queue's Linux and Windows NPU jobs run on the reserved runners; pull requests and pushes to main are tested as today | 1 week of exit criteria 1–7 | PUT `ruleset-p2.json` (code-owner review stays on); delete `CI_MQ_RUNNER_LABEL`; give the 5 runners `sweep` back and remove `ci-mq` |
-| 4 | P6d | `CI_MQ_LIVE=true` | admin | a pull request runs the variant cases on the primary variant's jobs only (the same jobs as before; test-win-hrx runs core cases only, test-win-xrt core plus os-sensitive cases); a queue-tested push to main runs no NPU test job (`CI_MQ_LIVE` plus `mq-tested`) | 2 weeks | `CI_MQ_LIVE=false` |
+| 4 | P6d | `CI_MQ_LIVE=true` | admin | a pull request runs the variant cases on the primary variant's jobs only (the same jobs as before; test-win-hrx runs core cases only, test-win-xrt core plus os-sensitive cases). The queue-tested push already runs no NPU test job but Test Windows HIPEP on a kind the queue left out (since 2026-12-17, `CI_PUSH_RETEST` unset) | 2 weeks | `CI_MQ_LIVE=false` |
 
 P6c blocks every merge from its first day. If the queue itself misbehaves,
 the rollback (turning the rule off) takes effect at once.
@@ -309,13 +316,16 @@ gh variable list -R ROCm/FastFlowLM | grep CI_MQ_LIVE
 What changes: a pull request runs the variant cases on the primary
 variant's jobs only. The jobs it runs do not change, but at case level
 test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive
-cases; the queue's run tests the variant cases on every variant. A push to main
-that is queue-tested ([Queue-tested](#queue-tested)) runs no NPU test job
-(`CI_MQ_LIVE` plus the changes job's `mq-tested`); its builds still run. A
-bypass push runs them as before. Test Windows HIPEP's whole GPU panel runs in
-the nightly only, whatever `CI_MQ_LIVE` says: the pull request, the queue and
-a push that runs NPU jobs (a bypass, or any push while `CI_MQ_LIVE` is unset)
-run its smoke test (`hipep_smoke`), whose smoke model runs its core cases
+cases; the queue's run tests the variant cases on every variant. A push to
+main that is queue-tested ([Queue-tested](#queue-tested)) already runs no NPU
+test job whatever `CI_MQ_LIVE` says, except Test Windows HIPEP on a kind the
+queue left out (since 2026-12-17; `CI_PUSH_RETEST=true` re-tests it in full);
+a bypass push runs them as before. Test Windows HIPEP's whole GPU panel runs
+in the nightly only, whatever `CI_MQ_LIVE` says: the pull request, the queue
+and a push that runs NPU jobs (a bypass, a queue-tested one while
+`CI_PUSH_RETEST` is `true`, or one on the kinds the queue left out) run its
+smoke test (`hipep_smoke`),
+whose smoke model runs its core cases
 alone when it stands in for shared code (`hipep_core_only`).
 
 Rollback: `gh variable set CI_MQ_LIVE -R ROCm/FastFlowLM --body false`.
@@ -340,11 +350,21 @@ then switch again.
    push warns "merge queue bypass", runs its NPU tests and lands in the
    bypass issue. Do not go to P6d then; the rule has to change first, in
    both places it lives.
-2. **Does GitHub cancel a run when it deletes the queue ref?** Remove an
-   entry by hand while its run is going and look at that run's conclusion.
-   If it keeps running, Build and Test needs an early step that ends a
-   `merge_group` run whose `gh-readonly-queue/...` ref is gone. (ci-alert
-   already says nothing on a failed run whose entry the queue has rebuilt.)
+2. **Does GitHub cancel a run when it deletes the queue ref?** No. On
+   2026-12-17, two bypass merges made the queue rebuild #1345 and #1532.
+   Their old `gh-readonly-queue/...` branches were deleted, but four of
+   those branches' runs kept going or waiting on NPU runners while 28
+   Windows test jobs queued behind them. `mq-sweep.yml`
+   (`.github/script/ci/mq_sweep.py`) now cancels such runs every ten
+   minutes: every Build and Test `merge_group` run that is queued or in
+   progress and whose branch the git refs API answers 404 for, or names
+   another commit than the run's (a re-added last entry gets the same name
+   on the same base). A cancelled
+   run concludes `cancelled`, which ci-alert ignores (it acts on `failure`).
+   To pause it: `gh workflow disable mq-sweep.yml -R ROCm/FastFlowLM`. To see
+   what it would cancel now: `gh workflow run mq-sweep.yml -R ROCm/FastFlowLM`,
+   a dry run by default. A bypass merge while the queue holds entries
+   rebuilds them all; merge through the queue then.
 3. **Is the head check kept on the queue path?** The auto-swap bot and
    ci-alert's retry pass `expectedHeadOid`; check that GitHub refuses it
    for a stale head (a test pull request, `gh api graphql` with
@@ -384,7 +404,9 @@ week before step 4.
 5. Every queue merge's push run is queue-tested: its "Merge queue
    provenance" step set `mq-tested` ("its summary passed, the merge queue
    tested this push"), and the `ci-mq:bypass` issue holds only pushes
-   accounted for. This is the push skip `CI_MQ_LIVE` turns on.
+   accounted for. The push skip relies on it, and has been on since
+   2026-12-17 (`CI_PUSH_RETEST` unset): from the queue going on to then it
+   held for all 50 pushes (21 queue-tested, 29 bypasses).
 6. The questions in [Q4](#what-to-verify-during-p6c-q4) have answers.
 7. Windows coverage after P6d: for each failure in test-win-xrt or
    test-win-hrx on a pull request run that week, read the case's tier in

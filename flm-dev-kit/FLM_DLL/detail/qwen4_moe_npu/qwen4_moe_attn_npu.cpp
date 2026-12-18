@@ -17,6 +17,7 @@
 #include <stdexcept>
 
 #include "npu_utils/npu_utils.hpp"
+#include "npu_utils/runtime_wait.hpp"
 #include "qwen4_moe_pool.hpp"
 
 namespace q4m {
@@ -111,6 +112,7 @@ struct npu_attn::Impl {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "qwen4_moe: prefill attention switch run: %s\n", e.what());
         }
+        flm::npu::release_failed_run(*pre);   // a switch run that did not complete is not freed (XRT aborts the process)
         pre.reset();
     }
 
