@@ -203,8 +203,10 @@ apply(core, EDITS)
 for name, edits in IRON_EDITS.items():
     apply(iron / name, edits)
 # the flat group loops of d1o_bfpkv.h pipeline only if the post-RA pipeliner may go above its default II cap
+# The upstream mlir-aie port appends ${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS} to this line
+# (07-porting-guide.md step 3), so the anchor has to carry them or it matches nothing.
 apply(root / "makefiles/common.mk", [
-    ("--target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16\n",
-     "--target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16"
+    ("--target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 ${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS}\n",
+     "--target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 ${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS}"
      " -mllvm -aie-postpipeliner-maxii=140\n"),
 ])

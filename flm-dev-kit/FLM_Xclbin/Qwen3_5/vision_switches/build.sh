@@ -16,6 +16,19 @@
 # Each app is built from a copy of its unit (`make kernel MODEL_TYPE=...`, its iron/ design with the unit's IRON_ARGS
 # for that MODEL_TYPE, aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees
 # are left alone; the toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md).
+#
+# Ported to upstream Xilinx/mlir-aie. Six toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/.
+#   5. --alloc-scheme=basic-sequential is gone with no replacement. The acc16 matmul's two
+#      load-bearing RTPs are pinned in its own IRON design, and check_rtp.py below proves it.
+#   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
@@ -24,10 +37,10 @@ OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 VARIANT=${2:-}
 # beside the output, so the two variants' units build apart
 WORK=$(dirname "$OUT")/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 case "$VARIANT" in
     "")    MM=(MM/host7_mt_variant_bias . mm_bf16_accf32_aie.py QWEN3_5_4B-VISION-MM ""); NAME=qwen3_5_vision ;;
-    acc16) MM=(dequant_mm_bfp16_acc16_512x1024 . dequant_mm_aie.py VISION "--alloc-scheme=basic-sequential")
+    acc16) MM=(dequant_mm_bfp16_acc16_512x1024 . dequant_mm_aie.py VISION "")
            NAME=qwen3_5_vision_acc16 ;;
     *)     echo "unknown variant $VARIANT" >&2; exit 1 ;;
 esac
@@ -52,10 +65,8 @@ build_one() {
     # build/kernel/, or build/<MODEL_TYPE>/kernel/ in the units that fan out
     find "$copy" \( -path '*build/kernel/*' -o -path '*build/*/kernel/*' \) -name '*.o' -exec cp {} "$out/" \;
     # shellcheck disable=SC2086
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
