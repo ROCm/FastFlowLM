@@ -456,7 +456,7 @@ class Anchor(Case):
         self.assertEqual([c for c in self.api.calls if c[0] == "jobs"], [("jobs", i) for i in range(112, 102, -1)])
 
     def test_its_merge_commit_is_fetched(self):
-        # The changes job's clone has the run's merge commit from no ref.
+        # The carry-verdict job's clone has the run's merge commit from no ref.
         other = self.tmp / "other"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True)
         self.git("push", "-q", "origin", "feature")
