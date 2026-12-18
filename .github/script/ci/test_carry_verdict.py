@@ -263,12 +263,13 @@ class Anchor(Case):
     def test_what_it_asks_github(self):
         # Build and Test's pull_request runs of the head branch created from
         # the day MAX_AGE and one more day before now, and a run's jobs of
-        # its latest attempt alone (filter=latest).
+        # its latest attempt alone (filter=latest), listed as devkit_swap.py
+        # lists them (JOBS_PER_PAGE at a time).
         self.assert_carries()
         self.assertEqual(self.api.requests, [
             (f"actions/workflows/{cv.WORKFLOW}/runs",
              {"event": "pull_request", "branch": "feature", "created": ">=2026-12-09", "per_page": 100, "page": 1}),
-            ("actions/runs/100/jobs", {"filter": "latest", "per_page": 100, "page": 1})])
+            ("actions/runs/100/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1})])
 
     def test_the_newest_earlier_run_that_passed(self):
         self.commit({"docs/notes.md": b"x\n"}, "docs")
