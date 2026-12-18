@@ -370,6 +370,21 @@ class Anchor(Case):
         self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) was cancelled before any job failed "
                              "(its summary job: failure); run 100 (head ")
 
+    def test_a_failed_carry_verdict_job_does_not_count(self):
+        # The carry-verdict job continues on error and fails no run, but can
+        # still fail outside its steps (Set up job, a lost runner), as
+        # devkit_swap.check_jobs has it: a run cancelled with it as the only
+        # failed job besides summary was cancelled before any job failed.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        cancelled = [dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j for j in jobs("failure")]
+        self.api.jobs_by_run["150"] = cancelled + [{"name": ds.CARRY_VERDICT_JOB, "conclusion": "failure"}]
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) was cancelled before any job failed "
+                             "(its summary job: failure); run 100 (head ")
+
     def test_a_cancelled_run_in_which_a_job_failed_ends_the_search(self):
         # The cancel came after a test job had failed (or timed out): what
         # the run tested failed, so no older run's verdict is carried past

@@ -43,7 +43,8 @@ cancels a pull request's run (or a person does), GitHub concludes the run
 cancelled, and its summary job, which runs whatever happens, fails on the
 jobs the cancel stopped (cancelled_untested). A cancelled run in which a
 job had already failed ends the search; a failed bench job does not count,
-as summary only warns about it.
+as summary only warns about it, nor does the carry-verdict job, which
+fails no run.
 MAX_CANDIDATES runs at most have their jobs read. No anchor: no carry.
 
 The delta: what this run tests (--merge, M_H: GitHub's merge of --head into
@@ -239,9 +240,12 @@ def cancelled_untested(run: dict, jobs: list) -> bool:
     """Whether a run whose summary job failed was cancelled before any of
     its other jobs failed: GitHub concludes the run cancelled, and summary,
     which runs whatever happens, fails on the jobs the cancel stopped. A
-    failed bench job does not count (summary only warns about it)."""
+    failed bench job does not count (summary only warns about it), nor does
+    the carry-verdict job (CARRY_VERDICT_JOB): it continues on error and
+    fails no run, but can still fail outside its steps (Set up job, a lost
+    runner), and devkit_swap.check_jobs passes over it too."""
     return run.get("conclusion") == "cancelled" and not any(
-        isinstance(j, dict) and j.get("name") != ds.SUMMARY_JOB
+        isinstance(j, dict) and j.get("name") not in (ds.SUMMARY_JOB, ds.CARRY_VERDICT_JOB)
         and not str(j.get("name")).startswith(ds.BENCH_JOB_PREFIX) and j.get("conclusion") in FAILED
         for j in jobs)
 
