@@ -779,7 +779,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     gpu_fams = changes.gpu_families(head_catalog)
     d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
-    folder_models = changes.xclbin_folder_models(head_catalog)
+    # changes.kernel_index: the changed kernel files' outputs and the models
+    # that load them, read as changes.py reads them (kernel_models).
+    kernels = changes.kernel_index(code, git, head_catalog, root)
     tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
     # changes.py's reading of a pull request's model wiring (changes.model_wiring):
     # the registries' and the link list's lines reach their families alone.
@@ -825,10 +827,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             else:
                 # changes.add_family_hit: code's families (a frontend's, an
                 # engine's) are one model each on a pull request or a merge
-                # queue entry (one_model_families), a kernel folder's models
-                # one per family (kernel_models), a draft family of two kinds
-                # of drafter in full.
-                changes.add_family_hit(d, path, hit, folder_models=folder_models)
+                # queue entry (one_model_families), a kernel file's output
+                # the smallest model that loads it (kernel_models), a draft
+                # family of two kinds of drafter in full.
+                changes.add_family_hit(d, path, hit, kernels=kernels)
             d.gpu_path_families |= changes.gpu_path_hit(path, hit, gpu_fams)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
