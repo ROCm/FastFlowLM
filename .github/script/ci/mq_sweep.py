@@ -34,9 +34,13 @@ the new branch, with a run of its own.
 
 Fails safe:
   - Any answer for the branch but a 404, or a 200 naming the ref with its
-    commit, leaves the run alone.
+    commit, leaves the run alone; so does a run with no head_sha to compare.
+  - A run younger than GRACE_SECONDS is left alone: a new queue branch the
+    refs API does not show yet would read as dropped, and cancelling a live
+    entry rebuilds every entry behind it. A stale run holds runners for
+    hours, so waiting costs nothing.
   - A network error on one run leaves that run alone; the others are still
-    looked at.
+    looked at, and each line is printed as it is made.
   - The cancel request alone is not retried.
   - A 409 there (the run is finishing) is not an error.
   - A run list the API does not give fails the job, so a missing permission
@@ -48,6 +52,7 @@ Standard library only; its tests are test_mq_sweep.py.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -55,7 +60,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Callable, Optional
 
 WORKFLOW = "build-and-test.yml"
 WORKFLOW_PATH = f".github/workflows/{WORKFLOW}"
@@ -63,6 +69,7 @@ QUEUE_PREFIX = "gh-readonly-queue/main/"
 # The run statuses of a run that may still take a runner.
 ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
 RETRY_PAUSES = (5, 15)
+GRACE_SECONDS = 300
 
 
 class SweepError(Exception):
@@ -102,9 +109,12 @@ class Api:
             except urllib.error.HTTPError as exc:
                 if exc.code < 500 or pause is None:
                     return exc.code, None
-            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
+            # OSError covers URLError, timeouts, resets and ssl.SSLError;
+            # HTTPException a cut-off or garbled answer (IncompleteRead,
+            # BadStatusLine); ValueError bad JSON.
+            except (OSError, http.client.HTTPException, ValueError) as exc:
                 if pause is None:
-                    raise SweepError(f"GitHub API {method} {path}: {exc}") from None
+                    raise SweepError(f"GitHub API {method} {path}: {type(exc).__name__}: {exc}") from None
             time.sleep(pause)
         raise SweepError(f"GitHub API {method} {path}: no answer")
 
@@ -153,12 +163,34 @@ def not_ours(run: dict, repository: str) -> Optional[str]:
         return f"on {run.get('head_branch')!r}, not a queue branch of main"
     if run.get("status") not in ACTIVE:
         return f"{run.get('status')}, not queued or in progress"
+    if not isinstance(run.get("head_sha"), str) or not run["head_sha"]:
+        return "no head_sha to compare with its branch"
     return None
 
 
-def sweep(api, repository: str, dry_run: bool = False) -> tuple[list, list]:
-    """(the ids of the runs cancelled, a line per run looked at)."""
+def age_seconds(run: dict, now: datetime) -> Optional[float]:
+    """How long ago the run was created; None when the record does not say."""
+    try:
+        created = datetime.fromisoformat(str(run.get("created_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (now - created).total_seconds()
+
+
+def sweep(api, repository: str, dry_run: bool = False, now: Optional[datetime] = None,
+          emit: Optional[Callable[[str], None]] = None) -> tuple[list, list]:
+    """(the ids of the runs cancelled, a line per run looked at). emit gets
+    each line as it is made (main prints them), so a cancel is on record
+    even if a later call fails."""
+    now = now or datetime.now(timezone.utc)
     cancelled, lines, seen = [], [], set()
+
+    class Lines(list):
+        def append(self, line):
+            super().append(line)
+            if emit:
+                emit(line)
+    lines = Lines()
     for run in api.active_runs():
         run_id = run.get("id")
         if run_id in seen:
@@ -167,6 +199,12 @@ def sweep(api, repository: str, dry_run: bool = False) -> tuple[list, list]:
         why = not_ours(run, repository)
         if why:
             lines.append(f"run {run_id}: left alone, {why}")
+            continue
+        age = age_seconds(run, now)
+        if age is None or age < GRACE_SECONDS:
+            lines.append(f"run {run_id}: left alone, created "
+                         + ("at an unknown time" if age is None else f"{age:.0f} s ago")
+                         + f" (under {GRACE_SECONDS} s: its queue branch may not show yet)")
             continue
         branch = run["head_branch"]
         try:
@@ -210,12 +248,11 @@ def main(argv: Optional[list] = None) -> int:
         print("::error::no GH_TOKEN or GITHUB_TOKEN")
         return 2
     try:
-        cancelled, lines = sweep(Api(args.repository, token), args.repository, args.dry_run)
+        cancelled, _ = sweep(Api(args.repository, token), args.repository, args.dry_run,
+                             emit=lambda line: print(line, flush=True))
     except SweepError as exc:
         print(f"::error::{exc}")
         return 1
-    for line in lines:
-        print(line)
     print(f"{'dry run: ' if args.dry_run else ''}cancelled {len(cancelled)} run(s) of dropped queue entries"
           + (f": {', '.join(map(str, cancelled))}" if cancelled else ""))
     return 0

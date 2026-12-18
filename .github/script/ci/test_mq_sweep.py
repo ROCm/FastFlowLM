@@ -5,13 +5,16 @@ ones), and the workflow that runs it."""
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import re
+import ssl
 import sys
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -24,10 +27,15 @@ WORKFLOW = HERE.parents[1] / "workflows" / "mq-sweep.yml"
 HEAD = "8d94965a62" + "0" * 30
 
 
+OLD = "2000-01-01T00:00:00Z"  # long past any grace period
+
+
 def run(run_id, branch="gh-readonly-queue/main/pr-1345-" + "a" * 40, *, event="merge_group",
-        status="in_progress", path=mq_sweep.WORKFLOW_PATH, repo=REPO, head_repo=REPO, head_sha=HEAD):
+        status="in_progress", path=mq_sweep.WORKFLOW_PATH, repo=REPO, head_repo=REPO, head_sha=HEAD,
+        created_at=OLD):
     return {"id": run_id, "event": event, "status": status, "path": path, "head_branch": branch,
-            "head_sha": head_sha, "repository": {"full_name": repo}, "head_repository": {"full_name": head_repo}}
+            "head_sha": head_sha, "created_at": created_at,
+            "repository": {"full_name": repo}, "head_repository": {"full_name": head_repo}}
 
 
 class FakeApi:
@@ -104,6 +112,42 @@ class Sweep(unittest.TestCase):
                 cancelled, lines = mq_sweep.sweep(api, REPO)
                 self.assertEqual((cancelled, api.cancelled, api.asked), ([], [], []))
                 self.assertIn("left alone", lines[0])
+
+    def test_a_run_with_no_head_sha_is_left_alone(self):
+        """Its branch is live but there is nothing to compare: only a 404 or
+        an explicit other commit may cancel."""
+        for head_sha in (None, "", 0):
+            with self.subTest(head_sha=head_sha):
+                api = FakeApi([run(1, self.LIVE, head_sha=head_sha)], branches={self.LIVE: HEAD})
+                cancelled, lines = mq_sweep.sweep(api, REPO)
+                self.assertEqual((cancelled, api.cancelled, api.asked), ([], [], []))
+                self.assertIn("left alone, no head_sha", lines[0])
+
+    def test_a_young_run_is_left_alone(self):
+        """A new queue branch the refs API does not show yet would read as
+        dropped: a run younger than GRACE_SECONDS waits for the next sweep."""
+        now = datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc)
+        stamp = lambda secs: (now - timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+        for secs, want in ((0, []), (120, []), (mq_sweep.GRACE_SECONDS - 1, []),
+                           (mq_sweep.GRACE_SECONDS, [1]), (3600, [1])):
+            with self.subTest(age=secs):
+                api = FakeApi([run(1, self.GONE, created_at=stamp(secs))])
+                self.assertEqual(mq_sweep.sweep(api, REPO, now=now)[0], want)
+        for created in (None, "yesterday"):
+            with self.subTest(created_at=created):
+                api = FakeApi([run(1, self.GONE, created_at=created)])
+                cancelled, lines = mq_sweep.sweep(api, REPO, now=now)
+                self.assertEqual(cancelled, [])
+                self.assertIn("created at an unknown time", lines[0])
+
+    def test_each_line_is_emitted_as_it_is_made(self):
+        other = "gh-readonly-queue/main/pr-1532-" + "f" * 40
+        emitted = []
+        api = FakeApi([run(1, self.GONE), run(2, other)])
+        cancelled, lines = mq_sweep.sweep(api, REPO, emit=emitted.append)
+        self.assertEqual(cancelled, [1, 2])
+        self.assertEqual(emitted, list(lines))
+        self.assertEqual(len(emitted), 2)
 
     def test_an_unknown_answer_leaves_it_alone(self):
         api = FakeApi([run(1, self.GONE)], unknown={self.GONE})
@@ -206,6 +250,23 @@ class ApiCalls(unittest.TestCase):
         self.assertIsNone(self.api([http_error(502)] * 3).branch_head(branch))
         # A 5xx then a 404: retried, then gone.
         self.assertEqual(self.api([http_error(502), http_error(404)]).branch_head(branch), "")
+
+    def test_a_cut_off_or_broken_answer_is_retried_then_an_error(self):
+        """IncompleteRead, BadStatusLine and ssl.SSLError do not escape: they
+        are retried like a network error, then raise SweepError, which the
+        sweep turns into "left alone" for that run."""
+        branch = "gh-readonly-queue/main/pr-1345-" + "e" * 40
+        for exc in (http.client.IncompleteRead(b"partial"), http.client.BadStatusLine("garbled"),
+                    ssl.SSLError("EOF occurred in violation of protocol")):
+            with self.subTest(exc=type(exc).__name__):
+                api = self.api([exc] * (len(mq_sweep.RETRY_PAUSES) + 1))
+                with self.assertRaises(mq_sweep.SweepError) as cm:
+                    api.branch_head(branch)
+                self.assertIn(type(exc).__name__, str(cm.exception))
+                self.assertEqual(len(api.requests), len(mq_sweep.RETRY_PAUSES) + 1)
+        api = self.api([http.client.IncompleteRead(b"x"), (200, {"ref": f"refs/heads/{branch}",
+                                                                  "object": {"sha": HEAD}})])
+        self.assertEqual(api.branch_head(branch), HEAD)
 
     def test_cancel_is_not_retried(self):
         api = self.api([http_error(500)])
