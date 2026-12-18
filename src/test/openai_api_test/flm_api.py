@@ -555,12 +555,12 @@ def validate(value: Any, schema: Any, where: str = "value", root: Any = None) ->
 
 Case = Callable[[Api], None]
 
-# Where CI runs a case. The npu_test api suite picks tiers with --tier:
-# core runs on every package a pull request tests; variant on one of them
-# once the merge queue tests the rest (on every one until then); full only
-# on the nightly, which runs variant and full on every api model in its
-# Linux XRT job but on two of them in its Windows XRT job
-# (NIGHTLY_WINDOWS_FULL_API in .github/script/npu_test/suites/api.py).
+# Where CI runs a case. The npu_test api suite picks tiers with --tier: core
+# runs on every package a pull request tests; variant on one of them once the
+# merge queue is live, in the queue too, the nightly testing the rest (on every
+# one until then); full only on the nightly, which runs variant and full on
+# every api model in its Linux XRT job but on two of them in its Windows XRT
+# job (NIGHTLY_WINDOWS_FULL_API in .github/script/npu_test/suites/api.py).
 # manual is for a case that needs an environment no CI job
 # provides (a server flag, a second model, an environment variable naming
 # the server's setup): CI never runs it, and reports it as left out, so
