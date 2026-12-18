@@ -1170,7 +1170,7 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(sig, {t3_b, t3_a}, {}, settings));
     }
 
-    // Complete 85-tag disposition snapshot (8/20/14/30/13) + non-scoped backend isolation.
+    // Complete 86-tag disposition snapshot (8/20/14/30/14) + non-scoped backend isolation.
     {
         const std::vector<std::string_view> t0 = {
             "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
@@ -1206,8 +1206,9 @@ void test_wp71_capability_routing() {
             "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
             "gemma4e-flash:e4b", "minicpm-ocr:1.0",
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+            "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 8 && t1.size() == 20 && t2.size() == 14 && t3.size() == 30 && excl.size() == 13);
+        CHECK(t0.size() == 8 && t1.size() == 20 && t2.size() == 14 && t3.size() == 30 && excl.size() == 14);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };

@@ -52,6 +52,7 @@ AUTO_MODEL_EXCLUDED = frozenset({
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
     "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+    "sweep-next-edit:1.5b",
 })
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
