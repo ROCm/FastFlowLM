@@ -69,6 +69,26 @@ order per output, so a row gives the same values alone or inside a batch, with a
 - RTP addresses (`QWEN3_TTS_CP` build): attention L 9216 / 33792, proj IS_ATTN 49664, rms IS_ATTN 51200.
 - The talker and the code predictor share one mutex (the engine's), held around each part's NPU runs.
 
+## Voice clone (Base)
+
+`speaker_vector()` and `reference_codes()` run on the host, once per request, loaded on first use (`clone/`).
+
+- Speaker encoder (`speaker_encoder.*` in `model.q4nx`, BF16 widened to fp32): the reference's mel front end (reflect
+  pad 384, Hann 1024, hop 256, magnitude, Slaney mel 128 x 513, log) with a radix-2 FFT in double, then ECAPA-TDNN
+  (a conv with "same" reflect padding = the causal `conv_run` on a row whose borders hold the mirror image).
+  Attentive pooling's first conv sees `[x; mean; std]`, but mean and std are the same in every column, so their part
+  is folded into a per-row bias and only the `x` part is a conv (a third of the work).
+- Codec encoder (`encoder.*` in `speech_tokenizer/model.safetensors`, fp32 as its config says; the reference wrapper
+  runs it in the model's bf16, which gives other deep codes): Mimi's causal SEANet convs, 8 transformer layers with full
+  causal attention (the config's sliding window 250 is not applied by the reference), the stride-2 downsample, then
+  split RVQ (1 semantic + 15 acoustic codebooks, nearest entry by `|e|^2 - 2 x.e` in double).
+- Strided convs (kernel 2 x stride): the input is split into `stride` phase rows per channel, so the conv becomes a
+  stride-1 conv over `channels x stride` rows with two taps (t - 1, t) and reuses `conv_run`.
+- ICL output = the reference's decode of ref codes + new codes with the reference part cut off. `codec_stream::prime()`
+  gets the same stream state cheaper: the transformer (it needs every frame: 8 layers of window 72) runs over all
+  reference frames, the conv stack after it only over the last `conv_reach_frames() + 1` (it is causal and reaches
+  back only that far, so starting it from zero history there leaves the same history columns).
+
 ## Codec decoder
 
 `synthesize()` pushes the frames to the codec stream on a worker thread (`codec_worker`), so the decoder runs while the
@@ -105,7 +125,10 @@ angles stay small on long streams. Pushing frames in any chunk size gives the sa
   `top_p`, `repetition_penalty`, `max_new_tokens`. `stream_format: sse` sends each block of samples as a
   `speech.audio.delta` event (base64 16-bit PCM, 24 kHz mono, whatever `response_format` says), then
   `speech.audio.done` with the usage (input tokens, frames) and the frame cap.
-- A Base package answers every request with HTTP 400 until the voice-clone path is in the app.
+- Base (voice clone): `ref_audio` (base64 WAV / FLAC / MP3 in JSON, or a multipart file field; `flm tts --ref-audio`)
+  is decoded and resampled to 24 kHz mono by the app's audio reader (0.5 to 30 s, else HTTP 400); `ref_text` (its
+  transcript) makes an ICL clone, without it (or with `x_vector_only`) an x-vector clone. `voice` and `instructions`
+  are refused on Base, the clone fields on CustomVoice.
 - The prompt prefill shared with `qwen3_asr_npu` is compiled with `-fvisibility=hidden`. Its methods are virtual, and
   `-Bsymbolic-functions` does not bind vtables, so inside `flm` (which loads `libqwen3_asr_npu.so` first) the calls
   went to the ASR library's `-ffast-math` copy, and the audio no longer matched the engine run alone.

@@ -17,6 +17,8 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "clone/qwen3_tts_codec_encoder.hpp"
+#include "clone/qwen3_tts_speaker_encoder.hpp"
 #include "codec/qwen3_tts_codec.hpp"
 #include "cpu/qwen3_tts_cpu_parts.hpp"
 #include "mapped_safetensors.hpp"
@@ -120,7 +122,13 @@ struct qwen3_tts_npu::Impl {
     std::unique_ptr<qwen3_tts::code_predictor_part> cp_part;
     bf16_table text, codec, cp_codec[15];
     std::unique_ptr<qwen3_tts::codec_decoder> decoder;
+    std::unique_ptr<qwen3_tts::speaker_encoder> speaker;
+    std::unique_ptr<qwen3_tts::codec_encoder> encoder;
     std::mutex npu_mu;
+
+    void check_base() const {
+        if (kind != "base") throw std::invalid_argument("qwen3_tts: voice cloning needs the Base model");
+    }
 
     bf16_table table(const std::string& name) const {
         const qwen3_tts::mapped_tensor& t = package->get(name);
@@ -181,10 +189,11 @@ public:
         thread_.join();
     }
 
-    void push(const int* codes, int frames) {
+    /// prime: run the frames through the stream for its state only (no samples)
+    void push(const int* codes, int frames, bool prime = false) {
         {
             std::lock_guard<std::mutex> lock(mu_);
-            jobs_.push_back({std::vector<int>(codes, codes + (size_t)frames * qwen3_tts_npu::code_groups), frames, {}, false});
+            jobs_.push_back({std::vector<int>(codes, codes + (size_t)frames * qwen3_tts_npu::code_groups), frames, {}, false, prime});
         }
         cv_.notify_all();
     }
@@ -217,6 +226,7 @@ private:
         int frames = 0;
         std::vector<float> samples;
         bool done = false;
+        bool prime = false;
     };
 
     /// the oldest chunk not decoded yet (chunks finish in order; the frame loop only removes finished ones)
@@ -237,7 +247,8 @@ private:
             const double t0 = now_ms();
             std::vector<float> samples;
             try {
-                stream_.push(j.codes.data(), j.frames, samples);
+                if (j.prime) stream_.prime(j.codes.data(), j.frames);
+                else stream_.push(j.codes.data(), j.frames, samples);
             } catch (...) {
                 lock.lock();
                 error_ = std::current_exception();
@@ -527,6 +538,8 @@ void qwen3_tts_npu::codec_stream::push(const int* codes, int frames, std::vector
 
 void qwen3_tts_npu::codec_stream::reset() { s_->decoder->reset(*s_->stream); }
 
+void qwen3_tts_npu::codec_stream::prime(const int* codes, int frames) { s_->decoder->prime(*s_->stream, codes, frames); }
+
 qwen3_tts_npu::codec_stream qwen3_tts_npu::make_codec_stream() {
     auto s = std::make_unique<codec_stream::state>();
     s->decoder = impl_->decoder.get();
@@ -548,6 +561,25 @@ void qwen3_tts_npu::set_host_threads(int n) {
     }
 }
 
+std::vector<float> qwen3_tts_npu::speaker_vector(const float* samples, size_t count) {
+    Impl& m = *impl_;
+    m.check_base();
+    if (!m.speaker) m.speaker = std::make_unique<qwen3_tts::speaker_encoder>(*m.package);
+    m.speaker->set_threads(m.host_threads);
+    std::vector<float> v = m.speaker->embed(samples, count);
+    if ((int)v.size() != m.hidden) throw std::runtime_error("qwen3_tts: speaker vector width != hidden_size");
+    return v;
+}
+
+std::vector<int> qwen3_tts_npu::reference_codes(const float* samples, size_t count) {
+    Impl& m = *impl_;
+    m.check_base();
+    if (!m.encoder) m.encoder = std::make_unique<qwen3_tts::codec_encoder>(m.model_dir + "/speech_tokenizer");
+    m.encoder->set_threads(m.host_threads);
+    int frames = 0;
+    return m.encoder->encode(samples, count, frames);
+}
+
 qwen3_tts_npu::synthesis qwen3_tts_npu::synthesize(const request& req, const synthesis_options& options,
                                                     const std::function<void(const float*, size_t)>& on_audio) {
     const double start = now_ms();
@@ -565,11 +597,6 @@ qwen3_tts_npu::synthesis qwen3_tts_npu::synthesize(const request& req, const syn
     out.prompt_rows = p.rows;
     std::vector<float> hidden((size_t)D), row((size_t)D);
     std::vector<float> logits((size_t)m.talker.at("vocab_size").get<int>());
-    double t = now_ms();
-    m.talker_part->reset();
-    m.talker_part->prefill(p.embeds.data(), p.rows, hidden.data(), logits.data());
-    out.time.prefill_ms = now_ms() - t;
-
     std::unique_ptr<codec_stream> stream;
     if (options.audio) stream = std::make_unique<codec_stream>(make_codec_stream());
     std::unique_ptr<codec_worker> worker;
@@ -577,11 +604,27 @@ qwen3_tts_npu::synthesis qwen3_tts_npu::synthesize(const request& req, const syn
     const int chunk = options.chunk_frames > 0 ? options.chunk_frames : 1;
     int pushed = 0;
     auto deliver = [&](const std::vector<float>& samples) {
+        if (samples.empty()) return;
         const size_t before = out.samples.size();
         out.samples.insert(out.samples.end(), samples.begin(), samples.end());
         if (out.time.first_audio_ms == 0) out.time.first_audio_ms = now_ms() - start;
         if (on_audio) on_audio(out.samples.data() + before, out.samples.size() - before);
     };
+    const int ref_frames = (int)(req.ref_codes.size() / code_groups);
+    if (stream && ref_frames > 0) {
+        if (worker) {
+            worker->push(req.ref_codes.data(), ref_frames, true);
+        } else {
+            const double t0 = now_ms();
+            stream->prime(req.ref_codes.data(), ref_frames);
+            out.time.codec_ms += now_ms() - t0;
+        }
+    }
+
+    double t = now_ms();
+    m.talker_part->reset();
+    m.talker_part->prefill(p.embeds.data(), p.rows, hidden.data(), logits.data());
+    out.time.prefill_ms = now_ms() - t;
     auto push = [&](int frames) {
         const int* codes = out.codes.data() + (size_t)pushed * code_groups;
         pushed += frames;

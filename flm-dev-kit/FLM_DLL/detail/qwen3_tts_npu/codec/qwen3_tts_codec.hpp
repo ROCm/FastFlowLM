@@ -34,6 +34,13 @@ public:
     /// appends frames x 1920 samples to out
     void push(stream& s, const int* codes, int frames, std::vector<float>& out) const;
 
+    /// Frames whose samples are not needed (an ICL clone's reference codes): leaves the stream in the state push()
+    /// would, but runs the conv stack after the transformer only over the last conv_reach_frames() + 1 frames. The
+    /// stack is causal with a finite reach, so starting it from zero history that many frames before the end gives
+    /// the same history columns; the transformer (cheap) runs over every frame.
+    void prime(stream& s, const int* codes, int frames) const;
+    /// how many frames back the conv stack after the transformer reaches (all its histories, in frames)
+    int conv_reach_frames() const;
     /// the reference's chunked_decode: windows of `window` frames, each with `context` frames before it decoded again
     std::vector<float> decode_windows(const int* codes, int frames, int window = 300, int context = 25) const;
     /// one causal pass over the whole clip

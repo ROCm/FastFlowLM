@@ -170,6 +170,7 @@ struct codec_decoder::stream {
     std::vector<int> kv_rows;
     std::vector<float> buf[5];
     std::vector<float> res, norm, q, k, v, attn, proj, gate, up, all_k, all_v, rot_q, rot_k, cosines, sines, probs;
+    bool convs_off = false;   ///< prime(): stop each step after the transformer
 };
 
 codec_decoder::codec_decoder(const std::string& dir) : w_(new weights) {
@@ -321,6 +322,33 @@ void codec_decoder::push(stream& s, const int* codes, int frames, std::vector<fl
         step(s, codes + (size_t)start * groups, std::min(step_frames, frames - start), out);
 }
 
+int codec_decoder::conv_reach_frames() const {
+    const weights& w = *w_;
+    double reach = 0.0, columns_per_frame = 1.0;
+    for (const convnext_stage& stage : w.upsample) {
+        reach += stage.phases[0].history() / columns_per_frame;
+        columns_per_frame *= (double)stage.phases.size();
+        reach += (double)(stage.dw_w.size() / stage.pw2.co - 1) / columns_per_frame;
+    }
+    reach += w.dec0.history() / columns_per_frame;
+    for (const decoder_block& block : w.blocks) {
+        reach += block.phases[0].history() / columns_per_frame;
+        columns_per_frame *= block.rate;
+        for (const residual_unit& unit : block.units) reach += unit.conv1.history() / columns_per_frame;
+    }
+    reach += w.final_conv.history() / columns_per_frame;
+    return (int)std::ceil(reach);
+}
+
+void codec_decoder::prime(stream& s, const int* codes, int frames) const {
+    const int tail = std::min(frames, conv_reach_frames() + 1);
+    std::vector<float> unused;
+    s.convs_off = true;
+    push(s, codes, frames - tail, unused);
+    s.convs_off = false;
+    push(s, codes + (size_t)(frames - tail) * groups, tail, unused);
+}
+
 std::vector<float> codec_decoder::decode_whole(const int* codes, int frames) const {
     std::vector<float> out;
     out.reserve((size_t)frames * samples_per_frame);
@@ -468,6 +496,7 @@ void codec_decoder::step(stream& s, const int* codes, int n, std::vector<float>&
     rms_norm_columns(res, n, w.hidden, n, w.final_norm.data(), w.eps, s.norm.data(), n, th);
     conv_run(w.out_proj, s.norm.data(), n, n, C, n, false, th);
     timer.mark("transformer");
+    if (s.convs_off) return;
 
     // upsampling: transposed conv, then a ConvNeXt block (causal depthwise conv, LayerNorm, GELU MLP, gamma, residual)
     float* current = C;
