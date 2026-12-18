@@ -161,7 +161,13 @@ RUN git init -q . \
 # pulls numpy, ml_dtypes and cloudpickle, and it vendors aie/extras, so
 # python/requirements.txt is not installed separately. (Upstream's
 # requirements_extras.txt, which the fork build needed, no longer exists.)
-RUN whl="/tmp/mlir_aie.whl" \
+# pip only accepts a wheel whose file name is the real one: five parts,
+# name-version-pythontag-abitag-platform.whl. Saving it as mlir_aie.whl
+# makes pip refuse it with "Invalid wheel filename (wrong number of
+# parts)". So keep the name from the URL, turning the escaped %2B back
+# into the + that the version needs.
+RUN whl="/tmp/$(basename "$MLIR_AIE_WHEEL_URL" | sed 's/%2[Bb]/+/g')" \
+    && [[ "$(basename "$whl")" == "mlir_aie-${MLIR_AIE_WHEEL_VERSION}-"*.whl ]] \
     && curl -fsSL --retry 5 --retry-all-errors -o "$whl" "$MLIR_AIE_WHEEL_URL" \
     && echo "${MLIR_AIE_WHEEL_SHA256}  ${whl}" | sha256sum -c - \
     && python3.12 -m venv ironenv \
