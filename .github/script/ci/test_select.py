@@ -722,26 +722,34 @@ class Rules(unittest.TestCase):
 
     def test_code_and_kernel_families(self):
         # changes.add_family_hit decides for both, with the head catalog's kernel folders
-        # (changes.xclbin_folder_models): on a pull request and a merge queue entry, an engine's
-        # library or headers and a subsystem's code reach their families through one model each
-        # (one_model_families), a kernel folder the models that load it (kernel_models), a draft
-        # family of two kinds of drafter in full; every other event names them all in families.
+        # (changes.kernel_index: the checkout's kernel_assignment.json here): on a pull request and
+        # a merge queue entry, an engine's library or headers and a subsystem's code reach their
+        # families through one model each (one_model_families), a kernel file the models that load
+        # it, of which each changed output runs on the smallest (kernel_models), a draft family of
+        # two kinds of drafter in full; every other event names them all in families.
         s = Shared.load()
         cat = changes.load_catalog(s.catalog)
         folders = changes.xclbin_folder_models(cat)
         draft = changes.TWO_DRAFTER_FAMILIES
-        cases = ((["src/lib/xrt/libqwen3_5vl_npu.so"], s.engines.families("qwen3_5vl_npu"), ()),
-                 (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), ()),
-                 (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, ()),
-                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",)),
+        lm_head = [f"src/xclbins/{f}/lm_head.xclbin" for f in ("Qwen3.5-2B-NPU2", "MiniCPM-V-4.7-35B-A3B-NPU2",
+                                                                "Qwen3.6-35B-A3B-NPU2")]
+        cases = ((["src/lib/xrt/libqwen3_5vl_npu.so"], s.engines.families("qwen3_5vl_npu"), (), ""),
+                 (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), (),
+                  ""),
+                 (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, (), ""),
+                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",), "qwen3.5:9b"),
+                 # Two outputs, each on the smallest model that loads it (not the draft package over the
+                 # 4B, which downloads the 4B too).
                  (["src/xclbins/Qwen3.5-4B-NPU2/attn.xclbin", "src/xclbins/D3-Edge-NPU2/attn.xclbin"], set(),
-                  ("Qwen3.5-4B-NPU2", "D3-Edge-NPU2")),
-                 (["src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin"], set(), ("Gemma4-E4B-MTP-NPU2",)))
-        for files, code, kernel_folders in cases:
+                  ("Qwen3.5-4B-NPU2", "D3-Edge-NPU2"), "d3:edge,qwen3.5:4b"),
+                 # One output three families ship: its smallest model alone.
+                 (lm_head, set(), ("Qwen3.5-2B-NPU2", "MiniCPM-V-4.7-35B-A3B-NPU2", "Qwen3.6-35B-A3B-NPU2"),
+                  "qwen3.5:2b"),
+                 (["src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin"], set(), ("Gemma4-E4B-MTP-NPU2",), ""))
+        for files, code, kernel_folders, kernels in cases:
             loaded = {m: f for folder in kernel_folders for m, f in folders[folder].items()}
             reached = code | set(loaded.values())
             self.assertTrue(reached)
-            kernels = sorted(m for m, f in loaded.items() if f not in draft)
             for event in ("pull_request", "merge_group", "push", "schedule"):
                 with self.subTest(files=files, event=event):
                     legacy = changes.decide(files, None, s.catalog, s.engines, s.libs,
@@ -756,7 +764,7 @@ class Rules(unittest.TestCase):
                     if event in ("pull_request", "merge_group"):
                         self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
                                          (",".join(sorted(reached & draft)), ",".join(sorted(code - draft)),
-                                          ",".join(kernels)))
+                                          kernels))
                     else:
                         self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
                                          (",".join(sorted(reached)), "", ""))

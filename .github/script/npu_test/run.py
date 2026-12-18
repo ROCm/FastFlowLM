@@ -102,17 +102,17 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "or a draft family (plan.py API_EVERY_TOUCHED_MODEL), is tested in "
                              "full, and one a --kernel-models pick stands for through that pick.")
     parser.add_argument("--kernel-models", default="",
-                        help="Comma-separated models the change reaches through their kernels "
-                             "(changes.py kernel_models, devkit_stage.py kernel-models): the pr tier "
-                             "requires one of each family, as --required-models (PR_CHAT's pick when "
-                             "it is one of them, else the smallest), in place of the family's "
-                             "--one-model-families model; a family in --families, or a draft "
-                             "family, is tested in full instead. Another tier, --models or "
+                        help="Comma-separated models the change's kernels run on (changes.py "
+                             "kernel_models, devkit_stage.py kernel-models: for each changed kernel "
+                             "output, the smallest model that loads it): the pr tier requires each as "
+                             "it is, as --required-models, in place of its family's "
+                             "--one-model-families model; one of a family in --families, or of a "
+                             "draft family, is tested in full instead. Another tier, --models or "
                              "--backend requires every one.")
     parser.add_argument("--families-only", action="store_true",
                         help="On the pr tier, test the touched families (--families, "
-                             "--one-model-families) and the required models (--kernel-models' "
-                             "picks among them) alone: not one model of every family, nor the api "
+                             "--one-model-families) and the required models (the --kernel-models "
+                             "among them) alone: not one model of every family, nor the api "
                              "suite's fixed models (changes.py families_only).")
     parser.add_argument("--panel", choices=("", *PANELS), default="",
                         help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "

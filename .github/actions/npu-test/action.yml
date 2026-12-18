@@ -38,12 +38,12 @@ inputs:
     default: ""
   kernel-models:
     description: >
-      Comma-separated models the change reaches through their kernels
-      (detect-changes kernel-models, or devkit-stage's when it staged): the
-      pr tier requires one of each family (PR_CHAT's pick when it is one of
-      them, else the smallest), as required-models, in place of the family's
-      one-model-families model; a family in families is tested in full
-      instead. Other tiers, models and backend require every one.
+      Comma-separated models the change's kernels run on (detect-changes
+      kernel-models, or devkit-stage's when it staged: for each changed
+      kernel output, the smallest model that loads it): the pr tier
+      requires each as it is, as required-models, in place of its family's
+      one-model-families model; one of a family in families is tested in
+      full instead. Other tiers, models and backend require every one.
     required: false
     default: ""
   models:

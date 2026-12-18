@@ -34,7 +34,7 @@ outputs:
       only those whose catalog entries they change (a new model's among
       them), those a changed test's suite needs and a draft family of two
       kinds of drafter; the families they reach through code alone are in
-      one-model-families, and the models whose kernels they change in
+      one-model-families, and the models their changed kernels run on in
       kernel-models.
     value: ${{ steps.changes.outputs.families }}
   one-model-families:
@@ -49,13 +49,15 @@ outputs:
     value: ${{ steps.changes.outputs.one_model_families }}
   kernel-models:
     description: >
-      Comma-separated NPU models whose kernels a pull request or a merge
-      queue entry changes (src/xclbins/<folder>/: the models that load the
-      folder; changes.py kernel_models), bar those of a family in families:
-      the pr tier requires one of them per family (npu_test plan.py:
-      PR_CHAT's pick when it is one of them, else the smallest), downloaded
-      whatever its size, and it stands for its family. Empty on every other
-      event, which names their families in families.
+      Comma-separated NPU models a pull request or a merge queue entry runs
+      its changed kernels on (changes.py kernel_models): for each changed
+      kernel output (src/xclbins/<folder>/<slot>: the dev-kit build
+      kernel_assignment.json puts there, else the file's content), the
+      smallest model that loads it, unless a model the run tests anyway
+      does (one of a family in families, a new model). The pr tier requires
+      each as it is (npu_test plan.py), downloaded whatever its size, and it
+      stands for its family. Empty on every other event, which names their
+      families in families.
     value: ${{ steps.changes.outputs.kernel_models }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'

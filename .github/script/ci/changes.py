@@ -23,7 +23,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              two kinds of drafter (TWO_DRAFTER_FAMILIES) when code or kernels
              reach it. A family it reaches only through code every model of
              the family runs is in one_model_families instead, and the
-             models whose kernels it changes are in kernel_models. Every
+             models its changed kernels run on are in kernel_models. Every
              other event names all of those families here, so a push to
              main, the nightly or a dispatch tests each of their models
   one_model_families
@@ -41,23 +41,38 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              reaches another way is in families alone, tested in full, and
              so is a draft family whose frontend serves two kinds of drafter
              (TWO_DRAFTER_FAMILIES: one model would test one kind); one with
-             a model in kernel_models is tested through its kernel pick
-             instead (plan.py). Empty on every other event
+             a model in kernel_models is tested through that model instead
+             (plan.py). Empty on every other event
   kernel_models
-             comma-separated NPU catalog entries (model ids) whose kernels a
-             pull request or a merge queue entry changes, bar those of a
-             family in families: a file under src/xclbins/<folder>/ reaches
-             the entries that load <folder> (their xclbin_folder, else their
-             name: xclbin_folder_models). The pr tier requires one of them
-             per family (npu_test plan.py: PR_CHAT's pick when it is one of
-             them, else the smallest), in every suite of its kind and
+             comma-separated NPU catalog entries (model ids), sorted, that a
+             pull request or a merge queue entry tests its changed kernels
+             on: for each changed kernel output, the smallest model a runner
+             runs that loads it (download_size: its catalog size, plus its
+             base_model's for a draft package; then its id), unless a model
+             the run tests anyway loads it (one of a family in families, a
+             new model). A changed file under src/xclbins/<folder>/ is the
+             dev-kit build output (artifact) kernel_assignment.json puts in
+             its slot, else its content at the head (identical files are one
+             output); the models that load it are those whose slots hold it
+             (kernel_loads: an entry's own slots of its folder, its
+             xclbin_folder else its name; for an entry with no assignment of
+             its own, such as a draft package that names its base's folder,
+             every slot of the folder), or for any other file every model of
+             its folder (xclbin_folder_models). So the Qwen3.5-2B lm_head
+             that qwen3.5:2b, minicpm-v-4.7-moe:35b-a3b and
+             qwen3.6-moe:35b-a3b ship runs on qwen3.5:2b alone, and a change
+             to Qwen3.5-9B-NPU2 alone on qwen3.5:9b. The pr tier requires
+             each (npu_test plan.py), in every suite of its kind and
              downloaded whatever its size, as a new model, and it stands for
-             its family: a change to the kernels of every qwen3.5 size runs
-             qwen3.5:0.8b, one to Qwen3.5-9B-NPU2 alone qwen3.5:9b, so a
-             changed kernel always runs on a model that loads it. The other
-             models go untested until the nightly, which tests every model.
-             Every such model, sorted (plan.py picks); empty on every other
-             event, which names their families in families
+             its family (one_model_families). The other models that load a
+             changed output go untested until the nightly, which tests every
+             model. When an output cannot be mapped (kernel_assignment.json
+             unreadable at the head, a file's content unknown), one model
+             per family of every model that loads a changed kernel instead,
+             the smallest of each (one_kernel_model_per_family; plan.py
+             preferred PR_CHAT's pick, which this file cannot import); a
+             reason line says so. Empty on every other event, which names
+             their families in families
   asr_full   true when speech-recognition code changed, so the pr tier runs
              the whole ASR evaluation set
   suites     "all", or the comma-separated npu_test suites the change can
@@ -467,6 +482,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import io
 import json
 import math
@@ -1248,6 +1264,9 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 # tree, still counts as kernel source.
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
+# The dev-kit build output (artifact) each model's kernel slot holds
+# (kernel_loads, kernel_artifacts: kernel_models).
+KERNEL_ASSIGNMENT = f"{XCLBIN}kernel_assignment.json"
 XCLBIN_NO_BITSTREAM = re.compile(
     r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/|Bonsai/prefill_overlay/)(?:[^/]+/)+"
     r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
@@ -2430,6 +2449,22 @@ class Git:
             entries[path.decode("utf-8", "replace")] = (parts[4], *parts[:4])
         return entries
 
+    def head_blobs(self, paths: list[str]) -> Optional[dict]:
+        """path -> its blob id at the head, "" for one the head has no file
+        at, for each of paths, in one git ls-tree (trees only: a blob:none
+        clone fetches nothing for it); None when git cannot tell (head_blobs,
+        kernel_index)."""
+        out = self._git_bytes("ls-tree", "-z", self.head, "--", *(f":(literal){path}" for path in paths))
+        if out is None:
+            return None
+        found = {}
+        for record in out.split(b"\0"):
+            meta, tab, path = record.partition(b"\t")
+            parts = meta.decode("ascii", "replace").split()
+            if tab and len(parts) == 3 and parts[1] == "blob":
+                found[path.decode("utf-8", "replace")] = parts[2]
+        return {path: found.get(path, "") for path in paths}
+
     def blobs(self, ids: list[str]) -> Optional[dict]:
         """blob id -> its bytes as git stores them (no newline translated),
         for every one of ids, in one git cat-file --batch; None when git
@@ -2475,10 +2510,18 @@ class Decision:
     frontend_families: set = field(default_factory=set)
     code_families: set = field(default_factory=set)
     # The catalog entries whose kernels a changed file under src/xclbins/
-    # <folder>/ is (xclbin_folder_models) -> their family: a pull request or
-    # a merge queue entry requires one of them per family that families
-    # lacks (kernel_models_value; add_family_hit).
+    # <folder>/ is (xclbin_folder_models) -> their family: the models the
+    # change reaches through their kernels (add_family_hit).
     kernel_models: dict = field(default_factory=dict)
+    # The changed kernels by output (KernelIndex) -> {model id: family} of
+    # the models a runner runs that load it: a pull request or a merge queue
+    # entry requires the smallest of each output no model it tests anyway
+    # loads (kernel_selection). None once a changed kernel could not be
+    # mapped: one model per family of kernel_models instead.
+    kernel_outputs: Optional[dict] = field(default_factory=dict)
+    # Model id -> (download_size, catalog_size, whether a runner runs it),
+    # for the models in kernel_models and kernel_outputs (KernelIndex.sizes).
+    kernel_sizes: dict = field(default_factory=dict)
     asr_full: bool = False
     # None: every suite. Otherwise the suites every changed file is scoped to.
     suites: Optional[set] = field(default_factory=set)
@@ -2782,12 +2825,33 @@ class Decision:
 
     def kernel_models_value(self) -> str:
         """kernel_models (see the docstring): on a pull request and its merge
-        queue entry (pr_selection), every model whose kernels changed, bar
-        those of a family tested in full; npu_test plan.py requires one of
-        them per family."""
+        queue entry (pr_selection), the models kernel_selection picks, which
+        npu_test plan.py requires as they are."""
+        return ",".join(sorted(self.kernel_selection()[0]))
+
+    def kernel_selection(self) -> tuple[dict, dict]:
+        """(kernel model -> the changed kernel outputs it is picked for,
+        output -> the model the run tests anyway that loads it), on a pull
+        request and its merge queue entry (pr_selection); empty otherwise.
+        The models the run tests anyway are a family's in families and the
+        new models; an output none of them loads gets the smallest model
+        that loads it among the reached ones (kernel_models bar a family in
+        families: pick_kernel_models). With an output that could not be
+        mapped (kernel_outputs None), one model per family of those reached
+        that a runner runs (one_kernel_model_per_family), for no output in
+        particular."""
         if not self.pr_selection():
-            return ""
-        return ",".join(sorted(m for m, family in self.kernel_models.items() if family not in self.families))
+            return {}, {}
+        reached = {m: family for m, family in self.kernel_models.items() if family not in self.families}
+        if self.kernel_outputs is None:
+            runs = {m: family for m, family in reached.items() if self.kernel_sizes.get(m, (0, 0, True))[2]}
+            sizes = {m: s[1] for m, s in self.kernel_sizes.items()}
+            return {m: [] for m in one_kernel_model_per_family(runs, sizes)}, {}
+        tested = set(self.new_models) | {m for loaders in self.kernel_outputs.values()
+                                         for m, family in loaders.items() if family in self.families}
+        outputs = {output: [m for m in loaders if m in reached or m in tested]
+                   for output, loaders in self.kernel_outputs.items()}
+        return pick_kernel_models(outputs, tested, {m: s[0] for m, s in self.kernel_sizes.items()})
 
     def pr_selection(self) -> bool:
         """Whether the run selects its tests as a pull request's: a pull
@@ -2837,6 +2901,8 @@ class Decision:
         self.frontend_families = set()
         self.code_families = set()
         self.kernel_models = {}
+        self.kernel_outputs = {}
+        self.kernel_sizes = {}
         self.hipep = False
         self.source_build = False
         self.new_models = []
@@ -3062,8 +3128,9 @@ class Decision:
         if self.one_model_families():
             parts.append("one model each (reached through code): " + ", ".join(sorted(self.one_model_families())))
         if self.kernel_models_value():
-            parts.append("one model per family of those whose kernels changed: "
-                         + self.kernel_models_value().replace(",", ", "))
+            what = ("one per family of the models that load them" if self.kernel_outputs is None
+                    else "the smallest that loads each one no model it tests anyway loads")
+            parts.append(f"changed kernels tested on ({what}): " + self.kernel_models_value().replace(",", ", "))
         parts.append("ASR: whole set" if self.asr_full else "ASR: pr subset")
         parts.append("suites: " + self.suites_value().replace(",", ", "))
         if self.new_models:
@@ -3965,32 +4032,46 @@ XCLBIN_FOLDER = re.compile(r"^src/xclbins/([^/]+)/")
 
 
 def add_family_hit(d: Decision, path: str, hit: tuple, frontend: Optional[bool] = None,
-                   folder_models: Optional[dict] = None) -> None:
+                   kernels: Optional[KernelIndex] = None) -> None:
     """The families one changed file reaches (hit: engine_families' or a
     SUBSYSTEMS (why, families)), by what reaches them. A frontend's
     (FRONTEND) go to d.frontend_families, any other code's (an engine's
     headers, library or tests, a core backend, a SUBSYSTEMS entry's code)
     to d.code_families: one model of each on a pull request or a merge queue
     entry (one_model_families). A kernel folder's (XCLBIN_FOLDER) reach the
-    models that load it, which folder_models (xclbin_folder_models of the
-    head catalog) names: d.kernel_models, one of them per family there
-    (kernel_models). TWO_DRAFTER_FAMILIES go to d.families, every model,
-    whatever reaches them, and so does a kernel folder's family of which
-    folder_models names no model. frontend says which a file that is
+    models that load it, which kernels (kernel_index of the changed files
+    and the head catalog) names: d.kernel_models, and the file's output and
+    the models that load it go to d.kernel_outputs (kernel_selection picks
+    among them), or when the file cannot be mapped d.kernel_outputs becomes
+    None (one model per family). TWO_DRAFTER_FAMILIES go to d.families,
+    every model, whatever reaches them, and so does a kernel folder's family
+    of which kernels names no model. frontend says which a file that is
     neither counts as (a model's wiring: Wiring.frontend). ci_select.py
     calls it too, so the two selectors draw the line alike."""
     frontend = bool(FRONTEND.match(path)) if frontend is None else frontend
     reached = set(hit[1])
     folder = XCLBIN_FOLDER.match(path)
     if folder:
-        kernels = {model: family for model, family in (folder_models or {}).get(folder.group(1), {}).items()
-                   if family in reached - TWO_DRAFTER_FAMILIES}
-        new = sorted(set(kernels) - set(d.kernel_models))
-        d.kernel_models.update(kernels)
+        index = kernels or KernelIndex()
+        models = {model: family for model, family in index.folder_models.get(folder.group(1), {}).items()
+                  if family in reached - TWO_DRAFTER_FAMILIES}
+        new = sorted(set(models) - set(d.kernel_models))
+        d.kernel_models.update(models)
+        mapped = index.outputs.get(path)
+        d.kernel_sizes.update({m: index.sizes[m] for m in {*models, *(mapped[1] if mapped else ())}
+                               if m in index.sizes})
+        if mapped and d.kernel_outputs is not None:
+            d.kernel_outputs.setdefault(mapped[0], {}).update(mapped[1])
+        elif models and not mapped and d.kernel_outputs is not None:
+            d.kernel_outputs = None
+            d.reasons.append(f"{path}: {index.why.get(path, 'its kernels were not looked up')}: the changed kernels "
+                             "run on one model per family of the models that load them (kernel_models), as before "
+                             "they were picked output by output")
         if new:
-            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(new)} (kernels: one of these models per family on "
-                             "a pull request or a merge queue entry)")
-        one = set(kernels.values())
+            what = f"kernel {mapped[0]}" if mapped else "kernels"
+            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(new)} ({what}: kernel_models picks among them on a "
+                             "pull request or a merge queue entry)")
+        one = set(models.values())
     else:
         one = reached - TWO_DRAFTER_FAMILIES
         known = d.frontend_families if frontend else d.code_families
@@ -4041,6 +4122,218 @@ def xclbin_folder_models(head_catalog: dict[str, dict]) -> dict[str, dict]:
         if folder and family_of(entry):
             out.setdefault(folder, {})[model] = family_of(entry)
     return out
+
+
+# A changed kernel runs on one model that loads it (kernel_models). A kernel
+# is a dev-kit build output: kernel_assignment.json names the artifact each
+# model's slot (src/xclbins/<folder>/<slot>) holds, and one artifact can sit
+# in the folders of many models and families (the Qwen3.5-2B lm_head in
+# qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's and qwen3.6-moe:35b-a3b's). One
+# model per family of the models that load a change's kernels loads the
+# same output once per family that ships it, the largest families' too; one
+# model per output, the smallest that loads it, loads each once. The same
+# rule picks the models for the kernels devkit_stage.py stages.
+
+
+def load_assignment(text: Optional[str]) -> Optional[dict]:
+    """kernel_assignment.json's models (model id -> {"folder", "kernels":
+    {slot: artifact}}) from its text; None when it is no JSON object with a
+    "models" object."""
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return None
+    models = data.get("models") if isinstance(data, dict) else None
+    return models if isinstance(models, dict) else None
+
+
+def assigned_slots(entry: object) -> Optional[tuple]:
+    """(folder, {slot: artifact}) of a kernel_assignment.json entry; None for
+    one of another shape (devkit_check.py reports it)."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
+        return None
+    kernels = entry.get("kernels") or {}
+    if not isinstance(kernels, dict):
+        return None
+    return entry["folder"], {slot: art for slot, art in kernels.items() if isinstance(art, str)}
+
+
+def kernel_artifacts(assignment: dict) -> dict[str, set]:
+    """src/xclbins/<folder>/<slot> -> the artifacts (dev-kit build outputs)
+    the assignment puts there: one, unless two entries of the folder
+    disagree, which devkit_assemble_xclbins.py refuses."""
+    out: dict[str, set] = {}
+    for folder, slots in filter(None, map(assigned_slots, assignment.values())):
+        for slot, artifact in slots.items():
+            out.setdefault(f"src/xclbins/{folder}/{slot}", set()).add(artifact)
+    return out
+
+
+def kernel_loads(catalog: dict[str, dict], assignment: dict) -> dict[str, dict]:
+    """src/xclbins/<folder>/<slot> -> {model id: family} of the catalog
+    entries with a family that load it, for each slot the assignment gives a
+    folder. An entry loads, from its folder (xclbin_folder: its xclbin_folder,
+    else its name), the slots its own assignment entry gives that folder, or
+    with no such entry (an alias: devkit_check.py catalog_aliases) every slot
+    the folder's entries assign. The draft packages without kernels of their
+    own are aliases: qwen3.5-dflash2, qwen3.8-dflash2, qwen4-dflash2,
+    inkling-2-dflash2 and lfm3-dspark name their base model's folder in
+    xclbin_folder and run its engine (builtin_backends.cpp), which loads the
+    base's kernels and, with a draft package, the speculative ones the
+    folder ships for it (verify.xclbin). A draft package with no
+    xclbin_folder loads its own name's folder (model_list::resolve_source),
+    as gemma4-mtp:e4b does, which has an entry of its own."""
+    slots: dict[str, set] = {}
+    for folder, kernels in filter(None, map(assigned_slots, assignment.values())):
+        slots.setdefault(folder, set()).update(kernels)
+    out: dict[str, dict] = {}
+    for model, entry in catalog.items():
+        family, folder = family_of(entry), xclbin_folder(entry)
+        if not family or not folder:
+            continue
+        own = assigned_slots(assignment.get(model))
+        for slot in own[1] if own and own[0] == folder else slots.get(folder, ()):
+            out.setdefault(f"src/xclbins/{folder}/{slot}", {})[model] = family
+    return out
+
+
+def catalog_size(catalog: dict[str, dict], model: str) -> float:
+    """A catalog entry's size in bytes; inf when it gives none."""
+    value = (catalog.get(model) or {}).get("size")
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else math.inf
+
+
+def download_size(catalog: dict[str, dict], model: str) -> float:
+    """What testing a catalog model downloads: its size, plus its base's
+    for a draft package over one (base_model), which flm pull fetches first."""
+    base = (catalog.get(model) or {}).get("base_model")
+    return catalog_size(catalog, model) + (catalog_size(catalog, base) if isinstance(base, str) and base else 0)
+
+
+def pick_kernel_models(outputs: dict, tested: set, size: dict) -> tuple[dict, dict]:
+    """(model -> the outputs it is picked for, output -> a model of tested
+    that loads it), for changed kernel outputs (output -> the models a runner
+    runs that load it): an output a model of tested (one the run tests
+    anyway) loads gets no pick; any other, the smallest model that loads it
+    (size: download_size; then model id). One no model a runner runs loads
+    is in neither."""
+    picks: dict = {}
+    covered: dict = {}
+
+    def key(model: str) -> tuple:
+        return size.get(model, math.inf), model
+
+    for output in sorted(outputs):
+        loaders = set(outputs[output])
+        if loaders & tested:
+            covered[output] = min(loaders & tested, key=key)
+        elif loaders:
+            picks.setdefault(min(loaders, key=key), []).append(output)
+    return picks, covered
+
+
+def one_kernel_model_per_family(reached: dict, size: dict, prefer: Optional[dict] = None) -> list:
+    """The models npu_test plan.py tested for a kernel change before kernels
+    were picked output by output, and what kernel_models and devkit_stage.py
+    fall back to when an output cannot be mapped: of reached (model id ->
+    family), one per family, prefer's pick (PR_CHAT, which devkit_stage.py
+    passes) when it is one of them, else the smallest (size: catalog size;
+    then model id). changes.py passes no prefer: it cannot import PR_CHAT
+    (npu_test), as the build judge runs it from main's script/ci tree alone,
+    so it gives each family's smallest."""
+    families: dict = {}
+    for model, family in reached.items():
+        families.setdefault(family, []).append(model)
+    out = []
+    for family, models in families.items():
+        pick = (prefer or {}).get(family)
+        out.append(pick if pick in models else min(models, key=lambda m: (size.get(m, math.inf), m)))
+    return sorted(out)
+
+
+def blob_id(data: bytes) -> str:
+    """The git blob id of data (git hash-object)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def head_blobs(paths: list[str], git, root: Path) -> Optional[dict]:
+    """path -> its blob id at the head, "" for one the head has no file at,
+    for each of paths; None when that cannot be told: git's answer
+    (Git.head_blobs; a stand-in without it cannot tell), else without git
+    the checkout at root, where a missing file may be deleted or unknown."""
+    if not paths:
+        return {}
+    if git is not None:
+        return git.head_blobs(paths) if hasattr(git, "head_blobs") else None
+    out = {}
+    for path in paths:
+        try:
+            out[path] = blob_id((root / path).read_bytes())
+        except OSError:
+            return None
+    return out
+
+
+@dataclass
+class KernelIndex:
+    """The changed kernel files (src/xclbins/<folder>/<file>) by output, and
+    the models that load them (kernel_index; add_family_hit)."""
+    # xclbin_folder_models of the head catalog: the models a kernel
+    # folder's change reaches (kernel_models).
+    folder_models: dict = field(default_factory=dict)
+    # path -> (output, {model id: family} of the models a runner runs that
+    # load it). The output is the artifact the head's kernel_assignment.json
+    # puts in the file's slot; for a file it assigns no one artifact,
+    # "blob <id>" (its content at the head: identical files in several
+    # folders are one output) or "deleted <path>". The models that load an
+    # assigned slot are kernel_loads', those of any other file every model
+    # of its folder.
+    outputs: dict = field(default_factory=dict)
+    # path -> why it is not in outputs (add_family_hit's reason line).
+    why: dict = field(default_factory=dict)
+    # model id -> (download_size, catalog_size, whether a runner runs it:
+    # an NPU entry for a runner's platform, split_downloads).
+    sizes: dict = field(default_factory=dict)
+
+
+def kernel_index(files: Iterable[str], git, head_catalog: dict[str, dict], root: Path) -> KernelIndex:
+    """The KernelIndex of the changed files (none read unless one is a
+    kernel file): kernel_assignment.json and each file's content from the
+    head (git), else the checkout at root. When the assignment cannot be
+    read, no file is mapped; when a file the assignment gives no one
+    artifact has content that cannot be read, that file is not."""
+    index = KernelIndex(folder_models=xclbin_folder_models(head_catalog))
+    paths = sorted({f for f in files if XCLBIN_FOLDER.match(f)})
+    if not paths:
+        return index
+    runs = set(split_downloads(head_catalog, head_catalog)[0])
+    index.sizes = {m: (download_size(head_catalog, m), catalog_size(head_catalog, m), m in runs)
+                   for m in head_catalog}
+    text = git.show("head", KERNEL_ASSIGNMENT) if git else None
+    if text is None:
+        try:
+            text = (root / KERNEL_ASSIGNMENT).read_text(encoding="utf-8")
+        except OSError:
+            text = None
+    assignment = load_assignment(text)
+    if assignment is None:
+        index.why = {path: f"{KERNEL_ASSIGNMENT} cannot be read at the head" for path in paths}
+        return index
+    loads, artifacts = kernel_loads(head_catalog, assignment), kernel_artifacts(assignment)
+    blobs = head_blobs([p for p in paths if len(artifacts.get(p, ())) != 1], git, root)
+    for path in paths:
+        if len(artifacts.get(path, ())) == 1:
+            output = next(iter(artifacts[path]))
+        elif blobs is None:
+            index.why[path] = (f"{KERNEL_ASSIGNMENT} gives its slot no one artifact, and its content at the head "
+                               "cannot be read")
+            continue
+        else:
+            output = f"blob {blobs[path]}" if blobs.get(path) else f"deleted {path}"
+        loaders = loads.get(path, {}) if path in artifacts else index.folder_models.get(
+            XCLBIN_FOLDER.match(path).group(1), {})
+        index.outputs[path] = (output, {m: family for m, family in loaders.items() if m in runs})
+    return index
 
 
 # A new model's wiring (model_wiring). Beside its own files (catalog entries,
@@ -5032,7 +5325,9 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     gpu_fams = gpu_families(head_catalog)
     d.gpu_smallest = gpu_smallest_models(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
-    folder_models = xclbin_folder_models(head_catalog)
+    # The changed kernel files' outputs and the models that load them
+    # (kernel_models).
+    kernels = kernel_index(code, git, head_catalog, root)
     tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
     # A pull request's edits of the shared files a model is wired in by,
     # read as that model's (see BUILTIN_BACKENDS).
@@ -5071,7 +5366,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             if hit is None:
                 continue
         if hit and hit[1]:
-            add_family_hit(d, path, hit, folder_models=folder_models)
+            add_family_hit(d, path, hit, kernels=kernels)
             d.gpu_path_families |= gpu_path_hit(path, hit, gpu_fams)
             if GPU_FRONTEND.match(path) and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models,"
@@ -5406,10 +5701,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision.reasons.append("reached through code every model of theirs runs alone (a frontend, an engine), not "
                                 "their catalog entries: the pr tier tests one model of each of "
                                 + ", ".join(sorted(decision.one_model_families())) + " (one_model_families)")
-    if decision.kernel_models_value():
+    picks, covered = decision.kernel_selection()
+    if picks and decision.kernel_outputs is None:
         decision.reasons.append("reached through their kernels: the pr tier requires one model per family of "
-                                + decision.kernel_models_value().replace(",", ", ")
+                                "those that load a changed kernel, " + ", ".join(sorted(picks))
                                 + ", downloaded whatever its size (kernel_models)")
+    elif picks:
+        decision.reasons.append("reached through their kernels: the pr tier requires the smallest model that "
+                                "loads each changed kernel no model it tests anyway loads, downloaded whatever its "
+                                "size (kernel_models): " + "; ".join(f"{m} for {', '.join(outputs)}"
+                                                                     for m, outputs in sorted(picks.items())))
+    if covered:
+        decision.reasons.append("changed kernels that models the run tests anyway load (a family in full, a new "
+                                "model): " + ", ".join(f"{output} ({m})" for output, m in sorted(covered.items())))
     # Here, not in decide: it decides nothing, and ci_select.py's compare
     # and the HRX pin's second decision would derive both sides' tables again.
     if git and files and any(FAMILY_TABLE_INPUTS.match(f) for f in files):
