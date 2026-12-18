@@ -2244,7 +2244,9 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # not judge itself). Its merge queue entry runs them before it merges, so a
 # pull request whose change can alter neither the packages they test nor
 # how they test them runs none. That is when the change stages no dev-kit
-# file and runs no models-from-source job, and every changed file that
+# file, runs no models-from-source job and changes no MSI or .deb input
+# (msi, deb: the hosted MSI smoke test and the .deb builds need run "true"
+# as well, msi_smoke.py included), and every changed file that
 # counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
 # build_and_test_closure, the bench CI or an inert model_info.json change)
 # is:
@@ -2274,6 +2276,9 @@ def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[
         why = "it stages dev-kit files into the product builds"
     elif d.source_build:
         why = "it runs the models-from-source and extension jobs"
+    elif d.msi or d.deb:
+        # The MSI smoke test and the .deb builds need run "true" too.
+        why = "an MSI or .deb input changed (msi, deb): it builds and tests its own MSI or .debs"
     root = repo or REPO_ROOT
     rest: list = []
     if why is None:

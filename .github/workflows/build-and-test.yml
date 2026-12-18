@@ -759,9 +759,13 @@ jobs:
       # does not run. Such a change is CI that decides and reports
       # (changes.py, detect-changes, the changes, summary and ci-checks jobs,
       # the scripts only they run) or dev-kit CI, which stages nothing
-      # without dev-kit source (its smoke build still runs). Its merge queue
-      # entry, which no judge step runs for, tests it as before, so a change
-      # that breaks how the NPU test jobs run fails there, before it merges.
+      # without dev-kit source (its smoke build still runs). That includes
+      # what steers the tests without running in them: the HIPEP machine
+      # matrix (hipep-machines.json, hipep_machines.py), the package set
+      # (package_plan.py) and the values of changes' outputs (suites, panel,
+      # hipep). Its merge queue entry, which no judge step runs for, tests it
+      # as before, so a change that breaks how the NPU test jobs run fails
+      # there, before it merges.
       # While main's changes.py has no --npu-judge (the pull request that
       # brings it), or main's tree cannot be read, or its copy fails, the
       # NPU test jobs run. To run them on such a pull request anyway,

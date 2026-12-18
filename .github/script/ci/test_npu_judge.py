@@ -329,8 +329,11 @@ class AddNpu(unittest.TestCase):
                           ("src/test/openai_api_test/test_errors.py", "NPU_TEST_FILES"),
                           (".github/actions/install-package/action.yml", "npu_runs_closure"),
                           (".github/actions/devkit-stage-apply/action.yml", "npu_runs_closure"),
-                          (".github/script/ci/check_no_copyleft_libs.sh", "npu_runs_closure"),
+                          (".github/script/ci/check_no_copyleft_libs.sh", "msi, deb"),
                           ("src/server/server.cpp", "a product package is built from it"),
+                          # The hosted MSI smoke test and the .deb builds need run "true" too.
+                          (".github/script/ci/msi_smoke.py", "msi, deb"),
+                          ("debian/control", "msi, deb"),
                           # What the extension builds take runs the models-from-source jobs.
                           (".github/actions/win-msi/action.yml", "models-from-source"),
                           ("third_party/curl/x.h", "models-from-source"),
