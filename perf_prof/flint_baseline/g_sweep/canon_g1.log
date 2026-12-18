@@ -1,0 +1,2268 @@
+[FLM]  Using custom model list path: /home/nod/avarma_repro/worktree_for_flint_prefill_perf/FastFlowLM/src/model_list.json
+[Linux]  Warning: could not raise memlock limit to 23050 MB
+[FLM]  Loading model: /home/nod/.config/flm/models/Flint-v1.1-NPU2
+[flint time] prefill prewarm 119770 us
+[flint time] L 0: sequences 328 us, runs (+ ELF) 11451 us, rope 20 us
+[flint time] L 0: sequences 211 us, runs (+ ELF) 601 us, rope 1 us
+[FLM]  Chat format: glm_xml with reasoning
+[FLM]  Starting benchmark with 1 stages...
+[FLM]  Starting benchmark for 1k and iteration 1...
+[flint prefill] 45 tokens at 0: 1490.95 ms (33.1322 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.09243 ms  (npu_busy 0 ms, npu_idle 5.09243 ms, 100% idle)
+    dequant_mm k|v|q, o: 570.097 ms  (npu_busy 70.3763 ms, npu_idle 499.721 ms, 87.6554% idle)
+    q/k norm + rope + kv store: 3.51697 ms  (npu_busy 0 ms, npu_idle 3.51697 ms, 100% idle)
+    attention: 113.017 ms  (npu_busy 34.2251 ms, npu_idle 78.792 ms, 69.7169% idle)
+    dequant_mm dense mlp: 12.5002 ms  (npu_busy 3.59986 ms, npu_idle 8.90038 ms, 71.2017% idle)
+    router: 23.7336 ms  (npu_busy 0 ms, npu_idle 23.7336 ms, 100% idle)
+    dequant_mm experts: 653.369 ms  (npu_busy 384.091 ms, npu_idle 269.278 ms, 41.2138% idle)
+    glu + residual + gather: 4.78257 ms  (npu_busy 0 ms, npu_idle 4.78257 ms, 100% idle)
+    kv cache sync: 0.049871 ms  (npu_busy 0 ms, npu_idle 0.049871 ms, 100% idle)
+    batched experts: gather: 25.9722 ms  (npu_busy 0 ms, npu_idle 25.9722 ms, 100% idle)
+    batched experts: weighted sum: 77.4357 ms  (npu_busy 0 ms, npu_idle 77.4357 ms, 100% idle)
+  [flint idle] prefill stages wall 1489.57 ms, npu_busy 492.292 ms, npu_idle 997.275 ms (66.9507% idle)
+    (of the experts: writing batched runs 233.161 ms, their ELF 89.2397 ms, the runs 551.339 ms)
+    (overlay: BO syncs 14.5816 ms, copies 11.7328 ms, dequant_mm runs 572.676 ms, attention runs 95.5797 ms)
+[flint time] L 45: sequences 471 us, runs (+ ELF) 917 us, rope 16 us
+[flint time] embed 1 us, layer runlist 41504 us
+[flint time] L 46: sequences 404 us, runs (+ ELF) 1056 us, rope 8 us
+[flint time] lm_head + next sequences 8497 us
+[flint time] embed 2 us, layer runlist 39936 us
+[flint time] L 47: sequences 403 us, runs (+ ELF) 774 us, rope 9 us
+[flint time] lm_head + next sequences 8884 us
+[flint time] embed 1 us, layer runlist 39582 us
+[flint time] L 48: sequences 415 us, runs (+ ELF) 868 us, rope 13 us
+[flint time] lm_head + next sequences 8508 us
+[flint time] embed 1 us, layer runlist 39727 us
+[flint time] L 49: sequences 451 us, runs (+ ELF) 874 us, rope 13 us
+[flint time] lm_head + next sequences 8539 us
+[flint time] embed 0 us, layer runlist 39649 us
+[flint time] L 50: sequences 436 us, runs (+ ELF) 843 us, rope 10 us
+[flint time] lm_head + next sequences 8717 us
+[flint time] embed 0 us, layer runlist 39704 us
+[flint time] L 51: sequences 453 us, runs (+ ELF) 844 us, rope 11 us
+[flint time] lm_head + next sequences 8803 us
+[flint time] embed 1 us, layer runlist 39743 us
+[flint time] L 52: sequences 417 us, runs (+ ELF) 852 us, rope 13 us
+[flint time] lm_head + next sequences 8953 us
+[flint time] embed 0 us, layer runlist 39468 us
+[flint time] L 53: sequences 447 us, runs (+ ELF) 841 us, rope 11 us
+[flint time] lm_head + next sequences 8466 us
+[flint time] embed 1 us, layer runlist 39290 us
+[flint time] L 54: sequences 423 us, runs (+ ELF) 833 us, rope 11 us
+[flint time] lm_head + next sequences 8487 us
+[flint time] embed 0 us, layer runlist 39533 us
+[flint time] L 55: sequences 478 us, runs (+ ELF) 864 us, rope 11 us
+[flint time] lm_head + next sequences 8472 us
+[flint time] embed 1 us, layer runlist 39705 us
+[flint time] L 56: sequences 416 us, runs (+ ELF) 1452 us, rope 10 us
+[flint time] lm_head + next sequences 8760 us
+[flint time] embed 1 us, layer runlist 39987 us
+[flint time] L 57: sequences 449 us, runs (+ ELF) 848 us, rope 7 us
+[flint time] lm_head + next sequences 8945 us
+[flint time] embed 0 us, layer runlist 39977 us
+[flint time] L 58: sequences 336 us, runs (+ ELF) 756 us, rope 7 us
+[flint time] lm_head + next sequences 8969 us
+[flint time] embed 1 us, layer runlist 40723 us
+[flint time] L 59: sequences 469 us, runs (+ ELF) 875 us, rope 8 us
+[flint time] lm_head + next sequences 8496 us
+[flint time] embed 1 us, layer runlist 40321 us
+[flint time] L 60: sequences 338 us, runs (+ ELF) 764 us, rope 8 us
+[flint time] lm_head + next sequences 9041 us
+[flint time] embed 1 us, layer runlist 40376 us
+[flint time] L 61: sequences 466 us, runs (+ ELF) 875 us, rope 10 us
+[flint time] lm_head + next sequences 8726 us
+[flint time] embed 1 us, layer runlist 39987 us
+[flint time] L 62: sequences 431 us, runs (+ ELF) 814 us, rope 7 us
+[flint time] lm_head + next sequences 8492 us
+[flint time] embed 1 us, layer runlist 39160 us
+[flint time] L 63: sequences 669 us, runs (+ ELF) 1128 us, rope 8 us
+[flint time] lm_head + next sequences 8469 us
+[flint time] embed 1 us, layer runlist 39322 us
+[flint time] L 64: sequences 463 us, runs (+ ELF) 788 us, rope 9 us
+[flint time] lm_head + next sequences 8547 us
+[flint time] embed 1 us, layer runlist 39837 us
+[flint time] L 65: sequences 481 us, runs (+ ELF) 875 us, rope 11 us
+[flint time] lm_head + next sequences 8475 us
+[flint time] embed 1 us, layer runlist 39822 us
+[flint time] L 66: sequences 441 us, runs (+ ELF) 891 us, rope 11 us
+[flint time] lm_head + next sequences 8495 us
+[flint time] embed 1 us, layer runlist 39488 us
+[flint time] L 67: sequences 456 us, runs (+ ELF) 860 us, rope 11 us
+[flint time] lm_head + next sequences 8525 us
+[flint time] embed 1 us, layer runlist 40254 us
+[flint time] L 68: sequences 446 us, runs (+ ELF) 889 us, rope 10 us
+[flint time] lm_head + next sequences 8847 us
+[flint time] embed 1 us, layer runlist 39504 us
+[flint time] L 69: sequences 462 us, runs (+ ELF) 904 us, rope 10 us
+[flint time] lm_head + next sequences 9012 us
+[flint time] embed 1 us, layer runlist 39778 us
+[flint time] L 70: sequences 441 us, runs (+ ELF) 830 us, rope 10 us
+[flint time] lm_head + next sequences 8761 us
+[flint time] embed 0 us, layer runlist 39687 us
+[flint time] L 71: sequences 451 us, runs (+ ELF) 826 us, rope 10 us
+[flint time] lm_head + next sequences 8957 us
+[flint time] embed 1 us, layer runlist 40079 us
+[flint time] L 72: sequences 446 us, runs (+ ELF) 823 us, rope 11 us
+[flint time] lm_head + next sequences 8807 us
+[flint time] embed 0 us, layer runlist 40042 us
+[flint time] L 73: sequences 472 us, runs (+ ELF) 836 us, rope 10 us
+[flint time] lm_head + next sequences 8909 us
+[flint time] embed 1 us, layer runlist 39940 us
+[flint time] L 74: sequences 451 us, runs (+ ELF) 834 us, rope 9 us
+[flint time] lm_head + next sequences 9029 us
+[flint time] embed 1 us, layer runlist 40419 us
+[flint time] L 75: sequences 463 us, runs (+ ELF) 821 us, rope 10 us
+[flint time] lm_head + next sequences 8779 us
+[flint time] embed 1 us, layer runlist 39983 us
+[flint time] L 76: sequences 445 us, runs (+ ELF) 834 us, rope 10 us
+[flint time] lm_head + next sequences 8774 us
+[FLM]  	TTFT: 1.50668s, Prefill Speed: 29.8712 tokens/s, Decoding Speed: 21.2265 tokens/s
+[flint time] L 0: sequences 372 us, runs (+ ELF) 754 us, rope 7 us
+[FLM]  Starting benchmark for 1k and iteration 2...
+[flint prefill] 45 tokens at 0: 1151.51 ms (25.5892 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.35679 ms  (npu_busy 0 ms, npu_idle 5.35679 ms, 100% idle)
+    dequant_mm k|v|q, o: 237.866 ms  (npu_busy 69.4536 ms, npu_idle 168.412 ms, 70.8013% idle)
+    q/k norm + rope + kv store: 6.30751 ms  (npu_busy 0 ms, npu_idle 6.30751 ms, 100% idle)
+    attention: 116.275 ms  (npu_busy 34.6756 ms, npu_idle 81.5991 ms, 70.1779% idle)
+    dequant_mm dense mlp: 10.4127 ms  (npu_busy 3.47507 ms, npu_idle 6.93762 ms, 66.6266% idle)
+    router: 22.9119 ms  (npu_busy 0 ms, npu_idle 22.9119 ms, 100% idle)
+    dequant_mm experts: 641.916 ms  (npu_busy 384.738 ms, npu_idle 257.178 ms, 40.0642% idle)
+    glu + residual + gather: 3.24352 ms  (npu_busy 0 ms, npu_idle 3.24352 ms, 100% idle)
+    kv cache sync: 0.052638 ms  (npu_busy 0 ms, npu_idle 0.052638 ms, 100% idle)
+    batched experts: gather: 26.2399 ms  (npu_busy 0 ms, npu_idle 26.2399 ms, 100% idle)
+    batched experts: weighted sum: 79.5282 ms  (npu_busy 0 ms, npu_idle 79.5282 ms, 100% idle)
+  [flint idle] prefill stages wall 1150.11 ms, npu_busy 492.342 ms, npu_idle 657.768 ms (57.1917% idle)
+    (of the experts: writing batched runs 228.291 ms, their ELF 77.5348 ms, the runs 539.928 ms)
+    (overlay: BO syncs 15.0602 ms, copies 12.7751 ms, dequant_mm runs 238.362 ms, attention runs 98.241 ms)
+[flint time] L 45: sequences 455 us, runs (+ ELF) 837 us, rope 13 us
+[flint time] embed 1 us, layer runlist 39328 us
+[flint time] L 46: sequences 444 us, runs (+ ELF) 839 us, rope 11 us
+[flint time] lm_head + next sequences 8429 us
+[flint time] embed 0 us, layer runlist 39385 us
+[flint time] L 47: sequences 622 us, runs (+ ELF) 1520 us, rope 9 us
+[flint time] lm_head + next sequences 8842 us
+[flint time] embed 1 us, layer runlist 40959 us
+[flint time] L 48: sequences 604 us, runs (+ ELF) 1446 us, rope 6 us
+[flint time] lm_head + next sequences 8895 us
+[flint time] embed 1 us, layer runlist 40361 us
+[flint time] L 49: sequences 421 us, runs (+ ELF) 843 us, rope 8 us
+[flint time] lm_head + next sequences 8712 us
+[flint time] embed 1 us, layer runlist 39674 us
+[flint time] L 50: sequences 448 us, runs (+ ELF) 1314 us, rope 10 us
+[flint time] lm_head + next sequences 8908 us
+[flint time] embed 1 us, layer runlist 39874 us
+[flint time] L 51: sequences 596 us, runs (+ ELF) 801 us, rope 5 us
+[flint time] lm_head + next sequences 8692 us
+[flint time] embed 1 us, layer runlist 40219 us
+[flint time] L 52: sequences 324 us, runs (+ ELF) 742 us, rope 6 us
+[flint time] lm_head + next sequences 8793 us
+[flint time] embed 0 us, layer runlist 39237 us
+[flint time] L 53: sequences 304 us, runs (+ ELF) 1345 us, rope 5 us
+[flint time] lm_head + next sequences 8727 us
+[flint time] embed 1 us, layer runlist 39524 us
+[flint time] L 54: sequences 324 us, runs (+ ELF) 739 us, rope 5 us
+[flint time] lm_head + next sequences 8712 us
+[flint time] embed 0 us, layer runlist 39239 us
+[flint time] L 55: sequences 302 us, runs (+ ELF) 740 us, rope 5 us
+[flint time] lm_head + next sequences 8696 us
+[flint time] embed 0 us, layer runlist 39651 us
+[flint time] L 56: sequences 326 us, runs (+ ELF) 1014 us, rope 8 us
+[flint time] lm_head + next sequences 8857 us
+[flint time] embed 0 us, layer runlist 40011 us
+[flint time] L 57: sequences 310 us, runs (+ ELF) 732 us, rope 6 us
+[flint time] lm_head + next sequences 8984 us
+[flint time] embed 0 us, layer runlist 39965 us
+[flint time] L 58: sequences 316 us, runs (+ ELF) 735 us, rope 5 us
+[flint time] lm_head + next sequences 8820 us
+[flint time] embed 0 us, layer runlist 39304 us
+[flint time] L 59: sequences 311 us, runs (+ ELF) 1362 us, rope 6 us
+[flint time] lm_head + next sequences 8737 us
+[flint time] embed 1 us, layer runlist 39779 us
+[flint time] L 60: sequences 317 us, runs (+ ELF) 731 us, rope 5 us
+[flint time] lm_head + next sequences 8991 us
+[flint time] embed 0 us, layer runlist 39235 us
+[flint time] L 61: sequences 304 us, runs (+ ELF) 720 us, rope 4 us
+[flint time] lm_head + next sequences 8726 us
+[flint time] embed 1 us, layer runlist 39525 us
+[flint time] L 62: sequences 315 us, runs (+ ELF) 738 us, rope 6 us
+[flint time] lm_head + next sequences 8708 us
+[flint time] embed 1 us, layer runlist 39556 us
+[flint time] L 63: sequences 309 us, runs (+ ELF) 736 us, rope 5 us
+[flint time] lm_head + next sequences 9011 us
+[flint time] embed 1 us, layer runlist 39854 us
+[flint time] L 64: sequences 317 us, runs (+ ELF) 729 us, rope 5 us
+[flint time] lm_head + next sequences 8944 us
+[flint time] embed 0 us, layer runlist 39418 us
+[flint time] L 65: sequences 304 us, runs (+ ELF) 736 us, rope 5 us
+[flint time] lm_head + next sequences 8739 us
+[flint time] embed 1 us, layer runlist 40544 us
+[flint time] L 66: sequences 327 us, runs (+ ELF) 752 us, rope 6 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 0 us, layer runlist 39799 us
+[flint time] L 67: sequences 313 us, runs (+ ELF) 1294 us, rope 6 us
+[flint time] lm_head + next sequences 8794 us
+[flint time] embed 1 us, layer runlist 40575 us
+[flint time] L 68: sequences 342 us, runs (+ ELF) 760 us, rope 8 us
+[flint time] lm_head + next sequences 8735 us
+[flint time] embed 0 us, layer runlist 39511 us
+[flint time] L 69: sequences 310 us, runs (+ ELF) 726 us, rope 5 us
+[flint time] lm_head + next sequences 8869 us
+[flint time] embed 1 us, layer runlist 39254 us
+[flint time] L 70: sequences 312 us, runs (+ ELF) 720 us, rope 5 us
+[flint time] lm_head + next sequences 8754 us
+[flint time] embed 1 us, layer runlist 40054 us
+[flint time] L 71: sequences 320 us, runs (+ ELF) 725 us, rope 5 us
+[flint time] lm_head + next sequences 8477 us
+[flint time] embed 1 us, layer runlist 39377 us
+[flint time] L 72: sequences 354 us, runs (+ ELF) 771 us, rope 8 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 39037 us
+[flint time] L 73: sequences 338 us, runs (+ ELF) 764 us, rope 6 us
+[flint time] lm_head + next sequences 8378 us
+[flint time] embed 0 us, layer runlist 38777 us
+[flint time] L 74: sequences 314 us, runs (+ ELF) 713 us, rope 5 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 0 us, layer runlist 39520 us
+[flint time] L 75: sequences 314 us, runs (+ ELF) 724 us, rope 5 us
+[flint time] lm_head + next sequences 8704 us
+[flint time] embed 0 us, layer runlist 39410 us
+[flint time] L 76: sequences 474 us, runs (+ ELF) 770 us, rope 8 us
+[flint time] lm_head + next sequences 8928 us
+[FLM]  	TTFT: 1.16072s, Prefill Speed: 38.7881 tokens/s, Decoding Speed: 21.3131 tokens/s
+[flint time] L 0: sequences 344 us, runs (+ ELF) 774 us, rope 6 us
+[FLM]  Starting benchmark for 1k and iteration 3...
+[flint prefill] 45 tokens at 0: 1142.35 ms (25.3855 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.65173 ms  (npu_busy 0 ms, npu_idle 4.65173 ms, 100% idle)
+    dequant_mm k|v|q, o: 232.371 ms  (npu_busy 69.6681 ms, npu_idle 162.703 ms, 70.0186% idle)
+    q/k norm + rope + kv store: 3.80193 ms  (npu_busy 0 ms, npu_idle 3.80193 ms, 100% idle)
+    attention: 118.415 ms  (npu_busy 34.7154 ms, npu_idle 83.6997 ms, 70.6833% idle)
+    dequant_mm dense mlp: 11.6396 ms  (npu_busy 3.51617 ms, npu_idle 8.12343 ms, 69.7913% idle)
+    router: 20.8269 ms  (npu_busy 0 ms, npu_idle 20.8269 ms, 100% idle)
+    dequant_mm experts: 660.568 ms  (npu_busy 384.744 ms, npu_idle 275.824 ms, 41.7555% idle)
+    glu + residual + gather: 3.24609 ms  (npu_busy 0 ms, npu_idle 3.24609 ms, 100% idle)
+    kv cache sync: 0.049002 ms  (npu_busy 0 ms, npu_idle 0.049002 ms, 100% idle)
+    batched experts: gather: 11.3888 ms  (npu_busy 0 ms, npu_idle 11.3888 ms, 100% idle)
+    batched experts: weighted sum: 73.9151 ms  (npu_busy 0 ms, npu_idle 73.9151 ms, 100% idle)
+  [flint idle] prefill stages wall 1140.87 ms, npu_busy 492.644 ms, npu_idle 648.229 ms (56.8187% idle)
+    (of the experts: writing batched runs 226.977 ms, their ELF 74.3465 ms, the runs 544.163 ms)
+    (overlay: BO syncs 14.8216 ms, copies 11.7984 ms, dequant_mm runs 235.082 ms, attention runs 100.624 ms)
+[flint time] L 45: sequences 350 us, runs (+ ELF) 762 us, rope 9 us
+[flint time] embed 0 us, layer runlist 39677 us
+[flint time] L 46: sequences 591 us, runs (+ ELF) 929 us, rope 5 us
+[flint time] lm_head + next sequences 8926 us
+[flint time] embed 1 us, layer runlist 39459 us
+[flint time] L 47: sequences 544 us, runs (+ ELF) 1071 us, rope 3 us
+[flint time] lm_head + next sequences 8495 us
+[flint time] embed 1 us, layer runlist 39320 us
+[flint time] L 48: sequences 525 us, runs (+ ELF) 1021 us, rope 4 us
+[flint time] lm_head + next sequences 8752 us
+[flint time] embed 1 us, layer runlist 39648 us
+[flint time] L 49: sequences 510 us, runs (+ ELF) 772 us, rope 3 us
+[flint time] lm_head + next sequences 8848 us
+[flint time] embed 1 us, layer runlist 39168 us
+[flint time] L 50: sequences 503 us, runs (+ ELF) 1136 us, rope 3 us
+[flint time] lm_head + next sequences 8767 us
+[flint time] embed 1 us, layer runlist 38919 us
+[flint time] L 51: sequences 499 us, runs (+ ELF) 759 us, rope 3 us
+[flint time] lm_head + next sequences 8859 us
+[flint time] embed 1 us, layer runlist 39420 us
+[flint time] L 52: sequences 510 us, runs (+ ELF) 1176 us, rope 3 us
+[flint time] lm_head + next sequences 8737 us
+[flint time] embed 1 us, layer runlist 39230 us
+[flint time] L 53: sequences 512 us, runs (+ ELF) 870 us, rope 3 us
+[flint time] lm_head + next sequences 8741 us
+[flint time] embed 1 us, layer runlist 39552 us
+[flint time] L 54: sequences 499 us, runs (+ ELF) 749 us, rope 3 us
+[flint time] lm_head + next sequences 8497 us
+[flint time] embed 1 us, layer runlist 39349 us
+[flint time] L 55: sequences 447 us, runs (+ ELF) 750 us, rope 7 us
+[flint time] lm_head + next sequences 8439 us
+[flint time] embed 1 us, layer runlist 38772 us
+[flint time] L 56: sequences 565 us, runs (+ ELF) 898 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38506 us
+[flint time] L 57: sequences 529 us, runs (+ ELF) 874 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38514 us
+[flint time] L 58: sequences 528 us, runs (+ ELF) 833 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38565 us
+[flint time] L 59: sequences 534 us, runs (+ ELF) 737 us, rope 3 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38664 us
+[flint time] L 60: sequences 506 us, runs (+ ELF) 819 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38622 us
+[flint time] L 61: sequences 512 us, runs (+ ELF) 1147 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38492 us
+[flint time] L 62: sequences 501 us, runs (+ ELF) 1084 us, rope 3 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38486 us
+[flint time] L 63: sequences 503 us, runs (+ ELF) 1047 us, rope 3 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38480 us
+[flint time] L 64: sequences 509 us, runs (+ ELF) 1007 us, rope 3 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38667 us
+[flint time] L 65: sequences 513 us, runs (+ ELF) 895 us, rope 3 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 39372 us
+[flint time] L 66: sequences 580 us, runs (+ ELF) 872 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 0 us, layer runlist 38375 us
+[flint time] L 67: sequences 522 us, runs (+ ELF) 974 us, rope 4 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 2 us, layer runlist 38547 us
+[flint time] L 68: sequences 514 us, runs (+ ELF) 906 us, rope 3 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38386 us
+[flint time] L 69: sequences 519 us, runs (+ ELF) 931 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38549 us
+[flint time] L 70: sequences 521 us, runs (+ ELF) 883 us, rope 3 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38405 us
+[flint time] L 71: sequences 513 us, runs (+ ELF) 894 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 1 us, layer runlist 38540 us
+[flint time] L 72: sequences 548 us, runs (+ ELF) 913 us, rope 4 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38433 us
+[flint time] L 73: sequences 531 us, runs (+ ELF) 931 us, rope 3 us
+[flint time] lm_head + next sequences 8391 us
+[flint time] embed 1 us, layer runlist 38536 us
+[flint time] L 74: sequences 520 us, runs (+ ELF) 789 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 1 us, layer runlist 38501 us
+[flint time] L 75: sequences 518 us, runs (+ ELF) 770 us, rope 3 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 38740 us
+[flint time] L 76: sequences 426 us, runs (+ ELF) 679 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[FLM]  	TTFT: 1.15167s, Prefill Speed: 39.0927 tokens/s, Decoding Speed: 21.7956 tokens/s
+[flint time] L 0: sequences 256 us, runs (+ ELF) 713 us, rope 6 us
+[FLM]  Starting benchmark for 1k and iteration 4...
+[flint prefill] 45 tokens at 0: 1155.26 ms (25.6725 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.3778 ms  (npu_busy 0 ms, npu_idle 5.3778 ms, 100% idle)
+    dequant_mm k|v|q, o: 236.276 ms  (npu_busy 68.8155 ms, npu_idle 167.46 ms, 70.8749% idle)
+    q/k norm + rope + kv store: 4.85694 ms  (npu_busy 0 ms, npu_idle 4.85694 ms, 100% idle)
+    attention: 112.545 ms  (npu_busy 34.061 ms, npu_idle 78.4842 ms, 69.7357% idle)
+    dequant_mm dense mlp: 11.6051 ms  (npu_busy 3.49469 ms, npu_idle 8.1104 ms, 69.8866% idle)
+    router: 26.6464 ms  (npu_busy 0 ms, npu_idle 26.6464 ms, 100% idle)
+    dequant_mm experts: 666.79 ms  (npu_busy 385.711 ms, npu_idle 281.079 ms, 42.1541% idle)
+    glu + residual + gather: 3.35264 ms  (npu_busy 0 ms, npu_idle 3.35264 ms, 100% idle)
+    kv cache sync: 0.045545 ms  (npu_busy 0 ms, npu_idle 0.045545 ms, 100% idle)
+    batched experts: gather: 4.47905 ms  (npu_busy 0 ms, npu_idle 4.47905 ms, 100% idle)
+    batched experts: weighted sum: 81.3606 ms  (npu_busy 0 ms, npu_idle 81.3606 ms, 100% idle)
+  [flint idle] prefill stages wall 1153.34 ms, npu_busy 492.082 ms, npu_idle 661.253 ms (57.334% idle)
+    (of the experts: writing batched runs 237.214 ms, their ELF 76.3325 ms, the runs 540.482 ms)
+    (overlay: BO syncs 15.2874 ms, copies 16.4146 ms, dequant_mm runs 234.73 ms, attention runs 93.9098 ms)
+[flint time] L 45: sequences 438 us, runs (+ ELF) 1074 us, rope 11 us
+[flint time] embed 1 us, layer runlist 40451 us
+[flint time] L 46: sequences 695 us, runs (+ ELF) 1118 us, rope 13 us
+[flint time] lm_head + next sequences 8484 us
+[flint time] embed 1 us, layer runlist 39089 us
+[flint time] L 47: sequences 602 us, runs (+ ELF) 1222 us, rope 5 us
+[flint time] lm_head + next sequences 8425 us
+[flint time] embed 1 us, layer runlist 39342 us
+[flint time] L 48: sequences 577 us, runs (+ ELF) 818 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38902 us
+[flint time] L 49: sequences 657 us, runs (+ ELF) 1007 us, rope 8 us
+[flint time] lm_head + next sequences 8481 us
+[flint time] embed 1 us, layer runlist 39259 us
+[flint time] L 50: sequences 627 us, runs (+ ELF) 1045 us, rope 5 us
+[flint time] lm_head + next sequences 8445 us
+[flint time] embed 1 us, layer runlist 38997 us
+[flint time] L 51: sequences 636 us, runs (+ ELF) 771 us, rope 8 us
+[flint time] lm_head + next sequences 8532 us
+[flint time] embed 1 us, layer runlist 39237 us
+[flint time] L 52: sequences 232 us, runs (+ ELF) 679 us, rope 3 us
+[flint time] lm_head + next sequences 8388 us
+[flint time] embed 1 us, layer runlist 38779 us
+[flint time] L 53: sequences 517 us, runs (+ ELF) 1256 us, rope 3 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38733 us
+[flint time] L 54: sequences 520 us, runs (+ ELF) 1068 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38625 us
+[flint time] L 55: sequences 508 us, runs (+ ELF) 924 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38607 us
+[flint time] L 56: sequences 531 us, runs (+ ELF) 835 us, rope 4 us
+[flint time] lm_head + next sequences 8436 us
+[flint time] embed 1 us, layer runlist 38915 us
+[flint time] L 57: sequences 529 us, runs (+ ELF) 1111 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38473 us
+[flint time] L 58: sequences 512 us, runs (+ ELF) 1093 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38512 us
+[flint time] L 59: sequences 545 us, runs (+ ELF) 1010 us, rope 3 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38493 us
+[flint time] L 60: sequences 540 us, runs (+ ELF) 1179 us, rope 3 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38531 us
+[flint time] L 61: sequences 522 us, runs (+ ELF) 909 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 0 us, layer runlist 38642 us
+[flint time] L 62: sequences 506 us, runs (+ ELF) 697 us, rope 3 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 38613 us
+[flint time] L 63: sequences 430 us, runs (+ ELF) 677 us, rope 3 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 0 us, layer runlist 38634 us
+[flint time] L 64: sequences 522 us, runs (+ ELF) 1215 us, rope 4 us
+[flint time] lm_head + next sequences 8402 us
+[flint time] embed 1 us, layer runlist 38578 us
+[flint time] L 65: sequences 519 us, runs (+ ELF) 1119 us, rope 3 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38684 us
+[flint time] L 66: sequences 532 us, runs (+ ELF) 967 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38573 us
+[flint time] L 67: sequences 510 us, runs (+ ELF) 887 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38324 us
+[flint time] L 68: sequences 508 us, runs (+ ELF) 964 us, rope 3 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 38483 us
+[flint time] L 69: sequences 507 us, runs (+ ELF) 953 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38509 us
+[flint time] L 70: sequences 503 us, runs (+ ELF) 904 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38673 us
+[flint time] L 71: sequences 507 us, runs (+ ELF) 724 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38736 us
+[flint time] L 72: sequences 523 us, runs (+ ELF) 1211 us, rope 4 us
+[flint time] lm_head + next sequences 8402 us
+[flint time] embed 1 us, layer runlist 38544 us
+[flint time] L 73: sequences 520 us, runs (+ ELF) 1134 us, rope 3 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38691 us
+[flint time] L 74: sequences 537 us, runs (+ ELF) 948 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38810 us
+[flint time] L 75: sequences 449 us, runs (+ ELF) 698 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38723 us
+[flint time] L 76: sequences 554 us, runs (+ ELF) 1141 us, rope 3 us
+[flint time] lm_head + next sequences 8426 us
+[FLM]  	TTFT: 1.16449s, Prefill Speed: 38.6617 tokens/s, Decoding Speed: 21.8578 tokens/s
+[flint time] L 0: sequences 272 us, runs (+ ELF) 726 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 5...
+[flint prefill] 45 tokens at 0: 1128.56 ms (25.0791 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.44234 ms  (npu_busy 0 ms, npu_idle 4.44234 ms, 100% idle)
+    dequant_mm k|v|q, o: 229.687 ms  (npu_busy 68.431 ms, npu_idle 161.256 ms, 70.2069% idle)
+    q/k norm + rope + kv store: 3.63641 ms  (npu_busy 0 ms, npu_idle 3.63641 ms, 100% idle)
+    attention: 112.45 ms  (npu_busy 33.7468 ms, npu_idle 78.7028 ms, 69.9894% idle)
+    dequant_mm dense mlp: 11.7869 ms  (npu_busy 3.50288 ms, npu_idle 8.28406 ms, 70.2817% idle)
+    router: 24.0355 ms  (npu_busy 0 ms, npu_idle 24.0355 ms, 100% idle)
+    dequant_mm experts: 658.442 ms  (npu_busy 384.789 ms, npu_idle 273.654 ms, 41.5608% idle)
+    glu + residual + gather: 3.06871 ms  (npu_busy 0 ms, npu_idle 3.06871 ms, 100% idle)
+    kv cache sync: 0.04484 ms  (npu_busy 0 ms, npu_idle 0.04484 ms, 100% idle)
+    batched experts: gather: 6.24015 ms  (npu_busy 0 ms, npu_idle 6.24015 ms, 100% idle)
+    batched experts: weighted sum: 73.0183 ms  (npu_busy 0 ms, npu_idle 73.0183 ms, 100% idle)
+  [flint idle] prefill stages wall 1126.85 ms, npu_busy 490.469 ms, npu_idle 636.383 ms (56.4744% idle)
+    (of the experts: writing batched runs 236.425 ms, their ELF 71.9745 ms, the runs 531.484 ms)
+    (overlay: BO syncs 14.3144 ms, copies 14.8705 ms, dequant_mm runs 229.298 ms, attention runs 95.3582 ms)
+[flint time] L 45: sequences 371 us, runs (+ ELF) 757 us, rope 13 us
+[flint time] embed 1 us, layer runlist 39222 us
+[flint time] L 46: sequences 328 us, runs (+ ELF) 710 us, rope 4 us
+[flint time] lm_head + next sequences 8385 us
+[flint time] embed 0 us, layer runlist 38358 us
+[flint time] L 47: sequences 271 us, runs (+ ELF) 685 us, rope 3 us
+[flint time] lm_head + next sequences 8364 us
+[flint time] embed 0 us, layer runlist 38155 us
+[flint time] L 48: sequences 235 us, runs (+ ELF) 663 us, rope 3 us
+[flint time] lm_head + next sequences 8335 us
+[flint time] embed 0 us, layer runlist 38154 us
+[flint time] L 49: sequences 539 us, runs (+ ELF) 906 us, rope 3 us
+[flint time] lm_head + next sequences 8386 us
+[flint time] embed 1 us, layer runlist 38478 us
+[flint time] L 50: sequences 547 us, runs (+ ELF) 893 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 39276 us
+[flint time] L 51: sequences 521 us, runs (+ ELF) 1065 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38612 us
+[flint time] L 52: sequences 523 us, runs (+ ELF) 931 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38566 us
+[flint time] L 53: sequences 530 us, runs (+ ELF) 927 us, rope 4 us
+[flint time] lm_head + next sequences 17542 us
+[flint time] embed 3 us, layer runlist 39227 us
+[flint time] L 54: sequences 621 us, runs (+ ELF) 833 us, rope 4 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38516 us
+[flint time] L 55: sequences 531 us, runs (+ ELF) 904 us, rope 3 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38342 us
+[flint time] L 56: sequences 523 us, runs (+ ELF) 878 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 1 us, layer runlist 38487 us
+[flint time] L 57: sequences 519 us, runs (+ ELF) 869 us, rope 3 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38294 us
+[flint time] L 58: sequences 522 us, runs (+ ELF) 964 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38430 us
+[flint time] L 59: sequences 522 us, runs (+ ELF) 1084 us, rope 3 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 39192 us
+[flint time] L 60: sequences 618 us, runs (+ ELF) 1090 us, rope 6 us
+[flint time] lm_head + next sequences 8426 us
+[flint time] embed 1 us, layer runlist 38824 us
+[flint time] L 61: sequences 447 us, runs (+ ELF) 857 us, rope 9 us
+[flint time] lm_head + next sequences 8376 us
+[flint time] embed 0 us, layer runlist 38494 us
+[flint time] L 62: sequences 417 us, runs (+ ELF) 755 us, rope 4 us
+[flint time] lm_head + next sequences 8357 us
+[flint time] embed 0 us, layer runlist 38292 us
+[flint time] L 63: sequences 599 us, runs (+ ELF) 1017 us, rope 4 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 38657 us
+[flint time] L 64: sequences 568 us, runs (+ ELF) 897 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38756 us
+[flint time] L 65: sequences 536 us, runs (+ ELF) 703 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38775 us
+[flint time] L 66: sequences 527 us, runs (+ ELF) 1116 us, rope 3 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38538 us
+[flint time] L 67: sequences 522 us, runs (+ ELF) 1056 us, rope 3 us
+[flint time] lm_head + next sequences 8391 us
+[flint time] embed 1 us, layer runlist 38645 us
+[flint time] L 68: sequences 528 us, runs (+ ELF) 926 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38730 us
+[flint time] L 69: sequences 548 us, runs (+ ELF) 758 us, rope 4 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38861 us
+[flint time] L 70: sequences 541 us, runs (+ ELF) 1076 us, rope 3 us
+[flint time] lm_head + next sequences 8386 us
+[flint time] embed 1 us, layer runlist 38641 us
+[flint time] L 71: sequences 524 us, runs (+ ELF) 970 us, rope 3 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38673 us
+[flint time] L 72: sequences 593 us, runs (+ ELF) 858 us, rope 7 us
+[flint time] lm_head + next sequences 8437 us
+[flint time] embed 1 us, layer runlist 38756 us
+[flint time] L 73: sequences 478 us, runs (+ ELF) 733 us, rope 5 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38943 us
+[flint time] L 74: sequences 635 us, runs (+ ELF) 853 us, rope 4 us
+[flint time] lm_head + next sequences 8433 us
+[flint time] embed 1 us, layer runlist 38750 us
+[flint time] L 75: sequences 504 us, runs (+ ELF) 683 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38723 us
+[flint time] L 76: sequences 529 us, runs (+ ELF) 1088 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[FLM]  	TTFT: 1.13795s, Prefill Speed: 39.5644 tokens/s, Decoding Speed: 21.7887 tokens/s
+[flint time] L 0: sequences 287 us, runs (+ ELF) 721 us, rope 7 us
+[FLM]  Starting benchmark for 1k and iteration 6...
+[flint prefill] 45 tokens at 0: 1178.6 ms (26.1911 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 7.44083 ms  (npu_busy 0 ms, npu_idle 7.44083 ms, 100% idle)
+    dequant_mm k|v|q, o: 233.491 ms  (npu_busy 68.6007 ms, npu_idle 164.89 ms, 70.6195% idle)
+    q/k norm + rope + kv store: 8.26987 ms  (npu_busy 0 ms, npu_idle 8.26987 ms, 100% idle)
+    attention: 112.38 ms  (npu_busy 33.9726 ms, npu_idle 78.4079 ms, 69.7701% idle)
+    dequant_mm dense mlp: 11.7404 ms  (npu_busy 3.46645 ms, npu_idle 8.274 ms, 70.4743% idle)
+    router: 35.0531 ms  (npu_busy 0 ms, npu_idle 35.0531 ms, 100% idle)
+    dequant_mm experts: 681.338 ms  (npu_busy 385.964 ms, npu_idle 295.374 ms, 43.3521% idle)
+    glu + residual + gather: 3.45741 ms  (npu_busy 0 ms, npu_idle 3.45741 ms, 100% idle)
+    kv cache sync: 0.040902 ms  (npu_busy 0 ms, npu_idle 0.040902 ms, 100% idle)
+    batched experts: gather: 4.12544 ms  (npu_busy 0 ms, npu_idle 4.12544 ms, 100% idle)
+    batched experts: weighted sum: 79.8201 ms  (npu_busy 0 ms, npu_idle 79.8201 ms, 100% idle)
+  [flint idle] prefill stages wall 1177.16 ms, npu_busy 492.004 ms, npu_idle 685.154 ms (58.2041% idle)
+    (of the experts: writing batched runs 240.285 ms, their ELF 78.0378 ms, the runs 550.333 ms)
+    (overlay: BO syncs 14.3578 ms, copies 17.9717 ms, dequant_mm runs 231.682 ms, attention runs 93.5277 ms)
+[flint time] L 45: sequences 370 us, runs (+ ELF) 764 us, rope 10 us
+[flint time] embed 0 us, layer runlist 39289 us
+[flint time] L 46: sequences 605 us, runs (+ ELF) 937 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38765 us
+[flint time] L 47: sequences 546 us, runs (+ ELF) 769 us, rope 3 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38825 us
+[flint time] L 48: sequences 409 us, runs (+ ELF) 676 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38626 us
+[flint time] L 49: sequences 521 us, runs (+ ELF) 1054 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 0 us, layer runlist 38305 us
+[flint time] L 50: sequences 220 us, runs (+ ELF) 688 us, rope 3 us
+[flint time] lm_head + next sequences 8370 us
+[flint time] embed 1 us, layer runlist 38568 us
+[flint time] L 51: sequences 520 us, runs (+ ELF) 1126 us, rope 3 us
+[flint time] lm_head + next sequences 8385 us
+[flint time] embed 1 us, layer runlist 38494 us
+[flint time] L 52: sequences 238 us, runs (+ ELF) 1292 us, rope 4 us
+[flint time] lm_head + next sequences 8353 us
+[flint time] embed 1 us, layer runlist 38586 us
+[flint time] L 53: sequences 524 us, runs (+ ELF) 1038 us, rope 3 us
+[flint time] lm_head + next sequences 8379 us
+[flint time] embed 1 us, layer runlist 38480 us
+[flint time] L 54: sequences 515 us, runs (+ ELF) 1020 us, rope 3 us
+[flint time] lm_head + next sequences 8386 us
+[flint time] embed 1 us, layer runlist 38500 us
+[flint time] L 55: sequences 513 us, runs (+ ELF) 990 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38456 us
+[flint time] L 56: sequences 510 us, runs (+ ELF) 984 us, rope 3 us
+[flint time] lm_head + next sequences 8382 us
+[flint time] embed 1 us, layer runlist 38454 us
+[flint time] L 57: sequences 507 us, runs (+ ELF) 987 us, rope 3 us
+[flint time] lm_head + next sequences 8376 us
+[flint time] embed 1 us, layer runlist 38496 us
+[flint time] L 58: sequences 511 us, runs (+ ELF) 974 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38451 us
+[flint time] L 59: sequences 512 us, runs (+ ELF) 958 us, rope 3 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38714 us
+[flint time] L 60: sequences 510 us, runs (+ ELF) 993 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38317 us
+[flint time] L 61: sequences 509 us, runs (+ ELF) 929 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 1 us, layer runlist 38427 us
+[flint time] L 62: sequences 506 us, runs (+ ELF) 903 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 0 us, layer runlist 38582 us
+[flint time] L 63: sequences 507 us, runs (+ ELF) 877 us, rope 3 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 38621 us
+[flint time] L 64: sequences 513 us, runs (+ ELF) 719 us, rope 3 us
+[flint time] lm_head + next sequences 8373 us
+[flint time] embed 1 us, layer runlist 38702 us
+[flint time] L 65: sequences 423 us, runs (+ ELF) 682 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38741 us
+[flint time] L 66: sequences 524 us, runs (+ ELF) 829 us, rope 4 us
+[flint time] lm_head + next sequences 8687 us
+[flint time] embed 1 us, layer runlist 38351 us
+[flint time] L 67: sequences 533 us, runs (+ ELF) 882 us, rope 4 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 38468 us
+[flint time] L 68: sequences 528 us, runs (+ ELF) 873 us, rope 3 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 38498 us
+[flint time] L 69: sequences 533 us, runs (+ ELF) 948 us, rope 5 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 39242 us
+[flint time] L 70: sequences 640 us, runs (+ ELF) 953 us, rope 8 us
+[flint time] lm_head + next sequences 8437 us
+[flint time] embed 1 us, layer runlist 38811 us
+[flint time] L 71: sequences 597 us, runs (+ ELF) 707 us, rope 4 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38767 us
+[flint time] L 72: sequences 563 us, runs (+ ELF) 1062 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 0 us, layer runlist 38310 us
+[flint time] L 73: sequences 295 us, runs (+ ELF) 758 us, rope 4 us
+[flint time] lm_head + next sequences 8352 us
+[flint time] embed 0 us, layer runlist 38235 us
+[flint time] L 74: sequences 276 us, runs (+ ELF) 725 us, rope 3 us
+[flint time] lm_head + next sequences 8340 us
+[flint time] embed 0 us, layer runlist 38268 us
+[flint time] L 75: sequences 280 us, runs (+ ELF) 751 us, rope 4 us
+[flint time] lm_head + next sequences 8343 us
+[flint time] embed 0 us, layer runlist 38179 us
+[flint time] L 76: sequences 268 us, runs (+ ELF) 703 us, rope 3 us
+[flint time] lm_head + next sequences 8349 us
+[FLM]  	TTFT: 1.18777s, Prefill Speed: 37.9044 tokens/s, Decoding Speed: 21.9703 tokens/s
+[flint time] L 0: sequences 266 us, runs (+ ELF) 682 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 7...
+[flint prefill] 45 tokens at 0: 1139.71 ms (25.3269 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 6.0677 ms  (npu_busy 0 ms, npu_idle 6.0677 ms, 100% idle)
+    dequant_mm k|v|q, o: 228.825 ms  (npu_busy 68.4975 ms, npu_idle 160.327 ms, 70.0655% idle)
+    q/k norm + rope + kv store: 5.70691 ms  (npu_busy 0 ms, npu_idle 5.70691 ms, 100% idle)
+    attention: 113.334 ms  (npu_busy 33.8418 ms, npu_idle 79.492 ms, 70.1397% idle)
+    dequant_mm dense mlp: 10.1857 ms  (npu_busy 3.53134 ms, npu_idle 6.65432 ms, 65.3303% idle)
+    router: 26.3445 ms  (npu_busy 0 ms, npu_idle 26.3445 ms, 100% idle)
+    dequant_mm experts: 663.28 ms  (npu_busy 385.044 ms, npu_idle 278.236 ms, 41.9485% idle)
+    glu + residual + gather: 3.17606 ms  (npu_busy 0 ms, npu_idle 3.17606 ms, 100% idle)
+    kv cache sync: 0.042298 ms  (npu_busy 0 ms, npu_idle 0.042298 ms, 100% idle)
+    batched experts: gather: 4.47165 ms  (npu_busy 0 ms, npu_idle 4.47165 ms, 100% idle)
+    batched experts: weighted sum: 77.3625 ms  (npu_busy 0 ms, npu_idle 77.3625 ms, 100% idle)
+  [flint idle] prefill stages wall 1138.8 ms, npu_busy 490.915 ms, npu_idle 647.881 ms (56.8918% idle)
+    (of the experts: writing batched runs 232.067 ms, their ELF 75.1436 ms, the runs 538.364 ms)
+    (overlay: BO syncs 14.317 ms, copies 12.4428 ms, dequant_mm runs 229.69 ms, attention runs 95.8145 ms)
+[flint time] L 45: sequences 365 us, runs (+ ELF) 752 us, rope 10 us
+[flint time] embed 1 us, layer runlist 38911 us
+[flint time] L 46: sequences 341 us, runs (+ ELF) 704 us, rope 4 us
+[flint time] lm_head + next sequences 8356 us
+[flint time] embed 0 us, layer runlist 38326 us
+[flint time] L 47: sequences 376 us, runs (+ ELF) 790 us, rope 5 us
+[flint time] lm_head + next sequences 8370 us
+[flint time] embed 0 us, layer runlist 38277 us
+[flint time] L 48: sequences 321 us, runs (+ ELF) 762 us, rope 5 us
+[flint time] lm_head + next sequences 8351 us
+[flint time] embed 0 us, layer runlist 38240 us
+[flint time] L 49: sequences 305 us, runs (+ ELF) 694 us, rope 3 us
+[flint time] lm_head + next sequences 8339 us
+[flint time] embed 1 us, layer runlist 38629 us
+[flint time] L 50: sequences 532 us, runs (+ ELF) 1222 us, rope 4 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38996 us
+[flint time] L 51: sequences 530 us, runs (+ ELF) 687 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38709 us
+[flint time] L 52: sequences 521 us, runs (+ ELF) 1138 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38778 us
+[flint time] L 53: sequences 535 us, runs (+ ELF) 933 us, rope 4 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38644 us
+[flint time] L 54: sequences 535 us, runs (+ ELF) 812 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38495 us
+[flint time] L 55: sequences 540 us, runs (+ ELF) 763 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38825 us
+[flint time] L 56: sequences 519 us, runs (+ ELF) 1144 us, rope 3 us
+[flint time] lm_head + next sequences 8386 us
+[flint time] embed 1 us, layer runlist 38668 us
+[flint time] L 57: sequences 522 us, runs (+ ELF) 1011 us, rope 3 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38647 us
+[flint time] L 58: sequences 516 us, runs (+ ELF) 895 us, rope 4 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38638 us
+[flint time] L 59: sequences 526 us, runs (+ ELF) 754 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38712 us
+[flint time] L 60: sequences 416 us, runs (+ ELF) 681 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38636 us
+[flint time] L 61: sequences 513 us, runs (+ ELF) 1060 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38639 us
+[flint time] L 62: sequences 508 us, runs (+ ELF) 919 us, rope 3 us
+[flint time] lm_head + next sequences 8402 us
+[flint time] embed 1 us, layer runlist 38651 us
+[flint time] L 63: sequences 526 us, runs (+ ELF) 778 us, rope 4 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38734 us
+[flint time] L 64: sequences 444 us, runs (+ ELF) 681 us, rope 3 us
+[flint time] lm_head + next sequences 8446 us
+[flint time] embed 1 us, layer runlist 38946 us
+[flint time] L 65: sequences 606 us, runs (+ ELF) 956 us, rope 6 us
+[flint time] lm_head + next sequences 8433 us
+[flint time] embed 1 us, layer runlist 39016 us
+[flint time] L 66: sequences 570 us, runs (+ ELF) 1087 us, rope 4 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38739 us
+[flint time] L 67: sequences 558 us, runs (+ ELF) 862 us, rope 3 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38549 us
+[flint time] L 68: sequences 550 us, runs (+ ELF) 798 us, rope 4 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38629 us
+[flint time] L 69: sequences 527 us, runs (+ ELF) 690 us, rope 4 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38774 us
+[flint time] L 70: sequences 519 us, runs (+ ELF) 1079 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38618 us
+[flint time] L 71: sequences 286 us, runs (+ ELF) 743 us, rope 3 us
+[flint time] lm_head + next sequences 8353 us
+[flint time] embed 0 us, layer runlist 38302 us
+[flint time] L 72: sequences 305 us, runs (+ ELF) 778 us, rope 4 us
+[flint time] lm_head + next sequences 8337 us
+[flint time] embed 0 us, layer runlist 38342 us
+[flint time] L 73: sequences 299 us, runs (+ ELF) 688 us, rope 4 us
+[flint time] lm_head + next sequences 8359 us
+[flint time] embed 0 us, layer runlist 38308 us
+[flint time] L 74: sequences 286 us, runs (+ ELF) 724 us, rope 3 us
+[flint time] lm_head + next sequences 8340 us
+[flint time] embed 0 us, layer runlist 38332 us
+[flint time] L 75: sequences 299 us, runs (+ ELF) 707 us, rope 3 us
+[flint time] lm_head + next sequences 8346 us
+[flint time] embed 0 us, layer runlist 38372 us
+[flint time] L 76: sequences 314 us, runs (+ ELF) 769 us, rope 5 us
+[flint time] lm_head + next sequences 8362 us
+[FLM]  	TTFT: 1.14888s, Prefill Speed: 39.1867 tokens/s, Decoding Speed: 21.9504 tokens/s
+[flint time] L 0: sequences 254 us, runs (+ ELF) 672 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 8...
+[flint prefill] 45 tokens at 0: 1138.23 ms (25.294 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.65669 ms  (npu_busy 0 ms, npu_idle 5.65669 ms, 100% idle)
+    dequant_mm k|v|q, o: 232.704 ms  (npu_busy 68.636 ms, npu_idle 164.068 ms, 70.5051% idle)
+    q/k norm + rope + kv store: 5.58804 ms  (npu_busy 0 ms, npu_idle 5.58804 ms, 100% idle)
+    attention: 111.188 ms  (npu_busy 33.9999 ms, npu_idle 77.1883 ms, 69.4213% idle)
+    dequant_mm dense mlp: 11.4454 ms  (npu_busy 3.45226 ms, npu_idle 7.99318 ms, 69.8373% idle)
+    router: 23.5553 ms  (npu_busy 0 ms, npu_idle 23.5553 ms, 100% idle)
+    dequant_mm experts: 663.375 ms  (npu_busy 385.214 ms, npu_idle 278.161 ms, 41.9312% idle)
+    glu + residual + gather: 3.43335 ms  (npu_busy 0 ms, npu_idle 3.43335 ms, 100% idle)
+    kv cache sync: 0.042522 ms  (npu_busy 0 ms, npu_idle 0.042522 ms, 100% idle)
+    batched experts: gather: 4.5263 ms  (npu_busy 0 ms, npu_idle 4.5263 ms, 100% idle)
+    batched experts: weighted sum: 75.121 ms  (npu_busy 0 ms, npu_idle 75.121 ms, 100% idle)
+  [flint idle] prefill stages wall 1136.64 ms, npu_busy 491.302 ms, npu_idle 645.334 ms (56.7758% idle)
+    (of the experts: writing batched runs 247.427 ms, their ELF 76.595 ms, the runs 537.713 ms)
+    (overlay: BO syncs 14.3785 ms, copies 15.9143 ms, dequant_mm runs 231.325 ms, attention runs 93.6383 ms)
+[flint time] L 45: sequences 360 us, runs (+ ELF) 759 us, rope 10 us
+[flint time] embed 1 us, layer runlist 39477 us
+[flint time] L 46: sequences 597 us, runs (+ ELF) 1106 us, rope 4 us
+[flint time] lm_head + next sequences 8435 us
+[flint time] embed 1 us, layer runlist 38789 us
+[flint time] L 47: sequences 361 us, runs (+ ELF) 773 us, rope 8 us
+[flint time] lm_head + next sequences 8388 us
+[flint time] embed 1 us, layer runlist 39517 us
+[flint time] L 48: sequences 372 us, runs (+ ELF) 757 us, rope 7 us
+[flint time] lm_head + next sequences 8361 us
+[flint time] embed 1 us, layer runlist 38731 us
+[flint time] L 49: sequences 585 us, runs (+ ELF) 708 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38937 us
+[flint time] L 50: sequences 560 us, runs (+ ELF) 968 us, rope 3 us
+[flint time] lm_head + next sequences 8427 us
+[flint time] embed 1 us, layer runlist 38971 us
+[flint time] L 51: sequences 510 us, runs (+ ELF) 687 us, rope 3 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 39002 us
+[flint time] L 52: sequences 595 us, runs (+ ELF) 942 us, rope 6 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38825 us
+[flint time] L 53: sequences 513 us, runs (+ ELF) 689 us, rope 4 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38711 us
+[flint time] L 54: sequences 539 us, runs (+ ELF) 783 us, rope 3 us
+[flint time] lm_head + next sequences 8427 us
+[flint time] embed 1 us, layer runlist 38371 us
+[flint time] L 55: sequences 421 us, runs (+ ELF) 715 us, rope 4 us
+[flint time] lm_head + next sequences 8434 us
+[flint time] embed 1 us, layer runlist 38713 us
+[flint time] L 56: sequences 542 us, runs (+ ELF) 938 us, rope 3 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38508 us
+[flint time] L 57: sequences 534 us, runs (+ ELF) 901 us, rope 5 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38671 us
+[flint time] L 58: sequences 556 us, runs (+ ELF) 768 us, rope 4 us
+[flint time] lm_head + next sequences 8439 us
+[flint time] embed 1 us, layer runlist 38939 us
+[flint time] L 59: sequences 552 us, runs (+ ELF) 1027 us, rope 5 us
+[flint time] lm_head + next sequences 8444 us
+[flint time] embed 1 us, layer runlist 38937 us
+[flint time] L 60: sequences 637 us, runs (+ ELF) 751 us, rope 4 us
+[flint time] lm_head + next sequences 8453 us
+[flint time] embed 1 us, layer runlist 38876 us
+[flint time] L 61: sequences 550 us, runs (+ ELF) 1094 us, rope 4 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38538 us
+[flint time] L 62: sequences 599 us, runs (+ ELF) 904 us, rope 3 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38570 us
+[flint time] L 63: sequences 545 us, runs (+ ELF) 831 us, rope 4 us
+[flint time] lm_head + next sequences 8423 us
+[flint time] embed 1 us, layer runlist 38593 us
+[flint time] L 64: sequences 537 us, runs (+ ELF) 717 us, rope 4 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38834 us
+[flint time] L 65: sequences 532 us, runs (+ ELF) 1091 us, rope 4 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38641 us
+[flint time] L 66: sequences 544 us, runs (+ ELF) 948 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38613 us
+[flint time] L 67: sequences 537 us, runs (+ ELF) 842 us, rope 3 us
+[flint time] lm_head + next sequences 8402 us
+[flint time] embed 1 us, layer runlist 38654 us
+[flint time] L 68: sequences 527 us, runs (+ ELF) 710 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38798 us
+[flint time] L 69: sequences 520 us, runs (+ ELF) 1159 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38649 us
+[flint time] L 70: sequences 572 us, runs (+ ELF) 994 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38758 us
+[flint time] L 71: sequences 542 us, runs (+ ELF) 745 us, rope 3 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38941 us
+[flint time] L 72: sequences 559 us, runs (+ ELF) 996 us, rope 6 us
+[flint time] lm_head + next sequences 8423 us
+[flint time] embed 1 us, layer runlist 38687 us
+[flint time] L 73: sequences 553 us, runs (+ ELF) 839 us, rope 3 us
+[flint time] lm_head + next sequences 8426 us
+[flint time] embed 1 us, layer runlist 38689 us
+[flint time] L 74: sequences 518 us, runs (+ ELF) 682 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38783 us
+[flint time] L 75: sequences 532 us, runs (+ ELF) 1053 us, rope 4 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38610 us
+[flint time] L 76: sequences 542 us, runs (+ ELF) 927 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[FLM]  	TTFT: 1.14737s, Prefill Speed: 39.2384 tokens/s, Decoding Speed: 21.8555 tokens/s
+[flint time] L 0: sequences 281 us, runs (+ ELF) 706 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 9...
+[flint prefill] 45 tokens at 0: 1176.1 ms (26.1355 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 6.85364 ms  (npu_busy 0 ms, npu_idle 6.85364 ms, 100% idle)
+    dequant_mm k|v|q, o: 234.915 ms  (npu_busy 70.2651 ms, npu_idle 164.65 ms, 70.0891% idle)
+    q/k norm + rope + kv store: 6.70409 ms  (npu_busy 0 ms, npu_idle 6.70409 ms, 100% idle)
+    attention: 115.784 ms  (npu_busy 34.4903 ms, npu_idle 81.2934 ms, 70.2115% idle)
+    dequant_mm dense mlp: 11.6838 ms  (npu_busy 3.46406 ms, npu_idle 8.21972 ms, 70.3515% idle)
+    router: 29.3867 ms  (npu_busy 0 ms, npu_idle 29.3867 ms, 100% idle)
+    dequant_mm experts: 679.551 ms  (npu_busy 386.766 ms, npu_idle 292.786 ms, 43.0852% idle)
+    glu + residual + gather: 3.43432 ms  (npu_busy 0 ms, npu_idle 3.43432 ms, 100% idle)
+    kv cache sync: 0.042451 ms  (npu_busy 0 ms, npu_idle 0.042451 ms, 100% idle)
+    batched experts: gather: 6.4419 ms  (npu_busy 0 ms, npu_idle 6.4419 ms, 100% idle)
+    batched experts: weighted sum: 79.9237 ms  (npu_busy 0 ms, npu_idle 79.9237 ms, 100% idle)
+  [flint idle] prefill stages wall 1174.72 ms, npu_busy 494.985 ms, npu_idle 679.735 ms (57.8636% idle)
+    (of the experts: writing batched runs 242.958 ms, their ELF 74.5975 ms, the runs 549.968 ms)
+    (overlay: BO syncs 14.4099 ms, copies 16.6162 ms, dequant_mm runs 233.484 ms, attention runs 97.799 ms)
+[flint time] L 45: sequences 464 us, runs (+ ELF) 1090 us, rope 10 us
+[flint time] embed 1 us, layer runlist 39804 us
+[flint time] L 46: sequences 632 us, runs (+ ELF) 936 us, rope 5 us
+[flint time] lm_head + next sequences 8668 us
+[flint time] embed 1 us, layer runlist 39164 us
+[flint time] L 47: sequences 581 us, runs (+ ELF) 994 us, rope 3 us
+[flint time] lm_head + next sequences 8431 us
+[flint time] embed 1 us, layer runlist 38663 us
+[flint time] L 48: sequences 542 us, runs (+ ELF) 863 us, rope 3 us
+[flint time] lm_head + next sequences 8438 us
+[flint time] embed 1 us, layer runlist 38893 us
+[flint time] L 49: sequences 544 us, runs (+ ELF) 1169 us, rope 3 us
+[flint time] lm_head + next sequences 8434 us
+[flint time] embed 1 us, layer runlist 38506 us
+[flint time] L 50: sequences 549 us, runs (+ ELF) 1089 us, rope 3 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38663 us
+[flint time] L 51: sequences 538 us, runs (+ ELF) 914 us, rope 3 us
+[flint time] lm_head + next sequences 8436 us
+[flint time] embed 1 us, layer runlist 38972 us
+[flint time] L 52: sequences 538 us, runs (+ ELF) 1173 us, rope 4 us
+[flint time] lm_head + next sequences 9183 us
+[flint time] embed 1 us, layer runlist 38770 us
+[flint time] L 53: sequences 536 us, runs (+ ELF) 1109 us, rope 3 us
+[flint time] lm_head + next sequences 8432 us
+[flint time] embed 1 us, layer runlist 38586 us
+[flint time] L 54: sequences 530 us, runs (+ ELF) 999 us, rope 3 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38573 us
+[flint time] L 55: sequences 527 us, runs (+ ELF) 900 us, rope 3 us
+[flint time] lm_head + next sequences 8423 us
+[flint time] embed 1 us, layer runlist 39092 us
+[flint time] L 56: sequences 543 us, runs (+ ELF) 1091 us, rope 4 us
+[flint time] lm_head + next sequences 8441 us
+[flint time] embed 1 us, layer runlist 38914 us
+[flint time] L 57: sequences 343 us, runs (+ ELF) 779 us, rope 7 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38901 us
+[flint time] L 58: sequences 676 us, runs (+ ELF) 941 us, rope 5 us
+[flint time] lm_head + next sequences 8453 us
+[flint time] embed 1 us, layer runlist 38914 us
+[flint time] L 59: sequences 526 us, runs (+ ELF) 690 us, rope 3 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38771 us
+[flint time] L 60: sequences 473 us, runs (+ ELF) 678 us, rope 3 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38611 us
+[flint time] L 61: sequences 520 us, runs (+ ELF) 1083 us, rope 3 us
+[flint time] lm_head + next sequences 8426 us
+[flint time] embed 1 us, layer runlist 38610 us
+[flint time] L 62: sequences 525 us, runs (+ ELF) 924 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 3 us, layer runlist 39817 us
+[flint time] L 63: sequences 618 us, runs (+ ELF) 960 us, rope 4 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38569 us
+[flint time] L 64: sequences 528 us, runs (+ ELF) 799 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 0 us, layer runlist 38427 us
+[flint time] L 65: sequences 557 us, runs (+ ELF) 905 us, rope 4 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 39055 us
+[flint time] L 66: sequences 531 us, runs (+ ELF) 1129 us, rope 3 us
+[flint time] lm_head + next sequences 8434 us
+[flint time] embed 1 us, layer runlist 38645 us
+[flint time] L 67: sequences 522 us, runs (+ ELF) 969 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 1 us, layer runlist 39370 us
+[flint time] L 68: sequences 527 us, runs (+ ELF) 925 us, rope 4 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38600 us
+[flint time] L 69: sequences 545 us, runs (+ ELF) 1589 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38893 us
+[flint time] L 70: sequences 526 us, runs (+ ELF) 1242 us, rope 3 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38692 us
+[flint time] L 71: sequences 523 us, runs (+ ELF) 1079 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38578 us
+[flint time] L 72: sequences 534 us, runs (+ ELF) 956 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38813 us
+[flint time] L 73: sequences 479 us, runs (+ ELF) 687 us, rope 3 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 38736 us
+[flint time] L 74: sequences 520 us, runs (+ ELF) 1051 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38662 us
+[flint time] L 75: sequences 520 us, runs (+ ELF) 901 us, rope 3 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38680 us
+[flint time] L 76: sequences 511 us, runs (+ ELF) 776 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[FLM]  	TTFT: 1.18538s, Prefill Speed: 37.9804 tokens/s, Decoding Speed: 21.6016 tokens/s
+[flint time] L 0: sequences 273 us, runs (+ ELF) 696 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 10...
+[flint prefill] 45 tokens at 0: 1135.18 ms (25.2262 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.93615 ms  (npu_busy 0 ms, npu_idle 4.93615 ms, 100% idle)
+    dequant_mm k|v|q, o: 229.645 ms  (npu_busy 68.6527 ms, npu_idle 160.993 ms, 70.1049% idle)
+    q/k norm + rope + kv store: 4.27273 ms  (npu_busy 0 ms, npu_idle 4.27273 ms, 100% idle)
+    attention: 111.579 ms  (npu_busy 33.995 ms, npu_idle 77.5838 ms, 69.5328% idle)
+    dequant_mm dense mlp: 10.0242 ms  (npu_busy 3.46227 ms, npu_idle 6.56192 ms, 65.4609% idle)
+    router: 21.1407 ms  (npu_busy 0 ms, npu_idle 21.1407 ms, 100% idle)
+    dequant_mm experts: 658.77 ms  (npu_busy 385.373 ms, npu_idle 273.397 ms, 41.5011% idle)
+    glu + residual + gather: 4.34978 ms  (npu_busy 0 ms, npu_idle 4.34978 ms, 100% idle)
+    kv cache sync: 0.043686 ms  (npu_busy 0 ms, npu_idle 0.043686 ms, 100% idle)
+    batched experts: gather: 11.3557 ms  (npu_busy 0 ms, npu_idle 11.3557 ms, 100% idle)
+    batched experts: weighted sum: 77.855 ms  (npu_busy 0 ms, npu_idle 77.855 ms, 100% idle)
+  [flint idle] prefill stages wall 1133.97 ms, npu_busy 491.483 ms, npu_idle 642.489 ms (56.6583% idle)
+    (of the experts: writing batched runs 232.86 ms, their ELF 74.1121 ms, the runs 544.154 ms)
+    (overlay: BO syncs 14.3453 ms, copies 12.082 ms, dequant_mm runs 230.29 ms, attention runs 94.4487 ms)
+[flint time] L 45: sequences 385 us, runs (+ ELF) 750 us, rope 9 us
+[flint time] embed 1 us, layer runlist 39099 us
+[flint time] L 46: sequences 514 us, runs (+ ELF) 705 us, rope 5 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38698 us
+[flint time] L 47: sequences 578 us, runs (+ ELF) 1041 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38556 us
+[flint time] L 48: sequences 573 us, runs (+ ELF) 960 us, rope 4 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38692 us
+[flint time] L 49: sequences 540 us, runs (+ ELF) 937 us, rope 4 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38541 us
+[flint time] L 50: sequences 525 us, runs (+ ELF) 895 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38415 us
+[flint time] L 51: sequences 517 us, runs (+ ELF) 795 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38645 us
+[flint time] L 52: sequences 497 us, runs (+ ELF) 686 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38630 us
+[flint time] L 53: sequences 526 us, runs (+ ELF) 1150 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38784 us
+[flint time] L 54: sequences 558 us, runs (+ ELF) 918 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38399 us
+[flint time] L 55: sequences 540 us, runs (+ ELF) 927 us, rope 3 us
+[flint time] lm_head + next sequences 8423 us
+[flint time] embed 1 us, layer runlist 38506 us
+[flint time] L 56: sequences 525 us, runs (+ ELF) 892 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38528 us
+[flint time] L 57: sequences 520 us, runs (+ ELF) 847 us, rope 3 us
+[flint time] lm_head + next sequences 8434 us
+[flint time] embed 1 us, layer runlist 38637 us
+[flint time] L 58: sequences 524 us, runs (+ ELF) 705 us, rope 4 us
+[flint time] lm_head + next sequences 8433 us
+[flint time] embed 1 us, layer runlist 38726 us
+[flint time] L 59: sequences 535 us, runs (+ ELF) 1112 us, rope 3 us
+[flint time] lm_head + next sequences 8438 us
+[flint time] embed 1 us, layer runlist 38588 us
+[flint time] L 60: sequences 536 us, runs (+ ELF) 981 us, rope 3 us
+[flint time] lm_head + next sequences 8436 us
+[flint time] embed 1 us, layer runlist 38675 us
+[flint time] L 61: sequences 515 us, runs (+ ELF) 849 us, rope 3 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38535 us
+[flint time] L 62: sequences 520 us, runs (+ ELF) 778 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38848 us
+[flint time] L 63: sequences 528 us, runs (+ ELF) 1119 us, rope 3 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38623 us
+[flint time] L 64: sequences 545 us, runs (+ ELF) 980 us, rope 4 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38759 us
+[flint time] L 65: sequences 524 us, runs (+ ELF) 791 us, rope 3 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38874 us
+[flint time] L 66: sequences 544 us, runs (+ ELF) 1111 us, rope 3 us
+[flint time] lm_head + next sequences 8433 us
+[flint time] embed 1 us, layer runlist 38695 us
+[flint time] L 67: sequences 348 us, runs (+ ELF) 788 us, rope 7 us
+[flint time] lm_head + next sequences 8373 us
+[flint time] embed 0 us, layer runlist 39295 us
+[flint time] L 68: sequences 646 us, runs (+ ELF) 1106 us, rope 7 us
+[flint time] lm_head + next sequences 8430 us
+[flint time] embed 1 us, layer runlist 38919 us
+[flint time] L 69: sequences 574 us, runs (+ ELF) 760 us, rope 4 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38828 us
+[flint time] L 70: sequences 550 us, runs (+ ELF) 1194 us, rope 4 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38691 us
+[flint time] L 71: sequences 522 us, runs (+ ELF) 1009 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38525 us
+[flint time] L 72: sequences 509 us, runs (+ ELF) 1271 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38702 us
+[flint time] L 73: sequences 516 us, runs (+ ELF) 723 us, rope 3 us
+[flint time] lm_head + next sequences 8440 us
+[flint time] embed 1 us, layer runlist 38892 us
+[flint time] L 74: sequences 519 us, runs (+ ELF) 1086 us, rope 3 us
+[flint time] lm_head + next sequences 8427 us
+[flint time] embed 0 us, layer runlist 38663 us
+[flint time] L 75: sequences 514 us, runs (+ ELF) 919 us, rope 3 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38835 us
+[flint time] L 76: sequences 470 us, runs (+ ELF) 693 us, rope 4 us
+[flint time] lm_head + next sequences 8432 us
+[FLM]  	TTFT: 1.14433s, Prefill Speed: 39.3428 tokens/s, Decoding Speed: 21.8945 tokens/s
+[flint time] L 0: sequences 281 us, runs (+ ELF) 701 us, rope 3 us
+[FLM]  Starting benchmark for 1k and iteration 11...
+[flint prefill] 45 tokens at 0: 1171.98 ms (26.044 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.84073 ms  (npu_busy 0 ms, npu_idle 5.84073 ms, 100% idle)
+    dequant_mm k|v|q, o: 230.83 ms  (npu_busy 68.3422 ms, npu_idle 162.488 ms, 70.3928% idle)
+    q/k norm + rope + kv store: 6.03283 ms  (npu_busy 0 ms, npu_idle 6.03283 ms, 100% idle)
+    attention: 118.806 ms  (npu_busy 33.7886 ms, npu_idle 85.0172 ms, 71.5598% idle)
+    dequant_mm dense mlp: 9.89603 ms  (npu_busy 3.47717 ms, npu_idle 6.41886 ms, 64.863% idle)
+    router: 28.5497 ms  (npu_busy 0 ms, npu_idle 28.5497 ms, 100% idle)
+    dequant_mm experts: 682.756 ms  (npu_busy 388.172 ms, npu_idle 294.584 ms, 43.1463% idle)
+    glu + residual + gather: 2.79513 ms  (npu_busy 0 ms, npu_idle 2.79513 ms, 100% idle)
+    kv cache sync: 0.046256 ms  (npu_busy 0 ms, npu_idle 0.046256 ms, 100% idle)
+    batched experts: gather: 4.4369 ms  (npu_busy 0 ms, npu_idle 4.4369 ms, 100% idle)
+    batched experts: weighted sum: 81.1266 ms  (npu_busy 0 ms, npu_idle 81.1266 ms, 100% idle)
+  [flint idle] prefill stages wall 1171.12 ms, npu_busy 493.78 ms, npu_idle 677.336 ms (57.8368% idle)
+    (of the experts: writing batched runs 232.363 ms, their ELF 74.2913 ms, the runs 554.775 ms)
+    (overlay: BO syncs 14.4443 ms, copies 14.7568 ms, dequant_mm runs 231.478 ms, attention runs 98.7775 ms)
+[flint time] L 45: sequences 459 us, runs (+ ELF) 1059 us, rope 11 us
+[flint time] embed 3 us, layer runlist 40843 us
+[flint time] L 46: sequences 619 us, runs (+ ELF) 1076 us, rope 9 us
+[flint time] lm_head + next sequences 8896 us
+[flint time] embed 3 us, layer runlist 40817 us
+[flint time] L 47: sequences 636 us, runs (+ ELF) 1074 us, rope 9 us
+[flint time] lm_head + next sequences 8918 us
+[flint time] embed 2 us, layer runlist 40427 us
+[flint time] L 48: sequences 520 us, runs (+ ELF) 886 us, rope 13 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38948 us
+[flint time] L 49: sequences 392 us, runs (+ ELF) 774 us, rope 5 us
+[flint time] lm_head + next sequences 8363 us
+[flint time] embed 0 us, layer runlist 38303 us
+[flint time] L 50: sequences 356 us, runs (+ ELF) 724 us, rope 5 us
+[flint time] lm_head + next sequences 8352 us
+[flint time] embed 0 us, layer runlist 38322 us
+[flint time] L 51: sequences 330 us, runs (+ ELF) 933 us, rope 9 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 38733 us
+[flint time] L 52: sequences 550 us, runs (+ ELF) 713 us, rope 4 us
+[flint time] lm_head + next sequences 8440 us
+[flint time] embed 1 us, layer runlist 38914 us
+[flint time] L 53: sequences 539 us, runs (+ ELF) 1018 us, rope 3 us
+[flint time] lm_head + next sequences 8450 us
+[flint time] embed 1 us, layer runlist 38867 us
+[flint time] L 54: sequences 292 us, runs (+ ELF) 735 us, rope 4 us
+[flint time] lm_head + next sequences 8347 us
+[flint time] embed 0 us, layer runlist 38309 us
+[flint time] L 55: sequences 246 us, runs (+ ELF) 679 us, rope 4 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 0 us, layer runlist 38442 us
+[flint time] L 56: sequences 540 us, runs (+ ELF) 924 us, rope 4 us
+[flint time] lm_head + next sequences 8431 us
+[flint time] embed 1 us, layer runlist 38558 us
+[flint time] L 57: sequences 534 us, runs (+ ELF) 848 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38514 us
+[flint time] L 58: sequences 513 us, runs (+ ELF) 795 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38625 us
+[flint time] L 59: sequences 223 us, runs (+ ELF) 685 us, rope 3 us
+[flint time] lm_head + next sequences 8367 us
+[flint time] embed 0 us, layer runlist 39271 us
+[flint time] L 60: sequences 525 us, runs (+ ELF) 862 us, rope 4 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38654 us
+[flint time] L 61: sequences 546 us, runs (+ ELF) 706 us, rope 3 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38855 us
+[flint time] L 62: sequences 565 us, runs (+ ELF) 1037 us, rope 3 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 38555 us
+[flint time] L 63: sequences 544 us, runs (+ ELF) 938 us, rope 3 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38546 us
+[flint time] L 64: sequences 573 us, runs (+ ELF) 869 us, rope 4 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 0 us, layer runlist 39719 us
+[flint time] L 65: sequences 536 us, runs (+ ELF) 768 us, rope 4 us
+[flint time] lm_head + next sequences 8431 us
+[flint time] embed 1 us, layer runlist 38874 us
+[flint time] L 66: sequences 544 us, runs (+ ELF) 1081 us, rope 4 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38702 us
+[flint time] L 67: sequences 267 us, runs (+ ELF) 688 us, rope 3 us
+[flint time] lm_head + next sequences 8393 us
+[flint time] embed 0 us, layer runlist 38372 us
+[flint time] L 68: sequences 521 us, runs (+ ELF) 1014 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38602 us
+[flint time] L 69: sequences 509 us, runs (+ ELF) 1216 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38509 us
+[flint time] L 70: sequences 515 us, runs (+ ELF) 888 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38542 us
+[flint time] L 71: sequences 524 us, runs (+ ELF) 869 us, rope 3 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38552 us
+[flint time] L 72: sequences 232 us, runs (+ ELF) 691 us, rope 3 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38801 us
+[flint time] L 73: sequences 523 us, runs (+ ELF) 1183 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38565 us
+[flint time] L 74: sequences 306 us, runs (+ ELF) 754 us, rope 8 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38927 us
+[flint time] L 75: sequences 583 us, runs (+ ELF) 713 us, rope 3 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 13 us, layer runlist 38779 us
+[flint time] L 76: sequences 545 us, runs (+ ELF) 1101 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[FLM]  	TTFT: 1.18153s, Prefill Speed: 38.1056 tokens/s, Decoding Speed: 21.7985 tokens/s
+[flint time] L 0: sequences 318 us, runs (+ ELF) 744 us, rope 6 us
+[FLM]  Starting benchmark for 1k and iteration 12...
+[flint prefill] 45 tokens at 0: 1165.75 ms (25.9056 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 6.36034 ms  (npu_busy 0 ms, npu_idle 6.36034 ms, 100% idle)
+    dequant_mm k|v|q, o: 238.528 ms  (npu_busy 68.4381 ms, npu_idle 170.09 ms, 71.3081% idle)
+    q/k norm + rope + kv store: 4.98754 ms  (npu_busy 0 ms, npu_idle 4.98754 ms, 100% idle)
+    attention: 116.899 ms  (npu_busy 33.8392 ms, npu_idle 83.0603 ms, 71.0528% idle)
+    dequant_mm dense mlp: 11.6509 ms  (npu_busy 3.51346 ms, npu_idle 8.13745 ms, 69.8439% idle)
+    router: 25.3257 ms  (npu_busy 0 ms, npu_idle 25.3257 ms, 100% idle)
+    dequant_mm experts: 669.923 ms  (npu_busy 384.862 ms, npu_idle 285.061 ms, 42.5513% idle)
+    glu + residual + gather: 3.01362 ms  (npu_busy 0 ms, npu_idle 3.01362 ms, 100% idle)
+    kv cache sync: 0.053833 ms  (npu_busy 0 ms, npu_idle 0.053833 ms, 100% idle)
+    batched experts: gather: 5.03838 ms  (npu_busy 0 ms, npu_idle 5.03838 ms, 100% idle)
+    batched experts: weighted sum: 82.063 ms  (npu_busy 0 ms, npu_idle 82.063 ms, 100% idle)
+  [flint idle] prefill stages wall 1163.84 ms, npu_busy 490.652 ms, npu_idle 673.191 ms (57.8421% idle)
+    (of the experts: writing batched runs 243.972 ms, their ELF 77.2347 ms, the runs 542.674 ms)
+    (overlay: BO syncs 14.9157 ms, copies 16.4157 ms, dequant_mm runs 236.616 ms, attention runs 99.0419 ms)
+[flint time] L 45: sequences 464 us, runs (+ ELF) 1057 us, rope 11 us
+[flint time] embed 1 us, layer runlist 40644 us
+[flint time] L 46: sequences 587 us, runs (+ ELF) 1073 us, rope 8 us
+[flint time] lm_head + next sequences 8801 us
+[flint time] embed 3 us, layer runlist 40797 us
+[flint time] L 47: sequences 634 us, runs (+ ELF) 1078 us, rope 9 us
+[flint time] lm_head + next sequences 8943 us
+[flint time] embed 3 us, layer runlist 40971 us
+[flint time] L 48: sequences 588 us, runs (+ ELF) 1070 us, rope 9 us
+[flint time] lm_head + next sequences 8882 us
+[flint time] embed 2 us, layer runlist 40752 us
+[flint time] L 49: sequences 640 us, runs (+ ELF) 1093 us, rope 9 us
+[flint time] lm_head + next sequences 8572 us
+[flint time] embed 2 us, layer runlist 40716 us
+[flint time] L 50: sequences 643 us, runs (+ ELF) 1190 us, rope 9 us
+[flint time] lm_head + next sequences 8554 us
+[flint time] embed 3 us, layer runlist 40678 us
+[flint time] L 51: sequences 638 us, runs (+ ELF) 1087 us, rope 10 us
+[flint time] lm_head + next sequences 8580 us
+[flint time] embed 3 us, layer runlist 40797 us
+[flint time] L 52: sequences 642 us, runs (+ ELF) 1184 us, rope 9 us
+[flint time] lm_head + next sequences 8583 us
+[flint time] embed 3 us, layer runlist 41024 us
+[flint time] L 53: sequences 588 us, runs (+ ELF) 1074 us, rope 8 us
+[flint time] lm_head + next sequences 8569 us
+[flint time] embed 2 us, layer runlist 40629 us
+[flint time] L 54: sequences 650 us, runs (+ ELF) 1097 us, rope 9 us
+[flint time] lm_head + next sequences 8584 us
+[flint time] embed 3 us, layer runlist 40729 us
+[flint time] L 55: sequences 639 us, runs (+ ELF) 1201 us, rope 9 us
+[flint time] lm_head + next sequences 8563 us
+[flint time] embed 2 us, layer runlist 40713 us
+[flint time] L 56: sequences 605 us, runs (+ ELF) 1080 us, rope 9 us
+[flint time] lm_head + next sequences 9105 us
+[flint time] embed 2 us, layer runlist 40662 us
+[flint time] L 57: sequences 581 us, runs (+ ELF) 1085 us, rope 9 us
+[flint time] lm_head + next sequences 8790 us
+[flint time] embed 3 us, layer runlist 40825 us
+[flint time] L 58: sequences 638 us, runs (+ ELF) 1088 us, rope 9 us
+[flint time] lm_head + next sequences 8571 us
+[flint time] embed 3 us, layer runlist 40680 us
+[flint time] L 59: sequences 577 us, runs (+ ELF) 1079 us, rope 9 us
+[flint time] lm_head + next sequences 8584 us
+[flint time] embed 2 us, layer runlist 41002 us
+[flint time] L 60: sequences 594 us, runs (+ ELF) 1091 us, rope 9 us
+[flint time] lm_head + next sequences 9163 us
+[flint time] embed 2 us, layer runlist 40415 us
+[flint time] L 61: sequences 613 us, runs (+ ELF) 1329 us, rope 10 us
+[flint time] lm_head + next sequences 9089 us
+[flint time] embed 3 us, layer runlist 40490 us
+[flint time] L 62: sequences 631 us, runs (+ ELF) 1068 us, rope 8 us
+[flint time] lm_head + next sequences 9016 us
+[flint time] embed 3 us, layer runlist 40727 us
+[flint time] L 63: sequences 632 us, runs (+ ELF) 1090 us, rope 9 us
+[flint time] lm_head + next sequences 8910 us
+[flint time] embed 2 us, layer runlist 40863 us
+[flint time] L 64: sequences 636 us, runs (+ ELF) 1082 us, rope 10 us
+[flint time] lm_head + next sequences 8574 us
+[flint time] embed 2 us, layer runlist 40747 us
+[flint time] L 65: sequences 632 us, runs (+ ELF) 1252 us, rope 9 us
+[flint time] lm_head + next sequences 8814 us
+[flint time] embed 3 us, layer runlist 40420 us
+[flint time] L 66: sequences 625 us, runs (+ ELF) 1090 us, rope 10 us
+[flint time] lm_head + next sequences 8805 us
+[flint time] embed 3 us, layer runlist 40941 us
+[flint time] L 67: sequences 624 us, runs (+ ELF) 1082 us, rope 9 us
+[flint time] lm_head + next sequences 8925 us
+[flint time] embed 3 us, layer runlist 40899 us
+[flint time] L 68: sequences 589 us, runs (+ ELF) 1072 us, rope 9 us
+[flint time] lm_head + next sequences 9201 us
+[flint time] embed 3 us, layer runlist 40554 us
+[flint time] L 69: sequences 401 us, runs (+ ELF) 784 us, rope 9 us
+[flint time] lm_head + next sequences 8564 us
+[flint time] embed 1 us, layer runlist 40693 us
+[flint time] L 70: sequences 313 us, runs (+ ELF) 752 us, rope 5 us
+[flint time] lm_head + next sequences 8721 us
+[flint time] embed 0 us, layer runlist 39423 us
+[flint time] L 71: sequences 288 us, runs (+ ELF) 745 us, rope 5 us
+[flint time] lm_head + next sequences 8584 us
+[flint time] embed 0 us, layer runlist 39339 us
+[flint time] L 72: sequences 286 us, runs (+ ELF) 707 us, rope 4 us
+[flint time] lm_head + next sequences 8579 us
+[flint time] embed 0 us, layer runlist 39296 us
+[flint time] L 73: sequences 285 us, runs (+ ELF) 681 us, rope 3 us
+[flint time] lm_head + next sequences 8358 us
+[flint time] embed 0 us, layer runlist 38968 us
+[flint time] L 74: sequences 299 us, runs (+ ELF) 719 us, rope 5 us
+[flint time] lm_head + next sequences 8590 us
+[flint time] embed 0 us, layer runlist 39252 us
+[flint time] L 75: sequences 296 us, runs (+ ELF) 706 us, rope 4 us
+[flint time] lm_head + next sequences 8592 us
+[flint time] embed 0 us, layer runlist 39653 us
+[flint time] L 76: sequences 302 us, runs (+ ELF) 746 us, rope 5 us
+[flint time] lm_head + next sequences 8410 us
+[FLM]  	TTFT: 1.17502s, Prefill Speed: 38.3155 tokens/s, Decoding Speed: 20.9492 tokens/s
+[flint time] L 0: sequences 298 us, runs (+ ELF) 725 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 13...
+[flint prefill] 45 tokens at 0: 1145.97 ms (25.466 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.67497 ms  (npu_busy 0 ms, npu_idle 4.67497 ms, 100% idle)
+    dequant_mm k|v|q, o: 236.674 ms  (npu_busy 69.4589 ms, npu_idle 167.215 ms, 70.6521% idle)
+    q/k norm + rope + kv store: 3.73489 ms  (npu_busy 0 ms, npu_idle 3.73489 ms, 100% idle)
+    attention: 120.377 ms  (npu_busy 34.1115 ms, npu_idle 86.2652 ms, 71.6627% idle)
+    dequant_mm dense mlp: 11.1423 ms  (npu_busy 3.77579 ms, npu_idle 7.36651 ms, 66.113% idle)
+    router: 22.7366 ms  (npu_busy 0 ms, npu_idle 22.7366 ms, 100% idle)
+    dequant_mm experts: 657.296 ms  (npu_busy 384.32 ms, npu_idle 272.976 ms, 41.5301% idle)
+    glu + residual + gather: 3.31402 ms  (npu_busy 0 ms, npu_idle 3.31402 ms, 100% idle)
+    kv cache sync: 0.049091 ms  (npu_busy 0 ms, npu_idle 0.049091 ms, 100% idle)
+    batched experts: gather: 7.80205 ms  (npu_busy 0 ms, npu_idle 7.80205 ms, 100% idle)
+    batched experts: weighted sum: 76.7579 ms  (npu_busy 0 ms, npu_idle 76.7579 ms, 100% idle)
+  [flint idle] prefill stages wall 1144.56 ms, npu_busy 491.666 ms, npu_idle 652.892 ms (57.0431% idle)
+    (of the experts: writing batched runs 243.857 ms, their ELF 75.7874 ms, the runs 537.401 ms)
+    (overlay: BO syncs 15.1922 ms, copies 13.7492 ms, dequant_mm runs 237.403 ms, attention runs 101.742 ms)
+[flint time] L 45: sequences 507 us, runs (+ ELF) 782 us, rope 10 us
+[flint time] embed 1 us, layer runlist 39734 us
+[flint time] L 46: sequences 622 us, runs (+ ELF) 949 us, rope 6 us
+[flint time] lm_head + next sequences 8450 us
+[flint time] embed 1 us, layer runlist 39241 us
+[flint time] L 47: sequences 585 us, runs (+ ELF) 1057 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38692 us
+[flint time] L 48: sequences 574 us, runs (+ ELF) 848 us, rope 4 us
+[flint time] lm_head + next sequences 8431 us
+[flint time] embed 1 us, layer runlist 38693 us
+[flint time] L 49: sequences 550 us, runs (+ ELF) 688 us, rope 4 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38804 us
+[flint time] L 50: sequences 535 us, runs (+ ELF) 1122 us, rope 3 us
+[flint time] lm_head + next sequences 8426 us
+[flint time] embed 1 us, layer runlist 38530 us
+[flint time] L 51: sequences 524 us, runs (+ ELF) 1051 us, rope 3 us
+[flint time] lm_head + next sequences 8425 us
+[flint time] embed 1 us, layer runlist 38637 us
+[flint time] L 52: sequences 349 us, runs (+ ELF) 898 us, rope 13 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 39110 us
+[flint time] L 53: sequences 336 us, runs (+ ELF) 757 us, rope 5 us
+[flint time] lm_head + next sequences 8369 us
+[flint time] embed 0 us, layer runlist 38456 us
+[flint time] L 54: sequences 432 us, runs (+ ELF) 703 us, rope 4 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38634 us
+[flint time] L 55: sequences 547 us, runs (+ ELF) 985 us, rope 3 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38589 us
+[flint time] L 56: sequences 540 us, runs (+ ELF) 897 us, rope 3 us
+[flint time] lm_head + next sequences 8379 us
+[flint time] embed 0 us, layer runlist 38408 us
+[flint time] L 57: sequences 344 us, runs (+ ELF) 771 us, rope 5 us
+[flint time] lm_head + next sequences 8362 us
+[flint time] embed 0 us, layer runlist 38386 us
+[flint time] L 58: sequences 539 us, runs (+ ELF) 1096 us, rope 3 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38598 us
+[flint time] L 59: sequences 534 us, runs (+ ELF) 991 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38523 us
+[flint time] L 60: sequences 538 us, runs (+ ELF) 914 us, rope 3 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38478 us
+[flint time] L 61: sequences 532 us, runs (+ ELF) 897 us, rope 4 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38471 us
+[flint time] L 62: sequences 521 us, runs (+ ELF) 881 us, rope 3 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38449 us
+[flint time] L 63: sequences 528 us, runs (+ ELF) 1156 us, rope 3 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38675 us
+[flint time] L 64: sequences 547 us, runs (+ ELF) 710 us, rope 4 us
+[flint time] lm_head + next sequences 8429 us
+[flint time] embed 1 us, layer runlist 38815 us
+[flint time] L 65: sequences 528 us, runs (+ ELF) 1056 us, rope 3 us
+[flint time] lm_head + next sequences 8434 us
+[flint time] embed 1 us, layer runlist 38570 us
+[flint time] L 66: sequences 524 us, runs (+ ELF) 939 us, rope 3 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38529 us
+[flint time] L 67: sequences 519 us, runs (+ ELF) 899 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38516 us
+[flint time] L 68: sequences 521 us, runs (+ ELF) 849 us, rope 3 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38533 us
+[flint time] L 69: sequences 547 us, runs (+ ELF) 765 us, rope 4 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 38883 us
+[flint time] L 70: sequences 484 us, runs (+ ELF) 1271 us, rope 4 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 38597 us
+[flint time] L 71: sequences 541 us, runs (+ ELF) 735 us, rope 3 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38616 us
+[flint time] L 72: sequences 475 us, runs (+ ELF) 709 us, rope 4 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38779 us
+[flint time] L 73: sequences 535 us, runs (+ ELF) 1002 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38533 us
+[flint time] L 74: sequences 542 us, runs (+ ELF) 920 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38552 us
+[flint time] L 75: sequences 535 us, runs (+ ELF) 867 us, rope 3 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38518 us
+[flint time] L 76: sequences 533 us, runs (+ ELF) 805 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[FLM]  	TTFT: 1.15536s, Prefill Speed: 38.9678 tokens/s, Decoding Speed: 21.791 tokens/s
+[flint time] L 0: sequences 276 us, runs (+ ELF) 713 us, rope 5 us
+[FLM]  Starting benchmark for 1k and iteration 14...
+[flint prefill] 45 tokens at 0: 1147.35 ms (25.4966 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.78705 ms  (npu_busy 0 ms, npu_idle 4.78705 ms, 100% idle)
+    dequant_mm k|v|q, o: 235.434 ms  (npu_busy 68.8133 ms, npu_idle 166.62 ms, 70.7717% idle)
+    q/k norm + rope + kv store: 3.74358 ms  (npu_busy 0 ms, npu_idle 3.74358 ms, 100% idle)
+    attention: 114.93 ms  (npu_busy 33.9475 ms, npu_idle 80.9825 ms, 70.4624% idle)
+    dequant_mm dense mlp: 11.3485 ms  (npu_busy 3.45846 ms, npu_idle 7.89008 ms, 69.525% idle)
+    router: 23.3896 ms  (npu_busy 0 ms, npu_idle 23.3896 ms, 100% idle)
+    dequant_mm experts: 665.503 ms  (npu_busy 384.316 ms, npu_idle 281.186 ms, 42.2517% idle)
+    glu + residual + gather: 3.25575 ms  (npu_busy 0 ms, npu_idle 3.25575 ms, 100% idle)
+    kv cache sync: 0.046572 ms  (npu_busy 0 ms, npu_idle 0.046572 ms, 100% idle)
+    batched experts: gather: 4.72106 ms  (npu_busy 0 ms, npu_idle 4.72106 ms, 100% idle)
+    batched experts: weighted sum: 78.8024 ms  (npu_busy 0 ms, npu_idle 78.8024 ms, 100% idle)
+  [flint idle] prefill stages wall 1145.96 ms, npu_busy 490.536 ms, npu_idle 655.425 ms (57.1944% idle)
+    (of the experts: writing batched runs 233.527 ms, their ELF 74.073 ms, the runs 541.455 ms)
+    (overlay: BO syncs 14.6394 ms, copies 14.7247 ms, dequant_mm runs 234.954 ms, attention runs 97.3056 ms)
+[flint time] L 45: sequences 379 us, runs (+ ELF) 755 us, rope 10 us
+[flint time] embed 1 us, layer runlist 39250 us
+[flint time] L 46: sequences 617 us, runs (+ ELF) 1060 us, rope 4 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38552 us
+[flint time] L 47: sequences 564 us, runs (+ ELF) 935 us, rope 4 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38467 us
+[flint time] L 48: sequences 542 us, runs (+ ELF) 924 us, rope 3 us
+[flint time] lm_head + next sequences 8382 us
+[flint time] embed 1 us, layer runlist 38465 us
+[flint time] L 49: sequences 526 us, runs (+ ELF) 922 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38428 us
+[flint time] L 50: sequences 531 us, runs (+ ELF) 1021 us, rope 5 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38548 us
+[flint time] L 51: sequences 541 us, runs (+ ELF) 854 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38504 us
+[flint time] L 52: sequences 533 us, runs (+ ELF) 825 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38497 us
+[flint time] L 53: sequences 522 us, runs (+ ELF) 791 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38439 us
+[flint time] L 54: sequences 520 us, runs (+ ELF) 796 us, rope 4 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38664 us
+[flint time] L 55: sequences 533 us, runs (+ ELF) 1088 us, rope 4 us
+[flint time] lm_head + next sequences 8687 us
+[flint time] embed 0 us, layer runlist 38113 us
+[flint time] L 56: sequences 532 us, runs (+ ELF) 726 us, rope 4 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38723 us
+[flint time] L 57: sequences 452 us, runs (+ ELF) 699 us, rope 3 us
+[flint time] lm_head + next sequences 8389 us
+[flint time] embed 1 us, layer runlist 38616 us
+[flint time] L 58: sequences 532 us, runs (+ ELF) 1037 us, rope 3 us
+[flint time] lm_head + next sequences 8383 us
+[flint time] embed 1 us, layer runlist 38446 us
+[flint time] L 59: sequences 519 us, runs (+ ELF) 1051 us, rope 3 us
+[flint time] lm_head + next sequences 8380 us
+[flint time] embed 1 us, layer runlist 38452 us
+[flint time] L 60: sequences 523 us, runs (+ ELF) 1057 us, rope 4 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38461 us
+[flint time] L 61: sequences 535 us, runs (+ ELF) 1037 us, rope 4 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38594 us
+[flint time] L 62: sequences 428 us, runs (+ ELF) 819 us, rope 10 us
+[flint time] lm_head + next sequences 8376 us
+[flint time] embed 1 us, layer runlist 39353 us
+[flint time] L 63: sequences 628 us, runs (+ ELF) 1001 us, rope 6 us
+[flint time] lm_head + next sequences 8443 us
+[flint time] embed 1 us, layer runlist 38759 us
+[flint time] L 64: sequences 578 us, runs (+ ELF) 767 us, rope 4 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38363 us
+[flint time] L 65: sequences 545 us, runs (+ ELF) 837 us, rope 3 us
+[flint time] lm_head + next sequences 8396 us
+[flint time] embed 1 us, layer runlist 38559 us
+[flint time] L 66: sequences 540 us, runs (+ ELF) 770 us, rope 3 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38758 us
+[flint time] L 67: sequences 517 us, runs (+ ELF) 774 us, rope 3 us
+[flint time] lm_head + next sequences 8390 us
+[flint time] embed 1 us, layer runlist 38619 us
+[flint time] L 68: sequences 515 us, runs (+ ELF) 1233 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38530 us
+[flint time] L 69: sequences 518 us, runs (+ ELF) 1046 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38526 us
+[flint time] L 70: sequences 542 us, runs (+ ELF) 1010 us, rope 4 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38574 us
+[flint time] L 71: sequences 535 us, runs (+ ELF) 899 us, rope 3 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38515 us
+[flint time] L 72: sequences 531 us, runs (+ ELF) 868 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38503 us
+[flint time] L 73: sequences 522 us, runs (+ ELF) 957 us, rope 3 us
+[flint time] lm_head + next sequences 8387 us
+[flint time] embed 1 us, layer runlist 38509 us
+[flint time] L 74: sequences 523 us, runs (+ ELF) 798 us, rope 3 us
+[flint time] lm_head + next sequences 8384 us
+[flint time] embed 1 us, layer runlist 38502 us
+[flint time] L 75: sequences 509 us, runs (+ ELF) 781 us, rope 3 us
+[flint time] lm_head + next sequences 8385 us
+[flint time] embed 1 us, layer runlist 38477 us
+[flint time] L 76: sequences 534 us, runs (+ ELF) 761 us, rope 4 us
+[flint time] lm_head + next sequences 8392 us
+[FLM]  	TTFT: 1.15654s, Prefill Speed: 38.9288 tokens/s, Decoding Speed: 21.9608 tokens/s
+[flint time] L 0: sequences 286 us, runs (+ ELF) 712 us, rope 5 us
+[FLM]  Starting benchmark for 1k and iteration 15...
+[flint prefill] 45 tokens at 0: 1158.74 ms (25.7498 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.97603 ms  (npu_busy 0 ms, npu_idle 4.97603 ms, 100% idle)
+    dequant_mm k|v|q, o: 240.619 ms  (npu_busy 68.4221 ms, npu_idle 172.197 ms, 71.5641% idle)
+    q/k norm + rope + kv store: 3.86918 ms  (npu_busy 0 ms, npu_idle 3.86918 ms, 100% idle)
+    attention: 122.585 ms  (npu_busy 33.794 ms, npu_idle 88.7912 ms, 72.4322% idle)
+    dequant_mm dense mlp: 11.698 ms  (npu_busy 3.46509 ms, npu_idle 8.23288 ms, 70.3787% idle)
+    router: 23.9522 ms  (npu_busy 0 ms, npu_idle 23.9522 ms, 100% idle)
+    dequant_mm experts: 660.58 ms  (npu_busy 383.961 ms, npu_idle 276.619 ms, 41.8751% idle)
+    glu + residual + gather: 3.30757 ms  (npu_busy 0 ms, npu_idle 3.30757 ms, 100% idle)
+    kv cache sync: 0.054802 ms  (npu_busy 0 ms, npu_idle 0.054802 ms, 100% idle)
+    batched experts: gather: 5.11138 ms  (npu_busy 0 ms, npu_idle 5.11138 ms, 100% idle)
+    batched experts: weighted sum: 79.695 ms  (npu_busy 0 ms, npu_idle 79.695 ms, 100% idle)
+  [flint idle] prefill stages wall 1156.45 ms, npu_busy 489.642 ms, npu_idle 666.806 ms (57.6598% idle)
+    (of the experts: writing batched runs 237.939 ms, their ELF 75.1463 ms, the runs 539.053 ms)
+    (overlay: BO syncs 15.1269 ms, copies 16.5013 ms, dequant_mm runs 238.734 ms, attention runs 104.422 ms)
+[flint time] L 45: sequences 608 us, runs (+ ELF) 1128 us, rope 10 us
+[flint time] embed 1 us, layer runlist 39945 us
+[flint time] L 46: sequences 620 us, runs (+ ELF) 994 us, rope 5 us
+[flint time] lm_head + next sequences 8442 us
+[flint time] embed 1 us, layer runlist 39261 us
+[flint time] L 47: sequences 587 us, runs (+ ELF) 1265 us, rope 4 us
+[flint time] lm_head + next sequences 8431 us
+[flint time] embed 1 us, layer runlist 38537 us
+[flint time] L 48: sequences 546 us, runs (+ ELF) 1010 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38526 us
+[flint time] L 49: sequences 538 us, runs (+ ELF) 947 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38502 us
+[flint time] L 50: sequences 237 us, runs (+ ELF) 682 us, rope 3 us
+[flint time] lm_head + next sequences 8359 us
+[flint time] embed 1 us, layer runlist 38547 us
+[flint time] L 51: sequences 532 us, runs (+ ELF) 893 us, rope 4 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38549 us
+[flint time] L 52: sequences 517 us, runs (+ ELF) 991 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38539 us
+[flint time] L 53: sequences 522 us, runs (+ ELF) 769 us, rope 3 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38771 us
+[flint time] L 54: sequences 415 us, runs (+ ELF) 686 us, rope 3 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38612 us
+[flint time] L 55: sequences 530 us, runs (+ ELF) 1163 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38538 us
+[flint time] L 56: sequences 380 us, runs (+ ELF) 673 us, rope 3 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38509 us
+[flint time] L 57: sequences 521 us, runs (+ ELF) 933 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38526 us
+[flint time] L 58: sequences 536 us, runs (+ ELF) 903 us, rope 4 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 1 us, layer runlist 38599 us
+[flint time] L 59: sequences 525 us, runs (+ ELF) 799 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38400 us
+[flint time] L 60: sequences 509 us, runs (+ ELF) 829 us, rope 3 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38475 us
+[flint time] L 61: sequences 500 us, runs (+ ELF) 1073 us, rope 4 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38632 us
+[flint time] L 62: sequences 505 us, runs (+ ELF) 685 us, rope 4 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38622 us
+[flint time] L 63: sequences 401 us, runs (+ ELF) 686 us, rope 3 us
+[flint time] lm_head + next sequences 8417 us
+[flint time] embed 1 us, layer runlist 38673 us
+[flint time] L 64: sequences 518 us, runs (+ ELF) 1003 us, rope 3 us
+[flint time] lm_head + next sequences 8419 us
+[flint time] embed 1 us, layer runlist 38573 us
+[flint time] L 65: sequences 519 us, runs (+ ELF) 937 us, rope 3 us
+[flint time] lm_head + next sequences 8416 us
+[flint time] embed 1 us, layer runlist 38339 us
+[flint time] L 66: sequences 519 us, runs (+ ELF) 962 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38505 us
+[flint time] L 67: sequences 514 us, runs (+ ELF) 911 us, rope 3 us
+[flint time] lm_head + next sequences 8402 us
+[flint time] embed 1 us, layer runlist 38425 us
+[flint time] L 68: sequences 510 us, runs (+ ELF) 928 us, rope 4 us
+[flint time] lm_head + next sequences 8395 us
+[flint time] embed 1 us, layer runlist 38510 us
+[flint time] L 69: sequences 512 us, runs (+ ELF) 896 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38675 us
+[flint time] L 70: sequences 523 us, runs (+ ELF) 763 us, rope 4 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38798 us
+[flint time] L 71: sequences 526 us, runs (+ ELF) 1143 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38781 us
+[flint time] L 72: sequences 508 us, runs (+ ELF) 898 us, rope 12 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 0 us, layer runlist 39091 us
+[flint time] L 73: sequences 527 us, runs (+ ELF) 741 us, rope 5 us
+[flint time] lm_head + next sequences 8465 us
+[flint time] embed 1 us, layer runlist 38771 us
+[flint time] L 74: sequences 581 us, runs (+ ELF) 894 us, rope 4 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38586 us
+[flint time] L 75: sequences 526 us, runs (+ ELF) 815 us, rope 3 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38508 us
+[flint time] L 76: sequences 509 us, runs (+ ELF) 784 us, rope 3 us
+[flint time] lm_head + next sequences 8406 us
+[FLM]  	TTFT: 1.16817s, Prefill Speed: 38.541 tokens/s, Decoding Speed: 21.9207 tokens/s
+[flint time] L 0: sequences 259 us, runs (+ ELF) 701 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 16...
+[flint prefill] 45 tokens at 0: 1156.07 ms (25.6905 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.94816 ms  (npu_busy 0 ms, npu_idle 4.94816 ms, 100% idle)
+    dequant_mm k|v|q, o: 239.377 ms  (npu_busy 70.0508 ms, npu_idle 169.326 ms, 70.7362% idle)
+    q/k norm + rope + kv store: 3.90524 ms  (npu_busy 0 ms, npu_idle 3.90524 ms, 100% idle)
+    attention: 117.29 ms  (npu_busy 34.5058 ms, npu_idle 82.7838 ms, 70.5807% idle)
+    dequant_mm dense mlp: 11.2962 ms  (npu_busy 3.50631 ms, npu_idle 7.78992 ms, 68.9603% idle)
+    router: 24.5412 ms  (npu_busy 0 ms, npu_idle 24.5412 ms, 100% idle)
+    dequant_mm experts: 658.281 ms  (npu_busy 385.979 ms, npu_idle 272.302 ms, 41.3656% idle)
+    glu + residual + gather: 3.37067 ms  (npu_busy 0 ms, npu_idle 3.37067 ms, 100% idle)
+    kv cache sync: 0.048938 ms  (npu_busy 0 ms, npu_idle 0.048938 ms, 100% idle)
+    batched experts: gather: 11.8994 ms  (npu_busy 0 ms, npu_idle 11.8994 ms, 100% idle)
+    batched experts: weighted sum: 79.2823 ms  (npu_busy 0 ms, npu_idle 79.2823 ms, 100% idle)
+  [flint idle] prefill stages wall 1154.24 ms, npu_busy 494.042 ms, npu_idle 660.198 ms (57.1976% idle)
+    (of the experts: writing batched runs 243.445 ms, their ELF 76.8371 ms, the runs 538.938 ms)
+    (overlay: BO syncs 14.8157 ms, copies 15.4445 ms, dequant_mm runs 238.051 ms, attention runs 99.557 ms)
+[flint time] L 45: sequences 459 us, runs (+ ELF) 1070 us, rope 10 us
+[flint time] embed 1 us, layer runlist 40740 us
+[flint time] L 46: sequences 649 us, runs (+ ELF) 921 us, rope 12 us
+[flint time] lm_head + next sequences 8684 us
+[flint time] embed 1 us, layer runlist 39873 us
+[flint time] L 47: sequences 649 us, runs (+ ELF) 1056 us, rope 5 us
+[flint time] lm_head + next sequences 8768 us
+[flint time] embed 1 us, layer runlist 39406 us
+[flint time] L 48: sequences 526 us, runs (+ ELF) 1020 us, rope 3 us
+[flint time] lm_head + next sequences 8745 us
+[flint time] embed 1 us, layer runlist 39728 us
+[flint time] L 49: sequences 688 us, runs (+ ELF) 823 us, rope 7 us
+[flint time] lm_head + next sequences 8807 us
+[flint time] embed 1 us, layer runlist 39801 us
+[flint time] L 50: sequences 595 us, runs (+ ELF) 926 us, rope 4 us
+[flint time] lm_head + next sequences 8971 us
+[flint time] embed 1 us, layer runlist 39246 us
+[flint time] L 51: sequences 307 us, runs (+ ELF) 1528 us, rope 9 us
+[flint time] lm_head + next sequences 8791 us
+[flint time] embed 1 us, layer runlist 40081 us
+[flint time] L 52: sequences 574 us, runs (+ ELF) 1595 us, rope 7 us
+[flint time] lm_head + next sequences 8751 us
+[flint time] embed 1 us, layer runlist 40305 us
+[flint time] L 53: sequences 557 us, runs (+ ELF) 949 us, rope 4 us
+[flint time] lm_head + next sequences 8773 us
+[flint time] embed 1 us, layer runlist 39449 us
+[flint time] L 54: sequences 555 us, runs (+ ELF) 945 us, rope 4 us
+[flint time] lm_head + next sequences 8908 us
+[flint time] embed 1 us, layer runlist 39297 us
+[flint time] L 55: sequences 533 us, runs (+ ELF) 1138 us, rope 4 us
+[flint time] lm_head + next sequences 8766 us
+[flint time] embed 1 us, layer runlist 39333 us
+[flint time] L 56: sequences 529 us, runs (+ ELF) 1065 us, rope 4 us
+[flint time] lm_head + next sequences 8751 us
+[flint time] embed 1 us, layer runlist 39689 us
+[flint time] L 57: sequences 534 us, runs (+ ELF) 1213 us, rope 4 us
+[flint time] lm_head + next sequences 8742 us
+[flint time] embed 1 us, layer runlist 39482 us
+[flint time] L 58: sequences 525 us, runs (+ ELF) 952 us, rope 3 us
+[flint time] lm_head + next sequences 8756 us
+[flint time] embed 1 us, layer runlist 39774 us
+[flint time] L 59: sequences 554 us, runs (+ ELF) 1151 us, rope 4 us
+[flint time] lm_head + next sequences 8762 us
+[flint time] embed 1 us, layer runlist 39136 us
+[flint time] L 60: sequences 280 us, runs (+ ELF) 726 us, rope 4 us
+[flint time] lm_head + next sequences 8716 us
+[flint time] embed 1 us, layer runlist 40168 us
+[flint time] L 61: sequences 574 us, runs (+ ELF) 1581 us, rope 7 us
+[flint time] lm_head + next sequences 8738 us
+[flint time] embed 1 us, layer runlist 39641 us
+[flint time] L 62: sequences 550 us, runs (+ ELF) 1017 us, rope 4 us
+[flint time] lm_head + next sequences 8925 us
+[flint time] embed 1 us, layer runlist 39890 us
+[flint time] L 63: sequences 542 us, runs (+ ELF) 707 us, rope 4 us
+[flint time] lm_head + next sequences 8957 us
+[flint time] embed 1 us, layer runlist 39287 us
+[flint time] L 64: sequences 552 us, runs (+ ELF) 1590 us, rope 6 us
+[flint time] lm_head + next sequences 8750 us
+[flint time] embed 1 us, layer runlist 39720 us
+[flint time] L 65: sequences 546 us, runs (+ ELF) 966 us, rope 4 us
+[flint time] lm_head + next sequences 8913 us
+[flint time] embed 1 us, layer runlist 39314 us
+[flint time] L 66: sequences 548 us, runs (+ ELF) 1574 us, rope 5 us
+[flint time] lm_head + next sequences 8745 us
+[flint time] embed 1 us, layer runlist 39698 us
+[flint time] L 67: sequences 536 us, runs (+ ELF) 785 us, rope 3 us
+[flint time] lm_head + next sequences 8928 us
+[flint time] embed 1 us, layer runlist 39906 us
+[flint time] L 68: sequences 601 us, runs (+ ELF) 989 us, rope 6 us
+[flint time] lm_head + next sequences 8928 us
+[flint time] embed 1 us, layer runlist 39893 us
+[flint time] L 69: sequences 572 us, runs (+ ELF) 949 us, rope 4 us
+[flint time] lm_head + next sequences 8938 us
+[flint time] embed 1 us, layer runlist 39388 us
+[flint time] L 70: sequences 575 us, runs (+ ELF) 1604 us, rope 5 us
+[flint time] lm_head + next sequences 8753 us
+[flint time] embed 1 us, layer runlist 39593 us
+[flint time] L 71: sequences 550 us, runs (+ ELF) 938 us, rope 4 us
+[flint time] lm_head + next sequences 8923 us
+[flint time] embed 1 us, layer runlist 39281 us
+[flint time] L 72: sequences 557 us, runs (+ ELF) 1596 us, rope 6 us
+[flint time] lm_head + next sequences 8737 us
+[flint time] embed 1 us, layer runlist 39400 us
+[flint time] L 73: sequences 545 us, runs (+ ELF) 1041 us, rope 4 us
+[flint time] lm_head + next sequences 8815 us
+[flint time] embed 1 us, layer runlist 39886 us
+[flint time] L 74: sequences 538 us, runs (+ ELF) 1051 us, rope 4 us
+[flint time] lm_head + next sequences 8764 us
+[flint time] embed 1 us, layer runlist 40053 us
+[flint time] L 75: sequences 345 us, runs (+ ELF) 1210 us, rope 4 us
+[flint time] lm_head + next sequences 8723 us
+[flint time] embed 1 us, layer runlist 39944 us
+[flint time] L 76: sequences 571 us, runs (+ ELF) 1580 us, rope 6 us
+[flint time] lm_head + next sequences 8737 us
+[FLM]  	TTFT: 1.16556s, Prefill Speed: 38.6274 tokens/s, Decoding Speed: 21.2729 tokens/s
+[flint time] L 0: sequences 264 us, runs (+ ELF) 705 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 17...
+[flint prefill] 45 tokens at 0: 1164.68 ms (25.8819 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 5.35472 ms  (npu_busy 0 ms, npu_idle 5.35472 ms, 100% idle)
+    dequant_mm k|v|q, o: 239.037 ms  (npu_busy 70.7154 ms, npu_idle 168.321 ms, 70.4165% idle)
+    q/k norm + rope + kv store: 4.34075 ms  (npu_busy 0 ms, npu_idle 4.34075 ms, 100% idle)
+    attention: 122.067 ms  (npu_busy 35.1866 ms, npu_idle 86.8804 ms, 71.1744% idle)
+    dequant_mm dense mlp: 10.8788 ms  (npu_busy 3.55788 ms, npu_idle 7.32091 ms, 67.2953% idle)
+    router: 24.5901 ms  (npu_busy 0 ms, npu_idle 24.5901 ms, 100% idle)
+    dequant_mm experts: 663.979 ms  (npu_busy 386.254 ms, npu_idle 277.725 ms, 41.8274% idle)
+    glu + residual + gather: 3.52079 ms  (npu_busy 0 ms, npu_idle 3.52079 ms, 100% idle)
+    kv cache sync: 0.049542 ms  (npu_busy 0 ms, npu_idle 0.049542 ms, 100% idle)
+    batched experts: gather: 4.58469 ms  (npu_busy 0 ms, npu_idle 4.58469 ms, 100% idle)
+    batched experts: weighted sum: 84.193 ms  (npu_busy 0 ms, npu_idle 84.193 ms, 100% idle)
+  [flint idle] prefill stages wall 1162.6 ms, npu_busy 495.714 ms, npu_idle 666.881 ms (57.3614% idle)
+    (of the experts: writing batched runs 238.443 ms, their ELF 75.3452 ms, the runs 540.627 ms)
+    (overlay: BO syncs 15.2534 ms, copies 12.7367 ms, dequant_mm runs 240.592 ms, attention runs 103.299 ms)
+[flint time] L 45: sequences 356 us, runs (+ ELF) 733 us, rope 9 us
+[flint time] embed 1 us, layer runlist 39442 us
+[flint time] L 46: sequences 594 us, runs (+ ELF) 1365 us, rope 4 us
+[flint time] lm_head + next sequences 8747 us
+[flint time] embed 1 us, layer runlist 39242 us
+[flint time] L 47: sequences 506 us, runs (+ ELF) 986 us, rope 9 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 40041 us
+[flint time] L 48: sequences 607 us, runs (+ ELF) 1030 us, rope 17 us
+[flint time] lm_head + next sequences 8480 us
+[flint time] embed 2 us, layer runlist 40867 us
+[flint time] L 49: sequences 624 us, runs (+ ELF) 1071 us, rope 16 us
+[flint time] lm_head + next sequences 8480 us
+[flint time] embed 2 us, layer runlist 40852 us
+[flint time] L 50: sequences 573 us, runs (+ ELF) 1054 us, rope 15 us
+[flint time] lm_head + next sequences 8439 us
+[flint time] embed 2 us, layer runlist 41265 us
+[flint time] L 51: sequences 589 us, runs (+ ELF) 1123 us, rope 12 us
+[flint time] lm_head + next sequences 8637 us
+[flint time] embed 2 us, layer runlist 40680 us
+[flint time] L 52: sequences 646 us, runs (+ ELF) 1188 us, rope 9 us
+[flint time] lm_head + next sequences 8832 us
+[flint time] embed 3 us, layer runlist 40623 us
+[flint time] L 53: sequences 654 us, runs (+ ELF) 1519 us, rope 12 us
+[flint time] lm_head + next sequences 8786 us
+[flint time] embed 1 us, layer runlist 40631 us
+[flint time] L 54: sequences 579 us, runs (+ ELF) 1311 us, rope 8 us
+[flint time] lm_head + next sequences 8973 us
+[flint time] embed 1 us, layer runlist 39829 us
+[flint time] L 55: sequences 450 us, runs (+ ELF) 1498 us, rope 3 us
+[flint time] lm_head + next sequences 8974 us
+[flint time] embed 0 us, layer runlist 39914 us
+[flint time] L 56: sequences 584 us, runs (+ ELF) 940 us, rope 4 us
+[flint time] lm_head + next sequences 8926 us
+[flint time] embed 1 us, layer runlist 39498 us
+[flint time] L 57: sequences 515 us, runs (+ ELF) 968 us, rope 3 us
+[flint time] lm_head + next sequences 8765 us
+[flint time] embed 1 us, layer runlist 39156 us
+[flint time] L 58: sequences 526 us, runs (+ ELF) 919 us, rope 4 us
+[flint time] lm_head + next sequences 8777 us
+[flint time] embed 1 us, layer runlist 39365 us
+[flint time] L 59: sequences 522 us, runs (+ ELF) 817 us, rope 3 us
+[flint time] lm_head + next sequences 8937 us
+[flint time] embed 1 us, layer runlist 39431 us
+[flint time] L 60: sequences 508 us, runs (+ ELF) 1175 us, rope 3 us
+[flint time] lm_head + next sequences 8745 us
+[flint time] embed 1 us, layer runlist 39108 us
+[flint time] L 61: sequences 542 us, runs (+ ELF) 992 us, rope 4 us
+[flint time] lm_head + next sequences 8740 us
+[flint time] embed 1 us, layer runlist 39092 us
+[flint time] L 62: sequences 528 us, runs (+ ELF) 912 us, rope 3 us
+[flint time] lm_head + next sequences 8443 us
+[flint time] embed 1 us, layer runlist 39051 us
+[flint time] L 63: sequences 532 us, runs (+ ELF) 1165 us, rope 4 us
+[flint time] lm_head + next sequences 8741 us
+[flint time] embed 1 us, layer runlist 39478 us
+[flint time] L 64: sequences 518 us, runs (+ ELF) 992 us, rope 3 us
+[flint time] lm_head + next sequences 8494 us
+[flint time] embed 1 us, layer runlist 38748 us
+[flint time] L 65: sequences 551 us, runs (+ ELF) 805 us, rope 4 us
+[flint time] lm_head + next sequences 8960 us
+[flint time] embed 1 us, layer runlist 39434 us
+[flint time] L 66: sequences 546 us, runs (+ ELF) 979 us, rope 3 us
+[flint time] lm_head + next sequences 8729 us
+[flint time] embed 1 us, layer runlist 39939 us
+[flint time] L 67: sequences 524 us, runs (+ ELF) 1155 us, rope 3 us
+[flint time] lm_head + next sequences 8738 us
+[flint time] embed 1 us, layer runlist 39413 us
+[flint time] L 68: sequences 530 us, runs (+ ELF) 907 us, rope 3 us
+[flint time] lm_head + next sequences 8719 us
+[flint time] embed 1 us, layer runlist 39412 us
+[flint time] L 69: sequences 523 us, runs (+ ELF) 827 us, rope 3 us
+[flint time] lm_head + next sequences 8634 us
+[flint time] embed 1 us, layer runlist 39371 us
+[flint time] L 70: sequences 509 us, runs (+ ELF) 1201 us, rope 3 us
+[flint time] lm_head + next sequences 8779 us
+[flint time] embed 1 us, layer runlist 39155 us
+[flint time] L 71: sequences 517 us, runs (+ ELF) 1093 us, rope 4 us
+[flint time] lm_head + next sequences 8901 us
+[flint time] embed 1 us, layer runlist 39681 us
+[flint time] L 72: sequences 545 us, runs (+ ELF) 957 us, rope 4 us
+[flint time] lm_head + next sequences 8486 us
+[flint time] embed 1 us, layer runlist 39534 us
+[flint time] L 73: sequences 530 us, runs (+ ELF) 1090 us, rope 4 us
+[flint time] lm_head + next sequences 8755 us
+[flint time] embed 1 us, layer runlist 39492 us
+[flint time] L 74: sequences 519 us, runs (+ ELF) 977 us, rope 4 us
+[flint time] lm_head + next sequences 8728 us
+[flint time] embed 1 us, layer runlist 38891 us
+[flint time] L 75: sequences 509 us, runs (+ ELF) 1176 us, rope 3 us
+[flint time] lm_head + next sequences 8728 us
+[flint time] embed 0 us, layer runlist 39245 us
+[flint time] L 76: sequences 512 us, runs (+ ELF) 1219 us, rope 3 us
+[flint time] lm_head + next sequences 8742 us
+[FLM]  	TTFT: 1.17386s, Prefill Speed: 38.3533 tokens/s, Decoding Speed: 21.3147 tokens/s
+[flint time] L 0: sequences 278 us, runs (+ ELF) 715 us, rope 5 us
+[FLM]  Starting benchmark for 1k and iteration 18...
+[flint prefill] 45 tokens at 0: 1187.65 ms (26.3923 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 7.58412 ms  (npu_busy 0 ms, npu_idle 7.58412 ms, 100% idle)
+    dequant_mm k|v|q, o: 241.249 ms  (npu_busy 72.4081 ms, npu_idle 168.841 ms, 69.9862% idle)
+    q/k norm + rope + kv store: 7.36353 ms  (npu_busy 0 ms, npu_idle 7.36353 ms, 100% idle)
+    attention: 119.6 ms  (npu_busy 35.7509 ms, npu_idle 83.8492 ms, 70.108% idle)
+    dequant_mm dense mlp: 11.0117 ms  (npu_busy 3.68988 ms, npu_idle 7.32179 ms, 66.4912% idle)
+    router: 32.3722 ms  (npu_busy 0 ms, npu_idle 32.3722 ms, 100% idle)
+    dequant_mm experts: 675.185 ms  (npu_busy 386.878 ms, npu_idle 288.307 ms, 42.7004% idle)
+    glu + residual + gather: 3.68052 ms  (npu_busy 0 ms, npu_idle 3.68052 ms, 100% idle)
+    kv cache sync: 0.04621 ms  (npu_busy 0 ms, npu_idle 0.04621 ms, 100% idle)
+    batched experts: gather: 4.74852 ms  (npu_busy 0 ms, npu_idle 4.74852 ms, 100% idle)
+    batched experts: weighted sum: 83.1477 ms  (npu_busy 0 ms, npu_idle 83.1477 ms, 100% idle)
+  [flint idle] prefill stages wall 1185.99 ms, npu_busy 498.727 ms, npu_idle 687.261 ms (57.9484% idle)
+    (of the experts: writing batched runs 244.312 ms, their ELF 77.9538 ms, the runs 548.617 ms)
+    (overlay: BO syncs 14.834 ms, copies 15.3356 ms, dequant_mm runs 241.491 ms, attention runs 100.118 ms)
+[flint time] L 45: sequences 506 us, runs (+ ELF) 842 us, rope 14 us
+[flint time] embed 1 us, layer runlist 40106 us
+[flint time] L 46: sequences 427 us, runs (+ ELF) 1184 us, rope 7 us
+[flint time] lm_head + next sequences 8719 us
+[flint time] embed 1 us, layer runlist 40060 us
+[flint time] L 47: sequences 768 us, runs (+ ELF) 1308 us, rope 7 us
+[flint time] lm_head + next sequences 8811 us
+[flint time] embed 1 us, layer runlist 39733 us
+[flint time] L 48: sequences 574 us, runs (+ ELF) 717 us, rope 4 us
+[flint time] lm_head + next sequences 8758 us
+[flint time] embed 1 us, layer runlist 39181 us
+[flint time] L 49: sequences 556 us, runs (+ ELF) 1175 us, rope 4 us
+[flint time] lm_head + next sequences 8781 us
+[flint time] embed 1 us, layer runlist 39487 us
+[flint time] L 50: sequences 573 us, runs (+ ELF) 1021 us, rope 4 us
+[flint time] lm_head + next sequences 8735 us
+[flint time] embed 1 us, layer runlist 39509 us
+[flint time] L 51: sequences 545 us, runs (+ ELF) 952 us, rope 3 us
+[flint time] lm_head + next sequences 8955 us
+[flint time] embed 1 us, layer runlist 39519 us
+[flint time] L 52: sequences 558 us, runs (+ ELF) 929 us, rope 3 us
+[flint time] lm_head + next sequences 8731 us
+[flint time] embed 1 us, layer runlist 39481 us
+[flint time] L 53: sequences 525 us, runs (+ ELF) 805 us, rope 3 us
+[flint time] lm_head + next sequences 8922 us
+[flint time] embed 1 us, layer runlist 39501 us
+[flint time] L 54: sequences 574 us, runs (+ ELF) 938 us, rope 4 us
+[flint time] lm_head + next sequences 8771 us
+[flint time] embed 1 us, layer runlist 39515 us
+[flint time] L 55: sequences 546 us, runs (+ ELF) 739 us, rope 3 us
+[flint time] lm_head + next sequences 8875 us
+[flint time] embed 1 us, layer runlist 39747 us
+[flint time] L 56: sequences 381 us, runs (+ ELF) 797 us, rope 7 us
+[flint time] lm_head + next sequences 8400 us
+[flint time] embed 0 us, layer runlist 39621 us
+[flint time] L 57: sequences 499 us, runs (+ ELF) 740 us, rope 5 us
+[flint time] lm_head + next sequences 8925 us
+[flint time] embed 1 us, layer runlist 39490 us
+[flint time] L 58: sequences 489 us, runs (+ ELF) 894 us, rope 3 us
+[flint time] lm_head + next sequences 8699 us
+[flint time] embed 1 us, layer runlist 39731 us
+[flint time] L 59: sequences 468 us, runs (+ ELF) 691 us, rope 3 us
+[flint time] lm_head + next sequences 8428 us
+[flint time] embed 1 us, layer runlist 38817 us
+[flint time] L 60: sequences 551 us, runs (+ ELF) 993 us, rope 4 us
+[flint time] lm_head + next sequences 8440 us
+[flint time] embed 1 us, layer runlist 38479 us
+[flint time] L 61: sequences 572 us, runs (+ ELF) 756 us, rope 4 us
+[flint time] lm_head + next sequences 8392 us
+[flint time] embed 0 us, layer runlist 38337 us
+[flint time] L 62: sequences 589 us, runs (+ ELF) 873 us, rope 6 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38675 us
+[flint time] L 63: sequences 568 us, runs (+ ELF) 707 us, rope 4 us
+[flint time] lm_head + next sequences 8414 us
+[flint time] embed 1 us, layer runlist 38903 us
+[flint time] L 64: sequences 548 us, runs (+ ELF) 1016 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38630 us
+[flint time] L 65: sequences 553 us, runs (+ ELF) 896 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38491 us
+[flint time] L 66: sequences 551 us, runs (+ ELF) 856 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38565 us
+[flint time] L 67: sequences 556 us, runs (+ ELF) 759 us, rope 4 us
+[flint time] lm_head + next sequences 8443 us
+[flint time] embed 1 us, layer runlist 38936 us
+[flint time] L 68: sequences 536 us, runs (+ ELF) 1381 us, rope 3 us
+[flint time] lm_head + next sequences 8423 us
+[flint time] embed 1 us, layer runlist 39136 us
+[flint time] L 69: sequences 456 us, runs (+ ELF) 694 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38784 us
+[flint time] L 70: sequences 529 us, runs (+ ELF) 990 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38571 us
+[flint time] L 71: sequences 534 us, runs (+ ELF) 908 us, rope 3 us
+[flint time] lm_head + next sequences 8415 us
+[flint time] embed 1 us, layer runlist 38576 us
+[flint time] L 72: sequences 531 us, runs (+ ELF) 817 us, rope 3 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38599 us
+[flint time] L 73: sequences 541 us, runs (+ ELF) 717 us, rope 4 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38792 us
+[flint time] L 74: sequences 520 us, runs (+ ELF) 1104 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38559 us
+[flint time] L 75: sequences 514 us, runs (+ ELF) 1030 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38576 us
+[flint time] L 76: sequences 518 us, runs (+ ELF) 927 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[FLM]  	TTFT: 1.19704s, Prefill Speed: 37.6093 tokens/s, Decoding Speed: 21.6431 tokens/s
+[flint time] L 0: sequences 279 us, runs (+ ELF) 716 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 19...
+[flint prefill] 45 tokens at 0: 1156.69 ms (25.7042 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.7598 ms  (npu_busy 0 ms, npu_idle 4.7598 ms, 100% idle)
+    dequant_mm k|v|q, o: 236.716 ms  (npu_busy 69.0755 ms, npu_idle 167.641 ms, 70.8193% idle)
+    q/k norm + rope + kv store: 4.0784 ms  (npu_busy 0 ms, npu_idle 4.0784 ms, 100% idle)
+    attention: 120.277 ms  (npu_busy 34.0701 ms, npu_idle 86.2073 ms, 71.6737% idle)
+    dequant_mm dense mlp: 10.0699 ms  (npu_busy 3.45762 ms, npu_idle 6.61227 ms, 65.6638% idle)
+    router: 22.7247 ms  (npu_busy 0 ms, npu_idle 22.7247 ms, 100% idle)
+    dequant_mm experts: 665.384 ms  (npu_busy 384.86 ms, npu_idle 280.524 ms, 42.1598% idle)
+    glu + residual + gather: 3.26562 ms  (npu_busy 0 ms, npu_idle 3.26562 ms, 100% idle)
+    kv cache sync: 0.048177 ms  (npu_busy 0 ms, npu_idle 0.048177 ms, 100% idle)
+    batched experts: gather: 4.66373 ms  (npu_busy 0 ms, npu_idle 4.66373 ms, 100% idle)
+    batched experts: weighted sum: 82.6525 ms  (npu_busy 0 ms, npu_idle 82.6525 ms, 100% idle)
+  [flint idle] prefill stages wall 1154.64 ms, npu_busy 491.463 ms, npu_idle 663.178 ms (57.4359% idle)
+    (of the experts: writing batched runs 242.358 ms, their ELF 78.3045 ms, the runs 540.719 ms)
+    (overlay: BO syncs 14.9142 ms, copies 12.1403 ms, dequant_mm runs 237.475 ms, attention runs 102.435 ms)
+[flint time] L 45: sequences 460 us, runs (+ ELF) 1056 us, rope 10 us
+[flint time] embed 1 us, layer runlist 40177 us
+[flint time] L 46: sequences 636 us, runs (+ ELF) 971 us, rope 4 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38543 us
+[flint time] L 47: sequences 582 us, runs (+ ELF) 798 us, rope 3 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38719 us
+[flint time] L 48: sequences 503 us, runs (+ ELF) 681 us, rope 4 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38696 us
+[flint time] L 49: sequences 558 us, runs (+ ELF) 1214 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38579 us
+[flint time] L 50: sequences 558 us, runs (+ ELF) 1105 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38679 us
+[flint time] L 51: sequences 256 us, runs (+ ELF) 689 us, rope 4 us
+[flint time] lm_head + next sequences 8364 us
+[flint time] embed 1 us, layer runlist 38680 us
+[flint time] L 52: sequences 486 us, runs (+ ELF) 714 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38723 us
+[flint time] L 53: sequences 577 us, runs (+ ELF) 997 us, rope 4 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38852 us
+[flint time] L 54: sequences 574 us, runs (+ ELF) 738 us, rope 4 us
+[flint time] lm_head + next sequences 8429 us
+[flint time] embed 1 us, layer runlist 38819 us
+[flint time] L 55: sequences 552 us, runs (+ ELF) 1098 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38581 us
+[flint time] L 56: sequences 558 us, runs (+ ELF) 992 us, rope 3 us
+[flint time] lm_head + next sequences 8417 us
+[flint time] embed 1 us, layer runlist 38590 us
+[flint time] L 57: sequences 556 us, runs (+ ELF) 1255 us, rope 4 us
+[flint time] lm_head + next sequences 8984 us
+[flint time] embed 1 us, layer runlist 38722 us
+[flint time] L 58: sequences 558 us, runs (+ ELF) 958 us, rope 4 us
+[flint time] lm_head + next sequences 8392 us
+[flint time] embed 1 us, layer runlist 38621 us
+[flint time] L 59: sequences 569 us, runs (+ ELF) 855 us, rope 4 us
+[flint time] lm_head + next sequences 8446 us
+[flint time] embed 1 us, layer runlist 38783 us
+[flint time] L 60: sequences 481 us, runs (+ ELF) 694 us, rope 4 us
+[flint time] lm_head + next sequences 8426 us
+[flint time] embed 1 us, layer runlist 38761 us
+[flint time] L 61: sequences 547 us, runs (+ ELF) 998 us, rope 4 us
+[flint time] lm_head + next sequences 8425 us
+[flint time] embed 1 us, layer runlist 38624 us
+[flint time] L 62: sequences 541 us, runs (+ ELF) 888 us, rope 3 us
+[flint time] lm_head + next sequences 8433 us
+[flint time] embed 1 us, layer runlist 38656 us
+[flint time] L 63: sequences 540 us, runs (+ ELF) 721 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38860 us
+[flint time] L 64: sequences 564 us, runs (+ ELF) 1049 us, rope 4 us
+[flint time] lm_head + next sequences 8444 us
+[flint time] embed 1 us, layer runlist 38794 us
+[flint time] L 65: sequences 619 us, runs (+ ELF) 874 us, rope 6 us
+[flint time] lm_head + next sequences 8461 us
+[flint time] embed 1 us, layer runlist 39601 us
+[flint time] L 66: sequences 368 us, runs (+ ELF) 794 us, rope 7 us
+[flint time] lm_head + next sequences 8381 us
+[flint time] embed 1 us, layer runlist 39276 us
+[flint time] L 67: sequences 633 us, runs (+ ELF) 964 us, rope 4 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38660 us
+[flint time] L 68: sequences 568 us, runs (+ ELF) 689 us, rope 3 us
+[flint time] lm_head + next sequences 8422 us
+[flint time] embed 1 us, layer runlist 38830 us
+[flint time] L 69: sequences 569 us, runs (+ ELF) 1039 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 38667 us
+[flint time] L 70: sequences 560 us, runs (+ ELF) 911 us, rope 4 us
+[flint time] lm_head + next sequences 8410 us
+[flint time] embed 1 us, layer runlist 38646 us
+[flint time] L 71: sequences 556 us, runs (+ ELF) 1027 us, rope 3 us
+[flint time] lm_head + next sequences 8421 us
+[flint time] embed 1 us, layer runlist 38598 us
+[flint time] L 72: sequences 542 us, runs (+ ELF) 691 us, rope 3 us
+[flint time] lm_head + next sequences 8425 us
+[flint time] embed 1 us, layer runlist 38726 us
+[flint time] L 73: sequences 532 us, runs (+ ELF) 1111 us, rope 3 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38631 us
+[flint time] L 74: sequences 536 us, runs (+ ELF) 971 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38537 us
+[flint time] L 75: sequences 551 us, runs (+ ELF) 924 us, rope 4 us
+[flint time] lm_head + next sequences 8405 us
+[flint time] embed 1 us, layer runlist 38668 us
+[flint time] L 76: sequences 568 us, runs (+ ELF) 779 us, rope 4 us
+[flint time] lm_head + next sequences 8416 us
+[FLM]  	TTFT: 1.16604s, Prefill Speed: 38.6111 tokens/s, Decoding Speed: 21.8492 tokens/s
+[flint time] L 0: sequences 268 us, runs (+ ELF) 694 us, rope 4 us
+[FLM]  Starting benchmark for 1k and iteration 20...
+[flint prefill] 45 tokens at 0: 1134.26 ms (25.2059 ms/token), attention on NPU, dequant_mm on NPU, experts on NPU (chunk 45 >= 0)
+    rms norm: 4.76042 ms  (npu_busy 0 ms, npu_idle 4.76042 ms, 100% idle)
+    dequant_mm k|v|q, o: 230.639 ms  (npu_busy 68.4415 ms, npu_idle 162.197 ms, 70.3252% idle)
+    q/k norm + rope + kv store: 3.92498 ms  (npu_busy 0 ms, npu_idle 3.92498 ms, 100% idle)
+    attention: 112.649 ms  (npu_busy 33.9331 ms, npu_idle 78.7159 ms, 69.8771% idle)
+    dequant_mm dense mlp: 11.4189 ms  (npu_busy 3.47363 ms, npu_idle 7.94531 ms, 69.5801% idle)
+    router: 22.5071 ms  (npu_busy 0 ms, npu_idle 22.5071 ms, 100% idle)
+    dequant_mm experts: 661.381 ms  (npu_busy 384.245 ms, npu_idle 277.136 ms, 41.9026% idle)
+    glu + residual + gather: 3.30653 ms  (npu_busy 0 ms, npu_idle 3.30653 ms, 100% idle)
+    kv cache sync: 0.046879 ms  (npu_busy 0 ms, npu_idle 0.046879 ms, 100% idle)
+    batched experts: gather: 4.42375 ms  (npu_busy 0 ms, npu_idle 4.42375 ms, 100% idle)
+    batched experts: weighted sum: 77.3941 ms  (npu_busy 0 ms, npu_idle 77.3941 ms, 100% idle)
+  [flint idle] prefill stages wall 1132.45 ms, npu_busy 490.094 ms, npu_idle 642.358 ms (56.7228% idle)
+    (of the experts: writing batched runs 228.988 ms, their ELF 74.1802 ms, the runs 537.934 ms)
+    (overlay: BO syncs 14.3518 ms, copies 15.2543 ms, dequant_mm runs 229.96 ms, attention runs 95.0505 ms)
+[flint time] L 45: sequences 342 us, runs (+ ELF) 738 us, rope 9 us
+[flint time] embed 1 us, layer runlist 39432 us
+[flint time] L 46: sequences 526 us, runs (+ ELF) 725 us, rope 5 us
+[flint time] lm_head + next sequences 8432 us
+[flint time] embed 1 us, layer runlist 38846 us
+[flint time] L 47: sequences 583 us, runs (+ ELF) 928 us, rope 3 us
+[flint time] lm_head + next sequences 8398 us
+[flint time] embed 1 us, layer runlist 38564 us
+[flint time] L 48: sequences 558 us, runs (+ ELF) 881 us, rope 3 us
+[flint time] lm_head + next sequences 8394 us
+[flint time] embed 1 us, layer runlist 38563 us
+[flint time] L 49: sequences 567 us, runs (+ ELF) 890 us, rope 4 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38592 us
+[flint time] L 50: sequences 531 us, runs (+ ELF) 729 us, rope 3 us
+[flint time] lm_head + next sequences 8399 us
+[flint time] embed 1 us, layer runlist 38799 us
+[flint time] L 51: sequences 540 us, runs (+ ELF) 1133 us, rope 4 us
+[flint time] lm_head + next sequences 8397 us
+[flint time] embed 1 us, layer runlist 38704 us
+[flint time] L 52: sequences 546 us, runs (+ ELF) 945 us, rope 4 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38573 us
+[flint time] L 53: sequences 543 us, runs (+ ELF) 871 us, rope 3 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38522 us
+[flint time] L 54: sequences 237 us, runs (+ ELF) 678 us, rope 3 us
+[flint time] lm_head + next sequences 8360 us
+[flint time] embed 1 us, layer runlist 38742 us
+[flint time] L 55: sequences 294 us, runs (+ ELF) 1251 us, rope 9 us
+[flint time] lm_head + next sequences 8384 us
+[flint time] embed 1 us, layer runlist 38624 us
+[flint time] L 56: sequences 420 us, runs (+ ELF) 691 us, rope 4 us
+[flint time] lm_head + next sequences 8441 us
+[flint time] embed 1 us, layer runlist 38406 us
+[flint time] L 57: sequences 319 us, runs (+ ELF) 744 us, rope 4 us
+[flint time] lm_head + next sequences 8367 us
+[flint time] embed 0 us, layer runlist 39164 us
+[flint time] L 58: sequences 530 us, runs (+ ELF) 797 us, rope 3 us
+[flint time] lm_head + next sequences 8420 us
+[flint time] embed 1 us, layer runlist 38785 us
+[flint time] L 59: sequences 431 us, runs (+ ELF) 684 us, rope 3 us
+[flint time] lm_head + next sequences 8412 us
+[flint time] embed 1 us, layer runlist 38622 us
+[flint time] L 60: sequences 530 us, runs (+ ELF) 1062 us, rope 3 us
+[flint time] lm_head + next sequences 8417 us
+[flint time] embed 1 us, layer runlist 38494 us
+[flint time] L 61: sequences 520 us, runs (+ ELF) 1013 us, rope 3 us
+[flint time] lm_head + next sequences 8425 us
+[flint time] embed 1 us, layer runlist 38497 us
+[flint time] L 62: sequences 525 us, runs (+ ELF) 1016 us, rope 3 us
+[flint time] lm_head + next sequences 8408 us
+[flint time] embed 1 us, layer runlist 38511 us
+[flint time] L 63: sequences 521 us, runs (+ ELF) 920 us, rope 3 us
+[flint time] lm_head + next sequences 8418 us
+[flint time] embed 1 us, layer runlist 38501 us
+[flint time] L 64: sequences 543 us, runs (+ ELF) 1400 us, rope 4 us
+[flint time] lm_head + next sequences 8404 us
+[flint time] embed 1 us, layer runlist 38615 us
+[flint time] L 65: sequences 521 us, runs (+ ELF) 1022 us, rope 3 us
+[flint time] lm_head + next sequences 8401 us
+[flint time] embed 1 us, layer runlist 38579 us
+[flint time] L 66: sequences 534 us, runs (+ ELF) 916 us, rope 4 us
+[flint time] lm_head + next sequences 8407 us
+[flint time] embed 1 us, layer runlist 38486 us
+[flint time] L 67: sequences 544 us, runs (+ ELF) 905 us, rope 3 us
+[flint time] lm_head + next sequences 8456 us
+[flint time] embed 1 us, layer runlist 39329 us
+[flint time] L 68: sequences 550 us, runs (+ ELF) 998 us, rope 3 us
+[flint time] lm_head + next sequences 8794 us
+[flint time] embed 1 us, layer runlist 38729 us
+[flint time] L 69: sequences 530 us, runs (+ ELF) 1078 us, rope 3 us
+[flint time] lm_head + next sequences 8403 us
+[flint time] embed 1 us, layer runlist 38550 us
+[flint time] L 70: sequences 520 us, runs (+ ELF) 1016 us, rope 3 us
+[flint time] lm_head + next sequences 8409 us
+[flint time] embed 1 us, layer runlist 38564 us
+[flint time] L 71: sequences 525 us, runs (+ ELF) 1020 us, rope 3 us
+[flint time] lm_head + next sequences 8424 us
+[flint time] embed 1 us, layer runlist 38604 us
+[flint time] L 72: sequences 519 us, runs (+ ELF) 836 us, rope 3 us
+[flint time] lm_head + next sequences 8406 us
+[flint time] embed 1 us, layer runlist 38379 us
+[flint time] L 73: sequences 521 us, runs (+ ELF) 876 us, rope 3 us
+[flint time] lm_head + next sequences 8413 us
+[flint time] embed 1 us, layer runlist 38552 us
+[flint time] L 74: sequences 516 us, runs (+ ELF) 801 us, rope 3 us
+[flint time] lm_head + next sequences 8411 us
+[flint time] embed 1 us, layer runlist 42270 us
+[flint time] L 75: sequences 693 us, runs (+ ELF) 1174 us, rope 8 us
+[flint time] lm_head + next sequences 8789 us
+[flint time] embed 3 us, layer runlist 39271 us
+[flint time] L 76: sequences 385 us, runs (+ ELF) 821 us, rope 8 us
+[flint time] lm_head + next sequences 8414 us
+[FLM]  	TTFT: 1.14344s, Prefill Speed: 39.3736 tokens/s, Decoding Speed: 21.7872 tokens/s
+[flint time] L 0: sequences 381 us, runs (+ ELF) 790 us, rope 8 us
+
+===== [hrxphase] engine=flint1.1:40b-a2.5b iters=20 =====
+  prompt_tokens_total=900 gen_tokens_total=640
+  prefill_wall_ms_total=23606.9412 prefill_npu_ms_total=9984.1573 prefill_waits=4920
+  decode_wall_ms_total=29529.6140 decode_npu_ms_total=26565.5001 decode_waits=1860
+  other_npu_ms_total=0.0000 other_waits=0
+  prefill_npu_busy_ms_total=10012.4718 decode_npu_busy_ms_total=27480.1174
+  [T1 prefill-all]   wall/iter=1180.3471 ms  npu/iter=499.2079 ms  npu%=42.29 host%=57.71
+  [T2 decode/token]  wall=46.1400 ms  npu=41.5086 ms  npu%=89.96 host%=10.04
+  [T3 decode-all]    wall/iter=1476.4807 ms  npu/iter=1328.2750 ms  (tokens/iter=32.0)
+  [T4 whole-run]     wall/iter=2656.8278 ms  npu/iter=1827.4829 ms  npu%=68.78 host%=31.22
+=====================================================
+
+[FLM]  === Benchmark Results ===
+
+ Context Length |              TTFT (s) |      Prefill Speed (tok/s) |     Decoding Speed (tok/s)
+----------------------------------------------------------------------------------------------------
+             1k |       1.181 ±   0.076 |          38.25 ±      1.99 |       21.68 ±      0.29
+----------------------------------------------------------------------------------------------------
+
