@@ -32,9 +32,7 @@ class TextSequence {
 
 public:
     explicit TextSequence(TextPlans plans) : plans_(plans) {
-        if (!plans.generation || !plans.prefill || !plans.tail || !plans.decode ||
-            !plans.rows || plans.rows > TextPlans::max_rows)
-            throw std::invalid_argument("invalid Qwen4 text plans");
+        if (!plans.valid()) throw std::invalid_argument("invalid Qwen4 text plans");
     }
     TextSequence(const TextSequence&) = delete;
     TextSequence& operator=(const TextSequence&) = delete;
@@ -105,8 +103,7 @@ public:
             const auto chunk = replay ? chunks_[cursor.chunks] :
                 Chunk{static_cast<uint16_t>(std::min(end, cursor.tokens + plans_.rows)), phase};
             const size_t rows = chunk.end - cursor.tokens;
-            const auto plan = chunk.phase == Phase::Decode ? plans_.decode :
-                              rows == 1 ? plans_.tail : plans_.prefill;
+            const auto plan = plans_.select(chunk.phase, rows);
             const TextStep step{chunk.phase, plan, {ids_.data(), chunk.end}, cursor.tokens,
                                 replay, !replay && logits && chunk.end == end};
             Drain result;

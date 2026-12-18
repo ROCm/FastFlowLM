@@ -19,6 +19,14 @@ struct TextPlans {
     uint64_t generation, prefill, tail, decode;
     size_t rows;
     bool operator==(const TextPlans&) const = default;
+
+    bool valid() const {
+        return generation && prefill && tail && decode && rows && rows <= max_rows;
+    }
+
+    uint64_t select(Phase phase, size_t count) const {
+        return phase == Phase::Decode ? decode : count == 1 ? tail : prefill;
+    }
 };
 
 /// Borrowed until drain. Position zero must start from empty KV, recurrent and

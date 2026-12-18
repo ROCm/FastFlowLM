@@ -33,6 +33,8 @@ endif()
 
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
+    adaptive_test(decoder decoder.cpp)
+    target_include_directories(test_adaptive_moe_decoder PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
     adaptive_test(mixer mixer.cpp)
     target_include_directories(test_adaptive_moe_mixer PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
     adaptive_test(recurrent recurrent.cpp)
