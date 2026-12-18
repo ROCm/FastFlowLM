@@ -632,7 +632,7 @@ Expected: a correct function with a docstring, decoding about @@SMOKEX@@x faster
 📝 **Note:**
 
 - Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding (see [`qwen3.5-dflash2:4b`](#-model-card-qwen35-4b-with-the-dflash-2-draft)), so the reply follows the request as without speculation.
-- Greedy output can differ from `qwen3.5:9b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Over 104 prompts the mean top-20 KL divergence of the checked rows is @@KL_VERIFY@@; both are about @@KL_BF16@@ from the BF16 model.
+- Greedy output can differ from `qwen3.5:9b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Over 55 prompts (text, code, tool calls, long documents, images, multi-turn chat) the mean top-20 KL divergence from `qwen3.5:9b` is 0.0014 (same top-1 token 99.3% of the time); both are about 0.026 from the BF16 model (same top-1 token about 96% of the time).
 - Speculation is only worth it when the draft is right often enough. After 8 steps of a reply with fewer than @@FALLBACK@@ tokens per step, the engine decodes the rest of that reply one token at a time.
 - Long context gains less: a step checks its 8 positions against the whole context. @@LONGCTX@@
 - The draft sees the last 2048 tokens of the conversation. After a saved prompt is reused (server mode prefix cache) it starts without the reused part and fills up again from the tokens that follow, so the first steps accept less.
