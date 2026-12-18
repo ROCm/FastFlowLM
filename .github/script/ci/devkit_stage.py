@@ -82,9 +82,10 @@ refresh, every NPU catalog model) and hrx-required (the same for the HRX
 jobs: the unpicked models go to the jobs of the runtimes staged; none
 with --panel, when the jobs run a panel on this pull request (any of
 npu_test plan.py PANELS: server, http, or model, the stand-in beside the
-touched families) and load its models only, and the merge queue loads the
-rest). When something is staged, suites and hrx-suites are never empty:
-flm links every engine at start-up, so any chat run loads a staged engine.
+touched families) and load its models only; the merge queue, after the
+swap, tests every swapped engine's families in full). When something is
+staged, suites and hrx-suites are never empty: flm links every engine at
+start-up, so any chat run loads a staged engine.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -394,9 +395,9 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     # Test jobs that run a panel on this pull request (--panel, changes.py
     # panel) load the panel's models, not the pr tier's (with the stand-in
     # panel, model, its one model beside the touched families and the new
-    # models), and get none of these either: the merge queue, which runs the
-    # whole tier and, after the swap, every swapped engine's families in
-    # full, loads the staged engines before main has them.
+    # models), and get none of these either: the merge queue, which after the
+    # swap runs every swapped engine's families in full (their libraries are
+    # the change), loads the staged engines before main has them.
     panel = getattr(args, "panel", "")
     if unpicked and panel:
         plan.notes.append(f"every engine is staged; the test jobs run the {panel} panel and load its models "

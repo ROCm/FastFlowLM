@@ -77,9 +77,9 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 # Which cases a job runs. Every case in src/test/openai_api_test names a tier
 # (flm_api.TIERS): core runs on every package a pull request tests, variant
-# on the primary package only once the merge queue tests the others
-# (CI_MQ_LIVE=true; until then on every package, as before), full only on the
-# nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
+# on the primary package only once the merge queue is live (CI_MQ_LIVE=true,
+# on a pull request and its merge queue entry alike: the nightly tests the
+# others; until then on every package, as before), full only on the nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
 # to the OS and a Linux HRX job those sensitive to the runtime. The nightly's
 # Windows XRT job runs every case on NIGHTLY_WINDOWS_FULL_API only: its
 # other models run their core and OS-sensitive cases there, and every case
