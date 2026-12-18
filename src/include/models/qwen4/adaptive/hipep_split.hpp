@@ -50,6 +50,25 @@ inline auto weight(const char* name, int64_t x, int64_t y) {
     return t;
 }
 
+inline auto history(const char* name, int width, int height, int heads) {
+    auto t = tensor(name, width, height, heads);
+    t.role = HIPEP_BACKEND_ROLE_KV_CACHE;
+    t.flags = 0;
+    return t;
+}
+
+/// Four depthwise taps, channels last. The suffix holds the most recent
+/// 3*dilation input rows (including untouched past rows for short chunks).
+template<int Dilation>
+inline auto causal_silu(const char* name, int64_t rows, int x, int taps, int past) {
+    static_assert(Dilation == 1 || Dilation == 3);
+    auto t = tensor(name, 8192, rows + 3 * Dilation, 1, "HIPEP_CAUSAL_CONV_SILU", x, taps, past);
+    t.op_params[0] = Dilation;
+    t.exported = 1;
+    t.flags |= 2;
+    return t;
+}
+
 inline auto reshape(const auto& g, const char* name, int src, int64_t x, int64_t y, int64_t z) {
     auto t = dense(tensor(name, x, y, z, "RESHAPE", src), g[src].type, g[src].nb[0]);
     t.view_src = g[src].view_src < 0 ? src : g[src].view_src;

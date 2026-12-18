@@ -26,13 +26,6 @@ inline void check_gdn_rows(int64_t rows) {
     if (rows < 1 || rows > 2048) throw std::invalid_argument("invalid Qwen4 GDN rows");
 }
 
-inline auto history(const char* name, int width, int height, int heads) {
-    auto t = tensor(name, width, height, heads);
-    t.role = HIPEP_BACKEND_ROLE_KV_CACHE;
-    t.flags = 0;
-    return t;
-}
-
 inline auto delta(int64_t rows, int q, int k, int v, int decay, int beta, int previous) {
     // No donation: keep the prior state live until the step succeeds.
     auto result = tensor("attention_and_state", 4096, rows + 128, 1, "GATED_DELTA_NET", q, k, v);
@@ -79,10 +72,7 @@ inline auto lower_gdn_conv(int64_t rows) {
     g[2] = tensor("qkv", 8192, rows, 1, "MUL_MAT", 0, 1);
     g[3] = detail::weight("ssm_conv1d", 4, 8192);
     g[4] = detail::history("prior_qkv", 8192, 3, 1);
-    g[5] = tensor("conv_and_history", 8192, rows + 3, 1, "HIPEP_CAUSAL_CONV_SILU", 2, 3, 4);
-    g[5].op_params[0] = 1; // dilation
-    g[5].exported = 1;
-    g[5].flags |= 2;
+    g[5] = detail::causal_silu<1>("conv_and_history", rows, 2, 3, 4);
     return g;
 }
 
