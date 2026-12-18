@@ -3,6 +3,7 @@
 #pragma once
 
 #include "models/qwen4/adaptive/admission.hpp"
+#include "models/qwen4/adaptive/execution.hpp"
 #include "models/qwen4/adaptive/routed_ir.hpp"
 
 #include <algorithm>
@@ -11,9 +12,7 @@
 
 namespace flm::qwen4::adaptive {
 
-enum class Phase { Prefill, Decode };
 enum class Source { Ddr, File };
-enum class Drain { Complete, Cancelled, Uncertain };
 
 struct Pick {
     int32_t expert;
