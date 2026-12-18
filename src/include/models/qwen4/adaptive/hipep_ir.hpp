@@ -1,5 +1,5 @@
 /// \file hipep_ir.hpp
-/// \brief Lower FLM's selected rows and routed region to HIP EP metadata without opening HIP.
+/// \brief Lower FLM's selected rows and MoE regions to HIP EP metadata without opening HIP.
 #pragma once
 
 #include "models/qwen4/adaptive/iq4_rows.hpp"
@@ -36,6 +36,19 @@ inline hipep_backend_tensor_desc tensor(const char* name, int64_t x, int64_t y, 
     t.src[2] = c;
     return t;
 }
+
+inline auto weight(const char* name, int64_t x, int64_t y) {
+    auto t = tensor(name, x, y, 1);
+    t.role = HIPEP_BACKEND_ROLE_WEIGHT;
+    t.flags = 0;
+    return t;
+}
+
+inline auto softmax(const char* name, int64_t width, int64_t rows, int source) {
+    auto t = tensor(name, width, rows, 1, "SOFT_MAX", source);
+    t.op_params[0] = std::bit_cast<int32_t>(1.0f);
+    return t;
+}
 } // namespace detail
 
 /// Bind a fixed-size packed table and local I32 IDs. Repeated rows change only
@@ -45,9 +58,7 @@ inline auto lower_iq4_window(const Iq4Window& window) {
     const auto rows = static_cast<int64_t>(window.indices().size());
     std::array<hipep_backend_tensor_desc, 3> graph{};
     auto& table = graph[0];
-    table = tensor("iq4_nl_table", window.width(), rows, 1);
-    table.role = HIPEP_BACKEND_ROLE_WEIGHT;
-    table.flags = 0;
+    table = detail::weight("iq4_nl_table", window.width(), rows);
     table.type = 20; // IQ4_NL
     table.nb[0] = 18;
     table.nb[1] = window.reads().front().bytes;
@@ -67,13 +78,10 @@ inline auto lower_router(int64_t rows) {
     if (rows <= 0 || rows > 2048) throw std::invalid_argument("invalid Qwen4 router rows");
     using detail::tensor;
     std::array<hipep_backend_tensor_desc, 10> graph{};
-    graph[0] = tensor("router", 2048, 256, 1);
-    graph[0].role = HIPEP_BACKEND_ROLE_WEIGHT;
-    graph[0].flags = 0;
+    graph[0] = detail::weight("router", 2048, 256);
     graph[1] = tensor("x", 2048, rows, 1);
     graph[2] = tensor("logits", 256, rows, 1, "MUL_MAT", 0, 1);
-    graph[3] = tensor("probabilities", 256, rows, 1, "SOFT_MAX", 2);
-    graph[3].op_params[0] = std::bit_cast<int32_t>(1.0f);
+    graph[3] = detail::softmax("probabilities", 256, rows, 2);
     graph[4] = tensor("expert_ids", 8, rows, 1, "TOP_K", 3);
     graph[4].type = 26; // I32
     graph[5] = tensor("by_token", 1, 256, rows, "RESHAPE", 3);
@@ -87,6 +95,47 @@ inline auto lower_router(int64_t rows) {
         graph[i].exported = 1;
         graph[i].flags |= 2;
     }
+    return graph;
+}
+
+/// Compute R + sigmoid(w.x) * down(SwiGLU(gate(x), up(x))). No residual
+/// here. R and x are the ordered routed sum and the original FFN input.
+inline auto lower_shared_join(int64_t rows) {
+    if (rows <= 0 || rows > 2048) throw std::invalid_argument("invalid Qwen4 shared rows");
+    using detail::tensor;
+    const auto projection = [](const char* name, int64_t width, int64_t height) {
+        auto t = detail::weight(name, width, height);
+        t.type = 13; // Q5_K: 176 bytes per 256 values
+        t.nb[0] = 176;
+        t.nb[1] = 176 * (width / 256);
+        t.nb[2] = t.nb[3] = t.nb[1] * height;
+        return t;
+    };
+    std::array<hipep_backend_tensor_desc, 16> graph{};
+    graph[0] = projection("shared_gate", 2048, 512);
+    graph[1] = tensor("x", 2048, rows, 1);
+    graph[2] = tensor("gate_product", 512, rows, 1, "MUL_MAT", 0, 1);
+    graph[3] = projection("shared_up", 2048, 512);
+    graph[4] = tensor("up_product", 512, rows, 1, "MUL_MAT", 3, 1);
+    graph[5] = tensor("hidden", 512, rows, 1, "GLU", 2, 4);
+    graph[5].op_params[0] = 2; // unswapped SwiGLU
+    graph[6] = projection("shared_down", 512, 2048);
+    graph[7] = tensor("shared", 2048, rows, 1, "MUL_MAT", 6, 5);
+    graph[8] = detail::weight("shared_gate_inp", 2048, 1);
+    graph[9] = tensor("gate_logit", 1, rows, 1, "MUL_MAT", 8, 1);
+    // The split ABI lacks a unary sigmoid. softmax([s, 0])[0] gives
+    // sigmoid(s) without dividing by s or reading a gate back to the CPU.
+    graph[10] = tensor("gate_pair", 2, rows, 1, "PAD", 9);
+    graph[10].op_params[1] = 1; // one zero after s, never before
+    graph[11] = detail::softmax("gate_probs", 2, rows, 10);
+    graph[12] = tensor("gate_value", 1, rows, 1, "VIEW", 11);
+    graph[12].view_src = 11;
+    for (int d = 1; d < 4; ++d) graph[12].nb[d] = graph[11].nb[d];
+    graph[13] = tensor("gated_shared", 2048, rows, 1, "MUL", 7, 12);
+    graph[14] = tensor("routed_sum", 2048, rows, 1);
+    graph[15] = tensor("ffn", 2048, rows, 1, "ADD", 14, 13);
+    graph[15].exported = 1;
+    graph[15].flags |= 2;
     return graph;
 }
 

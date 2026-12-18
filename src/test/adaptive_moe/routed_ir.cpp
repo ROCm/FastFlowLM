@@ -204,6 +204,41 @@ void packed_windows() {
 }
 
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+void shared_descriptors() {
+    for (int rows : {1, 26, 27, 32, 33, 2047}) {
+        const auto ts = lower_shared_join(rows);
+        const std::array<std::string_view, 16> ops{
+            "NONE", "NONE", "MUL_MAT", "NONE", "MUL_MAT", "GLU", "NONE", "MUL_MAT",
+            "NONE", "MUL_MAT", "PAD", "SOFT_MAX", "VIEW", "MUL", "NONE", "ADD"};
+        TEST_REQUIRE(ts.size() == ops.size());
+        for (size_t i = 0; i < ts.size(); ++i) {
+            TEST_REQUIRE(ops[i] == ts[i].op && bool(ts[i].exported) == (i == 15));
+            for (int source : ts[i].src) TEST_REQUIRE(source < static_cast<int>(i));
+            if (ts[i].role != HIPEP_BACKEND_ROLE_WEIGHT)
+                TEST_REQUIRE(ts[i].ne[1] == rows && ts[i].type == 0);
+        }
+        for (int i : {0, 3, 6}) {
+            TEST_REQUIRE(ts[i].role == HIPEP_BACKEND_ROLE_WEIGHT && ts[i].type == 13);
+            TEST_REQUIRE(ts[i].ne[0] == (i == 6 ? 512 : 2048) && ts[i].ne[1] == (i == 6 ? 2048 : 512));
+            TEST_REQUIRE(ts[i].nb[0] == 176 && ts[i].nb[1] == (i == 6 ? 352 : 1408) && ts[i].nb[3] == 720896);
+        }
+        TEST_REQUIRE(ts[2].src[0] == 0 && ts[2].src[1] == 1 && ts[4].src[0] == 3 && ts[4].src[1] == 1);
+        TEST_REQUIRE(ts[5].src[0] == 2 && ts[5].src[1] == 4 && ts[5].op_params[0] == 2 && !ts[5].op_params[1]);
+        TEST_REQUIRE(ts[7].src[0] == 6 && ts[7].src[1] == 5 && ts[7].ne[0] == 2048);
+        TEST_REQUIRE(ts[8].role == HIPEP_BACKEND_ROLE_WEIGHT && ts[8].type == 0 && ts[8].nb[3] == 8192);
+        TEST_REQUIRE(ts[9].src[0] == 8 && ts[9].src[1] == 1 && ts[9].ne[0] == 1);
+        TEST_REQUIRE(ts[10].src[0] == 9 && ts[10].ne[0] == 2);
+        for (int j = 0; j <= 8; ++j) TEST_REQUIRE(ts[10].op_params[j] == (j == 1));
+        TEST_REQUIRE(ts[11].src[0] == 10 && ts[11].op_params[0] == 0x3f800000);
+        TEST_REQUIRE(ts[12].view_src == 11 && ts[12].view_offs == 0 && ts[12].ne[0] == 1);
+        TEST_REQUIRE(ts[12].nb[1] == 8 && ts[12].nb[3] == 8ULL * rows);
+        TEST_REQUIRE(ts[13].src[0] == 7 && ts[13].src[1] == 12);
+        TEST_REQUIRE(ts[14].role == HIPEP_BACKEND_ROLE_INPUT && ts[14].ne[0] == 2048);
+        TEST_REQUIRE(ts[15].src[0] == 14 && ts[15].src[1] == 13 && ts[15].nb[3] == 8192ULL * rows);
+    }
+    for (int rows : {-1, 0, 2049}) RequireThrows<std::invalid_argument>([&] { lower_shared_join(rows); });
+}
+
 void router_descriptors() {
     for (int rows : {1, 26, 27, 32, 33, 2047}) {
         const auto ts = lower_router(rows);
@@ -328,6 +363,7 @@ int main() {
     RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
     RunTest(router_descriptors, "HIP EP C ABI: router exports ordered Top-8 IDs and normalized weights");
+    RunTest(shared_descriptors, "HIP EP C ABI: one gated Q5_K shared expert plus one routed result");
     RunTest(window_descriptors, "HIP EP C ABI: fixed token and PLE packed GET_ROWS");
     RunTest(descriptors, "HIP EP C ABI: projections, SwiGLU and ordered weighted reduction");
     RunTest(row_descriptors, "HIP EP C ABI: codebook gather and per-block scale");
