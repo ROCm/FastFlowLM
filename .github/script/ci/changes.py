@@ -114,10 +114,16 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              aiebu_static.lib, any library its engines' -L order can pick
              up, except the libraries the engines.json units build: those
              are the dev kit's output, which a swap commits), hrx-integration/ (the HRX engine builds fetch the pinned
-             package with it), or the CI that runs the dev-kit jobs
-             (including .github/workflows/devkit-*.yml and
-             .github/actions/devkit-*, except devkit-aie-image.yml and the
-             bench CI, BENCH_CI);
+             package with it), or the CI the dev-kit jobs run (DEVKIT_CI:
+             .github/workflows/devkit-*.yml, .github/actions/devkit-*, the
+             script/ci files and build-and-test.yml's dev-kit jobs, except
+             devkit-aie-image.yml and the bench CI, BENCH_CI), which gets a
+             smoke build when no dev-kit source changed (devkit_engines).
+             The code that only decides what runs or reports on it selects
+             none by itself (DECIDERS: this file, the detect-changes action
+             and the resolver of main's packages; the manifest selector, the
+             carried verdict and the CI unit tests are
+             OUTSIDE_BUILD_AND_TEST, the npu_test harness no dev-kit CI);
              documentation under
              flm-dev-kit/ counts as nothing, as for the product. Nothing in
              the product consumes flm-dev-kit/ yet, so those paths select no
@@ -155,8 +161,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              (src/xclbins/<folder>/<slot>), which devkit-xclbins
              rebuilds from its sources to compare (devkit_xclbin_plan.py);
              every area when the changed files are unknown, a changed dev-kit file
-             is in none of them, or the dev-kit CI changed. A kernel host
-             program or route viewer (XCLBIN_NO_BITSTREAM) selects none
+             is in none of them, or the dev-kit CI changed (DEVKIT_CI, a
+             smoke build when no dev-kit source changed: devkit_engines). A
+             kernel host program or route viewer (XCLBIN_NO_BITSTREAM)
+             selects none
   devkit_families
              comma-separated catalog families whose dev-kit engines the change
              rebuilds from changed source, whose libraries are staged into
@@ -173,7 +181,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              (DEVKIT_DLL_NO_BUILD) give none; an
              engines.json change gives the engines whose entry changed (a
              new engine's). The dev-kit CI gives none: it runs the dev-kit
-             builds (every area) to exercise them, but stages nothing, as
+             builds (every area, a smoke build without dev-kit source:
+             devkit_engines) to exercise them, but stages nothing, as
              no source changed (a swap of every binary for a CI change
              would be noise, and no verified swap can come with a change
              to the CI that checks it). Empty when no dev-kit engine is
@@ -191,15 +200,22 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              stages (every engine serving one of devkit_families, as
              devkit_overlay.units_to_overlay picks them) and the changed
              engines and every engine that uses them (engines.json "uses";
-             an engine serving no family is built, not staged). "all" when
+             an engine serving no family is built, not staged). "smoke"
+             when the dev-kit CI alone selected the dll area (devkit_smoke):
+             devkit_engine_shards.py builds one engine per OS and runtime,
+             the one devkit_engine_seconds.json measures fastest, which
+             runs the whole path a CI change can break (the plan, the build
+             actions and their checks, the upload) without building every
+             engine; the nightly builds them all, and every kernel
+             (devkit-engines-main, devkit-xclbins-main). "all" when
              devkit_families holds every engine's families (shared code, a
              library the engines link, the HRX pin, an unknown change) or
-             is empty while the dll area is selected (the dev-kit CI, which
-             builds everything to exercise it; files that build into no
-             engine library; an engine serving no family on its own), so a
-             partial build always comes with staging, and every engine it
-             does not build ships from src/lib; also when the engine build
-             CI itself changed (ENGINE_BUILD_CI: devkit-engines.yml, the
+             is empty while dev-kit source selected the dll area (files
+             that build into no engine library; an engine serving no
+             family on its own), so a partial build always comes with
+             staging, and every engine it does not build ships from
+             src/lib; also when the engine build CI changed beside dev-kit
+             engine source (ENGINE_BUILD_CI: devkit-engines.yml, the
              devkit-build-lib-* actions, devkit_symbol_clash.py, the shard
              planner devkit_engine_shards.py and its timings, the Windows
              dependencies: setup_windows_deps.ps1, windows-deps/). Empty
@@ -492,44 +508,75 @@ DEVKIT_ONLY = (
                 r"|^\.github/workflows/devkit-aie-image\.yml$"), set()),
 )
 
-# The CI that decides and runs the dev-kit jobs: a change to it runs every
-# dev-kit area, so it is exercised before it merges, but stages nothing into
-# the product builds (devkit_families, devkit_stage). DEVKIT_ONLY's workflow
-# is not part of it. build-and-test.yml counts only when its dev-kit view
-# changed (bat_devkit_change, below).
+# The CI the dev-kit jobs run: their workflows and actions (bar the bench's,
+# BENCH_CI, and the kernel build image's, DEVKIT_ONLY), the script/ci files
+# (a script a dev-kit job starts to run needs no entry), and build-and-test.yml
+# only when one of its dev-kit jobs changed (bat_devkit_change, below). A
+# change to it runs every dev-kit area, so it is exercised before it merges,
+# but stages nothing into the product builds (devkit_families, devkit_stage).
+# Without dev-kit source beside it that is a smoke build (devkit_smoke):
+# devkit-engines builds one engine per OS and runtime (devkit_engines
+# "smoke") and devkit-xclbins the canary kernels (devkit_xclbin_plan.py).
+# That is enough for a CI change, which can break the wiring (a plan, a
+# build action, a check, an upload, the jobs' conditions and inputs), and one
+# engine and one kernel build per job run all of it. What only a whole build
+# shows (an engine the change breaks, the shards an every-engine build is
+# split into and their assembly) shows on the nightly, which builds every
+# engine and kernel whatever changed (devkit-engines-main,
+# devkit-xclbins-main); dev-kit source keeps the builds it had
+# (devkit_engines).
+#
+# The code that only decides what a run tests, or reports on it, is no part
+# of it, so it selects no dev-kit area by itself (DECIDERS): no dev-kit job
+# runs this file (devkit_xclbin_plan.py, devkit_stage.py and devkit_overlay.py
+# import its tables and helpers, which their unit tests cover), the
+# detect-changes action that runs it, or the resolver of main's packages
+# (build-and-test.yml "Find main's packages"; not named in full here, so no
+# closure takes it in). The rest of that code is OUTSIDE_BUILD_AND_TEST (the
+# manifest selector, the carried verdict, the CI unit tests) or not CI the
+# dev-kit jobs run (the npu_test harness), and build-and-test.yml's changes
+# and summary jobs are outside its dev-kit view.
+DECIDERS = re.compile(r"^\.github/(script/ci/(changes|reuse_main)\.py$|actions/detect-changes/)")
 DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
-    r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
+    r"|actions/devkit(?!-bench)[^/]*/|script/ci/(?!(changes|reuse_main)\.py$))")
 
 # The part of DEVKIT_CI that builds and checks the engines themselves: with
-# it changed, a pull request builds every engine (devkit_engines), not only
-# the ones it stages. The Windows dependencies every Windows engine compiles
-# and links against (setup_windows_deps.ps1 and windows-deps/, which
-# devkit-build-lib-win lays out) count too, and so does the shard planner
-# (devkit_engine_shards.py and its devkit_engine_seconds.json), which splits
-# an every-engine build and reassembles it. The rest (changes.py's own
-# tables, the other dev-kit jobs) does not change how an engine builds.
+# it changed beside dev-kit engine source, a pull request builds every engine
+# (devkit_engines), not only the ones it stages; alone, it gets the smoke
+# build as the rest of DEVKIT_CI does. The Windows dependencies every
+# Windows engine compiles and links against (setup_windows_deps.ps1 and
+# windows-deps/, which devkit-build-lib-win lays out) count too, and so does
+# the shard planner (devkit_engine_shards.py and its
+# devkit_engine_seconds.json), which splits an every-engine build and
+# reassembles it. The rest (the other dev-kit jobs) does not change how an
+# engine builds.
 ENGINE_BUILD_CI = re.compile(
     r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
     r"|script/ci/(devkit_symbol_clash\.py|devkit_engine_shards\.py|devkit_engine_seconds\.json"
     r"|setup_windows_deps\.ps1)$|windows-deps/)")
 
 # build-and-test.yml is DEVKIT_CI as a file, but most of it (the product
-# builds, the NPU test jobs, the bench) is not what the dev-kit jobs run: a
-# change there would build every engine, xclbin canary and converter (about
-# 2.5 runner-hours) and exercise nothing it changed, since dev-kit CI stages
-# nothing into the product jobs. So when both sides can be read, it counts as
-# dev-kit CI only when its dev-kit view (devkit_bat_view) differs between
-# them: the lines outside jobs: (the triggers, env, concurrency, permissions)
-# and, job by job, the lines of the jobs DEVKIT_BAT_JOBS names (the dev-kit
-# jobs, changes, which decides them, and summary, which judges them), each
-# without comment or blank lines. Comparing views job by job, not aligning
-# the two files line by line, also counts a block moved into or out of a
-# dev-kit job however long it is. It fails closed (dev-kit CI) when a job key
-# is not a plain `  name:` line, or when a dev-kit job uses a YAML alias,
-# whose anchor may sit in another job.
+# builds, the NPU test jobs, the bench, changes, which decides what runs, and
+# summary, which reports on it) is not what the dev-kit jobs run: a change
+# there would build the dev kit and exercise nothing it changed, since
+# dev-kit CI stages nothing into the product jobs. So when both sides can be
+# read, it counts as dev-kit CI only when its dev-kit view (devkit_bat_view)
+# differs between them: job by job, the lines of the jobs DEVKIT_BAT_JOBS
+# names (the dev-kit jobs, bar the bench's, which BENCH_CI leaves to engine
+# and kernel source), each without comment or blank lines. Not the lines
+# outside jobs: (the triggers, env, concurrency, permissions): the dev-kit
+# jobs set their own permissions and read none of the env, and the inputs
+# they read (release, devkit-full-refresh) only a release or a dispatch
+# sets, which a pull request's build would not exercise either. Nor changes,
+# whose outputs they read: WorkflowWiring in test_changes.py checks that
+# every output a job reads is one the job it needs sets. Comparing views job
+# by job, not aligning the two files line by line, also counts a block moved
+# into or out of a dev-kit job however long it is. It fails closed (dev-kit
+# CI) when a job key is not a plain `  name:` line, or when a dev-kit job
+# uses a YAML alias, whose anchor may sit in another job.
 BUILD_AND_TEST = ".github/workflows/build-and-test.yml"
-DEVKIT_BAT_JOBS = re.compile(r"^(devkit-[A-Za-z0-9_-]+|changes|summary)$")
+DEVKIT_BAT_JOBS = re.compile(r"^devkit-(?!bench)[A-Za-z0-9_-]+$")
 WORKFLOW_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
 # A YAML alias (`- *name`, `key: *name`, `[*name]`), not a glob such as src/*.py.
 YAML_ALIAS = re.compile(r"(?:^|[\s\[{,:-])\*[A-Za-z0-9_-]+")
@@ -565,30 +612,27 @@ def workflow_job_of_lines(text: str) -> list:
 
 
 def devkit_bat_view(text: str) -> dict:
-    """build-and-test.yml as the dev-kit jobs see it: None -> the lines
-    outside jobs:, and each DEVKIT_BAT_JOBS job -> its lines, every one
-    rstripped, comment and blank lines left out. A `#` line inside a `run: |`
-    block counts as a comment too; in the dev-kit jobs and summary those are
-    all shell comments. UnknownWorkflowShape as workflow_job_of_lines, and
-    when a dev-kit job uses a YAML alias."""
+    """build-and-test.yml as the dev-kit jobs see it: each DEVKIT_BAT_JOBS
+    job -> its lines, every one rstripped, comment and blank lines left out.
+    A `#` line inside a `run: |` block counts as a comment too; in the
+    dev-kit jobs those are all shell comments. UnknownWorkflowShape as
+    workflow_job_of_lines, and when a dev-kit job uses a YAML alias."""
     view: dict = {}
     for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or job is None or not DEVKIT_BAT_JOBS.match(job):
             continue
-        if job is not None and not DEVKIT_BAT_JOBS.match(job):
-            continue
-        if job is not None and YAML_ALIAS.search(line):
+        if YAML_ALIAS.search(line):
             raise UnknownWorkflowShape(f"job {job} uses a YAML alias, whose anchor may be in another job")
         view.setdefault(job, []).append(line.rstrip())
     return view
 
 
 def bat_devkit_change(git) -> Optional[str]:
-    """Why a change to build-and-test.yml is dev-kit CI, or None when its
-    dev-kit view (devkit_bat_view) is the same on both sides. Fails closed:
-    without git or either side of the file, or with a workflow whose jobs
-    cannot be told apart, it is dev-kit CI."""
+    """Why a change to build-and-test.yml is dev-kit CI (a dev-kit job
+    changed), or None when its dev-kit view (devkit_bat_view) is the same on
+    both sides. Fails closed: without git or either side of the file, or
+    with a workflow whose jobs cannot be told apart, it is dev-kit CI."""
     base = git.show("base", BUILD_AND_TEST) if git else None
     head = git.show("head", BUILD_AND_TEST) if git else None
     if base is None or head is None:
@@ -597,9 +641,7 @@ def bat_devkit_change(git) -> Optional[str]:
         b_view, h_view = devkit_bat_view(base), devkit_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
-    if b_view.get(None) != h_view.get(None):
-        return "a line outside the jobs changed"
-    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+    for job in sorted(set(b_view) | set(h_view)):
         if b_view.get(job) != h_view.get(job):
             return f"job {job} changed"
     return None
@@ -1862,6 +1904,13 @@ class Decision:
     devkit_families: set = field(default_factory=set)
     # The engines devkit-engines builds (devkit_engines); None: every one.
     devkit_build: Optional[set] = None
+    # The changed dev-kit CI files that select the dev-kit jobs (DEVKIT_CI;
+    # build-and-test.yml when a dev-kit job changed): every dev-kit area.
+    devkit_ci: list = field(default_factory=list)
+    # They alone selected the dll area: no dev-kit engine source, library
+    # the engines link, HRX pin or unknown file did. devkit-engines then
+    # makes the smoke build (devkit_engines "smoke").
+    devkit_smoke: bool = False
     # Changed kernel build image files (DEVKIT_ONLY).
     image_only: list = field(default_factory=list)
     # The runtimes whose dev-kit engines devkit-engines builds and
@@ -1995,6 +2044,8 @@ class Decision:
         self.source_areas = set()
         self.devkit_families = set()
         self.devkit_build = None
+        self.devkit_ci = list(since.devkit_ci)
+        self.devkit_smoke = since.devkit_smoke
         self.bench_source = None
         self.bench_selection = None
         self.xclbin_compare_only = since.xclbin_compare_only
@@ -2024,6 +2075,8 @@ class Decision:
         self.source_areas = set()
         self.devkit_families = set()
         self.devkit_build = None
+        self.devkit_ci = []
+        self.devkit_smoke = False
         self.bench_source = None
         self.bench_selection = None
         self.xclbin_compare_only = False
@@ -2121,6 +2174,8 @@ class Decision:
         """devkit_engines (see the docstring)."""
         if "dll" not in self.devkit_areas:
             return ""
+        if self.devkit_smoke:
+            return "smoke"
         if self.devkit_build is None or not self.devkit_families:
             return "all"
         return ",".join(sorted(self.devkit_build))
@@ -2181,6 +2236,8 @@ class Decision:
         if self.swap_verified:
             return "verified dev-kit swap commit: builds and NPU tests skipped; devkit-static runs"
         devkit = f"; dev kit: {self.devkit_value().replace(',', ', ')}" if self.devkit_areas else ""
+        if self.devkit_smoke and "dll" in self.devkit_areas:
+            devkit += " (smoke build for the dev-kit CI)"
         if self.devkit_families:
             devkit += f" (engine families: {len(self.devkit_families)})"
         if self.xclbin_compare_only:
@@ -3269,29 +3326,41 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         return d
     d.reasons.append(f"{len(code)} of {len(files)} changed file(s) are product code, e.g. {code[0]}")
 
-    # Product files the dev kit builds from, and the CI that runs it, also
-    # select dev-kit areas; their product rules below are unchanged.
+    # Product files the dev kit builds from, and the CI the dev-kit jobs run,
+    # also select dev-kit areas; their product rules below are unchanged. The
+    # code that only decides what runs selects none (DECIDERS).
+    chosen = set(d.devkit_areas)  # the areas something but the dev-kit CI selects
     for path in code:
         if DEVKIT_CI.match(path) and not (BUILD_ONLY.match(path) or GPU_ONLY.match(path)):
             if path == BUILD_AND_TEST and not bat_devkit_change(git):
                 jobs = bat_jobs_changed(git)
-                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed"
-                                 f"{' (' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
-                                 ", or only comments: no dev-kit area for it")
+                d.reasons.append(f"{path}: no dev-kit job changed"
+                                 f"{' (only ' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
+                                 ": no dev-kit area for it")
                 continue
+            d.devkit_ci.append(path)
             new = ALL_DEVKIT_AREAS - d.devkit_areas
             d.devkit_areas |= ALL_DEVKIT_AREAS
             if new:
-                d.reasons.append(f"{path}: CI that runs the dev-kit jobs -> every dev-kit area "
-                                 "(built to exercise it; nothing staged for it)")
+                d.reasons.append(f"{path}: CI the dev-kit jobs run -> every dev-kit area, built to exercise "
+                                 "it (nothing staged for it)")
+            continue
+        if DECIDERS.match(path):
+            d.reasons.append(f"{path}: decides what runs, and no dev-kit job runs it (DECIDERS): no dev-kit "
+                             "area for it")
             continue
         areas = devkit_from_product(path, engine_libs)
         if areas:
             new = areas - d.devkit_areas
             d.devkit_areas |= areas
             d.source_areas |= areas
+            chosen |= areas
             if new:
                 d.reasons.append(f"{path}: linked by the dev kit -> {', '.join(sorted(new))}")
+    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen
+    if d.devkit_smoke:
+        d.reasons.append("only the dev-kit CI selected the dll area: a smoke build (devkit_engines smoke: one "
+                         "engine per OS and runtime; the nightly builds every one)")
     shipped = [f for f in code if SHIPPED_KERNEL.match(f)]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")

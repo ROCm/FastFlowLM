@@ -634,22 +634,34 @@ class Rules(unittest.TestCase):
     def test_multi_file_cases(self):
         # The rules that look at the other files of a change (no fixture
         # pull request has them): the HRX pin beside the dev-kit CI or an
-        # XRT library, and the engine build CI beside an engine.
+        # XRT library, the engine build CI beside an engine, and the dev-kit
+        # CI's smoke build beside dev-kit source or alone.
         engine = "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
         for files in (["hrx-integration/fetch-hrx-release.sh"],
                       ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"],
+                      ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"],
                       ["hrx-integration/fetch-hrx-release.sh", "src/lib/xrt/libxrt_coreutil.so"],
                       ["hrx-integration/fetch-hrx-release.sh", engine],
                       [".github/workflows/devkit-engines.yml", engine],
                       [".github/actions/devkit-build-lib-win/action.yml", engine],
+                      [".github/workflows/devkit-engines.yml"],
+                      [".github/workflows/devkit-engines.yml", ".github/script/ci/changes.py"],
+                      [".github/workflows/devkit-xclbins.yml", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"],
+                      [".github/workflows/devkit-xclbins.yml", "src/lib/xrt/libxrt_coreutil.so"],
+                      [".github/script/ci/changes.py", ".github/actions/detect-changes/action.yml"],
                       ["src/lib/xrt/libaiebu.a", "docs/a.md"]):
             with self.subTest(files=files):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
         self.assertEqual(ours["devkit_runtimes"], "hrx")
+        # The code that decides what runs is no dev-kit CI; the CI the dev-kit jobs run is.
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
+        self.assertEqual(ours["devkit_runtimes"], "hrx")
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+        self.assertEqual(both([".github/workflows/devkit-engines.yml"])[1]["devkit_engines"], "smoke")
+        self.assertEqual(both([".github/script/ci/changes.py"])[1]["devkit"], "false")
 
     def test_hipep_smoke(self):
         # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the

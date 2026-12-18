@@ -79,7 +79,13 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # anything is staged); a pull request whose dev-kit builds stage nothing
 # (a dev-kit CI change, the engines' tests, a change after its swap
 # commit) builds them as devkit-engines-check and devkit-xclbins-check,
-# which only summary waits for. Product-only pull requests, pushes, the
+# which only summary waits for. A change to the CI the dev-kit jobs run,
+# with no dev-kit source beside it, gets a smoke build there: one engine per
+# OS and runtime (changes.py devkit_engines "smoke") and the canary kernels,
+# which take every step a CI change can break; the nightly builds every
+# engine and kernel. The code that only decides what runs or reports on it
+# (changes.py, reuse_main.py, detect-changes, the changes and summary jobs
+# here) runs no dev-kit build. Product-only pull requests, pushes, the
 # nightly and releases stage nothing and wait for nothing. When the change
 # is dev-kit engine or kernel source
 # (changes.py devkit_bench), devkit-bench then runs the perf and accuracy
@@ -966,7 +972,8 @@ jobs:
   # refresh; devkit-stage, and so the product builds, wait for it.
   # devkit-engines-check: on a pull request that selects the dll area and
   # stages no engine (devkit-families empty, or nothing staged at all): the
-  # dev-kit CI, built to exercise it; FLM_DLL's tests/ and common/; an
+  # dev-kit CI, a smoke build to exercise it (devkit-engines "smoke": one
+  # engine per OS and runtime); FLM_DLL's tests/ and common/; an
   # engine serving no catalog family; a change after its swap commit; any
   # of those beside kernel source, whose kernels stage alone. Shared engine
   # code is not one: it gives every engine's families, which stage. The
@@ -1004,8 +1011,8 @@ jobs:
       runtimes: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'xrt,hrx' || needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}
       # A pull request builds the engines devkit-stage stages (those serving
       # devkit-families) and every engine that uses a changed one, after the
-      # shared priority units; "all" for shared code, the dev-kit CI alone
-      # or the engine build CI (changes.py devkit_engines). An engine not
+      # shared priority units; "all" for shared code or the engine build CI
+      # beside engine source (changes.py devkit_engines). An engine not
       # built is not staged, so the package ships it from src/lib as main
       # does.
       engines: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'all' || needs.changes.outputs.devkit-engines || 'all' }}

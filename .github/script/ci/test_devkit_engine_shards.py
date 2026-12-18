@@ -154,13 +154,61 @@ class Planner(unittest.TestCase):
         self.assertEqual(des.max_shards_of("1"), 1)
         self.assertTrue(1 <= des.ENGINE_SHARDS <= des.MAX_SHARDS_LIMIT)
 
-    def test_knob_change_builds_every_engine(self):
-        # The knob lives in the planner, an ENGINE_BUILD_CI path: a pull
-        # request changing it builds every engine in shards (budgets.yml,
-        # outside Build and Test, would run nothing).
+    def test_knob_change_runs_the_devkit_builds(self):
+        # The knob lives in the planner, CI the dev-kit jobs run (budgets.yml,
+        # outside Build and Test, would run nothing): alone it gets the smoke
+        # build, beside engine source every engine (ENGINE_BUILD_CI), and the
+        # split it makes is tested here and run by the nightly.
         import changes
-        self.assertTrue(changes.ENGINE_BUILD_CI.match(".github/script/ci/devkit_engine_shards.py"))
+        path = ".github/script/ci/devkit_engine_shards.py"
+        self.assertTrue(changes.DEVKIT_CI.match(path) and changes.ENGINE_BUILD_CI.match(path))
+        self.assertEqual(changes.decide([path]).outputs()["devkit_engines"], "smoke")
         self.assertNotIn("engine_shards", (REPO / ".github/ci/budgets.yml").read_text(encoding="utf-8"))
+
+    def test_smoke_builds_one_engine_per_build(self):
+        seconds = des.load_seconds()
+        shared = des.shared_units(REPO)
+        self.assertIn("vision_common", shared)
+        result = des.plan("smoke", "xrt,hrx", 6, seconds=seconds)
+        for key, p in result["keys"].items():
+            with self.subTest(key=key):
+                secs = des.unit_seconds(seconds, key)
+                engines = [e for e in des.engines_for("all", REPO, key.split("-")[0]) if e not in shared]
+                fastest = min(secs.get(e, secs[None]) for e in engines)
+                self.assertEqual(len(p["shards"]), 1)
+                (name,) = p["shards"][0]
+                self.assertEqual(p["engines"], name)
+                self.assertNotIn(name, shared)
+                self.assertNotIn(name, des.PRIORITY)
+                self.assertEqual(secs.get(name, secs[None]), fastest)
+                # A few minutes a build, against 14-24 of engines for all.
+                self.assertLess(p["estimate"]["single"], 5 * 60)
+        out = des.outputs(result, "smoke")
+        self.assertEqual(out["assemble-needed"], "false")
+        # The single jobs get the engine the plan picked: build.sh and build.ps1 know no "smoke".
+        jobs = json.loads(out["lin-xrt"])["include"] + json.loads(out["lin-hrx"])["include"] \
+            + json.loads(out["win"])["include"]
+        self.assertEqual([(j["shard"], j["engines"]) for j in jobs],
+                         [("", result["keys"][j["name"]]["engines"]) for j in jobs])
+        self.assertFalse(any(j["engines"] == "smoke" for j in jobs))
+
+    def test_smoke_follows_the_timings(self):
+        # Picked from the measured seconds, not by name: the fastest engine
+        # of the build (ties by name), an unmeasured one as the median.
+        seconds = json.loads(json.dumps(des.load_seconds()))
+        units = seconds["win-xrt"]["units"]
+        slowest = max((n for n in units if n not in des.PRIORITY and n not in des.shared_units(REPO)),
+                      key=lambda n: units[n])
+        units[slowest] = 1
+        self.assertEqual(des.plan("smoke", "xrt", 6, seconds=seconds)["keys"]["win-xrt"]["engines"], slowest)
+        # A shared unit is never the smoke engine, however fast.
+        units["vision_common"] = 0
+        self.assertEqual(des.plan("smoke", "xrt", 6, seconds=seconds)["keys"]["win-xrt"]["engines"], slowest)
+        self.assertEqual(des.smoke_engine(["b", "a", "c"], {"b": 1.0, "a": 1.0, None: 0.5}), "c")
+        self.assertEqual(des.smoke_engine(["b", "a"], {"b": 1.0, "a": 1.0, None: 9.0}), "a")
+        # One runtime: the other's skipped job keeps the input.
+        out = des.outputs(des.plan("smoke", "hrx", 6), "smoke")
+        self.assertEqual(json.loads(out["lin-xrt"])["include"][0]["engines"], "smoke")
 
     def test_seconds_file(self):
         seconds = des.load_seconds()

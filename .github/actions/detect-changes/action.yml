@@ -101,10 +101,11 @@ outputs:
     description: >
       "true" when a dev-kit job is needed, for the dev-kit jobs: code under
       flm-dev-kit/ changed, a src/lib/xrt file it links changed (libaiebu.a,
-      aiebu_static.lib, any library on its engines' -L path), the CI that
-      runs the dev-kit jobs changed, or the changed files are unknown.
-      flm-dev-kit/ paths never select product suites: a change only there
-      gives run "false" (see devkit-stage for the packages it may build).
+      aiebu_static.lib, any library on its engines' -L path), the CI the
+      dev-kit jobs run changed (not the code that only decides what runs:
+      changes.py, reuse_main.py, this action), or the changed files are
+      unknown. flm-dev-kit/ paths never select product suites: a change only
+      there gives run "false" (see devkit-stage for the packages it may build).
     value: ${{ steps.changes.outputs.devkit }}
   devkit-catalog:
     description: >
@@ -143,11 +144,14 @@ outputs:
       The engines devkit-engines builds after the shared priority units
       (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
       dll area is selected: the engines devkit-stage stages (those serving
-      devkit-families) and the changed engines' users. "all" when every
-      engine's families are touched, or when none are (the dev-kit CI, files
-      that build no engine library), so a partial build always comes with
-      staging, and when the engine build CI itself changed. Empty when the
-      dll area is not selected.
+      devkit-families) and the changed engines' users. "smoke" when only the
+      CI the dev-kit jobs run selects the area: one engine per OS and runtime
+      (devkit_engine_shards.py smoke_engine); the nightly builds every one.
+      "all" when every engine's families are touched, or when none are
+      while dev-kit source selects the area (files that build no engine
+      library), so a partial build always comes with staging, and when the
+      engine build CI changed beside engine source. Empty when the dll area
+      is not selected.
     value: ${{ steps.changes.outputs.devkit_engines }}
   devkit-stage:
     description: >

@@ -727,21 +727,26 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         return d
     d.reasons.append(f"{len(code)} of {len(files)} changed file(s) are product code, e.g. {code[0]}")
 
+    chosen = set(d.devkit_areas)  # changes.py: the areas something but the dev-kit CI selects
     for path in code:
         m = matches[path]
         if "devkit-ci" in m.tags and not (m.get("build_only") or m.get("gpu")):
             # changes.py's line rule for build-and-test.yml (bat_devkit_change).
             if path == changes.BUILD_AND_TEST and not changes.bat_devkit_change(git):
-                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed: no dev-kit area for it")
+                d.reasons.append(f"{path}: no dev-kit job changed: no dev-kit area for it")
                 continue
+            d.devkit_ci.append(path)
             new = set(DEVKIT_AREAS) - d.devkit_areas
             d.devkit_areas |= set(DEVKIT_AREAS)
             if new:
-                d.reasons.append(f"{path}: CI that runs the dev-kit jobs -> every dev-kit area")
+                d.reasons.append(f"{path}: CI the dev-kit jobs run -> every dev-kit area")
             continue
         if m.link_areas:
             d.devkit_areas |= m.link_areas
             d.source_areas |= m.link_areas
+            chosen |= m.link_areas
+    # changes.py devkit_smoke: the dev-kit CI alone selected the dll area.
+    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen
     shipped = [f for f in code if "shipped-kernel" in matches[f].tags]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")

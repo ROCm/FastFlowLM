@@ -50,7 +50,11 @@ name: Dev-kit engines
 # engines narrows a pull request's build to the engines devkit-stage stages
 # and the users of the changed ones (changes.py devkit_engines; the shared
 # priority units always build): devkit-libs-* then hold only those, and
-# the Linux singleton check reads the other engines from src/lib.
+# the Linux singleton check reads the other engines from src/lib. "smoke",
+# for a change to the dev-kit CI alone, builds one engine per build, the
+# one devkit_engine_seconds.json measures fastest (devkit_engine_shards.py
+# smoke_engine), through every step a single job takes; the nightly builds
+# every engine, in shards.
 #
 # No compiler cache: 21 of the 36 FLM_DLL Makefiles compile and link in one
 # g++ call, which ccache cannot cache (the other 15, such as gemma4e*,
@@ -63,7 +67,8 @@ on:
       engines:
         description: >
           Engines to build after the priority units (flm-dev-kit/FLM_DLL/detail
-          directory names, comma-separated), or "all".
+          directory names, comma-separated), "all", or "smoke" (one engine per
+          build, picked by devkit_engine_shards.py).
         type: string
         default: all
       runtimes:
@@ -73,7 +78,7 @@ on:
   workflow_dispatch:
     inputs:
       engines:
-        description: Engines to build after the priority units (comma-separated detail/ names), or "all"
+        description: Engines to build after the priority units (comma-separated detail/ names), "all" or "smoke"
         type: string
         default: all
 
