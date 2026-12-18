@@ -42,22 +42,27 @@ read it, so whether it failed is not known yet. A run that passes the
 first three checks but whose summary job failed in its latest attempt
 (FAILED: a failure or a time-out) ends the search too: no older run's
 verdict is carried past a failure, which may be the one run that tested
-the pull request with main's latest change. A run whose
-summary was cancelled, skipped, not finished or not listed tells nothing
-of what it tested and is passed over, as is one that passed without an NPU
-test. So is a run cancelled before any of its jobs failed: a newer push
-cancels a pull request's run (or a person does), GitHub concludes the run
+the pull request with main's latest change. A run whose summary was
+cancelled, skipped, not finished or not listed tells nothing of what it
+tested and is passed over, as is one that passed without an NPU test. So
+is a run cancelled before any of its jobs failed: a newer push cancels a
+pull request's run (or a person does), GitHub concludes the run
 cancelled, and its summary job, which runs whatever happens, fails on the
 jobs the cancel stopped (cancelled_untested). A cancelled run in which a
-job had already failed ends the search; a failed bench job does not count,
-as summary only warns about it, nor does the carry-verdict job, which
-fails no run. A cancelled run whose NPU test job had failed a case ends
-it too, although that job concludes cancelled: the npu_test harness fails
-its job only once every suite has run. So the logs of the NPU test jobs
-the cancel stopped are read (stopped_tests: those a runner had taken; one
-stopped while it waited ran nothing and has no log): a FAIL line in one
-(FAIL_LINE; a known failure prints as a WARN), or a log that cannot be
-read, ends the search (failed_before_cancel).
+job had already failed ends the search; a failed bench job does not
+count, as summary only warns about it, nor does the carry-verdict job,
+which fails no run. A cancelled run whose NPU test job had failed a case
+ends it too, although that job concludes cancelled: the npu_test harness
+fails its job only once every suite has run. So the logs of the NPU test
+jobs the cancel stopped are read (stopped_tests: those a runner had
+taken; one stopped while it waited ran nothing and has no log): a FAIL
+line in one (FAIL_LINE; a known failure prints as a WARN), or a log that
+cannot be read, ends the search (failed_before_cancel). A FAIL the
+harness had not printed when the cancel came is not seen: the api suite
+prints each case only once the next one's result comes (suites/api.py
+RunAllParser gathers a FAIL's lines until then), so a log may lack the
+api case before the one the cancel stopped, and a run whose only failure
+was that case is passed over.
 MAX_CANDIDATES runs at most have their jobs read, and MAX_LOGS job logs
 are. No anchor: no carry.
 
@@ -363,7 +368,9 @@ def failed_before_cancel(api, stopped: list) -> str:
     all the same, read from the logs of its NPU test jobs the cancel stopped
     (stopped_tests): one had failed a case, which its job concludes
     cancelled, as the npu_test harness fails its job only once every suite
-    has run; or a log cannot be read, so one may have. "" when neither."""
+    has run; or a log cannot be read, so one may have. "" when neither. A
+    case the harness had not printed yet is not seen (the api suite prints
+    one when the next one's result comes: see the docstring)."""
     for job in stopped:
         name = f"{job.get('name')} (job {job.get('id')})"
         try:
