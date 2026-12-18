@@ -209,10 +209,18 @@ struct PhaseAccum {
     double prefill_busy_ms = 0.0, decode_busy_ms = 0.0, other_busy_ms = 0.0;
     bool device_running = false;
     std::chrono::steady_clock::time_point segment_start{};
+    // Monotonic running total of device-busy wall (sum of all closed segments,
+    // all phases), APPENDED at the very end so the struct prefix is unchanged.
+    // Lets an engine snapshot device-busy at two host-code points and attribute
+    // the device-busy that overlapped the interval between them (per-stage
+    // npu_idle = scope_wall - busy_now_delta). Reusable by any engine for
+    // fine-grained host<->device idle attribution; see busy_now() below.
+    double total_busy_ms = 0.0;
     void reset() {
         prefill_ms = decode_ms = other_ms = 0.0;
         prefill_n = decode_n = other_n = 0;
         prefill_busy_ms = decode_busy_ms = other_busy_ms = 0.0;
+        total_busy_ms = 0.0;
         device_running = false;
     }
     void note(double ms) {
@@ -237,7 +245,21 @@ struct PhaseAccum {
         if (phase == HRX_PHASE_PREFILL) prefill_busy_ms += ms;
         else if (phase == HRX_PHASE_DECODE) decode_busy_ms += ms;
         else other_busy_ms += ms;
+        total_busy_ms += ms;
         device_running = false;
+    }
+    // Device-busy wall accumulated so far, INCLUDING the elapsed portion of the
+    // segment currently in flight. Snapshot it before and after a host region to
+    // get the device-busy that overlapped that region; the host's reclaimable
+    // npu_idle for the region is region_wall - (busy_now_after - busy_now_before).
+    // Thread-safe (shares busy_accum_mu with the segment state).
+    double busy_now() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        double ms = total_busy_ms;
+        if (device_running)
+            ms += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - segment_start).count();
+        return ms;
     }
     // Called from set_phase at each prefill/decode/other boundary: drop any
     // still-open device-busy segment. A segment cannot legitimately span a phase

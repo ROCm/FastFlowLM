@@ -29,12 +29,6 @@ const bool batch_check = std::getenv("FLINT_BATCH_CHECK") != nullptr;
 const int mm_npu_min = std::getenv("FLINT_MM_NPU_MIN") ? std::atoi(std::getenv("FLINT_MM_NPU_MIN")) : 0;
 using host_clock = std::chrono::steady_clock;
 
-/// \brief adds the time since `t` to `acc` and moves `t` on
-void lap(double& acc, host_clock::time_point& t) {
-    const host_clock::time_point now = host_clock::now();
-    acc += std::chrono::duration<double, std::micro>(now - t).count();
-    t = now;
-}
 
 /// \brief bytes of a Q4_K matrix of `rows` x `cols`
 size_t q4k_bytes(size_t rows, size_t cols) { return rows / Q4K_ROWS * (cols / Q4K_COLS) * Q4K_BLOCK; }
@@ -46,6 +40,20 @@ constexpr int SHARED_HALVES = 2;
 /// down output) 3, the up_gate output (host GLU only) 2, the GLU output 2
 enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
 }  // namespace
+
+// Close a stage: host wall since `t` -> stage_us[s], and the device-busy that
+// overlapped it (delta of the shared npu_busy accumulator) -> stage_busy_us[s].
+// Device-busy is sampled only under FLINT_TIME_HOST (busy_now() takes a lock).
+void flint_prefill_context::lap(int s, host_clock::time_point& t) {
+    const host_clock::time_point now = host_clock::now();
+    stage_us[s] += std::chrono::duration<double, std::micro>(now - t).count();
+    t = now;
+    if (time_host) {
+        const double b = hrx::ph_accum().busy_now();   // ms
+        stage_busy_us[s] += (b - bt_) * 1000.0;
+        bt_ = b;
+    }
+}
 
 // =============================================================================
 // weight views
@@ -179,6 +187,8 @@ void flint_prefill_context::prewarm(int L) {
 void flint_prefill_context::forward(bf16* x, int L, int pos0, std::vector<flint_layer_buffers>& layers, uint32_t MAX_L) {
     _reserve(L);
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
+    std::fill(std::begin(stage_busy_us), std::end(stage_busy_us), 0.0);
+    if (time_host) bt_ = hrx::ph_accum().busy_now();   // baseline the per-stage busy sampler
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
         overlay->sync_us = overlay->copy_us = overlay->mm_us = overlay->attn_us = 0.0;
@@ -212,9 +222,21 @@ void flint_prefill_context::forward(bf16* x, int L, int pos0, std::vector<flint_
                   << ", dequant_mm on " << (mm_on_npu ? "NPU" : "host")
                   << ", experts on " << (experts_on_npu ? "NPU" : "host")
                   << " (chunk " << L << (L >= mm_npu_min ? " >= " : " < ") << mm_npu_min << ")" << std::endl;
+        // Per stage: host wall, the device-busy that overlapped it, and the
+        // reclaimable npu_idle (wall - busy). Ranking stages by idle_ms shows where
+        // the host runs while the NPU sits idle -- the real target for async/overlap.
+        double sum_wall = 0.0, sum_busy = 0.0;
         for (int s = 0; s < S_COUNT; s++) {
-            std::cout << "    " << names[s] << ": " << stage_us[s] / 1000.0 << " ms" << std::endl;
+            const double w = stage_us[s] / 1000.0, b = stage_busy_us[s] / 1000.0;
+            const double idle = w - b;
+            sum_wall += w; sum_busy += b;
+            std::cout << "    " << names[s] << ": " << w << " ms  (npu_busy " << b
+                      << " ms, npu_idle " << idle << " ms, "
+                      << (w > 0.01 ? 100.0 * idle / w : 0.0) << "% idle)" << std::endl;
         }
+        std::cout << "  [flint idle] prefill stages wall " << sum_wall << " ms, npu_busy " << sum_busy
+                  << " ms, npu_idle " << (sum_wall - sum_busy) << " ms ("
+                  << (sum_wall > 0.01 ? 100.0 * (sum_wall - sum_busy) / sum_wall : 0.0) << "% idle)" << std::endl;
         if (overlay) {
             std::cout << "    (of the experts: writing batched runs " << overlay->seq_us / 1000.0 << " ms, their ELF "
                       << overlay->elf_us / 1000.0 << " ms, the runs " << overlay->run_us / 1000.0 << " ms)" << std::endl;
@@ -295,10 +317,10 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
 
     const bf16* in_norm = reinterpret_cast<const bf16*>((const u8*)buf.rms->data() + W.input_layer_norm.offset);
     rms_norm(xn.data(), x, in_norm, L, D, desc.rms_norm_eps);
-    lap(stage_us[S_NORM], t);
+    lap(S_NORM, t);
 
     _mm(kvq_out.data(), kvq(layer, *buf.proj), xn.data(), L, buf);
-    lap(stage_us[S_MM_ATTN], t);
+    lap(S_MM_ATTN, t);
 
     kv_cache_view kv;
     kv.base = buf.kv_cache->data();
@@ -307,7 +329,7 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     kv.heads_per_col = desc.num_kv_heads / flint_desc::ATTN_COLS;
     // rows before pos0 may have come from the NPU: see them before writing ours
     if (pos0 > 0) buf.kv_cache->sync_from_device();
-    lap(stage_us[S_SYNC], t);
+    lap(S_SYNC, t);
     // the q / k norm weights sit behind the cos / sin table (flint_model_def.cpp)
     const bf16* rr = buf.rope_rms->data();
     rope_store_kv(kvq_out.data(), L, desc, rope, kv, pos0, rr + desc.RoPE_DIM, rr + desc.RoPE_DIM + desc.DH,
@@ -315,9 +337,9 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     // Nothing to clean up past our rows: the engine keeps everything at or past the
     // context length zero (flint_npu::Impl::set_context_length), so the round the
     // attention reads beyond this chunk is already zeros.
-    lap(stage_us[S_ROPE_KV], t);
+    lap(S_ROPE_KV, t);
     buf.kv_cache->sync_to_device();    // the decode overlay reads them next
-    lap(stage_us[S_SYNC], t);
+    lap(S_SYNC, t);
 
     // q is the last part of each k|v|q row
     const int stride = kvq_stride(desc);
@@ -329,12 +351,12 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
         attention(attn_out.data(), q, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads, buf.sinks->data(),
                   sliding ? (int)desc.sliding_window : 0);
     }
-    lap(stage_us[S_ATTN], t);
+    lap(S_ATTN, t);
 
     _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L, buf);
-    lap(stage_us[S_MM_ATTN], t);
+    lap(S_MM_ATTN, t);
     add_rows(x, proj_out.data(), (size_t)L * D);
-    lap(stage_us[S_GLU_ADD], t);
+    lap(S_GLU_ADD, t);
 }
 
 void flint_prefill_context::_mlp(int layer, bf16* x, int L, flint_layer_buffers& buf) {
@@ -343,13 +365,13 @@ void flint_prefill_context::_mlp(int layer, bf16* x, int L, flint_layer_buffers&
     host_clock::time_point t = host_clock::now();
     const u8* rms = (const u8*)buf.rms->data();
     rms_norm(xn.data(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
-    lap(stage_us[S_NORM], t);
+    lap(S_NORM, t);
     _mm_glu(hid.data(), dense_up_gate(layer, *buf.proj), xn.data(), L, flint_desc::DENSE_ROWS_PER_ROUND, buf);
-    lap(stage_us[S_MM_MLP], t);
+    lap(S_MM_MLP, t);
     _mm(proj_out.data(), dense_down(layer, *buf.proj), hid.data(), L, buf);
-    lap(stage_us[S_MM_MLP], t);
+    lap(S_MM_MLP, t);
     add_rows(x, proj_out.data(), (size_t)L * D);
-    lap(stage_us[S_GLU_ADD], t);
+    lap(S_GLU_ADD, t);
 }
 
 void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers& buf) {
@@ -358,19 +380,19 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
     host_clock::time_point t = host_clock::now();
     const u8* rms = (const u8*)buf.rms->data();
     rms_norm(xn.data(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
-    lap(stage_us[S_NORM], t);
+    lap(S_NORM, t);
 
     // router on the host: fp32 logits, sigmoid, top 6
     router_logits(logits.data(), xn.data(), reinterpret_cast<const bf16*>(rms + Wd.ffn_gate_inp.offset),
                   L, D, desc.num_experts);
     const std::vector<expert_task> tasks = route(logits.data(), L, desc.num_experts, desc.top_k, desc.router_scaling);
-    lap(stage_us[S_ROUTER], t);
+    lap(S_ROUTER, t);
 
     if (experts_on_npu && !mm_check) {
         _moe_batched(layer, L, tasks, buf);   // times its own stages
         t = host_clock::now();
         add_rows_f32(x, moe_sum.data(), (size_t)L * D);
-        lap(stage_us[S_GLU_ADD], t);
+        lap(S_GLU_ADD, t);
         return;
     }
 
@@ -385,11 +407,11 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
         he.resize((size_t)n * W);
         ye.resize((size_t)n * D);
         _mm(fused.data(), ug, xin, n, buf);
-        lap(stage_us[S_MM_EXPERT], t);
+        lap(S_MM_EXPERT, t);
         silu_glu(he.data(), fused.data(), n, W, piece);
-        lap(stage_us[S_GLU_ADD], t);
+        lap(S_GLU_ADD, t);
         _mm(ye.data(), dn, he.data(), n, buf);
-        lap(stage_us[S_MM_EXPERT], t);
+        lap(S_MM_EXPERT, t);
         // a token appears once per expert, so rows never collide inside one task
         prefill_pool().run(n, [&](int64_t i0, int64_t i1, int) {
             for (int64_t i = i0; i < i1; i++) {
@@ -400,7 +422,7 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
                 for (int d = 0; d < D; d++) acc[d] += w * (float)y[d];
             }
         });
-        lap(stage_us[S_GLU_ADD], t);
+        lap(S_GLU_ADD, t);
     };
     for (int h = 0; h < SHARED_HALVES; h++) {
         expert(shared_up_gate(layer, h, *buf.proj), shared_down(layer, h, *buf.proj), flint_desc::SHARED_ROWS_PER_ROUND,
@@ -412,12 +434,12 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
         for (int i = 0; i < n; i++) {
             memcpy(xe.data() + (size_t)i * D, xn.data() + (size_t)task.tokens[i] * D, D * sizeof(bf16));
         }
-        lap(stage_us[S_GLU_ADD], t);
+        lap(S_GLU_ADD, t);
         expert(expert_up_gate(layer, task.expert, *buf.proj), expert_down(layer, task.expert, *buf.proj),
                flint_desc::EXPERT_ROWS_PER_ROUND, xe.data(), n, &task);
     }
     add_rows_f32(x, moe_sum.data(), (size_t)L * D);
-    lap(stage_us[S_GLU_ADD], t);
+    lap(S_GLU_ADD, t);
 }
 
 void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<expert_task>& tasks,
@@ -463,7 +485,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
         for (int i = 0; i < (int)task.tokens.size(); i++) entry[at[task.tokens[i]]++] = {j, i};
     }
     std::copy(first.begin(), first.end() - 1, at.begin());   // now each token's next entry
-    lap(stage_us[S_GATHER], t);
+    lap(S_GATHER, t);
 
     // Jobs go in about batch_groups groups of equal rows, consecutive in job order
     // (so every token still adds its matrices in the same order), pipelined: while
@@ -565,7 +587,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     const unsigned down_sync = host_glu ? overlay_t::SYNC_X : overlay_t::SYNC_NONE;
     auto wait_npu = [&] {
         npu.get();
-        lap(stage_us[S_MM_EXPERT], t);
+        lap(S_MM_EXPERT, t);
     };
 
     // gather: each real row is its token's normed input. Streaming stores: the host
@@ -587,7 +609,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
             _mm_sfence();
         });
         xs[g]->sync_to_device((size_t)gr.rows * D);
-        lap(stage_us[S_GATHER], t);
+        lap(S_GATHER, t);
     };
     // host GLU per row (FLINT_HOST_GLU); a shared half's up|gate pieces are wider
     // than a routed one's
@@ -603,7 +625,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                 silu_glu_row(hd + row * W, fd + row * 2 * W, W, glu_piece(job));
             }
         });
-        lap(stage_us[S_GLU_ADD], t);
+        lap(S_GLU_ADD, t);
     };
     // scatter: the shared halves in this group (weight 1, every token), then the
     // token's routed rows of this group, weighted, in task order
@@ -629,7 +651,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                 }
             }
         });
-        lap(stage_us[S_SCATTER], t);
+        lap(S_SCATTER, t);
     };
     // FLINT_BATCH_CHECK=1: a finished run against the host (dequant_mm, silu_glu) on
     // the same inputs, cosine per group; U(g) while xs[g] is still its input, D(g)

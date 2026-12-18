@@ -133,4 +133,13 @@ private:
     enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_SYNC,
                    S_GATHER, S_SCATTER, S_COUNT };
     double stage_us[S_COUNT] = {};
+    // Per-stage device-busy wall (us) that OVERLAPPED each stage, sampled from the
+    // shared npu_busy accumulator (hrx::ph_accum().busy_now()) at each lap. The
+    // stage's reclaimable npu_idle is stage_us[s] - stage_busy_us[s]. Only sampled
+    // under FLINT_TIME_HOST (busy_now() takes a lock); `bt_` is the last sample.
+    double stage_busy_us[S_COUNT] = {};
+    double bt_ = 0.0;
+    /// \brief close the current stage: add host wall since `t` to stage_us[s] and the
+    ///        device-busy that overlapped it to stage_busy_us[s]; advance `t`.
+    void lap(int s, std::chrono::steady_clock::time_point& t);
 };
