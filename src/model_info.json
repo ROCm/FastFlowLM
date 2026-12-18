@@ -6506,5 +6506,213 @@
             "size": 12535,
             "path": "tokenizer_config.json"
         }
+    ],
+    "qwen3-tts:1.7b-customvoice": [
+        {
+            "type": "file",
+            "oid": "1a50845d3218e83490fe87ce10b03faa4f0db3f3",
+            "size": 5198,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "1872b16d4535564abf2db5d6debe6cddd82b7f2e",
+            "size": 245,
+            "path": "generation_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0",
+            "size": 1671839,
+            "path": "merges.txt"
+        },
+        {
+            "type": "file",
+            "oid": "614c07a4f70646db15c3dd7cf0476c90b794df2e",
+            "size": 1390653128,
+            "lfs": {
+                "oid": "1f656ef73f795e6a75085d91161a395de8378a1e8a55f54a2c295365b1f8ad66",
+                "size": 1390653128,
+                "pointerSize": 135
+            },
+            "xetHash": "1545775f56d04d2dd79d5a97909523f296fc6a25f0643a9d691562d8c02fe347",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "713e24e2c3d480ffe60a844511110f9b1ba5d998",
+            "size": 623918552,
+            "lfs": {
+                "oid": "d8d7f7d5a610505e416800b196b4c3bb2969ac7a6b8c0936047ec4cb7b7def5b",
+                "size": 623918552,
+                "pointerSize": 134
+            },
+            "xetHash": "efd07e3521d19905d4904f223326269908c10f3268d24d4c942797ac183fe584",
+            "path": "npu_q41.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "0525dd953bb9241912f7147666f0d535165d5d4f",
+            "size": 127,
+            "path": "preprocessor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "06cc8dc4c5ec8a1929086b71b98c313020d9268b",
+            "size": 2336,
+            "path": "speech_tokenizer/config.json"
+        },
+        {
+            "type": "file",
+            "oid": "ab58e2eaf53cd14a1a2a7527d9261ceea93a24cd",
+            "size": 76,
+            "path": "speech_tokenizer/configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "026d66bfb5d730dcfd56450c5e9e51b3ef4e0712",
+            "size": 682293092,
+            "lfs": {
+                "oid": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
+                "size": 682293092,
+                "pointerSize": 134
+            },
+            "xetHash": "7aa53fdcc3e45f61e82ffc7bceea9098fdd5af143033df2dc722f91c67d17020",
+            "path": "speech_tokenizer/model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "ba40914f4f49ab98a8ca545d4892ef7291a39592",
+            "size": 234,
+            "path": "speech_tokenizer/preprocessor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "45f03e69bce2fbc8e1224baf7225c73ee29a9fee",
+            "size": 11424108,
+            "lfs": {
+                "oid": "21cbba93fc2b3723c68db44ba5a8ff1a22a3f7bed34a5adbd5a165e17fff551c",
+                "size": 11424108,
+                "pointerSize": 133
+            },
+            "xetHash": "04222c1b399a471af97b23d8a520d19dcfefec83eb93aa41d684e9bace285732",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "6ff9fd60cc623bb54bbd603cbd418c97a11528d7",
+            "size": 7344,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "4783fe10ac3adce15ac8f358ef5462739852c569",
+            "size": 2776833,
+            "path": "vocab.json"
+        }
+    ],
+    "qwen3-tts:1.7b-base": [
+        {
+            "type": "file",
+            "oid": "a7684ee3c2923b731bac80e01c2a4f9fe6a68585",
+            "size": 4778,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "1872b16d4535564abf2db5d6debe6cddd82b7f2e",
+            "size": 245,
+            "path": "generation_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0",
+            "size": 1671839,
+            "path": "merges.txt"
+        },
+        {
+            "type": "file",
+            "oid": "df7764fb0b7a036254a9f2b9a58ac1cbc2336cd7",
+            "size": 1414664656,
+            "lfs": {
+                "oid": "3b629475e4ae4046822ecc2c49d71e52d80fb7288addca25b385b99e07e44564",
+                "size": 1414664656,
+                "pointerSize": 135
+            },
+            "xetHash": "8922ec7877298fd24e585499fbb2468084810b4e4d51eec69f743688d5175f77",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "d90acbed46e628e01996cbc16686e3c003c8b3b4",
+            "size": 623918552,
+            "lfs": {
+                "oid": "87e86041a51b40495a8d2585ebf708baf7e40ad9180e347bf5fd9fd7284efc07",
+                "size": 623918552,
+                "pointerSize": 134
+            },
+            "xetHash": "a96f7f73a25eb016250dc540df72a67eaf81263e83f98acb3676c3e525d0dfb7",
+            "path": "npu_q41.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "0525dd953bb9241912f7147666f0d535165d5d4f",
+            "size": 127,
+            "path": "preprocessor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "06cc8dc4c5ec8a1929086b71b98c313020d9268b",
+            "size": 2336,
+            "path": "speech_tokenizer/config.json"
+        },
+        {
+            "type": "file",
+            "oid": "ab58e2eaf53cd14a1a2a7527d9261ceea93a24cd",
+            "size": 76,
+            "path": "speech_tokenizer/configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "026d66bfb5d730dcfd56450c5e9e51b3ef4e0712",
+            "size": 682293092,
+            "lfs": {
+                "oid": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
+                "size": 682293092,
+                "pointerSize": 134
+            },
+            "xetHash": "7aa53fdcc3e45f61e82ffc7bceea9098fdd5af143033df2dc722f91c67d17020",
+            "path": "speech_tokenizer/model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "ba40914f4f49ab98a8ca545d4892ef7291a39592",
+            "size": 234,
+            "path": "speech_tokenizer/preprocessor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "45f03e69bce2fbc8e1224baf7225c73ee29a9fee",
+            "size": 11424108,
+            "lfs": {
+                "oid": "21cbba93fc2b3723c68db44ba5a8ff1a22a3f7bed34a5adbd5a165e17fff551c",
+                "size": 11424108,
+                "pointerSize": 133
+            },
+            "xetHash": "04222c1b399a471af97b23d8a520d19dcfefec83eb93aa41d684e9bace285732",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "6ff9fd60cc623bb54bbd603cbd418c97a11528d7",
+            "size": 7344,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "4783fe10ac3adce15ac8f358ef5462739852c569",
+            "size": 2776833,
+            "path": "vocab.json"
+        }
     ]
 }
