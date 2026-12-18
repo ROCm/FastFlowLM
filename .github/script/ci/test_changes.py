@@ -5187,7 +5187,8 @@ class ModelWiring(unittest.TestCase):
                 self.assertEqual((out["families"], out["asr_full"], out["suites"], out["panel"],
                                   out["families_only"], out["hipep"]),
                                  ("r2t2", "true", "asr", "server", "false", "false"))
-                self.assertIn("wires the speech code of r2t2", d.unconfined)
+                # the CMake line names every family of the engine, the registry line its own
+                self.assertRegex(d.unconfined, r"wires the speech code of (qwen3-asr, )?r2t2,")
                 # As speech code (UNCONFINE_KINDS), so never the stand-in panel.
                 self.assertEqual((d.unconfined_kinds, d.model_panel()), ({"speech"}, False))
         for event, out in self.outs(self.BACKENDS).items():
