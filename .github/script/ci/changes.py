@@ -361,7 +361,11 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              "true" on a pull request whose product files are all confined
              to the model families they name (Decision.families_only): the
              pr tier tests those families (families, one_model_families) and
-             the required models alone
+             the required models alone. A new model's lines in the shared
+             registries and engine link list count as confined to its
+             families (model_wiring; a speech family's do not), and
+             comment-only Python and engine build timings as no change
+             (drop_unchanged): see below
   panel      "server" on a pull request whose change reaches beyond the
              families it names (code no family owns, the tests and harness,
              speech code, every dev-kit engine), "http" when that is the HTTP
@@ -371,6 +375,28 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              families (families_only) or its reach is not known file by file
              (tier_block), and on every other event, which keep the whole tier
   summary    one line for the job log
+
+A pull request (--event pull_request) reads two kinds of change by their
+content, both sides from git, where every other event goes by the path. A
+new model's wiring (model_wiring: nothing but registrations and #includes
+changed in src/common/AutoModel/builtin_frontends.cpp or
+builtin_backends.cpp, nothing but engine libraries in src/CMakeLists.txt's
+FLM_ENGINE_LINK_LIBS) reaches the families whose lines changed, as their
+engine or frontend would (speech code's: the whole ASR set and the server
+panel too), not every suite, the server panel, Test Windows HIPEP (but for
+a family with an oga-hipep entry) or the models-from-source jobs (but for a
+library they build or link against it) as code no family owns. A change
+that leaves what every build, test and dev-kit job runs the same counts as
+none (drop_unchanged): a Python file's comments or formatting (the same
+syntax tree and tokens), the seconds in devkit_engine_seconds.json.
+Anything else in those files, a wiring change that reaches no family the
+head catalog lists, and no git base (--files without --base) keep the
+path's rules. The merge queue and the push to main always do, so the NPU
+and HIPEP tiers run whole before main has the change; the dev kit, which
+no merge queue run builds, is built by the push to main
+(devkit-engines-main: every engine for the engine build CI, the timings
+among it, a smoke build for the rest of the dev-kit CI) and whole by the
+nightly, and the CI unit tests run on every event.
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
 range git cannot diff (shallow clone, force-push), counts as "everything
@@ -383,11 +409,17 @@ Standard library only; --files skips git for the file list, for tests.
 from __future__ import annotations
 
 import argparse
+import ast
+import io
 import json
+import math
 import os
+import posixpath
 import re
 import subprocess
 import sys
+import tokenize
+import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -567,7 +599,10 @@ DEVKIT_CI = re.compile(
 # does the shard planner (devkit_engine_shards.py and its
 # devkit_engine_seconds.json), which splits an every-engine build and
 # reassembles it. The rest (the other dev-kit jobs) does not change how an
-# engine builds.
+# engine builds. On a pull request, an edit of nothing but the seconds in
+# devkit_engine_seconds.json (a new engine's row), or of nothing but the
+# comments of a Python file here or in DEVKIT_CI, is no change at all
+# (drop_unchanged).
 ENGINE_BUILD_CI = re.compile(
     r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
     r"|script/ci/(devkit_symbol_clash\.py|devkit_engine_shards\.py|devkit_engine_seconds\.json"
@@ -1464,7 +1499,10 @@ GPU_ONLY_SUITES = {"shutdown"}
 # change (bat_hipep_change). Other shared code (the NPU runtime and engines'
 # libraries and headers, audio, video, the decision and embedding models,
 # the Linux builds, the dev kit, the CI that only selects tests, which its
-# unit tests cover) does not reach the GPU, so it runs no HIPEP.
+# unit tests cover) does not reach the GPU, so it runs no HIPEP. On a pull
+# request a new model's wiring in the AutoModel registries and
+# src/CMakeLists.txt reaches it only for a family with an oga-hipep entry
+# (model_wiring).
 #
 # On a pull request, a merge queue entry and a push to main the job is a
 # smoke test (hipep_smoke): its suites (chat, api, shutdown) on one small
@@ -1536,7 +1574,10 @@ EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|sc
 # not. The server, the runtime and every other engine are the same in these
 # packages as in the ones the other test jobs test, so a change to them
 # leaves these jobs out; so does a change to the npu_test harness, which
-# those jobs run too.
+# those jobs run too, and on a pull request a new engine library in
+# src/CMakeLists.txt's link list, unless it is one these jobs build or one
+# that compiles the code of one they build (model_wiring,
+# source_build_reach).
 SOURCE_BUILD = re.compile(
     r"^(src/detail/"
     r"|src/test/model_extension_(gemma4e|consumer)/"
@@ -2006,6 +2047,60 @@ class Git:
         rev = self.merge_base if rev_side == "base" else self.head
         return self._git("show", f"{rev}:{path}") if rev else None
 
+    def prefetch(self, paths: list[str]) -> None:
+        """Fetches both sides of paths in one request in a partial clone (the
+        changes job checks out blob:none), where each show() of a blob it
+        lacks would fetch that blob alone: git diff fetches the blobs it
+        compares in one batch."""
+        if paths and self.merge_base:
+            self._git("diff", "--numstat", "--no-renames", f"{self.base}...{self.head}", "--", *paths)
+
+    def _git_bytes(self, *args: str, stdin: Optional[bytes] = None) -> Optional[bytes]:
+        """_git's output as git wrote it: bytes, no newline translated."""
+        try:
+            res = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(self.repo), *args],
+                                 input=stdin, capture_output=True)
+        except OSError:
+            return None
+        return res.stdout if res.returncode == 0 else None
+
+    def raw_diff(self, paths: list[str]) -> Optional[dict]:
+        """path -> (status, base mode, head mode, base blob, head blob) for
+        each of paths base...head changes (git diff --raw: the file mode,
+        its executable bit or a symlink, which neither side's text shows),
+        in one call; None when git cannot tell (python_sides)."""
+        if not self.merge_base:
+            return None
+        out = self._git_bytes("diff", "--raw", "-z", "--no-renames", "--no-abbrev", f"{self.base}...{self.head}",
+                              "--", *(f":(literal){path}" for path in paths))
+        if out is None:
+            return None
+        fields, entries = out.split(b"\0"), {}
+        for meta, path in zip(fields[0::2], fields[1::2]):
+            parts = meta.decode("ascii", "replace").lstrip(":").split()
+            if len(parts) != 5:
+                return None
+            entries[path.decode("utf-8", "replace")] = (parts[4], *parts[:4])
+        return entries
+
+    def blobs(self, ids: list[str]) -> Optional[dict]:
+        """blob id -> its bytes as git stores them (no newline translated),
+        for every one of ids, in one git cat-file --batch; None when git
+        cannot give one (python_sides)."""
+        out = self._git_bytes("cat-file", "--batch", stdin="".join(f"{i}\n" for i in ids).encode("ascii"))
+        found, at = {}, 0
+        try:
+            while out is not None and at < len(out):
+                end = out.index(b"\n", at)
+                name, kind, size = out[at:end].decode("ascii").split()
+                if kind != "blob":
+                    return None
+                found[name] = out[end + 1:end + 1 + int(size)]
+                at = end + 2 + int(size)
+        except ValueError:
+            return None
+        return found if out is not None and set(ids) <= set(found) else None
+
     def last_swap(self) -> Optional[str]:
         """The newest commit since the merge base whose message carries the
         dev-kit swap trailer (devkit_swap.py TRAILER_RUN), or None."""
@@ -2095,7 +2190,10 @@ class Decision:
     outside: list = field(default_factory=list)
     # Changed files whose change no package reads: src/model_info.json when
     # only records of files no catalog entry downloads changed
-    # (inert_model_info). Nothing is built or tested for them.
+    # (inert_model_info), and on a pull request a Python file whose change is
+    # comments or formatting alone (comment_only_python) and the engine build
+    # timings (timing_table_edit; drop_unchanged). Nothing is built or tested
+    # for them.
     inert: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
@@ -2157,9 +2255,10 @@ class Decision:
         only is the merge queue's to find: it runs the whole tier (after a
         dev-kit swap, every swapped engine's families in full) before main
         has the change. Empty when the change is confined to its families
-        (families_only), when its reach is not known file by file
-        (tier_block; the changed files unknown), and on every other event,
-        which keep the whole tier."""
+        (families_only; a new model's lines in the AutoModel registries and
+        the engine link list are, model_wiring, but a speech family's), when
+        its reach is not known file by file (tier_block; the changed files
+        unknown), and on every other event, which keep the whole tier."""
         if not (self.pull_request and (self.run_tests or self.devkit_families)) or self.tier_block \
                 or not (self.panel_kinds or self.devkit_everything):
             return ""
@@ -2177,7 +2276,24 @@ class Decision:
         process-wide effect (a frontend's static registrations, NPU resources
         one engine takes from another, Windows-only behaviour). Those surface
         in the runs that keep the whole tier: the merge queue's and the push to
-        main's. They are the cross-family net; keep them whole."""
+        main's. They are the cross-family net; keep them whole.
+
+        So does a new model's wiring (model_wiring): its registrations and
+        #includes in the frontend and backend registries and its library in
+        the engine link list reach the families whose lines changed (a
+        registration that takes another family's name reaches that family,
+        and a family registered twice throws when the registry is built).
+        What such a line does beyond them goes untested on the pull request:
+        code a registration runs when the registry is built, which every
+        process does (its factory and traits arguments), what an added
+        #include's macros, inline definitions and static initializers do to
+        the rest of the file, and link order and symbol interposition between
+        engine libraries (devkit_check's -Bsymbolic-functions rule and
+        devkit_symbol_clash.py cover part of that, on the engines a model
+        pull request builds). Comment-only Python and engine build timings
+        (drop_unchanged) count as no change. Both on a pull request only: the
+        merge queue's and the push to main's runs, which test the NPU and
+        HIPEP tiers whole, are their net."""
         product = self.run_tests and self.suites is not None
         return (self.pull_request and self.unconfined is None and not self.devkit_everything
                 and (product or (not self.run_tests and bool(self.devkit_families)))
@@ -2435,8 +2551,9 @@ class Decision:
                 return ("files Build and Test does not use (other workflows, CPU tests, scan configs, "
                         "developer scripts): NPU tests, HIPEP and dev-kit jobs skipped")
             if self.inert:
-                return ("src/model_info.json records no download reads, or documentation: "
-                        "NPU tests skipped" + devkit)
+                what = ([f"{MODEL_INFO} records no download reads"] if MODEL_INFO in self.inert else []) + (
+                    ["comment-only Python or engine build timings"] if set(self.inert) - {MODEL_INFO} else [])
+                return f"{', '.join(what)}, or documentation: NPU tests skipped" + devkit
             return "documentation only: NPU tests skipped" + devkit
         return self._product_summary() + devkit
 
@@ -2793,6 +2910,224 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
     return [f for f in files if f != MODEL_INFO]
 
 
+# Two kinds of change a pull request makes that leave what every build, test
+# and dev-kit job runs the same, beside a new model's own files
+# (drop_unchanged): a Python file's comments or formatting
+# (comment_only_python: the same syntax tree and tokens), and the measured
+# engine build seconds devkit_engine_seconds.json holds (timing_table_edit),
+# which a new engine gains a row of and by which devkit_engine_shards.py
+# only splits an every-engine build into shards and picks a smoke build's
+# engines (the fastest of each build). As files they are dev-kit CI
+# (DEVKIT_CI: every dev-kit area, a smoke build; ENGINE_BUILD_CI, the
+# timings among it: every engine), shared code (every suite and the server
+# panel), the harness or a test, so a comment edited in
+# devkit_symbol_clash.py ran the whole tier and rebuilt every engine. On a
+# pull request, with both sides readable, they count as no change for every
+# NPU test, dev-kit and HIPEP decision (inert): nothing is built, tested or
+# staged for them, and they unconfine nothing. Every other event decides
+# them as before, by the path: the merge queue and the push to main run the
+# NPU and HIPEP tiers whole. No merge queue run builds the dev kit
+# (build-and-test.yml's devkit-engines* and devkit-xclbins* jobs), so for
+# the dev kit their net is the push to main, whose dev-kit build
+# (devkit-engines-main) these files select (every engine for the engine
+# build CI, a smoke build for the rest of the dev-kit CI), and the nightly,
+# which builds every engine; before the merge, the CI unit tests, which run
+# on every event whatever changed (the ci-checks job has no if:;
+# test_devkit_engine_shards.py plans shards from the seconds file itself).
+# The internal reference scan and CPU Tests (cpu-tests.yml has no paths
+# filter) run on every event too, so a comment is still checked there. The
+# packaging files (BUILD_ONLY: msi_smoke.py), which select no suite anyway,
+# keep their rule.
+ENGINE_SECONDS = ".github/script/ci/devkit_engine_seconds.json"
+# PEP 263's coding declaration, on a Python file's first or second line: a
+# comment that decides how the file's bytes read (comment_only_python).
+PY_CODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+# Python 3.12's tokenize reads an f-string as parts, 3.14's a t-string too
+# (python_tokens); before them an f-string is one STRING token.
+STRING_PART_START = {getattr(tokenize, name) for name in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, name)}
+STRING_PART_END = {getattr(tokenize, name) for name in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, name)}
+# A regular file's git modes (python_sides): no symlink, submodule or tree.
+REGULAR_FILE_MODES = ("100644", "100755")
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def python_tokens(text: str) -> list:
+    """text's tokens as Python reads them (tokenize), but its comments and
+    the line breaks a statement goes on over: the indentation by its
+    structure alone (INDENT, DEDENT, NEWLINE), an f-string by its whole
+    text, as Python before 3.12 reads it, and every other token by its exact
+    text. Two sides whose syntax trees are the same can still differ in what
+    an older Python reads apart, or not at all: quotes or brackets
+    (f"{d['a']}" and f"{d["a"]}", which Python 3.12 alone reads; with
+    (a as b): before 3.10), the spaces or a comment inside an f-string's
+    braces (f"{x!r }", 3.12 alone). The changes job runs a newer Python than
+    some NPU and HIPEP runners and dev-kit builds."""
+    starts = [0] + [m.end() for m in re.finditer("\n", text)]
+
+    def at(pos: tuple) -> int:
+        return starts[pos[0] - 1] + pos[1]
+
+    out, depth, opened = [], 0, (1, 0)
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type in STRING_PART_START:
+            opened = tok.start if not depth else opened
+            depth += 1
+        elif tok.type in STRING_PART_END:
+            depth -= 1
+            if not depth:
+                out.append((tokenize.STRING, text[at(opened):at(tok.end)]))
+        elif depth or tok.type in (tokenize.COMMENT, tokenize.NL):
+            continue
+        else:
+            structure = tok.type in (tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE, tokenize.ENDMARKER)
+            out.append((tok.type, "" if structure else tok.string))
+    return out
+
+
+def python_change(base: bytes, head: bytes) -> Optional[str]:
+    """Why the change between a .py file's two sides (their bytes as git
+    stores them) is more than comments, blank lines and formatting, or None
+    when it is no more: the same syntax tree (ast.dump; a docstring is in
+    the tree, so its change counts) and the same tokens (python_tokens),
+    each side read as Python reads a file (\\r\\n and \\r end a line). Fails
+    closed (a reason) when a side is not UTF-8 text or does not parse, a byte
+    order mark comes or goes, and for the comments that change how the file
+    runs: its #! line, byte for byte (a carriage return before its newline
+    is part of the interpreter's name to the kernel), and its coding
+    declaration (PY_CODING)."""
+    if base.startswith(UTF8_BOM) != head.startswith(UTF8_BOM):
+        return "a byte order mark came or went"
+    if (base.startswith(b"#!") or head.startswith(b"#!")) and base.split(b"\n", 1)[0] != head.split(b"\n", 1)[0]:
+        return "its #! line changed, or its line ending"
+    try:
+        texts = [side.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n") for side in (base, head)]
+    except UnicodeDecodeError:
+        return "a side is not UTF-8 text"
+    cookie = [[m.group(1) for m in map(PY_CODING.match, text.split("\n")[:2]) if m] for text in texts]
+    if cookie[0] != cookie[1]:
+        return "its coding declaration changed"
+    try:
+        # Quietly: a side's SyntaxWarning (an invalid escape) is its own
+        # job's to report, not the changes job's.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if ast.dump(ast.parse(texts[0])) != ast.dump(ast.parse(texts[1])):
+                return "its code changed"
+        if python_tokens(texts[0]) != python_tokens(texts[1]):
+            return "its code changed (quotes, brackets, an f-string's text: tokens its syntax tree does not show)"
+    except (SyntaxError, ValueError, RecursionError, MemoryError, tokenize.TokenError):
+        return "a side does not parse as Python"
+    return None
+
+
+def python_sides(git, paths: list[str]) -> dict:
+    """path -> (base bytes, head bytes) for each of paths base...head
+    modifies as a regular file of the same mode, else path -> why not (it is
+    added or deleted, its mode or type changed, git does not show it
+    changed or cannot give a side, no git): one git diff --raw for them all
+    and one git cat-file --batch for their blobs (Git.raw_diff, Git.blobs)."""
+    raw = git.raw_diff(paths) if hasattr(git, "raw_diff") and paths else None
+    if raw is None:
+        return {path: "a side cannot be read" for path in paths}
+    out, want = {}, {}
+    for path in paths:
+        status, b_mode, h_mode, b_blob, h_blob = raw.get(path) or ("", "", "", "", "")
+        if status != "M":
+            out[path] = {"A": "it is added", "D": "it is deleted", "": "git shows no change to it"}.get(
+                status, f"its type changed ({status})")
+        elif b_mode != h_mode or b_mode not in REGULAR_FILE_MODES:
+            out[path] = "its file mode changed, or it is no regular file"
+        else:
+            want[path] = (b_blob, h_blob)
+    blobs = (git.blobs([blob for pair in want.values() for blob in pair]) if want else None) or {}
+    for path, pair in want.items():
+        sides = tuple(blobs.get(blob) for blob in pair)
+        out[path] = sides if None not in sides else "a side cannot be read"
+    return out
+
+
+def comment_only_python(git, path: str) -> Optional[str]:
+    """Why a changed .py file's change is more than comments, blank lines and
+    formatting (python_change, both sides from git: python_sides), or None
+    when it is no more."""
+    side = python_sides(git, [path])[path] if git is not None else "a side cannot be read"
+    return side if isinstance(side, str) else python_change(*side)
+
+
+def is_seconds(value) -> bool:
+    """A build time devkit_engine_seconds.json can hold: a finite number of
+    seconds, not negative (no JSON true or false)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def timing_table_edit(base_text: Optional[str], head_text: Optional[str]) -> Optional[str]:
+    """Why a change to devkit_engine_seconds.json is more than an edit of its
+    timings, or None when it is no more: both sides parse as JSON and have the
+    same shape, and differ only in seconds (is_seconds) and in the keys of a
+    map of seconds below the top (a runtime's "units": an engine added or
+    removed). A new runtime, setup or tail key, an edited _doc, a value
+    that is no longer seconds: a reason. devkit_engine_shards.py splits an
+    every-engine build by these numbers, and picks a smoke build's engines
+    by them (the fastest of each build); nothing is built from them, so
+    such an edit changes no engine, package or test, at most which engines
+    a smoke build compiles."""
+    if base_text is None or head_text is None:
+        return "a side cannot be read"
+    try:
+        base, head = json.loads(base_text), json.loads(head_text)
+    except ValueError:
+        return "a side does not parse as JSON"
+
+    def diff(b, h, where: str) -> Optional[str]:
+        if isinstance(b, dict) and isinstance(h, dict):
+            seconds_map = bool(where) and all(is_seconds(v) for v in (*b.values(), *h.values()))
+            if set(b) != set(h) and not seconds_map:
+                return f"keys added or removed at {where or 'the top'}"
+            for key in sorted(set(b) & set(h)):
+                why = diff(b[key], h[key], f"{where}/{key}")
+                if why:
+                    return why
+            return None
+        if is_seconds(b) and is_seconds(h):
+            return None
+        return None if type(b) is type(h) and b == h else f"{where or 'the top'} changed, and is no seconds"
+
+    return diff(base, head, "")
+
+
+def drop_unchanged(d: Decision, files: list[str], git) -> list[str]:
+    """files without those whose change no package, test or dev-kit build
+    reads on a pull request (see ENGINE_SECONDS): a timing-table edit of
+    devkit_engine_seconds.json and comment-only Python, which d then records
+    (inert, and why). Only for a pull request (_decide); without git every
+    file stays."""
+    if git is None:
+        return files
+    python = sorted({f for f in files if f.endswith(".py") and not is_non_code(f) and not BUILD_ONLY.match(f)})
+    if hasattr(git, "prefetch"):
+        git.prefetch(python + [f for f in files if f == ENGINE_SECONDS])
+    sides = python_sides(git, python)
+    keep = []
+    for path in files:
+        if path == ENGINE_SECONDS:
+            why = timing_table_edit(git.show("base", path), git.show("head", path))
+            if why is None:
+                d.inert.append(path)
+                d.reasons.append(f"{path}: only engine build timings changed (timing_table_edit): on a pull "
+                                 "request no dev-kit area, every-engine build or suite for it")
+                continue
+            d.reasons.append(f"{path}: more than engine build timings changed ({why}): dev-kit CI as before")
+        elif path in sides and not isinstance(sides[path], str) and python_change(*sides[path]) is None:
+            d.inert.append(path)
+            d.reasons.append(f"{path}: only comments or formatting changed (the same Python syntax tree and "
+                             "tokens: comment_only_python): on a pull request nothing built, tested or staged "
+                             "for it")
+            continue
+        keep.append(path)
+    return keep
+
+
 def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
                        catalog: dict[str, dict], neither: str) -> None:
     """A catalog file's changed entries: their NPU families in full, and Test
@@ -2843,7 +3178,9 @@ def read_file(repo: Path, path: str) -> Optional[str]:
 def cpp_code(text: str) -> str:
     """C++ source with its backslash-newlines joined, as the compiler does
     first, and its comments blanked, string literals kept: a registration,
-    class or #include in a comment is none."""
+    class or #include in a comment is none. A backslash with spaces before
+    the newline is left alone (registry_items fails closed on one:
+    SPACED_SPLICE)."""
     text = re.sub(r"\\\r?\n", "", text)
     return CPP_SKIP.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", text)
 
@@ -3125,14 +3462,15 @@ def engine_families(path: str, xclbin_families: dict[str, set],
     return None
 
 
-def add_family_hit(d: Decision, path: str, hit: tuple) -> None:
+def add_family_hit(d: Decision, path: str, hit: tuple, frontend: Optional[bool] = None) -> None:
     """The families one changed file reaches (hit: engine_families' or a
     SUBSYSTEMS (why, families)): a frontend's (FRONTEND) go to
     d.frontend_families, one model of each on a pull request
     (one_model_families), but for TWO_DRAFTER_FAMILIES; those, and any other
-    file's, to d.families, every model. ci_select.py calls it too, so the two
-    selectors draw the line alike."""
-    frontend = bool(FRONTEND.match(path))
+    file's, to d.families, every model. frontend says which a file that is
+    neither counts as (a model's wiring: Wiring.frontend). ci_select.py calls
+    it too, so the two selectors draw the line alike."""
+    frontend = bool(FRONTEND.match(path)) if frontend is None else frontend
     reached = set(hit[1])
     one = reached - TWO_DRAFTER_FAMILIES if frontend else set()
     for known, fams, note in (
@@ -3158,6 +3496,522 @@ def xclbin_folders(head_catalog: dict[str, dict]) -> dict[str, set]:
         if isinstance(folder, str) and folder:
             out.setdefault(folder, set()).add(family_of(entry))
     return {k: v - {""} for k, v in out.items()}
+
+
+# A new model's wiring (model_wiring). Beside its own files (catalog entries,
+# frontend, engine headers and library, kernels), a pull request that adds or
+# changes a model edits three shared ones:
+#   src/common/AutoModel/builtin_frontends.cpp  #include "AutoModel/modeling_<name>.hpp"
+#                                               Register<Class>(registry, "family");
+#   src/common/AutoModel/builtin_backends.cpp   #include "models/<name>/flm/aie2p/<engine>.hpp"
+#                                               RegisterFlm<engine>(registry, "family");
+#   src/CMakeLists.txt                          its engine library, in set(FLM_ENGINE_LINK_LIBS ...)
+#                                               or a list(APPEND FLM_ENGINE_LINK_LIBS ...)
+# The model pull requests in src/CMakeLists.txt's history add to that list
+# and nothing else; only speech models also edit the lists of the audio
+# engines a text-only build leaves out, and those fail closed. As files the
+# three are code no family owns (every suite and the server panel), on the
+# oga-hipep path (HIPEP_SHARED), and src/CMakeLists.txt is SOURCE_BUILD, so
+# every model pull request ran the whole tier. On a pull request, when both
+# sides can be read and nothing else in the file changed (comments and
+# whitespace aside), the change reaches only the families whose lines it
+# adds, removes or edits: a registration's own family, an #include's or a
+# library's through engine_families and SUBSYSTEMS (engines.json, the
+# frontend registry, as for the files themselves), each as its engine (a
+# backend registration, an engine header, a library: every model) or its
+# frontend (a frontend registration or header: one model each,
+# one_model_families) would. A family served by speech code (ASR_ONLY: the
+# qwen3_asr and whisper engines, the qwen3_asr frontend; speech_families)
+# also gets what that code's own files get: the whole ASR set and the server
+# panel, which unconfine the change. Test Windows HIPEP runs for a family
+# with an oga-hipep entry only, as for its frontend (gpu_path_families);
+# src/CMakeLists.txt stays a build and .deb input (DEB_INPUTS), and reaches
+# the models-from-source jobs only when a library they build (add_library in
+# SOURCE_BUILD_CMAKE: the gemma4e engine), or one that compiles its code or
+# whose code it compiles (engines.json "uses": the other gemma4e engines,
+# which those packages link against the library they build), is one that
+# changed. It fails closed, to the file's rules on any other event, when a
+# side cannot be read (no git base: --files without --base), a line that
+# registers or links does not parse (registry_items, link_list_items: a
+# registry call inside a registration's arguments, a line ending in a
+# backslash and then spaces, which compilers read apart, a NUL byte), a name
+# or #include maps to no family, the change reaches no family the head
+# catalog lists (comments or whitespace alone, an unlisted family's line),
+# the same lines come in another order (which registration or library wins
+# can depend on it; within a run, or the lines alone moved across runs), or
+# anything else changed. Every other event keeps those rules: the merge
+# queue's and main's runs test the whole tier, the net for whatever a
+# registration or a link does beyond its families (Decision.families_only).
+BUILTIN_BACKENDS = "src/common/AutoModel/builtin_backends.cpp"
+PRODUCT_CMAKE = "src/CMakeLists.txt"
+WIRING_FILES = (BUILTIN_FRONTENDS, BUILTIN_BACKENDS, PRODUCT_CMAKE)
+# The registries' function that registers every family, and the name of its
+# registry parameter.
+REGISTRY_FUNCTION = re.compile(r"\bvoid\s+register_builtin_(?:frontends|backends)\s*\(\s*[\w:]+\s*&\s*(\w+)\s*\)\s*\{")
+# The registrations in its body: Register<Class>(registry, "family"); and
+# RegisterFlm<engine>(registry, "family"); whole, string literals after the
+# family too (the aie4 dev kit's RegisterFlm<engine>(registry, "family",
+# "library")), and registry.register_*("family", ...); and
+# registry.replace_*("family", ...); (the embedding frontends, the core and
+# oga-hipep backends, the test builds' fake engine) up to the family, with
+# the registry parameter's name for {} (group 1: the "(" closing() matches).
+# Any other Register* name or use of the registry in the body, in a
+# registration's arguments too, does not parse.
+TEMPLATE_REGISTRATION = re.compile(r'\bRegister\w*\s*<\s*[\w:]+\s*>\s*\(\s*(\w+)\s*,\s*"([^"\\\n]+)"'
+                                   r'(?:\s*,\s*"[^"\\\n]*")*\s*\)\s*;')
+# A backslash, then spaces or tabs, at the end of a line: GCC, Clang and
+# C++23 join the next line to it (a // comment that ends so takes that line
+# in), an older MSVC need not, and cpp_code does not. A registry with one
+# means two things, so registry_items fails closed on it.
+SPACED_SPLICE = re.compile(r"\\[ \t\f\v]+\r?\n")
+METHOD_REGISTRATION = r'\b{}\s*\.\s*(?:register|replace)_\w+\s*(\()\s*"([^"\\\n]+)"\s*,'
+INCLUDE_LINE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*("[^"\n]*"|<[^>\n]*>)[ \t]*$', re.MULTILINE)
+CPP_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+# CMake: comments (a line's #..., a #[[...]] bracket comment), and what no
+# comment starts in: an escape (\" and \# in an unquoted argument), a quoted
+# and a bracket argument (cmake_code; CMAKE_LITERAL, the latter three).
+CMAKE_SKIP = re.compile(r'\\.|"(?:\\.|[^"\\])*"|\[(=*)\[.*?\]\1\]|#\[(=*)\[.*?\]\2\]|#[^\n]*', re.DOTALL)
+CMAKE_LITERAL = re.compile(r'\\.|"(?:\\.|[^"\\])*"|\[(=*)\[.*?\]\1\]', re.DOTALL)
+# set(FLM_ENGINE_LINK_LIBS and list(APPEND FLM_ENGINE_LINK_LIBS, up to the
+# names; list's other subcommands (REMOVE_ITEM), the foreach and the link are
+# the file's other lines.
+ENGINE_LINK_LIST = re.compile(r"(?<![\w$.{}-])((?i:set|list))\s*\(\s*(APPEND\s+)?FLM_ENGINE_LINK_LIBS(?![\w.-])")
+CMAKE_NAME = re.compile(r"[A-Za-z_]\w*")
+ADD_LIBRARY = re.compile(r"(?<![\w$.{}-])(?i:add_library)\s*\(\s*([A-Za-z_][\w.+-]*)")
+
+
+@dataclass(frozen=True)
+class Wiring:
+    """A pull request's change to one of WIRING_FILES that is only a model's
+    wiring (model_wiring): what changed (why, for the reasons), the families
+    it reaches, whether they count as their frontend's (one model each) or
+    their engine's (every model), whether it still reaches the
+    models-from-source jobs (SOURCE_BUILD), and those of its families speech
+    code serves (speech_families; or an ASR_ONLY header or library whose
+    line changed), which get what that code's files get (add_wiring)."""
+    why: str
+    families: tuple
+    frontend: bool
+    source: bool
+    speech: tuple = ()
+
+
+def family_hit(path: str, xclbin_families: dict[str, set], tables: FamilyTables) -> Optional[tuple]:
+    """(why, families) for a file: engine_families', else its SUBSYSTEMS
+    row's; None for neither (_decide's lookup, which model_wiring maps an
+    #include by)."""
+    hit = engine_families(path, xclbin_families, tables)
+    if hit is None:
+        hit = next(((why, fams) for why, pattern, fams in SUBSYSTEMS if re.match(pattern, path)), None)
+    return hit
+
+
+def cmake_code(text: str) -> str:
+    """CMake source with its comments blanked (a bracket comment keeps its
+    newlines), quoted and bracket arguments kept: a statement in a comment is
+    none."""
+    return CMAKE_SKIP.sub(lambda m: "\n" * m.group(0).count("\n") if m.group(0)[0] == "#" else m.group(0), text)
+
+
+def squeeze(text: str, literal: re.Pattern, lines: bool = True) -> str:
+    """text with each run of whitespace outside literal's matches made one
+    newline when it holds one (and lines), else one space, and the literals
+    kept as they are: the same code however it is indented or spaced, its
+    lines kept for the preprocessor and CMake, whose statements end there."""
+    def ws(part: str) -> str:
+        return re.sub(r"\s+", lambda w: "\n" if lines and "\n" in w.group(0) else " ", part)
+
+    out, at = [], 0
+    for m in literal.finditer(text):
+        out += [ws(text[at:m.start()]), m.group(0)]
+        at = m.end()
+    out.append(ws(text[at:]))
+    return "".join(out).strip()
+
+
+def closing(code: str, at: int) -> Optional[int]:
+    """The index past the bracket that closes code[at] (a "(" or "{"), C++
+    string and character literals skipped; None when it does not close."""
+    close = {"(": ")", "{": "}"}.get(code[at])
+    if close is None:
+        return None
+    depth, i = 0, at
+    while i < len(code):
+        if code[i] in "\"'":
+            m = CPP_LITERAL.match(code, i)
+            if m is None:
+                return None
+            i = m.end()
+            continue
+        depth += (code[i] == code[at]) - (code[i] == close)
+        if depth == 0:
+            return i + 1
+        i += 1
+    return None
+
+
+def in_literal(literals: list, at: int) -> bool:
+    """Whether position at falls inside one of literals (spans)."""
+    return any(start < at < end for start, end in literals)
+
+
+def skeleton_runs(code: str, spans: list, literal: re.Pattern) -> tuple[list, list]:
+    """(skeleton, runs): code's lines (squeeze) with each span (start, end,
+    kind, item), in order, made one line of its kind, and the lines of one
+    kind that follow each other (with nothing but whitespace between) made
+    one: the run of their items, in order. Two sides whose skeletons are
+    equal differ only in their runs' items."""
+    parts, at = [], 0
+    for i, (start, end, _, _) in enumerate(spans):
+        parts += [code[at:start], f"\n\0{i}\n"]
+        at = end
+    parts.append(code[at:])
+    skeleton, runs = [], []
+    for line in squeeze("".join(parts), literal).split("\n"):
+        if not line.startswith("\0"):
+            skeleton.append(line)
+            continue
+        _, _, kind, item = spans[int(line[1:])]
+        if skeleton and skeleton[-1] == f"\0{kind}":
+            runs[-1].append(item)
+        else:
+            skeleton.append(f"\0{kind}")
+            runs.append([item])
+    return skeleton, runs
+
+
+def runs_diff(base_runs: list, head_runs: list) -> tuple[Optional[tuple], str]:
+    """((removed, added), "") between two sides' runs (skeleton_runs; equal
+    skeletons, so as many runs), the items each run lost and gained, in
+    order; (None, why) when a run holds an item twice, the items it keeps
+    come in another order, or the two sides hold the same items in another
+    order (one moved into another run, an #if block's say). A move beside
+    other changes reads as its item removed and added: its family counts."""
+    b_all, h_all = [x for run in base_runs for x in run], [x for run in head_runs for x in run]
+    if b_all != h_all and sorted(b_all) == sorted(h_all):
+        return None, "the same lines in another order"
+    removed, added = [], []
+    for b, h in zip(base_runs, head_runs):
+        if b == h:
+            continue
+        if len(set(b)) < len(b) or len(set(h)) < len(h):
+            return None, "a line is there twice"
+        gone, new = [x for x in b if x not in h], [x for x in h if x not in b]
+        if [x for x in b if x not in gone] != [x for x in h if x not in new]:
+            return None, "lines that stay come in another order"
+        removed += gone
+        added += new
+    return (removed, added), ""
+
+
+def starts_statement(code: str, start: int, floor: int) -> bool:
+    """Whether the C++ statement at code[start] stands on its own: what is
+    before it (from floor), preprocessor lines aside, ends a statement or
+    opens or closes a block; not the body of an if, else or loop without
+    braces, which a line added beside it would leave or join."""
+    before = code[floor:start]
+    while True:
+        before = before.rstrip()
+        last = before.rsplit("\n", 1)[-1]
+        if not last.lstrip().startswith("#"):
+            return not before or before[-1] in ";{}"
+        before = before[:len(before) - len(last)]
+
+
+def registry_items(text: str) -> tuple[Optional[tuple], str]:
+    """builtin_frontends.cpp or builtin_backends.cpp as model_wiring reads
+    them: ((skeleton, runs), "") (skeleton_runs), whose items are (kind, key,
+    text) for each #include ("include", its target) and each registration
+    in REGISTRY_FUNCTION's body ("register", its family; text: the whole
+    statement, squeezed). (None, why) when the body is not there once, or a
+    registration does not parse: another Register* or use of the registry
+    (in a registration's own arguments too), a family that is no string, a
+    statement on a preprocessor line or the body of a brace-less if, else or
+    loop; and for a text with a NUL byte or a line that ends in a backslash
+    and then spaces (SPACED_SPLICE)."""
+    if "\0" in text:
+        return None, "a NUL byte"
+    if SPACED_SPLICE.search(text):
+        return None, "a line ends in a backslash and then spaces, which compilers read apart"
+    code = cpp_code(text)
+    literals = [m.span() for m in CPP_LITERAL.finditer(code)]
+    funcs = [m for m in REGISTRY_FUNCTION.finditer(code) if not in_literal(literals, m.start())]
+    if len(funcs) != 1:
+        return None, "no one register_builtin_* function"
+    registry, opened = funcs[0].group(1), funcs[0].end() - 1
+    closed = closing(code, opened)
+    if closed is None:
+        return None, "the register_builtin_* function does not close"
+    spans = [(m.start(), m.end(), "include", ("include", m.group(1), m.group(1)))
+             for m in INCLUDE_LINE.finditer(code)]
+    method = re.compile(METHOD_REGISTRATION.format(re.escape(registry)))
+    at, leftover = opened + 1, []
+    while True:
+        found = [m for m in (TEMPLATE_REGISTRATION.search(code, at, closed), method.search(code, at, closed)) if m]
+        if not found:
+            break
+        m = min(found, key=lambda x: x.start())
+        if in_literal(literals, m.start()):
+            return None, "a string holds a registration"
+        if m.re is TEMPLATE_REGISTRATION:
+            if m.group(1) != registry:
+                return None, f"{m.group(0)!r} registers into something else than {registry}"
+            end, family = m.end(), m.group(2)
+        else:
+            shut = closing(code, m.start(1))
+            tail = re.match(r"\s*;", code[shut:closed]) if shut is not None else None
+            if tail is None:
+                return None, f"{squeeze(m.group(0), CPP_LITERAL, False)!r}... does not end with );"
+            # Its arguments are its family's item: a registration or registry
+            # call among them would register another family unseen.
+            inner = re.search(rf"\bRegister\w*|\b{re.escape(registry)}\b", code[m.end():shut])
+            if inner:
+                return None, (f"{squeeze(m.group(0), CPP_LITERAL, False)!r}... registers more than its family "
+                              f"({inner.group(0)} in its arguments)")
+            end, family = shut + tail.end(), m.group(2)
+        statement = code[m.start():end]
+        if re.search(r"\n[ \t]*#", statement) or not starts_statement(code, m.start(), opened + 1):
+            return None, f"{squeeze(statement, CPP_LITERAL, False)[:60]!r} is not a statement of its own"
+        spans.append((m.start(), end, "register", ("register", family, squeeze(statement, CPP_LITERAL, False))))
+        leftover.append(code[at:m.start()])
+        at = end
+    leftover.append(code[at:closed])
+    stray = re.search(rf"\bRegister\w*|\b{re.escape(registry)}\b", "".join(leftover))
+    if stray:
+        return None, f"{stray.group(0)} is used in a way this does not read"
+    return skeleton_runs(code, sorted(spans), CPP_LITERAL), ""
+
+
+def registry_change(path: str, base_text: str, head_text: str, xclbin_families: dict[str, set],
+                    tables: FamilyTables) -> tuple[Optional[Wiring], str]:
+    """(Wiring, what changed) when the change to a registry (path:
+    builtin_frontends.cpp or builtin_backends.cpp) is only its registrations
+    and #includes (registry_items: the rest the same, comments and
+    whitespace aside); (None, why) otherwise. The families: those of the
+    registrations added, removed or edited, and of the #includes added or
+    removed (the file "src/include/<target>" names: family_hit); a frontend
+    registry's count as their frontend's, a backend registry's as their
+    engine's, and an ASR_ONLY header's as speech code's (Wiring.speech)."""
+    sides = [registry_items(text) for text in (base_text, head_text)]
+    for side, (parsed, why) in zip(("base", "head"), sides):
+        if parsed is None:
+            return None, f"at {side}, {why}"
+    (b_skeleton, b_runs), (h_skeleton, h_runs) = sides[0][0], sides[1][0]
+    if b_skeleton != h_skeleton:
+        return None, "a line besides its registrations and #includes changed"
+    diff, why = runs_diff(b_runs, h_runs)
+    if diff is None:
+        return None, why
+    fams, changed, speech = set(), [], set()
+    for sign, items in (("-", diff[0]), ("+", diff[1])):
+        for kind, key, _ in items:
+            if kind == "register":
+                fams.add(key)
+                changed.append(f"{sign}{key}")
+                continue
+            target = posixpath.normpath(f"src/include/{key[1:-1]}") if key.startswith('"') else ""
+            hit = family_hit(target, xclbin_families, tables) if target.startswith("src/include/") else None
+            if not (hit and hit[1]):
+                return None, f"#include {key} maps to no family"
+            fams |= set(hit[1])
+            speech |= set(hit[1]) if ASR_ONLY.match(target) else set()
+            changed.append(f"{sign}#include {key}")
+    what = ", ".join(dict.fromkeys(changed)) or "comments or whitespace"
+    return Wiring(f"registrations and #includes: {what}", tuple(sorted(fams)), path == BUILTIN_FRONTENDS,
+                  True, tuple(sorted(speech))), what
+
+
+def link_list_items(text: str) -> tuple[Optional[tuple], str]:
+    """src/CMakeLists.txt as model_wiring reads it: ((skeleton, runs), "")
+    (skeleton_runs), whose items are its set(FLM_ENGINE_LINK_LIBS ...) and
+    list(APPEND FLM_ENGINE_LINK_LIBS ...) statements, (kind, names): "set"
+    or "append", and the libraries. (None, why) when one holds anything but
+    plain names (a variable, a generator expression, a quoted argument), a
+    run sets the list after another statement of it, or the text holds a NUL
+    byte."""
+    if "\0" in text:
+        return None, "a NUL byte"
+    code = cmake_code(text)
+    literals = [m.span() for m in CMAKE_LITERAL.finditer(code)]
+    spans = []
+    for m in ENGINE_LINK_LIST.finditer(code):
+        if in_literal(literals, m.start()):
+            continue
+        kind = m.group(1).lower()
+        if (kind == "set") == bool(m.group(2)):
+            return None, f"{m.group(0)!r} is no set( or list(APPEND of the engine list"
+        end = code.find(")", m.end())
+        names = code[m.end():end].split() if end >= 0 else ["("]
+        if not all(CMAKE_NAME.fullmatch(n) for n in names):
+            return None, f"{m.group(0)} ...) holds more than plain names"
+        spans.append((m.start(), end + 1, "link", ("set" if kind == "set" else "append", tuple(names))))
+    skeleton, runs = skeleton_runs(code, spans, CMAKE_LITERAL)
+    if any(kind != "append" for run in runs for kind, _ in run[1:]):
+        return None, "set(FLM_ENGINE_LINK_LIBS ...) follows another statement of the list"
+    return (skeleton, runs), ""
+
+
+def source_build_libraries(repo: Path) -> Optional[frozenset]:
+    """The libraries the models-from-source build defines (add_library in
+    the SOURCE_BUILD_CMAKE files of repo's checkout: the gemma4e engine's);
+    None when none of those files can be read."""
+    texts = [read_file(repo, rel) for rel in SOURCE_BUILD_CMAKE]
+    if all(text is None for text in texts):
+        return None
+    return frozenset(m.group(1) for text in texts if text for m in ADD_LIBRARY.finditer(cmake_code(text)))
+
+
+def source_build_reach(engines: Optional[DevkitEngines], built: frozenset) -> Optional[frozenset]:
+    """The engine libraries a change of which in the link list reaches the
+    models-from-source packages: those they build (built:
+    source_build_libraries), the engines whose code those compile
+    (engines.json "uses", transitively), and every engine that compiles the
+    code of one of them (DevkitEngines.with_users: gemma4e_flash, _dflash
+    and _dflash_flash, which those packages link against the gemma4e_npu
+    they build). None without engines.json."""
+    if engines is None:
+        return None
+    used, todo = set(built), list(built)
+    while todo:
+        for name in engines.engines.get(todo.pop(), {}).get("uses") or []:
+            if name not in used:
+                used.add(name)
+                todo.append(name)
+    return frozenset(engines.with_users(used))
+
+
+def link_list_change(base_text: str, head_text: str, tables: FamilyTables, repo: Path,
+                     engines: Optional[DevkitEngines] = None) -> tuple[Optional[Wiring], str]:
+    """(Wiring, what changed) when the change to src/CMakeLists.txt is only
+    engine libraries added to or removed from its link list
+    (link_list_items: the rest the same, comments and whitespace aside, and
+    each run still set or appended to as before); (None, why) otherwise, as
+    for a library that is no catalog family's engine (tables.engine, as
+    engine_families reads src/lib: q4_npu_eXpress, which every engine uses,
+    and an engine registered for no family fail closed). Their families
+    count as their engine's; the models-from-source jobs still run when one
+    is a library they build or link against it (source_build_reach, from
+    source_build_libraries and engines, the head engines.json; either
+    unreadable: they run)."""
+    sides = [link_list_items(text) for text in (base_text, head_text)]
+    for side, (parsed, why) in zip(("base", "head"), sides):
+        if parsed is None:
+            return None, f"at {side}, {why}"
+    (b_skeleton, b_runs), (h_skeleton, h_runs) = sides[0][0], sides[1][0]
+    if b_skeleton != h_skeleton:
+        return None, "a line besides the engine libraries of FLM_ENGINE_LINK_LIBS changed"
+    if [run[0][0] for run in b_runs] != [run[0][0] for run in h_runs]:
+        return None, "a set(FLM_ENGINE_LINK_LIBS ...) became a list(APPEND ...), or the other way"
+    diff, why = runs_diff([[n for _, names in run for n in names] for run in b_runs],
+                          [[n for _, names in run for n in names] for run in h_runs])
+    if diff is None:
+        return None, why
+    fams, changed, speech = set(), [], set()
+    for sign, names in (("-", diff[0]), ("+", diff[1])):
+        for name in names:
+            served = tables.engine(name[:-4] if name.endswith("_npu") else name)
+            if not served:
+                return None, f"{name} is no engine library of a catalog family"
+            fams |= set(served)
+            speech |= set(served) if ASR_ONLY.match(f"src/lib/xrt/lib{name}.so") else set()
+            changed.append(f"{sign}{name}")
+    built = source_build_libraries(repo)
+    reach = source_build_reach(engines, built) if built is not None else None
+    source = reach is None or bool(set(diff[0] + diff[1]) & reach)
+    what = ", ".join(dict.fromkeys(changed)) or "comments or whitespace"
+    return Wiring(f"engine link list: {what}", tuple(sorted(fams)), False, source, tuple(sorted(speech))), what
+
+
+def speech_families(tables: FamilyTables) -> set:
+    """The families speech code serves (tables: family_tables'): those of an
+    engine whose library or headers are ASR_ONLY (qwen3_asr, whisper) and of
+    a frontend whose header is (qwen3_asr): a change to that code runs the
+    whole ASR set and the server panel, so a model's wiring of theirs does
+    too (add_wiring)."""
+    out: set = set()
+    for name, fams in tables.engines.items():
+        if any(ASR_ONLY.match(p) for p in (f"src/lib/xrt/lib{name}_npu.so", f"src/lib/xrt/lib{name}.so",
+                                           f"src/include/models/{name}/")):
+            out |= set(fams or ())
+    for name, fams in (tables.frontends or {}).items():
+        if ASR_ONLY.match(f"src/include/AutoModel/modeling_{name}.hpp"):
+            out |= set(fams or ())
+    return out
+
+
+def model_wiring(d: Decision, code: list[str], git, head_catalog: dict[str, dict],
+                 engines: Optional[DevkitEngines], xclbin_families: dict[str, set], tables: FamilyTables,
+                 repo: Path) -> dict:
+    """The WIRING_FILES among code whose change, on a pull request, is only
+    a model's wiring (see BUILTIN_BACKENDS) that reaches a family the head
+    catalog lists (head_catalog; engines: the head engines.json): path ->
+    Wiring, each with its reason in d; for the others, why they keep their
+    rules. _decide calls it for a pull request only."""
+    out = {}
+    listed = {family_of(e) for e in (head_catalog or {}).values()} - {""}
+    speech = speech_families(tables)
+    if hasattr(git, "prefetch"):
+        git.prefetch([f for f in code if f in WIRING_FILES])
+    for path in code:
+        if path not in WIRING_FILES:
+            continue
+        base = git.show("base", path) if git is not None else None
+        head = git.show("head", path) if git is not None else None
+        if base is None or head is None:
+            wiring, what = None, "a side cannot be read"
+        elif path == PRODUCT_CMAKE:
+            wiring, what = link_list_change(base, head, tables, repo, engines)
+        else:
+            wiring, what = registry_change(path, base, head, xclbin_families, tables)
+        # Comments alone, or an unlisted family's line, reach nothing a run
+        # could test: the path decides, as before (not every suite with no
+        # panel, which a wiring that names no family would select).
+        if wiring is not None and not set(wiring.families) & listed:
+            wiring, what = None, (f"{what}, which reaches no family the head catalog lists" if listed
+                                  else "the head catalog cannot be read")
+        if wiring is None:
+            d.reasons.append(f"{path}: not only a model's wiring ({what}): decided by its path")
+            continue
+        wiring = Wiring(wiring.why, wiring.families, wiring.frontend, wiring.source,
+                        tuple(sorted((set(wiring.families) & speech) | set(wiring.speech))))
+        out[path] = wiring
+        kind = "a frontend" if wiring.frontend else "an engine"
+        extra = "" if path != PRODUCT_CMAKE else "; still a build and .deb input" + (
+            "" if wiring.source else ", and no input of the models-from-source jobs (no library they build or "
+                                     "link against it changed)")
+        if wiring.speech:
+            d.reasons.append(f"{path}: only a model's wiring changed ({wiring.why}): on a pull request it reaches "
+                             f"{', '.join(wiring.families)}, as {kind} of theirs would, and as speech code "
+                             f"({', '.join(wiring.speech)}: ASR_ONLY) the whole ASR set and the server panel; not "
+                             f"every suite or Test Windows HIPEP as code no family owns{extra}")
+            continue
+        d.reasons.append(f"{path}: only a model's wiring changed ({wiring.why}): on a pull request it reaches "
+                         f"{', '.join(wiring.families)} alone, as {kind} of theirs would, not every suite, the "
+                         f"server panel and Test Windows HIPEP as code no family owns{extra}")
+    return out
+
+
+def add_wiring(d: Decision, path: str, wiring: Wiring, head_catalog: dict[str, dict],
+               gpu_fams: Optional[set]) -> None:
+    """What a model's wiring (model_wiring) selects on a pull request: its
+    families, as their frontend's or engine's (add_family_hit), the suites
+    that test them, and Test Windows HIPEP for those with an oga-hipep entry
+    (gpu_path_families), as a frontend of theirs would. A family speech code
+    serves (Wiring.speech) also gets what an ASR_ONLY file does: the whole
+    ASR set (asr_full) and the server panel, which unconfines the change."""
+    if not wiring.families:
+        return
+    add_family_hit(d, path, (wiring.why, wiring.families), wiring.frontend)
+    d.add_suites(family_suites(wiring.families, head_catalog))
+    if wiring.speech:
+        d.unconfine(f"{path} wires the speech code of {', '.join(wiring.speech)}, which the whole ASR set tests")
+        add_panel(d, path)
+        d.asr_full = True
+        d.add_suites({"asr"})
+    gpu = set(wiring.families) if gpu_fams is None else set(wiring.families) & gpu_fams
+    if gpu:
+        d.gpu_path_families |= gpu
+        d.reach_hipep(f"{path}: {', '.join(sorted(gpu))} also run oga-hipep models, which Test Windows HIPEP tests")
 
 
 def load_devkit_engines(text: Optional[str] = None) -> Optional[DevkitEngines]:
@@ -3314,7 +4168,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
            engine_libs: Optional[frozenset] = None,
-           repo: Optional[Path] = None, judged: bool = False) -> Decision:
+           repo: Optional[Path] = None, pull_request: bool = False, judged: bool = False) -> Decision:
     """The decision for a list of changed files (None: git could not tell);
     see _decide. judged: this copy is main's, judging a pull request's
     build (--build-judge, add_binary). devkit_runtimes is "hrx" alone when
@@ -3322,8 +4176,12 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     build no XRT engine: it stages none (no engine family) and holds neither
     dev-kit CI (which builds every area to exercise it) nor a src/lib/xrt
     file (a library an earlier swap brought in: the XRT engines are rebuilt
-    from the current source, so a stale one asks for a swap again)."""
-    d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    from the current source, so a stale one asks for a swap again).
+    pull_request: the change is a pull request's (--event pull_request),
+    which reads a model's wiring and the changes no build or test reads as
+    such (model_wiring, drop_unchanged); the API modules leave out the
+    latter."""
+    d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
     if files:
         add_binary(d, files, repo, judged, git)
         deb = [f for f in files if DEB_INPUTS.match(f)]
@@ -3334,14 +4192,14 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
-        add_api_modules(d, files)
+        add_api_modules(d, [f for f in files if f not in d.inert])
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]
     if not pin:
         return d
-    rest = [f for f in files if f not in pin]
-    other = _decide(rest, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    rest = [f for f in files if f not in pin and f not in d.inert]
+    other = _decide(rest, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
     if not (other.devkit_families or any(DEVKIT_CI.match(f) or f.startswith("src/lib/xrt/") for f in rest)):
         d.devkit_runtimes = ("hrx",)
         d.reasons.append(f"{pin[0]}: the pinned HRX package, which only the HRX builds read, and nothing "
@@ -3353,15 +4211,19 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
            engine_libs: Optional[frozenset] = None,
-           repo: Optional[Path] = None) -> Decision:
+           repo: Optional[Path] = None, pull_request: bool = False) -> Decision:
     """The decision for a list of changed files (None: git could not tell).
 
     git supplies the changed lines and the base and head versions of the
     catalogs; without it those checks fall back as described inline.
     devkit_engines is the head engines.json; None reads the checkout's.
     engine_libs is engine_library_files' answer; None reads the checkout.
+    pull_request: a pull request's change, whose comment-only Python and
+    engine build timings count as no change (drop_unchanged) and whose
+    model's wiring reaches that model's families alone (model_wiring); both
+    need git, and every other event decides those files as before.
     """
-    d = Decision(suites=None)
+    d = Decision(suites=None, pull_request=pull_request)
     if devkit_engines is None:
         devkit_engines = load_devkit_engines()
     if engine_libs is None:
@@ -3425,6 +4287,17 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                          "nothing built or tested for them here (OUTSIDE_BUILD_AND_TEST, or CI "
                          "outside build_and_test_closure)")
         if not [f for f in files if not is_non_code(f)]:
+            d.run_tests = False
+            d.suites = set()
+            d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+            return d
+
+    # A pull request's comment-only Python and engine build timings change
+    # nothing a build or test reads (see ENGINE_SECONDS).
+    if pull_request:
+        unchanged = len(d.inert)
+        files = drop_unchanged(d, files, git)
+        if len(d.inert) > unchanged and not [f for f in files if not is_non_code(f)]:
             d.run_tests = False
             d.suites = set()
             d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
@@ -3547,7 +4420,17 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reasons.append(f"{shipped[0]}{f' and {len(shipped) - 1} more' if len(shipped) > 1 else ''}: "
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
 
-    source = next((f for f in code if reaches_source_build(f, root)), None)
+    head_catalog = load_catalog(head_catalog_text)
+    gpu_fams = gpu_families(head_catalog)
+    d.gpu_smallest = gpu_smallest_models(head_catalog)
+    xclbin_families = xclbin_folders(head_catalog)
+    tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
+    # A pull request's edits of the shared files a model is wired in by,
+    # read as that model's (see BUILTIN_BACKENDS).
+    wired = model_wiring(d, code, git, head_catalog, devkit_engines, xclbin_families, tables,
+                         root) if pull_request else {}
+
+    source = next((f for f in code if reaches_source_build(f, root) and (f not in wired or wired[f].source)), None)
     if BUILD_AND_TEST in code:
         why = bat_source_change(git)
         if why:
@@ -3560,18 +4443,15 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.source_build = True
         d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
 
-    head_catalog = load_catalog(head_catalog_text)
-    gpu_fams = gpu_families(head_catalog)
-    d.gpu_smallest = gpu_smallest_models(head_catalog)
-    xclbin_families = xclbin_folders(head_catalog)
-    tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
-
     gpu_code = []
     for path in code:
         if BUILD_ONLY.match(path):
             d.build_only.append(path)
             d.reasons.append(f"{path}: packaged or checks a package, which no NPU or GPU test "
                              "observes: packages build, no suite for it")
+            continue
+        if path in wired:
+            add_wiring(d, path, wired[path], head_catalog, gpu_fams)
             continue
         hit = None if SHARED_TESTS.match(path) else engine_families(path, xclbin_families, tables)
         if hit is None:
@@ -3637,7 +4517,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
     d.gpu_backend_code = any(GPU_BACKEND_CODE.match(f) for f in code)
     d.gpu_suite_change = any(gpu_suite_test(f) for f in code)
-    shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
+    shared_gpu = [f for f in code if HIPEP_SHARED.match(f) and f not in wired]
     if BUILD_AND_TEST in code:
         why = bat_hipep_change(git)
         if why:
@@ -3838,7 +4718,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     devkit_engines = DevkitEngines.parse(engines_text)
     try:
         decision = decide(files, git, head_catalog, devkit_engines,
-                          engine_library_files(devkit_engines, args.repo), args.repo, judged=args.build_judge)
+                          engine_library_files(devkit_engines, args.repo), args.repo,
+                          pull_request=args.event == "pull_request", judged=args.build_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1

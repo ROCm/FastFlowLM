@@ -4532,5 +4532,704 @@ class ApiModules(unittest.TestCase):
         self.assertEqual(out["api_modules"], "")
 
 
+# A checkout whose shared wiring knows four model families: alpha; gpufam,
+# which also has an oga-hipep entry; speech, behind FLM_NO_AUDIO; gemma4e,
+# whose engine the models-from-source build defines (src/detail); and newm,
+# whose catalog entry, engine, frontend header and timings are in but whose
+# registrations and link line are not: what ModelWiring's pull requests add.
+# Beside them, the dev-kit engine build timings, a dev-kit CI script and an
+# API test module.
+WIRING_FRONTENDS = """/// \\file builtin_frontends.cpp
+#include "AutoModel/model_frontend.hpp"
+
+#include "AutoModel/modeling_alpha.hpp"
+#include "AutoModel/modeling_gpufam.hpp"
+#ifndef FLM_NO_AUDIO
+#include "AutoModel/modeling_speech.hpp"
+#endif
+
+#include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
+
+namespace flm::frontend {
+namespace {
+
+template <class Frontend>
+void Register(FrontendRegistry& registry, const char* family) {
+    registry.register_frontend(family, [](void* device) { return own(device); });
+}
+
+}  // namespace
+
+void register_builtin_frontends(FrontendRegistry& registry) {
+    registry.register_embedding("embed-gemma", [](void* device) {
+        return std::make_unique<Gemma_Embedding>(static_cast<flm_rt::device*>(device));
+    });
+    Register<Alpha>(registry, "alpha");
+    Register<Gpu>(registry, "gpufam");   // its oga-hipep entry too
+#ifndef FLM_NO_AUDIO
+    Register<Speech>(registry, "speech");
+#endif
+}
+
+}  // namespace flm::frontend
+"""
+WIRING_BACKENDS = """/// \\file builtin_backends.cpp
+#include "AutoModel/flm_backend.hpp"
+#include "models/alpha/flm/aie2p/alpha_npu.hpp"
+#include "models/gpufam/flm/aie2p/gpufam_npu.hpp"
+#ifndef FLM_NO_AUDIO
+#include "models/speech/flm/aie2p/speech_npu.hpp"
+#endif
+#if defined(FLM_ENABLE_OGA_HIPEP)
+#include "oga/oga_hipep_backend.hpp"
+#endif
+
+namespace flm::backend {
+namespace {
+
+template <class Engine>
+void RegisterFlm(BackendRegistry& registry, const char* family) {
+    registry.register_backend(family, kFlmBackendId, flm_factory<Engine>());
+}
+
+}  // namespace
+
+void register_builtin_backends(BackendRegistry& registry) {
+    RegisterFlm<alpha_npu>(registry, "alpha");
+    RegisterFlm<gpufam_npu>(registry, "gpufam");
+#ifndef FLM_NO_AUDIO
+    RegisterFlm<speech_npu>(registry, "speech");
+#endif
+#if defined(FLM_ENABLE_OGA_HIPEP)
+    registry.register_backend("gpufam", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits());
+#endif
+}
+
+}  // namespace flm::backend
+"""
+WIRING_CMAKE = """cmake_minimum_required(VERSION 3.22)
+# Defines gemma4e_npu, which the link list below resolves to.
+if(FLM_BUILD_GEMMA4E)
+    add_subdirectory(detail)
+endif()
+target_compile_definitions(flm PRIVATE __FLM_VERSION__=\\\\"${FLM_VERSION}\\\\")
+
+set(FLM_ENGINE_LINK_LIBS
+    q4_npu_eXpress
+    alpha_npu
+    gpufam_npu
+)
+
+list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)  # the source build's own when it builds one
+
+list(APPEND FLM_ENGINE_LINK_LIBS
+    speech_npu
+)
+
+if(NOT FLM_ENABLE_AUDIO)
+    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS speech_npu)
+endif()
+install(CODE "message(STATUS \\\\"list(APPEND FLM_ENGINE_LINK_LIBS x)\\\\")")
+target_link_libraries(flm PUBLIC ${FLM_ENGINE_LINK_LIBS})
+"""
+WIRING_SECONDS = {"_doc": "Measured build seconds of the dev-kit engine units.",
+                  "lin-xrt": {"setup": 54, "tail": 5, "units": {"alpha_npu": 9, "dequant": 4, "newm_npu": 12}},
+                  "win-xrt": {"setup": 90, "tail": 7, "units": {"alpha_npu": 20, "dequant": 6, "newm_npu": 30}}}
+WIRING_CLASH = '''#!/usr/bin/env python3
+"""Fails when two engine libraries define the same symbol."""
+import sys
+
+# The symbols every engine compiles from one header.
+ALLOWED_PREFIXES = {
+    "flm::npu::ert_failure_detail",
+}
+
+
+def main() -> int:
+    return 0 if ALLOWED_PREFIXES else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+WIRING_API_TEST = '''"""Alpha's API cases."""
+
+
+def test_alpha(client):
+    # the reply has a body
+    assert client.get("/v1/models")
+'''
+
+
+def wiring_files() -> dict:
+    """ModelWiring's base checkout: repository path -> text."""
+    def entry(name: str, family: str, **extra) -> dict:
+        return {"name": name, "details": {"family": family}, **extra}
+
+    catalog = {"model_path": "models", "models": {
+        "alpha": {"a": entry("Alpha-NPU2", "alpha")}, "gpufam": {"a": entry("Gpu-NPU2", "gpufam")},
+        "gpufam-oga-hipep": {"a": entry("Gpu-OGA", "gpufam", size=1)},
+        "speech": {"a": entry("Speech-NPU2", "speech")}, "gemma4e": {"a": entry("Gemma4e-NPU2", "gemma4e")},
+        "newm": {"a": entry("NewM-NPU2", "newm")}}}
+    engines = {"shared": ["q4nx"], "engines": {
+        f"{name}_npu": {"families": [name], "models": [f"{name}:a"], "uses": []}
+        for name in ("alpha", "gpufam", "speech", "gemma4e", "newm")}}
+    files = {changes.MODEL_LIST: json.dumps(catalog, indent=1), changes.DEVKIT_ENGINES: json.dumps(engines, indent=1),
+             changes.BUILTIN_FRONTENDS: WIRING_FRONTENDS, changes.BUILTIN_BACKENDS: WIRING_BACKENDS,
+             changes.PRODUCT_CMAKE: WIRING_CMAKE,
+             "src/detail/CMakeLists.txt": "add_library(gemma4e_npu SHARED ${GEMMA4E_SOURCES})\n",
+             changes.ENGINE_SECONDS: json.dumps(WIRING_SECONDS, indent=2),
+             ".github/script/ci/devkit_symbol_clash.py": WIRING_CLASH,
+             "src/test/openai_api_test/test_alpha.py": WIRING_API_TEST}
+    for name, cls in (("alpha", "Alpha"), ("gpufam", "Gpu"), ("speech", "Speech"), ("newm", "NewM")):
+        files[changes.FRONTEND_HEADER.format(name)] = f"class {cls} : public AutoModel {{\n}};\n"
+    return files
+
+
+class WiringRepo:
+    """A throwaway repository holding wiring_files() at its base commit,
+    whose head commit each test edits (ModelWiring; test_select.py's
+    agreement test reuses it)."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.git("init", "-q")
+        for rel, text in wiring_files().items():
+            self.write(rel, text)
+        self.base = self.commit()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def edit(self, rel: str, old: str, new: str) -> None:
+        """Replaces old (which must be there once) with new in rel."""
+        text = (self.root / rel).read_text(encoding="utf-8")
+        assert text.count(old) == 1, (rel, old)
+        self.write(rel, text.replace(old, new))
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def reset(self) -> None:
+        """Back to the base commit, for the next head."""
+        self.git("reset", "-q", "--hard", self.base)
+
+    def inputs(self) -> tuple:
+        """(Git for base...head, the head catalog's text, its engines.json)."""
+        git = changes.Git(self.root, self.base, self.commit())
+        return git, git.show("head", changes.MODEL_LIST), changes.DevkitEngines.parse(
+            git.show("head", changes.DEVKIT_ENGINES))
+
+
+class ModelWiring(unittest.TestCase):
+    """On a pull request, a new model's lines in the shared registries and
+    the engine link list reach its families alone (model_wiring), and
+    comment-only Python and engine build timings are no change
+    (drop_unchanged); anything else in those files, no git, and every other
+    event decide by the path, as before. A real repository: both rules read
+    the two sides from git."""
+
+    FRONTENDS, BACKENDS, CMAKE = changes.BUILTIN_FRONTENDS, changes.BUILTIN_BACKENDS, changes.PRODUCT_CMAKE
+    CLASH = ".github/script/ci/devkit_symbol_clash.py"
+    API_TEST = "src/test/openai_api_test/test_alpha.py"
+    EVENTS = ("merge_group", "push", "schedule", "workflow_dispatch", "")
+    # The outputs that tell a family's change from code no family owns.
+    KEYS = ("families", "one_model_families", "suites", "hipep", "hipep_families", "source", "families_only",
+            "panel", "run_tests", "devkit", "devkit_areas", "devkit_engines", "deb", "build", "api_modules")
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.repo = WiringRepo(root)
+
+    def decide(self, *files: str) -> changes.Decision:
+        """A pull request's decision for files changed between the base and
+        the head as it stands."""
+        git, catalog_text, engines = self.repo.inputs()
+        return changes.decide(list(files), git, catalog_text, engines, frozenset(), self.repo.root,
+                              pull_request=True)
+
+    def outs(self, *files: str) -> dict:
+        """event -> the outputs (KEYS) changes.py main gives on that event for
+        files changed between the base and the head as it stands: a pull
+        request's decision and every other event's."""
+        git, catalog_text, engines = self.repo.inputs()
+        out = {}
+        for pull_request in (True, False):
+            d = changes.decide(list(files), git, catalog_text, engines, frozenset(), self.repo.root,
+                               pull_request=pull_request)
+            for event in ("pull_request",) if pull_request else self.EVENTS:
+                d.pull_request, d.merge_group, d.push = pull_request, event == "merge_group", event == "push"
+                outputs = d.outputs()
+                out[event] = {k: outputs[k] for k in self.KEYS}
+        return out
+
+    def out(self, *files: str) -> dict:
+        """A pull request's outputs (KEYS)."""
+        outputs = self.decide(*files).outputs()
+        return {k: outputs[k] for k in self.KEYS}
+
+    def assert_by_path(self, *files: str) -> None:
+        """Every event, the pull request's too, decides files by their paths:
+        shared code (every suite, the server panel, Test Windows HIPEP)."""
+        for event, out in self.outs(*files).items():
+            with self.subTest(files=files, event=event):
+                self.assertEqual((out["suites"], out["hipep"], out["families_only"], out["families"],
+                                  out["one_model_families"]), ("all", "true", "false", "", ""))
+                self.assertEqual(out["panel"], "server" if event == "pull_request" else "")
+
+    def add_newm(self) -> None:
+        """newm's registrations and #includes, as its pull request adds them."""
+        self.repo.edit(self.FRONTENDS, '#include "AutoModel/modeling_gpufam.hpp"\n',
+                       '#include "AutoModel/modeling_gpufam.hpp"\n#include "AutoModel/modeling_newm.hpp"\n')
+        self.repo.edit(self.FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                       '    Register<Alpha>(registry, "alpha");\n    Register<NewM>(registry, "newm");\n')
+        self.repo.edit(self.BACKENDS, '#include "models/gpufam/flm/aie2p/gpufam_npu.hpp"\n',
+                       '#include "models/gpufam/flm/aie2p/gpufam_npu.hpp"\n'
+                       '#include "models/newm/flm/aie2p/newm_npu.hpp"\n')
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
+                       '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n'
+                       '    RegisterFlm<newm_npu>(registry, "newm");\n')
+
+    def test_a_new_models_registrations_reach_its_family_alone(self):
+        self.add_newm()
+        # The backend registry's family is its engine's (every model), the
+        # frontend registry's its frontend's (one model): the engine wins.
+        for files, fams, one in (((self.FRONTENDS,), "", "newm"), ((self.BACKENDS,), "newm", ""),
+                                 ((self.FRONTENDS, self.BACKENDS), "newm", "")):
+            with self.subTest(files=files):
+                d = self.decide(*files)
+                out = d.outputs()
+                self.assertEqual((out["families"], out["one_model_families"], out["suites"], out["families_only"],
+                                  out["panel"], out["hipep"], out["source"]),
+                                 (fams, one, "chat,prefix_cache,api", "true", "", "false", "false"))
+                self.assertIn(f"{files[0]}: only a model's wiring changed (registrations and #includes: +#include ",
+                              "\n".join(d.reasons))
+        # Every other event decides the registries by their path: code no family owns.
+        for event, out in self.outs(self.FRONTENDS, self.BACKENDS).items():
+            if event != "pull_request":
+                with self.subTest(event=event):
+                    self.assertEqual((out["families"], out["suites"], out["hipep"], out["families_only"], out["panel"]),
+                                     ("", "all", "true", "false", ""))
+
+    def test_a_family_with_an_oga_hipep_entry_keeps_test_windows_hipep(self):
+        # Its oga-hipep registration gains a feature: gpufam, as its engine's, and its
+        # smallest oga-hipep model beside the smoke model.
+        self.repo.edit(self.BACKENDS, "flm::oga::hipep_traits());",
+                       "flm::oga::hipep_traits(flm::backend::BackendFeature::kChatBatch));")
+        out = self.decide(self.BACKENDS).outputs()
+        self.assertEqual((out["families"], out["hipep"], out["hipep_families"], out["hipep_smoke"],
+                          out["families_only"], out["panel"]),
+                         ("gpufam", "true", "gpufam", f"{changes.HIPEP_SMOKE_MODEL},gpufam-oga-hipep:a", "true", ""))
+
+    def test_registries_fail_closed(self):
+        for why, path, old, new in (
+                ("a family that is no string", self.BACKENDS, '    RegisterFlm<alpha_npu>(registry, "alpha");\n',
+                 '    RegisterFlm<alpha_npu>(registry, "alpha");\n    RegisterFlm<newm_npu>(registry, kNewm);\n'),
+                ("another registry call", self.BACKENDS, '    RegisterFlm<alpha_npu>(registry, "alpha");\n',
+                 '    RegisterFlm<alpha_npu>(registry, "alpha");\n    RegisterAll(registry);\n'),
+                ("lines that stay reordered", self.FRONTENDS,
+                 '    Register<Alpha>(registry, "alpha");\n'
+                 '    Register<Gpu>(registry, "gpufam");   // its oga-hipep entry too\n',
+                 '    Register<Gpu>(registry, "gpufam");\n    Register<Alpha>(registry, "alpha");\n'),
+                ("an #include no family is found for", self.FRONTENDS, '#include "AutoModel/model_frontend.hpp"\n',
+                 '#include "AutoModel/model_frontend.hpp"\n#include "AutoModel/model_helpers.hpp"\n'),
+                ("code besides the registrations", self.FRONTENDS, "return own(device);", "return own(device, 1);"),
+                ("the body of a brace-less if", self.BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
+                 '    if (gpu()) RegisterFlm<gpufam_npu>(registry, "gpufam");\n'),
+                ("a new conditional block", self.FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                 '    Register<Alpha>(registry, "alpha");\n#ifdef FLM_NEWM\n    Register<NewM>(registry, "newm");\n'
+                 '#endif\n')):
+            with self.subTest(why=why):
+                self.repo.edit(path, old, new)
+                self.assert_by_path(path)
+                self.assertIn(f"{path}: not only a model's wiring (", "\n".join(self.decide(path).reasons))
+                self.repo.reset()
+
+    def test_wiring_that_reaches_no_listed_family_is_decided_by_its_path(self):
+        # Comments alone, or the line of a family no catalog entry has, reach
+        # nothing a run could test: the path decides, as before, not every
+        # suite with no panel.
+        for why, path, old, new in (
+                ("a comment", self.BACKENDS, "    RegisterFlm<alpha_npu>", "    // alpha first\n    RegisterFlm<alpha_npu>"),
+                ("a comment in the link list", self.CMAKE, "    alpha_npu\n", "    alpha_npu  # the first engine\n"),
+                ("an unlisted family", self.FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                 '    Register<Alpha>(registry, "alpha");\n    Register<Alpha>(registry, "ghost");\n')):
+            with self.subTest(why=why):
+                self.repo.edit(path, old, new)
+                self.assert_by_path(path)
+                self.assertIn("which reaches no family the head catalog lists): decided by its path",
+                              "\n".join(self.decide(path).reasons))
+                self.repo.reset()
+
+    def test_registry_lines_read_two_ways_fail_closed(self):
+        # A // comment that ends in a backslash and then spaces takes the next
+        # line on GCC and Clang, not on an older MSVC; a registry call inside
+        # a registration's arguments registers a family unseen.
+        for why, path, old, new in (
+                ("a backslash and then spaces", self.FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                 '    Register<Alpha>(registry, "alpha");   // see docs\\  \n'),
+                ("a registry call in the arguments", self.BACKENDS, "flm::oga::hipep_factory(),",
+                 '(registry.replace_backend("alpha", kFlmBackendId, flm::oga::hipep_factory()), '
+                 "flm::oga::hipep_factory()),"),
+                ("a registration in a lambda", self.FRONTENDS, "return std::make_unique<Gemma_Embedding>(",
+                 'Register<Alpha>(registry, "gpufam"); return std::make_unique<Gemma_Embedding>('),
+                ("a NUL byte", self.FRONTENDS, "// its oga-hipep entry too", "// its oga-hipep entry\0 too")):
+            with self.subTest(why=why):
+                self.repo.edit(path, old, new)
+                self.assert_by_path(path)
+                self.assertIn(f"{path}: not only a model's wiring (", "\n".join(self.decide(path).reasons))
+                self.repo.reset()
+        # A backslash right before the newline takes the next line on every
+        # compiler: that registration is gone, so its family counts.
+        self.repo.edit(self.FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                       '    Register<Alpha>(registry, "alpha");   // see docs\\\n')
+        self.assertEqual(self.out(self.FRONTENDS)["one_model_families"], "gpufam")
+        self.assertEqual(changes.link_list_items(WIRING_CMAKE + "\0x\n"), (None, "a NUL byte"))
+
+    def test_lines_moved_into_another_block(self):
+        # The same lines in another order, one moved into the #ifndef block:
+        # which registration wins can depend on it.
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<alpha_npu>(registry, "alpha");\n', "")
+        self.repo.edit(self.BACKENDS, '#ifndef FLM_NO_AUDIO\n    RegisterFlm<speech_npu>',
+                       '#ifndef FLM_NO_AUDIO\n    RegisterFlm<alpha_npu>(registry, "alpha");\n    RegisterFlm<speech_npu>')
+        self.assert_by_path(self.BACKENDS)
+        self.assertIn("(the same lines in another order)", "\n".join(self.decide(self.BACKENDS).reasons))
+        # Beside a new line, the moved one reads as removed and added: its family counts too.
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
+                       '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n')
+        out = self.out(self.BACKENDS)
+        self.assertEqual((out["families"], out["families_only"], out["panel"]), ("alpha,newm", "true", ""))
+
+    def test_a_registration_with_more_string_arguments(self):
+        # The aie4 dev kit's RegisterFlm<engine>(registry, "family", "library").
+        self.repo.edit(self.BACKENDS, 'RegisterFlm<alpha_npu>(registry, "alpha");',
+                       'RegisterFlm<alpha_npu>(registry, "alpha", "alpha_npu_aie4");')
+        out = self.out(self.BACKENDS)
+        self.assertEqual((out["families"], out["families_only"], out["panel"]), ("alpha", "true", ""))
+        self.assertEqual(changes.registry_items(WIRING_BACKENDS.replace(
+            '(registry, "alpha");', '(registry, "alpha", kAie4);'))[0], None)
+
+    def add_speech_engine(self) -> None:
+        """A speech engine (qwen3_asr_npu, ASR_ONLY) serving r2t2 in the head's
+        engines.json and catalog, which its pull request wires in."""
+        engines = json.loads((self.repo.root / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        engines["engines"]["qwen3_asr_npu"] = {"families": ["r2t2"], "models": ["r2t2:a"], "uses": []}
+        self.repo.write(changes.DEVKIT_ENGINES, json.dumps(engines, indent=1))
+        catalog = json.loads((self.repo.root / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        catalog["models"]["r2t2"] = {"a": {"name": "R2T2-NPU2", "details": {"family": "r2t2"}}}
+        self.repo.write(changes.MODEL_LIST, json.dumps(catalog, indent=1))
+
+    def test_wiring_of_a_family_speech_code_serves(self):
+        self.add_speech_engine()
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n',
+                       '    RegisterFlm<speech_npu>(registry, "speech");\n'
+                       '    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n')
+        self.repo.edit(self.CMAKE, "    speech_npu\n)", "    speech_npu\n    qwen3_asr_npu\n)")
+        for files in ((self.BACKENDS,), (self.CMAKE,), (self.BACKENDS, self.CMAKE)):
+            with self.subTest(files=files):
+                d = self.decide(*files)
+                out = d.outputs()
+                # As an ASR_ONLY file of the engine's: the whole ASR set and the
+                # server panel, the change unconfined; still no every suite or HIPEP.
+                self.assertEqual((out["families"], out["asr_full"], out["suites"], out["panel"],
+                                  out["families_only"], out["hipep"]),
+                                 ("r2t2", "true", "asr", "server", "false", "false"))
+                self.assertIn("wires the speech code of r2t2", d.unconfined)
+        for event, out in self.outs(self.BACKENDS).items():
+            if event != "pull_request":
+                with self.subTest(event=event):
+                    self.assertEqual((out["families"], out["suites"], out["hipep"]), ("", "all", "true"))
+
+    def test_a_library_the_models_from_source_packages_link_against_their_own(self):
+        # gemma4e_flash compiles the code of gemma4e_npu, which the
+        # models-from-source build builds: those packages link it against it.
+        engines = json.loads((self.repo.root / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        engines["engines"]["gemma4e_flash"] = {"families": ["gemma4e-flash"], "models": [], "uses": ["gemma4e_npu"]}
+        self.repo.write(changes.DEVKIT_ENGINES, json.dumps(engines, indent=1))
+        catalog = json.loads((self.repo.root / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        catalog["models"]["gemma4e-flash"] = {"a": {"name": "Gemma4e-Flash-NPU2", "details": {"family": "gemma4e-flash"}}}
+        self.repo.write(changes.MODEL_LIST, json.dumps(catalog, indent=1))
+        self.repo.edit(self.CMAKE, "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)",
+                       "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)\nlist(APPEND FLM_ENGINE_LINK_LIBS gemma4e_flash)")
+        out = self.out(self.CMAKE)
+        self.assertEqual((out["families"], out["source"], out["families_only"]), ("gemma4e-flash", "true", "true"))
+        # One whose code the built library compiles, too.
+        self.repo.reset()
+        engines["engines"] = {**json.loads(wiring_files()[changes.DEVKIT_ENGINES])["engines"]}
+        engines["engines"]["gemma4e_npu"]["uses"] = ["alpha_npu"]
+        self.repo.write(changes.DEVKIT_ENGINES, json.dumps(engines, indent=1))
+        self.repo.edit(self.CMAKE, "    alpha_npu\n", "")
+        out = self.out(self.CMAKE)
+        self.assertEqual((out["families"], out["source"]), ("alpha", "true"))
+        self.assertEqual(changes.source_build_reach(None, frozenset({"gemma4e_npu"})), None)
+
+    def test_the_engine_link_list(self):
+        for where, old, new in (
+                ("in a block", "    gpufam_npu\n)\n", "    gpufam_npu\n    newm_npu\n)\n"),
+                ("a statement beside the others", "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)",
+                 "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)\nlist(APPEND FLM_ENGINE_LINK_LIBS newm_npu)")):
+            with self.subTest(where=where):
+                self.repo.edit(self.CMAKE, old, new)
+                d = self.decide(self.CMAKE)
+                out = d.outputs()
+                # Still a build and .deb input; no models-from-source, Test Windows HIPEP or every suite.
+                self.assertEqual((out["families"], out["suites"], out["source"], out["hipep"], out["deb"], out["build"],
+                                  out["families_only"], out["panel"]),
+                                 ("newm", "chat,prefix_cache,api", "false", "false", "true", "true", "true", ""))
+                self.assertIn(f"{self.CMAKE}: only a model's wiring changed (engine link list: +newm_npu)",
+                              "\n".join(d.reasons))
+                for event, out in self.outs(self.CMAKE).items():
+                    if event != "pull_request":
+                        self.assertEqual((out["families"], out["suites"], out["source"], out["hipep"], out["deb"]),
+                                         ("", "all", "true", "true", "true"), event)
+                self.repo.reset()
+        # A library the models-from-source build defines (src/detail: add_library) still runs those jobs.
+        self.repo.edit(self.CMAKE, "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)", "")
+        out = self.out(self.CMAKE)
+        self.assertEqual((out["families"], out["source"], out["families_only"]), ("gemma4e", "true", "true"))
+        self.repo.reset()
+        # A family with an oga-hipep entry keeps Test Windows HIPEP.
+        self.repo.edit(self.CMAKE, "    gpufam_npu\n", "")
+        out = self.out(self.CMAKE)
+        self.assertEqual((out["families"], out["hipep"], out["hipep_families"], out["panel"]),
+                         ("gpufam", "true", "gpufam", ""))
+
+    def test_the_engine_link_list_fails_closed(self):
+        for why, old, new in (
+                ("a library no engine is", "    gpufam_npu\n)", "    gpufam_npu\n    mystery_npu\n)"),
+                ("a shared library", "    q4_npu_eXpress\n", ""),
+                ("another per-engine list", "REMOVE_ITEM FLM_ENGINE_LINK_LIBS speech_npu",
+                 "REMOVE_ITEM FLM_ENGINE_LINK_LIBS speech_npu newm_npu"),
+                ("a variable", "    gpufam_npu\n)", "    gpufam_npu\n    ${NEWM_LIB}\n)"),
+                ("set became append", "set(FLM_ENGINE_LINK_LIBS", "list(APPEND FLM_ENGINE_LINK_LIBS"),
+                ("lines that stay reordered", "    alpha_npu\n    gpufam_npu\n", "    gpufam_npu\n    alpha_npu\n"),
+                ("a line elsewhere", "cmake_minimum_required(VERSION 3.22)", "cmake_minimum_required(VERSION 3.24)")):
+            with self.subTest(why=why):
+                self.repo.edit(self.CMAKE, old, new)
+                self.assert_by_path(self.CMAKE)
+                self.assertEqual(self.out(self.CMAKE)["source"], "true")
+                self.repo.reset()
+
+    def test_engine_build_timings(self):
+        seconds = json.loads(json.dumps(WIRING_SECONDS))
+        seconds["lin-xrt"]["units"]["alpha_npu"] = 11.5
+        seconds["win-xrt"]["units"].pop("newm_npu")
+        seconds["lin-xrt"]["units"]["flint_npu"] = 16
+        self.repo.write(changes.ENGINE_SECONDS, json.dumps(seconds, indent=2))
+        d = self.decide(changes.ENGINE_SECONDS)
+        out = d.outputs()
+        self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_engines"], out["build"]),
+                         ("false", "none", "false", "", "false"))
+        self.assertEqual(d.inert, [changes.ENGINE_SECONDS])
+        self.assertIn("engine build timings", out["summary"])
+        # Beside a model's own change it unconfines nothing.
+        out = self.out(changes.ENGINE_SECONDS, "src/include/models/newm/flm/aie2p/newm_npu.hpp")
+        self.assertEqual((out["families"], out["families_only"], out["panel"], out["suites"], out["devkit"]),
+                         ("newm", "true", "", "chat,prefix_cache,api", "false"))
+        for event, out in self.outs(changes.ENGINE_SECONDS).items():
+            if event != "pull_request":
+                with self.subTest(event=event):
+                    self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"], out["devkit_engines"]),
+                                     ("true", "all", "xclbin,dll,converter,pybind,launchlib", "all"))
+
+    def test_timing_table_edits_fail_closed(self):
+        base = json.dumps(WIRING_SECONDS)
+        self.assertIsNone(changes.timing_table_edit(base, base))
+        for why, edit in (("a runtime added", lambda s: s.update({"lin-hrx": s["lin-xrt"]})),
+                          ("a setup key added", lambda s: s["lin-xrt"].update({"cache": 3})),
+                          ("the _doc edited", lambda s: s.update({"_doc": "refreshed"})),
+                          ("seconds that are a string", lambda s: s["lin-xrt"]["units"].update({"alpha_npu": "9"})),
+                          ("seconds that are true", lambda s: s["lin-xrt"]["units"].update({"alpha_npu": True})),
+                          ("negative seconds", lambda s: s["lin-xrt"]["units"].update({"newm_npu": -1})),
+                          ("seconds that are a list", lambda s: s["lin-xrt"].update({"tail": [5]}))):
+            with self.subTest(why=why):
+                seconds = json.loads(base)
+                edit(seconds)
+                self.assertIsNotNone(changes.timing_table_edit(base, json.dumps(seconds)))
+        for head in (None, "{", "[]", base.replace('"setup": 54', '"setup": NaN')):
+            with self.subTest(head=head):
+                self.assertIsNotNone(changes.timing_table_edit(base, head))
+        self.repo.write(changes.ENGINE_SECONDS, json.dumps({**WIRING_SECONDS, "_doc": "refreshed"}))
+        out = self.out(changes.ENGINE_SECONDS)
+        self.assertEqual((out["devkit_engines"], out["suites"], out["panel"]), ("all", "all", "server"))
+
+    def test_comment_only_python(self):
+        self.repo.edit(self.CLASH, "# The symbols every engine compiles from one header.",
+                       "# The symbols every engine (alpha_npu, newm_npu) compiles\n# from one header.")
+        self.repo.edit(self.API_TEST, "    # the reply has a body\n", "\n    # the reply has a body, a list\n")
+        d = self.decide(self.CLASH, self.API_TEST)
+        out = d.outputs()
+        self.assertEqual((out["run_tests"], out["devkit"], out["hipep"], out["api_modules"], out["build"]),
+                         ("false", "false", "false", "", "false"))
+        self.assertEqual(d.inert, [self.CLASH, self.API_TEST])
+        for event, out in self.outs(self.CLASH, self.API_TEST).items():
+            if event != "pull_request":
+                with self.subTest(event=event):
+                    self.assertEqual((out["run_tests"], out["suites"], out["devkit_engines"], out["api_modules"]),
+                                     ("true", "all", "all", "test_alpha"))
+
+    def test_python_that_runs_differently_fails_closed(self):
+        clash = WIRING_CLASH
+        shebang = "#!/usr/bin/env python3\n"
+        for why, head in (("a docstring", clash.replace("Fails when", "Fails if").encode()),
+                          ("code", clash.replace('"flm::npu::ert_failure_detail",',
+                                                 '"flm::npu::ert_failure_detail",\n    "x",').encode()),
+                          ("its #! line", clash.replace(shebang, "#!/usr/bin/env python2\n").encode()),
+                          # The kernel reads python3\r as the interpreter's name.
+                          ("its #! line ending", clash.replace("\n", "\r\n").encode()),
+                          ("a byte order mark", changes.UTF8_BOM + clash.encode()),
+                          ("a coding declaration", clash.replace(shebang, shebang + "# -*- coding: latin-1 -*-\n")
+                           .encode()),
+                          ("text that is not UTF-8", clash.replace("# The symbols", "# The symbols \xe9")
+                           .encode("latin-1")),
+                          ("text that does not parse", (clash + "def (\n").encode()),
+                          ("quotes", clash.replace('"flm::npu::ert_failure_detail",',
+                                                   "'flm::npu::ert_failure_detail',").encode())):
+            with self.subTest(why=why):
+                (self.repo.root / self.CLASH).write_bytes(head)
+                self.assertIsNotNone(changes.comment_only_python(self.repo.inputs()[0], self.CLASH))
+                self.assertEqual(self.out(self.CLASH)["devkit_engines"], "all")
+        # A file made executable or a symlink, one a side lacks (added,
+        # deleted), git showing no change, or no git at all.
+        self.repo.write(self.CLASH, clash)
+        os.chmod(self.repo.root / self.CLASH, 0o700)
+        self.assertEqual(changes.comment_only_python(self.repo.inputs()[0], self.CLASH),
+                         "its file mode changed, or it is no regular file")
+        self.repo.reset()
+        (self.repo.root / self.CLASH).unlink()
+        os.symlink("devkit_symbol_clash_v2.py", self.repo.root / self.CLASH)
+        self.assertEqual(changes.comment_only_python(self.repo.inputs()[0], self.CLASH), "its type changed (T)")
+        self.repo.reset()
+        self.repo.write("tools/new_tool.py", "# a new tool\n")
+        self.assertEqual(changes.comment_only_python(self.repo.inputs()[0], "tools/new_tool.py"), "it is added")
+        self.assertEqual(changes.comment_only_python(self.repo.inputs()[0], self.API_TEST), "git shows no change to it")
+        self.assertIsNotNone(changes.comment_only_python(None, self.CLASH))
+
+    def test_python_change(self):
+        # The same syntax tree and tokens: comments, blank lines, indentation,
+        # line breaks inside brackets or after a backslash, line endings
+        # (no #! line). Anything else, the syntax tree aside, counts too: a
+        # quote or bracket an older Python reads apart.
+        base = 'def f(a, b):\n  """Adds."""\n  return (a +\n          b)  # sum\n'
+        for why, head in (("comments", 'def f(a, b):\n  """Adds."""\n  # the sum\n  return (a +\n          b)\n'),
+                          ("indentation", 'def f(a, b):\n    """Adds."""\n    return (a +\n            b)\n'),
+                          ("line breaks", 'def f(a, b):\n\n  """Adds."""\n  return (a + b)\n'),
+                          ("a backslash", 'def f(a, b):\n  """Adds."""\n  return (a + \\\n b)\n'),
+                          ("line endings", base.replace("\n", "\r\n"))):
+            with self.subTest(why=why):
+                self.assertIsNone(changes.python_change(base.encode(), head.encode()))
+        for why, head in (("a docstring", base.replace("Adds.", "Sums.")),
+                          ("quotes", base.replace('"""Adds."""', "'''Adds.'''")),
+                          ("brackets", base.replace("return (a +\n          b)", "return a + b")),
+                          ("a semicolon", base.replace("b)  # sum", "b);  # sum")),
+                          ("strings joined", base.replace('"""Adds."""', '"Ad" "ds."'))):
+            with self.subTest(why=why):
+                self.assertIsNotNone(changes.python_change(base.encode(), head.encode()))
+        # Nested quotes in an f-string: one syntax tree on Python 3.12, which
+        # alone reads the second; parenthesized with-items, before 3.10.
+        f_old, f_new = 'x = f"{d[\'a\']}"\n', 'x = f"{d["a"]}"\n'
+        self.assertIsNotNone(changes.python_change(f_old.encode(), f_new.encode()))
+        w_old, w_new = "with open(p) as fh:\n    pass\n", "with (open(p) as fh):\n    pass\n"
+        self.assertIsNotNone(changes.python_change(w_old.encode(), w_new.encode()))
+        # A space inside an f-string's braces, which Python 3.12 alone reads;
+        # an f-string kept as it is beside a comment is no change.
+        self.assertIsNotNone(changes.python_change(b'x = f"{x!r}"\n', b'x = f"{x!r }"\n'))
+        self.assertIsNone(changes.python_change(b'x = f"{x!r}"\n', b'x = f"{x!r}"  # repr\n'))
+
+    def test_python_sides_are_read_in_a_fixed_number_of_git_calls(self):
+        # One diff --raw for the modes, one cat-file --batch for the blobs
+        # (and the partial clone's prefetch), however many files changed.
+        paths = [f"tools/tool_{i}.py" for i in range(5)]
+        for path in paths:
+            self.repo.write(path, "X = 1  # one\n")
+        self.repo.base = self.repo.commit()
+        for path in paths:
+            self.repo.edit(path, "# one", "# the first")
+        git = self.repo.inputs()[0]
+        calls = []
+        for name in ("_git", "_git_bytes"):
+            method = getattr(git, name)
+            setattr(git, name, lambda *args, method=method, **kw: calls.append(args[0]) or method(*args, **kw))
+        d = changes.Decision(pull_request=True)
+        self.assertEqual(changes.drop_unchanged(d, paths, git), [])
+        self.assertEqual(d.inert, paths)
+        self.assertEqual(calls, ["diff", "diff", "cat-file"])
+
+    def test_without_git_the_paths_decide(self):
+        # --files with no base: no side to read, so every rule falls back to the path.
+        out = cli("--files", self.CMAKE, self.BACKENDS, changes.ENGINE_SECONDS, self.CLASH, "--event", "pull_request")
+        self.assertEqual((out["suites"], out["hipep"], out["source"], out["panel"], out["devkit_engines"]),
+                         ("all", "true", "true", "server", "all"))
+
+
+class WiringGuards(unittest.TestCase):
+    """The checkout's registries and link list parse as model_wiring reads
+    them: a refactor that stops them (a registration form it does not know,
+    a variable in the link list) would quietly send every model pull request
+    back to the whole tier."""
+
+    def text(self, path: str) -> str:
+        return (changes.REPO_ROOT / path).read_text(encoding="utf-8")
+
+    def test_the_registries_parse(self):
+        for path in (changes.BUILTIN_FRONTENDS, changes.BUILTIN_BACKENDS):
+            with self.subTest(path=path):
+                parsed, why = changes.registry_items(self.text(path))
+                self.assertIsNotNone(parsed, why)
+                registered = [key for run in parsed[1] for kind, key, _ in run if kind == "register"]
+                code = changes.cpp_code(self.text(path))
+                body = code[code.index("register_builtin_"):]
+                calls = re.findall(r'\bRegister\w*\s*<[^>]*>\s*\(\s*registry\s*,\s*"([^"]+)"', body)
+                calls += re.findall(r'\bregistry\s*\.\s*(?:register|replace)_\w+\s*\(\s*"([^"]+)"', body)
+                self.assertEqual(sorted(registered), sorted(calls))
+                self.assertTrue(registered)
+                # The file against itself: no line changed, no family.
+                wiring, _ = changes.registry_change(path, self.text(path), self.text(path), {},
+                                                    changes.checkout_family_tables())
+                self.assertEqual(wiring.families, ())
+
+    def test_the_link_list_parses(self):
+        text = self.text(changes.PRODUCT_CMAKE)
+        parsed, why = changes.link_list_items(text)
+        self.assertIsNotNone(parsed, why)
+        names = [n for run in parsed[1] for _, statement in run for n in statement]
+        self.assertIn("q4_npu_eXpress", names)
+        listed = re.findall(r"^\s*(?:set|list)\s*\(\s*(?:APPEND\s+)?FLM_ENGINE_LINK_LIBS\b([^)]*)\)",
+                            changes.cmake_code(text), re.MULTILINE)
+        self.assertEqual(names, [n for body in listed for n in body.split()])
+        engines = changes.load_devkit_engines()
+        wiring, _ = changes.link_list_change(text, text, changes.checkout_family_tables(), changes.REPO_ROOT, engines)
+        self.assertEqual((wiring.families, wiring.source), ((), False))
+        # The models-from-source build defines the gemma4e engine the list
+        # links, and links every engine that compiles its code against it.
+        built = changes.source_build_libraries(changes.REPO_ROOT)
+        self.assertIn("gemma4e_npu", built)
+        users = {name for name, entry in engines.engines.items() if "gemma4e_npu" in entry["uses"]}
+        self.assertTrue(users)
+        self.assertLessEqual(users | {"gemma4e_npu"}, changes.source_build_reach(engines, built))
+
+    def test_speech_engines_are_found(self):
+        # Every engine whose library is speech code (ASR_ONLY) serves only
+        # speech families (speech_families), so its wiring runs the ASR set.
+        tables = changes.checkout_family_tables()
+        speech = changes.speech_families(tables)
+        asr = [name for name in tables.engines if changes.ASR_ONLY.match(f"src/lib/xrt/lib{name}_npu.so")]
+        self.assertTrue(asr)
+        for name in asr:
+            with self.subTest(engine=name):
+                self.assertLessEqual(set(tables.engine(name) or ()), speech)
+
+
 if __name__ == "__main__":
     unittest.main()

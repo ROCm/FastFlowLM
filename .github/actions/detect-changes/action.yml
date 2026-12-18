@@ -244,10 +244,12 @@ outputs:
     description: >
       "true" on a pull request whose every changed product file is confined
       to the model families it names (an engine library, engine or frontend
-      code, catalog entries; changes.py families_only): the pr tier tests
-      those families and the required models only, not one model of every
-      other family nor the api suite's fixed models. "false" otherwise, and
-      on every other event, which keep the whole pr tier.
+      code, catalog entries, a new model's registrations and engine link
+      line but a speech model's; changes.py families_only, model_wiring):
+      the pr tier tests those families and the required models only, not
+      one model of every other family nor the api suite's fixed models.
+      "false" otherwise, and on every other event, which keep the whole pr
+      tier.
     value: ${{ steps.changes.outputs.families_only }}
   panel:
     description: >

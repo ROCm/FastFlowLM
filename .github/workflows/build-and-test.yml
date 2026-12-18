@@ -402,8 +402,12 @@ jobs:
       # changes.py families_only: "true" on a pull request whose changed
       # product files reach only their own model families; the product test
       # jobs then test those families (and the required models) alone, not
-      # the pr tier's one model of every family. Pushes, the merge queue and
-      # the nightly always get the whole tier.
+      # the pr tier's one model of every family. A new model's lines in the
+      # shared registries and engine link list count as its own
+      # (model_wiring; a speech model's, as its speech code, run the whole
+      # ASR set and the server panel too), comment-only Python and engine
+      # build timings as no change (drop_unchanged). Pushes, the merge queue
+      # and the nightly always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
       # a pull request whose change reaches beyond the families it names; the

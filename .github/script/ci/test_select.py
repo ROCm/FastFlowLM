@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -735,6 +736,73 @@ class Rules(unittest.TestCase):
                 self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
                 self.assertEqual(a["source"], str(job in ("test-win-source", "build-lin-extension-xrt")).lower())
                 self.assertEqual(a["devkit"], str(job == "devkit-engines-check").lower())
+
+    def test_a_models_wiring_and_unchanged_files_agree(self):
+        # changes.model_wiring and changes.drop_unchanged decide for both, from
+        # git: on a pull request a new model's registrations and link line
+        # reach its family alone, and comment-only Python and engine build
+        # timings are no change; anything else in those files, and every
+        # other event, keep the path's rule (test_changes.ModelWiring).
+        import test_changes as tc
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        repo, s = tc.WiringRepo(root), Shared.load()
+        clash, seconds = ".github/script/ci/devkit_symbol_clash.py", changes.ENGINE_SECONDS
+        edits = {
+            "a new model": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
+                             '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n'),
+                            (changes.BUILTIN_FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                             '    Register<Alpha>(registry, "alpha");\n    Register<NewM>(registry, "newm");\n'),
+                            (changes.PRODUCT_CMAKE, "    gpufam_npu\n)\n", "    gpufam_npu\n    newm_npu\n)\n"),
+                            (seconds, '"newm_npu": 12', '"newm_npu": 13'),
+                            (clash, "# The symbols every", "# The symbols that every")],
+            "more than that": [(changes.PRODUCT_CMAKE, "VERSION 3.22", "VERSION 3.24"),
+                               (seconds, "Measured build", "Measured median build"),
+                               (clash, '"flm::npu::ert_failure_detail",', '"flm::npu::ert_failure_detail", "x",')],
+            # Comments alone and a line moved into the #ifndef block keep the
+            # path's rule; a speech engine's lines run the whole ASR set and
+            # the server panel too (its engines.json row and catalog entry are
+            # in the head, setup, but not among the files).
+            "comments alone": [(changes.BUILTIN_BACKENDS, "    RegisterFlm<alpha_npu>",
+                                "    // alpha first\n    RegisterFlm<alpha_npu>")],
+            "a moved line": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<alpha_npu>(registry, "alpha");\n'
+                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n#ifndef FLM_NO_AUDIO\n',
+                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n#ifndef FLM_NO_AUDIO\n'
+                              '    RegisterFlm<alpha_npu>(registry, "alpha");\n')],
+            "a speech engine": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n',
+                                 '    RegisterFlm<speech_npu>(registry, "speech");\n'
+                                 '    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n'),
+                                (changes.PRODUCT_CMAKE, "    speech_npu\n)", "    speech_npu\n    qwen3_asr_npu\n)")]}
+        setup = {"a speech engine": [
+            (changes.DEVKIT_ENGINES, '"engines": {',
+             '"engines": {\n  "qwen3_asr_npu": {"families": ["r2t2"], "models": [], "uses": []},'),
+            (changes.MODEL_LIST, '"models": {',
+             '"models": {\n  "r2t2": {"a": {"name": "R2T2-NPU2", "details": {"family": "r2t2"}}},')]}
+        for name, changed in edits.items():
+            repo.reset()
+            for path, old, new in changed + setup.get(name, []):
+                repo.edit(path, old, new)
+            files = [path for path, _, _ in changed]
+            git, catalog_text, engines = repo.inputs()
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(change=name, event=event):
+                    pull_request = event == "pull_request"
+                    legacy = changes.decide(files, git, catalog_text, engines, frozenset(), root, pull_request)
+                    ours = ci_select.decide(files, s.manifest, git, catalog_text, engines, frozenset(), root,
+                                            pull_request)
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = pull_request, event == "merge_group", event == "push"
+                    legacy, ours = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                    narrowed = pull_request and name == "a new model"
+                    if name in ("a new model", "more than that"):
+                        self.assertEqual((ours["families_only"], ours["devkit"]),
+                                         ("true", "false") if narrowed else ("false", "true"))
+                    self.assertEqual(ours["families_only"], str(narrowed).lower())
+                    if pull_request and name != "a new model":
+                        self.assertEqual(ours["panel"], "server")
+                    if pull_request and name == "a speech engine":
+                        self.assertEqual((ours["families"], ours["asr_full"], ours["suites"]), ("r2t2", "true", "asr"))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the
