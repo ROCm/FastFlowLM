@@ -7,10 +7,12 @@ repository variable CI_MQ_LIVE with a small evaluator of GitHub's expression
 language (Expr below), so a condition is tested as GitHub would read it and
 not as text.
 
-What they hold: nothing changes while CI_MQ_LIVE is unset or "false" (every
-event runs what it ran before the merge_group trigger), a merge queue entry
-(merge_group) is gated, tested on every variant and judged by summary as a
-pull request is, and an entry's run never cancels another's.
+What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
+ran before the merge_group trigger, but for a push to main the queue tested,
+which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
+out) unless CI_PUSH_RETEST is "true"; a merge queue entry (merge_group) is
+gated, tested on every variant and judged by summary as a pull request is,
+and an entry's run never cancels another's.
 """
 
 from __future__ import annotations
@@ -623,38 +625,82 @@ class DevkitBuildCallers(unittest.TestCase):
 
 
 class PushToMain(unittest.TestCase):
-    """CI_MQ_LIVE "true": a push to main the queue tested runs no NPU test;
-    any other push, and every other event, as before."""
+    """A push to main the queue tested runs no NPU test, whatever CI_MQ_LIVE
+    says; CI_PUSH_RETEST "true" re-tests it, the rollback. Any other push,
+    and every other event, as before."""
 
     @classmethod
     def setUpClass(cls):
         cls.wf = read(WORKFLOW)
 
-    def test_nothing_changes_while_it_is_off(self):
+    def test_every_other_push_and_event_runs_as_before(self):
         for event in ("pull_request", "push", "push-tag", "schedule", "workflow_dispatch"):
-            for live in (None, "", "false"):
+            for live in LIVE_VALUES:
                 for tested in ("", "true"):
+                    if event == "push" and tested == "true":
+                        continue  # the queue-tested push, below
                     ctx = context(event, live, outputs={"mq-tested": tested})
                     for name in SELF_HOSTED:
                         with self.subTest(event=event, live=live, tested=tested, job=name):
                             self.assertTrue(runs(self.wf, name, ctx))
 
-    def test_a_queued_push_runs_no_npu_test_once_live(self):
-        for name in SELF_HOSTED + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
-            with self.subTest(job=name):
-                ctx = context("push", "true", outputs={"mq-tested": "true", "install-tests": "true"})
-                self.assertFalse(runs(self.wf, name, ctx))
+    def test_a_queued_push_runs_no_npu_test(self):
+        for live in LIVE_VALUES:
+            for name in SELF_HOSTED + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+                with self.subTest(job=name, live=live):
+                    # Test Windows HIPEP's matrix on such a push is what the
+                    # queue left out ("Pick HIPEP machines" --queue-tested): usually none.
+                    ctx = context("push", live, outputs={"mq-tested": "true", "install-tests": "true",
+                                                         "hipep-machines": "[]"})
+                    self.assertFalse(runs(self.wf, name, ctx))
+        # A kind the queue left out for size (the Halo, for gpt-oss): HIPEP runs it.
+        ctx = context("push", outputs={"mq-tested": "true", "hipep-machines": '[{"id": "stx-halo"}]'})
+        self.assertTrue(runs(self.wf, "test-win-hipep", ctx))
         for name in SELF_HOSTED:
             with self.subTest(job=name, why="bypass"):
                 # Not tested by the queue (a bypass, or no answer): as before.
-                self.assertTrue(runs(self.wf, name, context("push", "true", outputs={"mq-tested": ""})))
+                self.assertTrue(runs(self.wf, name, context("push", outputs={"mq-tested": ""})))
             for event in ("push-tag", "schedule", "workflow_dispatch", "pull_request", "merge_group"):
                 with self.subTest(job=name, event=event):
                     ctx = context(event, "true", outputs={"mq-tested": "true"})
                     self.assertTrue(runs(self.wf, name, ctx))
 
+    def test_the_retest_switch(self):
+        """CI_PUSH_RETEST "true" (the old path) re-tests a queue-tested push;
+        anything else skips it. Each job's rule reads it, not CI_MQ_LIVE."""
+        others = tuple(n for n in SELF_HOSTED if n != "test-win-hipep")
+        for setting, want in (("true", True), ("false", False), ("", False), (None, False)):
+            variables = {} if setting is None else {"CI_PUSH_RETEST": setting}
+            for name in others + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+                with self.subTest(setting=setting, job=name):
+                    ctx = context("push", outputs={"mq-tested": "true", "install-tests": "true"},
+                                  variables=variables)
+                    self.assertEqual(runs(self.wf, name, ctx), want)
+        for name in others + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+            with self.subTest(job=name):
+                cond = value(job(self.wf, name), "if", 4)
+                self.assertIn("(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true')",
+                              cond)
+                self.assertNotIn("CI_MQ_LIVE", cond)
+        # Test Windows HIPEP leaves it to its matrix: "Pick HIPEP machines"
+        # passes --queue-tested exactly when the other jobs skip the push.
+        cond = value(job(self.wf, "test-win-hipep"), "if", 4)
+        self.assertNotIn("mq-tested", cond)
+        self.assertIn("(needs.changes.outputs.hipep-machines != '[]')", cond)
+        pick = step(job(self.wf, "changes"), "Pick HIPEP machines")
+        source = value(pick, "QUEUE_TESTED", 10)
+        self.assertIn('if [ "${QUEUE_TESTED}" = "true" ]; then mq=(--queue-tested); fi', pick)
+        for event in EVENTS:
+            for tested in ("", "true"):
+                for setting in (None, "", "false", "true"):
+                    with self.subTest(event=event, tested=tested, setting=setting):
+                        ctx = context(event, variables={} if setting is None else {"CI_PUSH_RETEST": setting})
+                        ctx["steps"] = {"provenance": {"outputs": {"tested": tested}}}
+                        want = event == "push" and tested == "true" and setting != "true"
+                        self.assertEqual(truthy(evaluate(source, ctx)), want)
+
     def test_the_builds_still_run_on_a_queued_push(self):
-        ctx = context("push", "true", outputs={"mq-tested": "true"})
+        ctx = context("push", outputs={"mq-tested": "true"})
         for name in ("build-lin-xrt-portable", "build-lin-hrx-portable", "build-win-xrt", "build-win-hrx"):
             with self.subTest(job=name):
                 self.assertTrue(runs(self.wf, name, ctx))
@@ -767,16 +813,22 @@ class ReservedRunners(unittest.TestCase):
 
 
 class Registry(unittest.TestCase):
-    """The manifest says what CI_MQ_LIVE does, and that CI_MQ_RUNNER_LABEL
-    is a setting, not a dual path (test_switches.py checks the rest)."""
+    """The manifest says what CI_MQ_LIVE and CI_PUSH_RETEST do, and that
+    CI_MQ_RUNNER_LABEL is a setting, not a dual path (test_switches.py
+    checks the rest)."""
 
     def test_entries(self):
         data = ci_select.Manifest.load(REPO / ci_select.MANIFEST).data
         live = data["switches"]["CI_MQ_LIVE"]
         self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
-        for words in ("variant cases on the primary", "mq-tested", "merge_group run tests every variant",
-                      "today's coverage"):
+        for words in ("variant cases on the primary", "merge_group run tests every variant",
+                      "today's coverage", "CI_PUSH_RETEST"):
             self.assertIn(words, live["note"])
+        # Unset skips a queue-tested push; "true", the old path, re-tests it.
+        retest = data["switches"]["CI_PUSH_RETEST"]
+        self.assertEqual((retest["default"], retest["legacy"]), ("false", "true"))
+        for words in ("mq-tested", "runs no NPU test job", "bypass push"):
+            self.assertIn(words, retest["note"])
         self.assertIn("CI_MQ_RUNNER_LABEL", data["variables"])
         self.assertNotIn("CI_MQ_RUNNER_LABEL", data["switches"])
 
@@ -962,6 +1014,54 @@ class TestJobParts(unittest.TestCase):
                                                                 "outputs": {"staged": "true", output: suites}}
                             ctx["matrix"] = {"part": part}
                             self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+
+
+class PartRunsAgreesWithRunPy(unittest.TestCase):
+    """PART_RUNS repeats run.py's part split (part_suites, chat_part): for
+    every selection of one or two suites and all of them, with and without
+    a panel, from changes or from devkit-stage, a part runs iff run.py gives
+    it a suite. The HRX jobs' selections never hold api or serving
+    (detect-changes and devkit_stage.py drop them)."""
+
+    JOBS = TestJobParts.JOBS
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        sys.path.insert(0, str(REPO / ".github/script"))
+
+    def test_every_selection(self):
+        from npu_test.run import part_suites
+        from npu_test.suites import ORDER
+        for jid, (_, _, output) in self.JOBS.items():
+            pool = [s for s in ORDER if output == "suites" or s not in ("api", "serving")]
+            selections = ([[s] for s in pool] + [[a, b] for i, a in enumerate(pool) for b in pool[i + 1:]]
+                          + [pool])
+            source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+            for names in selections:
+                suites = ",".join(names)
+                for panel in ("", "server"):
+                    for staged in (False, True):
+                        for part in ("chat", "rest"):
+                            with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part):
+                                outputs = {output: "none" if staged else suites, "panel": panel}
+                                ctx = context("pull_request", outputs=outputs)
+                                if staged:
+                                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                    "outputs": {"staged": "true", output: suites}}
+                                ctx["matrix"] = {"part": part}
+                                want = bool(part_suites(names, part, panel))
+                                self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
+        # "all" is the same as every suite.
+        for jid, (_, _, output) in self.JOBS.items():
+            for panel in ("", "server"):
+                for part in ("chat", "rest"):
+                    ctx = context("pull_request", outputs={output: "all", "panel": panel})
+                    ctx["matrix"] = {"part": part}
+                    source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+                    source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+                    self.assertEqual(text(evaluate(source, ctx)), "true")
 
 
 class DraftPullRequests(unittest.TestCase):

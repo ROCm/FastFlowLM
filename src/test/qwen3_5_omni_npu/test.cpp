@@ -21,7 +21,7 @@ int main(int argc, char* argv[]) {
     arg_utils::po::options_description desc("Allowed options");
     arg_utils::po::variables_map vm;
     desc.add_options()("model,m", arg_utils::po::value<std::string>()->required(), "Model file");
-    desc.add_options()("type,t", arg_utils::po::value<int>()->default_value(0), "\t0: text mode\n\t1: image only\n\t2: audio only:\n\t3: omni mode\n\t");
+    desc.add_options()("type,t", arg_utils::po::value<int>()->default_value(0), "\t0: text mode\n\t1: image only\n\t2: audio only:\n\t3: omni mode\n\t4: raw text completion\n\t");
     desc.add_options()("Preemption,p", arg_utils::po::value<bool>()->default_value(false), "Preemption");
     desc.add_options()("Greedy,g", arg_utils::po::value<bool>()->default_value(true), "Greedy decoding");
     desc.add_options()("Length,l", arg_utils::po::value<int>()->default_value(32), "Max generation length");
@@ -86,6 +86,15 @@ int main(int argc, char* argv[]) {
             uniformed_input.audios.push_back("../../../tb_files/Recording.wav");
             break;
 
+        case 4: {
+            meta_info.text_completion = true;
+            meta_info.max_prefill_len = 512;
+            uniformed_input.prompt = "The capital of France is";
+            const auto ids = chat->encode_text(uniformed_input.prompt);
+            if (!chat->insert(meta_info, uniformed_input) || meta_info.prompt_tokens != ids.size()) return 1;
+            chat->generate(meta_info, 1, std::cout);
+            return meta_info.generated_tokens == 1 ? 0 : 1;
+        }
         default:
             header_print("info", "Unknown test type, exit 0;");
             exit(0);

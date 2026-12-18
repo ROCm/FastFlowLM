@@ -53,7 +53,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help=f"Comma-separated subset of: {', '.join(ORDER)} (default: all).")
     parser.add_argument("--part", choices=("", *PARTS), default="",
                         help="Run one part of --suites, beside a job that runs the other: chat "
-                             "(the chat suite alone) or rest (every suite but chat).")
+                             "(the chat suite, and with --panel and api selected also "
+                             + ", ".join(CHAT_PANEL_EXTRA) + ") or rest (every other suite).")
     parser.add_argument("--families", default="",
                         help="Comma-separated model families the change touches; "
                              "the pr tier tests every model in them, or with --backend "
@@ -165,18 +166,42 @@ def pull_budget(args: argparse.Namespace) -> float | None:
 
 
 # --part: a job that runs one part of the selected suites beside another job
-# that runs the other (each portable test job in build-and-test.yml, whose
-# chat suite alone takes about half its time). chat: the chat suite; rest:
-# every suite but chat.
-PARTS = {"chat": {"chat"}, "rest": None}
+# that runs the other (each portable test job in build-and-test.yml). chat:
+# the chat suite; rest: every other suite. On the whole tier (a push, the
+# merge queue, the nightly) the chat suite is about half of each job's time,
+# so that split is even. On a pull request whose chat suite runs a panel
+# (--panel: four small models, about 40 s) it is not: with api in rest,
+# Test Windows XRT's rest took 11.9 min and its chat part 1.9 (20 pull
+# requests' medians: api 328 s, asr 194, chat 42). Then the chat part also
+# takes CHAT_PANEL_EXTRA, the per-model suites that need no server of the
+# panel's, so the two take about as long. The HRX jobs run no api and keep
+# the plain split. build-and-test.yml's PART_RUNS repeats this
+# (test_merge_queue.py checks they agree).
+PARTS = ("chat", "rest")
+CHAT_PANEL_EXTRA = ("asr", "embedding", "rerank", "decision")
 
 
-def part_suites(names: list[str], part: str) -> list[str]:
+def chat_part(names: list[str], panel: str = "") -> set[str]:
+    """The suites the chat part takes, given every selected suite (names)."""
+    if panel and "api" in names:
+        return {"chat", *CHAT_PANEL_EXTRA}
+    return {"chat"}
+
+
+def parts_panel(args) -> str:
+    """The panel the part split goes by: --panel only where Plan honours it
+    (the NPU pr tier, no --backend, no --models), so a hand run with --tier
+    full and --panel keeps the plain split, as its chat suite runs no panel."""
+    return args.panel if args.tier == "pr" and not args.backend and not args.models else ""
+
+
+def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     """The suites of names this part runs (all of them without a part)."""
+    chat = chat_part(names, panel)
     if part == "chat":
-        return [n for n in names if n in PARTS["chat"]]
+        return [n for n in names if n in chat]
     if part == "rest":
-        return [n for n in names if n not in PARTS["chat"]]
+        return [n for n in names if n not in chat]
     return list(names)
 
 
@@ -234,7 +259,7 @@ def main(argv=None) -> int:
     if unknown:
         print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
         return 2
-    selected, names = names, part_suites(names, args.part)
+    selected, names = names, part_suites(names, args.part, parts_panel(args))
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())

@@ -55,9 +55,10 @@ jobs:
           def assembled(run_id):
               jobs, page = [], 1
               while True:
-                  got = get("/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (run_id, page))["jobs"]
+                  # 30 a page: GitHub answers 502 to 100 of a large run's jobs.
+                  got = get("/actions/runs/%d/jobs?filter=latest&per_page=30&page=%d" % (run_id, page))["jobs"]
                   jobs += got
-                  if len(got) < 100:
+                  if len(got) < 30:
                       break
                   page += 1
               mine = [j for j in jobs if j["name"] == "devkit-xclbins-main / assemble"

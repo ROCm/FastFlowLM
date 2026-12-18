@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "npu_utils/npu_utils.hpp"
+#include "npu_utils/runtime_wait.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_pool.hpp"
 
@@ -210,7 +211,9 @@ struct npu_verify8::Impl {
         return st;
     }
 
-    [[noreturn]] void stalled(const char* what, int st) {
+    // run: the run that did not complete, given up (XRT aborts the process when a run still in progress is freed, which
+    // the backends' teardown after the throw would do)
+    [[noreturn]] void stalled(const char* what, int st, run_t* run = nullptr) {
         if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
             if (FILE* f = std::fopen(sf, "w")) {
                 std::fprintf(f, "qwen4_moe verify %s run state %d\n", what, st);
@@ -218,6 +221,7 @@ struct npu_verify8::Impl {
             }
         std::fprintf(stderr, "qwen4_moe verify: %s did not complete (state %d); holding the context 90 s\n", what, st);
         std::this_thread::sleep_for(std::chrono::seconds(90));
+        if (run) flm::npu::release_failed_run(*run);
         throw npu_error(std::string("qwen4_moe verify: ") + what + " did not complete");
     }
 
@@ -287,7 +291,7 @@ struct npu_verify8::Impl {
         run_t run = a_cap->create_run(*io, x, y, z);
         run.start();
         const ert_cmd_state st = wait_run(run);
-        if (st != ERT_CMD_STATE_COMPLETED) stalled("capture", (int)st);
+        if (st != ERT_CMD_STATE_COMPLETED) stalled("capture", (int)st, &run);
         io->sync_range_from_device_exact(P_SINK_Y, Y_BYTES);
         const uint32_t* wd = reinterpret_cast<const uint32_t*>(io->data() + P_SINK_Y);
         for (int k = 0; k < 4; k++) a[k] = (uint64_t)wd[2 * k + 1] << 32 | wd[2 * k];
@@ -413,7 +417,7 @@ struct npu_verify8::Impl {
     void pst_reap() {
         const ert_cmd_state st = wait_run(pst_run);
         pst_on = false;
-        if (st != ERT_CMD_STATE_COMPLETED) stalled("the resident run", (int)st);
+        if (st != ERT_CMD_STATE_COMPLETED) stalled("the resident run", (int)st, &pst_run);
     }
 
     void pst_end() {
@@ -421,7 +425,7 @@ struct npu_verify8::Impl {
         pst_issue(pphase{}, K_END_SINK);
         const auto end = clk::now() + std::chrono::milliseconds(1000);
         while (!sink_in())
-            if (clk::now() > end) { pst_on = false; stalled("the resident run's end", -1); }
+            if (clk::now() > end) { pst_on = false; stalled("the resident run's end", -1, &pst_run); }
         pst_reap();
     }
 

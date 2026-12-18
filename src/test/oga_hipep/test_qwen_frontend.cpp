@@ -4,6 +4,7 @@
 /// \brief fake-backend regression coverage for the Qwen3.5VL and Qwen2 OGA frontends
 
 #include <AutoModel/model_backend.hpp>
+#include <AutoModel/modeling_hunyuan.hpp>
 #include <AutoModel/modeling_qwen2.hpp>
 #include <AutoModel/modeling_qwen3_5vl.hpp>
 #include <oga/oga_vision.hpp>
@@ -788,6 +789,66 @@ chat_meta_info_t ContinueMessage(Harness& model, const std::vector<int>& encoded
     model.generate(meta, limit, output);
     RequireHistoryMatchesEngine(model);
     return meta;
+}
+
+void RawTextKeepsEveryTokenAndStartsWithThePrefillSample() {
+    Reset({}, {7, 9});
+    Harness model;
+    AutoModel& frontend = model;
+    auto input = TextInput();
+    g_encodings[input.prompt] = {10, 11};  // shorter than the four-token chat preamble
+    auto meta = Meta();
+    meta.text_completion = true;
+    Require(frontend.insert(meta, input), "raw insert failed");
+    Require(model.engine().executed == g_encodings.at(input.prompt), "raw prefix changed");
+    std::ostringstream stream;
+    frontend.generate(meta, 1, stream);
+    Require(stream.str() == "t7" && meta.generated_tokens == 1, "chat preamble replaced the first sample");
+    RequireHistoryMatchesEngine(model);
+
+    auto next = Meta();
+    next.text_completion = true;
+    input.prompt += "!";
+    g_encodings[input.prompt] = {10, 11, 12};
+    Require(frontend.insert(next, input), "raw follow-up failed");
+    Require(next.cached_prompt_tokens == 2 && model.engine().prefills.back() == std::vector<int>{12},
+            "only the suffix should run");
+}
+
+void TextBetweenTranslationsDropsThePinnedSystemPrefix() {
+    struct Translator final : Hunyuan {
+        FakeEngine engine{64};
+        Translator() : Hunyuan(nullptr) {
+            lm_engine = &engine;
+            tokenizer = std::make_unique<Tokenizer>("");
+            sampler_config config;
+            sampler = std::make_unique<Sampler>(kVocab, config);
+            MAX_L = 64;
+            bos_token_id = -1;
+            has_bos_token = false;
+        }
+        std::string apply_chat_template(json& messages, json, bool) override {
+            return messages.back().at("content").get<std::string>();
+        }
+    } model;
+    Reset({10, 11, 13}, {7, 7, 7, 7, 7});
+    g_encodings["A"] = {10, 11, 12};
+    g_encodings["translate"] = {10, 11, 14};
+    g_encodings["hello"] = {20, 21};
+    lm_uniform_input_t chat;
+    chat.messages = json::array({{{"role", "system"}, {"content", "S"}},
+                                 {{"role", "user"}, {"content", "translate"}}});
+    auto first = Meta();
+    Require(model.insert(first, chat) && model.get_system_tokens() == 2, "missing system pin");
+    auto raw = Meta();
+    raw.text_completion = true;
+    auto input = TextInput();
+    Require(model.insert(raw, input) && model.get_system_tokens() == 0, "stale system pin");
+    Require(model.engine.executed == g_encodings.at("hello"), "raw prompt included the system prefix");
+    auto next = Meta();
+    Require(model.insert(next, chat), "second translation failed");
+    Require(model.get_system_tokens() == 2 && model.engine.executed == g_encodings.at("translate"),
+            "restored raw KV rows instead of the system prefix");
 }
 
 void ASecondContinuationReusesTheFirst() {
@@ -1657,6 +1718,8 @@ int main() {
             std::cerr << "FAIL " << name << ": " << error.what() << '\n';
         }
     };
+    run("raw text prefill and prefix reuse", RawTextKeepsEveryTokenAndStartsWithThePrefillSample);
+    run("chat, text, chat system pin", TextBetweenTranslationsDropsThePinnedSystemPrefix);
     run("rendered capacity with thinking off", [] { CapacityValidationIncludesTheRenderedPrompt(false); });
     run("rendered capacity with thinking on", [] { CapacityValidationIncludesTheRenderedPrompt(true); });
     run("backend limit with thinking off", [] { DecodeStopsAtBackendLimitWithAlignedHistory(false); });

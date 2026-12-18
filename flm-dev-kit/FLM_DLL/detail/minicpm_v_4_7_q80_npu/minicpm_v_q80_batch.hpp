@@ -401,7 +401,6 @@ void minicpm_v_4_7_q80_npu::Impl::batch_recover(){
             r.built = false;
             r.key.clear();
         }
-        static std::vector<flm_rt::run> parked;
         for (size_t r = 0; r < batch_lm_run.size(); r++){
 #if !defined(FLM_USE_HRX)
             try{
@@ -409,7 +408,7 @@ void minicpm_v_4_7_q80_npu::Impl::batch_recover(){
                 if (st == ERT_CMD_STATE_QUEUED || st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_SUBMITTED) flm::npu::wait_for_completion(batch_lm_run[r], "batch lm_head");
             } catch (const std::exception&){}
 #endif
-            parked.push_back(std::move(batch_lm_run[r]));
+            flm::npu::release_failed_run(batch_lm_run[r]);
             batch_lm_run[r] = batch_lm_app[r]->create_run(batch_x_rows, lm_head_weights, lm_head_norm, lm_head_norm, batch_logits);
         }
 #if !defined(FLM_USE_HRX)
@@ -425,7 +424,7 @@ void minicpm_v_4_7_q80_npu::Impl::batch_recover(){
                 const ert_cmd_state st = b2_lm_run[r].state();
                 if (st == ERT_CMD_STATE_QUEUED || st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_SUBMITTED) flm::npu::wait_for_completion(b2_lm_run[r], "b2 lm_head");
             } catch (const std::exception&){}
-            parked.push_back(std::move(b2_lm_run[r]));
+            flm::npu::release_failed_run(b2_lm_run[r]);
             b2_lm_run[r] = b2_lm_app[r]->create_run(b2_x, lm_head_weights, lm_head_norm, lm_head_norm, b2_logits);
         }
 #endif

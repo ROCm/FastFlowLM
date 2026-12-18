@@ -267,7 +267,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
         input.messages = messages;
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else {                           // plain text, usually from the cli
+    else if (!meta_info.text_completion) {                           // plain text, usually from the cli
         nlohmann::ordered_json content = nlohmann::ordered_json::array();
         for (const auto& source : input.images) {
             if (stage(source, false)) content.push_back({ {"type", "image"} });
@@ -282,7 +282,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
         }
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // The template emits ONE placeholder per image; the model wants one per cell. Expand in place.
     constexpr int image_id = inkling2_npu::image_token_id;

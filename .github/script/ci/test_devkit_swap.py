@@ -1068,6 +1068,52 @@ class Retries(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class JobsPages(unittest.TestCase):
+    """A run's jobs are listed JOBS_PER_PAGE (30) at a time. GitHub answers
+    502 to 100 of a large run's every time: #1529's run 50162178531, 92 jobs
+    on its third attempt, failed at 100 and listed at 60, and
+    devkit-auto-swap's plan, which read it 100 at a time, swapped nothing."""
+
+    def test_jobs_are_listed_30_at_a_time(self):
+        calls = []
+
+        def fake_get(self, path, params=None):
+            calls.append((path, dict(params or {})))
+            count = ds.JOBS_PER_PAGE if params["page"] < 4 else 2
+            return {"jobs": [{"id": params["page"] * 100 + i} for i in range(count)]}
+        with mock.patch.object(ds.Api, "_get", fake_get):
+            jobs = ds.Api(REPO, "t").jobs("1")
+        self.assertEqual(ds.JOBS_PER_PAGE, 30)
+        self.assertEqual(len(jobs), 92)
+        self.assertEqual([(c[1]["page"], c[1]["per_page"], c[1]["filter"]) for c in calls],
+                         [(1, 30, "latest"), (2, 30, "latest"), (3, 30, "latest"), (4, 30, "latest")])
+        self.assertEqual({c[0] for c in calls}, {"actions/runs/1/jobs"})
+
+    def test_no_jobs_list_in_the_ci_asks_for_100(self):
+        """Every request for a run's jobs in the CI's scripts, workflows and
+        actions asks for fewer than 100 a page (gh api and GitHub default to
+        30); a _paged call names its per_page."""
+        import re
+        root = HERE.parents[2]
+        files = [*(root / ".github/script").rglob("*.py"), *(root / ".github/workflows").glob("*.yml"),
+                 *(root / ".github/actions").rglob("*.yml")]
+        seen, bad = 0, []
+        for path in files:
+            if path.name.startswith("test_"):
+                continue
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for i, line in enumerate(lines):
+                if not re.search(r"actions/runs/[^\s\"']*/jobs", line):
+                    continue
+                seen += 1
+                window = " ".join(lines[i:i + 3])
+                if re.search(r"per_page[\"']?\s*[:=]\s*100\b", window) \
+                        or ("_paged(" in window and "per_page" not in window):
+                    bad.append(f"{path.relative_to(root).as_posix()}:{i + 1}")
+        self.assertGreaterEqual(seen, 5)
+        self.assertEqual(bad, [])
+
+
 class Targets(unittest.TestCase):
     def test_symlinked_directory_is_refused(self):
         tmp = Path(tempfile.mkdtemp())

@@ -23,6 +23,7 @@
 #if !defined(FLM_USE_HRX)
 #include "inkling2_pool.hpp"
 #include "launch/txn/elf.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 using namespace inkling2_host;
 
@@ -717,7 +718,13 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
     }
     if (stages == ST_HR) host_experts();   // the host's share of the experts while the rounds run
     const ert_cmd_state st = wait_run(pr.run, 8000);
-    if (st != ERT_CMD_STATE_COMPLETED) return false;
+    if (st != ERT_CMD_STATE_COMPLETED) {
+        // freeing a run still in progress aborts the process (XRT): pr (a kept expert-round run or run_seg's local)
+        // gives the run up instead
+        flm::npu::release_failed_run(pr.run);
+        pr.valid = false;
+        return false;
+    }
     const auto t2 = std::chrono::steady_clock::now();
     if (this->sync_full) this->io.sync_from_device();
     else

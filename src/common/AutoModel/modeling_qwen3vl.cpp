@@ -56,7 +56,7 @@ static size_t qwen3vl_image_token_count(const qwen3vl_image_t& image) {
 bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
                                qwen3vl_image_payload_t& image_payload,
                                std::vector<int>& tokens,
-                               bool continue_final_message, flm::chat::ToolImageCacheKeys* tool_keys) {
+                               const chat_meta_info_t& meta_info, flm::chat::ToolImageCacheKeys* tool_keys) {
     if (input.messages.empty() && input.prompt.empty()) {
         header_print("WARNING", "No messages or prompt provided");
         return false;
@@ -142,10 +142,10 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
             if (tool_result && item.contains("tool_call_id")) message["tool_call_id"] = item["tool_call_id"];
             qwenvl_message.push_back(std::move(message));
         }
-        templated_text = this->apply_chat_template(qwenvl_message, input.tools, continue_final_message);
+        templated_text = this->apply_chat_template(qwenvl_message, input.tools, meta_info.continue_final_message);
         header_print("FLM", "Total images: " << total_images);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content;
         content["role"] = "user";
@@ -168,7 +168,7 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
         messages.push_back(content);
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // update the tokens to include the image tokens
     int total_image_tokens = 0;
@@ -201,7 +201,7 @@ bool Qwen3VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     qwen3vl_image_payload_t image_payload;
     std::vector<int> tokens;
     flm::chat::ToolImageCacheKeys tool_keys;
-    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info.continue_final_message, &tool_keys)) {
+    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info, &tool_keys)) {
         return false;
     }
 
@@ -414,7 +414,7 @@ bool Qwen3VL_Flash::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
 
     qwen3vl_image_payload_t image_payload;
     std::vector<int> tokens;
-    if (!this->_build_vl_tokens(input, image_payload, tokens)) {
+    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info)) {
         return false;
     }
 
@@ -588,7 +588,7 @@ std::string Qwen3VL_Thinking::generate_with_prompt(chat_meta_info_t& meta_info, 
 std::string Qwen3VL_Thinking::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
     // the echo stands for the generation prompt's "<think>\n"; a continued message
     // has no generation prompt, its output picks up right after the client's text
-    if (meta_info.continue_final_message) {
+    if (meta_info.preserve_prompt_tokens()) {
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
     }
     std::string result;

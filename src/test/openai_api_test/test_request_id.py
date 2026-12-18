@@ -55,11 +55,34 @@ def response_id(headers):
     return value
 
 
+def settled_offset(api, log):
+    """The log offset past every flm.http_response record queued so far.
+
+    The server's console writer prints the records in order, each queued before its reply, so it can
+    print the previous case's last record after that case is done. Once a fresh request's record is
+    in the log, every earlier one is too: the records after it belong to the caller.
+    """
+    offset = log_size(log)
+    _, hdr, _ = request(api, 'GET', '/v1/models')
+    needle = f'flm.http_response id={response_id(hdr)} '.encode()
+    deadline = time.monotonic() + 5
+    while True:
+        with open(log, 'rb') as f:
+            f.seek(offset)
+            text = f.read()
+        at = text.find(needle)
+        end = text.find(b'\n', at) if at >= 0 else -1
+        if end >= 0:
+            return offset + end + 1
+        expect(time.monotonic() < deadline, 'the sentinel request was not logged within 5 s')
+        time.sleep(0.05)
+
+
 @case(tier="variant", os_reviewed=OS_REVIEWED)
 def normalized_scope_and_errors(api: Api) -> None:
     """Early and routed HTTP errors get IDs; a near-prefix or an Ollama route does not."""
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     seen = []
     for method, path, route, code, body, headers in [
         ('GET', '/v1/models/?q=1', '/v1/models', 200, None, {}), ('GET', '/v1', 'unmatched', 404, None, {}),
@@ -94,7 +117,7 @@ def cors_and_preflight_reuse(api: Api) -> None:
     cap = int(os.environ.get('FLM_TEST_MAX_REQUESTS', '100'))
     reuse = mode != 'off' and cap > 1
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     origin = {'Origin': LOCAL_ORIGIN}
     with closing(connect(api)) as conn:
         conn.request('OPTIONS', '/v1/models', headers={**origin, 'Access-Control-Request-Method': 'GET',
@@ -163,7 +186,7 @@ def retry_and_stream(api: Api) -> None:
     mode = cors_mode(api)
     body = api.body([{'role': 'user', 'content': 'Say hello.'}], max_tokens=8, request_id='cancel-marker')
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     seen = []
     for stream in (False, False, True):
         with closing(connect(api)) as conn:
@@ -202,7 +225,7 @@ def retry_and_stream(api: Api) -> None:
 def log_join_under_concurrency(api: Api) -> None:
     """FLM_TEST_SERVER_LOG names the isolated server log; run in both content logging modes."""
     log, _ = declared()
-    offset = log_size(log)
+    offset = settled_offset(api, log)
     cases = [('GET', '/v1/models?query-marker', '/v1/models', 200),
              ('PROBEMARKER', '/v1/private-path-marker', 'unmatched', 404)] * 6
 
