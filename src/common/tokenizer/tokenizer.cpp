@@ -14,9 +14,7 @@
 #include <unordered_map>
 #include <regex>
 
-/// \brief Constructor
-/// \param model_path the model path
-Tokenizer::Tokenizer(const std::string& model_path) {
+static std::string read_tokenizer_json(const std::string& model_path) {
     flm::file_access::ObserveOpen(
         std::filesystem::path(model_path) / "tokenizer.json");
     #ifdef _WIN32
@@ -38,8 +36,14 @@ Tokenizer::Tokenizer(const std::string& model_path) {
     fs.seekg(0, std::ios::beg);
     data.resize(size);
     fs.read(data.data(), size);
+    return data;
+}
+
+Tokenizer::Tokenizer(const std::string& model_path)
+    : Tokenizer(FromJson{}, read_tokenizer_json(model_path)) {}
+
+Tokenizer::Tokenizer(FromJson, const std::string& data) {
     this->tokenizer = tokenizers::Tokenizer::FromBlobJSON(data);
-    fs.close();
     std::string decoder_type;
     nlohmann::json data_json = nlohmann::json::parse(data);
     JSON_GET(decoder_type, data_json["decoder"], "type", "ByteLevel", std::string);

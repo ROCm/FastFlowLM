@@ -47,6 +47,10 @@ public:
     /// \param model_path the model path
     Tokenizer(const std::string& model_path);
 
+    /// Construct from tokenizer.json bytes supplied by a verified package owner.
+    struct FromJson {};
+    Tokenizer(FromJson, const std::string& data);
+
     /// \brief Destructor
     ~Tokenizer();
 

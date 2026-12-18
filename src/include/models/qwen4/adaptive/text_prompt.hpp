@@ -2,6 +2,7 @@
 /// \brief Admit the actual effort-off Qwen4 text encoding, not a second token estimate.
 #pragma once
 
+#include "models/qwen4/adaptive/vocabulary.hpp"
 #include "nlohmann/json.hpp"
 
 #include <initializer_list>
@@ -11,6 +12,28 @@
 #include <vector>
 
 namespace flm::qwen4::adaptive {
+
+/// Before a package is admitted, require agreement with the pinned GGUF
+/// end-of-turn ID. Do not silently turn its PAD / PLE cut into a second stop.
+inline void validate_text_stops(const nlohmann::json& tok, const nlohmann::json& model) {
+    const auto agrees = [](const nlohmann::json& doc) {
+        const auto it = doc.find("eos_token_id");
+        if (it == doc.end()) return false;
+        const auto& id = it->is_array() && it->size() == 1 ? it->front() : *it;
+        return id.is_number_integer() && id == 248046;
+    };
+    if (!tok.contains("bos_token") || !tok["bos_token"].is_null() ||
+        !tok.contains("add_bos_token") || tok["add_bos_token"] != false ||
+        (tok.contains("add_eos_token") && tok["add_eos_token"] != false) ||
+        !tok.contains("eos_token") || tok["eos_token"] != "<|im_end|>" ||
+        !tok.contains("pad_token") || tok["pad_token"] != "<|endoftext|>" ||
+        !model.contains("text_config") || !model["text_config"].contains("vocab_size") ||
+        !model["text_config"]["vocab_size"].is_number_integer() ||
+        model["text_config"]["vocab_size"] != kStoredRows)
+        throw std::invalid_argument("incompatible Qwen4 vocabulary or special tokens");
+    if (!agrees(tok) || !agrees(model["text_config"]) || (model.contains("eos_token_id") && !agrees(model)))
+        throw std::invalid_argument("conflicting Qwen4 stop IDs");
+}
 
 struct TextPrompt {
     std::vector<int> ids;

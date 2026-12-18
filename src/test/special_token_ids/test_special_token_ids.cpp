@@ -88,6 +88,16 @@ static void test_package(const std::string& dir) {
     CHECK(!warning.empty());
     CHECK(bos != hash[0]);  // so "#" is no longer taken for BOS and filtered out of the output
     CHECK(tok.decode({hash[0]}) == "#");
+
+    // A package owner can supply verified bytes instead of reopening the directory.
+    auto bytes = read_json(dir + "/tokenizer.json").dump();
+    Tokenizer memory(Tokenizer::FromJson{}, bytes);
+    bytes.clear();
+    CHECK(memory.vocab_size() == tok.vocab_size());
+    CHECK(memory.token_to_id("<|startoftext|>") == bos);
+    CHECK(memory.encode("#") == hash);
+    CHECK(memory.decode(hash) == "#");
+    CHECK(memory.is_doubled_encoded == tok.is_doubled_encoded);
 }
 
 int main(int argc, char** argv) {
