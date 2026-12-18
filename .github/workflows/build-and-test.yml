@@ -177,6 +177,16 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # is judged. A push to main or a nightly keeps its Linux portable tarballs
 # 14 days for that.
 #
+# CI only: a pull request whose change can alter neither the packages the
+# NPU test jobs test nor how they test them (changes.py npu: the CI that
+# decides and reports, such as changes.py, detect-changes and the changes,
+# summary and ci-checks jobs and the scripts only they run, and the dev-kit
+# CI, which stages nothing without dev-kit source) builds no package and
+# runs no NPU test job, as for documentation; its merge queue entry runs
+# them before it merges. Main's copy judges that too (changes' "Judge the
+# NPU tests from main's copy", which documents the rule and its switch,
+# CI_ONLY_NPU), never the pull request's own.
+#
 # Carried verdict, in shadow: the carry-verdict job says whether a pull
 # request's run could carry the verdict of an earlier run of it that tested
 # the same content, but for files no job here uses and main's own changes
@@ -382,7 +392,12 @@ jobs:
       contents: read
       actions: read
     outputs:
-      run: ${{ steps.detect.outputs.run }}
+      # changes.py run_tests: "false" builds no package and runs no NPU test
+      # job; so does a pull request main's copy judges CI only (ci-only).
+      run: ${{ steps.npu-judge.outputs.npu == 'false' && 'false' || steps.detect.outputs.run }}
+      # "true" on a pull request main's copy judges CI only ("Judge the NPU
+      # tests from main's copy"): run is "false" for it, and summary says so.
+      ci-only: ${{ steps.npu-judge.outputs.npu == 'false' }}
       families: ${{ steps.detect.outputs.families }}
       # changes.py one_model_families: the families a pull request or its
       # merge queue entry reaches through their frontend alone (modeling_*);
@@ -736,6 +751,67 @@ jobs:
           echo "build judge: main's copy says build=${build:-true}"
           echo "build=${build:-true}" >> "$GITHUB_OUTPUT"
 
+      # Whether a pull request runs its product builds and NPU test jobs
+      # (changes.py npu), judged by main's copy as the build is above. One
+      # whose change can alter neither the packages they test nor how they
+      # test them builds no package and runs no NPU test job: the job's run
+      # output is "false", as for documentation, and "Find main's packages"
+      # does not run. Such a change is CI that decides and reports
+      # (changes.py, detect-changes, the changes, summary and ci-checks jobs,
+      # the scripts only they run) or dev-kit CI, which stages nothing
+      # without dev-kit source (its smoke build still runs). That includes
+      # what steers the tests without running in them: the HIPEP machine
+      # matrix (hipep-machines.json, hipep_machines.py), the package set
+      # (package_plan.py) and the values of changes' outputs (suites, panel,
+      # hipep). Its merge queue entry, which no judge step runs for, tests it
+      # as before, so a change that breaks how the NPU test jobs run fails
+      # there, before it merges.
+      # While main's changes.py has no --npu-judge (the pull request that
+      # brings it), or main's tree cannot be read, or its copy fails, the
+      # NPU test jobs run. To run them on such a pull request anyway,
+      # dispatch this workflow on its branch (gh workflow run
+      # build-and-test.yml --ref <branch>), which runs everything.
+      #
+      # CI_ONLY_NPU (repository variable) is the switch: unset or "skip"
+      # skips them as above; "run" runs them for such a pull request too, as
+      # before. Values skip|run, default skip, legacy run. Observed until
+      # 2027-01-01; the run path and the variable are deleted by 2027-01-15.
+      - name: Judge the NPU tests from main's copy
+        id: npu-judge
+        if: >-
+          github.event_name == 'pull_request' && !inputs.release
+          && vars.CI_ONLY_NPU != 'run' && steps.detect.outputs.run == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          judge="${RUNNER_TEMP}/npu-judge"
+          ci="${judge}/.github/script/ci"
+          mkdir -p "${judge}"
+          if ! git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"; then
+            echo "NPU judge: main's .github/script/ci cannot be read: the NPU tests run"
+            echo "npu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -q -- "--npu-judge" "${ci}/changes.py"; then
+            echo "NPU judge: main's changes.py has no --npu-judge yet: the NPU tests run"
+            echo "npu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! out=$(python3 -I "${ci}/changes.py" --base "${BASE}" --head "${HEAD}" --event pull_request \
+              --repo "${GITHUB_WORKSPACE}" --npu-judge); then
+            echo "::warning::NPU judge: main's changes.py failed: the NPU tests run"
+            echo "npu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          grep '^changes: NPU tests: ' <<< "${out}" || true
+          npu=$(sed -n 's/^npu=//p' <<< "${out}" | tail -n 1)
+          [ "${npu}" = false ] || npu=true
+          echo "NPU judge: main's copy says npu=${npu}"
+          echo "npu=${npu}" >> "$GITHUB_OUTPUT"
+
       # A pull request whose changed files no product package is built from,
       # as main's copy judges them (above: the npu_test harness and suites,
       # docs, CI no build uses, the deciding code, ...), tests the packages a
@@ -767,7 +843,7 @@ jobs:
           && vars.CI_REUSE_MAIN_PACKAGES == 'on'
           && steps.judge.outputs.build == 'false' && steps.detect.outputs.run == 'true'
           && steps.detect.outputs.source != 'true' && steps.detect.outputs.devkit-stage != 'true'
-          && steps.detect.outputs.msi != 'true'
+          && steps.detect.outputs.msi != 'true' && steps.npu-judge.outputs.npu != 'false'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -3523,6 +3599,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           BUILD: ${{ needs.changes.outputs.build }}
+          CI_ONLY: ${{ needs.changes.outputs.ci-only }}
           REUSE_RUN: ${{ needs.changes.outputs.reuse-run }}
           REUSE_SHA: ${{ needs.changes.outputs.reuse-sha }}
           SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
@@ -3542,6 +3619,12 @@ jobs:
             HRX:test-win-hrx=${{ needs.test-win-hrx.result }}
             HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
         run: |
+          if [ "${CI_ONLY}" = true ]; then
+            msg="CI only, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): this pull request built no package and ran no NPU test job; its merge queue entry runs them before it merges. CI_ONLY_NPU \"run\" (a repository variable) runs them on such a pull request too, and a dispatch of this workflow on its branch runs everything."
+            echo "::notice title=CI only::${msg}"
+            { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -z "${REUSE_RUN}" ]; then
             echo "Built this run's own packages (changes build: ${BUILD:-none}; CI_REUSE_MAIN_PACKAGES: ${SWITCH:-unset})"
             exit 0
