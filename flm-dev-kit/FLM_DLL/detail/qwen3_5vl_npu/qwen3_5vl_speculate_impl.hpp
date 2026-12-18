@@ -206,10 +206,11 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
     if (const char* e = std::getenv("QWEN35_COMMIT_THREADS")) s.commit_threads = std::clamp(std::atoi(e), 1, 32);
     if (const char* e = std::getenv("QWEN35_FALLBACK_CYCLES")) s.fb_cycles = std::max(0, std::atoi(e));
     if (s.D == 4096) {
-        // the 9B (fallback_min), measured at 1k .. 8k: a cycle ~1.5 one-token steps at short context
-        const float c9[4] = {142.5f, 8.96f, 93.3f, 1.23f};
+        // the 9B (fallback_min), measured at 1k .. 8k (c0 142.5 fitted): a cycle ~1.5 one-token steps at short context.
+        // A bar a little under break-even (c0 135, floor 1.45) keeps more prose / CJK replies speculating, a net win.
+        const float c9[4] = {135.0f, 8.96f, 93.3f, 1.23f};
         std::copy(c9, c9 + 4, s.fb_cost);
-        s.fb_min = 1.5f;
+        s.fb_min = 1.45f;
     }
     if (const char* e = std::getenv("QWEN35_FALLBACK_MIN")) s.fb_min = (float)std::atof(e);
     if (const char* e = std::getenv("QWEN35_FALLBACK_COST")) {
