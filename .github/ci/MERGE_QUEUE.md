@@ -39,6 +39,10 @@ What already follows the queue by itself, once the rule is on:
   (environment `devkit-auto-swap`). A failure counts as open on main when
   an open `ci-failure` issue has the same case and the same error. Nothing
   is said on an entry the queue has rebuilt.
+- `mq-sweep.yml` cancels, every ten minutes, the Build and Test runs of
+  entries the queue dropped or rebuilt: their `gh-readonly-queue/...`
+  branch is gone or points at another commit (Q4 below,
+  `.github/script/ci/mq_sweep.py`).
 - `ci-alert.yml` reads every push run of main (first attempt). Once main's
   rules require the queue, a push that is not queue-tested (see
   [Queue-tested](#queue-tested)) opens or comments on the one issue "push
@@ -314,11 +318,13 @@ variant's jobs only. The jobs it runs do not change, but at case level
 test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive
 cases; the queue's run tests the variant cases on every variant. A push to
 main that is queue-tested ([Queue-tested](#queue-tested)) already runs no NPU
-test job whatever `CI_MQ_LIVE` says (since 2026-12-17; `CI_PUSH_RETEST=true`
-re-tests it); a bypass push runs them as before. Test Windows HIPEP's whole
-GPU panel runs in the nightly only, whatever `CI_MQ_LIVE` says: the pull
-request, the queue and a push that runs NPU jobs (a bypass, or a queue-tested
-one while `CI_PUSH_RETEST` is `true`) run its smoke test (`hipep_smoke`),
+test job whatever `CI_MQ_LIVE` says, except Test Windows HIPEP on a kind the
+queue left out (since 2026-12-17; `CI_PUSH_RETEST=true` re-tests it in full);
+a bypass push runs them as before. Test Windows HIPEP's whole GPU panel runs
+in the nightly only, whatever `CI_MQ_LIVE` says: the pull request, the queue
+and a push that runs NPU jobs (a bypass, a queue-tested one while
+`CI_PUSH_RETEST` is `true`, or one on the kinds the queue left out) run its
+smoke test (`hipep_smoke`),
 whose smoke model runs its core cases
 alone when it stands in for shared code (`hipep_core_only`).
 
@@ -344,11 +350,21 @@ then switch again.
    push warns "merge queue bypass", runs its NPU tests and lands in the
    bypass issue. Do not go to P6d then; the rule has to change first, in
    both places it lives.
-2. **Does GitHub cancel a run when it deletes the queue ref?** Remove an
-   entry by hand while its run is going and look at that run's conclusion.
-   If it keeps running, Build and Test needs an early step that ends a
-   `merge_group` run whose `gh-readonly-queue/...` ref is gone. (ci-alert
-   already says nothing on a failed run whose entry the queue has rebuilt.)
+2. **Does GitHub cancel a run when it deletes the queue ref?** No. On
+   2026-12-17, two bypass merges made the queue rebuild #1345 and #1532.
+   Their old `gh-readonly-queue/...` branches were deleted, but four of
+   those branches' runs kept going or waiting on NPU runners while 28
+   Windows test jobs queued behind them. `mq-sweep.yml`
+   (`.github/script/ci/mq_sweep.py`) now cancels such runs every ten
+   minutes: every Build and Test `merge_group` run that is queued or in
+   progress and whose branch the git refs API answers 404 for, or names
+   another commit than the run's (a re-added last entry gets the same name
+   on the same base). A cancelled
+   run concludes `cancelled`, which ci-alert ignores (it acts on `failure`).
+   To pause it: `gh workflow disable mq-sweep.yml -R ROCm/FastFlowLM`. To see
+   what it would cancel now: `gh workflow run mq-sweep.yml -R ROCm/FastFlowLM`,
+   a dry run by default. A bypass merge while the queue holds entries
+   rebuilds them all; merge through the queue then.
 3. **Is the head check kept on the queue path?** The auto-swap bot and
    ci-alert's retry pass `expectedHeadOid`; check that GitHub refuses it
    for a stale head (a test pull request, `gh api graphql` with

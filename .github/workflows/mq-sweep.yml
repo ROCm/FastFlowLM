@@ -1,0 +1,53 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Merge queue sweep
+
+# Cancels the Build and Test runs of merge queue entries the queue dropped:
+# when it rebuilds an entry (main moved under it, an entry ahead failed or
+# left), GitHub deletes the old gh-readonly-queue/main/... branch but leaves
+# that branch's run going, on NPU runners, for a tree nothing will merge.
+# .github/script/ci/mq_sweep.py says which runs it cancels and why that is
+# safe. Every ten minutes, and by hand (dry-run by default by hand). Turn it
+# off with `gh workflow disable mq-sweep.yml -R ROCm/FastFlowLM`.
+
+on:
+  schedule:
+    - cron: '3-59/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Say what would be cancelled, cancel nothing"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: mq-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write   # cancel a run
+      contents: read   # read a branch ref
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      # bash -eo pipefail: a run list the script cannot read fails the job.
+      - name: Cancel the runs of dropped queue entries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && '--dry-run' || '' }}
+        run: |
+          python3 .github/script/ci/mq_sweep.py --repository "${GITHUB_REPOSITORY}" ${DRY_RUN} \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+          exit "${PIPESTATUS[0]}"
