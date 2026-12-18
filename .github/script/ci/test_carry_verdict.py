@@ -404,6 +404,25 @@ class Anchor(Case):
         self.api.jobs_by_run["150"] = jobs("failure")
         self.assert_no_carry(f"run 150 (head {head}) failed its summary job (failure): no older run's")
 
+    def test_a_run_cancelled_after_its_summary_job_passed(self):
+        # The cancel landed once summary had passed, the carry-verdict job
+        # still going (summary needs every job but that one): GitHub
+        # concludes the run cancelled, but summary waited for every test job
+        # and passed, so the run's verdict is a pass. Its summary did not
+        # fail, so job_problems judges it: the anchor when an NPU test job
+        # passed.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, conclusion="cancelled")
+        late = [{"name": ds.CARRY_VERDICT_JOB, "conclusion": "cancelled"}]
+        self.api.jobs_by_run["150"] = jobs() + late
+        self.assertEqual(self.assert_carries(150)["delta"], {})
+        # Passed over when it ran no NPU test, as a draft's run is.
+        self.api.jobs_by_run["150"] = jobs(npu=False) + late
+        self.assertEqual(sorted(self.assert_carries(100)["delta"]), ["docs/notes.md"])
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) ran no NPU test job (a draft without "
+                             "run-npu, a verified swap, or nothing to test); run 100 (head ")
+
     @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
     def test_a_run_that_failed_with_mains_change(self):
         # Main changes a file the pull request does not touch, and breaks
