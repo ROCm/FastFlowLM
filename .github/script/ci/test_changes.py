@@ -1270,7 +1270,7 @@ class MergeQueue(unittest.TestCase):
 
     # A harness change, documentation alone, a frontend-only fix, every
     # dev-kit engine rebuilt, a model change beside code no family owns and
-    # beside the HTTP plumbing.
+    # beside the HTTP plumbing (its engine library: one model of lfm3).
     CHANGES = ((".github/script/npu_test/harness.py",), ("docs/index.md",),
                ("src/common/AutoModel/modeling_lfm3.cpp",), ("flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",),
                ("src/lib/xrt/lfm3_npu.dll", "src/include/minja/minja.hpp"),
@@ -1298,7 +1298,7 @@ class MergeQueue(unittest.TestCase):
                 chosen.append((mq["run_tests"], mq["panel"], mq["families_only"], "lfm3" in one_model(mq)))
         self.assertEqual(chosen, [("true", "server", "false", False), ("false", "", "false", False),
                                   ("true", "", "true", True), ("false", "server", "false", False),
-                                  ("true", "model", "false", False), ("true", "http", "false", False)])
+                                  ("true", "model", "false", True), ("true", "http", "false", True)])
 
     def test_a_push_and_the_nightly_keep_the_whole_tier(self):
         """No panel, no families_only, a frontend's families in full, a
@@ -1455,7 +1455,8 @@ class OneModelFamilies(unittest.TestCase):
                     out = self.out(*files, event=event)
                     self.assertEqual((families(out), one_model(out), out["kernel_models"]),
                                      (expected & self.DRAFT, expected - self.DRAFT, ""))
-                    self.assertEqual(out["families_only"], "true" if event == "pull_request" else "false")
+                    # Confined to them, on a merge queue entry as on its pull request (pr_selection).
+                    self.assertEqual(out["families_only"], "true")
 
     def test_a_frontend_and_its_engine_are_one_model_of_each(self):
         for files in (("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"),
@@ -1580,9 +1581,9 @@ class KernelModels(unittest.TestCase):
                     d = self.decide(*files, event=event)
                     out = d.outputs()
                     self.assertEqual((families(out), one_model(out), self.kernels(out)), (set(), set(), models))
-                    # The suites its families' models run, and confined to them on a pull request.
-                    self.assertEqual((out["suites"], out["families_only"]),
-                                     ("chat,prefix_cache,api", str(event == "pull_request").lower()))
+                    # The suites its families' models run, and confined to them (a merge queue
+                    # entry selects as its pull request does: pr_selection).
+                    self.assertEqual((out["suites"], out["families_only"]), ("chat,prefix_cache,api", "true"))
                     self.assertIn("one model per family of those whose kernels changed: " + ", ".join(models),
                                   out["summary"])
                     self.assertIn(f"{files[0]}: xclbins ", "\n".join(d.reasons))
