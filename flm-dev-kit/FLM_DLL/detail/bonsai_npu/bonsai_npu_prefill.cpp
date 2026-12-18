@@ -177,6 +177,31 @@ void bonsai_npu::Impl::_pf_open(bool overlay) {
     a.ready = true;
 }
 
+/// @brief opens the overlay and builds the piece's sequences in it (build); if the overlay cannot load or
+///        build, or a run on it failed before, the two separate xclbins instead
+/// @return true: the overlay is ready
+bool bonsai_npu::Impl::_pf_prepare(const std::function<void(bonsai_pf_apps&, bool)>& build) {
+    if (prefill_overlay && !pf->ovl_failed) {
+        try {
+            _pf_open(true);
+            build(pf->ovl, true);
+            return true;
+        } catch (const std::exception& e) {
+            _pf_overlay_failed("could not load", e.what());
+        }
+    }
+    _pf_open(false);
+    build(pf->plain, false);
+    return false;
+}
+
+/// @brief every later prefill run uses the two separate xclbins (logged once: the overlay is never tried again)
+void bonsai_npu::Impl::_pf_overlay_failed(const char* what, const std::string& why) {
+    std::fprintf(stderr, "[bonsai] prefill overlay %s (%s): using the separate prefill xclbins from now on\n", what,
+                 why.c_str());
+    pf->ovl_failed = true;
+}
+
 /// @brief BONSAI_PROFILE, once: the time of an overlay run that only writes one word, and of one that
 ///        only switches to the attention and back (the switch cost of one attention run)
 void bonsai_npu::Impl::_pf_probe_overlay() {
@@ -343,9 +368,8 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     if ((size_t)L0 + Lp > sequence->MAX_L) {
         throw std::runtime_error("bonsai_npu: prefill rows past the KV cache");
     }
-    bool use_ovl = prefill_overlay && !pf->ovl_failed;
-    _pf_open(use_ovl);
-    _pf_build(use_ovl ? pf->ovl : pf->plain, use_ovl, L, L0);
+    auto build = [&](bonsai_pf_apps& a, bool overlay) { _pf_build(a, overlay, L, L0); };
+    bool use_ovl = _pf_prepare(build);
     if (pf->y.size() == 0) {
         const size_t widest = std::max({(size_t)I, (size_t)QKV, (size_t)D});
         pf->x_tiles = npu->create_bo_buffer<u8>((size_t)pf->cap * I / 8 * 9);
@@ -386,12 +410,8 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
                 } catch (const std::exception& e) {
                     why = e.what();
                 }
-                std::fprintf(stderr, "[bonsai] prefill overlay run failed (%s): using the separate prefill xclbins from now on\n",
-                             why.c_str());
-                pf->ovl_failed = true;
-                use_ovl = false;
-                _pf_open(false);
-                _pf_build(pf->plain, false, L, L0);
+                _pf_overlay_failed("run failed", why);
+                use_ovl = _pf_prepare(build);
             }
             npu_app& app = kind == S::ATTN ? pf->plain.attn : pf->plain.mm[kind];
             const ert_cmd_state st = app.run_for_state(out, args...);
@@ -607,19 +627,15 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
         if (rows[p] > pf->part_cap) throw std::runtime_error("bonsai_npu: prefill part larger than its BOs");
     }
 
-    bool use_ovl = prefill_overlay && !pf->ovl_failed;
-    _pf_open(use_ovl);
-    _pf_build_parts(use_ovl ? pf->ovl : pf->plain, use_ovl, begin, np, L0, split_attn);
-    if (attn_npu && !split_attn) _pf_build_attn(use_ovl ? pf->ovl : pf->plain, use_ovl, L, L0);
+    auto build = [&](bonsai_pf_apps& a, bool overlay) {
+        _pf_build_parts(a, overlay, begin, np, L0, split_attn);
+        if (attn_npu && !split_attn) _pf_build_attn(a, overlay, L, L0);
+    };
+    bool use_ovl = _pf_prepare(build);
     // an overlay run that does not complete hands this and every later prefill run to the two separate xclbins
     auto fall_back = [&](const std::string& why) {
-        std::fprintf(stderr, "[bonsai] prefill overlay run failed (%s): using the separate prefill xclbins from now on\n",
-                     why.c_str());
-        pf->ovl_failed = true;
-        use_ovl = false;
-        _pf_open(false);
-        _pf_build_parts(pf->plain, false, begin, np, L0, split_attn);
-        if (attn_npu && !split_attn) _pf_build_attn(pf->plain, false, L, L0);
+        _pf_overlay_failed("run failed", why);
+        use_ovl = _pf_prepare(build);
     };
 
     bf16* hidden = pf->hidden.data();

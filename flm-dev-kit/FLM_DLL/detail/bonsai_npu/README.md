@@ -18,9 +18,9 @@ Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding
   hardware's queue depth: past 8K keys a round's V needs several descriptors). By default both run from `prefill_overlay.xclbin`
   (`FLM_Xclbin/Bonsai/prefill_overlay`): the host switches the array between them with register writes, and
   every run leaves the array as the xclbin loads. `BONSAI_PREFILL_OVERLAY=0` runs `prefill_mm.xclbin` and
-  `prefill_attn.xclbin` instead (same output, byte for byte); so does the rest of the process after an overlay
-  run fails. The host does the norms, q/k norm + YaRN RoPE, the residual adds and packs every array input
-  as bfp16 (round to nearest even). The last token's logits come from the decode lm_head.
+  `prefill_attn.xclbin` instead (same output, byte for byte); so does the rest of the process after the overlay
+  cannot load or one of its runs fails. The host does the norms, q/k norm + YaRN RoPE, the residual adds and packs
+  every array input as bfp16 (round to nearest even). The last token's logits come from the decode lm_head.
 - Overlap (default with XRT, `BONSAI_PF_OVERLAP=0` turns it off; off by default in the HRX build): a piece of
   1024+ rows is split into `BONSAI_PF_PARTS` (default 2) row parts at 512-row edges, each with its own matmul
   input / output BOs. One run is on the array at a time; while a matmul runs on one part, the host prepares the

@@ -5,6 +5,7 @@
 /// \brief bonsai_npu::Impl
 #ifndef __BONSAI_NPU_DETAIL_HPP__
 #define __BONSAI_NPU_DETAIL_HPP__
+#include <functional>
 #include <memory>
 #include "models/bonsai/bonsai_npu.hpp"
 #include "bonsai_model_def.hpp"
@@ -102,6 +103,8 @@ struct bonsai_npu::Impl {
     bool _prefill_uses_npu() const;
     void _pf_setup();
     void _pf_open(bool overlay);
+    bool _pf_prepare(const std::function<void(bonsai_pf_apps&, bool)>& build);
+    void _pf_overlay_failed(const char* what, const std::string& why);
     void _pf_probe_overlay();
     void _pf_build_mm(std::array<npu_app, bonsai_pf_apps::MM_KINDS>& apps, bool overlay, int rows);
     void _pf_build_attn_app(npu_app& app, bool overlay, int begin, int rows);
