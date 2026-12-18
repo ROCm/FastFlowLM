@@ -154,13 +154,87 @@ class Planner(unittest.TestCase):
         self.assertEqual(des.max_shards_of("1"), 1)
         self.assertTrue(1 <= des.ENGINE_SHARDS <= des.MAX_SHARDS_LIMIT)
 
-    def test_knob_change_builds_every_engine(self):
-        # The knob lives in the planner, an ENGINE_BUILD_CI path: a pull
-        # request changing it builds every engine in shards (budgets.yml,
-        # outside Build and Test, would run nothing).
+    def test_knob_change_runs_the_devkit_builds(self):
+        # The knob lives in the planner, CI the dev-kit jobs run (budgets.yml,
+        # outside Build and Test, would run nothing). The planner is engine
+        # build CI (ENGINE_BUILD_CI): alone it builds every engine, so the
+        # split it makes runs on its own pull request, as in the nightly; the
+        # smoke plan below is what the rest of the dev-kit CI gets.
         import changes
-        self.assertTrue(changes.ENGINE_BUILD_CI.match(".github/script/ci/devkit_engine_shards.py"))
+        path = ".github/script/ci/devkit_engine_shards.py"
+        self.assertTrue(changes.DEVKIT_CI.match(path) and changes.ENGINE_BUILD_CI.match(path))
+        self.assertEqual(changes.decide([path]).outputs()["devkit_engines"], "all")
+        self.assertEqual(des.outputs(des.plan("smoke", "xrt,hrx", des.ENGINE_SHARDS), "smoke")["assemble-needed"],
+                         "true")
         self.assertNotIn("engine_shards", (REPO / ".github/ci/budgets.yml").read_text(encoding="utf-8"))
+
+    def test_smoke_takes_both_shapes_of_a_build(self):
+        # On each OS the XRT build is one job of the fastest engine, as an
+        # engines closure builds, and the HRX build two shards of the two
+        # fastest, one each, and their assembly, as every engine builds: a
+        # change that breaks either shape fails its own pull request.
+        self.assertEqual(des.SMOKE_SHARDS, {"xrt": 1, "hrx": 2})
+        seconds = des.load_seconds()
+        shared = des.shared_units(REPO)
+        self.assertIn("vision_common", shared)
+        result = des.plan("smoke", "xrt,hrx", 6, seconds=seconds)
+        for key, p in result["keys"].items():
+            with self.subTest(key=key):
+                count = des.SMOKE_SHARDS[key.split("-")[1]]
+                secs = des.unit_seconds(seconds, key)
+                engines = [e for e in des.engines_for("all", REPO, key.split("-")[0]) if e not in shared]
+                fastest = sorted(secs.get(e, secs[None]) for e in engines)[:count]
+                self.assertEqual([len(s) for s in p["shards"]], [1] * count)
+                names = sorted(n for s in p["shards"] for n in s)
+                self.assertEqual(p["engines"], ",".join(names))
+                self.assertFalse(set(names) & (shared | set(des.PRIORITY)))
+                self.assertEqual(sorted(secs.get(n, secs[None]) for n in names), fastest)
+                # A few minutes a job, against 14-24 of engines for all.
+                self.assertLess(p["estimate"]["sharded"], 5 * 60)
+        out = des.outputs(result, "smoke")
+        # The HRX builds are assembled; the Linux one's check reads the other engines from src/lib.
+        self.assertEqual(out["assemble-needed"], "true")
+        self.assertEqual(json.loads(out["assemble"])["include"], [{"key": "lin-hrx", "sparse": "src/lib/hrx"},
+                                                                  {"key": "win-hrx", "sparse": des.DLL}])
+        jobs = json.loads(out["lin-xrt"])["include"] + json.loads(out["lin-hrx"])["include"] \
+            + json.loads(out["win"])["include"]
+        self.assertEqual([(j["name"], j["shard"]) for j in jobs],
+                         [("lin-xrt", ""), ("lin-hrx (shard 1 of 2)", "1"), ("lin-hrx (shard 2 of 2)", "2"),
+                          ("win-xrt", ""), ("win-hrx (shard 1 of 2)", "1"), ("win-hrx (shard 2 of 2)", "2")])
+        # Each job gets the engines the plan picked: build.sh and build.ps1 know no "smoke".
+        for job in jobs:
+            shards = result["keys"][job["name"].split(" ")[0]]["shards"]
+            self.assertEqual(job["engines"], ",".join(shards[int(job["shard"] or 1) - 1]))
+        # CI_ENGINE_SHARDS 1, the rollback: one job per build, the smoke build's too.
+        one = des.plan("smoke", "xrt,hrx", 1, seconds=seconds)
+        self.assertEqual([len(p["shards"]) for p in one["keys"].values()], [1, 1, 1, 1])
+        self.assertEqual(one["keys"]["win-hrx"]["engines"], result["keys"]["win-hrx"]["engines"])
+        self.assertEqual(des.outputs(one, "smoke")["assemble-needed"], "false")
+
+    def test_smoke_follows_the_timings(self):
+        # Picked from the measured seconds, not by name: the fastest engines
+        # of the build (ties by name), an unmeasured one as the median.
+        seconds = json.loads(json.dumps(des.load_seconds()))
+        shared = des.shared_units(REPO)
+        for key in ("win-xrt", "lin-hrx"):
+            with self.subTest(key=key):
+                units = seconds[key]["units"]
+                slowest = max((n for n in units if n not in des.PRIORITY and n not in shared),
+                              key=lambda n: units[n])
+                units[slowest] = 1
+                picked = des.plan("smoke", key.split("-")[1], 6, seconds=seconds)["keys"][key]
+                self.assertIn(slowest, picked["engines"].split(","))
+                # A shared unit is never a smoke engine, however fast.
+                units["vision_common"] = 0
+                again = des.plan("smoke", key.split("-")[1], 6, seconds=seconds)["keys"][key]
+                self.assertEqual(again["engines"], picked["engines"])
+        self.assertEqual(des.smoke_engines(["b", "a", "c"], {"b": 1.0, "a": 1.0, None: 0.5}, 1), ["c"])
+        self.assertEqual(des.smoke_engines(["b", "a"], {"b": 1.0, "a": 1.0, None: 9.0}, 1), ["a"])
+        self.assertEqual(des.smoke_engines(["d", "c", "b", "a"], {"a": 2.0, "b": 1.0, "c": 1.0, None: 9.0}, 2),
+                         ["b", "c"])
+        # One runtime: the other's skipped job keeps the input.
+        out = des.outputs(des.plan("smoke", "hrx", 6), "smoke")
+        self.assertEqual(json.loads(out["lin-xrt"])["include"][0]["engines"], "smoke")
 
     def test_seconds_file(self):
         seconds = des.load_seconds()
@@ -369,6 +443,19 @@ class Wiring(unittest.TestCase):
         self.assertIn("devkit_symbol_clash.py", self.check)
         self.assertIn("readelf -d", self.check)
         self.assertNotIn("devkit_symbol_clash.py", self.lin)
+
+    def test_a_smoke_assembly_checks_against_src_lib(self):
+        # The assemble job passes the build's engines input on, "smoke" for a
+        # smoke build; the Linux check takes anything but "all" as some
+        # engines and reads the others from src/lib/<runtime>, which the
+        # plan's sparse checks out for it.
+        self.assertIn("engines: ${{ inputs.engines || 'all' }}", self.job("assemble"))
+        self.assertIn("engines: ${{ inputs.engines || 'all' }}", self.assemble)
+        self.assertIn('if [ "${ENGINES}" != all ]; then', self.check)
+        self.assertIn('cp src/lib/"${RUNTIME}"/lib*.so', self.check)
+        sparse = {a["key"]: a["sparse"] for a in json.loads(des.outputs(des.plan("smoke", "xrt,hrx", 6),
+                                                                         "smoke")["assemble"])["include"]}
+        self.assertEqual(sparse["lin-hrx"], "src/lib/hrx")
 
     def test_assembly_is_swap_ci(self):
         # They build, check or write the devkit-libs-* a swap takes: a change

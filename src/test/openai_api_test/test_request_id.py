@@ -78,7 +78,7 @@ def settled_offset(api, log):
         time.sleep(0.05)
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def normalized_scope_and_errors(api: Api) -> None:
     """Early and routed HTTP errors get IDs; a near-prefix or an Ollama route does not."""
     log = os.getenv('FLM_TEST_SERVER_LOG')
@@ -105,7 +105,7 @@ def normalized_scope_and_errors(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def cors_and_preflight_reuse(api: Api) -> None:
     """A preflight and its follow-up GET each get their own ID, CORS headers and log record.
 
@@ -179,7 +179,7 @@ def exposed(headers):
     return {v.strip().lower() for line in headers.get_all('Access-Control-Expose-Headers', []) for v in line.split(',')}
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def retry_and_stream(api: Api) -> None:
     if os.getenv('FLM_TEST_NO_ENGINE') == '1':
         raise Skip('needs a model for real chat and SSE')
@@ -221,7 +221,7 @@ def retry_and_stream(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case(tier="variant", sensitive=("os",))
+@case(tier="variant", scope="once", sensitive=("os",))
 def log_join_under_concurrency(api: Api) -> None:
     """FLM_TEST_SERVER_LOG names the isolated server log; run in both content logging modes."""
     log, _ = declared()

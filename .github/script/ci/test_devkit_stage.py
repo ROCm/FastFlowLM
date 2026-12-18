@@ -384,11 +384,12 @@ class Selection(StageCase):
 
     def test_jobs_that_run_a_panel_get_no_unpicked_models(self):
         """--panel: test jobs that run a panel on this pull request
-        (changes.py panel) load the panel's models only; the merge queue
-        loads the other staged engines."""
+        (changes.py panel; the stand-in, model, beside the touched families
+        too) load the panel's models only; the merge queue loads the other
+        staged engines."""
         unpicked = {"qwen3": None}
         no_suite_model = {k: {"pr": []} for k in st.SUITE_MODELS}
-        for panel, required in (("server", ""), ("http", ""), ("", "qwen3:0.6b")):
+        for panel, required in (("server", ""), ("http", ""), ("model", ""), ("", "qwen3:0.6b")):
             with self.subTest(panel=panel):
                 with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
                     code, text, out = self.stage("--panel", panel)

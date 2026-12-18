@@ -160,12 +160,22 @@ def _model_cases(ctx, server, model) -> None:
             skip("single-turn model: no conversation to resume")
         reports = {"A1": session.ask("A", probe=True)[1], "B1": session.ask("B")[1]}
         case.data["trace"] = session.trace
+        # A model whose snapshots are too big for one per conversation saves
+        # shared heads only, and says so (qwen3.8-mtp): the cases below need
+        # end snapshots.
+        heads_only = reports["A1"].get("end_snapshots") is False
         for label, report in reports.items():
             expect(report["lookup"] == "miss", f"{label}: {report['lookup']} on a new conversation")
             expect(report.get("slots_max") == SLOTS,
                    f"{label}: slots_max {report.get('slots_max')!r}, started with --prefix-slots {SLOTS}")
+            if heads_only:
+                expect(not any(s.get("slot_type") == "end" for s in report.get("saved") or []),
+                       f"{label}: end_snapshots false, but saved {report.get('saved')}")
+                continue
             expect(session.conversations[label[0]].slot is not None,
                    f"{label} saved no end snapshot (saved: {report.get('saved')})")
+        if heads_only:
+            skip("the model saves shared heads only (end_snapshots false)")
         expect(reports["B1"].get("slots_used") == 2,
                f"B1: slots_used {reports['B1'].get('slots_used')}, expected 2")
     if not case.ok:

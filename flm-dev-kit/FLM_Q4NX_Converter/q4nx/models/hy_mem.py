@@ -83,9 +83,19 @@ class HyMemory30BA3B(__Q4NX_Converter, model_arch=ModelArch.HY_MEMORY_30B_A3B):
         d, _, qw = gguf_tensor.unpack(GGMLQuantizationType.Q8_0)
         return self._pack(d, None, qw, tensor_type=GGMLQuantizationType.Q8_0)
 
-    def _to_bf16(self, gguf_tensor: GGUFTensor) -> torch.Tensor:
+    @staticmethod
+    def _dequant_2d(gguf_tensor: GGUFTensor):
         # dequantize() handles F32 and BF16 alike; both are exact in float32.
+        # Recent llama-quantize writes every tensor with 4 dims, so the reader hands
+        # a [256, 2048] router over as (1, 1, 256, 2048): drop the leading unit dims,
+        # or the router's transpose(0, 1) below swaps two of them and does nothing.
         w = dequantize(gguf_tensor.data, gguf_tensor.tensor_type)
+        while w.ndim > 1 and w.shape[0] == 1:
+            w = w[0]
+        return w
+
+    def _to_bf16(self, gguf_tensor: GGUFTensor) -> torch.Tensor:
+        w = self._dequant_2d(gguf_tensor)
         return torch.from_numpy(w).to(torch.bfloat16).contiguous()
 
     def convert(self, q4nx_path: str, weights_type: str = 'language'):
@@ -112,7 +122,7 @@ class HyMemory30BA3B(__Q4NX_Converter, model_arch=ModelArch.HY_MEMORY_30B_A3B):
                 packed = self._pack_lm_head(gguf_tensor)
             elif target == GGMLQuantizationType.F32:
                 # expert bias: keep full precision, see class docstring
-                w = dequantize(gguf_tensor.data, gguf_tensor.tensor_type)
+                w = self._dequant_2d(gguf_tensor)
                 packed = torch.from_numpy(w).to(torch.float32).contiguous()
             elif q4nx_name.endswith("moe_router.weight"):
                 # GGUF gives [n_expert, D]; the Qwen3.6 router reads [D, n_expert]

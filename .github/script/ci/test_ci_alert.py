@@ -888,6 +888,7 @@ class BypassTests(unittest.TestCase):
               "head_commit": {"tree_id": "t" * 40}}
     PASSED = [{"id": 5, "name": "summary", "conclusion": "success"},
               {"id": 6, "name": "Test Windows XRT", "conclusion": "success"}]
+    WORKFLOWS = Path(__file__).resolve().parents[2] / "workflows"
 
     def api(self, **kw):
         kw.setdefault("run", push_run())
@@ -994,6 +995,55 @@ class BypassTests(unittest.TestCase):
         api = self.api(issues=[{"number": 9001, "body": f"{ca.BYPASS_MARKER}\nx"}, {"number": 3, "body": "other"}])
         ca.apply(api, ca.plan_alert(api, 9, "o/r"), 9)
         self.assertEqual([(w[0], w[1]) for w in api.written], [("label", ca.BYPASS_LABEL[0]), ("comment", 9001)])
+
+    def test_the_issue_says_what_to_check(self):
+        """The issue body carries the steps for each push itself; what they
+        quote is build-and-test.yml's (the provenance step, its warning, any
+        tier they ask a dispatch for), and every file it names exists."""
+        body = ca.bypass_issue_body("- commit: x")
+        self.assertIn("\n\n- commit: x\n\n", body)
+        for n, step in enumerate(ca.BYPASS_STEPS, 1):
+            self.assertIn(f"\n{n}. {step}", body)
+        self.assertTrue(body.endswith("\n4. Close this issue once every push in it is accounted for."))
+        wf = self.WORKFLOWS.joinpath("build-and-test.yml").read_text(encoding="utf-8")
+        self.assertIn("\n      - name: Merge queue provenance\n", wf)
+        self.assertIn("::warning title=Merge queue bypass::merge queue bypass: ", wf)
+        tiers = re.search(r"(?m)^  workflow_dispatch:\n    inputs:\n      tier:\n(?:        .*\n)*?"
+                          r"        options: \[(.*)\]$", wf)
+        for tier in re.findall(r"-f tier=([\w-]+)", body):
+            self.assertIn(tier, [t.strip() for t in tiers.group(1).split(",")])
+        for path in re.findall(r"\.github/[\w./-]+", body):
+            self.assertTrue(self.WORKFLOWS.parents[1].joinpath(path).is_file(), path)
+        for name in re.findall(r"[\w-]+\.yml", body):
+            self.assertTrue(self.WORKFLOWS.joinpath(name).is_file(), name)
+
+    def test_the_full_tier_step_follows_the_workflow_env(self):
+        """Step 2 sends the reader to a full-tier run on main exactly while
+        a push with CI_MQ_LIVE "true" runs the pr tier narrowed: the
+        workflow env CI_MQ_LIVE the npu-test action passes on, which does
+        narrow a pull request's."""
+        wf = self.WORKFLOWS.joinpath("build-and-test.yml").read_text(encoding="utf-8")
+        source = re.search(r"(?m)^env:\n  CI_MQ_LIVE: \$\{\{ (.*) \}\}$", wf).group(1)
+
+        def live(event):
+            return gh_eval(source, {"vars": {"CI_MQ_LIVE": "true"}, "github": {"event_name": event}})
+        self.assertIs(live("pull_request"), True)
+        narrowed = live("push")
+        self.assertEqual("CI_MQ_LIVE" in ca.BYPASS_STEPS[1], narrowed)
+        self.assertEqual("-f tier=full" in ca.BYPASS_STEPS[1], narrowed)
+
+    def test_the_queue_step_follows_mq_sweep(self):
+        """Step 3 says what mq_sweep.py's docstring does: main moving under
+        the queue (a bypass merge) has GitHub rebuild the entries in it, so
+        a merge goes through the queue while it holds any."""
+        import mq_sweep
+        doc = " ".join(mq_sweep.__doc__.split())
+        self.assertIn("When main moves under the queue (a bypass merge), or an entry ahead fails or leaves, GitHub "
+                      "rebuilds the entries behind it", doc)
+        step = ca.BYPASS_STEPS[2]
+        self.assertTrue(step.startswith("While the merge queue holds entries, merge through it: "), step)
+        self.assertIn("the queue rebuilds them all", step)
+        self.assertIn(".github/script/ci/mq_sweep.py", step)
 
 
 # ── GitHub expressions, enough of them for the workflows' if: conditions ─────

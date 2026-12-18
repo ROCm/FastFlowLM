@@ -652,10 +652,12 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     lfm3_npu
     phi4_npu
     nanbeige_npu
+    bonsai_npu
     hunyuan_npu
     hy_mem_npu
     inkling2_npu
     minicpm5_moe_npu
+    flint_npu
     qwen4_moe_npu
     d1o_npu
 )

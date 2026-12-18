@@ -17,8 +17,10 @@ more as the rollback, then deleted. These tests fail:
     owner approves. The commit's date, not today's: an old commit or tag
     (a hotfix release) stays buildable, and every new pull request, push
     and nightly fails. A week before, the run prints a ::warning::.
-CI_MQ_LIVE alone has no dates yet (null, with a note): they follow the merge
-queue's P6 exit criteria.
+CI_MQ_LIVE alone has no dates yet (null, with a note): they wait for P6d,
+the day it is set to "true". The comment above switches: in manifest.yml
+says what P6d waits for, where the merge queue's exit criteria are now and
+when to roll CI_MQ_LIVE back.
 """
 
 from __future__ import annotations
@@ -36,7 +38,8 @@ sys.path.insert(0, str(HERE))
 import ci_select  # noqa: E402
 
 FIELDS = {"values", "default", "legacy", "activated", "observe_until", "delete_by", "owner"}
-# The one switch whose dates wait on the merge queue's P6 exit criteria.
+# The one switch whose dates wait for P6d (the comment above switches: in
+# manifest.yml says when that is).
 DATELESS = {"CI_MQ_LIVE"}
 OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28

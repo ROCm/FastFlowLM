@@ -16,12 +16,21 @@
 
 .PARAMETER BuildRoot
     Directory for the build trees (the current directory by default).
+
+.PARAMETER PendingSwapOk
+    For a pull request's run (the cpu-tests workflow passes it on pull
+    requests only): an engine library pending the pull request's dev-kit
+    swap does not fail the link. test_builtin_backends is linked without it,
+    configure warns, and ctest lists the link as skipped
+    (src/test/oga_hipep/CMakeLists.txt, FLM_ENGINE_SWAP_PENDING_OK).
+    Without it every engine library must be in src/lib/xrt.
 #>
 
 [CmdletBinding()]
 param(
     [string]$DepsRoot = "C:\dev",
-    [string]$BuildRoot = "."
+    [string]$BuildRoot = ".",
+    [switch]$PendingSwapOk
 )
 
 $ErrorActionPreference = "Stop"
@@ -57,11 +66,13 @@ $Deps = @(
     "-DXRT_INCLUDE_DIR=$DepsRoot\XRT\src\runtime_src\core\include",
     "-DXRT_LIB_DIR=$DepsRoot\xrtNPUfromDLL"
 )
+# Given ON or OFF every time, so a reused build tree never keeps an earlier run's value.
+$SwapPendingOk = if ($PendingSwapOk) { "ON" } else { "OFF" }
 $Projects = @(
     @{ Source = "src\test\oga_hipep"; Build = "build-oga-hipep";
        # CURL_NO_CURL_CMAKE: use these two, not a CURLConfig.cmake found on the runner's PATH
        Extra = @("-DCURL_INCLUDE_DIR=$Repo\third_party\curl\include", "-DCURL_LIBRARY=$CurlLib",
-                 "-DCURL_NO_CURL_CMAKE=ON") },
+                 "-DCURL_NO_CURL_CMAKE=ON", "-DFLM_ENGINE_SWAP_PENDING_OK=$SwapPendingOk") },
     @{ Source = "src\test\oga_hipep\frontend"; Build = "build-oga-hipep-frontend"; Extra = @() }
 )
 

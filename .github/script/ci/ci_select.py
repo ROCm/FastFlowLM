@@ -3,7 +3,8 @@
 # Portions of this file consist of AI-generated content.
 """Decides what CI must test from .github/ci/manifest.yml and the diff.
 
-    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--event <name>] [--github-output]
+    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--swap-carried <sha>] [--event <name>]
+                 [--github-output]
     ci_select.py --files src/server/server.cpp docs/index.md
     ci_select.py --base <sha> --head <sha> --compare --report "$GITHUB_STEP_SUMMARY"
 
@@ -27,8 +28,10 @@ frontend family lookup (and changes.add_family_hit, which keeps a frontend's
 families to one model each on a pull request), the dev-kit engine families
 and bench selection (devkit_bench_select.py), the headers the from-source
 build includes, the audio wording of shared server lines, the swap-commit
-rules. Until the cutover the two must agree; test_select.py replays the last
-100 merged pull requests through both.
+rules, and what a pull request reads by content rather than path (a new
+model's wiring, changes.model_wiring; comment-only Python and engine build
+timings, changes.drop_unchanged). Until the cutover the two must agree;
+test_select.py replays the last 100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
 (the manifest's overlays.windows: its pure-Windows paths, and with a diff
@@ -549,10 +552,10 @@ class Manifest:
 # The decision: changes._decide's steps, with each path rule asked of the
 # manifest match instead of a regex.
 
-def _families(m: Match, xclbin_families: dict) -> Optional[tuple]:
+def _families(m: Match, xclbin_families: dict, tables: changes.FamilyTables) -> Optional[tuple]:
     fam = m.get("families")
     if fam == "by-path":
-        return changes.engine_families(m.path, xclbin_families)
+        return changes.engine_families(m.path, xclbin_families, tables)
     if isinstance(fam, list):
         return m.rule.label(m.path), tuple(fam)
     return None
@@ -560,15 +563,18 @@ def _families(m: Match, xclbin_families: dict) -> Optional[tuple]:
 
 def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git] = None,
            head_catalog_text: Optional[str] = None, devkit_engines: Optional[changes.DevkitEngines] = None,
-           engine_libs: Optional[frozenset] = None, repo: Optional[Path] = None) -> changes.Decision:
+           engine_libs: Optional[frozenset] = None, repo: Optional[Path] = None,
+           pull_request: bool = False) -> changes.Decision:
     """changes.decide's answer for these files, from the manifest (see
-    changes.decide for the HRX pin rule). Raises UnknownPath."""
+    changes.decide for the HRX pin rule, and for pull_request: a model's
+    wiring and the changes no build or test reads, which changes.py's own
+    model_wiring and drop_unchanged read for both). Raises UnknownPath."""
     if devkit_engines is None:
         devkit_engines = changes.load_devkit_engines()
     if engine_libs is None:
         engine_libs = changes.engine_library_files(devkit_engines)
     matches = manifest.match_all(files or [], engine_libs, deleted_paths(git, engine_libs))
-    d = _decide(files, matches, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    d = _decide(files, matches, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
     if files:
         changes.add_binary(d, files, repo)
         deb = [f for f in files if "deb" in matches[f].tags]
@@ -579,14 +585,14 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
-        changes.add_api_modules(d, files)
+        changes.add_api_modules(d, [f for f in files if f not in d.inert])
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if "hrx-pin" in matches[f].tags and matches[f].cls != "docs"]
     if not pin:
         return d
-    rest = [f for f in files if f not in pin]
-    other = _decide(rest, matches, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    rest = [f for f in files if f not in pin and f not in d.inert]
+    other = _decide(rest, matches, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
     if not (other.devkit_families
             or any(matches[f].tags & {"devkit-ci", "xrt-library"} for f in rest)):
         d.devkit_runtimes = ("hrx",)
@@ -619,11 +625,11 @@ def deleted_paths(git: Optional[changes.Git], engine_libs: frozenset):
 
 
 def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit_engines, engine_libs,
-            repo) -> changes.Decision:
+            repo, pull_request: bool = False) -> changes.Decision:
     if not files:
         # No path to classify: changes.py's answer for unknown or no files.
-        return changes._decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
-    d = changes.Decision(suites=None)
+        return changes._decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
+    d = changes.Decision(suites=None, pull_request=pull_request)
     root = repo or REPO_ROOT
 
     def cls(f: str) -> str:
@@ -660,6 +666,17 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         d.reasons.append(f"{len(outside)} file(s) no Build and Test job uses, e.g. {outside[0]} "
                          f"({matches[outside[0]].rule.label(outside[0])})")
         if not [f for f in files if cls(f) != "docs"]:
+            d.run_tests = False
+            d.suites = set()
+            d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+            return d
+
+    # changes.py's content rules for a pull request (changes.drop_unchanged):
+    # comment-only Python and engine build timings are no change.
+    if pull_request:
+        unchanged = len(d.inert)
+        files = changes.drop_unchanged(d, files, git)
+        if len(d.inert) > unchanged and not [f for f in files if cls(f) != "docs"]:
             d.run_tests = False
             d.suites = set()
             d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
@@ -710,13 +727,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     # engine-build-ci facets decide it here, so it sees no product file.
     linked = next((f for f in code if "dll" in matches[f].link_areas and "devkit-ci" not in matches[f].tags), None)
     if linked is not None:
-        d.devkit_families = changes.every_engine_family(devkit_engines)
+        d.devkit_families = changes.every_engine_family(devkit_engines, head_catalog_text)
         d.devkit_everything = True
         # A dev-kit file whose reach is not known keeps the whole tier (changes.py tier_block).
         d.tier_block = d.tier_block or changes.devkit_wide(files, devkit_engines, git)[1]
         d.reasons.append(f"{linked} (linked by the dev-kit engines): every dev-kit engine's families")
     else:
-        changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs)
+        changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs, head_catalog_text)
         if d.devkit_build is not None and any("engine-build-ci" in matches[f].tags for f in code):
             d.devkit_build = None
     d.suites = set()
@@ -726,37 +743,56 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         return d
     d.reasons.append(f"{len(code)} of {len(files)} changed file(s) are product code, e.g. {code[0]}")
 
+    chosen = set(d.devkit_areas)  # changes.py: the areas something but the dev-kit CI selects
     for path in code:
         m = matches[path]
         if "devkit-ci" in m.tags and not (m.get("build_only") or m.get("gpu")):
             # changes.py's line rule for build-and-test.yml (bat_devkit_change).
             if path == changes.BUILD_AND_TEST and not changes.bat_devkit_change(git):
-                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed: no dev-kit area for it")
+                d.reasons.append(f"{path}: no dev-kit job changed: no dev-kit area for it")
                 continue
+            d.devkit_ci.append(path)
             new = set(DEVKIT_AREAS) - d.devkit_areas
             d.devkit_areas |= set(DEVKIT_AREAS)
             if new:
-                d.reasons.append(f"{path}: CI that runs the dev-kit jobs -> every dev-kit area")
+                d.reasons.append(f"{path}: CI the dev-kit jobs run -> every dev-kit area")
             continue
         if m.link_areas:
             d.devkit_areas |= m.link_areas
             d.source_areas |= m.link_areas
+            chosen |= m.link_areas
+    # changes.py devkit_smoke: the dev-kit CI alone selected the dll area,
+    # and none of it is the engine build CI (engine-build-ci), which keeps
+    # the full build.
+    d.devkit_smoke = (bool(d.devkit_ci) and "dll" not in chosen
+                      and not any("engine-build-ci" in matches[p].tags for p in d.devkit_ci))
     shipped = [f for f in code if "shipped-kernel" in matches[f].tags]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")
         d.xclbin_compare_only = True
         d.reasons.append(f"{shipped[0]}: shipped kernel(s) -> xclbin, rebuilt to compare")
 
-    headers = changes.source_build_headers(root)
-    source = next((f for f in code if "source" in matches[f].tags or f in headers), None)
-    if source is not None:
-        d.source_build = True
-        d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
-
     head_catalog = changes.load_catalog(head_catalog_text)
     gpu_fams = changes.gpu_families(head_catalog)
     d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
+    tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
+    # changes.py's reading of a pull request's model wiring (changes.model_wiring):
+    # the registries' and the link list's lines reach their families alone.
+    wired = changes.model_wiring(d, code, git, head_catalog, devkit_engines, xclbin_families, tables,
+                                 root) if pull_request else {}
+
+    headers = changes.source_build_headers(root)
+    source = next((f for f in code if ("source" in matches[f].tags or f in headers)
+                   and (f not in wired or wired[f].source)), None)
+    # changes.py's line rule for build-and-test.yml (bat_source_change): only
+    # the jobs on the models-from-source path reach those jobs.
+    if source is None and changes.BUILD_AND_TEST in code and changes.bat_source_change(git):
+        source = changes.BUILD_AND_TEST
+    if source is not None:
+        d.source_build = True
+        d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
+
     gpu_code = []
     for path in code:
         m = matches[path]
@@ -764,7 +800,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.build_only.append(path)
             d.reasons.append(f"{path}: packaged or checks a package ({m.rule.label(path)}): packages build")
             continue
-        hit = _families(m, xclbin_families)
+        if path in wired:
+            changes.add_wiring(d, path, wired[path], head_catalog, gpu_fams)
+            continue
+        hit = _families(m, xclbin_families, tables)
         if m.get("gpu"):
             gpu_code.append(path)
             if hit is None:
@@ -781,15 +820,32 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
-        # changes.py panel: such a file runs a panel on a pull request.
-        if isinstance(suites, list):
-            d.unconfine(f"{path} changes tests or the harness")
+        # changes.py panel: such a file runs a panel on a pull request, the
+        # stand-in (model_panel) when every such file is code no family owns
+        # (changes.UNCONFINE_KINDS "shared") beside the families the change
+        # touches, none of it the HTTP plumbing (changes.add_panel's "http",
+        # which keeps the http or server panel). Each file is of changes.py's
+        # kind: a suite's own file (its TEST_SCOPES) a test; speech code
+        # (asr-full) speech, though its rules list the asr suite as a test's
+        # do; the harness (changes.NPU_TEST_HARNESS: the npu_test package,
+        # impact harness here, and the npu-test and install-package actions,
+        # impact workflow) a test. A model's wiring (changes.add_wiring,
+        # above) unconfines nothing but a speech family's, as speech; a
+        # registry or link-list edit changes.model_wiring does not read as
+        # wiring is decided here by its rule (code no family owns, "shared"),
+        # as changes.py decides it by its path, and beside a touched family
+        # speech code serves is speech code too (changes.add_unread_wiring,
+        # after the catalog files).
+        scoped = any(re.match(pattern, path) for pattern, _ in changes.TEST_SCOPES)
+        if isinstance(suites, list) and (scoped or "asr-full" not in m.tags):
+            d.unconfine(f"{path} changes tests or the harness", "tests")
             changes.add_panel(d, path)
         elif "asr-full" in m.tags:
-            d.unconfine(f"{path} is speech code the whole ASR set tests")
+            d.unconfine(f"{path} is speech code the whole ASR set tests", "speech")
             changes.add_panel(d, path)
         elif not (suites == "family" and hit and hit[1]):
-            d.unconfine(f"{path} belongs to no model family")
+            harness = m.rule.impact == "harness" or changes.NPU_TEST_HARNESS.match(path)
+            d.unconfine(f"{path} belongs to no model family", "tests" if harness else "shared")
             changes.add_panel(d, path)
         if isinstance(suites, list):
             d.add_suites(set(suites))
@@ -801,7 +857,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
     d.gpu_backend_code = any(changes.GPU_BACKEND_CODE.match(f) for f in code)
     d.gpu_suite_change = any(changes.gpu_suite_test(f) for f in code)
-    tagged = [f for f in code if "hipep" in matches[f].tags]
+    tagged = [f for f in code if "hipep" in matches[f].tags and f not in wired]
     # changes.py's line rule for build-and-test.yml (bat_hipep_change): only
     # the jobs on Test Windows HIPEP's path reach it.
     if changes.BUILD_AND_TEST in code and changes.bat_hipep_change(git):
@@ -813,6 +869,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)
+    # changes.py's rule for a registry or link-list edit not read as a
+    # model's wiring beside a touched family speech code serves: speech code
+    # too, the server panel and the whole ASR set.
+    changes.add_unread_wiring(d, code, wired, tables, head_catalog)
     changes.add_asr(d, [f for f in code if "asr-full" in matches[f].tags],
                     [f for f in code if "asr-lines" in matches[f].tags], git)
     return d
@@ -901,6 +961,8 @@ class Inputs:
     pull_request: bool = False
     merge_group: bool = False
     push: bool = False
+    # changes.py --swap-carried: the swap commit whose verdict the head carries.
+    swap_carried: str = ""
 
 
 def gather(args) -> Inputs:
@@ -926,7 +988,8 @@ def gather(args) -> Inputs:
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
                   args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
-                  getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push")
+                  getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push",
+                  getattr(args, "swap_carried", "") or "")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
@@ -935,7 +998,7 @@ def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     decision.merge_group = inp.merge_group
     decision.push = inp.push
     if inp.swap_verified:
-        decision.skip_for_swap()
+        decision.skip_for_swap(inp.swap_carried)
     elif inp.git and decision.devkit_stage():
         changes.after_swap(decision, inp.git, inp.head_catalog, inp.engines, inp.repo, decide_fn=decide_fn)
     return decision.outputs()
@@ -947,7 +1010,8 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
     def decide_fn(files, git, head_catalog_text, engines, engine_libs, repo):
         return decide(files, manifest, git, head_catalog_text, engines, engine_libs, repo)
 
-    d = decide(inp.files, manifest, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo)
+    d = decide(inp.files, manifest, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo,
+               pull_request=inp.pull_request)
     outputs = finish(d, inp, decide_fn)
     hits = windows_hits(manifest, inp.files, inp.git, inp.repo)
     outputs["windows"] = str(bool(hits) and not inp.swap_verified).lower()
@@ -955,7 +1019,8 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
 
 
 def legacy_outputs(inp: Inputs) -> dict:
-    d = changes.decide(inp.files, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo)
+    d = changes.decide(inp.files, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo,
+                       pull_request=inp.pull_request)
     return finish(d, inp, changes.decide)
 
 
@@ -1001,6 +1066,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"))
+    parser.add_argument("--swap-carried", default="",
+                        help="With --swap-verified true: the swap commit whose verdict the head carries.")
     parser.add_argument("--event", default="",
                         help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--compare", action="store_true",
@@ -1008,6 +1075,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--report", type=Path, default=None,
                         help="Append the shadow report (markdown) to this file.")
     args = parser.parse_args(argv)
+    if args.swap_carried and not changes.SHA.match(args.swap_carried):
+        parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
 
     manifest = Manifest.load(args.manifest or args.repo / MANIFEST)
     inp = gather(args)

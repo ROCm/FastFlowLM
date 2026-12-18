@@ -1,6 +1,30 @@
 {
   "_doc": "Every FLM_Xclbin build unit (a directory owning a Makefile, path relative to FLM_Xclbin/) -> model_types: the MODEL_TYPE values it is built for, one build each (make bitstream MODEL_TYPE=<t>; [] = built once, no MODEL_TYPE); artifacts: the CI artifact names those builds produce, xclbins-<unit with / as _>[_<MODEL_TYPE>], the names kernel_assignment.json refers to. Checked by .github/script/ci/devkit_check.py.",
   "units": {
+    "Bonsai/decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai_decoding"
+      ]
+    },
+    "Bonsai/prefill_attn": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai_prefill_attn"
+      ]
+    },
+    "Bonsai/prefill_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai_prefill_mm"
+      ]
+    },
+    "Bonsai/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai_prefill_overlay"
+      ]
+    },
     "Dequant_Q4_0_w128x512": {
       "model_types": [],
       "artifacts": [
@@ -103,6 +127,30 @@
       ],
       "artifacts": [
         "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU"
+      ]
+    },
+    "Flint/dense_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_dense_decoding"
+      ]
+    },
+    "Flint/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_lm_head_npu_bin"
+      ]
+    },
+    "Flint/moe_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_moe_decoding"
+      ]
+    },
+    "Flint/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_prefill_overlay"
       ]
     },
     "GPTOSS/gpt_dequant_mxfp4_npu_bin": {

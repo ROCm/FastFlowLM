@@ -9,6 +9,15 @@
     "vision_common"
   ],
   "engines": {
+    "bonsai_npu": {
+      "families": [
+        "bonsai"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "uses": []
+    },
     "cohere_asr_npu": {
       "families": [
         "cohere-transcribe2"
@@ -242,6 +251,15 @@
       ],
       "models": [
         "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
+    "flint_npu": {
+      "families": [
+        "flint1.1"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
       ],
       "uses": []
     },

@@ -19,7 +19,8 @@ inputs:
   engines:
     description: >
       The engines the build built after the priority units (comma-separated
-      detail/ names), or "all".
+      detail/ names), or "all". Anything else, as the "smoke" that
+      devkit-build-lib-assemble passes for a smoke build, is some engines.
     required: false
     default: all
   dir:

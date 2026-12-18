@@ -107,6 +107,9 @@ rules:
   # The manifest selector in shadow: its answer is read by no job yet.
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
+  # The carried verdict in shadow: Build and Test's carry-verdict job runs
+  # main's copy, never the pull request's, and no job reads its answer.
+  - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
@@ -224,7 +227,7 @@ rules:
   - {paths: ["src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2,Confucius4-R2T2-NPU2}/**"],
      impact: asr, families: by-path}
 
-  # One family's code (changes.py SUBSYSTEMS, ENGINES, CORE_FAMILIES).
+  # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
   - {paths: ["src/{common,include}/qwen3_tts/**"], impact: family, families: [qwen3-tts]}
@@ -315,6 +318,9 @@ also:
      add: [hipep]}
   # What the models-from-source and model-extension jobs build or load
   # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
+  # build-and-test.yml only when a job on their path changed (ci_select.py
+  # applies changes.bat_source_change); not detect-changes, which computes
+  # the output and builds nothing of theirs.
   - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
              "src/cmake/{FastFlowLMModelExtension*,FlmAudioCodecs.cmake,FlmImageCodecs.cmake}",
              "src/{CMakeLists.txt,CMakePresets.json}", "src/include/models/gemma4e/**",
@@ -323,8 +329,8 @@ also:
              "src/common/AutoEmbeddingModel/model_extension*", "src/src/main.cpp",
              "src/include/{program_args,utils/vm_args}.hpp",
              "src/lib/{xrt,hrx}/{,lib}{q4_npu_eXpress,mha,aiebu,aiebu_static}.{so,dll,lib,a}", "third_party/**",
-             ".github/workflows/{build-and-test,lin-build,win-build,model-extension-build}.yml",
-             ".github/actions/{lin-build,win-build,win-msi,npu-test,detect-changes}/**",
+             ".github/workflows/{lin-build,win-build,model-extension-build}.yml",
+             ".github/actions/{lin-build,win-build,win-msi,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [source]}
   # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
   # files whose changed lines are read for audio wording (ASR_SHARED).
@@ -337,13 +343,16 @@ also:
              ".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
      add: [asr-full]}
   - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
-  # The CI that decides and runs the dev-kit jobs: every dev-kit area
-  # (DEVKIT_CI); the part of it that builds the engines (ENGINE_BUILD_CI).
-  # build-and-test.yml only when its dev-kit view changed (ci_select.py
+  # The CI the dev-kit jobs run: every dev-kit area, a smoke build without
+  # dev-kit source (DEVKIT_CI, devkit_smoke); not the code that only decides
+  # what runs (DECIDERS: changes.py, reuse_main.py, the detect-changes
+  # action); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when one of its dev-kit jobs changed (ci_select.py
   # calls changes.bat_devkit_change; a path rule cannot say which job).
   - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
-             ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
-     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
+             ".github/actions/devkit*/**", ".github/script/ci/**"],
+     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**",
+              ".github/script/ci/{changes,reuse_main}.py"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
              ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
@@ -421,9 +430,22 @@ quarantine: []
 # once the commit under test is dated past delete_by (warning a week
 # before), and fails on a vars.X a workflow reads that
 # is in neither this list nor variables: below. A later delete_by needs a
-# pull request a code owner approves. CI_MQ_LIVE is the one exception: its
-# dates follow the merge queue's P6 exit criteria, so they are null until
-# P6d is set.
+# pull request a code owner approves.
+#
+# CI_MQ_LIVE is the one exception: its dates are null until P6d, the day an
+# admin sets it to "true":
+#   gh variable set CI_MQ_LIVE -R ROCm/FastFlowLM --body true
+# That waits until the merge queue's exit criteria have held for a week,
+# measured on its runs and the pushes to main since P6c (the queue
+# required, 2026-12-15). They are in the deleted merge queue runbook,
+# under "Exit criteria (P6c to P6d)":
+#   git show e13fd2442:.github/ci/MERGE_QUEUE.md
+# Roll back (--body false) when, in any week up to delete_by, the queue
+# removes more than 2 entries for a failure in a Windows or Linux HRX job
+# (either part) that had passed in the pull request's run: a variant case
+# the pull request no longer runs there. Tag the case sensitive=("os",)
+# where it is Windows-specific or sensitive=("runtime",) where it is
+# HRX-specific, then set it to "true" again.
 switches:
   CI_TRUST_MODE:
     values: [list, same-repo]
@@ -467,9 +489,10 @@ switches:
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
     owner: zaneni6
   # A pull request no package is built from tests main's packages (changes
-  # build: false; build-and-test.yml "Find main's packages"); "off" builds
-  # its own, as before. Merged on 2026-12-15 with the variable off; turned
-  # on with the canary #1432 (passed: run 49448963274).
+  # build: false, as main's copy judges it; build-and-test.yml "Judge the
+  # build from main's copy" and "Find main's packages"); "off" builds its
+  # own, as before, and judges nothing. Merged on 2026-12-15 with the
+  # variable off; turned on with the canary #1432 (passed: run 49448963274).
   CI_REUSE_MAIN_PACKAGES:
     values: ["off", "on"]
     default: "off"
@@ -477,6 +500,18 @@ switches:
     activated: "2026-12-15"
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
+    owner: zaneni6
+  # The carried verdict's shadow run in Build and Test's carry-verdict job
+  # (carry_verdict.py: would a pull request's run carry an earlier run's
+  # verdict). "off" skips it; the "on" mode, which skips what a carried run
+  # need not test again, is a later change, made on the shadow data.
+  CI_CARRY_VERDICT:
+    values: ["off", shadow]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
     owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
@@ -488,15 +523,15 @@ switches:
     # Not a dual path until the merge queue goes live: "false" keeps today's
     # pull request coverage. What "true" changes is in build-and-test.yml
     # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. The push to main the queue tested no longer reads it (CI_PUSH_RETEST, since 2026-12-17): it runs no NPU test job but Test Windows HIPEP on a kind the queue left out. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Only a pull request reads it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
   # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
   # 21 were queue-tested and re-ran every NPU test job, and the provenance
-  # step agreed with an independent check on all 50 (MERGE_QUEUE.md has the
-  # numbers). Rollback: gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM
-  # --body true.
+  # step agreed with an independent check on all 50 (the numbers are in the
+  # deleted runbook: git show ac08f3933:.github/ci/MERGE_QUEUE.md). Rollback:
+  # gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM --body true.
   CI_PUSH_RETEST:
     values: ["false", "true"]
     default: "false"
