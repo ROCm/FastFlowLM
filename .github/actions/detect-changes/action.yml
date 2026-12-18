@@ -348,7 +348,7 @@ runs:
           hipep=true
         fi
         if [ "${suites}" = "all" ]; then
-          hrx="chat,prefix_cache,embedding,rerank,decision,asr"
+          hrx="chat,prefix_cache,embedding,rerank,tts,decision,asr"
         else
           hrx=$(echo "${suites}" | tr ',' '\n' | { grep -vxE 'api|serving|none' || true; } | paste -sd, -)
         fi
