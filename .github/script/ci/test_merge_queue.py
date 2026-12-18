@@ -10,9 +10,11 @@ not as text.
 What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
 ran before the merge_group trigger, but for a push to main the queue tested,
 which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
-out) unless CI_PUSH_RETEST is "true"; a merge queue entry (merge_group) is
-gated, tested on every variant and judged by summary as a pull request is,
-and an entry's run never cancels another's.
+out) unless CI_PUSH_RETEST is "true"; whatever CI_MQ_LIVE says, it narrows
+only a pull request's cases, so a bypass push and a dispatch test every
+variant; a merge queue entry (merge_group) is gated, tested on every variant
+and judged by summary as a pull request is, and an entry's run never
+cancels another's.
 """
 
 from __future__ import annotations
@@ -500,13 +502,14 @@ class MergeGroupRun(unittest.TestCase):
 
     def test_variant_cases_on_every_job_in_the_queue(self):
         """The workflow env CI_MQ_LIVE, which the npu-test action passes on:
-        true only where the variable is "true" and the run is not a merge
-        queue entry's."""
+        true only where the variable is "true" and the run is a pull
+        request's. A merge queue entry, a push to main and a dispatch (a
+        pr-tier one too) run the variant cases on every job."""
         source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
         for event in EVENTS:
             for live in LIVE_VALUES:
                 with self.subTest(event=event, live=live):
-                    want = live == "true" and event != "merge_group"
+                    want = live == "true" and event == "pull_request"
                     self.assertEqual(text(evaluate(source, context(event, live))), text(want))
 
     def test_summary_judges_an_entry_like_a_pull_request(self):
@@ -626,8 +629,9 @@ class DevkitBuildCallers(unittest.TestCase):
 
 class PushToMain(unittest.TestCase):
     """A push to main the queue tested runs no NPU test, whatever CI_MQ_LIVE
-    says; CI_PUSH_RETEST "true" re-tests it, the rollback. Any other push,
-    and every other event, as before."""
+    says, and its summary names the merge_group run that tested it;
+    CI_PUSH_RETEST "true" re-tests it, the rollback. Any other push, and
+    every other event, as before."""
 
     @classmethod
     def setUpClass(cls):
@@ -664,6 +668,23 @@ class PushToMain(unittest.TestCase):
                 with self.subTest(job=name, event=event):
                     ctx = context(event, "true", outputs={"mq-tested": "true"})
                     self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_a_bypass_push_runs_every_variant(self):
+        """A push the queue did not test runs every NPU test job with the
+        variant cases on every variant, whatever CI_MQ_LIVE says: the
+        workflow env the npu-test action reads is false on any push, so
+        none of them narrows the pr tier as a pull request's job does. A
+        queue-tested push that CI_PUSH_RETEST re-tests runs them all too."""
+        source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
+        for live in LIVE_VALUES:
+            for tested, retest in (("", None), ("true", "true")):
+                ctx = context("push", live, outputs={"mq-tested": tested},
+                              variables={} if retest is None else {"CI_PUSH_RETEST": retest})
+                with self.subTest(live=live, tested=tested):
+                    self.assertEqual(text(evaluate(source, ctx)), "false")
+                for name in SELF_HOSTED:
+                    with self.subTest(live=live, tested=tested, job=name):
+                        self.assertTrue(runs(self.wf, name, ctx))
 
     def test_the_retest_switch(self):
         """CI_PUSH_RETEST "true" (the old path) re-tests a queue-tested push;
@@ -708,6 +729,7 @@ class PushToMain(unittest.TestCase):
     def test_the_provenance_output(self):
         changes = job(self.wf, "changes")
         self.assertIn("mq-tested: ${{ steps.provenance.outputs.tested }}", changes)
+        self.assertIn("mq-run: ${{ steps.provenance.outputs.run }}", changes)
         cond = value(step(changes, "Merge queue provenance"), "if", 8)
         for event in EVENTS:
             with self.subTest(event=event):
@@ -722,17 +744,19 @@ class PushToMain(unittest.TestCase):
         # that concluded success. The fake gh prints what each query's --jq
         # would: the runs' ids, then per run the id of a passed summary job
         # (empty when summary failed or is missing). None: the call fails.
-        tested, bypass, unknown = {"tested": "true"}, "bypass", "unknown"
+        # A tested push also names the run whose summary passed (run, which
+        # summary's "Queue-tested push" names).
+        bypass, unknown = "bypass", "unknown"
         for name, queue, runs, jobs, want, warns in (
                 ("no queue (today)", "false", "11", {"11": "7"}, {}, None),
                 ("rules unreadable", None, "11", {"11": "7"}, {}, unknown),
-                ("summary passed", "true", "11", {"11": "7"}, tested, None),
+                ("summary passed", "true", "11", {"11": "7"}, {"tested": "true", "run": "11"}, None),
                 ("summary failed, run failed or passed", "true", "11", {"11": ""}, {}, bypass),
                 ("no merge_group run on the sha", "true", "", {}, {}, bypass),
                 ("runs unreadable", "true", None, {}, {}, bypass),
                 ("jobs unreadable", "true", "11", {"11": None}, {}, bypass),
                 ("an earlier run failed, a later one passed", "true", "11\n12", {"11": "", "12": "7"},
-                 tested, None)):
+                 {"tested": "true", "run": "12"}, None)):
             with self.subTest(name), TempOutput() as out:
                 fake = out.parent / "gh"
                 lines = ["#!/usr/bin/env bash", 'case "$2" in']
@@ -767,6 +791,105 @@ class PushToMain(unittest.TestCase):
         self.assertIn("head_sha=${GITHUB_SHA}", script)
         self.assertIn('select(.head_sha == \\"${GITHUB_SHA}\\")', script)
         self.assertIn('select(.name == "summary" and .conclusion == "success")', script)
+
+    def test_summary_names_the_queue_run(self):
+        """summary's "Queue-tested push" step runs on a push to main the
+        queue tested, and only there, with the run changes found, the switch
+        as the NPU test jobs read it, and what decided what the push ran:
+        changes run and Test Windows HIPEP's result."""
+        block = step(job(self.wf, "summary"), "Queue-tested push")
+        cond = value(block, "if", 8)
+        for event in EVENTS:
+            for tested in ("", "true"):
+                with self.subTest(event=event, tested=tested):
+                    ctx = context(event, outputs={"mq-tested": tested, "mq-run": "11"})
+                    self.assertEqual(truthy(evaluate(cond, ctx)), event == "push" and tested == "true")
+        # changes failed after the provenance step: the jobs were skipped for that.
+        ctx = context("push", outputs={"mq-tested": "true", "mq-run": "11"})
+        ctx["needs"]["changes"]["result"] = "failure"
+        self.assertFalse(truthy(evaluate(cond, ctx)))
+        ctx = context("push", outputs={"mq-tested": "true", "mq-run": "11",
+                                       "hipep-machines": '[{"id": "stx-halo"}]'})
+        self.assertEqual(text(render(value(block, "MQ_RUN", 10), ctx)), "11")
+        self.assertEqual(text(render(value(block, "HIPEP", 10), ctx)), '[{"id": "stx-halo"}]')
+        # A kind in the matrix is no job that ran: Test Windows HIPEP also
+        # needs changes hipep and Windows XRT's package, and a newer push
+        # cancels it. summary waits for it, so its result is final here.
+        self.assertIn("\n      - test-win-hipep\n", job(self.wf, "summary"))
+        for built in ("true", "false"):
+            for result in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(run=built, result=result):
+                    ctx = context("push", outputs={"mq-tested": "true", "run": built})
+                    ctx["needs"]["test-win-hipep"] = {"result": result, "outputs": {}}
+                    self.assertEqual(text(render(value(block, "RUN", 10), ctx)), built)
+                    self.assertEqual(text(render(value(block, "HIPEP_RESULT", 10), ctx)), result)
+        for setting in (None, "", "false", "true"):
+            with self.subTest(setting=setting):
+                ctx = context("push", outputs={"mq-tested": "true"},
+                              variables={} if setting is None else {"CI_PUSH_RETEST": setting})
+                self.assertEqual(text(render(value(block, "RETEST", 10), ctx)), text(setting == "true"))
+        # Not a check: a push to main is not judged, and the note never fails it.
+        self.assertNotIn("exit 1", block)
+        self.assertNotIn("::error", block)
+
+    @unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
+    def test_the_summary_note(self):
+        """The note, as a notice and in the job summary: the merge_group run
+        and its link, what the push skipped (or re-ran under CI_PUSH_RETEST),
+        and the HIPEP kinds it still ran, only when Test Windows HIPEP did
+        not skip; no build and no NPU test when its change selects none."""
+        block = step(job(self.wf, "summary"), "Queue-tested push")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        run = "merge_group run 11 (https://github.com/ROCm/FastFlowLM/actions/runs/11) has it as its head"
+        skipped = "This push ran its builds and none of its NPU test jobs (their reports are in that run)"
+        left_out = " Test Windows HIPEP on stx-halo, a kind of machine the queue left out"
+        retest = 'CI_PUSH_RETEST "true" (a repository variable) re-tests such a push.'
+        nothing = ('This push built no package and ran no NPU test job: its change selects none '
+                   '(changes run is "false").')
+        halo = json.dumps([{"id": "stx-halo", "runs-on": ["self-hosted", "windows", "x64", "oga-hipep"]}])
+        for name, built, retested, hipep, result, want, unwanted in (
+                ("skipped", "true", "false", "[]", "skipped", (skipped + ". " + retest,), ("HIPEP", "again")),
+                ("no HIPEP answer", "true", "false", "", "skipped", (skipped + ". " + retest,), ("HIPEP",)),
+                ("not JSON", "true", "false", "{", "skipped", (skipped + ". " + retest,), ("HIPEP",)),
+                ("a kind the queue left out", "true", "false", halo, "success",
+                 (skipped + " but" + left_out + ". " + retest,), ("again", "cancelled")),
+                ("that kind failed", "true", "false", halo, "failure",
+                 (skipped + " but" + left_out + ". " + retest,), ("cancelled",)),
+                # Picked, but the job skipped: changes hipep "false", or
+                # Windows XRT's package failed to build.
+                ("that kind skipped", "true", "false", halo, "skipped", (skipped + ". " + retest,), ("HIPEP",)),
+                # A newer push to main cancelled it (its concurrency group).
+                ("that kind cancelled", "true", "false", halo, "cancelled",
+                 (skipped + ";" + left_out + ", was cancelled. " + retest,), (" but ",)),
+                ("re-tested", "true", "true", halo, "success",
+                 ('CI_PUSH_RETEST is "true", so this push ran its NPU test jobs again.',),
+                 ("none of its", "HIPEP")),
+                # Documentation, CI no build uses or the dev kit alone
+                # (changes run "false"): no package build and no NPU test
+                # job, whatever the switch says.
+                ("no build selected", "false", "false", "[]", "skipped", (nothing,),
+                 ("builds", "reports", "HIPEP", "CI_PUSH_RETEST")),
+                ("no build selected, re-tested", "false", "true", halo, "skipped", (nothing,),
+                 ("builds", "again", "HIPEP", "CI_PUSH_RETEST"))):
+            with self.subTest(name), TempOutput() as summary:
+                env = dict(os.environ, MQ_RUN="11", RETEST=retested, RUN=built, HIPEP=hipep, HIPEP_RESULT=result,
+                           GITHUB_SHA="d" * 40, GITHUB_SERVER_URL="https://github.com",
+                           GITHUB_REPOSITORY="ROCm/FastFlowLM", GITHUB_STEP_SUMMARY=str(summary))
+                res = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", script], env=env, capture_output=True,
+                                     text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                notices = [line for line in res.stdout.splitlines()
+                           if line.startswith("::notice title=Queue-tested push::")]
+                self.assertEqual(len(notices), 1, res.stdout)
+                note = summary.read_text(encoding="utf-8")
+                self.assertTrue(note.startswith("> [!NOTE]\n> The merge queue tested " + "d" * 40 + ": "), note)
+                self.assertEqual(note.count("\n"), 2, note)
+                for shown in (notices[0], note):
+                    self.assertIn(run + " and its summary passed.", shown)
+                    for words in want:
+                        self.assertIn(words, shown)
+                    for words in unwanted:
+                        self.assertNotIn(words, shown)
 
 
 LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
@@ -822,7 +945,7 @@ class Registry(unittest.TestCase):
         live = data["switches"]["CI_MQ_LIVE"]
         self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
         for words in ("variant cases on the primary", "merge_group run tests every variant",
-                      "today's coverage", "CI_PUSH_RETEST"):
+                      "today's coverage", "Only a pull request reads it", "a bypass", "CI_PUSH_RETEST"):
             self.assertIn(words, live["note"])
         # Unset skips a queue-tested push; "true", the old path, re-tests it.
         retest = data["switches"]["CI_PUSH_RETEST"]

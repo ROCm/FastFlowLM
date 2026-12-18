@@ -186,8 +186,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # for size (the standby STX Halo, for a gpt-oss or step3.5 model larger
 # than the shared runners hold), which the push still runs ("Pick HIPEP
 # machines", --queue-tested). The builds still run and keep their packages
-# for reuse. A push that did not come through the queue (a bypass) runs
-# them all as before and says so in a warning ci_alert.py can read.
+# for reuse, and summary names that merge_group run ("Queue-tested push").
+# A push that did not come through the queue (a bypass) runs them all as
+# before and says so in a warning ci_alert.py can read.
 # CI_PUSH_RETEST (repository variable; unset is false) set to "true"
 # re-tests a queue-tested push as well, the rollback.
 # This was CI_MQ_LIVE's until 2026-12-17: of the 50 pushes to main from the
@@ -207,12 +208,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
 #                 cases; the queue runs their variant cases.
 #   merge_group   unchanged: every variant, as above.
-#   push to main  a bypass push runs its NPU test jobs with the pr tier
-#                 narrowed as a pull request's (the env is true on every
-#                 event but merge_group); a queue-tested push runs none
-#                 whatever the value (above).
-#   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
-#                 and a release.
+#   push to main  unchanged: a bypass push runs the variant cases on every
+#                 variant, as the queue would have (the env below is true on
+#                 a pull request only); a queue-tested push runs no NPU
+#                 test job whatever the value (above).
+#   anything else unchanged: the nightly, the weekly run, a dispatch (a
+#                 pr-tier one too), a tag and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
 # merge_group run's Linux and Windows NPU test jobs ask for, beside npu,
 # instead of sweep: ci-mq once the runners reserved for the queue carry it
@@ -315,12 +316,15 @@ concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
-# Whether the merge queue is live (repository variable; unset is false). Until
-# it is, the pr tier runs the variant cases on every NPU job; after, on the
-# primary variant's only (npu_test/harness.py). A merge queue entry's run
-# (merge_group) is where the rest run, so there it is always false: every
-# job runs the variant cases. An environment variable, so the npu-test
-# action, which cannot read vars, sees it. The summary job's
+# Whether the merge queue is live (repository variable; unset is false), on
+# a pull request only. Until it is, the pr tier runs the variant cases on
+# every NPU job; after, a pull request runs them on the primary variant's
+# only (npu_test/harness.py), and its merge queue entry's run (merge_group)
+# runs the rest. Every other event gets false whatever the variable says:
+# the queue's run tests every variant, and so do a push to main the queue
+# did not test (a bypass: no merge_group run tested its tree on every
+# variant) and a dispatch, a pr-tier one too. An environment variable, so
+# the npu-test action, which cannot read vars, sees it. The summary job's
 # merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
 # only where it is true.
 #
@@ -332,7 +336,7 @@ concurrency:
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
 env:
-  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name == 'pull_request' }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
@@ -431,8 +435,10 @@ jobs:
       reuse-sha: ${{ steps.reuse.outputs.sha }}
       # "true" on a push to main that is the head of a merge queue entry's
       # run whose summary job concluded success (see "Merge queue
-      # provenance"); empty otherwise.
+      # provenance"); empty otherwise. mq-run: that run's id, which
+      # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
+      mq-run: ${{ steps.provenance.outputs.run }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -604,9 +610,10 @@ jobs:
       # success. Not the whole run's conclusion (a job summary does not
       # judge can fail while the entry merges), not a run with the same
       # tree, and not any conclusion (main moves to the commit the queue
-      # tested). Then tested is "true", and the NPU test jobs skip the push
-      # unless CI_PUSH_RETEST is "true" (see "Merge queue" at the top): the
-      # entry's run tested this exact tree. A push the queue requires but did not
+      # tested). Then tested is "true" and run is that run's id, and the NPU
+      # test jobs skip the push unless CI_PUSH_RETEST is "true" (see "Merge
+      # queue" at the top): the entry's run tested this exact tree, and
+      # summary names it. A push the queue requires but did not
       # test (a bypass, or a main that does not move to the tested commit)
       # warns with the words "merge queue bypass", for ci_alert.py, and
       # tests as before; so does any answer the API does not give. Main's
@@ -639,6 +646,7 @@ jobs:
               fi
               if [ -n "${ok}" ]; then
                 echo "tested=true" >> "$GITHUB_OUTPUT"
+                echo "run=${id}" >> "$GITHUB_OUTPUT"
                 echo "merge_group run ${id} on ${GITHUB_SHA}: its summary passed, the merge queue tested this push"
                 exit 0
               fi
@@ -2919,7 +2927,8 @@ jobs:
   # counts as passing. A merge queue entry's run is judged as a pull
   # request's (the queue merges only on its pass). A push to main is not
   # judged: it only reports, so the NPU test jobs a queue-tested push skips
-  # (skipped counts as passed in the verdict) cannot fail it.
+  # (skipped counts as passed in the verdict) cannot fail it; its
+  # "Queue-tested push" step names the merge_group run that tested it.
   summary:
     needs:
       - changes
@@ -2989,6 +2998,52 @@ jobs:
 
       - name: Summarize
         run: python3 .github/script/ci/merge_reports.py reports >> "$GITHUB_STEP_SUMMARY"
+
+      # A push to main the merge queue tested (changes mq-tested, "Merge
+      # queue provenance") skipped its NPU test jobs, so the table above has
+      # no report but Test Windows HIPEP's on a kind of machine the queue
+      # left out. This says so, as a notice and in the job summary, and
+      # names the merge_group run that tested this exact commit (changes
+      # mq-run), whose reports are the ones to read. With CI_PUSH_RETEST
+      # "true" the jobs ran again, and it says that instead. A change that
+      # selects no product build (changes run not "true": documentation, CI
+      # no build uses or the dev kit alone) built no package and ran no NPU
+      # test job, whatever the switch says, and it says that. It names the
+      # HIPEP kinds (changes hipep-machines) only when Test Windows HIPEP
+      # did not skip (it also needs changes hipep and Windows XRT's
+      # package), and as cancelled when it was (a newer push to main
+      # cancels it). Not when changes failed: the jobs were skipped for
+      # that, and the run is red.
+      - name: Queue-tested push
+        if: >-
+          ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && needs.changes.result == 'success' && needs.changes.outputs.mq-tested == 'true' }}
+        env:
+          MQ_RUN: ${{ needs.changes.outputs.mq-run }}
+          RETEST: ${{ vars.CI_PUSH_RETEST == 'true' }}
+          RUN: ${{ needs.changes.outputs.run }}
+          HIPEP: ${{ needs.changes.outputs.hipep-machines }}
+          HIPEP_RESULT: ${{ needs.test-win-hipep.result }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${MQ_RUN}"
+          msg="The merge queue tested ${GITHUB_SHA}: merge_group run ${MQ_RUN} (${url}) has it as its head and its summary passed."
+          if [ "${RUN}" != true ]; then
+            msg="${msg} This push built no package and ran no NPU test job: its change selects none (changes run is \"${RUN}\")."
+          elif [ "${RETEST}" = true ]; then
+            msg="${msg} CI_PUSH_RETEST is \"true\", so this push ran its NPU test jobs again."
+          else
+            kinds=$(jq -r 'map(.id) | join(", ")' <<<"${HIPEP:-[]}" 2>/dev/null) || kinds=""
+            msg="${msg} This push ran its builds and none of its NPU test jobs (their reports are in that run)"
+            if [ -n "${kinds}" ]; then
+              case "${HIPEP_RESULT}" in
+                success|failure) msg="${msg} but Test Windows HIPEP on ${kinds}, a kind of machine the queue left out" ;;
+                cancelled) msg="${msg}; Test Windows HIPEP on ${kinds}, a kind of machine the queue left out, was cancelled" ;;
+              esac
+            fi
+            msg="${msg}. CI_PUSH_RETEST \"true\" (a repository variable) re-tests such a push."
+          fi
+          echo "::notice title=Queue-tested push::${msg}"
+          { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
 
       # What release.yml publishes on: every package of a backend built and
       # passed its tests. A test job skipped because the change did not touch
