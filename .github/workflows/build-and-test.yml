@@ -161,8 +161,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # FLM_INSTALL_TESTS is "true". The MSI a push, the nightly, the weekly run,
 # a dispatch or a release builds (Windows XRT, when product code changed)
 # gets the MSI smoke test (msi-smoke) on a GitHub-hosted runner instead:
-# installed, checked and uninstalled, with no NPU; a pull request's MSI only
-# when an MSI input changed (changes.py msi).
+# installed, checked and uninstalled, with no NPU; a pull request's and its
+# merge queue entry's MSI only when an MSI input changed (changes.py msi).
 #
 # Main's packages: a pull request none of whose files a product package is
 # built from (changes.py build: the npu_test harness and suites, docs, CI no
@@ -189,19 +189,24 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # exact tree main will have: main plus the entries ahead of it plus the pull
 # request. Until then the event never fires. The run diffs
 # merge_group.base_sha (the commit the entry is built on) to its head, so it
-# selects from the pull request's own change as the pull request's run did,
-# and tests that selection on every variant: the variant cases on every job,
-# whatever CI_MQ_LIVE says (the workflow env below), and Test Windows HIPEP
-# when changes.py's hipep says so. It builds its own packages (never main's),
-# no dev-kit engine or kernel (the swap commit's binaries are in the tree
-# and its tests test them) and runs no bench. npu-gate trusts an entry whose
-# pull request is from a branch of this repository and fails a fork's (see
-# npu-gate). That trust ignores CI_TRUST_MODE=list on purpose: an entry has
-# passed the ruleset's review and someone with write access enqueued it,
-# which is what the list's author and triggerer checks stand for on a pull
-# request. summary, the required check, judges it as a pull request's
-# run. Each entry's run has a group of its own and is never cancelled by
-# another entry's.
+# selects from the pull request's own change exactly what the pull request's
+# run did (changes.py Decision.pr_selection: families_only, the panels and
+# their stand-in, one model of a family its frontend alone reaches, a new
+# model's wiring as its family's, no test for comment-only Python), and
+# runs it as the pull request does: the variant cases on the primary
+# variant's jobs only once CI_MQ_LIVE is true (the workflow env below), the
+# MSI smoke test only when an MSI input changed, Test Windows HIPEP when
+# changes.py's hipep says so. The nightly's full tier is then the only run
+# that tests every family whatever changed. It builds its own packages
+# (never main's), no dev-kit engine or kernel (the swap commit's binaries
+# are in the tree and its tests test them) and runs no bench. npu-gate
+# trusts an entry whose pull request is from a branch of this repository
+# and fails a fork's (see npu-gate). That trust ignores CI_TRUST_MODE=list
+# on purpose: an entry has passed the ruleset's review and someone with
+# write access enqueued it, which is what the list's author and triggerer
+# checks stand for on a pull request. summary, the required check, judges
+# it as a pull request's run. Each entry's run has a group of its own and
+# is never cancelled by another entry's.
 #
 # A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
 # says: a merge_group run of this workflow has exactly the pushed commit as
@@ -221,10 +226,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # test job for nothing, and the provenance agreed with an independent check
 # on all 50.
 #
-# CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
-# coverage to the queue once it is required and its exit criteria hold
-# (the comment above switches: in .github/ci/manifest.yml says where they
-# are and when to roll it back):
+# CI_MQ_LIVE (repository variable; unset is false, today's behaviour)
+# narrows the pr tier's cases once the queue is required and its exit
+# criteria hold (the comment above switches: in .github/ci/manifest.yml says
+# where they are and when to roll it back):
 #   pull request  the pr tier runs the variant cases on the primary
 #                 variant's jobs only (npu_test/harness.py). Job selection
 #                 does not change: Windows XRT and HRX still run every suite
@@ -233,11 +238,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 At case level it does: test-win-hrx, neither the primary
 #                 variant nor sensitive, runs core cases only, and
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
-#                 cases; the queue runs their variant cases.
-#   merge_group   unchanged: every variant, as above.
+#                 cases; the nightly runs their variant cases.
+#   merge_group   as a pull request: the same cases on the same jobs (the
+#                 queue tests what the pull request tested, above).
 #   push to main  unchanged: a bypass push runs the variant cases on every
-#                 variant, as the queue would have (the env below is true on
-#                 a pull request only); a queue-tested push runs no NPU
+#                 variant (the env below is true on a pull request and a
+#                 merge queue entry only); a queue-tested push runs no NPU
 #                 test job but Test Windows HIPEP on a kind the queue left
 #                 out, whatever the value (above).
 #   anything else unchanged: the nightly, the weekly run, a dispatch (a
@@ -345,16 +351,16 @@ concurrency:
   cancel-in-progress: true
 
 # Whether the merge queue is live (repository variable; unset is false), on
-# a pull request only. Until it is, the pr tier runs the variant cases on
-# every NPU job; after, a pull request runs them on the primary variant's
-# only (npu_test/harness.py), and its merge queue entry's run (merge_group)
-# runs the rest. Every other event gets false whatever the variable says:
-# the queue's run tests every variant, and so do a push to main the queue
-# did not test (a bypass: no merge_group run tested its tree on every
-# variant) and a dispatch, a pr-tier one too. An environment variable, so
-# the npu-test action, which cannot read vars, sees it. The summary job's
-# merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
-# only where it is true.
+# a pull request and its merge queue entry (merge_group) only. Until it is,
+# the pr tier runs the variant cases on every NPU job; after, both run them
+# on the primary variant's only (npu_test/harness.py), the queue testing
+# what the pull request tested, and the nightly runs the rest. Every other
+# event gets false whatever the variable says: a push to main the queue did
+# not test (a bypass: no merge_group run tested its tree) tests every
+# variant, and so does a dispatch, a pr-tier one too. An environment
+# variable, so the npu-test action, which cannot read vars, sees it. The
+# summary job's merge_reports.py checks the suite time budgets
+# (.github/ci/budgets.yml) only where it is true.
 #
 # FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
 # unset is on): "off" runs every case on the pr tier too, as before the
@@ -364,7 +370,7 @@ concurrency:
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
 env:
-  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name == 'pull_request' }}
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
@@ -378,10 +384,10 @@ jobs:
     outputs:
       run: ${{ steps.detect.outputs.run }}
       families: ${{ steps.detect.outputs.families }}
-      # changes.py one_model_families: the families a pull request reaches
-      # through their frontend alone (modeling_*); the product test jobs test
-      # one model of each (npu_test plan.py), not every model as for
-      # families. Every other event names them in families.
+      # changes.py one_model_families: the families a pull request or its
+      # merge queue entry reaches through their frontend alone (modeling_*);
+      # the product test jobs test one model of each (npu_test plan.py), not
+      # every model as for families. Every other event names them in families.
       one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
       # The weekly run tests no product suite (see the top): its packages
@@ -406,7 +412,8 @@ jobs:
       # shared registries and engine link list count as its own
       # (model_wiring; a speech model's, as its speech code, run the whole
       # ASR set and the server panel too), comment-only Python and engine
-      # build timings as no change (drop_unchanged). Pushes, the merge queue
+      # build timings as no change (drop_unchanged). A merge queue entry gets
+      # its pull request's answer (changes.py Decision.pr_selection); pushes
       # and the nightly always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
@@ -420,7 +427,8 @@ jobs:
       # plumbing among that code (changes.py HTTP_PANEL's four headers) keeps
       # "http" or "server", and the suites their fixed models; the rest of
       # the server code the serving suite tests (the NPU queue, /api/cancel,
-      # /v1/models) runs the stand-in, and the merge queue tests it.
+      # /v1/models) runs the stand-in, and the nightly tests it. A merge
+      # queue entry gets its pull request's panel.
       panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
       # changes.py hipep_smoke: the models Test Windows HIPEP tests on a pull
       # request, a merge queue entry or a push to main: the smoke model, plus
@@ -467,8 +475,8 @@ jobs:
       weekly: ${{ steps.packaging.outputs.weekly }}
       deb: ${{ steps.packaging.outputs.deb }}
       install-tests: ${{ steps.packaging.outputs.install-tests }}
-      # changes.py msi: a pull request smoke-tests its MSI only when an MSI
-      # input changed (empty: no answer, so it does).
+      # changes.py msi: a pull request or a merge queue entry smoke-tests its
+      # MSI only when an MSI input changed (empty: no answer, so it does).
       msi: ${{ steps.detect.outputs.msi }}
       # changes.py build: "false" on a pull request no product package is
       # built from, as main's copy judges it ("Judge the build from main's
@@ -1946,18 +1954,19 @@ jobs:
   # (changes.py panel: code no family owns, the tests and harness, speech
   # code, every dev-kit engine), their chat suite runs the server panel of
   # four small models (npu_test plan.py PANELS), not one model of every
-  # family; the merge queue runs the whole tier. A model change whose reach
-  # beyond its families is code no family owns alone (panel "model": a new
-  # model's pull request that also fixes the chat template engine, say)
-  # runs one stand-in model, gemma4-it:e2b, in chat, api and prefix_cache
-  # instead, beside the touched families and the new models (in
-  # prefix_cache the new models only), and no other suite's fixed models
-  # (serving, asr, embedding, rerank, decision); with the HTTP plumbing
+  # family, and so does its merge queue entry (the nightly tests every
+  # family). A model change whose reach beyond its families is code no
+  # family owns alone (panel "model": a new model's pull request that also
+  # fixes the chat template engine, say) runs one stand-in model,
+  # qwen3:0.6b, in chat, api and prefix_cache instead, beside the touched
+  # families and the new models (in prefix_cache the new models only), and
+  # no other suite's fixed models (serving, asr, embedding, rerank,
+  # decision); with the HTTP plumbing
   # among that code (changes.py HTTP_PANEL's four headers) it keeps the http
   # panel (the server one beside other such code), and the suites their
   # fixed models. The rest of the server code the serving suite tests (the
   # NPU queue, /api/cancel, /v1/models) runs the stand-in beside a model
-  # change; the merge queue tests it.
+  # change; the nightly tests it.
 
   test-lin-xrt-portable:
     name: Test Linux XRT portable${{ matrix.part == 'chat' && ' (chat)' || '' }}
@@ -3102,7 +3111,8 @@ jobs:
 
   # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI a
   # push, the nightly, the weekly run, a dispatch or a release builds, and
-  # on a pull request when an MSI input changed (changes msi): on a GitHub-hosted Windows runner (elevated, nothing
+  # on a pull request or its merge queue entry when an MSI input changed
+  # (changes msi): on a GitHub-hosted Windows runner (elevated, nothing
   # installed), the MSI is installed silently, its files, machine PATH entry
   # (exactly one), FLM_SERVE_PORT and per-user FLM_MODEL_PATH are checked,
   # flm version must run, and the uninstall must remove them again. It
@@ -3118,7 +3128,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && needs.msi-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
-      && (github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false') }}
+      && ((github.event_name != 'pull_request' && github.event_name != 'merge_group')
+          || needs.changes.outputs.msi != 'false') }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:

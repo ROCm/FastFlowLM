@@ -30,13 +30,15 @@ outputs:
   families:
     description: >
       Comma-separated model families the change touches: the pr tier tests
-      every model in them. A pull request names the families it reaches
-      through their frontend alone in one-model-families instead.
+      every model in them. A pull request and its merge queue entry name the
+      families they reach through their frontend alone in
+      one-model-families instead.
     value: ${{ steps.changes.outputs.families }}
   one-model-families:
     description: >
-      Comma-separated families a pull request reaches through their frontend
-      alone (src/{common,include}/AutoModel/modeling_*; changes.py
+      Comma-separated families a pull request or its merge queue entry
+      reaches through their frontend alone
+      (src/{common,include}/AutoModel/modeling_*; changes.py
       one_model_families), not through their engine, catalog entries or a
       new model: the pr tier tests one model of each, not every model. Empty
       on every other event, which names them in families.
@@ -218,8 +220,8 @@ outputs:
       "true" when an MSI input changed (src/wix/, the src/inno files
       get_files.bat copies, the third-party notices, the Windows build and MSI
       workflows and actions, msi_smoke.py), or the changed files are
-      unknown: a pull request smoke-tests its MSI on a hosted runner only
-      then (build-and-test.yml msi-smoke).
+      unknown: a pull request or a merge queue entry smoke-tests its MSI on
+      a hosted runner only then (build-and-test.yml msi-smoke).
     value: ${{ steps.changes.outputs.msi }}
   build:
     description: >
@@ -242,34 +244,37 @@ outputs:
     value: ${{ steps.changes.outputs.api_modules }}
   families-only:
     description: >
-      "true" on a pull request whose every changed product file is confined
-      to the model families it names (an engine library, engine or frontend
+      "true" on a pull request or its merge queue entry whose every changed
+      product file is confined to the model families it names (an engine
+      library, engine or frontend
       code, catalog entries, a new model's registrations and engine link
       line but a speech model's; changes.py families_only, model_wiring):
       the pr tier tests those families and the required models only, not
       one model of every other family nor the api suite's fixed models.
-      "false" otherwise, and on every other event, which keep the whole pr
-      tier.
+      "false" otherwise, and on every other event (a push, the nightly, a
+      dispatch), which keep the whole tier; the nightly's full tier is the
+      only run that tests every family whatever changed.
     value: ${{ steps.changes.outputs.families_only }}
   panel:
     description: >
-      "server" on a pull request whose change reaches beyond the families it
-      names (code no family owns, the tests and harness, speech code, every
+      "server" on a pull request or its merge queue entry whose change
+      reaches beyond the families it names (code no family owns, the tests
+      and harness, speech code, every
       dev-kit engine), "http" when that is the HTTP plumbing alone
       (changes.py panel): the product test jobs' chat suite runs that panel's
       models (npu_test plan.py PANELS) instead of one model of every family.
       "model" instead of "server" when the change touches model families
       and reaches beyond them through code no family owns alone (a model's
       pull request that also edits the chat template engine, say): one
-      stand-in model, gemma4-it:e2b, runs chat, api and prefix_cache beside
+      stand-in model, qwen3:0.6b, runs chat, api and prefix_cache beside
       the touched families and the new models (in prefix_cache the new
       models only), and no other suite runs its fixed models, serving's
       included. Not when some of that code is the HTTP plumbing (changes.py
       HTTP_PANEL's four headers): it keeps "http" alone and "server" beside
       other such code, and the suites their fixed models. The rest of the
       server code the serving suite tests (the NPU queue, /api/cancel,
-      /v1/models) beside a model change runs the stand-in, and the merge
-      queue tests it.
+      /v1/models) beside a model change runs the stand-in, and the nightly
+      tests it.
       Empty when the change is confined to its families or its reach is not
       known file by file, and on every other event.
     value: ${{ steps.changes.outputs.panel }}

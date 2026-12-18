@@ -172,8 +172,9 @@ def pull_budget(args: argparse.Namespace) -> float | None:
 # --part: a job that runs one part of the selected suites beside another job
 # that runs the other (each portable test job in build-and-test.yml). chat:
 # the chat suite; rest: every other suite. On the whole tier (a push, the
-# merge queue, the nightly) the chat suite is about half of each job's time,
-# so that split is even. On a pull request whose chat suite runs a panel
+# nightly, a pull request or merge queue entry without a panel) the chat
+# suite is about half of each job's time, so that split is even. On a pull
+# request (or its merge queue entry) whose chat suite runs a panel
 # (--panel: four small models, about 40 s) it is not: with api in rest,
 # Test Windows XRT's rest took 11.9 min and its chat part 1.9 (20 pull
 # requests' medians: api 328 s, asr 194, chat 42). Then the chat part also
