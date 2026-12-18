@@ -301,7 +301,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 
 | Suite | Checks |
 |---|---|
-| `chat` | Per engine family: a known answer, streamed, and a two-turn conversation whose first turn is not streamed (its usage checked) and whose second is; for vision models, a resent two-turn conversation whose turn-1 image is swapped for a same-size one (the answer must name the new colour; with the original image it must still name the old one), then, only when that could not show the model naming both colours, the colour of each generated test image |
+| `chat` | Per engine family: a known answer, streamed, and a two-turn conversation whose first turn is not streamed (its usage checked) and whose second is; for vision models, a resent two-turn conversation whose turn-1 image is swapped for a same-size one (the answer must name the new colour; with the original image it must still name the old one), then the colour of each generated test image sent alone, unless that conversation passed with the original image's answer coming from the cache of that image sent alone |
 | `serving` | Queue full (503), concurrent requests, client disconnect releasing the NPU, cancel, model switching, unknown model, `/v1/models` |
 | `prefix_cache` | Multi-slot KV cache (`--prefix-slots 2`): a hit when a conversation returns, LRU eviction, cached and cold replies agree |
 | `api` | `src/test/openai_api_test` (tools, logprobs, response_format, reasoning, sampling, continue_final_message, errors) and `src/test/openai_usage` |

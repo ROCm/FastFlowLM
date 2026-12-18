@@ -15,7 +15,7 @@ import base64
 from pathlib import Path
 
 from ..client import HttpError
-from ..harness import ServerGone, expect, skip, warn
+from ..harness import PASS, ServerGone, expect, skip, warn
 from ..server import ServerError
 
 NAME = "chat"
@@ -76,8 +76,8 @@ PR_TOUCHED_REASONING_ONLY_TOKENS = 256
 # Families whose vision-photo case runs on the full tier, and on a pull
 # request that touches them, only. Their large models take about 20 s per
 # photo, and vision-stale (which tests their own image-hash code) still runs
-# on every pull request, with vision after it when it cannot show the model
-# naming both colours.
+# on every pull request, with vision after it when it cannot stand in for
+# vision.
 PR_NO_PHOTO_FAMILIES = {"qwen3.8-mtp", "qwen3.6-moe"}
 
 # lfm2-trans is LFM2-2.6B-Transcript, a meeting-transcript summarizer with
@@ -249,13 +249,19 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if not model.vlm or crashed():
         return
-    # vision-stale runs first. When it passes, it has seen the model name blue
-    # (turn 1's image replaced by the blue square) and red (the control with
-    # the red one), all that vision asks of the same squares, so vision runs
-    # only when vision-stale could not show both: when it failed (a known
-    # failure too) or skipped (a single-turn model, a turn 1 that named a
-    # colour or gave only reasoning). A translator skips both.
+    # vision-stale runs first, and stands in for vision (each square's
+    # colour, the square sent alone) when it passes with the model naming
+    # blue (the resend) and red (the control), the red from the cache of
+    # `again`: the control's cached tokens cover that request's prompt, the
+    # red square sent alone, so the answer came from the square prefilled as
+    # vision sends it. vision runs when vision-stale failed (a known failure
+    # too), skipped (a single-turn model, a turn 1 that named a colour or
+    # gave only reasoning), or warned: a control that missed the cache
+    # prefilled the square as the first of three messages, and a resend
+    # whose cached tokens covered the replaced image leaves the count no
+    # proof of reuse. A translator skips both.
     named = set()  # the colours vision-stale saw the model name
+    reused = False  # whether the control's red came from the cache `again` left
     with ctx.case(NAME, "vision-stale", model.id, server, tier="core",
                   guards="#959: a cached image reused for another of the same size") as stale:
         # The red and blue squares are the same size, so they expand to the
@@ -310,6 +316,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         expect("red" in control.content.lower(),
                f"control with the original red image, answer was {control.content[:120]!r}")
         named.add("red")
+        reused = (control.cached_tokens or 0) >= (again.usage.get("prompt_tokens") or 1 << 30)
         if not control.cached_tokens:
             # As in stream-two-turns: reuse is an optimisation, so a miss is
             # worth seeing, not failing.
@@ -325,11 +332,12 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
             # A translator answers the question with its translation, so the
             # colour word is not a fair check; the photo case still runs.
             skip("translation model: does not answer questions about images")
-        # stale.ok: vision-stale passed, or warned after both colour checks.
-        # A failure is not ok, a known one neither: Context.record makes only
-        # the report's copy of it a warning.
-        if stale.ok and named == set(COLOR_IMAGES):
-            skip("vision-stale saw the model name blue and red in these squares; not asked again")
+        # A pass, not stale.ok: a warning does not stand in (see above), and
+        # a known failure stays a failure here (Context.record makes only the
+        # report's copy of it a warning).
+        if stale.status == PASS and named == set(COLOR_IMAGES) and reused:
+            skip("vision-stale saw the model name blue and red, red from the cache of the red "
+                 "square sent alone; not asked again")
         for color, relative in COLOR_IMAGES.items():
             reply = chat([_image_message(ctx.asset(relative), COLOR_PROMPT)], ANSWER_TOKENS)
             case.data[color] = {**_timing(reply), "content": reply.content[:120]}

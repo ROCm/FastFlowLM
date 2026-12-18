@@ -6,13 +6,14 @@ The token budget of a model that always reasons: stream-two-turns, the case
 that passes on reasoning alone, gets less on the pr tier, but not for a model
 the change touches or adds, and the answer case and the full tier keep the
 whole budget. Turn 1 of stream-two-turns is not streamed and has its usage
-checked, a single-turn model's too. A vision model's vision case runs only
-when vision-stale, which runs before it, could not show the model naming
-both colours."""
+checked, a single-turn model's too. A vision model's vision case is skipped
+only when vision-stale, which runs before it, passed with the model naming
+both colours, red from the cache of the red square sent alone."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import sys
 import tempfile
@@ -59,8 +60,11 @@ class FakeClient:
     """Answers every chat request as a good model would: "Paris." to text,
     "Merci beaucoup." to a translation, `look` to LOOK_PROMPT and the colour
     of the conversation's square to COLOR_PROMPT. Records (stream,
-    max_tokens), the messages and (question, square, message count) per
-    request; a later turn reports cached tokens (cached).
+    max_tokens), a copy of the messages and (question, square, message
+    count) per request. Each message is 10 prompt tokens, and the cache
+    holds the previous request: one that extends its messages (images
+    included, as a fixed engine compares them) reports cached tokens, all
+    of the previous prompt (cached=True), none (False) or that many (an int).
 
     usage: the usage of every non-streamed reply instead of a right one.
     stale: a colour question that follows an earlier turn is answered from
@@ -81,7 +85,9 @@ class FakeClient:
             self.crashed = True
             raise ConnectionResetError("flm serve went away")
         self.requests.append((stream, extra["max_tokens"]))
-        self.messages.append(messages)
+        cache = self.messages[-1] if self.messages else []
+        # A copy: the suite extends a conversation's list in place for its next turn.
+        self.messages.append(copy.deepcopy(messages))
         square = next((SQUARES.get(part["image_url"]["url"], "photo")
                        for m in messages if isinstance(m["content"], list)
                        for part in m["content"] if part["type"] == "image_url"), None)
@@ -98,9 +104,11 @@ class FakeClient:
         else:
             content = "Paris."
         self.previous = square
-        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        if self.cached and len(messages) > 1:
-            usage["prompt_tokens_details"] = {"cached_tokens": 4}
+        prompt = 10 * len(messages)
+        usage = {"prompt_tokens": prompt, "completion_tokens": 5, "total_tokens": prompt + 5}
+        if self.cached is not False and cache and len(messages) > len(cache) and messages[:len(cache)] == cache:
+            hit = 10 * len(cache) if self.cached is True else self.cached
+            usage["prompt_tokens_details"] = {"cached_tokens": hit}
         if not stream and self.usage is not None:
             usage = self.usage
         return ChatResult(content=content, reasoning="Let me think.", finish_reason="stop", usage=usage)
@@ -242,6 +250,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(client.requests,
                          [(True, chat.ANSWER_TOKENS), (False, chat.TURN_TOKENS), (True, chat.TURN_TOKENS)])
         self.assertEqual([q for q, _, _ in client.asked], [chat.ANSWER_PROMPT, *chat.TURNS])
+        self.assertEqual(client.messages[1], [{"role": "user", "content": chat.TURNS[0]}])
         self.assertEqual(client.messages[2][1], {"role": "assistant", "content": "Paris."})
         self.assertEqual(ctx.deselected, [])
         for usage, detail in (
@@ -306,15 +315,48 @@ class Cases(unittest.TestCase):
     PHOTO = [(chat.PHOTO_PROMPT, "photo", 1)]
 
     def test_vision_is_skipped_after_a_passing_vision_stale(self):
-        """Passed, or warned after both colour checks (no cached tokens)."""
-        for cached, status in ((True, PASS), (False, WARN)):
-            with self.subTest(cached=cached):
-                ctx, client = self.run_cases("gemma3:4b", FakeClient(cached=cached))
-                self.assertEqual(self.outcomes(ctx)[2:],
-                                 [("vision-stale", status), ("vision", SKIP), ("vision-photo", PASS)])
-                self.assertIn("vision-stale saw the model name blue and red", self.result(ctx, "vision").detail)
-                self.assertEqual(client.asked[3:], self.STALE + self.PHOTO)
-                self.assertEqual(len(client.requests), 3 + 4 + 1)
+        """The control's cached tokens cover the prompt of `again`, the red
+        square sent alone, so its red came from that square as vision sends it."""
+        ctx, client = self.run_cases("gemma3:4b")
+        self.assertEqual(self.outcomes(ctx), self.TEXT + [("vision-stale", PASS), ("vision", SKIP),
+                                                          ("vision-photo", PASS)])
+        self.assertIn("vision-stale saw the model name blue and red", self.result(ctx, "vision").detail)
+        self.assertEqual(client.asked[3:], self.STALE + self.PHOTO)
+        self.assertEqual(len(client.requests), 3 + 4 + 1)
+        self.assertEqual(self.result(ctx, "vision-stale").data["control"]["cached_tokens"], 10)
+
+    def test_vision_runs_when_the_controls_red_is_not_from_the_cache_of_the_square_sent_alone(self):
+        """vision-stale named both colours, but the control missed the cache
+        (a warning: four models did in every job that ran them in the
+        2026-12-18 nightly), reused only part of the prompt of `again`, or
+        followed a resend that reported cached tokens over the replaced image
+        (a warning that leaves the count no proof of reuse)."""
+
+        def resend_reports_cached(client: FakeClient) -> FakeClient:
+            reply = client.chat
+
+            def resend_cached(model, messages, **kw):
+                result = reply(model, messages, **kw)
+                if client.asked[-1] == (chat.COLOR_PROMPT, "blue", 3):
+                    result.usage = dict(result.usage, prompt_tokens_details={"cached_tokens": 30})
+                return result
+
+            client.chat = resend_cached
+            return client
+
+        for why, client, status, detail in (
+            ("control missed", FakeClient(cached=False), WARN, "control reported cached_tokens=None"),
+            ("part reused", FakeClient(cached=4), PASS, ""),
+            ("resend reported cached", resend_reports_cached(FakeClient()), WARN,
+             "resent with blue reported cached_tokens=30"),
+        ):
+            with self.subTest(why):
+                ctx, client = self.run_cases("gemma3:4b", client)
+                stale = self.result(ctx, "vision-stale")
+                self.assertEqual(stale.status, status)
+                self.assertIn(detail, stale.detail)
+                self.assertEqual(self.outcomes(ctx)[-2:], [("vision", PASS), ("vision-photo", PASS)])
+                self.assertEqual(client.asked[3:], self.STALE + self.VISION + self.PHOTO)
 
     def test_vision_runs_after_a_failing_vision_stale(self):
         """A stale engine answers the resent conversation from turn 1's red square."""
