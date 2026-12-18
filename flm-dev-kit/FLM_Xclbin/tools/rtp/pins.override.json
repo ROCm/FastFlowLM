@@ -1,0 +1,876 @@
+{
+  "LiquidAI/lfm_npu_bin": {
+    "IS_ATTN_PROJ_BUFFER": {
+      "address": 33280,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model' (so LFM_1_2B and LFM_2_6B share them; no file in detail/lfm2_npu mentions either MODEL_TYPE). lfm2_npu is the only engine serving layer.xclbin for this unit. proj_addr = 33280 at :51, written at lfm2_npu_sequence.cpp:372, :425 and :652 over proj_tiles[0..15]."
+    },
+    "IS_ATTN_RMS_BUFFERS": {
+      "address": 36864,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model' (so LFM_1_2B and LFM_2_6B share them; no file in detail/lfm2_npu mentions either MODEL_TYPE). lfm2_npu is the only engine serving layer.xclbin for this unit. rms_addr = 36864 at :55, written at lfm2_npu_sequence.cpp:375, :428 and :655 on rms_tile."
+    },
+    "IS_ATTN_ROPE_BUFFERS": {
+      "address": 22528,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model' (so LFM_1_2B and LFM_2_6B share them; no file in detail/lfm2_npu mentions either MODEL_TYPE). lfm2_npu is the only engine serving layer.xclbin for this unit. rope_addr = 22528 at :56, written at lfm2_npu_sequence.cpp:377 and :430 on rope_tile. (l_conv_address = 16512 at :57 is NOT this unit: gen_conv1d_engine_seq writes it to conv.xclbin, artifact xclbins-LiquidAI_conv1d.)"
+    },
+    "L_attn_kv_core": {
+      "address": 33792,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model' (so LFM_1_2B and LFM_2_6B share them; no file in detail/lfm2_npu mentions either MODEL_TYPE). lfm2_npu is the only engine serving layer.xclbin for this unit. l_kv_address = 33792 at :52, written at lfm2_npu_sequence.cpp:369 (rtp_write(attn_kv_tiles[i], l_kv_address, L))."
+    },
+    "L_attn_qk_core": {
+      "address": 5120,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model' (so LFM_1_2B and LFM_2_6B share them; no file in detail/lfm2_npu mentions either MODEL_TYPE). lfm2_npu is the only engine serving layer.xclbin for this unit. l_qk_address = 5120 at :50, written at lfm2_npu_sequence.cpp:368 (rtp_write(attn_qk_tiles[i], l_qk_address, L))."
+    }
+  },
+  "MM/host7_mt_variant_bias": {
+    "CT_K_div_k": {
+      "address": 4096,
+      "why": "4096, same for all 13 MODEL_TYPEs. Two engine paths and both say 4096. GENERIC / mm.xclbin goes through the shared Gemm module: FLM_DLL/detail/gemm/gemm_detail.hpp:26 CT_rtp_address = 4096, written at gemm.cpp:74-82. The 12 VISION builds each pass their own member: e.g. detail/qwen3_5vl_npu/qwen3_5vl_image.hpp:68, detail/d3_npu/d3_vision.hpp:82, detail/gemma4e_npu/gemma4e_image.hpp:56, detail/qwen2vl_npu/qwen2vl_image.hpp:79, detail/inkling2_npu/inkling2_vision_npu.cpp:31 - all rtp_address = 4096. The buffer holds 5 words (4096 K_div_k, 4100 M, 4104 N, 4108 ADD_BIAS, 4112 OUTPUT_MODE; the gemma4e forks add 4116/4120/4124), and all of them are inside ONE 32-word array, iron/mm_bf16_accf32_aie.py:132 pinned at address=stack_size in iron/mm_CT_setup.py:57-58, so one pin covers them. stack_size = 4096 is a bare literal at iron/mm_bf16_accf32_aie.py:103 and no MODEL_TYPE in Makefile:36-252 changes it. host/host.cpp:141 rtp_address = 4096 agrees. CORRECTION, re-derived 2026-12-17: this record used to cite 'npu_sequences/mmRuntimeSequence.hpp CT_rtp_address = 4096'. That line (:432) is a function PARAMETER of generate_mm_sequence, not a constant. The number was right, the citation was not."
+    }
+  },
+  "Qwen3_5/dflash2_layer": {
+    "hub_args": {
+      "address": 33280,
+      "why": "iron/verify_aie.py:94 HUB_ARGS = 0x8200, pinned at :107 (16 x i32). The unit's own host hard-codes the same number: host/host.cpp:82 HUB_ARGS = 0x8200, written at :156-165, :463-468 and :1616+. The twin engine writes HUB_ARGS + 4*4 and 4*11..4*15 at FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:1029-1035."
+    },
+    "hub_in": {
+      "address": 33024,
+      "why": "iron/verify_aie.py:94 HUB_IN = 0x8100, pinned at :106. Same block as hub_out; see that entry."
+    },
+    "hub_out": {
+      "address": 32768,
+      "why": "FLM_Xclbin/Qwen3_5/dflash2_layer/iron/verify_aie.py:94 HUB_OUT = 0x8000, pinned at :105 with address=HUB_OUT. The comment on :94 says 'fixed addresses: the host writes args'. The twin design Inkling2/dflash2_layer has a byte-identical iron/ tree and its engine writes the same block: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:32 HUB_ARGS = 0x8200, used :1029-1035. Recording it costs nothing - the design already pins it - and it makes verify_rtp.py notice if anyone un-pins it."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "why": "iron/verify_aie.py:94 HUB_TR = 0x8300, pinned at :113. Same block as hub_out; see that entry."
+    }
+  },
+  "VisionAttention/hostAttention_whoel_array": {
+    "rtp_config_buffer": {
+      "address": 4096,
+      "why": "4096, same for all 11 MODEL_TYPEs. FLM_DLL/include/npu_sequences/image_attention_sequence.hpp:1172 constexpr int CT_rtp_address = 4096, inside setup_SHM_configuration; it is a function-local literal no caller can override. Three words are written, all below 65536: 4096 (:1265), 4100 (:1266), 4104 (:1270). The fourth write at :1272 is a lock register (0x1F000 + 160 = 127136), out of scope. Two engines keep forked copies with the same values: detail/qwen2vl_npu/image_attention_sequence.hpp:933 and detail/gemma_npu/gemma_image_attention_sequence.hpp:941. The kernel reads exactly three words (kernel/attention/attention_core.h:74-78). All three sit in ONE 32-word array, iron/attention_bf16_aie.py:133, declared at iron/attention_CT.py:80 with use_write_rtp=True, address=stack_size; stack_size = 4096 at iron/attention_bf16_aie.py:117 is the only assignment and is not in the Makefile's IRON_ARGS. host/AttentionRumtimeSequence.hpp:1117 agrees. CORRECTION, re-derived 2026-12-17: an earlier reading attributed addresses 4108 and 4112 to this unit. They are never written here; they belong to MM/host7_mt_variant_bias."
+    }
+  },
+  "_doc": "Hand-confirmed RTP pins. Use this when a person has read the engine source and is sure where a buffer belongs, but engine_rtp_map.json could only call it CANDIDATE or UNKNOWN. verify_rtp.py and gen_pins.py treat an entry here as CONFIRMED. Keep `why` pointing at the engine file and line the number came from, so the next person can re-check it. Do NOT add a buffer here that no engine reads - that is over-pinning, and it costs core data memory that a stack or a table may need.",
+  "_no_rtps": {
+    "Dequant_Q4_0_w128x512": {
+      "why": "No RTP buffer exists and no engine writes one. The unit ships its OWN copy of iron/q4nx_dequant.py (byte-identical to Dequant_Q4_1_w128x512's, and different from Dequant_Q8_0_w128x512's, which does declare an RTP at its line 27). In this copy the helper cannot even express one: iron/utils.py:46 is `def buffer(self, name, tile, dtype)` with no use_write_rtp and no use_address, while Q8_0's utils.py:46 has both. The four per-core buffers are qw_0/qw_1/w_0/w_1 at q4nx_dequant.py:27-30, with no conditional and no build flag (dequant_aie.py never reads sys.argv; the Makefile passes only DEVICE and TRACE_SIZE). The core call takes 4 arguments (:41); Q8_0's takes 5. host/ and makefiles/bitstream.mk hard-code no address. All three serving engines (lfm2_npu, lfm3_npu, qwen2_npu) build this slot through the shared FLM_DLL/detail/dequant/dequant.cpp:166 generate_dequant_q4_1_seq, which contains no rtp_write at all."
+    },
+    "Dequant_Q4_1_w128x512": {
+      "why": "No RTP buffer exists in the design, so nothing can move. Same iron evidence as Dequant_Q4_0_w128x512 - the two units' iron/q4nx_dequant.py, dequant_aie.py and utils.py are byte-identical, and utils.py:46 buffer() takes no use_write_rtp or use_address. Eleven of its thirteen serving engines build the slot through the RTP-free shared FLM_DLL/detail/dequant/dequant.cpp:166. BUT be precise: gemma4e_npu (gemma4e_npu_sequence.cpp:818, constant at ...hpp:125) and gemma4e_dflash (gemma4e_dflash_sequence.cpp:736, constant at ...hpp:126) DO write dequant_rtp_address = 54272 to all 32 cores. That write is dead: this design declares no buffer there and its kernel takes only 4 arguments. 54272 is the Q8_0 design's RTP_L_attn_qk_core address (Dequant_Q8_0_w128x512/host/dequant.cpp:65 writes the same number), so it is a leftover from that variant. Nothing to pin here, but do not record this unit as 'no engine writes into this slot'."
+    },
+    "Qwen3_5/lm_head8": {
+      "why": "The design is a fork of Gemma4/lm_head_8 with the RTP deliberately removed. Gemma4 has iron/q4k_mm.py:34 RTP_LM8_FINAL_SCALE_<r>_<c>, passes it as a sixth kernel argument (:46) and declares rtp_ty (lm_head_aie.py:66,72). This unit has none of the three: its buffers are only iron/q4k_mm.py:41-45 and :173-177, its core call is qmm8 with five arguments (:57), and its iron/utils.py:47 mctx.buffer() takes no use_write_rtp and no address argument at all. The final scale moved to the host instead - FLM_DLL/detail/qwen3_5vl_npu/verify/lm8.hpp pack() folds norm_w into the kernel's x. The one engine that ships it (qwen3_5vl_npu, as the lm8 app of Qwen3_5/verify_switches, build.sh:64) builds the sequence in verify/lm8.cpp:107-135 with only npu_dma_memcpy_nd and npu_dma_wait - zero rtp_write, zero npu_maskwrite. NOTE: the map records this artifact as served by no engine, which is wrong; it is shipped inside xclbins-Qwen3_5_verify_switches. That does not change the answer here."
+    },
+    "Qwen3_5/lm_head_npu_bin": {
+      "why": "The design has no RTP mechanism. Its iron/ declares five per-core buffers (iron/q4k_mm.py:40-44 x/w_0/w_1/y_0/y_1) and the memtile buffers (:172-176); none is named rtp and none carries an address pin - iron/utils.py:46-47 mctx.buffer() takes no address argument at all. The core signature is five data buffers with no RTP argument (iron/lm_head_aie.py:85, kernel/qmm.cc:129-133). All five serving engines build this slot with the same RTP-free gen_lm_head_seq: qwen3_5vl_npu_sequence.cpp:804-914, minicpm_ocr_npu_sequence.cpp:747-856, minicpm_v_4_7_npu_sequence.cpp:719-828, minicpm_v_4_7_moe_npu_sequence.cpp:19-129, qwen3_6_moe_npu_sequence.cpp:19-129 - each issues only clear_cmds, 4 npu_dma_memcpy_nd, 2 npu_dma_wait, cmds2seq. No rtp_write call in any of those engines falls inside those line ranges. What Gemma4's lm_head sends as an RTP (the final scale) arrives here as DMA data instead: x_ty is (MODEL_DIM, 2), activation plus norm weight back to back (iron/lm_head_aie.py:72, kernel/qmm.cc:154, host/host.cpp:118). Per-MODEL_TYPE differences are compile-time only (kernel/qmm.cc:10-36, iron/lm_head_aie.py:37-43). Covers all five built MODEL_TYPEs. Beware: minicpm_ocr/minicpm_v_4_7 also have gen_lm_head_in_layer_seq, which DOES write RTPs - those belong to layer_with_lm_head.xclbin, a different artifact, not to this one."
+    },
+    "Qwen3_8/gate_delta_net_verify": {
+      "why": "No buffer in the design is an RTP. iron/utils.py:76 defines mlir_context.buffer(..., use_write_rtp=False, use_address=None) and no call site in iron/ passes use_write_rtp=True (only the definition at :76-87 mentions it). The full buffer-name inventory (x_*, w_*, y_*, bcol_*, conv_*, gate_*, attn_out_*, ab_proj_*, aux_*, delta_norm_*, h_*, hid_*, x_ping/pong, x_fifo_*, MT_S_IN_*, V/W/Y_buffer_*) contains no rtp/RTP, _final_scale, _final_tune, L_begin, L_end, L_chunks or window_size name. host/ issues no rtp_write. Both engines that can load it build an RTP-free sequence: qwen3_8mtp_npu gen_delta_layer_seq (verify/npu/delta_sequence.cpp:447) and qwen3_5vl_npu q35v::gen_gdn_seq (verify/gdn_sequence.cpp:335) - zero rtp_write and zero npu_maskwrite in either. Three red herrings, all dead: rtp_available_lock (iron/gate.py:52 etc.) is lock id 6 and is never acquired or released; iron/deltanet_layer_aie.py:56 L_ty is declared and never used; iron/proj_tile.py:75 '_y_0/_y_1' are layout padding, not RTP targets."
+    },
+    "Whisper/encoder_dequant": {
+      "why": "TRUE ZERO. The only engine that loads encoder_dequant.xclbin is whisper_npu, which builds its sequence in WhisperEncoder::prepare_dequant (FLM_DLL/detail/whisper_npu/whisper_encoder.cpp:379-481, called at :121-125 on apps created from dequant_xclbin, registered at :13). That function issues only clear_cmds (:400), npu_preemption (:401), three npu_dma_memcpy_nd (:412, :425, :440), two npu_dma_wait (:457, :471) and cmds2seq (:480) - no rtp_write and no npu_maskwrite. Every kernel parameter arrives over DMA as data, which cannot drift when the allocator moves a buffer. Two more sources agree: iron/dequant_aie.py declares no use_write_rtp or address= buffer and iron/dequant_tile.py declares no RTP sync lock (its locks are ids 0-3, data only), and the unit's own host/seq_gen.hpp gen_dequant_q4_1_seq is DMA-only too."
+    },
+    "Whisper/whisper_lm_head_npu_bin": {
+      "why": "TRUE ZERO. The only engine that loads whisper_head.xclbin is whisper_npu, which builds its sequence in WhisperLMHead::_generate_seq (FLM_DLL/detail/whisper_npu/whisper_lm_head.hpp:84-157, called once from the constructor at :79). That function issues only clear_cmds (:86), npu_preemption (:87), three npu_dma_memcpy_nd (:93, :105, :118), three npu_dma_wait (:133, :142, :149) and cmds2seq (:156) - no rtp_write, no npu_maskwrite. Neither iron/qmm_aie.py nor iron/q4k_mm.py passes use_write_rtp or address= to any aie.buffer; this unit's iron/utils.py does not even carry the address pass-through the other four Whisper units have. The unit's own host/whisper_lm_head.hpp::_generate_seq is DMA-only as well. The turbo and medium units differ only in K (1280 vs 1024, qmm_aie.py:21-28) and no engine address is selected by model type, so one record covers both."
+    },
+    "Whisper/whisper_medium_lm_head_npu_bin": {
+      "why": "TRUE ZERO. The only engine that loads whisper_head.xclbin is whisper_npu, which builds its sequence in WhisperLMHead::_generate_seq (FLM_DLL/detail/whisper_npu/whisper_lm_head.hpp:84-157, called once from the constructor at :79). That function issues only clear_cmds (:86), npu_preemption (:87), three npu_dma_memcpy_nd (:93, :105, :118), three npu_dma_wait (:133, :142, :149) and cmds2seq (:156) - no rtp_write, no npu_maskwrite. Neither iron/qmm_aie.py nor iron/q4k_mm.py passes use_write_rtp or address= to any aie.buffer; this unit's iron/utils.py does not even carry the address pass-through the other four Whisper units have. The unit's own host/whisper_lm_head.hpp::_generate_seq is DMA-only as well. The turbo and medium units differ only in K (1280 vs 1024, qmm_aie.py:21-28) and no engine address is selected by model type, so one record covers both."
+    },
+    "VisionAttention/hostWindowAttention_while_array": {
+      "why": "This design has no RTP buffer at all, confirmed on four independent sources. (1) The IRON declares none: no use_write_rtp and no rtp-shaped buffer anywhere in iron/ (the only 'rtp' text is a commented-out lock at attention_CT.py:98), and a built input_with_addresses.mlir for QWEN2_5-VISION-WINDOW holds no RTP-named buffer. (2) The kernel takes no RTP pointer: attention_bf16 in VisionAttention/kernel/attention/attention_8_8_8/window_attention_64_64_mm_8_8_8_DH_80_LOW_PRECISION.cc:28-35 takes only q ping/pong, k, v, S_pij, output and ping_pong_buffer - unlike the sibling hostAttention_whoel_array, whose attention_bf16 takes an rtp_config argument. (3) The engine never writes one: the only slot any shipped model fills from this unit is vision_window_attention.xclbin for qwen2.5vl-it:3b (kernel_assignment.json:66), served by qwen2vl_npu, which builds that app with window_attention_runtimeSequence (detail/qwen2vl_npu/qwen2vl_image.cpp:822-830); FLM_DLL/include/npu_sequences/window_attention_sequence.hpp is the one and only copy of that sequence in the tree and the string 'rtp' does not occur in its 485 lines, case-insensitively. All shape and length parameters arrive as template or call arguments instead. (4) The unit's own host/ never mentions rtp either. The second MODEL_TYPE, QWEN3_5-OMNI-VISION-WINDOW, fills no slot in any shipped model, so nothing reads it at all. Recorded while porting the unit to upstream mlir-aie, batch 3."
+    },
+    "parakeet_tdt/dec_loop": {
+      "why": "iron/ declares no rtp-shaped buffer and no aie.buffer carries use_write_rtp: the built buffer names are ws, ls, w0/w1, msg0/msg1, rec0/rec1, outb, bc0/bc1, ctrlA..D, dec_hub, p2_*, l2_* (and aiecc's own core_data). The only engine that loads the three slots (dec_loop/dec_loop_e/dec_loop_v3.xclbin) is parakeet_tdt_npu, and every one of its six rtp_write calls in npu/parakeet_tdt_dec_npu.cpp targets HARDWARE REGISTER space, not core data memory: memtile BD words at MT_BD_BASE 0xA0000 (:309), the memtile S2MM start queues 0xA0604/0xA060C (:323-324), shim BD words at SHIM_BD_BASE 0x1D000 (:348, :356) and the hub core's RTP_SYNC lock at CT_LOCK_BASE 0x1F000 + 16*6 (:369). Those addresses are fixed by the NPU architecture and cannot move when the buffer allocator changes. The design's own control packets target the same register space (iron/dec_loop_aie.py:51 SHIM_MM2S0_TQ 0x1D214, :147-153 parity_hdr over 0x1D000 BD registers). The three rtp_addresses_*.txt stanzas in FLM_Xclbin/rtp_addresses.lock.txt are all empty, which agrees."
+    },
+    "Gemma3_small/gemma_text_dequant_npu_bin": {
+      "why": "True zero. The design declares no RTP: its mctx.buffer wrapper (iron/utils.py:46) takes no use_write_rtp and no address argument at all, the core calls dequant() with four data buffers (iron/q4nx_dequant.py:43, kernel/dequant.cc:101), and the built input_with_addresses.mlir contains no rtp-shaped buffer. Engine side: the only generator for dequant.xclbin is GemmaTextDequant::Impl::generate_seq (FLM_DLL/detail/gemma_text_npu/gemma_text_dequant.cpp:18-73), which issues only clear_cmds, npu_preemption, three npu_dma_memcpy_nd and two npu_dma_wait - no rtp_write and no npu_maskwrite. The slot is registered at gemma_text_npu.cpp:63 and generated into at :124-127, with no other caller."
+    },
+    "Gemma3_small/gemma_text_lm_head_npu_bin": {
+      "why": "True zero. The design declares no RTP: its mctx.buffer wrapper (iron/utils.py:46) takes no use_write_rtp and no address. Its K_div_k and M_div_m are BUILD-TIME constants passed through mctx.parameter (iron/qmm_aie.py:61-62) and baked into the kernel call as i32 arguments (iron/q4k_mm.py:49, kernel/qmm.cc:233), not buffers, so nothing can write them at run time; the built MLIR contains no rtp-shaped buffer. Engine side: the only code touching lm_head.xclbin is GemmaTextLMHead::Impl (slot registered at FLM_DLL/detail/gemma_text_npu/gemma_text_lm_head.cpp:15), whose _generate_seq (:45-118) issues only clear_cmds, npu_preemption, three npu_dma_memcpy_nd, three npu_dma_wait and cmds2seq - no rtp_write. The similarly named LMHead::Impl::_generate_seq at detail/lm_head/lm_head.cpp:48 belongs to a different artifact and is not linked by this engine."
+    },
+    "LiquidAI/lfm3_lm_head_8": {
+      "why": "TRUE ZERO, established three ways. (1) The IRON declares no RTP-shaped buffer: iron/utils.py mlir_context has no buffer() helper at all, every buffer is a raw aie.buffer with no use_write_rtp and no address, and the core call is qmm with five data arguments (iron/lm_head_aie.py:182, kernel/qmm.cc:132). (2) The only engine that serves this artifact's only slot, lm_head_8.xclbin, builds an RTP-free sequence: FLM_DLL/detail/lfm3_npu/verify/lfm3_verify.cpp:314-330 gen_lm8_sequence issues only npu_dma_memcpy_nd, npu_dma_wait and cmds2seq, with no rtp_write and no npu_maskwrite; it is the sole caller, from output_head's constructor at :474. (3) Its stanza in FLM_Xclbin/rtp_addresses.lock.txt is present and EMPTY, so the shipped build also produced no RTP line. What Gemma4/lm_head_8 sends as the RTP_LM8_FINAL_SCALE rtp, this design sends as data: x_ty is hidden*(tokens+1) rows (iron/lm_head_aie.py:174) and lfm3_verify.cpp:472 memcpys the final norm weight into that extra row before the single MM2S at :315 streams the whole thing. A number that arrives over DMA cannot drift when the allocator moves a buffer."
+    }
+  },
+  "_no_rtps_doc": "Units positively established to have NO RTP buffer at all. Only add one after reading the engine: follow kernel_assignment.json from the unit's slot to every serving engine, find the function that builds that slot's sequence, and confirm it issues no rtp_write with an address below 65536. verify_rtp.py reports NO-RTPS-EXPECTED for a unit listed here and UNKNOWN for one that is not, so an empty map entry can never again read as a pass. A key is an artifact name or a build unit path.",
+  "xclbins-Dequant_Q8_0_w128x512": {
+    "RTP_L_attn_qk_core": {
+      "address": 54272,
+      "why": "The kernel reads this RTP as its Q_TYPE argument (Dequant_Q8_0_w128x512/kernel/dequant.cc:182-224: non-zero takes the q8_0 path, zero the q4_1 one). The unit's own host writes it at 54272 (host/dequant.cpp:65 and :227). No SHIPPED engine writes it: the only engine serving this artifact is qwen3_npu (kernel_assignment.json dequant.xclbin for qwen3:4b, qwen3-it:4b, qwen3-tk:4b), which builds the slot with the shared Dequant module, FLM_DLL/detail/dequant/dequant.cpp:166 generate_dequant_q4_1_seq, called from detail/qwen3_npu/qwen3_prefill.hpp:116-120 - that function contains no rtp_write at all, and qwen3_npu's own gen_dequant_seq (qwen3_npu_sequence.cpp:473-476) is a stub that prints DEPRECATED FUNCTIONS. 54272 is also where upstream mlir-aie's allocator placed the buffer unpinned, so this pin reproduces the shipped layout. Corrects 17-shared-kernels-batch1.md section 6.1, which claims this unit has no RTP."
+    }
+  },
+  "xclbins-GPTOSS_gpt_dequant_mxfp4_npu_bin": {
+    "CT_rtp": {
+      "address": 35328,
+      "why": "FLM_DLL/detail/gpt_oss_npu/gpt_dequant_mxfp4.hpp:529 dequant_rtp_address = 35328, written at :539 to rows 2-5 x cols 0-7 (32 cores) by generate_mxfp4_gpotss_dequant_sequence, which gpt_oss_npu.cpp:234 calls for the dequant.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b (slot registered at gpt_oss_npu.cpp:50). The buffer is CT_<row>_<col>_rtp, declared at iron/dequant_CT.py:85 with use_write_rtp=True. It MOVED: unpinned on upstream mlir-aie it lands at 51712, so it is now pinned in source."
+    }
+  },
+  "xclbins-GPTOSS_gpt_prefill_attn_v1_npu_bin": {
+    "L_begin_attn_core": {
+      "address": 9216,
+      "why": "l_begin_mha_address = 9216. FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence_detail.hpp:26-29 holds the four constants; gpt_oss_npu_sequence.cpp:667-672 (gen_mha_engine_seq) writes them to rows 2-5 x cols 0-7 for the attn.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b (slot registered at gpt_oss_npu.cpp:56, sequence called at :748). The unit's own host/seq_gen.hpp:27-30 repeats the same four numbers, so two independent sources agree. ALL FOUR MOVED on upstream mlir-aie (unpinned they came out rotated: 20992 / 36992 / 51328 / 9312), so all four are now pinned in iron/attn_aie.py."
+    },
+    "L_end_attn_core": {
+      "address": 20992,
+      "why": "l_end_mha_address = 20992. FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence_detail.hpp:26-29 holds the four constants; gpt_oss_npu_sequence.cpp:667-672 (gen_mha_engine_seq) writes them to rows 2-5 x cols 0-7 for the attn.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b (slot registered at gpt_oss_npu.cpp:56, sequence called at :748). The unit's own host/seq_gen.hpp:27-30 repeats the same four numbers, so two independent sources agree. ALL FOUR MOVED on upstream mlir-aie (unpinned they came out rotated: 20992 / 36992 / 51328 / 9312), so all four are now pinned in iron/attn_aie.py."
+    },
+    "sinks_attn_core": {
+      "address": 51328,
+      "why": "sinks_address = 51328. FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence_detail.hpp:26-29 holds the four constants; gpt_oss_npu_sequence.cpp:667-672 (gen_mha_engine_seq) writes them to rows 2-5 x cols 0-7 for the attn.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b (slot registered at gpt_oss_npu.cpp:56, sequence called at :748). The unit's own host/seq_gen.hpp:27-30 repeats the same four numbers, so two independent sources agree. ALL FOUR MOVED on upstream mlir-aie (unpinned they came out rotated: 20992 / 36992 / 51328 / 9312), so all four are now pinned in iron/attn_aie.py."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "window_size_address = 36992. FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence_detail.hpp:26-29 holds the four constants; gpt_oss_npu_sequence.cpp:667-672 (gen_mha_engine_seq) writes them to rows 2-5 x cols 0-7 for the attn.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b (slot registered at gpt_oss_npu.cpp:56, sequence called at :748). The unit's own host/seq_gen.hpp:27-30 repeats the same four numbers, so two independent sources agree. ALL FOUR MOVED on upstream mlir-aie (unpinned they came out rotated: 20992 / 36992 / 51328 / 9312), so all four are now pinned in iron/attn_aie.py."
+    }
+  },
+  "xclbins-GPTOSS_gpt_prefill_expert_mm": {
+    "K_div_k": {
+      "address": 50176,
+      "why": "FLM_DLL/detail/gpt_oss_npu/gpt_expert_mm.hpp:15 CT_rtp_address = 50176, written at :22 to rows 2-5 x cols 0-7 (32 cores) by generate_expert_mm_sequence, which gpt_oss_npu.cpp:705 calls for the expert.xclbin slot of gpt-oss:20b and gpt-oss-sg:20b. WARNING: the unit's own host harness, GPTOSS/gpt_prefill_expert_mm/host/sequence_gen.hpp:19, writes 52096 instead. That number appears nowhere else in the dev kit and is stale: the unpinned upstream build puts K_div_k at 50176 on all 32 cores, agreeing with the engine. The host test is wrong, not the engine."
+    }
+  },
+  "xclbins-GPTOSS_gpt_prefill_mm_GPTOSS-MAIN": {
+    "CT_K_div_k": {
+      "address": 4096,
+      "why": "FLM_DLL/detail/gpt_oss_npu/gpt_oss_gemm.hpp:18 static constexpr uint32_t CT_rtp_address = 4096, written at gpt_oss_gemm.cpp:65-75 to rows 2-5 x cols 0-7 (32 cores). One GPT_OSS_Gemm class serves both slots: gpt_oss_npu.cpp:59 registers mm.xclbin and :60 short_seq_mm.xclbin, and gpt_oss_npu.cpp:36-39 builds the short-seq instance from the same class, so CT_rtp_address is 4096 for both MODEL_TYPEs. The design pins it already: iron/mm_CT_setup.py:57 passes address=stack_size with stack_size = 4096 (iron/mm_bf16_accf32_aie.py:101), so the pin is only right while stack_size stays 4096. The engine writes six consecutive words, 4096 to 4116, which all land inside the one 32-word int32 buffer."
+    }
+  },
+  "xclbins-GPTOSS_gpt_prefill_mm_GPTOSS-SHORT-SEQ": {
+    "CT_K_div_k": {
+      "address": 4096,
+      "why": "FLM_DLL/detail/gpt_oss_npu/gpt_oss_gemm.hpp:18 static constexpr uint32_t CT_rtp_address = 4096, written at gpt_oss_gemm.cpp:65-75 to rows 2-5 x cols 0-7 (32 cores). One GPT_OSS_Gemm class serves both slots: gpt_oss_npu.cpp:59 registers mm.xclbin and :60 short_seq_mm.xclbin, and gpt_oss_npu.cpp:36-39 builds the short-seq instance from the same class, so CT_rtp_address is 4096 for both MODEL_TYPEs. The design pins it already: iron/mm_CT_setup.py:57 passes address=stack_size with stack_size = 4096 (iron/mm_bf16_accf32_aie.py:101), so the pin is only right while stack_size stays 4096. The engine writes six consecutive words, 4096 to 4116, which all land inside the one 32-word int32 buffer."
+    }
+  },
+  "xclbins-Gemma4_attention_DH_256_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:1041-1043 l_begin_mha_address = 61568, l_end_mha_address = 11904, window_size_address = 61600, written at :1047-1049 by gen_swa_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:1123-1125 is identical. gen_swa_engine_seq drives the swa_engine app, whose xclbin is swa.xclbin (gemma4e_prefill.hpp:531), and kernel_assignment.json maps swa.xclbin to this artifact. The unit's own host/seq_gen.hpp:27-29 agrees."
+    },
+    "L_end_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:1041-1043 l_begin_mha_address = 61568, l_end_mha_address = 11904, window_size_address = 61600, written at :1047-1049 by gen_swa_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:1123-1125 is identical. gen_swa_engine_seq drives the swa_engine app, whose xclbin is swa.xclbin (gemma4e_prefill.hpp:531), and kernel_assignment.json maps swa.xclbin to this artifact. The unit's own host/seq_gen.hpp:27-29 agrees."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:1041-1043 l_begin_mha_address = 61568, l_end_mha_address = 11904, window_size_address = 61600, written at :1047-1049 by gen_swa_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:1123-1125 is identical. gen_swa_engine_seq drives the swa_engine app, whose xclbin is swa.xclbin (gemma4e_prefill.hpp:531), and kernel_assignment.json maps swa.xclbin to this artifact. The unit's own host/seq_gen.hpp:27-29 agrees."
+    }
+  },
+  "xclbins-Gemma4_attention_DH_512_prefill": {
+    "L_begin_attn_core": {
+      "address": 59520,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:853-855 l_begin_mha_address = 59520, l_end_mha_address = 11520, window_size_address = 59552, written at :859-861 by gen_mha_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:935-937 is identical. gen_mha_engine_seq drives the mha_engine app, whose xclbin is attn.xclbin (gemma4e_prefill.hpp:530), and kernel_assignment.json maps attn.xclbin to this artifact. The unit's own host/seq_gen.hpp:26-28 agrees."
+    },
+    "L_end_attn_core": {
+      "address": 11520,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:853-855 l_begin_mha_address = 59520, l_end_mha_address = 11520, window_size_address = 59552, written at :859-861 by gen_mha_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:935-937 is identical. gen_mha_engine_seq drives the mha_engine app, whose xclbin is attn.xclbin (gemma4e_prefill.hpp:530), and kernel_assignment.json maps attn.xclbin to this artifact. The unit's own host/seq_gen.hpp:26-28 agrees."
+    },
+    "window_size_attn_core": {
+      "address": 59552,
+      "why": "FLM_DLL/detail/gemma4e_dflash/gemma4e_dflash_sequence.cpp:853-855 l_begin_mha_address = 59520, l_end_mha_address = 11520, window_size_address = 59552, written at :859-861 by gen_mha_engine_seq over rows 2-5, cols 0-7. gemma4e_npu/gemma4e_npu_sequence.cpp:935-937 is identical. gen_mha_engine_seq drives the mha_engine app, whose xclbin is attn.xclbin (gemma4e_prefill.hpp:530), and kernel_assignment.json maps attn.xclbin to this artifact. The unit's own host/seq_gen.hpp:26-28 agrees."
+    }
+  },
+  "xclbins-Gemma4_conv1d_prefill": {
+    "L_buffer": {
+      "address": 49664,
+      "why": "FLM_DLL/detail/gemma4e_npu/conv1d_prefill.hpp:30 l_address = 49664, written at :63/:133/:185; identical in gemma4e_dflash, gemma4e_dflash_flash, gemma4e_flash. The unit's own host/seq_gen.hpp:27 agrees."
+    },
+    "max_buffer": {
+      "address": 35840,
+      "why": "FLM_DLL/detail/gemma4e_npu/conv1d_prefill.hpp:33 max_address = 35840, written at :65/:135/:187. host/seq_gen.hpp:30 agrees."
+    },
+    "min_buffer": {
+      "address": 27136,
+      "why": "FLM_DLL/detail/gemma4e_npu/conv1d_prefill.hpp:32 min_address = 27136, written at :66/:136/:188. host/seq_gen.hpp:29 agrees."
+    },
+    "round_buffer": {
+      "address": 8704,
+      "why": "FLM_DLL/detail/gemma4e_npu/conv1d_prefill.hpp:31 round_address = 8704, written at :64/:134/:186. host/seq_gen.hpp:28 agrees."
+    }
+  },
+  "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E2B": {
+    "rtp": {
+      "address": 49152,
+      "why": "FLM_DLL/detail/gemma4e_flash/gemma4e_flash_sequence.hpp:77 e2b_rtp_addresses.lm_head_final_tune_address = 49152 and :94 e4b_rtp_addresses.lm_head_final_tune_address = 10240. The engine picks the book by INTERMEDIATE_SIZE (gemma4e_flash_sequence.cpp:26-31: 6144 -> e2b, 10240 -> e4b), which is 6144 for GEMMA4_E2B and 10240 for GEMMA4_E4B. gen_lm_head_seq (gemma4e_flash_sequence.cpp:211, 222-227) writes it with seq->rtp_write over rows 2-5, cols 0-7, i.e. all 32 rtp_<row>_<col> buffers of iron/q4k_mm.py:34. gemma4e_npu, gemma4e_dflash and gemma4e_dflash_flash hold the identical two books. The unit's own host/host.cpp:177 final_scale_address = 49152 agrees for E2B. gen_pins.py could not tie this family to any engine constant, so without this entry verify_rtp.py passes the unit vacuously with 0 RTPs."
+    }
+  },
+  "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B": {
+    "rtp": {
+      "address": 10240,
+      "why": "FLM_DLL/detail/gemma4e_flash/gemma4e_flash_sequence.hpp:77 e2b_rtp_addresses.lm_head_final_tune_address = 49152 and :94 e4b_rtp_addresses.lm_head_final_tune_address = 10240. The engine picks the book by INTERMEDIATE_SIZE (gemma4e_flash_sequence.cpp:26-31: 6144 -> e2b, 10240 -> e4b), which is 6144 for GEMMA4_E2B and 10240 for GEMMA4_E4B. gen_lm_head_seq (gemma4e_flash_sequence.cpp:211, 222-227) writes it with seq->rtp_write over rows 2-5, cols 0-7, i.e. all 32 rtp_<row>_<col> buffers of iron/q4k_mm.py:34. gemma4e_npu, gemma4e_dflash and gemma4e_dflash_flash hold the identical two books. The unit's own host/host.cpp:177 final_scale_address = 49152 agrees for E2B. gen_pins.py could not tie this family to any engine constant, so without this entry verify_rtp.py passes the unit vacuously with 0 RTPs."
+    }
+  },
+  "xclbins-Gemma4_mtp_assistant": {
+    "RTP_mtp_projection": {
+      "address": 4128,
+      "why": "npu_projection fills all four columns with kDefaultRtpAddr (mtp_draft.cpp:146) and writes k/256 and blocks at :163-164 on get_tile(2, col); the xclbin is registered at :152 as mtp_projection.xclbin, which kernel_assignment.json maps to this artifact for gemma4-mtp:e4b and gemma4e-mtp-flash:e4b. rtp_addresses.lock.txt [xclbins-Gemma4_mtp_assistant/mtp_projection_rtp_addresses.txt] lists RTP_mtp_projection_2_0..2_3 all at 4128. THE IRON SOURCE ASKS FOR 4096 AND THE FORK'S ALLOCATOR ADDS 32. iron/mtp_*_aie.py uses use_address=4096 (utils.py:40-41 turns it into the aie.buffer address attribute) and the shipped build lands at 4128 - the unit's own docstring says so (e.g. Gemma4/mtp_assistant/iron/mtp_projection_aie.py:9 'RTP buffer assigned at compute-tile address 4128 (use_address=4096)') and rtp_addresses.lock.txt records 4128. Upstream mlir-aie honours an explicit address exactly, so when porting write address = 4128, not 4096. Engine: FLM_DLL/detail/gemma4e_dflash/mtp_draft.cpp:38 'constexpr uint32_t kDefaultRtpAddr = 4128;  // Locked RTP address matching FLM_Xclbin/Gemma4/mtp_assistant* (use_address=4096 resolves to 4128 in aie-assign-buffer-addresses)'. gemma4e_dflash_flash compiles the same file (its Makefile:98 / CMakeLists.txt:63), so both serving engines share one constant. All writes are to row 2 only, so there is no row dependence. One caveat: each class also reads an optional <name>_rtp_addresses.txt beside the xclbin (load_rtp_overrides, mtp_draft.cpp:48-57) and lets it override the default, so a moved RTP is survivable IF that file ships with the model - but CI's lock stanza demands 4128, so pin 4128."
+    }
+  },
+  "xclbins-Gemma4_mtp_assistant_attention": {
+    "RTP_mtp_attention": {
+      "address": 4128,
+      "why": "npu_attention fills all four heads with kDefaultRtpAddr (mtp_draft.cpp:305) and writes length and d at :366-367; the xclbin is registered at :311 as mtp_attention.xclbin, which kernel_assignment.json maps to this artifact for gemma4-mtp:e4b and gemma4e-mtp-flash:e4b. rtp_addresses.lock.txt [xclbins-Gemma4_mtp_assistant_attention/mtp_attention_rtp_addresses.txt] lists RTP_mtp_attention_2_0..2_3 all at 4128. THE IRON SOURCE ASKS FOR 4096 AND THE FORK'S ALLOCATOR ADDS 32. iron/mtp_*_aie.py uses use_address=4096 (utils.py:40-41 turns it into the aie.buffer address attribute) and the shipped build lands at 4128 - the unit's own docstring says so (e.g. Gemma4/mtp_assistant/iron/mtp_projection_aie.py:9 'RTP buffer assigned at compute-tile address 4128 (use_address=4096)') and rtp_addresses.lock.txt records 4128. Upstream mlir-aie honours an explicit address exactly, so when porting write address = 4128, not 4096. Engine: FLM_DLL/detail/gemma4e_dflash/mtp_draft.cpp:38 'constexpr uint32_t kDefaultRtpAddr = 4128;  // Locked RTP address matching FLM_Xclbin/Gemma4/mtp_assistant* (use_address=4096 resolves to 4128 in aie-assign-buffer-addresses)'. gemma4e_dflash_flash compiles the same file (its Makefile:98 / CMakeLists.txt:63), so both serving engines share one constant. All writes are to row 2 only, so there is no row dependence. One caveat: each class also reads an optional <name>_rtp_addresses.txt beside the xclbin (load_rtp_overrides, mtp_draft.cpp:48-57) and lets it override the default, so a moved RTP is survivable IF that file ships with the model - but CI's lock stanza demands 4128, so pin 4128."
+    }
+  },
+  "xclbins-Gemma4_mtp_assistant_ops": {
+    "RTP_mtp_ops": {
+      "address": 4128,
+      "why": "npu_ops sets rtp_ = kDefaultRtpAddr (mtp_draft.cpp:195) and writes op, length and dim at :207-209 on the single core get_tile(2,0); the xclbin is registered at :199 as mtp_ops.xclbin, which kernel_assignment.json maps to this artifact for gemma4-mtp:e4b and gemma4e-mtp-flash:e4b. rtp_addresses.lock.txt [xclbins-Gemma4_mtp_assistant_ops/mtp_ops_rtp_addresses.txt] lists RTP_mtp_ops_2_0 at 4128. THE IRON SOURCE ASKS FOR 4096 AND THE FORK'S ALLOCATOR ADDS 32. iron/mtp_*_aie.py uses use_address=4096 (utils.py:40-41 turns it into the aie.buffer address attribute) and the shipped build lands at 4128 - the unit's own docstring says so (e.g. Gemma4/mtp_assistant/iron/mtp_projection_aie.py:9 'RTP buffer assigned at compute-tile address 4128 (use_address=4096)') and rtp_addresses.lock.txt records 4128. Upstream mlir-aie honours an explicit address exactly, so when porting write address = 4128, not 4096. Engine: FLM_DLL/detail/gemma4e_dflash/mtp_draft.cpp:38 'constexpr uint32_t kDefaultRtpAddr = 4128;  // Locked RTP address matching FLM_Xclbin/Gemma4/mtp_assistant* (use_address=4096 resolves to 4128 in aie-assign-buffer-addresses)'. gemma4e_dflash_flash compiles the same file (its Makefile:98 / CMakeLists.txt:63), so both serving engines share one constant. All writes are to row 2 only, so there is no row dependence. One caveat: each class also reads an optional <name>_rtp_addresses.txt beside the xclbin (load_rtp_overrides, mtp_draft.cpp:48-57) and lets it override the default, so a moved RTP is survivable IF that file ships with the model - but CI's lock stanza demands 4128, so pin 4128."
+    }
+  },
+  "xclbins-LiquidAI_conv1d": {
+    "L": {
+      "address": 16512,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:57 l_conv_address = 16512, written at lfm2_npu_sequence.cpp:508 by gen_conv1d_engine_seq over rows 2-5, cols 0-7. That app is conv_1d, whose xclbin is conv.xclbin (lfm2_prefill.hpp:602), and kernel_assignment.json maps conv.xclbin to this artifact. The unit's own host/seq_gen.hpp:125 agrees."
+    }
+  },
+  "xclbins-LiquidAI_lfm_npu_bin_mixed": {
+    "IS_ATTN_PROJ_BUFFER": {
+      "address": 33280,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model'. lfm2_npu is the only engine serving layer.xclbin for this unit (engines.json lists lfm2.5-tk:1.2b, the only model whose layer.xclbin is xclbins-LiquidAI_lfm_npu_bin_mixed). The unit's iron/ is byte-identical to LiquidAI/lfm_npu_bin, which carries the same five pins. proj_addr = 33280 at :51, written at lfm2_npu_sequence.cpp:372, :425 and :652 over proj_tiles[0..15]."
+    },
+    "IS_ATTN_RMS_BUFFERS": {
+      "address": 36864,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model'. lfm2_npu is the only engine serving layer.xclbin for this unit (engines.json lists lfm2.5-tk:1.2b, the only model whose layer.xclbin is xclbins-LiquidAI_lfm_npu_bin_mixed). The unit's iron/ is byte-identical to LiquidAI/lfm_npu_bin, which carries the same five pins. rms_addr = 36864 at :55, written at lfm2_npu_sequence.cpp:375, :428 and :655 on rms_tile."
+    },
+    "IS_ATTN_ROPE_BUFFERS": {
+      "address": 22528,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model'. lfm2_npu is the only engine serving layer.xclbin for this unit (engines.json lists lfm2.5-tk:1.2b, the only model whose layer.xclbin is xclbins-LiquidAI_lfm_npu_bin_mixed). The unit's iron/ is byte-identical to LiquidAI/lfm_npu_bin, which carries the same five pins. rope_addr = 22528 at :56, written at lfm2_npu_sequence.cpp:377 and :430 on rope_tile. l_conv_address = 16512 sits in the same block but is NOT this slot's: gen_conv1d_engine_seq (lfm2_npu_sequence.cpp:480, writes at :508) builds xclbins-LiquidAI_conv1d, and this design declares only the five RTP buffers above."
+    },
+    "L_attn_kv_core": {
+      "address": 33792,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model'. lfm2_npu is the only engine serving layer.xclbin for this unit (engines.json lists lfm2.5-tk:1.2b, the only model whose layer.xclbin is xclbins-LiquidAI_lfm_npu_bin_mixed). The unit's iron/ is byte-identical to LiquidAI/lfm_npu_bin, which carries the same five pins. l_kv_address = 33792 at :52, written at lfm2_npu_sequence.cpp:369."
+    },
+    "L_attn_qk_core": {
+      "address": 5120,
+      "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:49-56, a block commented 'RTP addresses, fixed for every supported LFM2 model'. lfm2_npu is the only engine serving layer.xclbin for this unit (engines.json lists lfm2.5-tk:1.2b, the only model whose layer.xclbin is xclbins-LiquidAI_lfm_npu_bin_mixed). The unit's iron/ is byte-identical to LiquidAI/lfm_npu_bin, which carries the same five pins. l_qk_address = 5120 at :50, written at lfm2_npu_sequence.cpp:368."
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL": {
+    "RTP_gate_mode": {
+      "address": 36864,
+      "why": "CITATION FIX: gen_pins.py justified this family with rms_mode_addr, which is a different buffer on a different tile. The number is right, the line was not. FLM_DLL/detail/minicpm_v_4_7_bf16_npu/minicpm_v_4_7_bf16_npu_sequence.hpp:34 'static constexpr uint32_t gate_mode_addr = 36864;', written to gate_tile at minicpm_v_4_7_bf16_npu_sequence.cpp:429 inside _set_modes. rms_mode_addr (hpp:59) happens to be 36864 too but goes to rms_tile at cpp:426. rtp_addresses.lock.txt has RTP_gate_mode_4_2 36864 and RTP_rms_mode_2_2 36864, two tiles, so there is no row dependence. The unit's own makefiles/bitstream.mk:50-51 checks RTP_gate_mode is at 36864. PORTING TRAP: iron/proj_tile.py declares it with use_address = 36832 and a comment saying the fork's allocator adds 32 so it lands at 36864. Upstream honours an explicit address exactly, so write address = 36864."
+    },
+    "RTP_rms_mode": {
+      "address": 36864,
+      "why": "FLM_DLL/detail/minicpm_v_4_7_bf16_npu/minicpm_v_4_7_bf16_npu_sequence.hpp:59 'static constexpr uint32_t rms_mode_addr = 36864;', written to rms_tile at minicpm_v_4_7_bf16_npu_sequence.cpp:426 inside _set_modes. Confirmed by rtp_addresses.lock.txt (RTP_rms_mode_2_2 36864) and by the unit's own makefiles/bitstream.mk:48-49. One tile, one address, no row dependence. PORTING TRAP: iron/proj_tile.py declares it with use_address = 36832 and the comment 'the allocator adds 32: the RTP lands at 36864'. Upstream mlir-aie honours an explicit address exactly, so write address = 36864, not 36832."
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked": {
+    "L_begin_attn_core": {
+      "address": 64256,
+      "why": "L_begin = 64256. This artifact is attn_bfp16c.xclbin, so the engine uses its mha_bfp16_* constants, NOT the l_*_mha_address trio (61568 / 11904 / 61600) that gen_pins.py offers from the same file - those belong to attn.xclbin, which neither minicpm-v-4.7-bf16:1b nor minicpm-v-4.7-q80:1b ships. The bfp16c binding is minicpm_v_bf16_prefill.hpp:1427-1428 (mha_xclbin_path = attn_bfp16c.xclbin when present, registered as mha_app_manager) and :1033 gen_mha_engine_seq_bfp16(mha.seq(), ...). Both serving engines hard-code the same three: FLM_DLL/detail/minicpm_v_4_7_bf16_npu/minicpm_v_4_7_bf16_npu_sequence.hpp:92-94 (mha_bfp16_l_begin 64256, mha_bfp16_l_end 64288, mha_bfp16_window_size 64320) written at minicpm_v_4_7_bf16_npu_sequence.cpp:222-224, and detail/minicpm_v_4_7_q80_npu/minicpm_v_4_7_q80_npu_sequence.hpp:96-98 written at cpp:222-224. The loop is rows 2-5 x cols 0-7 with one address each, so no row dependence. Second source: the unit's own host/seq_gen.hpp:10-12 hard-codes 64256 / 64288 / 64320, written at :39-41. Third: this unit's iron/ is byte-identical to Qwen3_5/gated_attention_prefill_chunked/iron (diff -rq clean), whose three pins are already recorded at the same values. Buffers declared unpinned at iron/attn_aie.py:81-83."
+    },
+    "L_chunks_attn_core": {
+      "address": 64288,
+      "why": "L_chunks = mha_bfp16_l_end = 64288, which carries Q_chunks. This artifact is attn_bfp16c.xclbin, so the engine uses its mha_bfp16_* constants, NOT the l_*_mha_address trio (61568 / 11904 / 61600) that gen_pins.py offers from the same file - those belong to attn.xclbin, which neither minicpm-v-4.7-bf16:1b nor minicpm-v-4.7-q80:1b ships. The bfp16c binding is minicpm_v_bf16_prefill.hpp:1427-1428 (mha_xclbin_path = attn_bfp16c.xclbin when present, registered as mha_app_manager) and :1033 gen_mha_engine_seq_bfp16(mha.seq(), ...). Both serving engines hard-code the same three: FLM_DLL/detail/minicpm_v_4_7_bf16_npu/minicpm_v_4_7_bf16_npu_sequence.hpp:92-94 (mha_bfp16_l_begin 64256, mha_bfp16_l_end 64288, mha_bfp16_window_size 64320) written at minicpm_v_4_7_bf16_npu_sequence.cpp:222-224, and detail/minicpm_v_4_7_q80_npu/minicpm_v_4_7_q80_npu_sequence.hpp:96-98 written at cpp:222-224. The loop is rows 2-5 x cols 0-7 with one address each, so no row dependence. Second source: the unit's own host/seq_gen.hpp:10-12 hard-codes 64256 / 64288 / 64320, written at :39-41. Third: this unit's iron/ is byte-identical to Qwen3_5/gated_attention_prefill_chunked/iron (diff -rq clean), whose three pins are already recorded at the same values. Buffers declared unpinned at iron/attn_aie.py:81-83."
+    },
+    "window_size_attn_core": {
+      "address": 64320,
+      "why": "window_size = 64320. This artifact is attn_bfp16c.xclbin, so the engine uses its mha_bfp16_* constants, NOT the l_*_mha_address trio (61568 / 11904 / 61600) that gen_pins.py offers from the same file - those belong to attn.xclbin, which neither minicpm-v-4.7-bf16:1b nor minicpm-v-4.7-q80:1b ships. The bfp16c binding is minicpm_v_bf16_prefill.hpp:1427-1428 (mha_xclbin_path = attn_bfp16c.xclbin when present, registered as mha_app_manager) and :1033 gen_mha_engine_seq_bfp16(mha.seq(), ...). Both serving engines hard-code the same three: FLM_DLL/detail/minicpm_v_4_7_bf16_npu/minicpm_v_4_7_bf16_npu_sequence.hpp:92-94 (mha_bfp16_l_begin 64256, mha_bfp16_l_end 64288, mha_bfp16_window_size 64320) written at minicpm_v_4_7_bf16_npu_sequence.cpp:222-224, and detail/minicpm_v_4_7_q80_npu/minicpm_v_4_7_q80_npu_sequence.hpp:96-98 written at cpp:222-224. The loop is rows 2-5 x cols 0-7 with one address each, so no row dependence. Second source: the unit's own host/seq_gen.hpp:10-12 hard-codes 64256 / 64288 / 64320, written at :39-41. Third: this unit's iron/ is byte-identical to Qwen3_5/gated_attention_prefill_chunked/iron (diff -rq clean), whose three pins are already recorded at the same values. Buffers declared unpinned at iron/attn_aie.py:81-83."
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_vision_attn": {
+    "L_attn_core": {
+      "address": 57344,
+      "why": "FLM_DLL/detail/minicpm_v_4_7_bf16_npu/image/npu/vision_attn_sequence.hpp:97 'uint32_t l = 57344' in struct vision_attn_rtp_addresses, written at vision_attn_sequence.cpp:63-64 (rtp.l = L_pad, rtp.l+4 = L_valid) over rows 2-5, cols 0-7, one address for every core. Both serving engines carry the struct with the same default and neither overrides .l on this path: minicpm_v_4_7_q80_npu/image/npu/vision_attn_sequence.hpp:99 is identical, and the only assignment of attn_rtp.l anywhere (minicpm_v_4_7_q80_npu.cpp:349, 52224) happens only after attn_mgr is replaced by vision_overlay.xclbin / vision_overlay2.xclbin, i.e. artifacts xclbins-MiniCPM_V_Q80_vision_overlay(2), not this one. bf16 side default-constructs it at minicpm_v_4_7_bf16_npu.cpp:229. Second source: this unit's iron/ is byte-identical to Qwen3_8/vision_attn/iron (diff -rq clean), whose L_attn_core is already recorded at 57344. The unit's own host/seq_gen.hpp:28-29 takes l_rtp_address as a parameter, so it is not an independent number. Buffer declared unpinned at iron/attn_aie.py:73."
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_vision_attn_kv": {
+    "L_attn_core": {
+      "address": 57344,
+      "why": "Same address as vision_attn, stated in the engine itself: FLM_DLL/detail/minicpm_v_4_7_bf16_npu/image/npu/vision_attn_sequence.hpp:97-98 'uint32_t l = 57344' plus the comment 'vision_attn_kv.xclbin (FLM_Xclbin/MiniCPM_V/vision_attn_kv, same RTP address)'. The kv path only flips the bool kv_once (:100); it never touches .l - minicpm_v_4_7_bf16_npu.cpp:233 and minicpm_v_4_7_q80_npu.cpp:323 set kv_once=true and leave l at the default. Written at vision_attn_sequence.cpp:63-64 over rows 2-5, cols 0-7, one address for every core. q80 copy at minicpm_v_4_7_q80_npu/image/npu/vision_attn_sequence.hpp:99-101 is identical; its 52224 override (minicpm_v_4_7_q80_npu.cpp:349) belongs to vision_overlay.xclbin / vision_overlay2.xclbin, different artifacts. Second source: this unit's iron/ is byte-identical to MiniCPM_V/vision_attn_kv/iron (diff -rq clean). Buffer declared unpinned at iron/attn_aie.py:73. BATCH 3 PORT NOTE: the upstream mlir-aie build was run once with NO pin, to see whether the allocator would land on this number by itself and so give a third, independent source. It did not: the unpinned build put the family at 44544. So the pin is load-bearing - without it the engine would write to an address no buffer occupies - and this record still rests on the engine struct default plus the engine's own comment. With the pin the build is VERIFIED."
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_vision_mm": {
+    "rtp": {
+      "addresses": [
+        24576,
+        7936
+      ],
+      "why": "Two designs of one artifact: VISION_MM_A -> 24576, VISION_MM_B -> 7936 (Makefile:16 DESIGNS := VISION_MM_A VISION_MM_B; kernel_assignment.json maps both vision_mm_a.xclbin and vision_mm_b.xclbin to this artifact). FLM_DLL/detail/minicpm_v_4_7_bf16_npu/image/npu/vision_mm_sequence.hpp:131-132 struct vision_mm_rtp_addresses { a = 24576; b = 7936; }, passed to the arenas at vision_op_factory.hpp:69-70 (mm_rtp.a, mm_rtp.b) and written at vision_mm_sequence.cpp:82-84 (M_div_m at addr, K_div_k at +4, rtp_act at +8) over rows 2-5, all columns - one address per design, no row dependence. minicpm_v_4_7_q80_npu/image/npu/vision_mm_sequence.hpp:131-132 is a byte-identical copy. Both callers default-construct the struct (minicpm_v_4_7_bf16_npu.cpp:262, minicpm_v_4_7_q80_npu.cpp:345); the only assignment, mm_rtp.p = 60544 at q80 cpp:346, is design P2 inside vision_overlay2.xclbin, a different artifact. Second source: this unit's iron/ is byte-identical to Qwen3_8/vision_mm/iron (diff -rq clean), already recorded at 24576/7936. Buffer declared unpinned at iron/mm_aie.py:99. The two addresses are two DESIGNS of one artifact, not a free choice: MODEL_TYPE=VISION_MM_A deploys vision_mm_a.xclbin and needs 24576, MODEL_TYPE=VISION_MM_B deploys vision_mm_b.xclbin and needs 7936. kernel_assignment.json points both slots at this one artifact name, so the artifact name alone cannot say which design a build is. by_variant is matched against the build's MODEL_TYPE. See notes/22-shared-artifact-audit.md.",
+      "by_variant": {
+        "VISION_MM_A": [
+          24576
+        ],
+        "VISION_MM_B": [
+          7936
+        ]
+      }
+    }
+  },
+  "xclbins-MiniCPM_V_BF16_vision_mm_p": {
+    "rtp": {
+      "address": 44416,
+      "why": "FLM_DLL/detail/minicpm_v_4_7_bf16_npu/image/npu/vision_mm_sequence.hpp:134 'uint32_t p = 44416;  ///< VISION_MM_P' in struct vision_mm_rtp_addresses, passed as mm_rtp.p to the P arena at vision_op_factory.hpp:74 and written by gen_vision_mm_p_seq at vision_mm_sequence.cpp:244-246 (M_div_m at addr, K_div_k at +4, rtp_act at +8) over rows 2-5, all columns - one address, no row dependence. minicpm_v_4_7_q80_npu/image/npu/vision_mm_sequence.hpp:134 is a byte-identical copy and both callers default-construct the struct (minicpm_v_4_7_bf16_npu.cpp:262, minicpm_v_4_7_q80_npu.cpp:345). The one override, mm_rtp.p = mcv_q80_overlay2_layout::MM_RTP_ADDR = 60544 (q80 cpp:346, vision_overlay2_layout.hpp:11), applies only when mm_p_mgr is switched to ov_mgr (q80 cpp:362), i.e. to vision_overlay2.xclbin = xclbins-MiniCPM_V_Q80_vision_overlay2, NOT to this artifact; minicpm_v_q80_pf_overlay_layout.hpp:10's 59136 is a third artifact again (prefill_overlay). Second source: this unit's iron/ is byte-identical to MiniCPM_V/vision_mm_p/iron (diff -rq clean), the design the engine comment points at. Makefile:19 DESIGNS := VISION_MM_P, one design only. Buffer declared unpinned at iron/mm_aie.py:110. BATCH 3 PORT NOTE: the upstream mlir-aie build was run once with NO pin, to see whether the allocator would land on this number by itself and so give a third, independent source. It did not: the unpinned build put the family at 56448. So the pin is load-bearing - without it the engine would write to an address no buffer occupies - and this record still rests on the engine struct default plus the engine's own comment. With the pin the build is VERIFIED."
+    }
+  },
+  "xclbins-Qwen2_5_prefill_attention_3b": {
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen2_npu/qwen2_npu_sequence.hpp:51-53 and detail/qwen2vl_npu/qwen2vl_npu_sequence.hpp:51-53 (l_begin 15360, l_end 25088, window_size 36992), written at qwen2_npu_sequence.cpp:288-290 over rows 2-5, cols 0-7. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen2_npu/qwen2_npu_sequence.hpp:51-53 and detail/qwen2vl_npu/qwen2vl_npu_sequence.hpp:51-53 (l_begin 15360, l_end 25088, window_size 36992), written at qwen2_npu_sequence.cpp:288-290 over rows 2-5, cols 0-7. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen2_npu/qwen2_npu_sequence.hpp:51-53 and detail/qwen2vl_npu/qwen2vl_npu_sequence.hpp:51-53 (l_begin 15360, l_end 25088, window_size 36992), written at qwen2_npu_sequence.cpp:288-290 over rows 2-5, cols 0-7. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    }
+  },
+  "xclbins-Qwen3_5_bidirectional_attention_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:39 attn_l_begin_address = 61568, written at d3_npu_sequence.cpp:168. The unit's own host/seq_gen.hpp:29 l_begin_mha_address agrees."
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:40 attn_l_chunks_address = 11904, written at d3_npu_sequence.cpp:169. host/seq_gen.hpp:30 l_end_mha_address agrees."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:41 attn_window_address = 61600, written at d3_npu_sequence.cpp:170. host/seq_gen.hpp:31 window_size_address agrees."
+    }
+  },
+  "xclbins-Qwen3_5_conv1d_prefill": {
+    "L_buffer": {
+      "addresses": [
+        49152,
+        49664
+      ],
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:56 l_address = conv_block ? 49152 : 49664; CONV_T=16 uses 49152, CONV_T=1 uses 49664  PER MODEL, re-read from the engine sources on 2026-12-17. Only qwen3_5vl_npu has the conv_block ternary, and it is the engine of the four qwen3.5 tags. The other three models are driven by engines with no branch at all and one legal value, 49664: minicpm_v_4_7_npu/minicpm_v_4_7_npu_sequence.cpp:51 (written at :89), minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.cpp:1405 (written at :1443), and qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.cpp:1405 (written at :1443). A CONV_T=16 build of this unit pins L_buffer at 49152 and is WRONG for those three models. The plain conv.xclbin slot is the CONV_T=1 design; 49152 belongs to the convb design that only lives inside Qwen3_5/prefill_switches, which only qwen3.5 tags load - verify that build with --model qwen3.5:4b. See notes/22-shared-artifact-audit.md.",
+      "by_model": {
+        "qwen3.5:0.8b": [
+          49152,
+          49664
+        ],
+        "qwen3.5:2b": [
+          49152,
+          49664
+        ],
+        "qwen3.5:4b": [
+          49152,
+          49664
+        ],
+        "qwen3.5:9b": [
+          49152,
+          49664
+        ],
+        "minicpm-v-4.7:1b": [
+          49664
+        ],
+        "minicpm-v-4.7-moe:35b-a3b": [
+          49664
+        ],
+        "qwen3.6-moe:35b-a3b": [
+          49664
+        ]
+      }
+    }
+  },
+  "xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill": {
+    "rtp_config": {
+      "address": 48128,
+      "why": "FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169 CT_rtp_address = 48128 (iron/GateDeltaNet_prefill_CT.py:63)"
+    }
+  },
+  "xclbins-Qwen3_5_gated_attention_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:383 l_begin_mha_address (defined :69-71)"
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:384 l_end_mha_address"
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:385 window_size_address"
+    }
+  },
+  "xclbins-Qwen3_5_gated_attention_prefill_chunked": {
+    "L_begin_attn_core": {
+      "address": 64256,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:73 mha_bfp16_l_begin = 64256; this unit is the `attnc` app of Qwen3_5/prefill_switches (and of prefill_switches_acc16 / _acc16s)"
+    },
+    "L_chunks_attn_core": {
+      "address": 64288,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:74 mha_bfp16_l_end = 64288; this unit is the `attnc` app of Qwen3_5/prefill_switches (and of prefill_switches_acc16 / _acc16s)"
+    },
+    "window_size_attn_core": {
+      "address": 64320,
+      "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:75 mha_bfp16_window_size = 64320; this unit is the `attnc` app of Qwen3_5/prefill_switches (and of prefill_switches_acc16 / _acc16s)"
+    }
+  },
+  "xclbins-Qwen3_6_gated_attention_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.hpp:64-66 and detail/minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.hpp:64-66 (l_begin 61568, l_end 11904, window_size 61600), written at qwen3_6_moe_npu_sequence.cpp:1278-1280 over rows 2-5, cols 0-7. The engine's l_end_mha_address holds Q_chunks, which is the buffer IRON calls L_chunks_attn_core. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.hpp:64-66 and detail/minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.hpp:64-66 (l_begin 61568, l_end 11904, window_size 61600), written at qwen3_6_moe_npu_sequence.cpp:1278-1280 over rows 2-5, cols 0-7. The engine's l_end_mha_address holds Q_chunks, which is the buffer IRON calls L_chunks_attn_core. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "Both serving engines hard-code the same three constants: FLM_DLL/detail/qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.hpp:64-66 and detail/minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.hpp:64-66 (l_begin 61568, l_end 11904, window_size 61600), written at qwen3_6_moe_npu_sequence.cpp:1278-1280 over rows 2-5, cols 0-7. The engine's l_end_mha_address holds Q_chunks, which is the buffer IRON calls L_chunks_attn_core. The unit's own host/seq_gen.hpp:26-28 is an independent copy and agrees. Read by hand; gen_pins.py could only rank these as CANDIDATE."
+    }
+  },
+  "xclbins-Qwen3_8_vision_attn": {
+    "L_attn_core": {
+      "address": 57344,
+      "why": "FLM_DLL/detail/minicpm_v_4_7_npu/image/npu/vision_attn_sequence.hpp:97 'uint32_t l = 57344' in struct vision_attn_rtp_addresses; written at vision_attn_sequence.cpp:63-64 (seq->rtp_write(tile, rtp.l, L_pad) and rtp.l+4 = L_valid). All four engines that serve xclbins-Qwen3_8_vision_attn carry a byte-identical copy of that struct with the same 57344 default and none overrides it: minicpm_ocr_npu/image/npu/vision_attn_sequence.hpp:97, minicpm_v_4_7_moe_npu/.../vision_attn_sequence.hpp:97, qwen3_8mtp_npu/image/npu/vision_attn_sequence.hpp:94. minicpm_v_4_7_npu.cpp:270 default-constructs it. (Only minicpm_v_4_7_q80_npu, a different artifact, assigns rtp.l.) Cross-checked against the unit's own host/seq_gen.hpp:28-29, which takes l_rtp_address as a parameter, and qwen3_8mtp_npu/image/npu/README.md:301 'vision_attn 57344'."
+    }
+  },
+  "xclbins-Qwen3_8_vision_mm": {
+    "rtp": {
+      "addresses": [
+        24576,
+        7936
+      ],
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/image/npu/vision_mm_sequence.hpp:116-119 struct vision_mm_rtp_addresses { uint32_t a = 24576 (VISION_MM_A -> vision_mm_a.xclbin); uint32_t b = 7936 (VISION_MM_B -> vision_mm_b.xclbin); }, written at vision_mm_sequence.cpp:76-78 (rtp_write of M_div_m, K_div_k at +4, rtp_act at +8). The other three serving engines carry a byte-identical pair: minicpm_ocr_npu/image/npu/vision_mm_sequence.hpp:120-122, minicpm_v_4_7_moe_npu/.../vision_mm_sequence.hpp:121-122, minicpm_v_4_7_npu/.../vision_mm_sequence.hpp:131-132. Every caller default-constructs the struct (minicpm_v_4_7_npu.cpp:303, vision_op_factory.hpp:62/54); nobody assigns .a or .b. minicpm_ocr_npu/image/npu/vision_overlay_layout.hpp:10 repeats MM_RTP_ADDR = 24576 and vision_op_factory.hpp:73 throws if the two disagree. Also stated in qwen3_8mtp_npu/image/npu/README.md:301 'vision_mm A 24576, B 7936'. The two addresses are two DESIGNS of one artifact, not a free choice: MODEL_TYPE=VISION_MM_A deploys vision_mm_a.xclbin and needs 24576, MODEL_TYPE=VISION_MM_B deploys vision_mm_b.xclbin and needs 7936. kernel_assignment.json points both slots at this one artifact name, so the artifact name alone cannot say which design a build is. by_variant is matched against the build's MODEL_TYPE. See notes/22-shared-artifact-audit.md.",
+      "by_variant": {
+        "VISION_MM_A": [
+          24576
+        ],
+        "VISION_MM_B": [
+          7936
+        ]
+      }
+    }
+  },
+  "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B": {
+    "K_div_k": {
+      "addresses": [
+        53760,
+        61952
+      ],
+      "why": "FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_bfp_gemm.hpp:72,74 CT_RTP_ADDRESS_EVEN_ROW=53760 CT_RTP_ADDRESS_ODD_ROW=61952, written at :272 and :279 in generate_sequence(), which builds the dequant_mm_bfp.xclbin slot registered at qwen3_rerank_prefill.hpp:540. That header's comment names FLM_Xclbin/Qwen3_Reranker/dequant_mm_bfp as its unit. The unit's own host/seq_gen.hpp:21,23 repeats the same two numbers. Rows 2,4 take the even value, rows 3,5 the odd one. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    },
+    "rtp_act": {
+      "addresses": [
+        53824,
+        62016
+      ],
+      "why": "FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_bfp_gemm.hpp:73,75 ACT_RTP_ADDRESS_EVEN_ROW=53824 ACT_RTP_ADDRESS_ODD_ROW=62016, written at :273 and :280 in generate_sequence(), which builds the dequant_mm_bfp.xclbin slot registered at qwen3_rerank_prefill.hpp:540. The unit's own host/seq_gen.hpp:22,24 repeats the same two numbers. Rows 2,4 take the even value, rows 3,5 the odd one. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    }
+  },
+  "xclbins-Whisper_decoder_mv_dequant_mv": {
+    "K_div_k_buffer": {
+      "address": 62464,
+      "why": "whisper_npu writes 62464 into decoder_mv.xclbin. K_div_k_dequant_buffer (cols 2-5, mv_dequant cores): constant proj_CT_rtp_address at FLM_DLL/detail/whisper_npu/whisper_decoder.hpp:46, written in prepare_proj at whisper_decoder.cpp:336. K_div_k_buffer (cols 0,1,6,7, mv cores): constant attn_CT_rtp_address at whisper_decoder.hpp:48, written at whisper_decoder.cpp:474-475 (QK^T) and :612-613 (SV). Both families on rows 2-5, both already pinned to this one address at iron/mv_aie.py:25, used at :96 and :98. WARNING: this unit's own host/seq_gen.hpp says 3712 / 32896 - stale pre-pinning values, not the engine's."
+    },
+    "K_div_k_dequant_buffer": {
+      "address": 62464,
+      "why": "whisper_npu writes 62464 into decoder_mv.xclbin. K_div_k_dequant_buffer (cols 2-5, mv_dequant cores): constant proj_CT_rtp_address at FLM_DLL/detail/whisper_npu/whisper_decoder.hpp:46, written in prepare_proj at whisper_decoder.cpp:336. K_div_k_buffer (cols 0,1,6,7, mv cores): constant attn_CT_rtp_address at whisper_decoder.hpp:48, written at whisper_decoder.cpp:474-475 (QK^T) and :612-613 (SV). Both families on rows 2-5, both already pinned to this one address at iron/mv_aie.py:25, used at :96 and :98. WARNING: this unit's own host/seq_gen.hpp says 3712 / 32896 - stale pre-pinning values, not the engine's."
+    },
+    "M_div_m_buffer": {
+      "address": 61440,
+      "why": "whisper_npu writes 61440 into decoder_mv.xclbin. M_div_m_dequant_buffer (cols 2-5, the mv_dequant cores): constant proj_M_div_m_rtp_address at FLM_DLL/detail/whisper_npu/whisper_decoder.hpp:45, written in prepare_proj at whisper_decoder.cpp:335. M_div_m_buffer (cols 0,1,6,7, the mv cores): constant attn_M_div_m_rtp_address at whisper_decoder.hpp:47, written at whisper_decoder.cpp:472-473 (QK^T) and :610-611 (SV). Both families are on rows 2-5 and both already pinned to this one address at iron/mv_aie.py:24, used at :95 and :97. WARNING: this unit's own host/seq_gen.hpp uses two different stale pairs (49408/3712 at :42-43 and 18432/32896 at :146-149, :278-281, :416-419); those are pre-pinning compiler-assigned values, not the engine's."
+    },
+    "M_div_m_dequant_buffer": {
+      "address": 61440,
+      "why": "whisper_npu writes 61440 into decoder_mv.xclbin. M_div_m_dequant_buffer (cols 2-5, the mv_dequant cores): constant proj_M_div_m_rtp_address at FLM_DLL/detail/whisper_npu/whisper_decoder.hpp:45, written in prepare_proj at whisper_decoder.cpp:335. M_div_m_buffer (cols 0,1,6,7, the mv cores): constant attn_M_div_m_rtp_address at whisper_decoder.hpp:47, written at whisper_decoder.cpp:472-473 (QK^T) and :610-611 (SV). Both families are on rows 2-5 and both already pinned to this one address at iron/mv_aie.py:24, used at :95 and :97. WARNING: this unit's own host/seq_gen.hpp uses two different stale pairs (49408/3712 at :42-43 and 18432/32896 at :146-149, :278-281, :416-419); those are pre-pinning compiler-assigned values, not the engine's."
+    }
+  },
+  "xclbins-Whisper_encoder_MM": {
+    "K_div_k": {
+      "address": 61440,
+      "why": "whisper_npu writes 61440 into encoder_mm.xclbin at FLM_DLL/detail/whisper_npu/whisper_encoder.cpp:310; the constant is the class-private static constexpr CT_rtp_address in whisper_encoder.hpp:52. prepare_mm runs only on apps built from mm_xclbin (whisper_encoder.cpp:11,15-34, call sites :117-119 and :601-612), rows 2-5 x cols 0-7, matching the 32 K_div_k buffers declared at iron/mm_aie.py:82-84 and already pinned there at :23. WARNING: this unit's own host/seq_gen.hpp:19 says 46336 and whisper_encoder.cpp:309 has a commented-out 46208 - both are stale pre-pinning values, do not use them. gen_pins.py's CT_rtp_address=4096 candidate is a different artifact entirely; that bare name takes seven values across the kit."
+    }
+  },
+  "xclbins-Whisper_encoder_attention_888": {
+    "L_attn_core": {
+      "address": 61440,
+      "why": "whisper_npu writes 61440, 61444 and 61448 into encoder_attn.xclbin at FLM_DLL/detail/whisper_npu/whisper_encoder.cpp:497-499; the constant is the function-local int l_begin_mha_address = 61440 at whisper_encoder.cpp:491. L_ty is (8,) int32 = 32 bytes, so +4 and +8 land inside the same buffer and only the base needs pinning. Rows 2-5 x cols 0-7, matching the 32 L_attn_core buffers at iron/attn_aie.py:76-78, already pinned at :23. The sibling unit encoder_attention_884 pins the same 61440. WARNING: this unit's own host/seq_gen.hpp:18 says 10496, a stale pre-pinning value."
+    }
+  },
+  "xclbins-dequant_mm_256x512x512": {
+    "K_div_k": {
+      "addresses": [
+        54784,
+        61696
+      ],
+      "why": "EVEN ROW 54784 / ODD ROW 61696. Both serving engines hard-code the pair and write it per row parity in gen_dequant_mm, the function bound to dequant_mm.xclbin: FLM_DLL/detail/qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.hpp:43 CT_rtp_address_even_row = 54784 and :45 CT_rtp_address_odd_row = 61696, written at qwen3_6_moe_npu_sequence.cpp:283 (rows 2,4) and :290 (rows 3,5); detail/minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.hpp:43,45 is a byte-identical copy. The slot binding is qwen3_6_moe_prefill.hpp:682 dequant_mm_app_manager = register_xclbin(dequant_mm.xclbin) and :386 gen_dequant_mm(app.seq(),...); kernel_assignment.json maps dequant_mm.xclbin of qwen3.6-moe:35b-a3b and minicpm-v-4.7-moe:35b-a3b to xclbins-dequant_mm_256x512x512. NOT the same function as the 512 twin: gen_dequant_mm_512 (cpp:159,166) serves gemm_app_manager = mm.xclbin = xclbins-dequant_mm_512x512x512. Second source, the unit's own host/seq_gen.hpp:42 (rows 2,4 -> 54784) and :49 (rows 3,5 -> 61696), with the matching aie.buffer lines quoted at :34-37. gen_pins.py CHECK THESE offered 4096 from image_attention_sequence.hpp and was wrong. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    },
+    "rtp_act": {
+      "addresses": [
+        54848,
+        61760
+      ],
+      "why": "EVEN ROW 54848 / ODD ROW 61760. Same function and same pair of engines as K_div_k: FLM_DLL/detail/qwen3_6_moe_npu/qwen3_6_moe_npu_sequence.hpp:44 act_rtp_address_even_row = 54848 and :46 act_rtp_address_odd_row = 61760, written in gen_dequant_mm at qwen3_6_moe_npu_sequence.cpp:284 (rows 2,4) and :291 (rows 3,5); detail/minicpm_v_4_7_moe_npu/minicpm_v_4_7_moe_npu_sequence.hpp:44,46 is identical. gen_dequant_mm is the dequant_mm.xclbin generator (qwen3_6_moe_prefill.hpp:682 and :386), which kernel_assignment.json resolves to xclbins-dequant_mm_256x512x512. Second source, the unit's own host/seq_gen.hpp:43 (54848, rows 2,4) and :50 (61760, rows 3,5). Buffer declared unpinned at iron/dequant_mm_aie.py:78. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    }
+  },
+  "xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B": {
+    "K_div_k": {
+      "addresses": [
+        53760,
+        61952
+      ],
+      "why": "FLM_DLL/detail/gemma4e_npu/gemma4e_bfp_gemm.hpp:71 CT_RTP_ADDRESS_EVEN_ROW = 53760 and :73 CT_RTP_ADDRESS_ODD_ROW = 61952, written by generate_sequence at :267-281 (rows 2 and 4 take the even value, rows 3 and 5 the odd one). detail/gemma4e_dflash/gemma4e_bfp_gemm.hpp is a byte-identical copy, and those are the only two engines that serve this artifact. The unit's own host/seq_gen.hpp:21,23 repeats the same two numbers independently. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    },
+    "rtp_act": {
+      "addresses": [
+        53824,
+        62016
+      ],
+      "why": "FLM_DLL/detail/gemma4e_npu/gemma4e_bfp_gemm.hpp:72 ACT_RTP_ADDRESS_EVEN_ROW = 53824 and :74 ACT_RTP_ADDRESS_ODD_ROW = 62016, written by generate_sequence at :267-281 (rows 2 and 4 even, rows 3 and 5 odd). detail/gemma4e_dflash/gemma4e_bfp_gemm.hpp is a byte-identical copy. The unit's own host/seq_gen.hpp:22,24 repeats the same two numbers independently. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_2": {
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q2: _get_l_begin_addr:24 = 15360, _get_l_end_addr:37 = 25088, _get_window_size_addr:50 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q2: _get_l_begin_addr:24 = 15360, _get_l_end_addr:37 = 25088, _get_window_size_addr:50 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q2: _get_l_begin_addr:24 = 15360, _get_l_end_addr:37 = 25088, _get_window_size_addr:50 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_3": {
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q3: _get_l_begin_addr:25 = 15360, _get_l_end_addr:38 = 25088, _get_window_size_addr:51 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:20-22 is an independent copy of the same three numbers and agrees."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q3: _get_l_begin_addr:25 = 15360, _get_l_end_addr:38 = 25088, _get_window_size_addr:51 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:20-22 is an independent copy of the same three numbers and agrees."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q3: _get_l_begin_addr:25 = 15360, _get_l_end_addr:38 = 25088, _get_window_size_addr:51 = 36992; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:20-22 is an independent copy of the same three numbers and agrees."
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4": {
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q4: _get_l_begin_addr:26 = 15360, _get_l_end_addr:39 = 25088, _get_window_size_addr:52 = 36992; written by mha.cpp _gen_mha_seq_d128_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:32 (lc == 16 branch) agrees: 0x3C00 / 0x6200 / 0x9080."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q4: _get_l_begin_addr:26 = 15360, _get_l_end_addr:39 = 25088, _get_window_size_addr:52 = 36992; written by mha.cpp _gen_mha_seq_d128_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:32 (lc == 16 branch) agrees: 0x3C00 / 0x6200 / 0x9080."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d128_q4: _get_l_begin_addr:26 = 15360, _get_l_end_addr:39 = 25088, _get_window_size_addr:52 = 36992; written by mha.cpp _gen_mha_seq_d128_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:32 (lc == 16 branch) agrees: 0x3C00 / 0x6200 / 0x9080."
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q2: _get_l_begin_addr:27 = 61568, _get_l_end_addr:40 = 11904, _get_window_size_addr:53 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "L_end_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q2: _get_l_begin_addr:27 = 61568, _get_l_end_addr:40 = 11904, _get_window_size_addr:53 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q2: _get_l_begin_addr:27 = 61568, _get_l_end_addr:40 = 11904, _get_window_size_addr:53 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_4": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q4: _get_l_begin_addr:28 = 61568, _get_l_end_addr:41 = 11904, _get_window_size_addr:54 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "L_end_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q4: _get_l_begin_addr:28 = 61568, _get_l_end_addr:41 = 11904, _get_window_size_addr:54 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d256_q4: _get_l_begin_addr:28 = 61568, _get_l_end_addr:41 = 11904, _get_window_size_addr:54 = 61600; written by detail/mha/mha.cpp (seq->rtp_write over the attention core rows). The unit's own host/seq_gen.hpp:26-28 is an independent copy of the same three numbers and agrees."
+    }
+  },
+  "xclbins-generic_prefill_attention_attention_DH_64_GQA_1_4": {
+    "L_begin_attn_core": {
+      "address": 59392,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d64_q4: _get_l_begin_addr:23 = 59392, _get_l_end_addr:36 = 12416, _get_window_size_addr:49 = 45184; written by mha.cpp:88-90 _gen_mha_seq_d64_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:26-28 agrees."
+    },
+    "L_end_attn_core": {
+      "address": 12416,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d64_q4: _get_l_begin_addr:23 = 59392, _get_l_end_addr:36 = 12416, _get_window_size_addr:49 = 45184; written by mha.cpp:88-90 _gen_mha_seq_d64_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:26-28 agrees."
+    },
+    "window_size_attn_core": {
+      "address": 45184,
+      "why": "FLM_DLL/detail/mha/mha_detail.hpp case mha_d64_q4: _get_l_begin_addr:23 = 59392, _get_l_end_addr:36 = 12416, _get_window_size_addr:49 = 45184; written by mha.cpp:88-90 _gen_mha_seq_d64_q4 (seq->rtp_write over rows 2-5, cols 0-7). The unit's own host/seq_gen.hpp:26-28 agrees."
+    }
+  },
+  "xclbins-Qwen3VL_fused_prefill": {
+    "K_div_k": {
+      "addresses": [
+        53248,
+        8192
+      ],
+      "why": "FLM_DLL/detail/qwen3vl_flash/qwen3vl_flash_sequence.cpp:575,577 CT_rtp_address_even_row=53248 CT_rtp_address_odd_row=8192, written at :636 and :643 inside gen_dequant_mm_512(), which drives the mm half of this overlay. The comment block at :561-574 names FLM_Xclbin/Qwen3VL/fused_prefill's own input_with_addresses.mlir as where these must be re-read from. Core rows 2,4 take the even value, rows 3,5 the odd one. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    },
+    "rtp_act": {
+      "addresses": [
+        21632,
+        41088
+      ],
+      "why": "FLM_DLL/detail/qwen3vl_flash/qwen3vl_flash_sequence.cpp:576,578 act_rtp_address_even_row=21632 act_rtp_address_odd_row=41088, written at :637 and :644 inside gen_dequant_mm_512(), the mm half of the fused_prefill.xclbin overlay registered at qwen3vl_prefill.hpp:474. Core rows 2,4 take the even value, rows 3,5 the odd one. Each build holds buffers at BOTH addresses at the same time: core rows 2 and 4 take the even-row value, rows 3 and 5 the odd-row one. Checked against the built input_with_addresses.mlir on 2026-12-17: both addresses are occupied. mode \"all\" so a build that has only one of them is reported as half a design, not as a free choice. See notes/22-shared-artifact-audit.md.",
+      "mode": "all"
+    },
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "The attention half of fused_prefill.xclbin is driven by the shared MHA generator as mha_d128_q4_1cu (qwen3vl_prefill.hpp:478 sets prefill_mha_type, and the same app manager serves both halves at :474-476). FLM_DLL/detail/mha/mha_detail.hpp:27 _get_l_begin_addr(mha_d128_q4_1cu) = 15360, stored at mha.cpp:7 and written to every attention tile at mha.cpp:89."
+    },
+    "L_chunks_attn_core": {
+      "address": 25088,
+      "why": "Same path as L_begin_attn_core: FLM_DLL/detail/mha/mha_detail.hpp:40 _get_l_end_addr(mha_d128_q4_1cu) = 25088, stored at mha.cpp:8 and written at mha.cpp:90. The IRON name is L_chunks; the engine calls it l_end_mha_address. Do NOT take qwen3vl_flash_sequence.hpp:54-55 (54272/25600) - those belong to gen_mha_engine_seq, the standalone 8-column MHA xclbin, not to this overlay."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "Same path as L_begin_attn_core: FLM_DLL/detail/mha/mha_detail.hpp:53 _get_window_size_addr(mha_d128_q4_1cu) = 36992, stored at mha.cpp:9 and written at mha.cpp:91."
+    }
+  },
+  "xclbins-GPTOSS_gpt_npu_bin": {
+    "proj_core": {
+      "address": 19040,
+      "why": "gpt_oss_npu_sequence.cpp:433 decode_MVM_rtp_address = 19040, written at :452 (prefill) and :802 (decode) to rows 2-5 x cols 2-5, 16 cores. The unit checks the same number itself in makefiles/bitstream.mk. It MOVED: unpinned on upstream mlir-aie it lands at 21120, and the unit's own check caught it. Now pinned at iron/proj_tile.py. All numbers come from FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp, the only engine that serves this layer.xclbin slot (gpt-oss:20b and gpt-oss-sg:20b, slot registered in gpt_oss_npu.cpp)."
+    },
+    "rms_rtp": {
+      "address": 58752,
+      "why": "gpt_oss_npu_sequence.cpp:436 rms_rtp_address = 58752, written at :444 (prefill) and :796 (decode) to get_tile(2, 1), the single rms core at row 2 col 1, which matches the one buffer rms_rtp_2_1 in the build. It MOVED: unpinned it lands at 28736 and nothing would have caught it. Now pinned at iron/rms_residual.py:106. All numbers come from FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp, the only engine that serves this layer.xclbin slot (gpt-oss:20b and gpt-oss-sg:20b, slot registered in gpt_oss_npu.cpp)."
+    },
+    "L_attn_qk_core": {
+      "address": 20480,
+      "why": "gpt_oss_npu_sequence.cpp:429 L_qk_addr = 20480, written at :533 to the four attn_qk cores. It MOVED: unpinned it lands at 36864 and nothing would have caught it. Now pinned at iron/flowArch_aie.py. All numbers come from FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp, the only engine that serves this layer.xclbin slot (gpt-oss:20b and gpt-oss-sg:20b, slot registered in gpt_oss_npu.cpp)."
+    },
+    "L_attn_kv_core": {
+      "address": 51200,
+      "why": "gpt_oss_npu_sequence.cpp:430 L_kv_addr = 51200, written at :534 to the four attn_kv cores. It MOVED: unpinned it lands at 14656 and nothing would have caught it. Now pinned at iron/flowArch_aie.py. All numbers come from FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp, the only engine that serves this layer.xclbin slot (gpt-oss:20b and gpt-oss-sg:20b, slot registered in gpt_oss_npu.cpp)."
+    },
+    "SHIM_BD_1_VIRTUAL_buffer_SLAVE": {
+      "address": 38976,
+      "why": "NOT engine-written. Read and settled by hand: nothing outside the kernel writes this buffer. It is declared at iron/router.py:162 on the router slave core (CT[1][6]) with use_write_rtp=True, but the only engine that serves layer.xclbin, FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp, issues rtp_write only to the rms core (2,1), to rows 2-5 x cols 2-5 for proj_core, and to the eight attn cores; it never touches the router slave core, and the unit's own host/host.cpp has no rtp_write at all. The kernel fills this buffer itself: kernel/gptoss_moe_router_slave.cc:22 get_SHM_bd_virtual_address reads the shim DMA BD registers over control packets and stores the result here, then reads it back at :192, :204, :282 and :294. Its address is therefore free, and 38976 is only what the upstream allocator chose - it is NOT pinned in source, because pinning a buffer no engine reads would cost core data memory for nothing (07-porting-guide.md section 3 step 5). If a later change makes this family report MISMATCH on its own, that is the allocator moving a free buffer and is harmless: update this number, do not pin it."
+    }
+  },
+  "xclbins-Qwen3_8_conv1d_prefill": {
+    "L_buffer": {
+      "address": 49664,
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/prefill/npu/conv1d_sequence.hpp:89 conv1d_rtp_addresses::l_buffer = 49664, the only value ever passed (common/layer_stack.hpp:452 constructs it defaulted, delta_net_op.hpp:238 passes rtp_.l_buffer to gen_seq_conv1d). The unit's own host/host.cpp:114 L_BUFFER_ADDRESS = 49664 agrees. Pinned in iron/conv_aie.py; upstream lands it there unpinned too, the pin is for stability."
+    }
+  },
+  "xclbins-LiquidAI_d1_set_attention": {
+    "L_begin_attn_core": {
+      "address": 59776,
+      "why": "FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 L_BEGIN_ADDR = 0xE980 = 59776, written by rtps() at line 65. The unit's own host/seq_gen.hpp:105 l_begin_mha_address = 0xE980 agrees. Pinned in iron/attn_aie.py."
+    },
+    "L_end_attn_core": {
+      "address": 6528,
+      "why": "FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 L_END_ADDR = 0x1980 = 6528, written by rtps() at line 66. host/seq_gen.hpp:105 agrees. It sits just above the stack: raising stack_size 3072 -> 3328 for upstream Peano moved it to 6784 with no error (guide step 15), so it is pinned in iron/attn_aie.py."
+    },
+    "window_size_attn_core": {
+      "address": 59808,
+      "why": "FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 WINDOW_ADDR = 0xE9A0 = 59808, written by rtps() at lines 67-73 (it also uses WINDOW_ADDR+4 and +8, inside the same 32-byte buffer). host/seq_gen.hpp:105 agrees. Pinned in iron/attn_aie.py."
+    }
+  },
+  "xclbins-Hy_MT2_1.8B_prefill_overlay": {
+    "rtp": {
+      "address": 57472,
+      "why": "FLM_DLL/detail/hunyuan_npu/hunyuan_overlay.hpp:29 constexpr uint32_t RTP_ADDR = 57472, written per core at :182-185 via write_reg -> seq->rtp_write(get_tile(row,col), RTP_ADDR + 4*idx, ...). hunyuan_npu is the only engine that loads this slot (prefill_overlay.xclbin). The unit's own iron/layout.py computes the same number as STACK + CT_ARENA_BYTES = 4096 + 53376 and the Makefile asserts the built address equals it. No rtp_addresses.lock.txt stanza exists for this artifact."
+    }
+  },
+  "xclbins-MiniCPM_V_vision_attn_kv": {
+    "L_attn_core": {
+      "address": 57344,
+      "why": "minicpm_v_4_7_npu/image/npu/vision_attn_sequence.hpp:97 struct vision_attn_rtp_addresses{ uint32_t l = 57344; }, written to all 32 cores at vision_attn_sequence.cpp:63-64 (rtp.l and rtp.l+4). minicpm_v_4_7_npu.cpp:270 builds attn_rtp{} with the default l and only sets kv_once=true for the vision_attn_kv.xclbin slot (:274), so l stays 57344. kernel_assignment.json: xclbins-MiniCPM_V_vision_attn_kv is used only by minicpm-v-4.7:1b, i.e. only this engine. The hpp comment at :98 names FLM_Xclbin/MiniCPM_V/vision_attn_kv by path and says 'same RTP address'."
+    }
+  },
+  "xclbins-MiniCPM_V_vision_mm_p": {
+    "rtp": {
+      "address": 44416,
+      "why": "minicpm_v_4_7_npu/image/npu/vision_mm_sequence.hpp:134 struct vision_mm_rtp_addresses{ uint32_t p = 44416; } whose doc comment names VISION_MM_P (FLM_Xclbin/MiniCPM_V/vision_mm_p) by path. vision_op_factory.hpp:74 passes mm_rtp.p to the design-P arena, and minicpm_v_4_7_npu.cpp:303 calls enable_mm with a default-constructed vision_mm_rtp_addresses{}, so no caller overrides it. Three words are written per core at vision_mm_sequence.cpp:82-84 and :244-246 (rtp_address, +4, +8). kernel_assignment.json ties xclbins-MiniCPM_V_vision_mm_p to minicpm-v-4.7:1b only."
+    }
+  },
+  "xclbins-MiniCPM_V_vision_mm_c": {
+    "rtp": {
+      "address": 65024,
+      "why": "minicpm_v_4_7_npu/image/npu/vision_mm_sequence.hpp:133 struct vision_mm_rtp_addresses{ uint32_t c = 65024; } whose doc comment names VISION_MM_C (FLM_Xclbin/MiniCPM_V/vision_mm_c) by path. vision_op_factory.hpp:72 passes mm_rtp.c to the design-C arena, and minicpm_v_4_7_npu.cpp:303 calls enable_mm with a default-constructed vision_mm_rtp_addresses{}, so no caller overrides it. Three words are written per core at vision_mm_sequence.cpp:82-84 and :244-246 (rtp_address, +4, +8). kernel_assignment.json ties xclbins-MiniCPM_V_vision_mm_c to minicpm-v-4.7:1b only."
+    }
+  },
+  "Inkling2/dflash2_layer": {
+    "hub_args": {
+      "address": 33280,
+      "why": "iron/verify_aie.py:94 HUB_ARGS = 0x8200, pinned at :107 with address=HUB_ARGS (16 x i32). Confirmed against the engine that serves this artifact's dflash2.xclbin slot: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:32 constexpr uint32_t HUB_ARGS = 0x8200, written at :1029-1035, and inkling2_verify8.cpp:32 with writes at :673-687. The unit's own host agrees independently (host/host.cpp:82, written at :156-165 and :463-468), so step 4b does not apply. Explicit address=, not use_address=, so the fork's +32 does not apply either; the upstream build places it at exactly 33280."
+    },
+    "hub_out": {
+      "address": 32768,
+      "why": "iron/verify_aie.py:94 HUB_OUT = 0x8000, pinned at :105 with address=HUB_OUT. Same host-visible block as hub_args; the comment on :94 says 'fixed addresses: the host writes args'. Recorded so verify_rtp.py notices if anyone un-pins it. The upstream build places it at exactly 32768."
+    },
+    "hub_in": {
+      "address": 33024,
+      "why": "iron/verify_aie.py:94 HUB_IN = 0x8100, pinned at :106 with address=HUB_IN. Same fixed block as hub_args; see that entry for the engine citation. The upstream build places it at exactly 33024."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "why": "iron/verify_aie.py:94 HUB_TR = 0x8300, pinned at :113 with address=HUB_TR. Same fixed block as hub_args; see that entry for the engine citation. The upstream build places it at exactly 33536."
+    }
+  },
+  "LiquidAI/lfm3_npu_bin": {
+    "L_attn_qk_core": {
+      "address": 5120,
+      "why": "lfm3_npu_sequence.hpp:41 l_qk_address = 5120. Read from the engine that owns this artifact's only slot, layer.xclbin: FLM_DLL/detail/lfm3_npu/lfm3_npu_sequence.hpp:41-45, a block of five static constexpr uint32_t whose own comment says 'RTP addresses of this xclbin'. Written by lfm3_npu_sequence.cpp:104-109 (conv layer), :142-146 (lm_head) and :215-224 (attention). The pristine IRON pinned nothing, so these moved under upstream's allocator; pinned in iron/flowArch_aie.py:167-171 and the build now reproduces all five exactly. NOTE: the sibling LiquidAI/lfm_npu_bin is a near-identical design driven by lfm2_npu and three of its five addresses differ - do not copy that table here."
+    },
+    "L_attn_kv_core": {
+      "address": 34816,
+      "why": "lfm3_npu_sequence.hpp:43 l_kv_address = 34816 (the lfm2 sibling uses 33792 - different artifact). Read from the engine that owns this artifact's only slot, layer.xclbin: FLM_DLL/detail/lfm3_npu/lfm3_npu_sequence.hpp:41-45, a block of five static constexpr uint32_t whose own comment says 'RTP addresses of this xclbin'. Written by lfm3_npu_sequence.cpp:104-109 (conv layer), :142-146 (lm_head) and :215-224 (attention). The pristine IRON pinned nothing, so these moved under upstream's allocator; pinned in iron/flowArch_aie.py:167-171 and the build now reproduces all five exactly. NOTE: the sibling LiquidAI/lfm_npu_bin is a near-identical design driven by lfm2_npu and three of its five addresses differ - do not copy that table here."
+    },
+    "IS_ATTN_PROJ_BUFFER": {
+      "address": 33280,
+      "why": "lfm3_npu_sequence.hpp:42 proj_addr = 33280. Read from the engine that owns this artifact's only slot, layer.xclbin: FLM_DLL/detail/lfm3_npu/lfm3_npu_sequence.hpp:41-45, a block of five static constexpr uint32_t whose own comment says 'RTP addresses of this xclbin'. Written by lfm3_npu_sequence.cpp:104-109 (conv layer), :142-146 (lm_head) and :215-224 (attention). The pristine IRON pinned nothing, so these moved under upstream's allocator; pinned in iron/flowArch_aie.py:167-171 and the build now reproduces all five exactly. NOTE: the sibling LiquidAI/lfm_npu_bin is a near-identical design driven by lfm2_npu and three of its five addresses differ - do not copy that table here."
+    },
+    "IS_ATTN_RMS_BUFFERS": {
+      "address": 5120,
+      "why": "lfm3_npu_sequence.hpp:44 rms_addr = 5120 (the lfm2 sibling uses 36864 - different artifact). Shares the number with l_qk_address but sits on a different tile, so there is no conflict. Read from the engine that owns this artifact's only slot, layer.xclbin: FLM_DLL/detail/lfm3_npu/lfm3_npu_sequence.hpp:41-45, a block of five static constexpr uint32_t whose own comment says 'RTP addresses of this xclbin'. Written by lfm3_npu_sequence.cpp:104-109 (conv layer), :142-146 (lm_head) and :215-224 (attention). The pristine IRON pinned nothing, so these moved under upstream's allocator; pinned in iron/flowArch_aie.py:167-171 and the build now reproduces all five exactly. NOTE: the sibling LiquidAI/lfm_npu_bin is a near-identical design driven by lfm2_npu and three of its five addresses differ - do not copy that table here."
+    },
+    "IS_ATTN_ROPE_BUFFERS": {
+      "address": 46080,
+      "why": "lfm3_npu_sequence.hpp:45 rope_addr = 46080 (the lfm2 sibling uses 22528 - different artifact). Read from the engine that owns this artifact's only slot, layer.xclbin: FLM_DLL/detail/lfm3_npu/lfm3_npu_sequence.hpp:41-45, a block of five static constexpr uint32_t whose own comment says 'RTP addresses of this xclbin'. Written by lfm3_npu_sequence.cpp:104-109 (conv layer), :142-146 (lm_head) and :215-224 (attention). The pristine IRON pinned nothing, so these moved under upstream's allocator; pinned in iron/flowArch_aie.py:167-171 and the build now reproduces all five exactly. NOTE: the sibling LiquidAI/lfm_npu_bin is a near-identical design driven by lfm2_npu and three of its five addresses differ - do not copy that table here."
+    }
+  },
+  "xclbins-Gemma3_small_gemma_text_prefill_mm_npu_bin": {
+    "K_div_k": {
+      "address": 13312,
+      "why": "FLM_DLL/detail/gemma_text_npu/gemma_text_gemm.cpp:25 writes CT_rtp_address to all 32 cores (rows 2-5, cols 0-7); the constant is the class-private GemmaTextGemm::Impl member at gemma_text_gemm_detail.hpp:20 = 13312. gen_mm_seq is reached only from gemma_text_npu.cpp:381-386 on apps from gemm_app_manager, which registers mm.xclbin at :55. Not the 4096 in detail/gemm/gemm_detail.hpp:26, which is a different shared module this engine does not use."
+    }
+  },
+  "xclbins-Gemma3_small_gemma_text_npu_bin": {
+    "L_attn_qk_core": {
+      "address": 9216,
+      "why": "FLM_DLL/detail/gemma_text_npu/gemma_text_npu_sequence.cpp:321 (sliding-window branch) and :326 (full-context branch) write l_qk_address, declared 9216 at gemma_text_npu_sequence_detail.hpp:45. One core only, row 2 col 0 (CT[0][0], npu tile 0x20). gen_layer_seq is called only on layer_app_manager apps (gemma_text_npu.cpp:277-278, manager registers layer.xclbin at :48). Unpinned upstream put it at 24576."
+    },
+    "L_attn_kv_core": {
+      "address": 34816,
+      "why": "FLM_DLL/detail/gemma_text_npu/gemma_text_npu_sequence.cpp:322 and :327 write l_kv_address, declared 34816 at gemma_text_npu_sequence_detail.hpp:46. One core only, row 3 col 0 (CT[1][0], npu tile 0x30), a DIFFERENT address from L_attn_qk_core on row 2. Unpinned upstream put it at 51200. Do not confuse with l_begin_mha_address 15872 / l_end_mha_address 15904 / window_size_address 15936 in the same constant block: those are written by gen_mha_engine_seq, which is dead in this engine and belongs to attn.xclbin."
+    }
+  },
+  "xclbins-Embedding_Gemma_MM": {
+    "K_div_k": {
+      "address": 61440,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:29 writes CT_rtp_address to rows 2-5 of cols 0-7; the constant is function-local to gen_mm_seq at :22 = 61440. gen_mm_seq is the only generator for mm.xclbin (gemma_embedding.cpp:136-141, slot registered :27-30). The unit already pins this in its own IRON (iron/mm_aie.py:26) and its host agrees (host/seq_gen.hpp:23). The +32 trap does NOT apply: the engine's own number is 61440, the build reproduces 61440, and the engine comment at :18-21 names this pin explicitly. 46208 in that comment is the pre-2026-11 bitstream and must not be used."
+    }
+  },
+  "xclbins-Embedding_Gemma_mv": {
+    "M_div_m_buffer": {
+      "address": 1600,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:345 writes M_div_m_rtp_address to rows 2-5 of every column; the constant is function-local at :331 = 1600, inside gen_mvm_batch_engine_seq, the only generator for mv.xclbin (gemma_embedding.cpp:146-147). The unit's host agrees (host/seq_gen.hpp:63). NOT 18432: that is gen_mv_engine_seq at host/seq_gen.hpp:188, a second generator in the unit's own host that no gemma_embedding slot uses."
+    },
+    "K_div_k_buffer": {
+      "address": 49856,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:346 writes D_div_d_rtp_address to rows 2-5 of every column; the constant is function-local at :332 = 49856, inside gen_mvm_batch_engine_seq, the only generator for mv.xclbin. D/d is this design's K/k - the kernel argument order is M_div_m then K_div_k (iron/mv_aie.py:57, mv_tile.py:35-36). The unit's host agrees (host/seq_gen.hpp:64). NOT 32896: that is the dead gen_mv_engine_seq path at host/seq_gen.hpp:189."
+    }
+  },
+  "xclbins-Embedding_Gemma_gemma_embed_attention_full_mask": {
+    "L_end_attn_core": {
+      "address": 11776,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:112 writes lk_end_mha_address to rows 2-4 of cols 0-7; the constant is function-local at :105 = 11776, inside gen_mha_engine_seq, the only generator for attn_full_mask.xclbin (gemma_embedding.cpp:144, slot registered :27-30). The unit's host agrees (host/seq_gen.hpp:20 and :26). This one really MOVED: the unpinned upstream build put it at 42848, a clean build reading a stale L. The engine does not compile detail/mha/mha.cpp, so the l_end_mha_address values in that shared file (11904 / 12416 / 25088) are other models' numbers and must not be used."
+    }
+  },
+  "xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask": {
+    "L_attn_core": {
+      "address": 14848,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:206 writes L_buffer_address to rows 2-4 of cols 0-7; the constant is function-local at :199 = 14848, inside gen_sliding_mha_engine_seq, the only generator for sliding_attn.xclbin (gemma_embedding.cpp:143). The unit's host agrees (host/seq_gen.hpp:21 and :27). Independent confirmation: L_ty is (8,) int32 = 32 bytes and window_size sits exactly 32 bytes above at 14880, matching the declaration order at iron/attn_aie.py:71-72."
+    },
+    "window_size_attn_core": {
+      "address": 14880,
+      "why": "FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:207 writes window_size_address to rows 2-4 of cols 0-7; the constant is function-local at :200 = 14880, inside gen_sliding_mha_engine_seq, the only generator for sliding_attn.xclbin. The unit's host agrees (host/seq_gen.hpp:22 and :28). NOT the 36992 / 45184 / 61600 values of window_size_address in detail/mha/mha.cpp:93: the gemma_embedding engine does not compile that file (its Makefile SOURCES and CMakeLists glob only *.cpp plus ../dequant, ../gemm, ../lm_head)."
+    }
+  },
+  "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5380) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5444, 5448, 5452) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    }
+  },
+  "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5380) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5444, 5448, 5452) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    }
+  },
+  "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5380) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5444, 5448, 5452) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:21 (K_DIV_K_ADDR = 5376) and :22 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    }
+  },
+  "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5380) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/Embedding_Gemma2/mm_eg2/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:23 (K_DIV_K_ADDR = 5376) and :24 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/Embedding_Gemma2/mm_eg2/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452,
+        5460
+      ],
+      "mode": "base",
+      "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5444, 5448, 5452, 5460) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/Embedding_Gemma2/mm_eg2/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:23 (K_DIV_K_ADDR = 5376) and :24 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/Embedding_Gemma2/mm_eg2/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    }
+  }
+}
