@@ -128,12 +128,24 @@ public:
     static std::vector<std::string> validate_auto_model_config(const model_list& models,
                                                                const program_args_t& args,
                                                                int effective_ctx_length);
-    /// Pre-admission auto-routing hook for POST /v1/chat/completions (only active for exact model "auto").
-    /// Returns true if an optional d3 decision turn was posted asynchronously on turn_workers_.
-    bool prepare_auto_chat_route(json& body, bool& auto_routed, bool& preflighted,
-                                 std::string& routed_rule, std::string& effort_param,
-                                 const std::shared_ptr<CancellationToken>& cancellation_token,
-                                 std::function<void(std::optional<json>, bool)> done);
+    /// Pre-admission auto-routing hook for POST /v1/chat/completions, /v1/messages, and /v1/responses
+    /// (only active for exact model "auto"). Returns true if an optional d3 decision turn was posted
+    /// asynchronously on turn_workers_.
+    struct AutoPrepareState {
+        json& body;
+        const std::string& route_path;
+        bool& auto_routed;
+        bool& preflighted;
+        std::string& routed_rule;
+        std::string& warning_header;
+        std::string& effort_param;
+        bool& wire_stream;
+        bool& show_local_thinking;
+        int& thinking_budget;
+    };
+    bool prepare_auto_request(AutoPrepareState state,
+                              const std::shared_ptr<CancellationToken>& cancellation_token,
+                              std::function<void(std::optional<json>, bool)> done);
     /// POST /v1/route: side-effect-free routing preview (no chat lease, load, or generation).
     void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
@@ -154,13 +166,28 @@ public:
                                       const std::string& preflight_effort_param = "",
                                       const std::string& routed_rule = "",
                                       std::function<void(const std::string&)> set_route_header = nullptr,
-                                      bool batched = false);
+                                      bool batched = false,
+                                      const std::string& warning_header = "",
+                                      std::function<void(const std::string&)> set_warning_header = nullptr);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
-                                   std::shared_ptr<CancellationToken> cancellation_token);
+                                   std::shared_ptr<CancellationToken> cancellation_token,
+                                   bool auto_routed = false,
+                                   const std::string& routed_rule = "",
+                                   std::function<void(const std::string&)> set_route_header = nullptr,
+                                   const std::string& warning_header = "",
+                                   std::function<void(const std::string&)> set_warning_header = nullptr,
+                                   bool wire_stream = false,
+                                   bool show_local_thinking = true,
+                                   int thinking_budget = 0);
     void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
                                 StreamResponseCallback send_streaming_response,
-                                std::shared_ptr<CancellationToken> cancellation_token);
+                                std::shared_ptr<CancellationToken> cancellation_token,
+                                bool auto_routed = false,
+                                const std::string& routed_rule = "",
+                                std::function<void(const std::string&)> set_route_header = nullptr,
+                                const std::string& warning_header = "",
+                                std::function<void(const std::string&)> set_warning_header = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -239,7 +266,8 @@ private:
     void collect_route_snapshot(const std::string& request_backend,
                                 std::vector<flm::route::Candidate>& candidates,
                                 flm::route::DeviceState& device_state,
-                                std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr);
+                                std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr,
+                                std::vector<std::string>* excluded_tags_out = nullptr);
     flm::route::CandidateContextFit evaluate_candidate_context_fit(
         const std::shared_ptr<DiagnosticFrontend>& diag,
         const json& request,
@@ -261,7 +289,8 @@ private:
                              bool continue_final,
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,
-                             std::function<void(AutoRouteOutcome, bool)> on_complete);
+                             std::function<void(AutoRouteOutcome, bool)> on_complete,
+                             bool needs_manual_thinking_budget = false);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_rerank_model_loaded(const std::string& model_tag);

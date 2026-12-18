@@ -301,6 +301,13 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             return false;
         }
 
+        // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (normalized before
+        // --auto-models validation so 'flm serve auto --auto-models ...' works identically).
+        if (parsed_args.command == "serve" && !vm.count("version") && parsed_args.model_tag == "auto") {
+            parsed_args.auto_model = true;
+            parsed_args.model_tag = "model-faker";
+        }
+
         if (parsed_args.auto_model && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --auto-model is only supported with serve\n";
             return false;
@@ -441,7 +448,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         // Handle all options
         if (vm.count("model_tag")) {
-            parsed_args.model_tag = vm["model_tag"].as<std::string>();
+            const auto raw_tag = vm["model_tag"].as<std::string>();
+            if (!(parsed_args.command == "serve" && !vm.count("version") && raw_tag == "auto")) {
+                parsed_args.model_tag = raw_tag;
+            }
         }
 
         // --model-dir names the model, so it replaces the tag instead of adding to it
