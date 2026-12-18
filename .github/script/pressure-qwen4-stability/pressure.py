@@ -37,6 +37,9 @@ BAD = re.compile(r"did not (end|complete)|not completed|failed twice|on the host
                  r"\*ERROR\*|SIGABRT|Aborted \(core|abort\(\)|terminate called|[Ss]egmentation fault|"
                  r"unhandled exception|npu_error")
 BENIGN = re.compile(r"Client connection lost|ChatCompletionChunk|Usage: ")
+# an NPU run that did not complete, which the engine recovered on the NPU (a retry, or new backends): counted, not a
+# failure; the host taking over ("on the host (") still is one
+RECOVERED = re.compile(r"not completed: running it again from a full switch|: making the NPU backends again")
 A = None  # the parsed arguments
 
 
@@ -310,8 +313,13 @@ def main():
         print(f"server memory at the end {mem(pid)}", flush=True)
     finally:
         s.stop()
-    faults = [ln.strip() for ln in s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-              if BAD.search(ln) and not BENIGN.search(ln)]
+    log = s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    recovered = [ln.strip() for ln in log if RECOVERED.search(ln)]
+    faults = [ln.strip() for ln in log if BAD.search(ln) and not BENIGN.search(ln) and not RECOVERED.search(ln)]
+    for ln in recovered[:20]:
+        print(f"  server log (recovered): {ln[:240]}", flush=True)
+    print(f"recovered NPU faults {sum(1 for ln in recovered if 'backends again' in ln)} rebuilds, "
+          f"{sum(1 for ln in recovered if 'full switch' in ln)} retries", flush=True)
     for ln in faults[:20]:
         print(f"  server log: {ln[:240]}", flush=True)
     failed |= bool(faults)
