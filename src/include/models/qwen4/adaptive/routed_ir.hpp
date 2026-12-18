@@ -15,6 +15,13 @@ namespace flm::qwen4::adaptive {
 
 enum class Layout { D1io, Cio };
 
+inline constexpr uint64_t kBlocks = 2048 * 512 / 256;
+inline constexpr uint64_t kEarlyBytes = 256 * kBlocks * (82 + 82 + 98);
+// One retained host slot must also accommodate the larger, late codec class.
+inline constexpr uint64_t kHostSlotBytes = kBlocks * (98 + 98 + 110);
+inline constexpr int kLateSlots = ((1ULL << 30) - kEarlyBytes) / kHostSlotBytes;
+static_assert(kLateSlots >= 256);
+
 /// Contiguous GGUF data in shard zero. Offsets already include the data base.
 /// The directory reader, not this region, is responsible for package identity.
 struct Weight {
@@ -51,22 +58,18 @@ public:
         // The two codec classes have different plane strides. Reserve enough
         // early slots even for a prompt that touches all 256 experts, then
         // fit complete late slots in the remainder of the fixed 1 GiB bank.
-        constexpr uint64_t blocks = 2048 * 512 / 256;
-        constexpr uint64_t early_bytes = 256 * blocks * (82 + 82 + 98);
-        constexpr int late_slots = ((1ULL << 30) - early_bytes) / (blocks * (98 + 98 + 110));
-        static_assert(late_slots >= 256);
         const bool resident = layout == Layout::Cio && layer >= 36;
         const bool early = layer < 8;
-        slots_ = resident || early ? 256 : late_slots;
+        slots_ = resident || early ? 256 : kLateSlots;
         std::array<uint64_t, 3> planes{};
-        uint64_t next = early ? 0 : early_bytes;
+        uint64_t next = early ? 0 : kEarlyBytes;
         for (size_t p = 0; p < weights_.size(); ++p) {
             const auto& w = weights_[p];
             const char* role = p == 0 ? "gate" : p == 1 ? "up" : "down";
             const auto name = "blk." + std::to_string(layer) + ".ffn_" + role + "_exps.weight";
             // GGUF type codes, not HIP's private kernel format numbers.
             const int type = early ? (p == 2 ? 18 : 22) : (p == 2 ? 21 : 18);
-            const auto bytes = blocks * (type == 22 ? 82 : type == 18 ? 98 : 110);
+            const auto bytes = kBlocks * (type == 22 ? 82 : type == 18 ? 98 : 110);
             const auto shape = p == 2
                 ? std::array<uint64_t, 3>{512, 2048, 256} : std::array<uint64_t, 3>{2048, 512, 256};
             // This revision's 120 active routed tensors form one contiguous
@@ -85,7 +88,7 @@ public:
 
         std::array<int32_t, 256> assigned;
         assigned.fill(-1);
-        std::bitset<late_slots> occupied;
+        std::bitset<kLateSlots> occupied;
         ids_.reserve(routes.size());
         coefficients_.reserve(routes.size());
         while (!routes.empty()) {
