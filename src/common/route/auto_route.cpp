@@ -873,6 +873,12 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 }
             }
             if (!thinking_capable.empty()) {
+                for (size_t i = 0; i < eligible.size(); ++i) {
+                    if (!eligible[i].thinking) {
+                        evaluations[eligible_eval_indices[i]].eligible = false;
+                        evaluations[eligible_eval_indices[i]].rejected_reason = "missing:thinking";
+                    }
+                }
                 eligible = std::move(thinking_capable);
                 eligible_eval_indices = std::move(thinking_indices);
             }

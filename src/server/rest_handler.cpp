@@ -1900,11 +1900,23 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
             if (!rec) continue;
             const bool live = static_cast<bool>(rec->engine);
             const long long engine_max = live ? static_cast<long long>(rec->engine->get_max_length()) : 0;
+            bool has_live_traits = false;
+            bool live_continue_final = true;
+            bool live_logprobs = true;
+            bool live_manual_budget = false;
+            if (live) {
+                try {
+                    live_continue_final = !rec->engine->single_turn && rec->engine->supports_continue_final_message();
+                    live_logprobs = rec->engine->supports_logprobs();
+                    live_manual_budget = rec->engine->supports_manual_thinking_budget();
+                    has_live_traits = true;
+                } catch (const std::exception&) {
+                    has_live_traits = false;
+                }
+            }
             residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
-                                 i == last_chat, engine_max, live,
-                                 live ? (!rec->engine->single_turn && rec->engine->supports_continue_final_message()) : true,
-                                 live ? rec->engine->supports_logprobs() : true,
-                                 live ? rec->engine->supports_manual_thinking_budget() : false,
+                                 i == last_chat, engine_max, has_live_traits,
+                                 live_continue_final, live_logprobs, live_manual_budget,
                                  rec->diagnostic});
         }
     }

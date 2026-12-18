@@ -1407,6 +1407,10 @@ void test_wp75_novice_auto_routing() {
         CHECK(r_degrade_think.warnings.size() == 1 &&
               r_degrade_think.warnings[0].find("thinking_budget_ignored:") == 0 &&
               r_degrade_think.warnings[0].find("standard reasoning") != std::string::npos);
+        CHECK(r_degrade_think.evaluations.size() == 2 &&
+              !r_degrade_think.evaluations[0].eligible &&
+              r_degrade_think.evaluations[0].rejected_reason == "missing:thinking" &&
+              r_degrade_think.evaluations[1].eligible);
 
         const auto r_degrade_plain = select_route(sig, std::nullopt, {llama_no_think}, dev, settings);
         CHECK(r_degrade_plain.ok && r_degrade_plain.model == "llama3.2:3b" && r_degrade_plain.thinking_budget_degraded);
