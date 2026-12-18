@@ -153,7 +153,9 @@ class Run:
                 "max_tokens": A.max_tokens, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}
         t0 = last = time.time()
         n = 0
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=A.stall)
+        # a request the server queued behind another (one generation at a time) waits up to --queue-wait for its first
+        # chunk; from there on --stall applies (a stuck NPU stalls the request in flight, which the other worker sees)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=A.queue_wait)
         try:
             conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
             resp = conn.getresponse()
@@ -161,12 +163,17 @@ class Run:
                 self.fail(f"{who} seed {seed}: HTTP {resp.status} {resp.read()[:200]!r}")
                 return
             finish = None
+            # the response's socket (the connection gives it up when the response closes it)
+            sk = conn.sock or getattr(getattr(resp.fp, "raw", None), "_sock", None)
             for line in resp:
                 if self.stop.is_set():
                     return
                 line = line.strip()
                 if not line.startswith(b"data:"):
                     continue
+                if sk is not None:
+                    sk.settimeout(A.stall)
+                    sk = None
                 d = line[5:].strip()
                 if d == b"[DONE]":
                     break
@@ -221,6 +228,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=12000)
     ap.add_argument("--ctx-len", type=int, default=92303)
     ap.add_argument("--stall", type=float, default=120, help="seconds without a streamed chunk = a stuck NPU")
+    ap.add_argument("--queue-wait", type=float, default=1800, help="seconds a queued request may wait for its first chunk")
     ap.add_argument("--min-ram-gb", type=float, default=60)
     ap.add_argument("--serve-args", default="")
     ap.add_argument("--out", default="longgen-out")

@@ -29,9 +29,6 @@ concurrency:
 jobs:
   pressure-lin:
     name: Pressure Linux (${{ matrix.slot }})
-    # the Linux jobs of ffe6a35a2's run (50313253571) go on; this push reruns Windows (a client hang-up line was
-    # taken for a fault there)
-    if: false
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 330
     permissions:
@@ -54,7 +51,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 .github/script/pressure-qwen4-stability/guard.py --job-name 'Pressure Linux (${{ matrix.slot }})' \
-            --prefix 'Pressure Linux' --kinds 'krck02=xsjnuckrck02,krck03=xsjnuckrck03,strix=xconucstr[0-9]'
+            --prefix 'Pressure Linux' --kinds 'krck02=xsjnuckrck02,krck03=xsjnuckrck03,halo=xconucstrhalo,strix=xconucstr[0-9]'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.guard.outputs.run == '1'
         with:
