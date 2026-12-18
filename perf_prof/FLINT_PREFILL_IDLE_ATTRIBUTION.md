@@ -117,14 +117,43 @@ stage reads) + keeping the stream fed across the sync (candidates #3/#4). If tha
 G, because grouping may finally pay off once the sync stops serializing. Sweep logs:
 `perf_prof/flint_baseline/ctx_sweep/`.
 
-### Candidate queue (next commits)
+### #2 — router / shared-expert overlap  ❌ REJECTED (regression, discarded)
 
-- **#2 router / shared-expert overlap** — issue the device-side work that does not
-  depend on the router result before the 100%-idle host router+gather runs.
-- **#3 cross-layer projection ping-pong** — double-buffer k/v/q/o scratch so layer
-  N+1's copy/prep overlaps layer N's attention drain (attacks the ~59% projection idle).
-- **#4 redundant / ranged `sync_from_device`** — only sync the rows actually consumed
-  by the next host stage (gather/weighted-sum), not the full tensor.
+Hypothesis: the shared expert (every token, weight 1, routing-independent) can run on the
+device while the 100%-idle host router runs, hiding the ~205 ms/forward router. Implemented
+as a `_moe_shared` pass (both halves as one overlay group, `route()` injected between the
+up_gate launch and its wait) + `_moe_batched` routed-only; the shared sequence/ELF build was
+put on a writer thread so it overlaps (not on the critical path). Bit-identical
+(`FLINT_DUMP_LOGITS_HASH` matched), 0 wedges. **But it regressed:**
 
-Each candidate: implement → rebuild engine → `FLINT_DUMP_LOGITS_HASH` must match
-baseline → 20-iter `[hrxphase]` + wedge scan → record delta here and in `task.md`.
+| metric (20 iters)   | OFF (shipped G=1) | ON (overlap) |
+|---------------------|-------------------|--------------|
+| TTFT 1k             | 2.539 s           | 2.730 s (**+7.5%**) |
+| TTFT 2k             | 3.349 s           | 3.499 s (**+4.5%**) |
+| prefill npu_busy    | 56619 ms          | 58312 ms (+3.0%)    |
+
+Why: hiding the router requires giving the shared expert its **own dispatch pair**, and its
+now-unfused down-run / gather / scatter cost more than the ~205 ms router it hides. This is the
+**same lesson as #1**: on a single in-order stream, *adding a dispatch to create overlap loses*,
+because per-dispatch cost (device padding + sequence/ELF build + sync serialization) dominates
+any host work the overlap reclaims. Discarded (not shipped, not kept as dead code). Logs:
+`perf_prof/flint_baseline/shared_overlap/`.
+
+### Generalized lesson (from #1 reject-more + #2)
+
+Both negative results converge: **you cannot win by adding overlap that needs an extra
+dispatch.** The productive levers are the opposite — reduce dispatch count / per-dispatch cost,
+or remove the thing that *prevents* the existing overlap from working:
+
+- **#3 (next) — attack the per-dispatch tax directly.** Characterize the sequence+ELF rebuild
+  per expert run (is it rebuilt when expert shapes repeat across the 28 MoE layers? the
+  `dq_runs` cache keys on `{L_pad,Din,Dout,op,glu,w}`), and the `sync_to/from_device` cost.
+  Then: (a) cache/reuse sequences across layers to cut ELF build, and/or (b) **ranged / async
+  `sync_from_device`** so the gather/scatter the grouping already issues actually overlaps the
+  device — likely **source-HRX** work. If the sync stops serializing, re-sweep `FLINT_BATCH_GROUPS`
+  and re-test the #2 shared/router overlap: both may then pay.
+- **#4 — the ~34%-idle expert matmul** (biggest absolute idle, ~470 ms/forward) without adding
+  dispatches.
+
+Each candidate: implement → rebuild engine → `FLINT_DUMP_LOGITS_HASH` must match baseline →
+20-iter `[hrxphase]` + wedge scan → record delta here and in `task.md`.
