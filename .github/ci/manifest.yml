@@ -485,9 +485,10 @@ switches:
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
   # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
-  # 21 were queue-tested and re-ran every NPU test job (about 9% of the
-  # Windows NPU runners' time), and the provenance step agreed with an
-  # independent check on all 50.
+  # 21 were queue-tested and re-ran every NPU test job, and the provenance
+  # step agreed with an independent check on all 50 (MERGE_QUEUE.md has the
+  # numbers). Rollback: gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM
+  # --body true.
   CI_PUSH_RETEST:
     values: ["false", "true"]
     default: "false"

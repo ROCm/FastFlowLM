@@ -119,7 +119,9 @@ class KnownFailures:
     panel beside api also asr, embedding, rerank and decision: run.py
     chat_part) as a job of its own, labelled <label>-chat
     (build-and-test.yml): an entry for that part's failures names
-    <label>-chat, or <label>* for both parts. A FAIL that matches an entry whose
+    <label>-chat, or <label>* for both parts. An entry for asr, embedding,
+    rerank or decision names <label>* (or "*"): which part runs them, and
+    so their label, depends on the run. A FAIL that matches an entry whose
     expires is today or later becomes a WARN that names the entry, so the
     run (the nightly above all) stays green and a new failure stands out. An
     expired entry is ignored: its failure fails the run again, and ci-alert
