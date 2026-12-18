@@ -737,6 +737,9 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         // the last row's logits, as a prefill returns them; a prompt starts a reply (spec_taps)
         s.lm->logits(commit - 1, V, s.logits.data());
         for (int i = 0; i < V; i++) this->logits_valid[i] = (bf16)s.logits[i];
+        // logits_valid is the host side of the decode lm_head's output: lines left dirty here are written back over
+        // the next forward()'s logits when it syncs them (that token then repeats or skips one, ~1% of resumes)
+        this->logits.sync_range_to_device_exact(0, (size_t)V * sizeof(bf16));
         s.logit_rows = 0;
         s.sc.forced++;
         s.sc.forced_rows += commit;
