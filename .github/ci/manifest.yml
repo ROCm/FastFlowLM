@@ -107,6 +107,9 @@ rules:
   # The manifest selector in shadow: its answer is read by no job yet.
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
+  # The carried verdict in shadow: the changes job runs main's copy, never
+  # the pull request's, and no job reads its answer.
+  - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
@@ -482,6 +485,18 @@ switches:
     activated: "2026-12-15"
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
+    owner: zaneni6
+  # The carried verdict's shadow run in Build and Test's changes job
+  # (carry_verdict.py: would a pull request's run carry an earlier run's
+  # verdict). "off" skips it; the "on" mode, which skips what a carried run
+  # need not test again, is a later change, made on the shadow data.
+  CI_CARRY_VERDICT:
+    values: ["off", shadow]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
     owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]

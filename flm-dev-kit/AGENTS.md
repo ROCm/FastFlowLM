@@ -206,15 +206,25 @@ as a *swap commit*.
    branches of this repository only, does nothing while any maintainer's latest review requests
    changes, checks the approval again before it pushes and before it merges, and merges only a head
    that main's `devkit_swap.py verify` accepts as a swap commit, after a `pull_request` run of it
-   passed: a push after the swap stops the merge (merge by hand then), and so does a change under
+   passed: a push after the swap stops the merge, even when its run carries the swap's verdict
+   (step 5; merge by hand then), and so does a change under
    `.github/workflows/` (the App may not merge one). It comments on
    the pull request when it swapped, merged, why `fetch` refused, or that the pull request must be
    split (below).
 5. Pushes after the swap (a review fix, a merge of main): when they change no dev-kit engine or
    kernel source or build input (`changes.py` `after_swap` decides from the files changed since the
    newest swap commit), nothing is rebuilt or staged; the product test jobs test the committed
-   binaries and `devkit_swap.py check` re-verifies the swap commit. When they do change dev-kit
-   source, the run builds and stages again and asks for a new swap: run `fetch` again on that run.
+   binaries and `devkit_swap.py check` re-verifies the swap commit. When nothing changed since the
+   swap commit needs a test at all, the head carries its verdict (`devkit_swap.py verify --carry`)
+   and Build and Test builds and tests nothing again, as for the swap commit itself: every file
+   changed since is what git's merge of main writes (main's content, or a clean merge with no hand
+   edit), documentation, a CI unit test or another file no Build and Test job uses, and the merge
+   drops none of main's changes (as a conflict resolved with `git checkout --ours`,
+   `git merge -s ours` or a revert of the merge would); the swap commit still verifies as it would
+   as the head (against the current main, and with no change to the swap CI up to it: its run
+   tested with that change, so setting it back later does not help); and the pull request changes
+   neither the swap CI (below) nor `changes.py`. When they do change dev-kit source, the run builds
+   and stages again and asks for a new swap: run `fetch` again on that run.
    So make the swap after the last dev-kit source change.
 
 A swap pull request must not change the CI that stages the files, writes and checks the manifests
@@ -224,7 +234,9 @@ or builds the packages they are tested in (`devkit_stage.py`, `devkit_overlay.py
 and the NPU test harness that decides whether they pass: `../.github/script/npu_test/`, the
 `npu-test` and `install-package` actions; `devkit_swap.py SWAP_CI_PATHS`): `verify` then refuses
 the swap, the *Dev-kit swap pending* step says so, and the pull request has to be split (the CI change first). `changes.py` is not on that list: a
-new model can still need a line there (a `SUBSYSTEMS` row, an `XCLBIN_NO_BITSTREAM` exclusion). `verify` and `check` run from the pull request's own merge
+new model can still need a line there (a `SUBSYSTEMS` row, an `XCLBIN_NO_BITSTREAM` exclusion), but
+a pull request that changes it carries no swap's verdict to a later push (step 5). `verify` and
+`check` run from the pull request's own merge
 commit, so they keep the flow honest but are no enforcement boundary: reviewers must read any
 `.github/` change in a pull request that touches `../src/lib/` or `../src/xclbins/`, and the real
 guarantee is that review plus branch protection.

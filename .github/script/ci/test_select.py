@@ -188,6 +188,7 @@ class Coverage(unittest.TestCase):
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
+            ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
@@ -715,6 +716,31 @@ class Rules(unittest.TestCase):
                     ci_select.decide = real
                 self.assertEqual(calls, [since])
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+
+    def test_a_carried_swap_agrees(self):
+        # devkit_swap.py verify --carry: both skip everything for a head that
+        # carries a swap's verdict, and name the swap commit, summary included.
+        s = Shared.load()
+        files = ["src/server/server.cpp", "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp", "docs/a.md"]
+        swap = "c0ffee1234" + "0" * 30
+        inp = ci_select.Inputs(files, None, s.catalog, s.engines, s.libs, REPO, True, pull_request=True,
+                               swap_carried=swap)
+        legacy = ci_select.finish(changes.decide(files, None, s.catalog, s.engines, s.libs), inp, changes.decide)
+        ours = ci_select.finish(ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs), inp,
+                                lambda f, g, c, e, l, r: ci_select.decide(f, s.manifest, g, c, e, l, r))
+        self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+        self.assertEqual((ours["swap_verified"], ours["swap_carried"], ours["run_tests"]), ("true", swap, "false"))
+        self.assertIn("carried from swap c0ffee1234", ours["summary"])
+        args = SimpleNamespace(base="", head="HEAD", files=files, repo=REPO, swap_verified="true",
+                               swap_carried=swap, event="pull_request")
+        self.assertEqual(ci_select.gather(args).swap_carried, swap)
+        # The changes job's shadow step.
+        res = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", *files, "--swap-verified", "true",
+                              "--swap-carried", swap, "--event", "pull_request", "--compare"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(f"swap_carried={swap}", res.stdout.splitlines())
+        self.assertIn("compare: 0 output(s) differ from changes.py", res.stdout)
 
     def test_the_selector_alone_runs_the_unit_tests_only(self):
         for f in (".github/ci/manifest.yml", ".github/script/ci/ci_select.py",

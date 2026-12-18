@@ -49,7 +49,9 @@ name: Dev-kit auto-swap
 #           pushes, and without summary as a required check (main's
 #           ruleset) it would merge before Build and Test ran on the swap.
 #           A push after the swap leaves a head that is no swap commit, so
-#           nothing merges it; merge by hand as usual
+#           nothing merges it, even when Build and Test carries the swap's
+#           verdict to it (devkit_swap.py verify --carry) and tests nothing
+#           again; merge by hand as usual
 #   report  one sticky comment by the App on the pull request: swapped, why
 #           fetch refused, merged or queued, or why that failed. Whether the
 #           queue then merges is ci-alert.yml's to say: it comments on a
@@ -313,9 +315,11 @@ jobs:
           persist-credentials: false
 
       # devkit_swap.py verify as Build and Test's changes job runs it, from
-      # main: the head is a swap commit of exactly the bytes its run tested,
-      # carrying all of them, the run passed as fetch requires, the pull
-      # request changes no swap CI, and main gained no dev-kit change since.
+      # main, but without --carry: the head itself is a swap commit of
+      # exactly the bytes its run tested, carrying all of them (a later head
+      # that only carries a swap's verdict is never merged here), the run
+      # passed as fetch requires, the pull request changes no swap CI, and
+      # main gained no dev-kit change since.
       # The App's token cannot merge a change to .github/workflows (it has no
       # workflows permission, on purpose): such a pull request is merged by
       # hand.

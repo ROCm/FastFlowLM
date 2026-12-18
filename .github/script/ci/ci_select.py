@@ -3,7 +3,8 @@
 # Portions of this file consist of AI-generated content.
 """Decides what CI must test from .github/ci/manifest.yml and the diff.
 
-    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--event <name>] [--github-output]
+    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--swap-carried <sha>] [--event <name>]
+                 [--github-output]
     ci_select.py --files src/server/server.cpp docs/index.md
     ci_select.py --base <sha> --head <sha> --compare --report "$GITHUB_STEP_SUMMARY"
 
@@ -902,6 +903,8 @@ class Inputs:
     pull_request: bool = False
     merge_group: bool = False
     push: bool = False
+    # changes.py --swap-carried: the swap commit whose verdict the head carries.
+    swap_carried: str = ""
 
 
 def gather(args) -> Inputs:
@@ -927,7 +930,8 @@ def gather(args) -> Inputs:
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
                   args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
-                  getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push")
+                  getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push",
+                  getattr(args, "swap_carried", "") or "")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
@@ -936,7 +940,7 @@ def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     decision.merge_group = inp.merge_group
     decision.push = inp.push
     if inp.swap_verified:
-        decision.skip_for_swap()
+        decision.skip_for_swap(inp.swap_carried)
     elif inp.git and decision.devkit_stage():
         changes.after_swap(decision, inp.git, inp.head_catalog, inp.engines, inp.repo, decide_fn=decide_fn)
     return decision.outputs()
@@ -1002,6 +1006,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"))
+    parser.add_argument("--swap-carried", default="",
+                        help="With --swap-verified true: the swap commit whose verdict the head carries.")
     parser.add_argument("--event", default="",
                         help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--compare", action="store_true",
@@ -1009,6 +1015,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--report", type=Path, default=None,
                         help="Append the shadow report (markdown) to this file.")
     args = parser.parse_args(argv)
+    if args.swap_carried and not changes.SHA.match(args.swap_carried):
+        parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
 
     manifest = Manifest.load(args.manifest or args.repo / MANIFEST)
     inp = gather(args)

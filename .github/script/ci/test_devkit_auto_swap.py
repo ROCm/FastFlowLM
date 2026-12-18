@@ -396,6 +396,9 @@ class Merge(unittest.TestCase):
         self.assertEqual(plan(api)["action"], "none")
 
     def test_push_after_the_swap_is_not_merged(self):
+        # Its run may pass without testing anything, when it carries the
+        # swap's verdict (Build and Test's devkit_swap.py verify --carry):
+        # still no merge, a human merges it.
         api = FakeApi()
         swap_commit(api)
         later = "e" * 40
@@ -642,6 +645,14 @@ class Workflow(unittest.TestCase):
             " || (github.event.workflow_run.path == '.github/workflows/devkit-swap-review.yml'"
             " && contains(fromJSON('[\"pull_request_review\", \"pull_request\"]'), github.event.workflow_run.event)))"))
         self.assertNotIn("CI_MQ_LIVE", self.text)
+
+    def test_the_merge_job_verifies_the_head_itself(self):
+        """Without --carry: a head that only carries a swap's verdict is no
+        swap commit to verify, so it is never merged here."""
+        step = self.text.split("- name: Verify the swap\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn("trusted/.github/script/ci/devkit_swap.py verify", step)
+        self.assertNotIn("--carry", step)
+        self.assertIn("grep -qx 'swap-verified=true'", step)
 
     def test_both_paths_keep_the_head_check(self):
         step = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]

@@ -45,7 +45,9 @@ NPU tests on those packages; while the branch lacks those files, the required ch
 --run <id>` on a clean checkout of the tested commit, then push the swap commit it makes; CI
 checks its hashes against that run and skips the NPU tests for it. Make the swap after your last
 dev-kit source change: a later push that changes no dev-kit source (a review fix, a merge of main)
-tests the committed files, but one that does needs a new run and a new fetch. Steps, conditions
+tests the committed files, one that only merges main with no hand edit or changes docs or CI unit
+tests tests nothing again (the swap's verdict carries over), but one that changes dev-kit source
+needs a new run and a new fetch. Steps, conditions
 and the full refresh: "Prebuilt binaries" in [flm-dev-kit/AGENTS.md](flm-dev-kit/AGENTS.md).
 
 **Adding a model?** Add its dev-kit source (engine under `flm-dev-kit/FLM_DLL/detail/`,

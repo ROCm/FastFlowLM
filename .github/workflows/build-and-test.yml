@@ -110,7 +110,13 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # pushes it. The changes job verifies a swap commit at the head
 # (devkit_swap.py verify: its parent is the tested commit, it holds only the
 # manifests' files, byte for byte, and that run passed); a verified one
-# builds and tests nothing again and runs devkit-static only. A new model
+# builds and tests nothing again and runs devkit-static only. So does a
+# later head that carries the newest swap commit's verdict (verify --carry,
+# swap-carried): that swap commit still verifies as it would as the head,
+# the head is that commit or git's clean merge of main into it but for
+# files no job here uses (docs, the CI unit tests), and the pull request
+# changes neither the swap CI nor changes.py. The auto-swap merges only a
+# head that is the swap commit itself. A new model
 # gets through the same way: its engine and kernels are staged before they
 # exist in src/ (devkit_check.py reports them as pending on a pull request,
 # an error anywhere else). devkit_swap.py check fails, on every pull
@@ -158,6 +164,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # CI_REUSE_MAIN_PACKAGES: "on" reuses). Without one it builds its own. A
 # push to main or a nightly keeps its Linux portable tarballs 14 days for
 # that.
+#
+# Carried verdict, in shadow: the changes job says whether a pull request's
+# run could carry the verdict of an earlier run of it that tested the same
+# content, but for files no job here uses and main's own changes (changes'
+# "Carried verdict (shadow)", which documents the rule and its switch,
+# CI_CARRY_VERDICT). It only reports: every run builds and tests as before.
 #
 # Merge queue: once the main ruleset requires a merge queue, each queue entry
 # gets a merge_group run on its gh-readonly-queue/main/pr-<n>-<sha> ref, the
@@ -345,7 +357,8 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
-    # the Build and Test run a swap commit names (release.yml grants it).
+    # the Build and Test run a swap commit names, and carry_verdict.py the
+    # pull request's earlier runs (release.yml grants it).
     permissions:
       contents: read
       actions: read
@@ -409,8 +422,12 @@ jobs:
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
       # Which models it benches (JSON list; changes.py devkit_bench_models).
       devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}
-      # "true": the head is a verified dev-kit swap commit; nothing builds.
+      # "true": the head is a verified dev-kit swap commit, or carries the
+      # verdict of one; nothing builds.
       swap-verified: ${{ steps.detect.outputs.swap-verified }}
+      # The swap commit whose verdict the head carries (devkit_swap.py verify
+      # --carry); empty when the head is the swap commit or nothing carries.
+      swap-carried: ${{ steps.detect.outputs.swap-carried }}
       # "true" on a dev-kit full refresh dispatch (see the top).
       devkit-full-refresh: ${{ steps.refresh.outputs.full-refresh }}
       # The main commit the dev-kit binaries were built on, for the staging
@@ -441,6 +458,11 @@ jobs:
       # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
       mq-run: ${{ steps.provenance.outputs.run }}
+      # The carried verdict in shadow (see "Carried verdict (shadow)"):
+      # carry, no-carry, n/a or error, and the earlier run whose verdict
+      # would carry. No job reads them.
+      carry-verdict: ${{ steps.carry.outputs.verdict }}
+      carry-run: ${{ steps.carry.outputs.run }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -512,9 +534,14 @@ jobs:
 
       # A swap commit (devkit_swap.py fetch) at the head of a pull request:
       # its parent's Build and Test run built and NPU-tested exactly these
-      # binaries, so verified, nothing is built or tested again. Prints why
-      # not otherwise; never fails the job (a crash leaves the output empty,
-      # which is not verified).
+      # binaries, so verified, nothing is built or tested again. --carry: a
+      # later head carries the newest swap commit's verdict (swap-carried)
+      # when that commit still verifies as it would as the head (against the
+      # base) and the head is that commit or git's clean merge of main into
+      # it but for files no job here uses (docs, CI unit tests), so a merge
+      # of main or a docs fix does not rebuild and re-test everything. Prints
+      # why not otherwise; never fails the job (a crash leaves the output
+      # empty, which is not verified).
       - name: Verify a dev-kit swap commit
         id: swap
         if: github.event_name == 'pull_request'
@@ -528,7 +555,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: >-
           python3 .github/script/ci/devkit_swap.py verify --head "${HEAD_SHA}" --base "${BASE_SHA}"
-          --pr "${PR_NUMBER}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" --github-output
+          --pr "${PR_NUMBER}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" --carry --github-output
 
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
@@ -539,6 +566,7 @@ jobs:
         with:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
+          swap-carried: ${{ steps.swap.outputs.swap-carried }}
 
       # The manifest selector in shadow (.github/ci/manifest.yml, read by
       # ci_select.py): the same outputs from the manifest's path rules, for
@@ -555,10 +583,67 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
+          SWAP_CARRIED: ${{ steps.swap.outputs.swap-carried }}
           EVENT: ${{ github.event_name }}
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
-          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}"
+          --compare --report "${GITHUB_STEP_SUMMARY}" || true
+
+      # The carried verdict in shadow (.github/script/ci/carry_verdict.py,
+      # whose docstring has the rules): whether this pull request's run
+      # could carry the verdict of an earlier run of it that tested the same
+      # content. The anchor is the newest earlier pull_request run of the
+      # pull request (a branch of this repository, its head a commit of the
+      # pull request, at most 7 days old) whose summary passed and whose NPU
+      # test jobs ran (a draft's did not); there is none when a newer such
+      # run's summary failed, as no verdict is carried past a failure (a
+      # cancelled run is passed over). The delta is every file this run's
+      # merge commit holds otherwise than the anchor's did, but for main's
+      # changes alone (as git's merge of main writes them); it would
+      # carry when every file of it is one no job here uses (documentation,
+      # the CI unit tests), and never one that changes a verdict
+      # (known_failures.json, merge_reports.py). It only reports: a line in
+      # this log, the step summary and the outputs carry-verdict and
+      # carry-run, which no job reads; every job runs as it would anyway.
+      # Another event and a fork's pull request are n/a. It runs main's
+      # copy of the CI scripts (git archive origin/main), so a pull request
+      # that changes them does not judge itself; it reads this repository's
+      # runs (actions: read) and never fails the job.
+      #
+      # CI_CARRY_VERDICT (repository variable) is the switch: unset or
+      # "shadow" reports, "off" skips this step. Values off|shadow, default
+      # shadow, legacy off. It merges in shadow and is observed until
+      # 2026-12-31; by 2027-01-14 the step and the variable are deleted,
+      # unless a reviewed pull request gives them new dates. The "on" mode,
+      # in which a run that would carry skips the builds and tests it need
+      # not run again, is a later change, made on the shadow data.
+      - name: Carried verdict (shadow)
+        id: carry
+        if: vars.CI_CARRY_VERDICT != 'off'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ vars.CI_CARRY_VERDICT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          judge="${RUNNER_TEMP}/carry-verdict"
+          mkdir -p "${judge}"
+          if ! git archive origin/main .github/script/ci | tar -x -C "${judge}" \
+              || [ ! -f "${judge}/.github/script/ci/carry_verdict.py" ]; then
+            echo "carried verdict: main has no .github/script/ci/carry_verdict.py to judge with: nothing reported"
+            exit 0
+          fi
+          python3 -I "${judge}/.github/script/ci/carry_verdict.py" --event "${EVENT}" --mode "${MODE}" \
+            --repo-root "${GITHUB_WORKSPACE}" --repository "${GITHUB_REPOSITORY}" --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}" --merge "${GITHUB_SHA}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" \
+            --run-id "${GITHUB_RUN_ID}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --summary "${GITHUB_STEP_SUMMARY}" --github-output
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -3344,8 +3429,9 @@ jobs:
       # API) only warns; skipped, they pass (nothing to bench, or a build or
       # the gate held them, which the checks above already report). The
       # dev-kit full refresh is checked the same way. A verified swap commit
-      # (swap-verified) requests no build or staging, so only changes and
-      # devkit-static count for it. A merge queue entry is checked the same
+      # (swap-verified), or a head carrying its verdict (swap-carried),
+      # requests no build or staging, so only changes and devkit-static
+      # count for it. A merge queue entry is checked the same
       # way: it builds and stages no dev-kit file, so changes and
       # devkit-static (whose catalog rules allow no pending binary there)
       # are what count. Other runs only show the dev-kit jobs' own results:
@@ -3357,6 +3443,7 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}
+          SWAP_CARRIED: ${{ needs.changes.outputs.swap-carried }}
           BINARIES: ${{ needs.changes.outputs.binaries-check }}
           DEVKIT_STATIC: ${{ needs.devkit-static.result }}
           PENDING: ${{ needs.devkit-static.outputs.pending }}
@@ -3381,7 +3468,7 @@ jobs:
             test-win-hrx=${{ needs.test-win-hrx.result }}
         run: |
           echo "changes: ${CHANGES}; devkit-static: ${DEVKIT_STATIC}; devkit-engines: ${DEVKIT_ENGINES}; devkit-xclbins: ${DEVKIT_XCLBINS}; devkit-engines-check: ${DEVKIT_ENGINES_CHECK}; devkit-xclbins-check: ${DEVKIT_XCLBINS_CHECK}; devkit-stage: ${DEVKIT_STAGE} (requested: ${STAGE_REQUESTED}, staged: ${STAGED:-false}); devkit-bench: ${DEVKIT_BENCH} (hard gate: ${DEVKIT_BENCH_GATE:-not reported})"
-          echo "${STAGED_TESTS}; verified swap: ${SWAP_VERIFIED:-false}; pending binaries: ${PENDING:-none}; binaries check: ${BINARIES:-not run}"
+          echo "${STAGED_TESTS}; verified swap: ${SWAP_VERIFIED:-false}${SWAP_CARRIED:+ (carried from swap ${SWAP_CARRIED})}; pending binaries: ${PENDING:-none}; binaries check: ${BINARIES:-not run}"
           rc=0
           case "${CHANGES}" in success) ;; *) echo "::error::changes did not succeed, so the dev-kit and build jobs were skipped"; rc=1 ;; esac
           if [ "${BINARIES}" = failure ]; then

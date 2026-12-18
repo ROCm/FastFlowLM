@@ -124,6 +124,29 @@ class SwapVerified(unittest.TestCase):
         self.assertEqual(d.outputs()["source"], "false")
         self.assertTrue(d.devkit_catalog)
 
+    def test_carried_from_a_swap(self):
+        # devkit_swap.py verify --carry: the head is no swap commit, but
+        # carries the verdict of one. Everything is skipped as for the swap
+        # commit itself, and the reasons and summary name it.
+        swap = "a1b2c3d4e5" + "f" * 30
+        out = cli("--files", *self.FILES, "--swap-verified", "true", "--swap-carried", swap)
+        verified = cli("--files", *self.FILES, "--swap-verified", "true")
+        self.assertEqual({k: v for k, v in out.items() if k not in ("swap_carried", "summary")},
+                         {k: v for k, v in verified.items() if k not in ("swap_carried", "summary")})
+        self.assertEqual((out["swap_verified"], out["swap_carried"], verified["swap_carried"]), ("true", swap, ""))
+        self.assertIn("carried from swap a1b2c3d4e5", out["summary"])
+        d = changes.decide(list(self.FILES))
+        d.skip_for_swap(swap)
+        self.assertTrue(any("carried from swap a1b2c3d4e5" in r for r in d.reasons), d.reasons)
+
+    def test_carried_needs_verified(self):
+        # Without --swap-verified true the name changes nothing; a value
+        # that is no commit id is refused (it goes to $GITHUB_OUTPUT).
+        plain = cli("--files", *self.FILES)
+        self.assertEqual(cli("--files", *self.FILES, "--swap-carried", "a" * 40), plain)
+        with self.assertRaises(subprocess.CalledProcessError):
+            cli("--files", *self.FILES, "--swap-verified", "true", "--swap-carried", "abc\nrun_tests=false")
+
 
 class SourceBuild(unittest.TestCase):
     """The models-from-source and model-extension jobs run only for what they
@@ -273,6 +296,7 @@ class Cli(unittest.TestCase):
                   ".github/script/ci/test_changes.py", ".github/script/ci/test_devkit_check.py",
                   ".github/script/ci/check_internal_refs.py", ".github/script/ci/oga_hipep_tests.ps1",
                   ".github/script/ci/merge_reports.py", ".github/ci/budgets.yml",
+                  ".github/script/ci/carry_verdict.py",
                   ".github/script/npu_test/tools/make_vision_assets.py",
                   ".github/script/npu_test/tools/build_asr_eval.py",
                   ".github/script/npu_test/assets/test_image2.jpg", ".github/script/assets/d3_goldens_flash.jsonl",
@@ -420,6 +444,16 @@ class Cli(unittest.TestCase):
             self.assertFalse(changes.unused_ci(".github/script/ci/lib/h.py", c))
         changes.build_and_test_closure.cache_clear()
 
+    def test_outside_build_and_test(self):
+        # What decide() sets aside, and devkit_swap.py verify --carry lets a
+        # push after a swap commit change: documentation is NON_CODE's.
+        files = [".github/script/ci/test_new.py", ".github/workflows/cpu-tests.yml", ".github/workflows/new.yml",
+                 "src/test/x/y.cpp", ".github/script/ci/devkit_swap.py", ".github/workflows/lin-build.yml",
+                 "docs/a.md", "src/server/server.cpp"]
+        self.assertEqual(changes.outside_build_and_test(files),
+                         {".github/script/ci/test_new.py", ".github/workflows/cpu-tests.yml",
+                          ".github/workflows/new.yml", "src/test/x/y.cpp"})
+
     def test_ci_scripts_outside_the_closure_have_a_caller(self):
         """A script/ci file Build and Test does not use is a test, or another
         workflow names it: anything else is dead, or called in a way the
@@ -557,7 +591,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {

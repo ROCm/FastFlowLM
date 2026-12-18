@@ -228,7 +228,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              Devkit-Swap-Run trailer), false unless the files changed since
              it would stage something by themselves (after_swap): a review
              fix or a merge of main then tests the committed binaries
-             instead of rebuilding them
+             instead of rebuilding them, or nothing when the head carries
+             the swap's verdict (swap_carried)
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job
@@ -278,9 +279,18 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              true with --swap-verified true: the head is a dev-kit swap
              commit devkit_swap.py verify accepted (it holds exactly the
              binaries an earlier Build and Test run of its parent built and
-             NPU-tested). Everything else is then off: run_tests false,
+             NPU-tested), or carries the verdict of one (swap_carried).
+             Everything else is then off: run_tests false,
              suites "none", no family, model, dev-kit area, staging or bench;
              devkit_catalog true, so devkit-static still checks the catalog
+  swap_carried
+             with --swap-carried <sha>: the swap commit whose verdict the
+             head, no swap commit itself, carries (devkit_swap.py verify
+             --carry: that swap commit verifies, and nothing the head
+             changed since needs a test: main's content and git's clean merge
+             of main, documentation, CI unit tests and other files no Build
+             and Test job uses). The reasons and summary say "carried from
+             swap <sha>". Empty otherwise
   deb        true when a pull request's (or a merge queue entry's) run
              builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
@@ -358,6 +368,8 @@ MODEL_LIST = "src/model_list.json"
 MODEL_INFO = "src/model_info.json"
 # devkit_swap.py TRAILER_RUN: marks a swap commit (after_swap).
 SWAP_TRAILER = "Devkit-Swap-Run"
+# A full commit id (--swap-carried).
+SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # The path tables below also live in .github/ci/manifest.yml, which
 # ci_select.py runs in shadow until it replaces them: change a rule here and
@@ -749,6 +761,10 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"
+    # The carried verdict in shadow (the changes job's step "Carried verdict
+    # (shadow)"): it runs main's copy, never the pull request's, and no job
+    # reads its answer.
+    r"|\.github/script/ci/carry_verdict\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
@@ -1637,6 +1653,18 @@ def unused_ci(path: str, closure: Optional[frozenset]) -> bool:
     return path not in closure
 
 
+def outside_build_and_test(files: list[str], repo: Path = REPO_ROOT) -> set:
+    """The files among files no Build and Test job uses: OUTSIDE_BUILD_AND_TEST,
+    and the CI outside build_and_test_closure (unused_ci), a changed script/ci
+    file the checkout lacks still counting as named. decide() sets them
+    aside; devkit_swap.py verify --carry lets a push after a swap commit
+    change them."""
+    gone = frozenset(f.rsplit("/", 1)[1] for f in files
+                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
+    closure = build_and_test_closure(repo, gone)
+    return {f for f in files if OUTSIDE_BUILD_AND_TEST.match(f) or unused_ci(f, closure)}
+
+
 # The workflows that build what goes into a product package: the product
 # builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
 # into the packages). build_closure follows them as build_and_test_closure
@@ -1879,6 +1907,9 @@ class Decision:
     xclbin_compare_only: bool = False
     # The head is a verified dev-kit swap commit (devkit_swap.py verify).
     swap_verified: bool = False
+    # The swap commit whose verdict the head carries, when it is no swap
+    # commit itself (devkit_swap.py verify --carry); "" otherwise.
+    swap_carried: str = ""
     # The API test modules the change adds or edits (api_modules, API_TEST_MODULE).
     api_modules: list = field(default_factory=list)
     # Why some changed product file reaches beyond the families it names
@@ -1971,11 +2002,14 @@ class Decision:
                             "dev-kit source changed since (devkit_swap.py check verifies it): nothing staged "
                             "again; the product tests test the committed files")
 
-    def skip_for_swap(self) -> None:
+    def skip_for_swap(self, carried: str = "") -> None:
         """A verified swap commit: the run that tested its parent built and
         NPU-tested exactly these binaries, so nothing is built or tested
-        again; only devkit-static (the catalog check) runs."""
+        again; only devkit-static (the catalog check) runs. carried: the head
+        is no swap commit but carries the verdict of that one (devkit_swap.py
+        verify --carry: nothing it changed since needs a test)."""
         self.swap_verified = True
+        self.swap_carried = carried
         self.run_tests = False
         self.suites = set()
         self.families = set()
@@ -1997,6 +2031,11 @@ class Decision:
         self.deb = False
         self.msi = False
         self.api_modules = []
+        if carried:
+            self.reasons.append(f"verified dev-kit swap, carried from swap {carried[:10]}: the head is no swap commit, "
+                                "but nothing it changed since needs a test (devkit_swap.py verify --carry): no "
+                                "product build, NPU test, dev-kit build, staging or bench; devkit-static only")
+            return
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
 
@@ -2136,6 +2175,9 @@ class Decision:
         return bool(sel.shared) if sel.known else self.bench_source_changed()
 
     def summary(self) -> str:
+        if self.swap_verified and self.swap_carried:
+            return (f"verified dev-kit swap, carried from swap {self.swap_carried[:10]}: builds and NPU tests "
+                    "skipped; devkit-static runs")
         if self.swap_verified:
             return "verified dev-kit swap commit: builds and NPU tests skipped; devkit-static runs"
         devkit = f"; dev kit: {self.devkit_value().replace(',', ', ')}" if self.devkit_areas else ""
@@ -2256,6 +2298,7 @@ class Decision:
                 "devkit_bench_models": self.bench_models_value(),
                 "devkit_bench_shared": str(self.bench_shared()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
+                "swap_carried": self.swap_carried,
                 "deb": str(self.deb).lower(),
                 "msi": str(self.msi).lower(),
                 "build": str(self.builds()).lower(),
@@ -3148,17 +3191,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         return d
 
     root = repo or REPO_ROOT
-    gone = frozenset(f.rsplit("/", 1)[1] for f in files
-                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (root / f).exists())
-    closure = build_and_test_closure(root, gone)
-
-    def is_outside(f: str) -> bool:
-        return bool(OUTSIDE_BUILD_AND_TEST.match(f)) or unused_ci(f, closure)
-
-    outside = [f for f in files if is_outside(f) and not is_non_code(f)]
+    unused = outside_build_and_test(files, root)
+    outside = [f for f in files if f in unused and not is_non_code(f)]
     if outside:
         d.outside = outside
-        files = [f for f in files if not is_outside(f)]
+        files = [f for f in files if f not in unused]
         d.reasons.append(f"{len(outside)} file(s) no Build and Test job uses, e.g. {outside[0]}: "
                          "nothing built or tested for them here (OUTSIDE_BUILD_AND_TEST, or CI "
                          "outside build_and_test_closure)")
@@ -3512,7 +3549,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"),
                         help="\"true\": the head is a verified dev-kit swap commit (devkit_swap.py verify), "
                              "so nothing is built or tested again")
+    parser.add_argument("--swap-carried", default="",
+                        help="with --swap-verified true: the head is no swap commit but carries the verdict "
+                             "of this one (devkit_swap.py verify --carry)")
     args = parser.parse_args(argv)
+    if args.swap_carried and not SHA.match(args.swap_carried):
+        parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
 
     known_base = bool(args.base.strip("0 "))
     git = Git(args.repo, args.base, args.head) if known_base else None
@@ -3544,7 +3586,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     decision.merge_group = args.event == "merge_group"
     decision.push = args.event == "push"
     if args.swap_verified == "true":
-        decision.skip_for_swap()
+        decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
     if decision.pull_request and (decision.run_tests or decision.devkit_families):

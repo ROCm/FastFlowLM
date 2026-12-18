@@ -6,7 +6,7 @@
     devkit_swap.py fetch   [--pr <n>] [--run <id>] [--repo <owner/name>] [--remote origin]
                            [--dry-run] [--no-git-fetch]
     devkit_swap.py verify  --head <sha> --base <sha> --pr <n> --head-ref <branch>
-                           --head-repo <owner/name> [--repo <owner/name>] [--github-output]
+                           --head-repo <owner/name> [--repo <owner/name>] [--carry] [--github-output]
     devkit_swap.py check   --head <sha> --base <sha> --pr <n> --head-ref <branch>
                            --head-repo <owner/name> [--repo <owner/name>]
     devkit_swap.py pending --manifests <dir> --head <sha> --run <id> [--tree <commit>]
@@ -72,6 +72,24 @@ dev-kit build, staging or bench for a verified swap; devkit-static still
 runs. verify and check run the pull request's own code: they keep honest
 authors on the flow, the guarantee is review of any .github/ change and
 branch protection.
+
+verify --carry (Build and Test's changes job): a head that is no swap
+commit may carry the verdict of the pull request's newest swap commit S
+(the newest commit since the merge base whose trailers, read with git's
+%(trailers), name a run; carried_swap): when S verifies as above as if it
+were the head (main_moved against --base included, and no SWAP_CI_PATHS
+change up to S, which its run tested with even when a later push sets it
+back), the pull request is no fork's and changes neither SWAP_CI_PATHS nor
+CARRY_PATHS, and nothing since S needs a test (untested_changes: each file
+the head changes against S is one no Build and Test job uses or, once main
+was merged since S, what git's merge of main into S writes, which is
+main's content where only main changed it; a merge that drops a change of
+main's, leaving the file as at S, carries nothing; and changes.py's
+decide() on the changed files stages nothing, as its after_swap). It then
+writes swap-verified=true and swap-carried=<S> (empty otherwise), and
+Build and Test treats the head as it treats S. Without --carry such a head
+is not verified: the dev-kit auto-swap's merge job runs verify that way,
+and merges only a head that is the swap commit itself.
 
 check (every pull request): every path under src/lib/ or src/xclbins/ the
 pull request changes against its merge base must be (a) byte-equal (blob
@@ -612,6 +630,47 @@ class Git:
                     ids[path] = parts[2]
         return ids
 
+    def tree(self, rev: str) -> dict[str, tuple[str, str]]:
+        """path -> (mode, object id) of every file, symbolic link and gitlink
+        at rev (a commit or a tree), from the trees alone."""
+        entries = {}
+        for item in self.run("ls-tree", "-r", "-z", "--full-tree", rev).split("\0"):
+            if item:
+                meta, _, path = item.partition("\t")
+                mode, _, oid = meta.split()
+                entries[path] = (mode, oid)
+        return entries
+
+    def merge_tree(self, ours: str, theirs: str) -> Optional[tuple[str, set]]:
+        """(the tree git's merge of theirs into ours writes, the paths it
+        leaves conflicted): the merge `git merge` makes, by merge-tree
+        --write-tree (git 2.38 or later). None when git cannot make it (an
+        older git, unrelated histories, any other error)."""
+        out = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(self.repo), "merge-tree",
+                              "--write-tree", "-z", "--name-only", "--no-messages", ours, theirs],
+                             capture_output=True)
+        parts = out.stdout.decode("utf-8", "replace").split("\0")
+        if out.returncode not in (0, 1) or not SHA1.match(parts[0]):
+            return None
+        conflicted = {p for p in parts[1:] if p}
+        if out.returncode == 1 and not conflicted:
+            return None
+        return parts[0], conflicted
+
+    def newest_swap(self, base: str, head: str) -> Optional[str]:
+        """The newest commit of head since its merge base with base whose
+        trailers (git's %(trailers), not a search of the message) name a
+        TRAILER_RUN, or None. Whether it is a swap commit verify_swap says."""
+        merge_base = self.run("merge-base", base, head).strip()
+        out = self.run("log", "-z", "--topo-order",
+                       f"--format=%H%x09%(trailers:key={TRAILER_RUN},valueonly,separator=%x2C)",
+                       f"{merge_base}..{head}")
+        for record in out.split("\0"):
+            sha, _, runs = record.partition("\t")
+            if runs.strip():
+                return sha.strip()
+        return None
+
     def sha256s(self, commit: str, paths: Iterable[str]) -> dict[str, Optional[str]]:
         """path -> SHA-256 of its blob at commit (None: no such file), read
         one at a time through one git cat-file --batch, hashed as it
@@ -889,7 +948,8 @@ def main_moved(git: Git, since: str, until: str) -> list[str]:
 # XCLBIN_NO_BITSTREAM exclusion) and comes with its swap; what it decides
 # runs from the pull request's code whatever this says.
 # verify does not depend on it: main_moved uses this file's copy of its
-# NON_CODE.
+# NON_CODE, and verify --carry reads it only from a pull request that does
+# not change it (CARRY_PATHS).
 # npu_test's pr-tier table (plan.py PR_CHAT) needs no entry for a new
 # family (it gets its smallest model), so a new model needs no harness edit.
 # Everything that builds, checks or writes the devkit-libs-* a swap takes:
@@ -913,10 +973,11 @@ SWAP_CI_PATHS = (
 )
 
 
-def swap_ci_changed(git: Git, base: str, head: str) -> list[str]:
-    """The SWAP_CI_PATHS files head changes against its merge base with base."""
+def swap_ci_changed(git: Git, base: str, head: str, paths: tuple = SWAP_CI_PATHS) -> list[str]:
+    """The files under paths (SWAP_CI_PATHS) head changes against its merge
+    base with base."""
     merge_base = git.run("merge-base", base, head).strip()
-    return sorted({p for _, p in git.changes(merge_base, head, SWAP_CI_PATHS)})
+    return sorted({p for _, p in git.changes(merge_base, head, paths)})
 
 
 def verify_swap(api, git: Git, repo: str, commit: str, pr: Pr, tmp: Path,
@@ -979,15 +1040,212 @@ def verify_swap(api, git: Git, repo: str, commit: str, pr: Pr, tmp: Path,
     return not reasons, reasons, swapped
 
 
+# ── carry ────────────────────────────────────────────────────────────────────
+
+# The code that decides what a push after a swap commit needs: changes.py,
+# which untested_changes asks which changed files no Build and Test job uses
+# and whether they stage anything (its after_swap rule). A pull request that
+# changes it carries no swap's verdict, as one changing SWAP_CI_PATHS gets no
+# verified swap: its own copy would judge its own push.
+CARRY_PATHS = (".github/script/ci/changes.py",)
+# How many of the changed files that need a test carried_swap names.
+CARRY_SHOWN = 5
+
+
+def changes_module():
+    """changes.py, imported here only (main_moved must not depend on it),
+    once carried_swap has checked that the pull request does not change it
+    (CARRY_PATHS): the merge commit verify runs from then holds main's
+    copy."""
+    import changes  # noqa: E402  (HERE is on sys.path)
+    return changes
+
+
+# merge_delta's kinds of file: how head holds a file against the tested
+# commit once main may have been merged since. MERGE_WRITES are the kinds
+# that hold it as git's merge of main writes it.
+MERGE_WRITES = ("main", "merged")
+
+
+def merge_delta(git: Git, tested: str, main: str, head: str) -> Optional[tuple[dict[str, str], set]]:
+    """(path -> kind, the files head changes against tested), file by file
+    over the trees (mode and object id, gitlinks included). Every file head
+    changes against tested has a kind and, when main (a commit of main) was
+    merged since tested (it is no ancestor of tested), so does every file
+    git's merge of main into tested changes or leaves conflicted. The merge
+    is the one `git merge` makes (Git.merge_tree): main's content where only
+    main changed a file, the clean merge where both did. The kinds:
+      changed   head changes it, and main was not merged since
+      main      head holds it as the merge writes it, and tested held it as
+                the merge base does: main's change alone
+      merged    head holds it as the merge writes it, and both sides changed
+                it (or git finds more than one merge base, so which did is
+                not told)
+      conflict  the merge leaves it conflicted: head holds a hand resolution
+      edited    head changes it, not as the merge writes it (a later commit,
+                or a pull request change the merge dropped)
+      dropped   head holds it as tested does, but the merge changes it:
+                main's change is dropped (git checkout --ours, git merge -s
+                ours, a revert of the merge, a file main added that head
+                deletes)
+    None when main was merged since and git cannot make the merge (git
+    merge-tree --write-tree needs git 2.38)."""
+    old, new = git.tree(tested), git.tree(head)
+    changed = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
+    if git.is_ancestor(main, tested):
+        return {p: "changed" for p in changed}, changed
+    # Even when no file changed since tested: a merge that drops main's
+    # change leaves the file as at tested.
+    result = git.merge_tree(tested, main)
+    if result is None:
+        return None
+    tree, conflicted = result
+    written = git.tree(tree)
+    bases = (git.run("merge-base", "--all", tested, main, check=False) or "").split()
+    base = git.tree(bases[0]) if len(bases) == 1 else None
+    kinds = {}
+    for p in changed | conflicted | {p for p in old.keys() | written.keys() if old.get(p) != written.get(p)}:
+        if p in conflicted:
+            kinds[p] = "conflict"
+        elif new.get(p) != written.get(p):
+            kinds[p] = "edited" if p in changed else "dropped"
+        else:
+            kinds[p] = "main" if base is not None and old.get(p) == base.get(p) else "merged"
+    return kinds, changed
+
+
+def tested_files(paths: list[str], repo_root: Path) -> list[str]:
+    """The files among paths some Build and Test job uses: all but
+    documentation (changes.py NON_CODE) and the files changes.py's
+    outside_build_and_test sets aside (OUTSIDE_BUILD_AND_TEST, the CI unit
+    tests among them; the CI outside build_and_test_closure, unused_ci, read
+    from repo_root), and always a file under BINARY_ROOTS, which only a swap
+    commit changes."""
+    ch = changes_module()
+    unused = ch.outside_build_and_test(paths, repo_root)
+    return [p for p in paths if p.startswith(BINARY_ROOTS) or not (ch.is_non_code(p) or p in unused)]
+
+
+def untested_changes(git: Git, swap: str, base: str, head: str, repo_root: Path) -> tuple[list[str], str]:
+    """(why what head changes against swap needs a test, empty when nothing
+    does; a summary of what changed). File by file over the trees
+    (merge_delta, against the pull request's merge base with base), these
+    need a test unless no Build and Test job uses them (tested_files:
+    documentation, changes.py NON_CODE; its OUTSIDE_BUILD_AND_TEST, the CI
+    unit tests among them; the CI outside build_and_test_closure,
+    unused_ci; never a file under BINARY_ROOTS, which only a swap commit
+    changes):
+      - when main was not merged since swap (the pull request's merge base
+        with base is an ancestor of swap), every file head changes against
+        swap: the pull request's own changes
+      - when it was, every file head or git's merge of main into swap
+        changes against swap, or the merge leaves conflicted, that head
+        does not hold as the merge writes it, outside any conflict
+        (MERGE_WRITES: main's content where only main changed a file, the
+        clean merge where both did). So a file the pull request changed
+        that the merge or a later commit set back to main's needs one (the
+        change the run tested is gone), and so do a change of main's the
+        head drops (git checkout --ours, git merge -s ours, a revert of the
+        merge: the file stays as at swap, but the pull request's diff
+        against its new merge base reverts main's change) and a conflict
+        resolved by hand. Nothing carries when git cannot make the merge
+    And changes.py's decide() on the files head changes must stage nothing
+    (its after_swap rule: no dev-kit build input changed since the swap)."""
+    main = git.run("merge-base", base, head).strip()
+    delta = merge_delta(git, swap, main, head)
+    if delta is None:
+        return [f"main ({main[:10]}) was merged since swap commit {swap[:10]}, and git cannot make that merge "
+                "again (git merge-tree --write-tree, git 2.38 or later) to compare the head with it"], ""
+    kinds, changed = delta
+    if not kinds:
+        return [], f"{head[:10]} has the same files"
+    ch = changes_module()
+    rest = tested_files(sorted(kinds), repo_root)
+    why = [f"{p}: changed since swap commit {swap[:10]}" if kinds[p] == "changed"
+           else f"{p}: a conflict merging main, resolved by hand" if kinds[p] == "conflict"
+           else f"{p}: changed since {swap[:10]}, not as git's merge of main writes it" if kinds[p] == "edited"
+           else f"{p}: not changed since {swap[:10]}, but git's merge of main changes it: main's change is dropped"
+           for p in rest if kinds[p] not in MERGE_WRITES]
+    if why:
+        return why, ""
+    if not changed:
+        return [], f"{head[:10]} has the same files"
+    changed = sorted(changed)
+    # The files a test uses that head changed since swap, each as git's
+    # merge of main writes it.
+    merged = [p for p in rest if p in changed]
+    catalog = git.run("show", f"{head}:{ch.MODEL_LIST}", check=False)
+    engines = ch.DevkitEngines.parse(git.run("show", f"{head}:{ch.DEVKIT_ENGINES}", check=False))
+    try:
+        since = ch.decide(changed, None, catalog, engines, ch.engine_library_files(engines, repo_root), repo_root)
+    except ch.ConfigError as exc:
+        return [f"changes.py cannot decide what changed since {swap[:10]}: {exc}"], ""
+    if since.devkit_stage():
+        return [f"what changed since {swap[:10]} stages dev-kit files again (changes.py after_swap): a dev-kit "
+                "build input changed"], ""
+    kinds = ([f"{len(merged)} as git's merge of main writes them"] if merged else []) + (
+        [f"{len(changed) - len(merged)} used by no Build and Test job"] if len(changed) > len(merged) else [])
+    return [], f"none of the {len(changed)} file(s) changed since needs a test ({', '.join(kinds)})"
+
+
+def carried_swap(api, git: Git, repo: str, pr: Pr, base: str, head: str, tmp: Path,
+                 repo_root: Path) -> tuple[Optional[str], list[str]]:
+    """(S, reasons) when head, no swap commit itself, carries the verdict of
+    the pull request's newest swap commit S (see verify --carry in the
+    docstring); (None, why not) otherwise. The caller has checked that the
+    pull request is no fork's."""
+    swap = git.newest_swap(base, head)
+    if swap is None:
+        return None, [f"{head[:10]} is no swap commit, nor is any commit of the pull request "
+                      f"(no {TRAILER_RUN} trailer)"]
+    ci = swap_ci_changed(git, base, head, SWAP_CI_PATHS + CARRY_PATHS)
+    if ci:
+        return None, [f"the pull request changes the CI that checks a swap or decides what a later push needs "
+                      f"({', '.join(ci[:3])}{', ...' if len(ci) > 3 else ''}): no verdict of swap commit "
+                      f"{swap[:10]} carries over to {head[:10]}"]
+    # The check cmd_verify makes when swap is the head: its run tested with
+    # any swap CI change up to it, whatever a later push sets back.
+    ci = swap_ci_changed(git, base, swap)
+    if ci:
+        return None, [f"swap commit {swap[:10]}, the newest of the pull request, does not verify: up to it the pull "
+                      f"request also changes the dev-kit CI that checks a swap ({', '.join(ci[:3])}"
+                      f"{', ...' if len(ci) > 3 else ''}), and its run tested with that change: keep swaps and CI "
+                      "changes in separate pull requests"]
+    why, what = untested_changes(git, swap, base, head, repo_root)
+    if why:
+        more = [f"and {len(why) - CARRY_SHOWN} more"] if len(why) > CARRY_SHOWN else []
+        return None, [f"{head[:10]} carries no verdict of swap commit {swap[:10]}: what changed since needs a "
+                      "test"] + why[:CARRY_SHOWN] + more
+    ok, reasons, swapped = verify_swap(api, git, repo, swap, pr, tmp, base)
+    if not ok:
+        return None, [f"swap commit {swap[:10]}, the newest of the pull request, does not verify: {r}"
+                      for r in reasons]
+    return swap, [f"{head[:10]} carries the verdict of swap commit {swap[:10]}: its {len(swapped)} file(s) are "
+                  f"exactly the bytes run {trailer_values(git, swap)[0]} built and tested, and {what}"]
+
+
+def has_swap_trailer(git: Git, commit: str) -> bool:
+    """Whether commit names a swap run or a tested commit in its trailers
+    (well formed or not: verify_swap says which)."""
+    found = git.trailers(commit)
+    return bool(found.get(TRAILER_RUN) or found.get(TRAILER_TESTED))
+
+
 def cmd_verify(args, api, git: Git) -> int:
     pr = Pr(args.pr, args.head_ref, args.head, args.head_repo)
     ci = swap_ci_changed(git, args.base, args.head) if args.head_repo == args.repo else []
+    carried = ""
     if args.head_repo != args.repo:
         ok, reasons = False, ["the pull request is from a fork: no swap to trust"]
     elif ci and trailer_values(git, args.head) is not None:
         ok, reasons = False, [f"the pull request also changes the dev-kit CI that checks a swap ({', '.join(ci[:3])}"
                               f"{', ...' if len(ci) > 3 else ''}): keep swaps and CI changes in separate pull "
                               "requests"]
+    elif args.carry and not has_swap_trailer(git, args.head):
+        with tempfile.TemporaryDirectory() as tmp:
+            swap, reasons = carried_swap(api, git, args.repo, pr, args.base, args.head, Path(tmp),
+                                         Path(args.repo_root))
+        ok, carried = swap is not None, swap or ""
     else:
         with tempfile.TemporaryDirectory() as tmp:
             ok, reasons, swapped = verify_swap(api, git, args.repo, args.head, pr, Path(tmp), args.base)
@@ -996,14 +1254,17 @@ def cmd_verify(args, api, git: Git) -> int:
                        f"{trailer_values(git, args.head)[0]} built and tested"]
     for r in reasons:
         print(f"devkit_swap: {r}")
-    print(f"swap-verified={str(ok).lower()}")
+    outputs = [f"swap-verified={str(ok).lower()}"] + ([f"swap-carried={carried}"] if args.carry else [])
+    for line in outputs:
+        print(line)
     if args.github_output:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-            fh.write(f"swap-verified={str(ok).lower()}\n")
+            fh.writelines(f"{line}\n" for line in outputs)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary and (ok or not reasons[0].endswith("(no Devkit-Swap-Run trailer)")):
+        title = f"carried from swap commit {carried[:10]}" if carried else "verified" if ok else "not verified"
         with open(summary, "a", encoding="utf-8") as fh:
-            fh.write(f"### Dev-kit swap: {'verified' if ok else 'not verified'}\n\n"
+            fh.write(f"### Dev-kit swap: {title}\n\n"
                      + "".join(f"- {r}\n" for r in reasons)
                      + ("\nNo product build, NPU test, dev-kit build or staging runs for it.\n" if ok
                         else "\nBuild and Test runs as for any other commit.\n"))
@@ -1341,6 +1602,9 @@ def main(argv: Optional[list[str]] = None, api=None) -> int:
         p.add_argument("--repo-root", default=str(REPO_ROOT))
         if name == "verify":
             p.add_argument("--github-output", action="store_true")
+            p.add_argument("--carry", action="store_true",
+                           help="a head that is no swap commit may carry the verdict of the pull request's "
+                                "newest swap commit (swap-carried)")
     p = sub.add_parser("pending")
     p.add_argument("--manifests", type=Path, required=True)
     p.add_argument("--head", required=True, help="the commit the run built")
@@ -1374,10 +1638,11 @@ def main(argv: Optional[list[str]] = None, api=None) -> int:
             exc = f"unexpected {type(exc).__name__}: {exc}"
         print(f"devkit_swap: {args.cmd}: {exc}", file=sys.stderr)
         if args.cmd == "verify":
-            print("swap-verified=false")
+            outputs = ["swap-verified=false"] + (["swap-carried="] if args.carry else [])
+            print("\n".join(outputs))
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-                    fh.write("swap-verified=false\n")
+                    fh.writelines(f"{line}\n" for line in outputs)
             return 0
         if args.cmd == "check" and not SWAP_ENFORCE:
             print(f"::warning::devkit_swap check could not run: {exc}")

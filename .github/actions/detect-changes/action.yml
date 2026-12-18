@@ -16,6 +16,12 @@ inputs:
       verify accepted: nothing is built or tested again (see swap-verified below).
     required: false
     default: ""
+  swap-carried:
+    description: >
+      With swap-verified "true": the swap commit whose verdict the head, no swap
+      commit itself, carries (devkit_swap.py verify --carry). Empty otherwise.
+    required: false
+    default: ""
 
 outputs:
   run:
@@ -175,10 +181,17 @@ outputs:
     value: ${{ steps.changes.outputs.devkit_bench_models }}
   swap-verified:
     description: >
-      "true" when the head is a verified dev-kit swap commit (the swap-verified
-      input): the run then builds and tests nothing (run "false", suites
-      "none", no dev-kit area, staging or bench) and only devkit-static runs.
+      "true" when the head is a verified dev-kit swap commit, or carries the
+      verdict of one (the swap-verified input): the run then builds and tests
+      nothing (run "false", suites "none", no dev-kit area, staging or bench)
+      and only devkit-static runs.
     value: ${{ steps.changes.outputs.swap_verified }}
+  swap-carried:
+    description: >
+      The swap commit whose verdict the head carries (the swap-carried input),
+      when swap-verified is "true" and the head is no swap commit itself; empty
+      otherwise.
+    value: ${{ steps.changes.outputs.swap_carried }}
   tier:
     description: install, pr or full.
     value: ${{ steps.tier.outputs.tier }}
@@ -273,10 +286,11 @@ runs:
         BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
         HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
+        SWAP_CARRIED: ${{ inputs.swap-carried }}
         EVENT: ${{ github.event_name }}
       run: |
         python3 .github/script/ci/changes.py --base "${BASE}" --head "${HEAD}" \
-          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --github-output
+          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}" --github-output
 
     - name: Pick tier
       id: tier

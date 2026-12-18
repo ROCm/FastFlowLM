@@ -54,7 +54,10 @@ read), else action=none with the reason:
     commit), approved at the tested commit or at the swap commit. Trailers
     are the author's text: the merge job runs main's devkit_swap.py verify
     on the head (the commit's bytes are exactly its run's tested ones, no
-    swap CI change, main not moved) before it merges
+    swap CI change, main not moved) before it merges. A head after the swap
+    commit is no merge, even when its run passed because it carries the
+    swap's verdict (devkit_swap.py verify --carry, which the merge job does
+    not pass): a human merges it
 plan writes pr, run, head and branch. With --expect-action and
 --expect-head (the swap job before it pushes, the merge job before it
 merges) it exits 1 unless it decides the same again.
