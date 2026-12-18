@@ -131,18 +131,21 @@ ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2", "parakeet-tdt-v3"}
 # Reranking models: served alone and tested through /v1/rerank by the rerank suite.
 RERANK_FAMILIES = {"qwen3-reranker"}
 
+# Text-to-speech models: served alone and tested through /v1/audio/speech by the tts suite.
+TTS_FAMILIES = {"qwen3-tts"}
+
 # Embedding models: tested through /v1/embeddings by the embedding suite.
 EMBEDDING_FAMILIES = {"embed-gemma", "embed-gemma2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
+NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES | TTS_FAMILIES
 
 # Catalog labels that mark a model no chat suite tests, whatever its family
 # (changes.py LABEL_SUITES routes a change by the same labels): decision
 # models answer /v1/systemone only and the decision suite tests them, so a new
 # family of them needs no line in NON_CHAT_FAMILIES.
 DECISION_LABEL = "decision"
-NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "reranking"}
+NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "reranking", "tts"}
 
 
 def is_chat(model: "Model") -> bool:
@@ -248,6 +251,13 @@ SUITE_MODELS = {
         "install": [],
         "pr": [],
         "full": None,  # every model of RERANK_FAMILIES
+    },
+    # Two 2.7 GB packages: a pull request loads them only when it touches or
+    # adds a text-to-speech family; the nightly tests them all.
+    "tts": {
+        "install": [],
+        "pr": [],
+        "full": None,  # every model of TTS_FAMILIES
     },
     "decision": {
         "install": ["d3:lite"],
@@ -680,6 +690,7 @@ class Plan:
                              if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._families(EMBEDDING_FAMILIES),
                 "rerank": [m.id for m in self.catalog.values() if m.family in RERANK_FAMILIES],
+                "tts": [m.id for m in self.catalog.values() if m.family in TTS_FAMILIES],
                 "decision": [m.id for m in self.catalog.values() if is_decision(m)],
                 "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
@@ -690,6 +701,7 @@ class Plan:
                 "decision": self._added(is_decision),
                 "embedding": self._added(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._added(lambda m: m.family in RERANK_FAMILIES),
+                "tts": self._added(lambda m: m.family in TTS_FAMILIES),
                 "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
@@ -709,6 +721,7 @@ class Plan:
                 "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._touched(lambda m: m.family in RERANK_FAMILIES),
+                "tts": self._touched(lambda m: m.family in TTS_FAMILIES),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         else:
