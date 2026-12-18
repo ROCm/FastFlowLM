@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -203,6 +204,39 @@ void packed_windows() {
     }
 }
 
+void ple_addresses() {
+    // Independent vectors from the pinned GGUF head offsets, vocabularies
+    // and multipliers. Previous IDs are chronological, across chunk cuts.
+    const auto check = [](int32_t id, std::initializer_list<int32_t> prior,
+                          const std::array<int32_t, 16>& rows) {
+        const auto window = Iq4Window::ple_for(id, prior);
+        TEST_REQUIRE(window.shard() == 1 && window.reads().size() == rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            TEST_REQUIRE(window.indices()[i] == static_cast<int32_t>(i));
+            TEST_REQUIRE(window.reads()[i].file_offset == 192 + 72ULL * rows[i]);
+            TEST_REQUIRE(window.reads()[i].packed_offset == 72 * i && window.reads()[i].bytes == 72);
+        }
+    };
+    const std::array<int32_t, 16> start{
+        5998820, 14601799, 24612208, 37333136, 42379258, 50490979, 65956499, 74891934,
+        89619142, 92046996, 108749534, 110789850, 124470921, 136329843, 141801273, 152159428};
+    check(42, {}, start);
+    check(42, {17, 248044}, start);
+    check(42, {17, 248046},
+          {420369, 17287555, 28604063, 34804632, 43330642, 57384660, 66041237, 74399108,
+           80622985, 97678817, 100394598, 111816558, 122632577, 137631485, 146668574, 150195630});
+    check(248076, {99, 1000, 2222},
+          {4151809, 11444563, 28050819, 34638404, 49054102, 58546567, 60475107, 76465044,
+           89056641, 92627613, 108583505, 118983192, 122726921, 135424557, 142588325, 153687378});
+    for (int bad : {-1, 248077, 248319, std::numeric_limits<int32_t>::max()}) {
+        RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(bad, {}); });
+        RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(42, std::array{bad, 17}); });
+    }
+    std::array<int32_t, 2048> prior{};
+    TEST_REQUIRE(Iq4Window::ple_for(0, std::span{prior}.first(2047)).reads()[0].file_offset == 192);
+    RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(0, prior); });
+}
+
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
 void shared_descriptors() {
     for (int rows : {1, 26, 27, 32, 33, 2047}) {
@@ -361,6 +395,7 @@ int main() {
     RunTest(bad_routes, "reject incomplete, inconsistent or aliased routes");
     RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
     RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");
+    RunTest(ple_addresses, "PLE file offsets: two- and three-token history, cuts and bounds");
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
     RunTest(router_descriptors, "HIP EP C ABI: router exports ordered Top-8 IDs and normalized weights");
     RunTest(shared_descriptors, "HIP EP C ABI: one gated Q5_K shared expert plus one routed result");

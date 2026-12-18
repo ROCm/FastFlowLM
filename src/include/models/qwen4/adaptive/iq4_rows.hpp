@@ -14,6 +14,8 @@ namespace flm::qwen4::adaptive {
 /// files. Read only unique rows into a zeroed 1152-byte window and bind it as
 /// one weight. Only indices() determines the order consumed by GET_ROWS.
 class Iq4Window {
+    static constexpr int32_t kTextRows = 248077;
+
 public:
     struct Read {
         uint64_t file_offset, packed_offset, bytes;
@@ -21,10 +23,37 @@ public:
 
     static Iq4Window token(int32_t id) {
         // The last 243 rows of the 248320-row table are tokenizer padding.
-        return Iq4Window(std::array{id}, 248077, 14806671456ULL);
+        return Iq4Window(std::array{id}, kTextRows, 14806671456ULL);
     }
     static Iq4Window ple(const std::array<int32_t, 16>& ids) {
         return Iq4Window(ids, 160003584, 192);
+    }
+
+    /// Plan the 16 file reads for one token. The caller supplies preceding
+    /// consumed IDs in chronological order, including any earlier chunks.
+    /// This is address calculation only: HIP EP decodes the packed rows.
+    static Iq4Window ple_for(int32_t current, std::span<const int32_t> prior) {
+        // Pinned qwen4exp.ple metadata. The last 498 storage rows are padding.
+        constexpr uint64_t multipliers[] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+        constexpr int32_t offsets[] = {
+            0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+            80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747,
+            160003086};
+        constexpr int32_t boundary = 248044; // PLE history cut, not the Chat end-of-turn ID
+        if (current < 0 || current >= kTextRows || prior.size() >= 2048)
+            throw std::invalid_argument("invalid Qwen4 PLE token or position");
+        std::array<int32_t, 16> rows{};
+        uint64_t mixed = multipliers[0] * current;
+        bool cut = false;
+        for (size_t back = 1; back <= 2; ++back) {
+            const auto id = prior.size() < back ? boundary : prior[prior.size() - back];
+            if (id < 0 || id >= kTextRows) throw std::invalid_argument("invalid Qwen4 PLE history");
+            cut = cut || id == boundary;
+            mixed ^= multipliers[back] * (cut ? boundary : id);
+            for (size_t h = (back - 1) * 8; h < back * 8; ++h)
+                rows[h] = offsets[h] + static_cast<int32_t>(mixed % (offsets[h + 1] - offsets[h]));
+        }
+        return ple(rows);
     }
 
     int shard() const { return count_ == 1 ? 0 : 1; }
