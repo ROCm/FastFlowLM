@@ -51,6 +51,7 @@ class ModelArch(IntEnum):
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
     FLINT = auto()
+    QWEN35_DFLASH2 = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -127,6 +128,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
     # RecursiveSI Flint 1.1 reports general.architecture = "flint".
     ModelArch.FLINT: ["flint"],
+    # Read from the HF safetensors by convert_qwen35_dflash2.py, never detected from a GGUF.
+    ModelArch.QWEN35_DFLASH2: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -173,4 +176,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
     ModelArch.FLINT: "flint.json",
+    ModelArch.QWEN35_DFLASH2: "qwen3.5_dflash2.json",
 }

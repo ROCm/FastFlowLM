@@ -38,13 +38,17 @@ namespace cpu_ref {
 // --------------------------------------------------------------------------
 // Qwen3.8-27B geometry (config.json of Qwen/Qwen3.8-27B, revision 1d4bf0f)
 // --------------------------------------------------------------------------
-// host.mk defines HOST_MODEL_<MODEL_TYPE>; Qwen3.5-4B shares everything below
-// but the widths (config.json of Qwen/Qwen3.5-4B).
+// host.mk defines HOST_MODEL_<MODEL_TYPE>; Qwen3.5-4B and -9B share everything
+// below but the widths (config.json of Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B).
 namespace q38 {
 #ifdef HOST_MODEL_QWEN3_5_4B
 constexpr int MODEL_DIM         = 2560;
 constexpr int NUM_HIDDEN_LAYERS = 32;
 constexpr int INTERMEDIATE_SIZE = 9216;
+#elif defined(HOST_MODEL_QWEN3_5_9B)
+constexpr int MODEL_DIM         = 4096;
+constexpr int NUM_HIDDEN_LAYERS = 32;
+constexpr int INTERMEDIATE_SIZE = 12288;
 #else
 constexpr int MODEL_DIM         = 5120;
 constexpr int NUM_HIDDEN_LAYERS = 64;
@@ -55,7 +59,7 @@ constexpr int INTERMEDIATE_SIZE = 17408;
 // are gated delta net and are ../../gate_delta_net_verify's.
 constexpr int FULL_ATTN_INTERVAL = 4;
 
-#ifdef HOST_MODEL_QWEN3_5_4B
+#if defined(HOST_MODEL_QWEN3_5_4B) || defined(HOST_MODEL_QWEN3_5_9B)
 constexpr int NUM_ATTN_HEADS = 16;
 #else
 constexpr int NUM_ATTN_HEADS = 24;

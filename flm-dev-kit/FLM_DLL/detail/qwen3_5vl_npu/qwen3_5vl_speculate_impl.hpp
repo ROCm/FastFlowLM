@@ -32,15 +32,48 @@ uint64_t us(clk::time_point a, clk::time_point b) { return (uint64_t)std::chrono
 
 inline float bf_bits(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; std::memcpy(&f, &u, 4); return f; }
 
-// the activation BO's slots, rows of R x D: S0, S1 carry the layers; T0 .. T4 are the drafter's taps
-constexpr size_t LD = (size_t)qwen35_spec::R * qwen35_spec::D;
-enum slot : int { S0 = 0, S1 = 1, T3 = 2, T0 = 3, T1 = 4, T2 = 5, T4 = 6, SLOTS = 7 };
-// per layer: x in, h out (layer 1, 9, 16, 23, 28 write T0 .. T4)
-constexpr int LAYER_IN[32]  = {S0, S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0,
-                               S1, T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0};
-constexpr int LAYER_OUT[32] = {S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0, S1,
-                               T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0, S1};
-constexpr int TAP_SLOT[qwen35_spec::NTAP] = {T0, T1, T2, T3, T4};
+// the activation BO's slots, rows of R x D: S0, S1 carry the layers, a tap layer writes its tap's own slot; the last
+// layer writes S1 (the lm_head's x). A verify attention reads slot `in` and writes in + 1 (one sequence, bound one
+// slot up), so the slots of a tap that is an attention layer follow the slot it reads.
+enum slot : int { S0 = 0, S1 = 1 };
+// the 4B (taps 1, 9, 16, 23, 28; layer 23 is an attention layer reading S1, so its tap T3 is slot 2)
+enum slot4b : int { T3 = 2, T0 = 3, T1 = 4, T2 = 5, T4 = 6, SLOTS_4B = 7 };
+constexpr int TAPS_4B[5] = {1, 9, 16, 23, 28};
+constexpr int LAYER_IN_4B[32]  = {S0, S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0,
+                                  S1, T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0};
+constexpr int LAYER_OUT_4B[32] = {S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0, S1,
+                                  T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0, S1};
+constexpr int TAP_SLOT_4B[5] = {T0, T1, T2, T3, T4};
+
+// the slots of s.tap_layer over the target's layers (attn[i]: layer i is an attention layer); false: a layout the
+// verify cannot run. Taps other than the 4B's: tap k in slot 2 + k, the other layers alternate S0 / S1 so that an
+// attention layer reads S0.
+bool make_slots(qwen35_spec& s, const std::vector<bool>& attn) {
+    const int L = (int)attn.size(), n = (int)s.tap_layer.size();
+    s.layer_in.assign(L, S0);
+    s.layer_out.assign(L, S1);
+    s.tap_slot.assign(n, 0);
+    if (L == 32 && s.tap_layer == std::vector<int>(TAPS_4B, TAPS_4B + 5)) {
+        s.layer_in.assign(LAYER_IN_4B, LAYER_IN_4B + 32);
+        s.layer_out.assign(LAYER_OUT_4B, LAYER_OUT_4B + 32);
+        s.tap_slot.assign(TAP_SLOT_4B, TAP_SLOT_4B + 5);
+        s.slots = SLOTS_4B;
+        return true;
+    }
+    s.slots = 2 + n;
+    int cur = S0;
+    for (int i = 0; i < L; i++) {
+        const int k = (int)(std::find(s.tap_layer.begin(), s.tap_layer.end(), i) - s.tap_layer.begin());
+        int out;
+        if (k < n) out = s.tap_slot[k] = 2 + k;
+        else if (attn[i]) out = cur + 1;
+        else out = (i + 1 < L && attn[i + 1]) ? S0 : (cur == S0 ? S1 : S0);
+        if (out == cur || (attn[i] && (cur != S0 || out != S1))) return false;
+        s.layer_in[i] = cur;
+        s.layer_out[i] = cur = out;
+    }
+    return cur == S1;
+}
 
 // The tokens per cycle a reply must reach at context `ctx` to beat one-token decode. The verify's attention streams
 // the context once per two rows, so a cycle grows much faster with the context than a one-token step: measured on the
@@ -84,7 +117,7 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
     const std::string xb = utils::path_join(xdir, "verify.xclbin");
     if (!std::filesystem::exists(xb)) throw std::runtime_error("no " + xb);
     if (this->npu->is_preemption_enabled()) throw std::runtime_error("preemption is on (the verify needs runlists)");
-    if (!this->lm_head_q4k || !q35v::lm8::fits(this->lm_head_weights.size())) throw std::runtime_error("the lm_head is not Q4_K");
+    if (!this->lm_head_q4k || !q35v::lm8::fits(this->lm_head_weights.size(), s.D)) throw std::runtime_error("the lm_head is not Q4_K");
     s.vmgr = this->npu->register_xclbin(xb);
     s.vll.optional = {"gdn_then_attn2", "attn2_then_gdn", "attn2_then_lm8"};
     if (!s.vll.ensure(s.vmgr, utils::path_join(xdir, "qwen3_5_verify.switches")))
@@ -95,7 +128,7 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
     s.gl = q35v::gdn_layout::build(desc, qwen35_spec::R);
     s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, q35v::verify_attn_g());
     if (s.al.rope_dim != (int)desc.RoPE_DIM) throw std::runtime_error("rope dims disagree");
-    s.xbo = s.vmgr->create_app().create_bo_buffer<bf16>(SLOTS * LD);
+    s.xbo = s.vmgr->create_app().create_bo_buffer<bf16>(s.slots * s.LD);
     std::memset(s.xbo.data(), 0, s.xbo.size() * sizeof(bf16));
     s.xbo.sync_to_device();
 
@@ -134,17 +167,17 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
         std::memcpy(dst + g.ab_beta_offset * sizeof(bf16), src + lin.ssm_beta.offset, ab_words * sizeof(bf16));
         a.sync_to_device();
 
-        const std::pair<int, int> p{LAYER_IN[i], LAYER_OUT[i]};
+        const std::pair<int, int> p{s.layer_in[i], s.layer_out[i]};
         size_t k = std::find(pairs.begin(), pairs.end(), p) - pairs.begin();
         if (k == pairs.size()) {
             pairs.push_back(p);
             s.gdn_apps.push_back(s.vmgr->create_app());
-            q35v::gen_gdn_seq(s.gdn_apps.back().seq(), g, (size_t)p.first * LD, (size_t)p.second * LD);
+            q35v::gen_gdn_seq(s.gdn_apps.back().seq(), g, (size_t)p.first * s.LD, (size_t)p.second * s.LD);
         }
         s.gdn_runs[i] = s.gdn_apps[k].create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.aux[i], this->kv_caches[i]);
     }
     s.attn_app = s.vmgr->create_app();
-    s.lm = std::make_unique<q35v::lm8>(s.vmgr->create_app(), this->lm_head_weights);
+    s.lm = std::make_unique<q35v::lm8>(s.vmgr->create_app(), this->lm_head_weights, s.D);
     s.ready = true;
     return true;
 }
@@ -164,9 +197,11 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
     const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
     if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
-    if ((int)desc.D != dq::D || this->vocab_size != dq::VOCAB || desc.num_hidden_layers != 32) return warn("not the 4B target");
+    if (this->vocab_size != dq::VOCAB || desc.num_hidden_layers != 32) return warn("not a Qwen3.5 4B / 9B target");
     this->spec = std::make_unique<qwen35_spec>();
     qwen35_spec& s = *this->spec;
+    s.D = (int)desc.D;
+    s.LD = (size_t)qwen35_spec::R * s.D;
     if (const char* e = std::getenv("QWEN35_COMMIT_SYNC")) s.commit_sync = std::strcmp(e, "0") != 0;
     if (const char* e = std::getenv("QWEN35_COMMIT_THREADS")) s.commit_threads = std::clamp(std::atoi(e), 1, 32);
     if (const char* e = std::getenv("QWEN35_FALLBACK_CYCLES")) s.fb_cycles = std::max(0, std::atoi(e));
@@ -177,15 +212,29 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         if (std::ifstream cf(utils::path_join(dir, "config.json")); cf) {
             const nlohmann::json c = nlohmann::json::parse(cf);
             mask_id = c.value("mask_token_id", mask_id);
-            const std::vector<int> want{2, 10, 17, 24, 29};
-            if (c.contains("aux_hidden_state_layer_ids") && c["aux_hidden_state_layer_ids"].get<std::vector<int>>() != want)
-                throw std::runtime_error("aux_hidden_state_layer_ids are not 2, 10, 17, 24, 29");
+            // the taps: dflash_config.target_layer_ids are layers, aux_hidden_state_layer_ids hidden_states (layer + 1)
+            if (c.contains("dflash_config")) {
+                const nlohmann::json& d = c["dflash_config"];
+                mask_id = d.value("mask_token_id", mask_id);
+                if (d.contains("target_layer_ids")) s.tap_layer = d["target_layer_ids"].get<std::vector<int>>();
+            } else if (c.contains("aux_hidden_state_layer_ids")) {
+                for (int id : c["aux_hidden_state_layer_ids"].get<std::vector<int>>()) s.tap_layer.push_back(id - 1);
+            }
         }
+        if (s.tap_layer.empty()) s.tap_layer.assign(TAPS_4B, TAPS_4B + 5);
         if (mask_id < 0 || mask_id >= dq::VOCAB) throw std::runtime_error("mask_token_id out of range");
+        if (std::adjacent_find(s.tap_layer.begin(), s.tap_layer.end(), std::greater_equal<int>()) != s.tap_layer.end() ||
+            s.tap_layer.front() < 0 || s.tap_layer.back() >= (int)desc.num_hidden_layers)
+            throw std::runtime_error("the tap layers are not strictly ascending layers of the target");
+        s.NTAP = (int)s.tap_layer.size();
+        std::vector<bool> attn(desc.num_hidden_layers);
+        for (int i = 0; i < (int)attn.size(); i++) attn[i] = is_attn_layer(i);
+        if (!make_slots(s, attn)) throw std::runtime_error("no verify slot layout for the tap layers");
         this->spec_make_verify();
 
         auto dr = std::make_unique<dq::drafter>();
         dr->load(wfile);
+        if (dr->dims().D != s.D || dr->dims().NTAP != s.NTAP) throw std::runtime_error("the drafter's hidden size or taps disagree with the target");
         std::vector<int> ids;
         if (std::ifstream f(vfile); f) {
             for (int id; f >> id;)
@@ -196,7 +245,7 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         if (ids.empty()) throw std::runtime_error("no " + vfile);
         // the pruned head's rows of the tied Q8_0 lm_head ([N/32][K/256] blocks: 32 x 8 bf16 scales, 32 x 256 int8)
         constexpr size_t QB = 512 + 32 * 256;
-        const int cbs = dq::D / 256;
+        const int cbs = s.D / 256;
         if (lm_head_q80.size() < (size_t)(dq::VOCAB / 32) * cbs * QB) throw std::runtime_error("the lm_head is not Q8_0 [VOCAB][D]");
         const u8* q = lm_head_q80.data();
         auto row = [q, cbs](int id, float* dst) {
@@ -212,18 +261,18 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         head_rows = ids.size();
         auto mm = std::make_unique<dq::npu_matmul>(s.vmgr);
         dr->set_backend(mm.get());
-        buffer<bf16> e(dq::D);
+        buffer<bf16> e(s.D);
         this->embed_forward(mask_id, e);
-        s.mask_emb.resize(dq::D);
-        s.anchor_emb.resize(dq::D);
-        for (int i = 0; i < dq::D; i++) s.mask_emb[i] = (float)e[i];
+        s.mask_emb.resize(s.D);
+        s.anchor_emb.resize(s.D);
+        for (int i = 0; i < s.D; i++) s.mask_emb[i] = (float)e[i];
         s.df_mm = std::move(mm);
         s.df = std::move(dr);
     } catch (const std::exception& ex) {
         this->spec.reset();
         return warn(ex.what());
     }
-    s.taps.assign((size_t)qwen35_spec::TAP_WINDOW * qwen35_spec::NTAP * qwen35_spec::D, 0);
+    s.taps.assign((size_t)qwen35_spec::TAP_WINDOW * s.NTAP * s.D, 0);
     // the prompt's prime on the prefill's mm_acc16 context (qwen3_5vl_prime.hpp); QWEN35_PRIME_8ROW=1: 8 rows at a time
     if (const char* e = std::getenv("QWEN35_PRIME_MIN_ROWS")) s.prime_min_rows = std::max(1, std::atoi(e));
     if (const char* e = std::getenv("QWEN35_PRIME_CHECK")) s.prime_check = std::strcmp(e, "0") != 0;
@@ -247,16 +296,15 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>&) {
 #endif
 
 bool qwen3_5vl_npu::Impl::spec_tapped(int layer_idx) {
-    return this->spec && std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx)
-        != qwen35_spec::TAP_LAYER + qwen35_spec::NTAP;
+    return this->spec && std::find(this->spec->tap_layer.begin(), this->spec->tap_layer.end(), layer_idx) != this->spec->tap_layer.end();
 }
 
 void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;
     s.kv_host_ok = false;
-    const int k = (int)(std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx) - qwen35_spec::TAP_LAYER);
-    if (k == qwen35_spec::NTAP) return;
+    const int k = (int)(std::find(s.tap_layer.begin(), s.tap_layer.end(), layer_idx) - s.tap_layer.begin());
+    if (k == s.NTAP) return;
     const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
 #if !defined(FLM_USE_HRX)
     // the prime's rows [pos0 + from, pos0 + L_in) (spec_prime's lo / hi): the tap packed into the prime's x while the
@@ -264,7 +312,7 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
     static const bool no_pack_ahead = std::getenv("QWEN35_NO_PRIME_PACK_AHEAD") != nullptr;
     if (s.prime && !s.df_broken && !no_pack_ahead && L_in - from >= s.prime_min_rows) {
         try {
-            s.prime->pack_tap(k, hs + (size_t)from * qwen35_spec::D, pos0 + from, pos0 + L_in, [&s](int pos) { return s.tap_row(pos); });
+            s.prime->pack_tap(k, hs + (size_t)from * s.D, pos0 + from, pos0 + L_in, [&s](int pos) { return s.tap_row(pos); });
         } catch (const std::exception& ex) {
             header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
             s.prime.reset();
@@ -273,8 +321,8 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
     if (!s.prime || s.df_broken || no_pack_ahead || L_in - from < s.prime_min_rows)
 #endif
     for (int l = from; l < L_in; l++)
-        std::memcpy(s.tap_row(pos0 + l) + (size_t)k * qwen35_spec::D, hs + (size_t)l * qwen35_spec::D, qwen35_spec::D * sizeof(bf16));
-    if (k == qwen35_spec::NTAP - 1) {
+        std::memcpy(s.tap_row(pos0 + l) + (size_t)k * s.D, hs + (size_t)l * s.D, s.D * sizeof(bf16));
+    if (k == s.NTAP - 1) {
         // contiguous with what is kept, or a new window
         if (s.tap_hi != pos0 || s.tap_lo > pos0) s.tap_lo = pos0 + from;
         s.tap_hi = pos0 + L_in;
@@ -351,7 +399,9 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     (void)out;
     s.sc.declines++;
 #else
-    constexpr int R = qwen35_spec::R, D = qwen35_spec::D, NTAP = qwen35_spec::NTAP;
+    constexpr int R = qwen35_spec::R;
+    const int D = s.D, NTAP = s.NTAP, SLOTS = s.slots;
+    const size_t LD = s.LD;
     const int k = std::min(max_draft, R - 1);
     const int pos = this->current_context_length, gidx = this->general_token_idx;
     if (s.al.MAX_L != (int)this->MAX_L) {
@@ -380,16 +430,16 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             s.rope[i].sync_range_to_device_exact(0, (size_t)R * rd * sizeof(bf16));
         }
         s.attn_pos = s.attn_gidx = -1;
-        q35v::gen_attn_seq(s.attn_app.seq(), s.al, p, 0, LD, q35v::attn_rtp{});
+        q35v::gen_attn_seq(s.attn_app.seq(), s.al, p, 0, s.LD, q35v::attn_rtp{});
         s.attn_runs.resize(desc.num_hidden_layers);
         for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
             if (!is_attn_layer(i)) continue;
-            // layer 23 reads S1 and writes T3: the same sequence one slot up
-            if (LAYER_IN[i] == S0)
+            // a layer reading slot n > 0 (the 4B's layer 23 reads S1 and writes T3): the same sequence n slots up
+            if (s.layer_in[i] == S0)
                 s.attn_runs[i] = s.attn_app.create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.rope[i], this->kv_caches[i]);
             else
-                s.attn_runs[i] = s.attn_app.create_run(bound_arg{&s.xbo, LD * sizeof(bf16)}, this->proj_weights[i], this->rms_weights[i],
-                                                       s.rope[i], this->kv_caches[i]);
+                s.attn_runs[i] = s.attn_app.create_run(bound_arg{&s.xbo, (size_t)s.layer_in[i] * s.LD * sizeof(bf16)}, this->proj_weights[i],
+                                                       this->rms_weights[i], s.rope[i], this->kv_caches[i]);
         }
         s.attn_pos = p;
         s.attn_gidx = gx;
@@ -437,7 +487,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                     s.df->extend_kv(mid, pos - mid, [pr, mid](int t) { return pr->row(mid + t); });
                     if (s.prime_check) {
                         // DIAG: the 8-row prime of the same rows, K / V compared per layer
-                        constexpr int NL = qwen35_dflash2::KV_ROW / 2048, KVD = 1024;
+                        const int NL = s.df->dims().NL, KVD = s.df->dims().KVD();
                         std::vector<float> keep((size_t)(pos - mid) * NL * 2 * KVD);
                         for (int p = mid; p < pos; p++)
                             for (int l = 0; l < NL; l++)
@@ -541,7 +591,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         run_window(rl, "layers");
         }
         t3 = clk::now();
-        // the last layer's rows (S1) and the taps (T3, T0 .. T4: the commit copies them), slots S1 .. SLOTS - 1
+        // the last layer's rows (S1) and the taps (the commit copies them), slots S1 .. SLOTS - 1
         s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)(SLOTS - S1) * LD * sizeof(bf16));
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
         tq = clk::now();
@@ -645,7 +695,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         const uint16_t* xs = reinterpret_cast<const uint16_t*>(s.xbo.data());
         for (int r = 0; r < commit; r++)
             for (int t = 0; t < NTAP; t++)
-                std::memcpy(s.tap_row(pos + r) + (size_t)t * D, xs + (size_t)TAP_SLOT[t] * LD + (size_t)r * D, D * sizeof(uint16_t));
+                std::memcpy(s.tap_row(pos + r) + (size_t)t * D, xs + (size_t)s.tap_slot[t] * LD + (size_t)r * D, D * sizeof(uint16_t));
         s.tap_hi = pos + commit;
         s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
         // the verify does not use the decode sequence: it is rebuilt when one-token decode needs it (spec_settle)
@@ -729,8 +779,8 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
                            c.prime_rows ? c.prime_us / 1e3 / c.prime_rows : 0.0);
     n += std::snprintf(buf + n, sizeof buf - n, "      Extend  (%llu rows):                %9.1f ms  %5.1f%%  %8.2f ms/cycle\n",
                        (unsigned long long)c.extend_rows, c.extend_us / 1e3, pct(c.extend_us), c.extend_us / 1e3 / c.cycles);
-    n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, 5 layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
-                       (unsigned long long)c.cycles, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, %d layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
+                       (unsigned long long)c.cycles, this->spec->df->dims().NL, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "        draft phases: dyn %.2f, attn %.2f, mm %.2f, elem %.2f, lm %.2f, sel %.2f (ms/pass)\n",
                        c.d_dyn * 1e3 / c.cycles, c.d_attn * 1e3 / c.cycles, c.d_mm * 1e3 / c.cycles, c.d_elem * 1e3 / c.cycles,
                        c.d_lm * 1e3 / c.cycles, c.d_sel * 1e3 / c.cycles);

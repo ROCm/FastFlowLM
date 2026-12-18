@@ -38,10 +38,18 @@ namespace cpu_ref {
 // --------------------------------------------------------------------------
 // Qwen3.8-27B geometry (config.json of Qwen/Qwen3.8-27B, revision 1d4bf0f)
 // --------------------------------------------------------------------------
+// host.mk defines HOST_MODEL_<MODEL_TYPE>; Qwen3.5-9B differs in the widths and
+// L_V_HEADS (config.json of Qwen/Qwen3.5-9B).
 namespace q38 {
+#ifdef HOST_MODEL_QWEN3_5_9B
+constexpr int MODEL_DIM         = 4096;
+constexpr int NUM_HIDDEN_LAYERS = 32;
+constexpr int INTERMEDIATE_SIZE = 12288;
+#else
 constexpr int MODEL_DIM         = 5120;
 constexpr int NUM_HIDDEN_LAYERS = 64;
 constexpr int INTERMEDIATE_SIZE = 17408;
+#endif
 // Which layers this xclbin is for. Layer i is full attention iff (i+1)%4 == 0,
 // and those are ../../gated_attention_verify's; the other three in four are
 // gated delta net and are what everything below describes.
@@ -49,7 +57,11 @@ constexpr int FULL_ATTN_INTERVAL = 4;
 
 // gated delta net
 constexpr int L_QK_HEADS   = 16;
+#ifdef HOST_MODEL_QWEN3_5_9B
+constexpr int L_V_HEADS    = 32;
+#else
 constexpr int L_V_HEADS    = 48;
+#endif
 constexpr int L_EXPAND     = L_V_HEADS / L_QK_HEADS;        // 3
 constexpr int L_K_HEAD_DIM = 128;
 constexpr int L_V_HEAD_DIM = 128;

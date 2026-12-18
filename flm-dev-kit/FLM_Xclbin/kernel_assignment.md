@@ -330,9 +330,17 @@ engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 | `GateDeltaNet_prefill.xclbin` | `xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill` | Peano |
 | `layer.xclbin` | `xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_9B` | Peano |
 | `lm_head.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B` | Peano |
+| `lm_head_q4k.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K` | Peano |
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
+| `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches_9b` | Peano |
+| `verify.xclbin` | `xclbins-Qwen3_5_verify_switches_9b` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_9B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_9B-VISION-MM` | Peano |
+
+As for the 4B, decode reads the lm_head re-quantized to q4_k at load (`lm_head_q4k.xclbin`; `QWEN35_LMHEAD_Q8=1` keeps
+`lm_head.xclbin`), and speculative decoding (`qwen3.5-dflash2:9b`, which uses this folder) adds `verify.xclbin` with
+`qwen3_5_verify.switches`: the 4B's verify apps built for the 9B (`Qwen3_5/verify_switches_9b` builds both; the
+drafter's attention head dim is 128). The XRT engine only; HRX runs `qwen3.5-dflash2:9b` as plain decode.
 
 #### Qwen3.5-Omni
 

@@ -34,6 +34,7 @@ from .hy_mem import HyMemory30BA3B
 from .minicpm_v_35b import MiniCPM_V_35B_A3B
 from .dflash import DFlash
 from .qwen38_dflash2 import Qwen38DFlash2
+from .qwen35_dflash2 import Qwen35DFlash2
 from .inkling2_dflash2 import Inkling2DFlash2
 from .lfm3_dspark import LFM3DSpark
 from .d1_omni import D1Omni

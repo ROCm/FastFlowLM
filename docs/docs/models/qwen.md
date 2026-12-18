@@ -596,6 +596,52 @@ The `-r` option determines the image's height:
 
 ---
 
+## 🧩 Model Card: [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) with the [DFlash 2 draft](https://huggingface.co/SpaceB-Lab/Qwen3.5-9B-DFlash2)
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`qwen3.5:9b`](#-model-card-qwen35-9b), decoded with SpaceB Lab's DFlash 2 draft. The draft reads features of eight layers of the main model, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** @@SPEEDX@@x the decode speed of `qwen3.5:9b` over 104 mixed prompts (@@TPS_D@@ against @@TPS_B@@ tokens per second), from @@HI@@ to @@LO@@ ([benchmarks](https://fastflowlm.com/docs/benchmarks/qwen3.5_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen3.5:9b`
+- **Packages:** two downloads. The main weights are the `qwen3.5:9b` package (`Qwen3.5-9B-NPU2`); the draft is [`Qwen3.5-9B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen3.5-9B-DFlash2-NPU2) (1054 MiB). `flm pull qwen3.5-dflash2:9b` downloads whichever is missing
+- **Draft:** 6 layers, Q4_K, a 64k-token output vocabulary (the main model still checks every token over the full vocabulary)
+- **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **License:** the draft is [Apache-2.0](https://huggingface.co/SpaceB-Lab/Qwen3.5-9B-DFlash2); the main model's license applies to the main weights
+- **FastFlowLM:** 1.0.17 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen3.5-dflash2:9b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen3.5-dflash2:9b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen3.5-dflash2:9b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function with a docstring, decoding about @@SMOKEX@@x faster than with `qwen3.5:9b` (most of the draft is accepted on code).
+
+📝 **Note:**
+
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding (see [`qwen3.5-dflash2:4b`](#-model-card-qwen35-4b-with-the-dflash-2-draft)), so the reply follows the request as without speculation.
+- Greedy output can differ from `qwen3.5:9b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Over 104 prompts the mean top-20 KL divergence of the checked rows is @@KL_VERIFY@@; both are about @@KL_BF16@@ from the BF16 model.
+- Speculation is only worth it when the draft is right often enough. After 8 steps of a reply with fewer than @@FALLBACK@@ tokens per step, the engine decodes the rest of that reply one token at a time.
+- Long context gains less: a step checks its 8 positions against the whole context. @@LONGCTX@@
+- The draft sees the last 2048 tokens of the conversation. After a saved prompt is reused (server mode prefix cache) it starts without the reused part and fills up again from the tokens that follow, so the first steps accept less.
+- `FLM_DISABLE_SPECULATION=1` in the environment loads the draft but decodes one token at a time: the tag then answers exactly like `qwen3.5:9b`.
+- Part of each step runs on the CPU, so heavy foreign CPU load slows decoding. Speculative decoding needs the XRT runtime; under HRX the tag decodes one token at a time.
+- `flm remove qwen3.5-dflash2:9b` removes only the draft package; `qwen3.5:9b` stays installed.
+
+---
+
 ## 🧩 Model Card: [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)
 
 - **Type:** Image-Text-to-Text
