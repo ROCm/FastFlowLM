@@ -127,12 +127,14 @@ private:
     /// \brief groups a layer's experts are split into, pipelined against each other
     ///        (FLINT_BATCH_GROUPS): more groups hide more of the gather / scatter but
     ///        add dispatches, and short chunks get small groups.
-    ///        Default 1: measured bit-identical and faster than 4 at every tested
-    ///        prefill length (45 / 970 / 1938 tok) -- the extra groups add device
-    ///        padding + host sequence/ELF build that outweighs the gather/scatter
-    ///        overlap and even inflate npu_busy (~+13%). Override with the env var
-    ///        for experiments or very long (>2k-tok) single chunks (untested there).
-    int batch_groups = std::max(1, std::getenv("FLINT_BATCH_GROUPS") ? std::atoi(std::getenv("FLINT_BATCH_GROUPS")) : 1);
+    ///        Default 4. NOTE: G=1 currently measures FASTER (TTFT -3.6%/-4.7% at
+    ///        970/1938 tok, npu_busy -13%) because each extra dispatch costs ~2.8 ms
+    ///        of pure device overhead, which outweighs the gather/scatter it hides --
+    ///        see perf_prof/FLINT_PREFILL_IDLE_ATTRIBUTION.md. We deliberately keep 4:
+    ///        that per-dispatch tax is the thing being fixed in source HRX, and the
+    ///        grouping is the structure that pays off once it is. Set
+    ///        FLINT_BATCH_GROUPS=1 for the current fastest config.
+    int batch_groups = std::max(1, std::getenv("FLINT_BATCH_GROUPS") ? std::atoi(std::getenv("FLINT_BATCH_GROUPS")) : 4);
 
     // FLINT_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
     enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_SYNC,
