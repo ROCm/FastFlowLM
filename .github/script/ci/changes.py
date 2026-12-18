@@ -371,7 +371,24 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              speech code, every dev-kit engine), "http" when that is the HTTP
              plumbing alone (HTTP_PANEL): every product test job's chat suite
              runs that panel (npu_test plan.py PANELS), not one model of every
-             family (Decision.panel). Empty when the change is confined to its
+             family (Decision.panel). "model" instead of "server" on a pull
+             request that touches model families (families,
+             one_model_families, new_models, devkit_families) and reaches
+             beyond them only through code no family owns (UNCONFINE_KINDS
+             "shared": a model's pull request that also edits, say,
+             src/include/minja/minja.hpp, the Jinja engine every chat
+             template goes through; no test or harness file, no speech code,
+             asr_full false, not every dev-kit engine), none of it the HTTP
+             plumbing (HTTP_PANEL's four headers), which keeps "http" alone
+             and "server" beside other such code, so the suites keep their
+             fixed models for it: the product test jobs run one stand-in
+             model, gemma4-it:e2b (PANELS["model"]), in chat, api and
+             prefix_cache, beside the touched families and the new models
+             (in prefix_cache the new models only), and no other suite's
+             fixed models, serving's included: the rest of the server code
+             the serving suite tests (the NPU queue, /api/cancel,
+             /v1/models) beside a model change is the merge queue's to test
+             (Decision.model_panel). Empty when the change is confined to its
              families (families_only) or its reach is not known file by file
              (tier_block), and on every other event, which keep the whole tier
   summary    one line for the job log
@@ -391,12 +408,16 @@ none (drop_unchanged): a Python file's comments or formatting (the same
 syntax tree and tokens), the seconds in devkit_engine_seconds.json.
 Anything else in those files, a wiring change that reaches no family the
 head catalog lists, and no git base (--files without --base) keep the
-path's rules. The merge queue and the push to main always do, so the NPU
-and HIPEP tiers run whole before main has the change; the dev kit, which
-no merge queue run builds, is built by the push to main
-(devkit-engines-main: every engine for the engine build CI, the timings
-among it, a smoke build for the rest of the dev-kit CI) and whole by the
-nightly, and the CI unit tests run on every event.
+path's rules (a registry or the link list is then code no family owns:
+beside the families a pull request touches, the stand-in panel, model;
+beside a family speech code serves, speech code too, which its wiring
+read would be: the server panel and the whole ASR set, add_unread_wiring).
+The merge queue and the push to main always do, so the NPU and HIPEP
+tiers run whole before main has the change; the dev kit, which no merge
+queue run builds, is built by the push to main (devkit-engines-main: every
+engine for the engine build CI, the timings among it, a smoke build for
+the rest of the dev-kit CI) and whole by the nightly, and the CI unit tests
+run on every event.
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
 range git cannot diff (shallow clone, force-push), counts as "everything
@@ -1720,6 +1741,23 @@ TEST_SCOPES = (
      r"|src/schemas/|src/cmake/FastFlowLMModelExtension[^/]*\.cmake(\.in)?$", {"chat"}),
 )
 
+# The rest of the NPU test harness, what the NPU test jobs run besides the
+# package and the tests (build-and-test.yml's "Collect test scripts"): the
+# npu_test package (the runner, plan, client, server and reports every suite
+# goes through; TEST_SCOPES and ASR_ONLY hold its suites' own files), the
+# npu-test action, which turns the changes job's outputs into run.py's
+# suites, models, case tiers and sensitivities, and install-package, which
+# puts the package under test in place. It belongs to no model family, and,
+# as a test does, it can change what any model's cases check, so it
+# unconfines as "tests" (UNCONFINE_KINDS), not "shared": a model change
+# beside it keeps the server panel. ci_select.py asks the same of it (its
+# manifest gives the npu_test package impact harness, the two actions impact
+# workflow). build-and-test.yml, which hands the test jobs their inputs among
+# every other job's, is not the harness: it counts as shared code, as the
+# rest of the CI no family owns does, and a model change beside it runs the
+# stand-in panel (the merge queue runs the whole tier).
+NPU_TEST_HARNESS = re.compile(r"^\.github/(script/npu_test/|actions/(npu-test|install-package)/)")
+
 
 def gpu_suite_test(path: str) -> bool:
     """Whether path tests a suite Test Windows HIPEP runs (TEST_SCOPES,
@@ -2225,8 +2263,15 @@ class Decision:
     # The API test modules the change adds or edits (api_modules, API_TEST_MODULE).
     api_modules: list = field(default_factory=list)
     # Why some changed product file reaches beyond the families it names
-    # (families_only); None while every one is confined to its families.
+    # (families_only): the first such file's reason; None while every one is
+    # confined to its families.
     unconfined: Optional[str] = None
+    # The kinds of every such file (UNCONFINE_KINDS, unconfine): beside the
+    # families a pull request touches, code no family owns alone ("shared")
+    # runs the stand-in panel (model_panel), unless some of it is the HTTP
+    # plumbing (panel_kinds "http"), which keeps its panel; a test or harness
+    # file or speech code keeps the server panel.
+    unconfined_kinds: set = field(default_factory=set)
     # The dev-kit change needs every engine's families (add_devkit_families).
     devkit_everything: bool = False
     # panel (see the docstring): the kinds of shared code the changed files
@@ -2238,9 +2283,17 @@ class Decision:
     panel_kinds: set = field(default_factory=set)
     tier_block: Optional[str] = None
 
-    def unconfine(self, why: str) -> None:
+    def unconfine(self, why: str, kind: str) -> None:
+        """A changed product file reaches beyond the families it names: why
+        (the first such file's reason is the one kept, unconfined), and of
+        what kind (UNCONFINE_KINDS; every file's is kept, unconfined_kinds),
+        which decides between the server panel and the stand-in one
+        (model_panel)."""
+        if kind not in UNCONFINE_KINDS:
+            raise ValueError(f"unconfine kind {kind!r} is not one of {', '.join(UNCONFINE_KINDS)}")
         if self.unconfined is None:
             self.unconfined = why
+        self.unconfined_kinds.add(kind)
 
     def panel(self) -> str:
         """panel (see the docstring): on a pull request whose change reaches
@@ -2251,18 +2304,88 @@ class Decision:
         plumbing alone (HTTP_PANEL); "server" for anything else: code no
         family owns (the server, the chat formats, the NPU runtime, the
         AutoModel glue), the tests and harness, speech code, or every dev-kit
-        engine rebuilt from shared code. A fault that shows on other models
-        only is the merge queue's to find: it runs the whole tier (after a
-        dev-kit swap, every swapped engine's families in full) before main
-        has the change. Empty when the change is confined to its families
-        (families_only; a new model's lines in the AutoModel registries and
-        the engine link list are, model_wiring, but a speech family's), when
-        its reach is not known file by file (tier_block; the changed files
-        unknown), and on every other event, which keep the whole tier."""
+        engine rebuilt from shared code. "model", the stand-in panel, in
+        place of "server" for a model change that reaches beyond its
+        families only through code no family owns, none of it the HTTP
+        plumbing, whose change keeps "http" or "server" (model_panel). A
+        fault that shows on other models only is the merge queue's to
+        find: it runs the whole tier (after a dev-kit swap, every swapped
+        engine's families in full) before main has the change. Empty when
+        the change is confined to its families (families_only; a new model's
+        lines in the AutoModel registries and the engine link list are,
+        model_wiring, but a speech family's), when its reach is not known
+        file by file (tier_block; the changed files unknown), and on every
+        other event, which keep the whole tier."""
         if not (self.pull_request and (self.run_tests or self.devkit_families)) or self.tier_block \
                 or not (self.panel_kinds or self.devkit_everything):
             return ""
+        if self.model_panel():
+            return "model"
         return "http" if self.panel_kinds == {"http"} and not self.devkit_everything else "server"
+
+    def model_panel(self) -> bool:
+        """Whether a pull request's panel, when it runs one, is the stand-in
+        ("model"): the change touches model families (families,
+        frontend_families, new_models or devkit_families: a model's own pull
+        request, as a rule; a family's code outside the per-engine layout,
+        SUBSYSTEMS, such as the rerank endpoint or the embedding and
+        decision engines, counts as its family's), and every file that
+        reaches beyond them is code no family owns (unconfined_kinds
+        "shared") other than the HTTP plumbing (below), such as
+        src/include/minja/minja.hpp, the Jinja engine every chat template
+        goes through, which a new model's template may need fixed. The
+        product test jobs then run one stand-in model for that code
+        (npu_test plan.py PANELS["model"], gemma4-it:e2b, which has vision,
+        reasoning and tool calling; its audio is the asr suites', which this
+        panel leaves out) in chat, api and prefix_cache, beside the touched
+        families and the new models (in prefix_cache the new models only),
+        and leave the other suites' fixed models out, as families_only does:
+        a model change whose shared code another model would show broken is
+        the merge queue's to find, which runs the whole tier before main has
+        it. A test or harness file
+        (TEST_SCOPES, NPU_TEST_HARNESS: the npu_test package and the
+        npu-test and install-package actions) or speech code (kinds "tests",
+        "speech"), every dev-kit engine rebuilt (devkit_everything) and a
+        change asr_full reads as speech (an audio line in the shared server
+        files, ASR_SHARED, which the asr and asr_chat lists the stand-in
+        leaves out would test) keep the server panel; so does a change that
+        touches no family, for which no model would stand beside the
+        stand-in.
+
+        The HTTP plumbing (HTTP_PANEL: the four headers add_panel records as
+        panel_kinds "http", which alone run the http panel) is code no
+        family owns too, but beside a model change it keeps the panel it
+        gives without one: "http" when it is the only such code, "server"
+        beside other code no family owns. Every request goes through it (the
+        request checks, which routes take the NPU queue, the error bodies),
+        and with those panels the suites keep their fixed models for it, the
+        serving suite's (the server around the model: a full queue's 503, a
+        cancelled request, an unknown model) among them, which the stand-in
+        leaves out. Those four headers only: the rest of the server code the
+        serving suite tests (the NPU queue and its 503 in
+        WebServer::handle_request, server.cpp and accelerator_queue.hpp; the
+        /api/cancel route, server_routes.cpp; /v1/models and the model
+        switch, rest_handler.cpp) is code no family owns like any other, so
+        beside a model change it runs the stand-in and no serving case, and
+        a fault there is the merge queue's to find. A model's pull request
+        edits rest_handler.cpp often, for its own model's requests (a family
+        check, its image input), which chat and api test on the stand-in and
+        the touched families' models.
+
+        A model's wiring (model_wiring, add_wiring) unconfines nothing: its
+        families count as touched, as their own files' do. A speech family's
+        unconfines as speech code ("speech": the server panel and the whole
+        ASR set). A registry or link-list edit model_wiring does not read as
+        a model's wiring (it fails closed) keeps its path's rules: code no
+        family owns ("shared"), so beside the families the pull request
+        touches it runs the stand-in, as minja.hpp would. Beside a family
+        speech code serves that the change touches, it may be that family's
+        wiring, so it also counts as speech code (add_unread_wiring): the
+        server panel and the whole ASR set, as the wiring read would give,
+        never less."""
+        return (self.unconfined_kinds == {"shared"} and "http" not in self.panel_kinds
+                and not self.devkit_everything and not self.asr_full
+                and bool(self.families or self.frontend_families or self.new_models or self.devkit_families))
 
     def families_only(self) -> bool:
         """families_only (see the docstring): a pull request whose product
@@ -3539,8 +3662,11 @@ def xclbin_folders(head_catalog: dict[str, dict]) -> dict[str, set]:
 # catalog lists (comments or whitespace alone, an unlisted family's line),
 # the same lines come in another order (which registration or library wins
 # can depend on it; within a run, or the lines alone moved across runs), or
-# anything else changed. Every other event keeps those rules: the merge
-# queue's and main's runs test the whole tier, the net for whatever a
+# anything else changed. Beside a family speech code serves that the pull
+# request touches, such an edit may be that family's wiring, so it is speech
+# code too, as the wiring read would be (add_unread_wiring): failing closed
+# never tests less than reading. Every other event keeps those rules: the
+# merge queue's and main's runs test the whole tier, the net for whatever a
 # registration or a link does beyond its families (Decision.families_only).
 BUILTIN_BACKENDS = "src/common/AutoModel/builtin_backends.cpp"
 PRODUCT_CMAKE = "src/CMakeLists.txt"
@@ -3996,15 +4122,22 @@ def add_wiring(d: Decision, path: str, wiring: Wiring, head_catalog: dict[str, d
     """What a model's wiring (model_wiring) selects on a pull request: its
     families, as their frontend's or engine's (add_family_hit), the suites
     that test them, and Test Windows HIPEP for those with an oga-hipep entry
-    (gpu_path_families), as a frontend of theirs would. A family speech code
-    serves (Wiring.speech) also gets what an ASR_ONLY file does: the whole
-    ASR set (asr_full) and the server panel, which unconfines the change."""
+    (gpu_path_families), as a frontend of theirs would. It unconfines
+    nothing: its families are the touched ones, beside which code no family
+    owns runs the stand-in panel (Decision.model_panel). A family speech
+    code serves (Wiring.speech) also gets what an ASR_ONLY file does: the
+    whole ASR set (asr_full) and the server panel, which unconfines the
+    change as speech code (UNCONFINE_KINDS "speech"), so the stand-in panel
+    never runs for it; so does a registry or link-list edit model_wiring
+    does not read, beside such a family the change touches
+    (add_unread_wiring)."""
     if not wiring.families:
         return
     add_family_hit(d, path, (wiring.why, wiring.families), wiring.frontend)
     d.add_suites(family_suites(wiring.families, head_catalog))
     if wiring.speech:
-        d.unconfine(f"{path} wires the speech code of {', '.join(wiring.speech)}, which the whole ASR set tests")
+        d.unconfine(f"{path} wires the speech code of {', '.join(wiring.speech)}, which the whole ASR set tests",
+                    "speech")
         add_panel(d, path)
         d.asr_full = True
         d.add_suites({"asr"})
@@ -4012,6 +4145,53 @@ def add_wiring(d: Decision, path: str, wiring: Wiring, head_catalog: dict[str, d
     if gpu:
         d.gpu_path_families |= gpu
         d.reach_hipep(f"{path}: {', '.join(sorted(gpu))} also run oga-hipep models, which Test Windows HIPEP tests")
+
+
+def add_unread_wiring(d: Decision, code: list[str], wired: dict, tables: FamilyTables,
+                      head_catalog: dict[str, dict]) -> None:
+    """A pull request's registry or link-list edit that model_wiring did
+    not read as a model's wiring (WIRING_FILES among code, not in wired: it
+    fails closed, and its path decides it, as code no family owns, "shared")
+    beside a family speech code serves (speech_families) that the change
+    touches: its families and one_model_families, its new models' families,
+    and the families of the dev-kit engines it stages (devkit_families; not
+    every engine's, devkit_everything). The edit may be that family's
+    wiring, a speech model's registrations in an #ifndef FLM_NO_AUDIO block
+    of their own, say, which read would run the whole ASR set and the server
+    panel (add_wiring). Decided by its path alone, beside the touched
+    families it would run the stand-in panel (Decision.model_panel), whose
+    asr suites run no fixed model: the speech the pull request is about
+    would be tested less than its wiring read is, and less than the server
+    panel, which ran before the stand-in, tests it. So it also gets what a
+    speech family's wiring gets: it unconfines the change as speech code
+    (UNCONFINE_KINDS "speech": the server panel) and runs the whole ASR set
+    (asr_full). Failing closed then never tests less than reading the
+    wiring would. Beside families no speech code serves, the path's rules
+    alone decide it (beside the touched families, the stand-in). Called
+    after the catalog files (add_catalog_files), which add a new model's
+    family; ci_select.py calls it too."""
+    if not d.pull_request:
+        return
+    unread = [f for f in code if f in WIRING_FILES and f not in wired]
+    if not unread:
+        return
+    touched = d.families | d.frontend_families | {
+        family_of(head_catalog[m]) for m in d.new_models if m in (head_catalog or {})}
+    if not d.devkit_everything:
+        touched |= d.devkit_families
+    speech = sorted(speech_families(tables) & touched)
+    if not speech:
+        return
+    for path in unread:
+        d.unconfine(f"{path} is not read as a model's wiring, beside {', '.join(speech)}, which speech code serves",
+                    "speech")
+        add_panel(d, path)
+    d.asr_full = True
+    d.add_suites({"asr"})
+    more = f" and {len(unread) - 1} more" if len(unread) > 1 else ""
+    d.reasons.append(f"{unread[0]}{more}: not read as a model's wiring, beside {', '.join(speech)}, which speech code "
+                     "serves (speech_families) and the change touches: it may be their wiring, so it gets what "
+                     "theirs read does, the whole ASR set and the server panel (as speech code), not the stand-in")
 
 
 def load_devkit_engines(text: Optional[str] = None) -> Optional[DevkitEngines]:
@@ -4482,17 +4662,19 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         # suites come from those families (engine or frontend code, an engine
         # library); a test, harness or ASR file, or one no family owns, can
         # affect any model its suites run, and runs a panel on a pull request
-        # (add_panel). The catalog files are judged by their entries
-        # (add_catalog_files), oga-hipep-only code by its job.
+        # (add_panel; of its kind, UNCONFINE_KINDS). The catalog files are
+        # judged by their entries (add_catalog_files), oga-hipep-only code by
+        # its job.
         if path not in (MODEL_LIST, MODEL_INFO) and not (GPU_ONLY.match(path) and not (hit and hit[1])):
             if test_scoped:
-                d.unconfine(f"{path} changes tests or the harness")
+                d.unconfine(f"{path} changes tests or the harness", "tests")
                 add_panel(d, path)
             elif ASR_ONLY.match(path):
-                d.unconfine(f"{path} is speech code the whole ASR set tests")
+                d.unconfine(f"{path} is speech code the whole ASR set tests", "speech")
                 add_panel(d, path)
             elif not (hit and hit[1]):
-                d.unconfine(f"{path} belongs to no model family")
+                d.unconfine(f"{path} belongs to no model family",
+                            "tests" if NPU_TEST_HARNESS.match(path) else "shared")
                 add_panel(d, path)
         for name in sorted(scope or ()):
             new = set(SUITE_FAMILIES.get(name, ())) - d.families
@@ -4532,6 +4714,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 
     add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     drop_unlisted_families(d, head_catalog)
+    add_unread_wiring(d, code, wired, tables, head_catalog)
     add_asr(d, [f for f in code if ASR_ONLY.match(f)], [f for f in code if ASR_SHARED.match(f)], git)
     return d
 
@@ -4549,9 +4732,38 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 # has the change, as pushes to main and the nightly do. The dev-kit engines
 # a change rebuilds all of (the HRX pin, a library the engines link, shared
 # engine code) are staged all the same; devkit_stage.py loads no extra model
-# for them when the jobs run a panel (--panel).
+# for them when the jobs run a panel (--panel). A model change, one that
+# touches model families and reaches beyond them through code no family owns
+# alone (a model's pull request that fixes the chat template engine for its
+# template, say), runs the stand-in panel instead (model): one model for that
+# code beside the touched families and the new models, and no other suite's
+# fixed models (Decision.model_panel). Not when some of that code is the HTTP
+# plumbing, these four headers, which every request goes through (which
+# routes take the NPU queue, the error bodies): with the http and server
+# panels the suites run their fixed models for it, the serving suite's
+# among them, and with the stand-in none, so beside a model change it keeps
+# http when it is the only such code, and server beside other code no family
+# owns. These four only: the rest of the server code the serving suite tests
+# (the queue and its 503 in server.cpp and accelerator_queue.hpp, the
+# /api/cancel route in server_routes.cpp, /v1/models and the model switch in
+# rest_handler.cpp) is shared code like any other, which beside a model
+# change runs the stand-in and no serving case; the merge queue tests it.
 HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
                         r"|openai_response_id\.hpp)$")
+
+# Why a changed product file reaches beyond the families it names
+# (Decision.unconfine, unconfined_kinds; ci_select.py says the same of the
+# files its manifest rules give the same reach): "shared", code no model
+# family owns; "tests", the tests or the harness (TEST_SCOPES,
+# NPU_TEST_HARNESS), which can change what any model's cases check;
+# "speech", speech code the whole ASR set tests (ASR_ONLY; a speech family's
+# wiring, add_wiring, and beside a family speech code serves that the change
+# touches, a registry or link-list edit not read as wiring,
+# add_unread_wiring). Beside the families a pull request touches, "shared"
+# files alone give the stand-in panel (model_panel), none of them the HTTP
+# plumbing (HTTP_PANEL), which keeps "http" or "server"; any other kind keeps
+# the server panel.
+UNCONFINE_KINDS = ("shared", "tests", "speech")
 
 
 def add_panel(d: Decision, path: str) -> None:
@@ -4737,7 +4949,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                                     "not one model of every other family")
         elif decision.unconfined or decision.devkit_everything:
             decision.reasons.append(f"not families_only: {decision.unconfined or 'every dev-kit engine is rebuilt'}")
-        if decision.panel():
+        if decision.panel() == "model":
+            decision.reasons.append("a model change that reaches beyond its families only through code no family "
+                                    "owns: one stand-in model, gemma4-it:e2b, tests that code in chat, api and "
+                                    "prefix_cache beside the touched families and the new models (in prefix_cache "
+                                    "the new models only), and no other suite runs its fixed models, serving's "
+                                    "included (panel model, npu_test plan.py PANELS); the merge queue runs the "
+                                    "whole tier")
+        elif decision.panel():
             decision.reasons.append(f"every product test job's chat suite runs the {decision.panel()} panel (panel), "
                                     "not one model of every family; the merge queue runs the whole tier")
         elif decision.tier_block:

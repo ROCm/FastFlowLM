@@ -17,7 +17,7 @@ import time
 
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
-from .plan import GPU_BACKENDS, TIERS, Plan, load_catalog
+from .plan import GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
 from .suites import SUITES, ORDER
 
 # Per model. A GPU backend's models are large (qwen3.5-oga-hipep:9b is 7.5 GB)
@@ -61,7 +61,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "one of each that it tests only when touched.")
     parser.add_argument("--asr-full", action="store_true",
                         help="Run the whole ASR evaluation set even on the pr tier, and with "
-                             "--panel asr chat-audio on plan.py's ASR_CHAT_SPEECH too.")
+                             "--panel server or http asr chat-audio on plan.py's ASR_CHAT_SPEECH too.")
     parser.add_argument("--sensitive", type=sensitivities, default=(),
                         help="Comma-separated sensitivities (os, runtime) whose cases the pr "
                              "tier runs whatever their tier: os on the Windows XRT job, "
@@ -105,9 +105,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "--one-model-families) and the required models alone: not one model "
                              "of every family, nor the api suite's fixed models (changes.py "
                              "families_only).")
-    parser.add_argument("--panel", choices=("", "server", "http"), default="",
+    parser.add_argument("--panel", choices=("", *PANELS), default="",
                         help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "
-                             "instead of one model of every family (changes.py panel).")
+                             "instead of one model of every family (changes.py panel). model, the "
+                             "stand-in for a model change's shared code, also runs its model in api and "
+                             "prefix_cache on both OSes in place of their fixed models, and no other "
+                             "suite's fixed models, as --families-only.")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -175,9 +178,16 @@ def pull_budget(args: argparse.Namespace) -> float | None:
 # Test Windows XRT's rest took 11.9 min and its chat part 1.9 (20 pull
 # requests' medians: api 328 s, asr 194, chat 42). Then the chat part also
 # takes CHAT_PANEL_EXTRA, the per-model suites that need no server of the
-# panel's, so the two take about as long. The HRX jobs run no api and keep
-# the plain split. build-and-test.yml's PART_RUNS repeats this
-# (test_merge_queue.py checks they agree).
+# panel's, so the two take about as long. The stand-in panel (--panel model,
+# a model change's shared code) splits the same way: its chat part runs the
+# stand-in, the touched families and the new models in chat, and whatever
+# models the per-model suites still have (those of the touched families and
+# the new models alone: the stand-in leaves their fixed lists out), while
+# rest runs api (the stand-in, the touched families' picks, the new models)
+# and prefix_cache (the stand-in and the new models), and neither part loads
+# a model the server panel's would not (plan.py PANELS, test_plan.py).
+# The HRX jobs run no api and keep the plain split. build-and-test.yml's
+# PART_RUNS repeats this (test_merge_queue.py checks they agree).
 PARTS = ("chat", "rest")
 CHAT_PANEL_EXTRA = ("asr", "embedding", "rerank", "decision")
 

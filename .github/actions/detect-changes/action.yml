@@ -258,6 +258,18 @@ outputs:
       dev-kit engine), "http" when that is the HTTP plumbing alone
       (changes.py panel): the product test jobs' chat suite runs that panel's
       models (npu_test plan.py PANELS) instead of one model of every family.
+      "model" instead of "server" when the change touches model families
+      and reaches beyond them through code no family owns alone (a model's
+      pull request that also edits the chat template engine, say): one
+      stand-in model, gemma4-it:e2b, runs chat, api and prefix_cache beside
+      the touched families and the new models (in prefix_cache the new
+      models only), and no other suite runs its fixed models, serving's
+      included. Not when some of that code is the HTTP plumbing (changes.py
+      HTTP_PANEL's four headers): it keeps "http" alone and "server" beside
+      other such code, and the suites their fixed models. The rest of the
+      server code the serving suite tests (the NPU queue, /api/cancel,
+      /v1/models) beside a model change runs the stand-in, and the merge
+      queue tests it.
       Empty when the change is confined to its families or its reach is not
       known file by file, and on every other event.
     value: ${{ steps.changes.outputs.panel }}

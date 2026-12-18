@@ -110,8 +110,11 @@ inputs:
     default: ""
   panel:
     description: >
-      "server" or "http": on the pr tier, the chat suite runs that panel's
-      models instead of one model of every family (detect-changes panel).
+      "server", "http" or "model": on the pr tier, the chat suite runs that
+      panel's models instead of one model of every family (detect-changes
+      panel); "model", the stand-in for a model change's shared code, also
+      runs its model in api and prefix_cache in place of their fixed models,
+      and no other suite's fixed models.
     required: false
     default: ""
   families-only:

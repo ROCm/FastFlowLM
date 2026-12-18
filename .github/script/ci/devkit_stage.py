@@ -80,10 +80,11 @@ is staged, also the smallest model of each engine the pr tier loads no
 model of, unpicked_engine_models; with --require-all, the dev-kit full
 refresh, every NPU catalog model) and hrx-required (the same for the HRX
 jobs: the unpicked models go to the jobs of the runtimes staged; none
-with --panel, when the jobs run a panel on this pull request and load its
-models only, and the merge queue loads the rest). When something is
-staged, suites and hrx-suites are never empty: flm links every engine at
-start-up, so any chat run loads a staged engine.
+with --panel, when the jobs run a panel on this pull request (any of
+npu_test plan.py PANELS: server, http, or model, the stand-in beside the
+touched families) and load its models only, and the merge queue loads the
+rest). When something is staged, suites and hrx-suites are never empty:
+flm links every engine at start-up, so any chat run loads a staged engine.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -128,7 +129,7 @@ import devkit_overlay  # noqa: E402
 import devkit_swap  # noqa: E402
 
 sys.path.insert(0, str(HERE.parent))
-from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, SUITE_MODELS  # noqa: E402
+from npu_test.plan import NON_CHAT_FAMILIES, PANELS, PR_CHAT, SUITE_MODELS  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]
 MANIFEST_SCHEMA = 2
@@ -391,10 +392,11 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     unpicked = [m for m in unpicked_engine_models(catalog, engines, units) if m not in required] if every else []
     runtimes = set(csv(args.runtimes))
     # Test jobs that run a panel on this pull request (--panel, changes.py
-    # panel) load the panel's models, not the pr tier's, and get none of
-    # these either: the merge queue, which runs the whole tier and, after the
-    # swap, every swapped engine's families in full, loads the staged engines
-    # before main has them.
+    # panel) load the panel's models, not the pr tier's (with the stand-in
+    # panel, model, its one model beside the touched families and the new
+    # models), and get none of these either: the merge queue, which runs the
+    # whole tier and, after the swap, every swapped engine's families in
+    # full, loads the staged engines before main has them.
     panel = getattr(args, "panel", "")
     if unpicked and panel:
         plan.notes.append(f"every engine is staged; the test jobs run the {panel} panel and load its models "
@@ -563,8 +565,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args.libs = parse_libs(args.libs, parser)
     if not csv(args.runtimes) or set(csv(args.runtimes)) - {"xrt", "hrx"}:
         parser.error(f"--runtimes {args.runtimes!r}: expected a comma-separated subset of xrt, hrx")
-    if args.panel not in ("", "server", "http"):
-        parser.error(f"--panel {args.panel!r}: expected server, http or nothing (changes.py panel)")
+    if args.panel and args.panel not in PANELS:
+        parser.error(f"--panel {args.panel!r}: expected {', '.join(PANELS)} or nothing (changes.py panel)")
     if args.full_refresh and set(csv(args.runtimes)) != {"xrt", "hrx"}:
         parser.error("--full-refresh stages every runtime's engines: --runtimes must be xrt,hrx")
     try:

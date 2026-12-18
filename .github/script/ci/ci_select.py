@@ -820,15 +820,32 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
-        # changes.py panel: such a file runs a panel on a pull request.
-        if isinstance(suites, list):
-            d.unconfine(f"{path} changes tests or the harness")
+        # changes.py panel: such a file runs a panel on a pull request, the
+        # stand-in (model_panel) when every such file is code no family owns
+        # (changes.UNCONFINE_KINDS "shared") beside the families the change
+        # touches, none of it the HTTP plumbing (changes.add_panel's "http",
+        # which keeps the http or server panel). Each file is of changes.py's
+        # kind: a suite's own file (its TEST_SCOPES) a test; speech code
+        # (asr-full) speech, though its rules list the asr suite as a test's
+        # do; the harness (changes.NPU_TEST_HARNESS: the npu_test package,
+        # impact harness here, and the npu-test and install-package actions,
+        # impact workflow) a test. A model's wiring (changes.add_wiring,
+        # above) unconfines nothing but a speech family's, as speech; a
+        # registry or link-list edit changes.model_wiring does not read as
+        # wiring is decided here by its rule (code no family owns, "shared"),
+        # as changes.py decides it by its path, and beside a touched family
+        # speech code serves is speech code too (changes.add_unread_wiring,
+        # after the catalog files).
+        scoped = any(re.match(pattern, path) for pattern, _ in changes.TEST_SCOPES)
+        if isinstance(suites, list) and (scoped or "asr-full" not in m.tags):
+            d.unconfine(f"{path} changes tests or the harness", "tests")
             changes.add_panel(d, path)
         elif "asr-full" in m.tags:
-            d.unconfine(f"{path} is speech code the whole ASR set tests")
+            d.unconfine(f"{path} is speech code the whole ASR set tests", "speech")
             changes.add_panel(d, path)
         elif not (suites == "family" and hit and hit[1]):
-            d.unconfine(f"{path} belongs to no model family")
+            harness = m.rule.impact == "harness" or changes.NPU_TEST_HARNESS.match(path)
+            d.unconfine(f"{path} belongs to no model family", "tests" if harness else "shared")
             changes.add_panel(d, path)
         if isinstance(suites, list):
             d.add_suites(set(suites))
@@ -852,6 +869,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)
+    # changes.py's rule for a registry or link-list edit not read as a
+    # model's wiring beside a touched family speech code serves: speech code
+    # too, the server panel and the whole ASR set.
+    changes.add_unread_wiring(d, code, wired, tables, head_catalog)
     changes.add_asr(d, [f for f in code if "asr-full" in matches[f].tags],
                     [f for f in code if "asr-lines" in matches[f].tags], git)
     return d

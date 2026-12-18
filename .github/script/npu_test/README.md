@@ -29,7 +29,7 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--families a,b` | Families a change touches; the pr tier tests all their models (with `--backend`, the model of each family it tests only when touched) |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
-| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs a panel sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead |
+| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead (`changes.py` gives the stand-in panel, `model`, only without it) |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
@@ -122,9 +122,26 @@ On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
-when any changed file is shared code. A broad change, one whose `api` picks
-span more than `API_BROAD_FAMILIES` (8) touched families, keeps the whole
-`api` contract on the picks among the OS pick, the server panel and the models
+when any changed file is shared code. It also picks their models
+(`families_only`, `panel`): a change confined to its families tests them and
+the models it adds alone; one that reaches beyond them runs a panel of small
+models in `chat` instead of one model of every family (`plan.py` `PANELS`),
+the other suites keeping their lists (`asr_chat` its panel one,
+`PANEL_ASR_CHAT`: `gemma4-it:e2b`); and a model change whose reach beyond
+its families is code no family owns alone (a new model's pull request that
+also fixes `src/include/minja/minja.hpp`, say) runs the stand-in panel,
+`model`: `gemma4-it:e2b` in `chat`, `api` and `prefix_cache` on both OSes in
+place of the panel and those suites' lists, beside its families and new
+models (in `prefix_cache` the new models only, as with any panel), and no
+other suite's fixed models, `serving`'s included. With the HTTP plumbing
+among that code (`changes.py` `HTTP_PANEL`'s four headers) the change keeps
+the `http` panel, or `server` beside other code no family owns, and the
+suites their fixed models; the rest of the server code `serving` tests (the
+NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
+change, and no `serving` case. The merge queue runs the whole tier. A broad
+change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
+touched families, keeps the whole `api` contract on the picks among the OS
+pick, the server panel and the models
 it adds (at least `API_BROAD_MIN_FULL`, 4, topped up in family order, so a
 `families_only` change to frontends outside the panel keeps some too) and on
 the draft families' models; every other pick runs only `test_response_shape`

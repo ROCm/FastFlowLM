@@ -245,7 +245,8 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     sensitive = job_sensitivities(ctx, label)
     # A broad change caps the api picks of most touched families (plan.py
     # API_BROAD_FAMILIES): such a model runs the response shape module and the
-    # changed ones; the full contract stays on the OS pick and the server panel.
+    # changed ones; the full contract stays on the OS pick (the stand-in on
+    # both OSes with plan.py's stand-in panel, "model") and the server panel.
     plan = getattr(ctx, "plan", None)
     capped = plan.api_capped() if model and plan is not None and hasattr(plan, "api_capped") else set()
     only_modules = list(API_CAPPED_MODULES) if model in capped else None

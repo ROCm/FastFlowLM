@@ -823,12 +823,17 @@ class Panel(unittest.TestCase):
     def test_beside_a_family_file(self):
         # The touched family still runs beside the panel: one model when only
         # its frontend changed (one_model_families), every model for its engine.
-        for extra in ("src/server/rest_handler.cpp", "src/common/AutoModel/automodel.cpp"):
+        # Beside code no family owns alone, the panel is the stand-in
+        # (ModelPanel); a test, or the shared server files whose lines
+        # cannot be read without git (asr_full), keep the server panel.
+        for extra, panel in (("src/server/rest_handler.cpp", "server"),
+                             ("src/test/openai_api_test/test_usage.py", "server"),
+                             ("src/common/AutoModel/automodel.cpp", "model")):
             with self.subTest(extra=extra):
                 out = self.out(extra, "src/common/AutoModel/modeling_lfm3.cpp")
-                self.assertEqual((out["panel"], "lfm3" in one_model(out)), ("server", True))
+                self.assertEqual((out["panel"], "lfm3" in one_model(out)), (panel, True))
                 out = self.out(extra, "src/lib/xrt/lfm3_npu.dll")
-                self.assertEqual((out["panel"], "lfm3" in families(out)), ("server", True))
+                self.assertEqual((out["panel"], "lfm3" in families(out)), (panel, True))
 
     def test_only_on_pull_requests(self):
         for event in ("push", "merge_group", "schedule", ""):
@@ -863,6 +868,224 @@ class Panel(unittest.TestCase):
                 out = self.out(*files)
                 self.assertEqual((out["families_only"], out["panel"]), ("true", ""))
         self.assertEqual(self.panel("docs/index.md"), "")
+
+
+class ModelPanel(unittest.TestCase):
+    """panel "model": a pull request that touches model families (a new
+    model's, as a rule) and reaches beyond them only through code no family
+    owns (src/include/minja/minja.hpp, the Jinja engine every chat template
+    goes through; the server; the AutoModel glue) runs one stand-in model
+    for that code beside its families and new models (npu_test plan.py
+    PANELS["model"]), not the server panel and the suites' fixed lists. A
+    test or harness file, speech code (or audio lines asr_full reads), every
+    dev-kit engine, a reach not known file by file, or no touched family
+    keeps what ran before, and so does the HTTP plumbing (HTTP_PANEL's four
+    headers: the http panel alone, the server panel beside other code no
+    family owns), for which the suites keep their fixed models, serving's
+    among them; the rest of the server code the serving suite tests runs the
+    stand-in. Every other event keeps the whole tier."""
+
+    MINJA = "src/include/minja/minja.hpp"
+    LFM3 = "src/lib/xrt/lfm3_npu.dll"
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_a_model_change_beside_code_no_family_owns(self):
+        # The family through its engine library or headers, its frontend
+        # (one model of it), its kernels, or a dev-kit engine staged for it.
+        for family_file in (self.LFM3, "src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",
+                            "src/common/AutoModel/modeling_lfm3.cpp", "src/xclbins/Gemma3-4B-NPU2/a.xclbin",
+                            "flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp"):
+            for shared in ((self.MINJA,), ("src/common/AutoModel/automodel.cpp",),
+                           (self.MINJA, "src/include/chat/chat_format.hpp")):
+                with self.subTest(family_file=family_file, shared=shared):
+                    out = self.out(family_file, *shared)
+                    self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("model", "false", "all"))
+                    self.assertTrue(families(out) | one_model(out) | devkit_families(out))
+
+    def test_a_new_model_beside_code_no_family_owns(self):
+        # #1529's shape: a new model's catalog entry, and a fix to the chat
+        # template engine its template needs.
+        base = json.loads(catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3")))
+        head = json.loads(json.dumps(base))
+        head["models"]["flint1.1"] = {"40b-a2.5b": {"name": "Flint1.1-NPU2", "supported_platforms": ["aie2p"],
+                                                     "details": {"family": "flint1.1"}}}
+        b, h = json.dumps(base), json.dumps(head)
+        git = FakeGit(base={changes.MODEL_LIST: b}, head={changes.MODEL_LIST: h})
+        d = changes.decide([changes.MODEL_LIST, self.MINJA], git, h)
+        d.pull_request = True
+        out = d.outputs()
+        self.assertEqual((out["new_models"], out["families"], out["panel"], out["families_only"]),
+                         ("flint1.1:40b-a2.5b", "flint1.1", "model", "false"))
+        self.assertEqual((d.unconfined, d.unconfined_kinds), (f"{self.MINJA} belongs to no model family", {"shared"}))
+        # The catalog entry alone is confined to its family: no panel at all.
+        d = changes.decide([changes.MODEL_LIST], git, h)
+        d.pull_request = True
+        self.assertEqual((d.families_only(), d.panel()), (True, ""))
+
+    def test_the_http_plumbing_keeps_its_panel(self):
+        """The HTTP plumbing (HTTP_PANEL's four headers) is code no family
+        owns, which every request goes through; with the http and server
+        panels the suites run their fixed models for it, the serving suite's
+        among them, and with the stand-in none: beside a model change it
+        keeps the panel it gives without one, http when it is the only such
+        code, server beside other code no family owns (minja.hpp)."""
+        guard, errors = "src/server/http_guard.hpp", "src/server/error_model.hpp"
+        for family_file in (self.LFM3, "src/common/AutoModel/modeling_lfm3.cpp"):
+            for shared, panel in (((guard,), "http"), ((guard, errors), "http"),
+                                  ((guard, self.MINJA), "server"), ((self.MINJA, guard), "server")):
+                with self.subTest(family_file=family_file, shared=shared):
+                    d = changes.decide([family_file, *shared])
+                    d.pull_request = True
+                    out = d.outputs()
+                    self.assertEqual((out["panel"], out["families_only"], out["suites"]), (panel, "false", "all"))
+                    self.assertEqual((d.unconfined_kinds, d.model_panel()), ({"shared"}, False))
+                    self.assertIn("lfm3", families(out) | one_model(out))
+        self.assertEqual(self.out(self.LFM3, guard)["panel"], "http")
+        self.assertEqual(self.out(self.LFM3, guard, self.MINJA)["panel"], "server")
+        for event in ("merge_group", "push"):
+            with self.subTest(event=event):
+                out = self.out(self.LFM3, guard, event=event)
+                self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+
+    def test_the_rest_of_the_server_code_runs_the_stand_in(self):
+        """Those four headers only: the rest of the server code the serving
+        suite tests (the NPU queue and its 503 in WebServer::handle_request,
+        server.cpp and accelerator_queue.hpp; the /api/cancel route,
+        server_routes.cpp; /v1/models and the model switch, rest_handler.cpp)
+        is code no family owns like any other. Beside a model change it runs
+        the stand-in, and no serving case: the merge queue tests it. A model's
+        pull request edits rest_handler.cpp often, for its own model's
+        requests. Alone, each keeps the server panel; lines about audio keep
+        it beside a model change too (asr_full,
+        test_audio_lines_in_the_shared_server_files_keep_the_server_panel)."""
+        for server in ("src/server/server.cpp", "src/server/server_routes.cpp",
+                       "src/server/accelerator_queue.hpp", "src/server/rest_handler.cpp"):
+            self.assertIsNone(changes.HTTP_PANEL.match(server))
+            with self.subTest(server=server):
+                d = changes.decide([self.LFM3, server], FakeGit(lines="+    if (pending_.size() >= capacity_)"))
+                d.pull_request = True
+                self.assertEqual((d.unconfined_kinds, d.asr_full, d.panel()), ({"shared"}, False, "model"))
+                d = changes.decide([server], FakeGit(lines="+    if (pending_.size() >= capacity_)"))
+                d.pull_request = True
+                self.assertEqual(d.panel(), "server")
+
+    def test_the_reasons_say_so(self):
+        res = subprocess.run([sys.executable, str(SCRIPT), "--files", self.LFM3, self.MINJA, "--event", "pull_request"],
+                             capture_output=True, text=True, check=True)
+        self.assertIn(f"changes: not families_only: {self.MINJA} belongs to no model family\n", res.stdout)
+        self.assertIn("changes: a model change that reaches beyond its families only through code no family owns: "
+                      "one stand-in model, gemma4-it:e2b, tests that code in chat, api and prefix_cache", res.stdout)
+        self.assertNotIn("chat suite runs the", res.stdout)
+
+    def test_tests_the_harness_and_speech_code_keep_the_server_panel(self):
+        # What a test, the NPU test harness (NPU_TEST_HARNESS: the npu_test
+        # runner, plan and client, the npu-test action that builds run.py's
+        # flags, the install-package action) or speech code changes can show
+        # on any model's cases.
+        for other in ("src/test/openai_api_test/test_usage.py", ".github/script/npu_test/suites/chat.py",
+                      ".github/script/npu_test/suites/tts.py", ".github/script/npu_test/harness.py",
+                      ".github/script/npu_test/plan.py", ".github/script/npu_test/client.py",
+                      ".github/actions/npu-test/action.yml", ".github/actions/install-package/action.yml",
+                      "src/common/audio/x.cpp", "src/server/multipart.cpp"):
+            with self.subTest(other=other):
+                out = self.out(self.LFM3, self.MINJA, other)
+                self.assertEqual((out["panel"], out["families_only"]), ("server", "false"))
+                self.assertEqual(self.out(self.LFM3, other)["panel"], "server")
+        for harness in (".github/script/npu_test/harness.py", ".github/actions/npu-test/action.yml"):
+            with self.subTest(kinds=harness):
+                d = changes.decide([self.LFM3, self.MINJA, harness])
+                self.assertEqual(d.unconfined_kinds, {"shared", "tests"})
+
+    def test_the_workflow_is_shared_code(self):
+        """build-and-test.yml hands the test jobs their inputs among every
+        other job's; it is not the harness (NPU_TEST_HARNESS), and a model
+        change beside it runs the stand-in, as beside the rest of the CI no
+        family owns. The merge queue runs the whole tier."""
+        for other in (".github/workflows/build-and-test.yml", ".github/actions/detect-changes/action.yml"):
+            with self.subTest(other=other):
+                self.assertIsNone(changes.NPU_TEST_HARNESS.match(other))
+                d = changes.decide([self.LFM3, other])
+                d.pull_request = True
+                self.assertEqual((d.unconfined_kinds, d.panel()), ({"shared"}, "model"))
+
+    def test_code_a_family_owns_outside_its_engine_counts_as_that_family(self):
+        """A family's code outside the per-engine layout (SUBSYSTEMS: the
+        rerank endpoint, the embedding engine) touches that family, so a
+        change to it beside code no family owns is a model change too: the
+        stand-in tests the shared code (the OpenAI chat protocol, the
+        embeddings endpoint), and the family's own suite its models."""
+        for family_file, shared, family in (
+                ("src/server/rerank_handler.cpp", "src/server/protocol_openai_chat.hpp", "qwen3-reranker"),
+                ("src/common/AutoEmbeddingModel/auto_embedding_model.cpp", "src/server/embedding_handler.cpp",
+                 "embed-gemma")):
+            with self.subTest(family_file=family_file):
+                out = self.out(family_file, shared)
+                self.assertEqual((out["panel"], out["families_only"]), ("model", "false"))
+                self.assertIn(family, families(out))
+                self.assertEqual(self.out(shared)["panel"], "server")
+
+    def test_audio_lines_in_the_shared_server_files_keep_the_server_panel(self):
+        # asr_full: those lines reach speech code, which the asr lists the
+        # stand-in leaves out would test.
+        files = [self.LFM3, "src/server/rest_handler.cpp"]
+        for lines, asr_full, panel in (("+  tag = \"qwen3\";", False, "model"),
+                                       ("-  // handle audio upload", True, "server")):
+            with self.subTest(lines=lines):
+                d = changes.decide(files, FakeGit(lines=lines))
+                d.pull_request = True
+                self.assertEqual((d.asr_full, d.panel()), (asr_full, panel))
+
+    def test_every_dev_kit_engine_keeps_the_server_panel(self):
+        for extra in ("flm-dev-kit/FLM_DLL/include/causal_lm.hpp", "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",
+                      "src/lib/xrt/libaiebu.a", "hrx-integration/hrx-release.env"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.out(self.LFM3, self.MINJA, extra)["panel"], "server")
+
+    def test_no_touched_family_keeps_the_server_panel(self):
+        # No model to stand beside: code no family owns alone is Panel's.
+        for files in ((self.MINJA,), ("src/common/AutoModel/automodel.cpp", "src/include/chat/chat_format.hpp")):
+            with self.subTest(files=files):
+                self.assertEqual(self.out(*files)["panel"], "server")
+        self.assertEqual(self.out("src/server/http_guard.hpp")["panel"], "http")
+
+    def test_a_reach_not_known_file_by_file_keeps_the_whole_tier(self):
+        d = changes.decide([self.LFM3, self.MINJA, changes.DEVKIT_ENGINES])
+        d.pull_request = True
+        self.assertEqual((d.tier_block, d.panel()), (f"{changes.DEVKIT_ENGINES} (cannot compare it with the base)", ""))
+
+    def test_only_the_panel_follows_the_kinds(self):
+        """The kinds decide a pull request's panel and nothing else: off a
+        pull request (the merge queue, a push to main, the nightly) a model
+        change beside code no family owns has the outputs of the same change
+        beside a test, the whole tier's."""
+        for event in ("pull_request", "merge_group", "push", "schedule"):
+            with self.subTest(event=event):
+                d = changes.decide([self.LFM3, self.MINJA])
+                d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                         event == "push")
+                stand_in = d.outputs()
+                d.unconfined_kinds.add("tests")
+                server = d.outputs()
+                self.assertEqual({k for k in stand_in if stand_in[k] != server[k]},
+                                 {"panel"} if event == "pull_request" else set())
+                self.assertEqual((stand_in["panel"], server["panel"]),
+                                 ("model", "server") if event == "pull_request" else ("", ""))
+        for event in ("merge_group", "push"):
+            with self.subTest(cli=event):
+                out = self.out(self.LFM3, self.MINJA, event=event)
+                self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+                self.assertIn("lfm3", families(out))
+
+    def test_unconfine_keeps_the_first_reason_and_every_kind(self):
+        d = changes.Decision()
+        d.unconfine("a belongs to no model family", "shared")
+        d.unconfine("b changes tests or the harness", "tests")
+        self.assertEqual((d.unconfined, d.unconfined_kinds), ("a belongs to no model family", {"shared", "tests"}))
+        with self.assertRaises(ValueError):
+            d.unconfine("c is documentation", "docs")
+        self.assertEqual(changes.UNCONFINE_KINDS, ("shared", "tests", "speech"))
 
 
 class HipepSmoke(unittest.TestCase):
@@ -1074,7 +1297,7 @@ class FamiliesOnly(unittest.TestCase):
         self.assertFalse(d.families_only())
         d.devkit_everything = False
         self.assertTrue(d.families_only())
-        d.unconfine("x")
+        d.unconfine("x", "shared")
         self.assertFalse(d.families_only())
 
 
@@ -4946,10 +5169,92 @@ class ModelWiring(unittest.TestCase):
                                   out["families_only"], out["hipep"]),
                                  ("r2t2", "true", "asr", "server", "false", "false"))
                 self.assertIn("wires the speech code of r2t2", d.unconfined)
+                # As speech code (UNCONFINE_KINDS), so never the stand-in panel.
+                self.assertEqual((d.unconfined_kinds, d.model_panel()), ({"speech"}, False))
         for event, out in self.outs(self.BACKENDS).items():
             if event != "pull_request":
                 with self.subTest(event=event):
                     self.assertEqual((out["families"], out["suites"], out["hipep"]), ("", "all", "true"))
+
+    def test_a_speech_familys_wiring_that_fails_closed(self):
+        """A speech family's registration in an #ifndef FLM_NO_AUDIO block of
+        its own does not read as wiring (a new conditional block): the
+        registry's path decides it, code no family owns, beside the family
+        the catalog entry or the engines.json row touches. Speech code serves
+        that family, so the registry may be its wiring, and counts as speech
+        code too (add_unread_wiring): the server panel and the whole ASR set,
+        as the wiring read gives (test_wiring_of_a_family_speech_code_serves),
+        not the stand-in, whose asr suites run no fixed model. Beside a family
+        no speech code serves, a registry that fails closed runs the stand-in
+        (test_the_stand_in_panel_beside_a_models_wiring), and every other
+        event keeps the path's rules alone."""
+        self.add_speech_engine()
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n#endif\n',
+                       '    RegisterFlm<speech_npu>(registry, "speech");\n#endif\n'
+                       '#ifndef FLM_NO_AUDIO\n    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n#endif\n')
+        for touched in (changes.MODEL_LIST, changes.DEVKIT_ENGINES):
+            with self.subTest(touched=touched):
+                d = self.decide(self.BACKENDS, touched)
+                out = d.outputs()
+                self.assertIn("r2t2", set(out["families"].split(",")) | set(out["devkit_families"].split(",")))
+                self.assertEqual((out["asr_full"], out["panel"], out["families_only"], out["suites"]),
+                                 ("true", "server", "false", "all"))
+                self.assertEqual((d.unconfined_kinds, d.model_panel(), d.unconfined),
+                                 ({"shared", "speech"}, False, f"{self.BACKENDS} belongs to no model family"))
+                self.assertIn(f"{self.BACKENDS}: not read as a model's wiring, beside r2t2, which speech code serves",
+                              "\n".join(d.reasons))
+        # Without a touched speech family the path's rules alone: no family, so the server panel.
+        d = self.decide(self.BACKENDS)
+        self.assertEqual((d.unconfined_kinds, d.asr_full, d.panel()), ({"shared"}, False, "server"))
+        # Every other event decides the registry by its path alone.
+        git, catalog_text, engines = self.repo.inputs()
+        d = changes.decide([self.BACKENDS, changes.MODEL_LIST], git, catalog_text, engines, frozenset(),
+                           self.repo.root, pull_request=False)
+        self.assertEqual((d.unconfined_kinds, d.asr_full), ({"shared"}, False))
+        self.assertNotIn("not read as a model's wiring", "\n".join(d.reasons))
+
+    def test_the_stand_in_panel_beside_a_models_wiring(self):
+        """Decision.model_panel: a model's wiring unconfines nothing, so its
+        families stand beside code no family owns (minja.hpp, the Jinja
+        engine) as their own files' would, and the pull request runs the
+        stand-in panel (model); the HTTP plumbing keeps its panel (http
+        alone, server beside other such code). A registry edit model_wiring
+        does not read as wiring keeps its path's rule, code no family owns,
+        so beside a family the change touches it runs the stand-in too. A
+        speech family's wiring unconfines as speech code: the server panel.
+        Every other event keeps the whole tier."""
+        minja, guard = "src/include/minja/minja.hpp", "src/server/http_guard.hpp"
+        self.repo.write(minja, "// The Jinja engine every chat template goes through.\n")
+        self.repo.write(guard, "// Request checks the HTTP server applies before a handler runs.\n")
+        self.add_newm()
+        for shared, panel in (((minja,), "model"), ((guard,), "http"), ((guard, minja), "server")):
+            with self.subTest(shared=shared):
+                d = self.decide(self.FRONTENDS, self.BACKENDS, *shared)
+                out = d.outputs()
+                self.assertEqual((out["families"], out["panel"], out["families_only"], out["suites"]),
+                                 ("newm", panel, "false", "all"))
+                self.assertEqual(d.unconfined_kinds, {"shared"})
+                self.assertEqual(d.unconfined, f"{shared[0]} belongs to no model family")
+        for event, out in self.outs(self.FRONTENDS, self.BACKENDS, minja).items():
+            if event != "pull_request":
+                with self.subTest(event=event):
+                    self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+        # The frontend registry's other code changed too: its path decides it, code no family owns
+        # beside the backend registry's newm.
+        self.repo.edit(self.FRONTENDS, "return own(device);", "return own(device, 1);")
+        d = self.decide(self.FRONTENDS, self.BACKENDS)
+        self.assertEqual((d.outputs()["families"], d.panel(), d.unconfined_kinds, d.unconfined),
+                         ("newm", "model", {"shared"}, f"{self.FRONTENDS} belongs to no model family"))
+        # A speech family's wiring beside minja.hpp: speech code, the server panel.
+        self.repo.reset()
+        self.add_speech_engine()
+        self.repo.write(minja, "// The Jinja engine every chat template goes through.\n")
+        self.repo.edit(self.BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n',
+                       '    RegisterFlm<speech_npu>(registry, "speech");\n'
+                       '    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n')
+        d = self.decide(self.BACKENDS, minja)
+        self.assertEqual((d.outputs()["families"], d.asr_full, d.panel(), d.unconfined_kinds),
+                         ("r2t2", True, "server", {"speech", "shared"}))
 
     def test_a_library_the_models_from_source_packages_link_against_their_own(self):
         # gemma4e_flash compiles the code of gemma4e_npu, which the
