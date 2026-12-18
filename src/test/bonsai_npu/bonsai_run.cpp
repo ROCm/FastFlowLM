@@ -4,6 +4,7 @@
 // Engine-level harness for bonsai_npu, on token ids (no tokenizer, no AutoModel).
 //
 //   bonsai_run <pkg_dir> <xclbin_root> tf <requests.txt> <out.jsonl> [--topk K] [--full out.bin] [--max-length N]
+//              [--grow-to N]
 //   bonsai_run <pkg_dir> <xclbin_root> gen <requests.txt> <out.txt> [--tokens N] [--max-length N]
 //   bonsai_run <pkg_dir> <xclbin_root> speed <ctx,ctx,...> <out.csv> [--tokens N] [--max-length N]
 //
@@ -13,6 +14,7 @@
 //        before reference token i are scored. One JSON line per request:
 //        {"key":..,"top":[[[id,logprob],..],..],"argmax":[..]}; log-softmax over the first vocab_size.
 //        --full: every scored row of bf16 logits too ([positions][vocab_size], request order).
+//        --grow-to: after the first request, update_max_length(N) (the context grows, as in /set ctx-len).
 // gen:   greedy (argmax) after the prompt, N tokens or until EOS 151645; "<key> <ids>" per line.
 // speed: for each context length C, prefill C tokens, then N decode tokens; ms per token and the
 //        engine's host time per token (before submit / waiting / after).
@@ -112,6 +114,7 @@ int main(int argc, char** argv) {
     int topk = 20;
     int tokens = 64;
     int max_length = 10240;
+    int grow_to = 0;
     std::string full_path;
     for (int i = 6; i < argc; i++) {
         const std::string a = argv[i];
@@ -124,6 +127,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens = std::stoi(v);
         else if (a == "--max-length") max_length = std::stoi(v);
         else if (a == "--full") full_path = v;
+        else if (a == "--grow-to") grow_to = std::stoi(v);
         else {
             std::fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
@@ -163,7 +167,9 @@ int main(int argc, char** argv) {
         std::ofstream full;
         if (!full_path.empty()) full.open(full_path, std::ios::binary);
         std::vector<std::pair<int, double>> top;
-        for (const request& r : reqs) {
+        for (size_t n = 0; n < reqs.size(); n++) {
+            const request& r = reqs[n];
+            if (n == 1 && grow_to > 0) engine.update_max_length((uint32_t)grow_to);
             const auto t0 = std::chrono::steady_clock::now();
             engine.clear_context();
             std::vector<int> head(r.prompt.begin(), r.prompt.end() - 1);
