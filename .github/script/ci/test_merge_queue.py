@@ -11,10 +11,10 @@ What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
 ran before the merge_group trigger, but for a push to main the queue tested,
 which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
 out) unless CI_PUSH_RETEST is "true"; whatever CI_MQ_LIVE says, it narrows
-only a pull request's cases, so a bypass push and a dispatch test every
-variant; a merge queue entry (merge_group) is gated, tested on every variant
-and judged by summary as a pull request is, and an entry's run never
-cancels another's.
+only the cases of a pull request and its merge queue entry, which selects
+as the pull request does, so a bypass push and a dispatch test every
+variant; a merge queue entry (merge_group) is gated and judged by summary
+as a pull request is, and an entry's run never cancels another's.
 """
 
 from __future__ import annotations
@@ -397,8 +397,9 @@ class Evaluator(unittest.TestCase):
 
 
 class MergeGroupRun(unittest.TestCase):
-    """merge_group: scoped to the entry's change, gated, every variant,
-    judged by summary like a pull request, never cancelled by another."""
+    """merge_group: scoped to the entry's change and run as its pull
+    request's (the same cases), gated, judged by summary like a pull
+    request, never cancelled by another."""
 
     @classmethod
     def setUpClass(cls):
@@ -418,9 +419,9 @@ class MergeGroupRun(unittest.TestCase):
         for name in ("changes", "ci-checks"):
             sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
             heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
-        # detect-changes, the manifest selector and main's build judge, ci-checks.
-        self.assertEqual(len(sources), 4)
-        self.assertEqual(len(heads), 4)
+        # detect-changes, the manifest selector, main's build and NPU judges, ci-checks.
+        self.assertEqual(len(sources), 5)
+        self.assertEqual(len(heads), 5)
         want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",
                 "schedule": "", "workflow_dispatch": ""}
         for event, base in want.items():
@@ -482,7 +483,7 @@ class MergeGroupRun(unittest.TestCase):
                 self.assertEqual(values["source"], "false" if want == "asr" else "true")
                 self.assertEqual(values["tier"], "full" if event == "schedule" else "pr")
 
-    def test_gated_and_on_every_variant(self):
+    def test_gated_and_on_every_job(self):
         for name in SELF_HOSTED:
             for live in LIVE_VALUES:
                 with self.subTest(job=name, live=live):
@@ -505,17 +506,28 @@ class MergeGroupRun(unittest.TestCase):
                 self.assertFalse(runs(self.wf, name, context("merge_group", outputs={
                     "devkit-bench": "true", "devkit-stage": "true"})))
 
-    def test_variant_cases_on_every_job_in_the_queue(self):
+    def test_the_queue_narrows_the_cases_as_a_pull_request(self):
         """The workflow env CI_MQ_LIVE, which the npu-test action passes on:
         true only where the variable is "true" and the run is a pull
-        request's. A merge queue entry, a push to main and a dispatch (a
-        pr-tier one too) run the variant cases on every job."""
+        request's or its merge queue entry's, which runs what the pull
+        request ran. A push to main and a dispatch (a pr-tier one too) run
+        the variant cases on every job."""
         source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
         for event in EVENTS:
             for live in LIVE_VALUES:
                 with self.subTest(event=event, live=live):
-                    want = live == "true" and event == "pull_request"
+                    want = live == "true" and event in ("pull_request", "merge_group")
                     self.assertEqual(text(evaluate(source, context(event, live))), text(want))
+
+    def test_the_msi_smoke_test_as_a_pull_request(self):
+        """msi-smoke, on a hosted runner: a pull request and its merge
+        queue entry smoke-test their MSI when an MSI input changed (changes
+        msi; empty is no answer), every other run whatever changed."""
+        for event in EVENTS:
+            for msi in ("true", "false", ""):
+                with self.subTest(event=event, msi=msi):
+                    want = msi != "false" or event not in ("pull_request", "merge_group")
+                    self.assertEqual(runs(self.wf, "msi-smoke", context(event, outputs={"msi": msi})), want)
 
     def test_summary_judges_an_entry_like_a_pull_request(self):
         summary = job(self.wf, "summary")
@@ -678,7 +690,8 @@ class PushToMain(unittest.TestCase):
         """A push the queue did not test runs every NPU test job with the
         variant cases on every variant, whatever CI_MQ_LIVE says: the
         workflow env the npu-test action reads is false on any push, so
-        none of them narrows the pr tier as a pull request's job does. A
+        none of them narrows the pr tier as a pull request's or a merge
+        queue entry's job does. A
         queue-tested push that CI_PUSH_RETEST re-tests runs them all too."""
         source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
         for live in LIVE_VALUES:
@@ -949,8 +962,9 @@ class Registry(unittest.TestCase):
         data = ci_select.Manifest.load(REPO / ci_select.MANIFEST).data
         live = data["switches"]["CI_MQ_LIVE"]
         self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
-        for words in ("variant cases on the primary", "merge_group run tests every variant",
-                      "today's coverage", "Only a pull request reads it", "a bypass", "CI_PUSH_RETEST"):
+        for words in ("variant cases on the primary", "and so does its merge_group run",
+                      "today's coverage", "Only a pull request and a merge_group run read it", "a bypass",
+                      "CI_PUSH_RETEST"):
             self.assertIn(words, live["note"])
         # Unset skips a queue-tested push; "true", the old path, re-tests it.
         retest = data["switches"]["CI_PUSH_RETEST"]
