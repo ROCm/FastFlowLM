@@ -14,6 +14,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdlib>
+#include <utility>
 #include "bonsai_npu_detail.hpp"
 #include "npu_utils/runtime_wait.hpp"
 
@@ -498,7 +499,7 @@ void bonsai_npu::Impl::update_max_length(uint32_t new_max) {
             memcpy(fresh.data() + new_quad[q], old_cache.data() + old_quad[q], rows_used * row * sizeof(bf16));
         }
         fresh.sync_to_device();
-        kv_caches[i] = fresh;
+        kv_caches[i] = std::move(fresh);
     }
     if (on_npu) _invalidate_slots();
     if (pf) {
