@@ -225,7 +225,11 @@ outputs:
       is built from (changes.py build: the npu_test harness and suites, docs,
       CI no build uses, ...): Build and Test may test main's packages instead
       (build-and-test.yml "Find main's packages"). "true" otherwise, and on
-      every other event.
+      every other event. The pull request's own copy's answer, which counts
+      the code that decides the reuse (changes.py, reuse_main.py, this
+      action) and build-and-test.yml as build inputs whatever changed: Build
+      and Test acts on main's copy's ("Judge the build from main's copy"),
+      and on this one only while main's has no --build-judge.
     value: ${{ steps.changes.outputs.build }}
   api-modules:
     description: >

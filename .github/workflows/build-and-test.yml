@@ -163,13 +163,16 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #
 # Main's packages: a pull request none of whose files a product package is
 # built from (changes.py build: the npu_test harness and suites, docs, CI no
-# build uses) builds nothing and its NPU test jobs (Linux and Windows, XRT
+# build uses, the code that decides what runs, the jobs here that build
+# nothing) builds nothing and its NPU test jobs (Linux and Windows, XRT
 # and HRX, and HIPEP) install the packages of a push or nightly run on main
-# at a commit since which no build input changed (changes' "Find main's
-# packages", which documents the rule and its switch,
-# CI_REUSE_MAIN_PACKAGES: "on" reuses). Without one it builds its own. A
-# push to main or a nightly keeps its Linux portable tarballs 14 days for
-# that.
+# at a commit since which no build input changed (changes' "Judge the build
+# from main's copy" and "Find main's packages", which document the rule and
+# its switch, CI_REUSE_MAIN_PACKAGES: "on" reuses). Without one it builds
+# its own. Main's copy of the deciding code judges which pull request may,
+# never the pull request's own, so no pull request changes how its own reuse
+# is judged. A push to main or a nightly keeps its Linux portable tarballs
+# 14 days for that.
 #
 # Carried verdict, in shadow: the changes job says whether a pull request's
 # run could carry the verdict of an earlier run of it that tested the same
@@ -453,10 +456,12 @@ jobs:
       # input changed (empty: no answer, so it does).
       msi: ${{ steps.detect.outputs.msi }}
       # changes.py build: "false" on a pull request no product package is
-      # built from. reuse-run and reuse-sha: the main run (and its commit)
-      # whose packages the NPU test jobs install instead of building them
+      # built from, as main's copy judges it ("Judge the build from main's
+      # copy"; the pull request's own answer where that step did not run).
+      # reuse-run and reuse-sha: the main run (and its commit) whose
+      # packages the NPU test jobs install instead of building them
       # (reuse_main.py); empty: the run builds its own.
-      build: ${{ steps.detect.outputs.build }}
+      build: ${{ steps.judge.outputs.build || steps.detect.outputs.build }}
       reuse-run: ${{ steps.reuse.outputs.run-id }}
       reuse-sha: ${{ steps.reuse.outputs.sha }}
       # "true" on a push to main that is the head of a merge queue entry's
@@ -713,17 +718,72 @@ jobs:
           echo "base=${base}" >> "$GITHUB_OUTPUT"
           echo "dev-kit full refresh: ${refresh}; base: ${base:-none}"
 
-      # A pull request whose changed files no product package is built from
-      # (changes.py build "false": the npu_test harness and suites, docs, CI
-      # no build uses, ...) tests the packages a main run built, when one
-      # was built from the same inputs as its own (reuse_main.py: a push or
-      # nightly run of this repository on main, whose four build jobs
-      # succeeded and whose artifacts last a day more, at a commit since
-      # which nothing a package is built from changed, the pull request
-      # included). The product builds are then skipped and the NPU test
-      # jobs download from that run. Found nothing, or failed: the run
-      # builds its own, as before. Pushes, the nightly, the weekly run, a
-      # dispatch and a release always build.
+      # Whether a pull request builds its own packages or may test main's
+      # (changes build, which "Find main's packages" acts on) is judged by
+      # main's copy of the deciding code, never the pull request's: git
+      # archive origin/main .github/script/ci, run with python3 -I, as
+      # "Carried verdict (shadow)" runs its script. A pull request that
+      # changes changes.py, reuse_main.py, detect-changes or this file's
+      # jobs cannot judge its own reuse with that change, so main's
+      # changes.py --build-judge counts none of the deciding code as a build
+      # input (changes.py DECIDERS), and this file only by the jobs that
+      # build a package and the lines outside the jobs (bat_build_change): a
+      # change to a test job, changes or summary may test main's packages.
+      # While main's copy has no --build-judge (the pull request that brings
+      # it), the answer is the pull request's own, by the old rule (detect
+      # build, which counts both as build inputs whatever changed). Main's
+      # tree unreadable, or its copy failing, builds.
+      - name: Judge the build from main's copy
+        id: judge
+        if: >-
+          github.event_name == 'pull_request' && !inputs.release
+          && vars.CI_REUSE_MAIN_PACKAGES == 'on' && steps.detect.outputs.run == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          OWN_BUILD: ${{ steps.detect.outputs.build }}
+        run: |
+          judge="${RUNNER_TEMP}/build-judge"
+          ci="${judge}/.github/script/ci"
+          mkdir -p "${judge}"
+          if ! git archive origin/main .github/script/ci | tar -x -C "${judge}"; then
+            echo "build judge: main's .github/script/ci cannot be read: this run builds its own packages"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -q -- "--build-judge" "${ci}/changes.py"; then
+            echo "build judge: main's changes.py has no --build-judge yet: the pull request's own answer, by the old rule (build=${OWN_BUILD:-true})"
+            echo "build=${OWN_BUILD:-true}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! out=$(python3 -I "${ci}/changes.py" --base "${BASE}" --head "${HEAD}" --event "${EVENT}" \
+              --repo "${GITHUB_WORKSPACE}" --build-judge); then
+            echo "::warning::build judge: main's changes.py failed: this run builds its own packages"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "${out}"
+          build=$(sed -n 's/^build=//p' <<< "${out}" | tail -n 1)
+          echo "build judge: main's copy says build=${build:-true}"
+          echo "build=${build:-true}" >> "$GITHUB_OUTPUT"
+
+      # A pull request whose changed files no product package is built from,
+      # as main's copy judges them (above: the npu_test harness and suites,
+      # docs, CI no build uses, the deciding code, ...), tests the packages a
+      # main run built, when one was built from the same inputs as its own
+      # (main's copy of reuse_main.py: a push or nightly run of this
+      # repository on main, whose four build jobs succeeded and whose
+      # artifacts last a day more, at a commit since which nothing a package
+      # is built from changed, the pull request included) and its own
+      # selection needs none of this run's packages (no models-from-source
+      # jobs, whose extension builds take this run's portable packages, no
+      # dev-kit staging, no MSI smoke test). The product builds are then
+      # skipped and the NPU test jobs download from that run. Found nothing,
+      # or failed: the run builds its own, as before. Pushes, the nightly,
+      # the weekly run, a dispatch and a release always build.
       #
       # CI_REUSE_MAIN_PACKAGES (repository variable) is the switch: "on"
       # reuses; unset or "off" builds every pull request's own packages.
@@ -739,11 +799,15 @@ jobs:
         if: >-
           github.event_name == 'pull_request' && !inputs.release
           && vars.CI_REUSE_MAIN_PACKAGES == 'on'
-          && steps.detect.outputs.build == 'false' && steps.detect.outputs.run == 'true'
+          && steps.judge.outputs.build == 'false' && steps.detect.outputs.run == 'true'
+          && steps.detect.outputs.source != 'true' && steps.detect.outputs.devkit-stage != 'true'
+          && steps.detect.outputs.msi != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/script/ci/reuse_main.py --repository "${GITHUB_REPOSITORY}" --head HEAD --github-output
+        run: >-
+          python3 -I "${RUNNER_TEMP}/build-judge/.github/script/ci/reuse_main.py"
+          --repository "${GITHUB_REPOSITORY}" --repo "${GITHUB_WORKSPACE}" --head HEAD --github-output
 
       # A push to main that came through the merge queue: main requires a
       # queue (its branch rules) and the push is queue-tested. The one rule

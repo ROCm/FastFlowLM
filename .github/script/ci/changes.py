@@ -335,8 +335,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              Test may test the ones a main run built (its "Find main's
              packages" step, which also checks what main changed since; not
              named here, so this file's build closure does not take that
-             script in). True for unknown or no
-             changed files and for every other event
+             script in). Build and Test acts on main's copy's answer, never
+             the pull request's (--build-judge, its step "Judge the build
+             from main's copy"): there the code that decides the reuse
+             (DECIDERS) is no build input, and build-and-test.yml one only
+             when a job that builds a package changed (bat_build_change).
+             This copy's own answer, which counts both as build inputs
+             whatever changed, stands in while main has no --build-judge.
+             True for unknown or no changed files and for every other event
   api_modules
              comma-separated API test modules the change adds or edits: the
              src/test/openai_api_test/test_*.py module names, and
@@ -827,6 +833,37 @@ def bat_source_change(git) -> Optional[str]:
         jobs = source_bat_jobs(base) | source_bat_jobs(head)
         if not jobs:
             return "no job reads the source output"
+        b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
+
+
+def build_bat_jobs(text: str) -> set:
+    """The jobs of a workflow that build a package the test jobs install, or
+    against one: those that call one of PACKAGE_WORKFLOWS (their with: is
+    what they pass to the build). Read from the workflow, so a new build job
+    needs no entry here."""
+    return {job for job, lines in workflow_jobs(text).items()
+            if PACKAGE_BUILD_JOB.search("\n".join(lines))}
+
+
+def bat_build_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml changes a package build, or None
+    when the jobs that build one (build_bat_jobs of either side) and the
+    lines outside the jobs, which they read too (the permissions the
+    Windows builds take, the release input), are the same on both sides
+    (jobs_view). A test job, changes, which decides what runs, and summary
+    build nothing a test job installs. Fails closed as bat_hipep_change, and
+    when no job of either side builds a package."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        jobs = build_bat_jobs(base) | build_bat_jobs(head)
+        if not jobs:
+            return "no job builds a package"
         b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
     except UnknownWorkflowShape as e:
         return str(e)
@@ -1801,9 +1838,18 @@ def outside_build_and_test(files: list[str], repo: Path = REPO_ROOT) -> set:
 # builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
 # into the packages). build_closure follows them as build_and_test_closure
 # does Build and Test; build-and-test.yml itself, which calls them, counts
-# as a build file whatever the closure says (NO_BINARY).
+# as a build file whatever the closure says (builds_from), but where main's
+# copy judges (judged) only by its jobs that build a package
+# (bat_build_change).
 BUILD_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml",
                    "devkit-engines.yml", "devkit-xclbins.yml")
+# Those that build the packages the test jobs install, or build against them
+# (the Gemma4-open bundle). The dev-kit builds reach a package only through
+# staging, and a run that stages builds its own packages whatever else it
+# changes (Decision.builds).
+PACKAGE_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml")
+PACKAGE_BUILD_JOB = re.compile(r"^    uses: \./\.github/workflows/(" + "|".join(map(re.escape, PACKAGE_WORKFLOWS))
+                               + r")\s*(#.*)?$", re.MULTILINE)
 
 # The files no product package is built from: documentation, the top-level
 # notes, the repository's own configuration, the CI data the test jobs and
@@ -1829,14 +1875,20 @@ NO_BINARY = re.compile(
     r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
 
 
-# The code that decides whether a pull request tests main's packages and
-# which run's: this file, the detect-changes action that runs it, and the
-# resolver build-and-test.yml runs after it ("Find main's packages"; not
-# named in full here, so the closure does not take it in). The test jobs
-# download from whatever run it names without checking again, so a pull
-# request that changes any of it builds its own packages and does not judge
-# its own reuse.
-REUSE_DECIDERS = re.compile(r"^\.github/(script/ci/(changes|reuse_main)\.py$|actions/detect-changes/)")
+# Who judges whether a pull request builds its own packages (build): the
+# changes job runs main's copy of this file for it, with --build-judge
+# (build-and-test.yml "Judge the build from main's copy"), and main's copy
+# of the resolver of main's packages ("Find main's packages"), as the
+# carried verdict runs main's copy of its script. The test jobs download
+# from whatever run the resolver names without checking again, so the
+# pull request's own copies must not judge: a change to them would judge
+# itself. Judged by main's copy (judged), the code that decides the reuse
+# (DECIDERS) is then no build input, as no package is built from it, and
+# build-and-test.yml is one only when a job that builds a package changed
+# (bat_build_change). The pull request's own copy (the default here, its
+# detect-changes) keeps the old rule, the answer while main has no
+# --build-judge: DECIDERS and build-and-test.yml are build inputs whatever
+# changed.
 
 
 @lru_cache(maxsize=None)
@@ -1847,15 +1899,16 @@ def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Opti
     return ci_closure(repo, BUILD_WORKFLOWS, gone)
 
 
-def builds_from(path: str, closure: Optional[frozenset]) -> bool:
+def builds_from(path: str, closure: Optional[frozenset], judged: bool = False) -> bool:
     """Whether a product package can be built from path: false only for
     NO_BINARY and for the workflows, actions and top-level script/ci files
     outside build_closure (build-and-test.yml, which calls the builds,
-    REUSE_DECIDERS and a file below a script/ci subdirectory count as build
-    files)."""
-    if NO_BINARY.match(path):
+    DECIDERS and a file below a script/ci subdirectory count as build
+    files). judged (main's copy judges): DECIDERS do not, and
+    build-and-test.yml is binary_files' to judge by its jobs."""
+    if NO_BINARY.match(path) or (judged and DECIDERS.match(path)):
         return False
-    if closure is None or path == ".github/workflows/build-and-test.yml" or REUSE_DECIDERS.match(path):
+    if closure is None or path == BUILD_AND_TEST or DECIDERS.match(path):
         return True
     if path.startswith(".github/actions/"):
         return path.count("/") < 3 or "/".join(path.split("/")[:3]) + "/" in closure
@@ -1866,24 +1919,34 @@ def builds_from(path: str, closure: Optional[frozenset]) -> bool:
     return True
 
 
-def binary_files(files: list[str], repo: Path = REPO_ROOT) -> list[str]:
-    """The changed files a product package is built from (builds_from)."""
+def binary_files(files: list[str], repo: Path = REPO_ROOT, judged: bool = False, git=None) -> list[str]:
+    """The changed files a product package is built from (builds_from);
+    judged, build-and-test.yml only when bat_build_change(git) says a job
+    that builds one changed."""
     gone = frozenset(f.rsplit("/", 1)[1] for f in files
                      if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
     closure = build_closure(repo, gone)
-    return [f for f in files if builds_from(f, closure)]
+    builds = bat_build_change(git) is not None if judged and BUILD_AND_TEST in files else None
+    return [f for f in files if (builds if judged and f == BUILD_AND_TEST else builds_from(f, closure, judged))]
 
 
-def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None) -> None:
+def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None, judged: bool = False,
+               git=None) -> None:
     """d.binary for changed files, with its reason (decide; ci_select.py
-    calls it too). A file whose change reaches no package's behaviour
-    (d.inert) is not one: its packages behave as main's."""
-    d.binary = [f for f in binary_files(files, repo or REPO_ROOT) if f not in d.inert]
+    calls it too), judged by main's copy or not (see above). A file whose
+    change reaches no package's behaviour (d.inert) is not one: its packages
+    behave as main's."""
+    d.binary = [f for f in binary_files(files, repo or REPO_ROOT, judged, git) if f not in d.inert]
+    if judged and BUILD_AND_TEST in files and BUILD_AND_TEST not in d.binary:
+        d.reasons.append(f"{BUILD_AND_TEST}: no job that builds a package changed (bat_build_change): no build "
+                         "input, as main's copy judges it")
     if d.binary:
         d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
     else:
         d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure, "
-                         "a model_info.json change no download reads): a pull request may test main's packages")
+                         "a model_info.json change no download reads"
+                         + (", the code that decides the reuse, judged by main's copy" if judged else "")
+                         + "): a pull request may test main's packages")
 
 
 def is_non_code(path: str) -> bool:
@@ -2392,9 +2455,11 @@ class Decision:
 
     def builds(self) -> bool:
         """build: false only on a pull request none of whose changed files a
-        product package is built from, and that runs neither the
-        models-from-source builds nor a .deb, MSI or dev-kit staging of its
-        own (each implies a build input, and is kept here in case a rule
+        product package is built from (binary, judged by main's copy in
+        Build and Test: add_binary), and that runs neither the
+        models-from-source builds (the extension builds take this run's
+        portable packages) nor a .deb, MSI or dev-kit staging of its own
+        (each implies a build input, and is kept here in case a rule
         changes): its packages would be built from the same inputs as main's
         (only the version string, from git describe, names main's commit), so its test
         jobs may test main's instead (build-and-test.yml reuse). Unknown or
@@ -3237,17 +3302,18 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
            engine_libs: Optional[frozenset] = None,
-           repo: Optional[Path] = None) -> Decision:
+           repo: Optional[Path] = None, judged: bool = False) -> Decision:
     """The decision for a list of changed files (None: git could not tell);
-    see _decide. devkit_runtimes is "hrx" alone when the HRX pin (HRX_PIN)
-    changed and the rest, decided on its own, would build no XRT engine: it
-    stages none (no engine family) and holds neither dev-kit CI (which
-    builds every area to exercise it) nor a src/lib/xrt file (a library an
-    earlier swap brought in: the XRT engines are rebuilt from the current
-    source, so a stale one asks for a swap again)."""
+    see _decide. judged: this copy is main's, judging a pull request's
+    build (--build-judge, add_binary). devkit_runtimes is "hrx" alone when
+    the HRX pin (HRX_PIN) changed and the rest, decided on its own, would
+    build no XRT engine: it stages none (no engine family) and holds neither
+    dev-kit CI (which builds every area to exercise it) nor a src/lib/xrt
+    file (a library an earlier swap brought in: the XRT engines are rebuilt
+    from the current source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
-        add_binary(d, files, repo)
+        add_binary(d, files, repo, judged, git)
         deb = [f for f in files if DEB_INPUTS.match(f)]
         d.deb = bool(deb)
         if deb:
@@ -3719,6 +3785,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--swap-carried", default="",
                         help="with --swap-verified true: the head is no swap commit but carries the verdict "
                              "of this one (devkit_swap.py verify --carry)")
+    parser.add_argument("--build-judge", action="store_true",
+                        help="This copy is main's, judging a pull request's build (Build and Test's \"Judge the "
+                             "build from main's copy\"): the code that decides the reuse (DECIDERS) is no build "
+                             "input, and build-and-test.yml one only when a job that builds a package changed.")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
@@ -3745,7 +3815,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     devkit_engines = DevkitEngines.parse(engines_text)
     try:
         decision = decide(files, git, head_catalog, devkit_engines,
-                          engine_library_files(devkit_engines, args.repo), args.repo)
+                          engine_library_files(devkit_engines, args.repo), args.repo, judged=args.build_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1

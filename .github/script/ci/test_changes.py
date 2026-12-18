@@ -4089,7 +4089,8 @@ class Build(unittest.TestCase):
              ".github/script/ci/setup_windows_deps.ps1", ".github/script/ci/check_no_copyleft_libs.sh",
              ".github/script/ci/msi_smoke.py", ".github/script/ci/devkit_stage.py", ".github/script/ci/lib/x.py",
              ".github/actions/", ".github/new.json", "newdir/x.txt",
-             # What decides the reuse: a pull request does not judge its own.
+             # What decides the reuse, as the pull request's own copy judges it
+             # (main's copy does not count them: BuildJudge).
              ".github/script/ci/reuse_main.py", ".github/script/ci/changes.py",
              ".github/actions/detect-changes/action.yml")
 
@@ -4304,6 +4305,155 @@ class Build(unittest.TestCase):
         action = (changes.REPO_ROOT / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
         self.assertIn('--event "${EVENT}"', action)
         self.assertIn("EVENT: ${{ github.event_name }}", action)
+
+
+BUILD_BAT = """name: Build and Test
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+    steps:
+      - run: echo changes
+  build-lin-xrt-portable:
+    needs: changes
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-portable
+  build-win-xrt:
+    needs: changes
+    uses: ./.github/workflows/win-build.yml
+    with:
+      variants: XRT
+  build-lin-extension-xrt:
+    needs: [changes, build-lin-xrt-portable]
+    if: needs.changes.outputs.source == 'true'
+    uses: ./.github/workflows/model-extension-build.yml
+  test-lin-xrt-portable:
+    needs: [changes, build-lin-xrt-portable]
+    runs-on: linux
+    steps:
+      - run: echo linux
+  summary:
+    runs-on: ubuntu-latest
+"""
+
+
+class BuildJudge(unittest.TestCase):
+    """build as main's copy judges a pull request (--build-judge, Build and
+    Test's "Judge the build from main's copy"): the code that decides the
+    reuse (DECIDERS) is no build input, and build-and-test.yml one only when
+    a job that builds a package changed (bat_build_change). The pull
+    request's own copy keeps the old rule, the answer while main has no
+    judge: both are build inputs whatever changed."""
+
+    def judged(self, files, git=None, judged=True) -> dict:
+        d = changes.decide(list(files), git, judged=judged)
+        d.pull_request = True
+        return d.outputs()
+
+    def bat(self, head: str, judged: bool = True) -> dict:
+        git = FakeGit(base={changes.BUILD_AND_TEST: BUILD_BAT}, head={changes.BUILD_AND_TEST: head})
+        return self.judged([changes.BUILD_AND_TEST], git, judged)
+
+    def test_the_deciding_code_alone(self):
+        # changes.py, reuse_main.py, detect-changes: no dev-kit area, and main's packages.
+        for path in (".github/script/ci/changes.py", ".github/script/ci/reuse_main.py",
+                     ".github/actions/detect-changes/action.yml"):
+            with self.subTest(path=path):
+                out = self.judged([path])
+                self.assertEqual((out["build"], out["run_tests"], out["devkit"], out["source"]),
+                                 ("false", "true", "false", "false"))
+                # Its own copy's answer (while main has no judge): the old rule.
+                self.assertEqual(self.judged([path], judged=False)["build"], "true")
+        out = self.judged([".github/script/ci/changes.py", ".github/actions/detect-changes/action.yml",
+                           ".github/script/npu_test/harness.py", "docs/index.md"])
+        self.assertEqual(out["build"], "false")
+        self.assertEqual(changes.binary_files([".github/script/ci/changes.py"], judged=True), [])
+        self.assertEqual(changes.binary_files([".github/script/ci/changes.py"]), [".github/script/ci/changes.py"])
+
+    def test_build_and_test_by_the_jobs_that_build(self):
+        for old, new, build in (
+                # A test job, changes, summary, a comment: main's packages.
+                ("echo linux", "echo linux --fast", "false"),
+                ("echo changes", "echo changes2", "false"),
+                ("  summary:\n    runs-on: ubuntu-latest", "  summary:\n    runs-on: ubuntu-24.04", "false"),
+                ("jobs:\n", "# a comment\njobs:\n", "false"),
+                # A job that builds a package, what it passes the build, the lines every job reads.
+                ("variants: XRT\n", "variants: XRT,HRX\n", "true"),
+                ("    uses: ./.github/workflows/win-build.yml\n",
+                 "    uses: ./.github/workflows/win-build.yml\n    permissions: {contents: read}\n", "true"),
+                ("  contents: read\njobs:", "  contents: read\n  actions: read\njobs:", "true")):
+            with self.subTest(new=new):
+                head = BUILD_BAT.replace(old, new)
+                self.assertNotEqual(head, BUILD_BAT)
+                self.assertEqual(self.bat(head)["build"], build)
+                # Its own copy: a build, whatever changed.
+                self.assertEqual(self.bat(head, judged=False)["build"], "true")
+        # A new job that builds a package.
+        head = BUILD_BAT.replace("  summary:", "  build-lin-hrx-portable:\n    uses: ./.github/workflows/lin-build.yml\n"
+                                               "  summary:")
+        self.assertEqual(self.bat(head)["build"], "true")
+        self.assertEqual(changes.build_bat_jobs(BUILD_BAT),
+                         {"build-lin-xrt-portable", "build-win-xrt", "build-lin-extension-xrt"})
+        # Unreadable: a build.
+        self.assertEqual(self.judged([changes.BUILD_AND_TEST], None)["build"], "true")
+        self.assertEqual(changes.bat_build_change(None), "the changed lines cannot be read")
+        nothing = BUILD_BAT.replace("uses: ./.github/workflows/", "uses: ./.github/other/")
+        git = FakeGit(base={changes.BUILD_AND_TEST: nothing}, head={changes.BUILD_AND_TEST: nothing})
+        self.assertEqual(changes.bat_build_change(git), "no job builds a package")
+
+    def test_everything_that_builds_still_builds(self):
+        for path in (".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
+                     ".github/workflows/model-extension-build.yml", ".github/actions/lin-build/action.yml",
+                     ".github/actions/win-build/action.yml", ".github/actions/win-msi/action.yml",
+                     ".github/script/ci/setup_windows_deps.ps1", "src/server/server.cpp", "src/CMakeLists.txt",
+                     "third_party/curl/x.h", "debian/control", "src/wix/flm.wxs", "THIRD_PARTY_NOTICES.txt",
+                     "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py",
+                     "src/lib/xrt/libqwen3_npu.so", "hrx-integration/hrx-release.env"):
+            with self.subTest(path=path):
+                self.assertEqual(self.judged([path])["build"], "true")
+
+    def test_the_real_workflow(self):
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs = changes.build_bat_jobs(text)
+        self.assertLessEqual({"build-lin-xrt-portable", "build-lin-hrx-portable", "build-win-xrt", "build-win-hrx",
+                              "msi-win-xrt", "build-lin-source-portable", "build-win-source",
+                              "build-lin-xrt-deb", "build-lin-extension-xrt", "build-win-extension-hrx"}, jobs)
+        self.assertEqual(jobs & {"changes", "summary", "devkit-engines", "devkit-stage", "test-win-xrt"}, set())
+        for job, want in (("test-win-xrt", None), ("summary", None), ("changes", None),
+                          ("build-win-hrx", "job build-win-hrx changed")):
+            head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+            git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+            with self.subTest(job=job):
+                self.assertEqual(changes.bat_build_change(git), want)
+                d = changes.decide([changes.BUILD_AND_TEST], git, judged=True)
+                d.pull_request = True
+                self.assertEqual(d.builds(), want is not None)
+
+    def test_the_cli(self):
+        args = ("--files", ".github/script/ci/changes.py", "--event", "pull_request")
+        self.assertEqual(cli(*args, "--build-judge")["build"], "false")
+        self.assertEqual(cli(*args)["build"], "true")
+
+    def test_mains_copy_runs_on_its_own(self):
+        # As the changes job runs it: a copy of .github/script/ci (git
+        # archive origin/main), with python3 -I, judging the checkout.
+        with tempfile.TemporaryDirectory() as tmp:
+            judge = Path(tmp) / ".github/script/ci"
+            shutil.copytree(HERE, judge, ignore=shutil.ignore_patterns("test_*", "fixtures", "__pycache__"))
+            res = subprocess.run([sys.executable, "-I", str(judge / "changes.py"), "--repo", str(changes.REPO_ROOT),
+                                  "--files", ".github/script/ci/reuse_main.py", "--event", "pull_request",
+                                  "--build-judge"],
+                                 cwd=tmp, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("build=false", res.stdout.splitlines())
+
+
 class ApiModules(unittest.TestCase):
     """api_modules: the API test modules a change adds or edits, whose every
     case but the manual ones the api suite runs on its pull request."""

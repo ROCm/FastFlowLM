@@ -483,9 +483,10 @@ switches:
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
     owner: zaneni6
   # A pull request no package is built from tests main's packages (changes
-  # build: false; build-and-test.yml "Find main's packages"); "off" builds
-  # its own, as before. Merged on 2026-12-15 with the variable off; turned
-  # on with the canary #1432 (passed: run 49448963274).
+  # build: false, as main's copy judges it; build-and-test.yml "Judge the
+  # build from main's copy" and "Find main's packages"); "off" builds its
+  # own, as before, and judges nothing. Merged on 2026-12-15 with the
+  # variable off; turned on with the canary #1432 (passed: run 49448963274).
   CI_REUSE_MAIN_PACKAGES:
     values: ["off", "on"]
     default: "off"
