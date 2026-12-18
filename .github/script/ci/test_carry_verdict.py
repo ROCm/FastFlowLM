@@ -35,7 +35,7 @@ import changes  # noqa: E402
 import ci_select  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 from test_devkit_swap import MERGE_TREE, NEEDS_MERGE_TREE, rmtree  # noqa: E402
-from test_merge_queue import EVENTS, context, evaluate, job, read, step, truthy, value  # noqa: E402
+from test_merge_queue import EVENTS, context, evaluate, job, permissions, read, step, truthy, value  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]
 WORKFLOW = REPO_ROOT / ".github/workflows/build-and-test.yml"
@@ -214,7 +214,8 @@ class Case(unittest.TestCase):
     def judge(self, *extra: str, mode: str = "", event: str = "pull_request", head_repo: str = REPO,
               attempt: str = "1", run_id: int = RUN) -> tuple[dict, str]:
         """(the report output, the log) of this run: the head as it is,
-        merged into main's tip and checked out, as the changes job has it."""
+        merged into main's tip and checked out, as the carry-verdict job has
+        it."""
         merge = self.merge_ref() if event == "pull_request" else ""
         head = self.head()
         if merge:
@@ -728,8 +729,8 @@ class Switch(Case):
         self.assertIn("could not judge: --head 'xyz' is no commit id", out.getvalue())
 
     def test_mains_copy_runs_on_its_own(self):
-        # As the changes job runs it: a copy of .github/script/ci (git
-        # archive origin/main), with python3 -I (no current directory or
+        # As the carry-verdict job runs it: a copy of .github/script/ci (git
+        # archive of main's), with python3 -I (no current directory or
         # environment on sys.path).
         judge = self.tmp / "judge" / ".github" / "script" / "ci"
         shutil.copytree(HERE, judge, ignore=shutil.ignore_patterns("test_*", "fixtures", "__pycache__"))
@@ -749,35 +750,83 @@ def names(template: str) -> list:
     return [template.replace("${{ matrix.id }}", "npu-runners")]
 
 
+def git_in(cwd: Path, hooks: Path):
+    """git in cwd, as a function: no hook, signing or line-ending
+    conversion of the user's."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c",
+                               "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c",
+                               f"core.hooksPath={hooks}", *args], cwd=cwd, capture_output=True,
+                              text=True, check=True).stdout.strip()
+    return git
+
+
 class Workflow(unittest.TestCase):
-    """The step in Build and Test's changes job: main's copy, behind
-    CI_CARRY_VERDICT, read by nothing."""
+    """Build and Test's carry-verdict job: main's copy, behind
+    CI_CARRY_VERDICT, beside the other jobs and read by none."""
 
     @classmethod
     def setUpClass(cls):
         cls.wf = read(WORKFLOW)
-        cls.changes = job(cls.wf, "changes")
-        cls.step = step(cls.changes, "Carried verdict (shadow)")
+        cls.job = job(cls.wf, "carry-verdict")
+        cls.step = step(cls.job, "Carried verdict (shadow)")
 
-    def test_the_step(self):
+    def run_step(self, work: Path, runner: Path) -> subprocess.CompletedProcess:
+        """The step's script, run as the runner runs it in work, on a push
+        (not applicable: main's copy reports at once)."""
+        script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
+        runner.mkdir()
+        (runner / "output").write_text("")
+        env = {"PATH": os.environ["PATH"], "HOME": str(runner), "RUNNER_TEMP": str(runner),
+               "GITHUB_WORKSPACE": str(work), "GITHUB_REPOSITORY": REPO, "GITHUB_SHA": "d" * 40,
+               "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(runner / "output"),
+               "GITHUB_STEP_SUMMARY": str(runner / "summary"), "EVENT": "push", "MODE": "",
+               "PR_NUMBER": "", "HEAD_SHA": "", "HEAD_REF": "", "HEAD_REPO": "", "GH_TOKEN": "token"}
+        res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=work,
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("the checkout copy ran", res.stdout + res.stderr)
+        return res
+
+    def test_the_job(self):
+        # A hosted job that reads runs, which never fails the run, and whose
+        # steps never fail it: the checkout's failure skips the report.
+        self.assertEqual(value(self.job, "runs-on", 4), "ubuntu-latest")
+        self.assertEqual(permissions(self.job, 4), {"contents": "read", "actions": "read"})
+        self.assertEqual(value(self.job, "continue-on-error", 4), "true")
+        self.assertEqual(value(self.job, "timeout-minutes", 4), "10")
+        checkout = step(self.job, "Checkout code")
+        self.assertIn("        id: checkout\n", checkout)
+        self.assertEqual(value(checkout, "continue-on-error", 8), "true")
         self.assertIn("        id: carry\n", self.step)
-        self.assertEqual(value(self.step, "if", 8), "vars.CI_CARRY_VERDICT != 'off'")
+        self.assertEqual(value(self.step, "if", 8), "steps.checkout.outcome == 'success'")
         self.assertEqual(value(self.step, "continue-on-error", 8), "true")
         self.assertEqual(value(self.step, "timeout-minutes", 8), "5")
-        self.assertRegex(self.changes, r"(?m)^      actions: read$")
+        # The run's commit as changes checks it out: the whole history,
+        # blob:none, no prebuilt binaries in the work tree.
+        changes_checkout = step(job(self.wf, "changes"), "Checkout code")
+        self.assertEqual(value(checkout, "uses", 8), value(changes_checkout, "uses", 8))
+        self.assertEqual(checkout.split("        with:\n", 1)[1].strip(),
+                         changes_checkout.split("        with:\n", 1)[1].strip())
 
     def test_the_switch(self):
-        cond = value(self.step, "if", 8)
+        # A pull request's run only (another event is not applicable),
+        # unless CI_CARRY_VERDICT is off.
+        cond = value(self.job, "if", 4)
         for event in EVENTS:
             for mode in (None, "", "shadow", "on", "off"):
                 with self.subTest(event=event, mode=mode):
                     variables = {} if mode is None else {"CI_CARRY_VERDICT": mode}
-                    self.assertEqual(truthy(evaluate(cond, context(event, variables=variables))), mode != "off")
+                    self.assertEqual(truthy(evaluate(cond, context(event, variables=variables))),
+                                     event == "pull_request" and mode != "off")
         self.assertIn('--mode "${MODE}"', self.step)
         self.assertIn("MODE: ${{ vars.CI_CARRY_VERDICT }}", self.step)
 
     def test_it_runs_mains_copy(self):
-        self.assertIn('git archive origin/main .github/script/ci | tar -x -C "${judge}"', self.step)
+        # main's tree of the scripts, not main's commit with their path (see
+        # test_it_fetches_no_prebuilt_binary).
+        self.assertIn('git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"',
+                      self.step)
         self.assertIn('python3 -I "${judge}/.github/script/ci/carry_verdict.py"', self.step)
         self.assertNotRegex(self.wf, r"python3 (-\w+ )*\.github/script/ci/carry_verdict\.py")
 
@@ -786,20 +835,13 @@ class Workflow(unittest.TestCase):
         # Run as the runner runs it, in a checkout whose own copy of the
         # script would fail: main's copy reports; a main without the script
         # reports nothing, and neither fails the step.
-        script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(rmtree, tmp)
         work, hooks = tmp / "work", tmp / "hooks"
         hooks.mkdir()
         shutil.copytree(HERE, work / ".github/script/ci", ignore=shutil.ignore_patterns("test_*", "fixtures",
                                                                                         "__pycache__"))
-
-        def git(*args):
-            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c",
-                                   "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c",
-                                   f"core.hooksPath={hooks}", *args], cwd=work, capture_output=True,
-                                  text=True, check=True).stdout.strip()
-
+        git = git_in(work, hooks)
         git("init", "-q", "-b", "main")
         git("add", "-A")
         git("commit", "-q", "-m", "main")
@@ -814,20 +856,53 @@ class Workflow(unittest.TestCase):
                     git("commit", "-q", "-m", "no script on main")
                     git("update-ref", "refs/remotes/origin/main", "HEAD")
                 runner = tmp / f"runner-{main_has_it}"
-                runner.mkdir()
-                out = runner / "output"
-                out.write_text("")
-                env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": str(runner),
-                       "GITHUB_WORKSPACE": str(work), "GITHUB_REPOSITORY": REPO, "GITHUB_SHA": "d" * 40,
-                       "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(out),
-                       "GITHUB_STEP_SUMMARY": str(runner / "summary"), "EVENT": "push", "MODE": "",
-                       "PR_NUMBER": "", "HEAD_SHA": "", "HEAD_REF": "", "HEAD_REPO": "", "GH_TOKEN": "token"}
-                res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=work,
-                                     env=env, capture_output=True, text=True)
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                res = self.run_step(work, runner)
                 self.assertIn(want, res.stdout)
-                self.assertNotIn("the checkout copy ran", res.stdout + res.stderr)
-                self.assertEqual(out.read_text().splitlines()[:1], ["verdict=n/a"] if main_has_it else [])
+                self.assertEqual((runner / "output").read_text().splitlines()[:1],
+                                 ["verdict=n/a"] if main_has_it else [])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("tar"), "needs bash and tar")
+    def test_it_fetches_no_prebuilt_binary(self):
+        # In the job's clone (blob:none, a sparse checkout without src/lib
+        # and src/xclbins, as actions/checkout makes it) the step fetches
+        # main's copy of the scripts the pull request changed, and none of
+        # the blobs the checkout left out: git archive of main's commit
+        # would fetch them all (about 1 GB in Build and Test), for the index
+        # of the whole tree it reads attributes from.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        origin, clone, hooks = tmp / "origin", tmp / "clone", tmp / "hooks"
+        hooks.mkdir()
+        shutil.copytree(HERE, origin / ".github/script/ci", ignore=shutil.ignore_patterns("test_*", "fixtures",
+                                                                                          "__pycache__"))
+        (origin / "src/lib/xrt").mkdir(parents=True)
+        (origin / "src/lib/xrt/engine_npu.dll").write_bytes(b"\0engine\n" * 4096)
+        git = git_in(origin, hooks)
+        git("init", "-q", "-b", "main")
+        git("config", "uploadpack.allowFilter", "true")
+        git("config", "uploadpack.allowAnySHA1InWant", "true")
+        git("add", "-A")
+        git("commit", "-q", "-m", "main")
+        git("checkout", "-q", "-b", "feature")
+        (origin / ".github/script/ci/carry_verdict.py").write_text("raise SystemExit('the checkout copy ran')\n")
+        git("commit", "-q", "-am", "the pull request's copy")
+        script = git("rev-parse", "main:.github/script/ci/carry_verdict.py")
+        binary = git("rev-parse", "main:src/lib/xrt/engine_npu.dll")
+        git("-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout",
+            origin.as_uri(), str(clone))
+        git = git_in(clone, hooks)
+        git("config", "protocol.file.allow", "always")
+        git("config", "core.sparseCheckout", "true")
+        (clone / ".git/info/sparse-checkout").write_text("/*\n!/src/lib/\n!/src/xclbins/\n")
+        git("checkout", "-q", "--force", "-B", "feature", "refs/remotes/origin/feature")
+
+        def missing() -> set:
+            listed = git("rev-list", "--objects", "--missing=print", "origin/main").splitlines()
+            return {line[1:] for line in listed if line.startswith("?")}
+
+        self.assertEqual(missing(), {script, binary})
+        self.assertIn("carried verdict: not applicable: a push run", self.run_step(clone, tmp / "runner").stdout)
+        self.assertEqual(missing(), {binary})
 
     def test_its_arguments(self):
         # Every --flag the step passes is the script's, every variable it
@@ -845,15 +920,20 @@ class Workflow(unittest.TestCase):
                                               "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_STEP_SUMMARY"}), [])
         self.assertEqual(sorted(env - used - {"GH_TOKEN"}), [])
 
-    def test_nothing_reads_it(self):
-        # Shadow: no job's selection, skip or verdict depends on it.
+    def test_nothing_waits_for_it_or_reads_it(self):
+        # Shadow, beside the other jobs: no job needs it, and no job's
+        # selection, skip or verdict (summary's) depends on it.
         self.assertEqual(self.wf.count("steps.carry."), 2)
-        outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
-        self.assertIn("carry-verdict: ${{ steps.carry.outputs.verdict }}", outputs)
-        self.assertIn("carry-run: ${{ steps.carry.outputs.run }}", outputs)
-        self.assertNotIn("outputs.carry-", self.wf)
-        mention = r"steps\.carry\b|carry[-_](verdict|run)|CI_CARRY_VERDICT"
-        self.assertNotRegex(job(self.wf, "summary"), mention)
+        outputs = self.job.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        self.assertIn("verdict: ${{ steps.carry.outputs.verdict }}", outputs)
+        self.assertIn("run: ${{ steps.carry.outputs.run }}", outputs)
+        mention = r"\bcarry-verdict\b|steps\.carry\b|carry_verdict\.py|CI_CARRY_VERDICT"
+        body = self.wf.split("\njobs:\n", 1)[1]
+        for name in re.findall(r"(?m)^  ([\w-]+):\n", body):
+            if name != "carry-verdict":
+                with self.subTest(job=name):
+                    code = [l for l in job(self.wf, name).splitlines() if not l.lstrip().startswith("#")]
+                    self.assertNotRegex("\n".join(code), mention)
         self.assertNotRegex(read(REPO_ROOT / ".github/actions/detect-changes/action.yml"), mention)
 
     def test_the_npu_test_jobs(self):

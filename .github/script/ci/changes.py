@@ -934,9 +934,9 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"
-    # The carried verdict in shadow (the changes job's step "Carried verdict
-    # (shadow)"): it runs main's copy, never the pull request's, and no job
-    # reads its answer.
+    # The carried verdict in shadow (Build and Test's carry-verdict job): it
+    # runs main's copy, never the pull request's, and no job reads its
+    # answer.
     r"|\.github/script/ci/carry_verdict\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a

@@ -176,11 +176,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # is judged. A push to main or a nightly keeps its Linux portable tarballs
 # 14 days for that.
 #
-# Carried verdict, in shadow: the changes job says whether a pull request's
-# run could carry the verdict of an earlier run of it that tested the same
-# content, but for files no job here uses and main's own changes (changes'
-# "Carried verdict (shadow)", which documents the rule and its switch,
-# CI_CARRY_VERDICT). It only reports: every run builds and tests as before.
+# Carried verdict, in shadow: the carry-verdict job says whether a pull
+# request's run could carry the verdict of an earlier run of it that tested
+# the same content, but for files no job here uses and main's own changes
+# (carry-verdict documents the rule and its switch, CI_CARRY_VERDICT). It
+# only reports, beside the other jobs: none waits for it, and every run
+# builds and tests as before.
 #
 # Merge queue: once the main ruleset requires a merge queue, each queue entry
 # gets a merge_group run on its gh-readonly-queue/main/pr-<n>-<sha> ref, the
@@ -369,8 +370,7 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
-    # the Build and Test run a swap commit names, and carry_verdict.py the
-    # pull request's earlier runs (release.yml grants it).
+    # the Build and Test run a swap commit names (release.yml grants it).
     permissions:
       contents: read
       actions: read
@@ -472,11 +472,6 @@ jobs:
       # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
       mq-run: ${{ steps.provenance.outputs.run }}
-      # The carried verdict in shadow (see "Carried verdict (shadow)"):
-      # carry, no-carry, n/a or error, and the earlier run whose verdict
-      # would carry. No job reads them.
-      carry-verdict: ${{ steps.carry.outputs.verdict }}
-      carry-run: ${{ steps.carry.outputs.run }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -603,61 +598,6 @@ jobs:
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
           --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}"
           --compare --report "${GITHUB_STEP_SUMMARY}" || true
-
-      # The carried verdict in shadow (.github/script/ci/carry_verdict.py,
-      # whose docstring has the rules): whether this pull request's run
-      # could carry the verdict of an earlier run of it that tested the same
-      # content. The anchor is the newest earlier pull_request run of the
-      # pull request (a branch of this repository, its head a commit of the
-      # pull request, at most 7 days old) whose summary passed and whose NPU
-      # test jobs ran (a draft's did not); there is none when a newer such
-      # run's summary failed, as no verdict is carried past a failure (a
-      # cancelled run is passed over). The delta is every file this run's
-      # merge commit holds otherwise than the anchor's did, but for main's
-      # changes alone (as git's merge of main writes them); it would
-      # carry when every file of it is one no job here uses (documentation,
-      # the CI unit tests), and never one that changes a verdict
-      # (known_failures.json, merge_reports.py). It only reports: a line in
-      # this log, the step summary and the outputs carry-verdict and
-      # carry-run, which no job reads; every job runs as it would anyway.
-      # Another event and a fork's pull request are n/a. It runs main's
-      # copy of the CI scripts (git archive origin/main), so a pull request
-      # that changes them does not judge itself; it reads this repository's
-      # runs (actions: read) and never fails the job.
-      #
-      # CI_CARRY_VERDICT (repository variable) is the switch: unset or
-      # "shadow" reports, "off" skips this step. Values off|shadow, default
-      # shadow, legacy off. It merges in shadow and is observed until
-      # 2026-12-31; by 2027-01-14 the step and the variable are deleted,
-      # unless a reviewed pull request gives them new dates. The "on" mode,
-      # in which a run that would carry skips the builds and tests it need
-      # not run again, is a later change, made on the shadow data.
-      - name: Carried verdict (shadow)
-        id: carry
-        if: vars.CI_CARRY_VERDICT != 'off'
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          MODE: ${{ vars.CI_CARRY_VERDICT }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-        run: |
-          judge="${RUNNER_TEMP}/carry-verdict"
-          mkdir -p "${judge}"
-          if ! git archive origin/main .github/script/ci | tar -x -C "${judge}" \
-              || [ ! -f "${judge}/.github/script/ci/carry_verdict.py" ]; then
-            echo "carried verdict: main has no .github/script/ci/carry_verdict.py to judge with: nothing reported"
-            exit 0
-          fi
-          python3 -I "${judge}/.github/script/ci/carry_verdict.py" --event "${EVENT}" --mode "${MODE}" \
-            --repo-root "${GITHUB_WORKSPACE}" --repository "${GITHUB_REPOSITORY}" --pr "${PR_NUMBER}" \
-            --head "${HEAD_SHA}" --merge "${GITHUB_SHA}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" \
-            --run-id "${GITHUB_RUN_ID}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --summary "${GITHUB_STEP_SUMMARY}" --github-output
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -984,6 +924,96 @@ jobs:
       # 0 = neutral) must not be set as if 1.0 were neutral.
       - name: Check sampler penalty defaults
         run: python3 .github/script/ci/check_sampler_defaults.py
+
+  # The carried verdict in shadow (.github/script/ci/carry_verdict.py,
+  # whose docstring has the rules): whether this pull request's run could
+  # carry the verdict of an earlier run of it that tested the same content.
+  # The anchor is the newest earlier pull_request run of the pull request
+  # (a branch of this repository, its head a commit of the pull request, at
+  # most 7 days old) whose summary passed and whose NPU test jobs ran (a
+  # draft's did not); there is none when a newer such run's summary failed,
+  # as no verdict is carried past a failure (a cancelled run is passed
+  # over). The delta is every file this run's merge commit holds otherwise
+  # than the anchor's did, but for main's changes alone (as git's merge of
+  # main writes them); it would carry when every file of it is one no job
+  # here uses (documentation, the CI unit tests), and never one that changes
+  # a verdict (known_failures.json, merge_reports.py). It only reports: a
+  # line in this log, the step summary and the outputs verdict and run,
+  # which no job reads; every job runs as it would anyway. A fork's pull
+  # request is n/a, and no other event runs it. It runs main's copy of the
+  # CI scripts, so a pull request that changes them does not judge itself,
+  # and reads this repository's runs (actions: read).
+  #
+  # A job of its own beside changes, which no job needs: it decides nothing,
+  # so neither the builds nor summary wait for it. It never fails the run:
+  # its steps and the job itself continue on error. Its checkout is
+  # changes' (the run's commit, the whole history, blob:none, no prebuilt
+  # binaries in the work tree).
+  #
+  # CI_CARRY_VERDICT (repository variable) is the switch: unset or
+  # "shadow" reports, "off" skips this job. Values off|shadow, default
+  # shadow, legacy off. It merges in shadow and is observed until
+  # 2026-12-31; by 2027-01-14 the job and the variable are deleted, unless
+  # a reviewed pull request gives them new dates. The "on" mode, in which a
+  # run that would carry skips the builds and tests it need not run again,
+  # is a later change, made on the shadow data.
+  carry-verdict:
+    if: github.event_name == 'pull_request' && vars.CI_CARRY_VERDICT != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verdict: ${{ steps.carry.outputs.verdict }}
+      run: ${{ steps.carry.outputs.run }}
+    steps:
+      - name: Checkout code
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/src/lib/
+            !/src/xclbins/
+
+      # main's .github/script/ci as a tree, not main's commit with that
+      # path: for a commit git archive first reads the whole tree into an
+      # index for its attributes, and in this clone that fetches every blob
+      # the checkout left out (src/lib and src/xclbins: about 1 GB, a
+      # minute). Of the tree it fetches the scripts the clone lacks (main's
+      # copy of those the pull request changes), at once.
+      - name: Carried verdict (shadow)
+        id: carry
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ vars.CI_CARRY_VERDICT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          judge="${RUNNER_TEMP}/carry-verdict"
+          mkdir -p "${judge}"
+          if ! git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}" \
+              || [ ! -f "${judge}/.github/script/ci/carry_verdict.py" ]; then
+            echo "carried verdict: main has no .github/script/ci/carry_verdict.py to judge with: nothing reported"
+            exit 0
+          fi
+          python3 -I "${judge}/.github/script/ci/carry_verdict.py" --event "${EVENT}" --mode "${MODE}" \
+            --repo-root "${GITHUB_WORKSPACE}" --repository "${GITHUB_REPOSITORY}" --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}" --merge "${GITHUB_SHA}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" \
+            --run-id "${GITHUB_RUN_ID}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --summary "${GITHUB_STEP_SUMMARY}" --github-output
 
   # Static checks of the dev kit's CI data (flm-dev-kit/FLM_Xclbin/
   # kernel_assignment.json and build_units.json, flm-dev-kit/FLM_DLL/
