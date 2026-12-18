@@ -793,6 +793,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
+      # On a pull request an engine library may be pending its dev-kit swap, as Build and Test's
+      # devkit_check.py --pending-ok allows there only: test_builtin_backends is then linked without
+      # it and ctest lists the link as skipped. On any other event a missing library fails the link.
       - name: Build and run the oga-hipep tests
         shell: powershell
-        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev -PendingSwapOk:($env:GITHUB_EVENT_NAME -eq 'pull_request')
