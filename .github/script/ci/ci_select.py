@@ -28,9 +28,10 @@ frontend family lookup (and changes.add_family_hit, which keeps a frontend's
 families to one model each on a pull request), the dev-kit engine families
 and bench selection (devkit_bench_select.py), the headers the from-source
 build includes, the audio wording of shared server lines, the swap-commit
-rules, and what a pull request reads by content rather than path (a new
-model's wiring, changes.model_wiring; comment-only Python and engine build
-timings, changes.drop_unchanged). Until the cutover the two must agree;
+rules, and what a pull request and its merge queue entry read by content
+rather than path (a new model's wiring, changes.model_wiring; comment-only
+Python and engine build timings, changes.drop_unchanged). Until the cutover
+the two must agree;
 test_select.py replays the last 100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
@@ -671,8 +672,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
-    # changes.py's content rules for a pull request (changes.drop_unchanged):
-    # comment-only Python and engine build timings are no change.
+    # changes.py's content rules for a pull request and its merge queue entry
+    # (changes.drop_unchanged): comment-only Python and engine build timings
+    # are no change.
     if pull_request:
         unchanged = len(d.inert)
         files = changes.drop_unchanged(d, files, git)
@@ -1011,7 +1013,7 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
         return decide(files, manifest, git, head_catalog_text, engines, engine_libs, repo)
 
     d = decide(inp.files, manifest, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo,
-               pull_request=inp.pull_request)
+               pull_request=inp.pull_request or inp.merge_group)
     outputs = finish(d, inp, decide_fn)
     hits = windows_hits(manifest, inp.files, inp.git, inp.repo)
     outputs["windows"] = str(bool(hits) and not inp.swap_verified).lower()
@@ -1020,7 +1022,7 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
 
 def legacy_outputs(inp: Inputs) -> dict:
     d = changes.decide(inp.files, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo,
-                       pull_request=inp.pull_request)
+                       pull_request=inp.pull_request or inp.merge_group)
     return finish(d, inp, changes.decide)
 
 
@@ -1069,7 +1071,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--swap-carried", default="",
                         help="With --swap-verified true: the swap commit whose verdict the head carries.")
     parser.add_argument("--event", default="",
-                        help="The GitHub event; only pull_request may reuse main's packages (build).")
+                        help="The GitHub event; merge_group selects as pull_request does "
+                             "(changes.Decision.pr_selection), and only pull_request may reuse main's "
+                             "packages (build).")
     parser.add_argument("--compare", action="store_true",
                         help="Also run changes.py's decision and print the outputs that differ.")
     parser.add_argument("--report", type=Path, default=None,

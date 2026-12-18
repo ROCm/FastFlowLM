@@ -22,7 +22,8 @@ fails on a case that does not):
     core     every job that runs its suite, on every tier
     variant  on the pr tier, every job too until the merge queue is live
              (--mq-live); after that only the primary variant's job
-             (--primary-variant), the merge queue running the rest
+             (--primary-variant), on a pull request and its merge queue
+             entry alike, the nightly running the rest
     full     the full tier (nightly) only; a new case starts here
 A case may also name what it is sensitive to: sensitive=("os",) runs it
 wherever --sensitive os is given (the Windows XRT job), whatever its tier,

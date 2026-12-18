@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
 from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOUCHED_MODEL,  # noqa: E402
+                            API_PR_BY_OS,  # noqa: E402
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
@@ -83,10 +84,11 @@ class Tables(unittest.TestCase):
         self.assertEqual(PANEL_ASR_CHAT + ASR_CHAT_SPEECH, SUITE_MODELS["asr_chat"]["pr"])
 
     def test_the_whole_pr_tier_loads_gemma4_12b(self):
-        """A pull request that runs a panel loads gemma4-it:12b in no suite
-        (PANEL_ASR_CHAT), so the whole pr tier, which the merge queue and the
-        push run, must load it: its audio path in asr_chat above all, which
-        no other suite runs."""
+        """A pull request that runs a panel, and its merge queue entry, load
+        gemma4-it:12b in no suite (PANEL_ASR_CHAT), so the whole pr tier (a
+        change with no panel, a push to main the queue did not test) must load
+        it: its audio path in asr_chat above all, which no other suite runs.
+        The nightly's full tier loads it whatever changed."""
         models = runner_catalog(real_catalog())
         for host in ("linux", "windows"):
             with self.subTest(host=host):
@@ -134,6 +136,24 @@ class Required(unittest.TestCase):
                     self.assertNotIn(tag, p.suite("asr_chat"))
                     self.assertNotIn(tag, p.chat())
             self.assertNotIn(tag, Plan(cat, "pr", []).suite("whisper"))
+
+    def test_tts_models_join_the_tts_suite_not_chat(self):
+        """A text-to-speech model is served alone and tested by the tts suite:
+        never by chat, on a pull request only when its family is touched or
+        it is added, and always on the full tier."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="qwen3-tts:1.7b-customvoice", family="qwen3-tts", size=2.7e9, labels=["tts"]),
+            Model(id="qwen3-tts:1.7b-base", family="qwen3-tts", size=2.7e9, labels=["tts"]),
+        )}
+        both = ["qwen3-tts:1.7b-customvoice", "qwen3-tts:1.7b-base"]
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                chat = Plan(cat, tier, ["qwen3-tts"]).chat()
+                self.assertFalse(set(both) & set(chat))
+        self.assertEqual(Plan(cat, "pr", []).suite("tts"), [])
+        self.assertEqual(sorted(Plan(cat, "pr", ["qwen3-tts"]).suite("tts")), sorted(both))
+        self.assertEqual(sorted(Plan(cat, "full", []).suite("tts")), sorted(both))
 
     def test_reranking_models_join_the_rerank_suite_not_chat(self):
         """A reranking model is served alone and tested by the rerank suite:
@@ -409,9 +429,11 @@ class Parts(unittest.TestCase):
         names = list(ORDER)
         chat, rest = part_suites(names, "chat", "server"), part_suites(names, "rest", "server")
         self.assertEqual(chat, [n for n in ORDER if n in {"chat", *CHAT_PANEL_EXTRA}])
-        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "shutdown"})
+        # tts stays in rest: build-and-test.yml PART_RUNS lists the chat part's extra suites too.
+        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "tts", "shutdown"})
         self.assertEqual(sorted(chat + rest), sorted(names))
-        # No panel (the whole tier: a push, the queue, the nightly): chat alone.
+        # No panel (the whole tier: a change with no panel, a push to main the
+        # queue did not test, the nightly): chat alone.
         self.assertEqual(part_suites(names, "chat", ""), ["chat"])
         # No api (the HRX jobs, or a change that runs none): chat alone too.
         hrx = ["chat", "prefix_cache", "embedding", "rerank", "decision", "asr"]
@@ -500,10 +522,11 @@ class Panels(unittest.TestCase):
 
 
 class AsrChatPanel(unittest.TestCase):
-    """asr_chat on a pull request that runs a panel: gemma4-it:e2b alone
-    (PANEL_ASR_CHAT); e4b and 12b come back with speech code (--asr-full,
-    ASR_CHAT_SPEECH) or their family, and the whole tier (the merge queue, a
-    push, the nightly) keeps them."""
+    """asr_chat on a pull request that runs a panel, and on its merge queue
+    entry: gemma4-it:e2b alone (PANEL_ASR_CHAT); e4b and 12b come back with
+    speech code (--asr-full, ASR_CHAT_SPEECH) or their family, and the whole
+    tier (a change with no panel, a push to main the queue did not test) and
+    the nightly keep them."""
 
     WHOLE = ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"]
 
@@ -589,7 +612,9 @@ class StandInPanel(unittest.TestCase):
     families' and required models', as with --families-only. No part of a
     test job loads a model the server panel's would not."""
 
-    STAND_IN = "gemma4-it:e2b"
+    STAND_IN = "qwen3:0.6b"
+    # Linux's API_PR_BY_OS pick, which the stand-in replaces there.
+    LINUX_API = "gemma4-it:e2b"
     FLINT = "flint1.1:40b-a2.5b"
     FIXED = ("serving", "asr_chat", "embedding", "rerank", "decision", "whisper")
 
@@ -612,13 +637,20 @@ class StandInPanel(unittest.TestCase):
 
     def test_the_stand_in(self):
         self.assertEqual(PANELS["model"], [self.STAND_IN])
-        # It has vision, reasoning and tool calling: the shared paths a model
-        # change edits meet one model that uses them all. Its audio is the
-        # asr suites', which the stand-in panel leaves out (changes.py keeps
-        # the server panel for speech code).
+        # A 0.6 GB NPU model that reasons with a switch, in every other
+        # panel and the Windows api pick, so the stand-in panel loads no
+        # model they would not. Pictures, tools and audio are the touched
+        # families' own models' (audio the asr suites', which the stand-in
+        # panel leaves out: changes.py keeps the server panel for speech
+        # code).
         entry = real_catalog()[self.STAND_IN]
-        self.assertTrue(entry.get("vlm") and entry.get("tools") and (entry.get("details") or {}).get("think"))
+        self.assertEqual((changes.family_of(entry), entry["details"].get("think_toggleable")), ("qwen3", True))
+        self.assertLessEqual(entry["size"], 0.6e9)
         self.assertFalse(changes.runs_on_gpu(self.STAND_IN, entry))
+        self.assertIn(self.STAND_IN, PANELS["server"])
+        self.assertEqual(PANELS["http"], [self.STAND_IN])
+        self.assertEqual(API_PR_BY_OS["windows"], [self.STAND_IN])
+        self.assertEqual(API_PR_BY_OS["linux"], [self.LINUX_API])
 
     def test_a_new_model_beside_shared_code(self):
         # #1529: Flint 1.1 and minja.hpp. The new model and the stand-in, on both OSes.
@@ -642,14 +674,14 @@ class StandInPanel(unittest.TestCase):
         for host in ("linux", "windows"):
             with self.subTest(host=host):
                 p = self.plan(["lfm3", "d1"], host, panel="model", one_model_families=["gemma4e"])
-                self.assertEqual(sorted(p.chat()), [self.STAND_IN, "lfm3:1.7b", "lfm3:8b"])
-                self.assertEqual(sorted(p.suite("api")), [self.STAND_IN, "lfm3:1.7b"])
+                self.assertEqual(p.chat(), [self.STAND_IN, "lfm3:1.7b", "lfm3:8b", "gemma4-it:e2b"])
+                self.assertEqual(p.suite("api"), [self.STAND_IN, "gemma4-it:e2b", "lfm3:1.7b"])
                 # The stand-in alone, as the server panel runs its fixed list
                 # alone beside no touched pick: no model is added.
                 self.assertEqual(p.suite("prefix_cache"), [self.STAND_IN])
                 self.assertEqual(sorted(p.suite("decision")), ["d1-omni:600m", "d1:2b"])
                 # The touched gemma4e's one model with audio, not the fixed list or PANEL_ASR_CHAT's own.
-                self.assertEqual(p.suite("asr_chat"), [self.STAND_IN])
+                self.assertEqual(p.suite("asr_chat"), ["gemma4-it:e2b"])
                 for name in ("serving", "embedding", "rerank", "whisper"):
                     self.assertEqual(p.suite(name), [], name)
 
@@ -683,7 +715,7 @@ class StandInPanel(unittest.TestCase):
     def test_no_part_loads_a_model_the_server_panel_would_not(self):
         """The stand-in panel never makes a test job heavier than the server
         panel would: each suite runs a subset of the server panel's models
-        (api the stand-in in place of the Windows OS pick, qwen3:0.6b), so
+        (api the stand-in in place of the Linux OS pick, gemma4-it:e2b), so
         each part (run.py part_suites) of an XRT job (every suite) and of an
         HRX one (no api or serving) loads a subset of them. A draft family's
         change, whose api picks are every model of the family, keeps
@@ -712,7 +744,8 @@ class StandInPanel(unittest.TestCase):
                             self.assertLessEqual(set(stand_in.planned(suites)), set(server.planned(suites)))
         p = self.plan(["gemma4e-dflash"], "windows", panel="model", one_model_families=["gemma4e"])
         self.assertEqual(p.suite("prefix_cache"), [self.STAND_IN])
-        self.assertEqual(set(p.suite("api")), {self.STAND_IN, "gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"})
+        self.assertEqual(set(p.suite("api")), {self.STAND_IN, "gemma4-it:e2b", "gemma4-mtp:e4b",
+                                               "nemotron3.5-bolt-dflash:e4b"})
 
     def test_families_only_is_unaffected(self):
         # changes.py never gives both; families_only wins, as it does over the server panel.
@@ -745,10 +778,10 @@ class StandInPanel(unittest.TestCase):
     def test_a_broad_change_keeps_the_stand_in_on_the_whole_contract(self):
         n = API_BROAD_FAMILIES + 1
         models = [Model(id=f"fam{i}:1b", family=f"fam{i}", size=1e9) for i in range(n)]
-        models += [Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
-                   Model(id=self.STAND_IN, family="gemma4e", size=3e9)]
+        models += [Model(id=self.LINUX_API, family="gemma4e", size=2e9),
+                   Model(id=self.STAND_IN, family="qwen3", size=0.6e9)]
         cat = {m.id: m for m in models}
-        broad = [f"fam{i}" for i in range(n)] + ["gemma4e"]
+        broad = [f"fam{i}" for i in range(n)] + ["qwen3"]
         for host in ("linux", "windows"):
             with self.subTest(host=host):
                 p = Plan(cat, "pr", broad, host_os=host, panel="model")
@@ -756,7 +789,7 @@ class StandInPanel(unittest.TestCase):
                 self.assertNotIn(self.STAND_IN, capped)
                 self.assertEqual(len(capped), n + 1 - API_BROAD_MIN_FULL)
                 self.assertEqual(p.suite("api")[0], self.STAND_IN)
-                self.assertNotIn("qwen3:0.6b", p.suite("api"))
+                self.assertNotIn(self.LINUX_API, p.suite("api"))
 
     def test_every_panel_splits_the_parts_as_the_server_panel(self):
         """run.py's part split goes by whether a panel runs, not which: with
