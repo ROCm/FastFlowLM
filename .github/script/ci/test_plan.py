@@ -385,6 +385,17 @@ class Parts(unittest.TestCase):
         self.assertEqual(part_suites(hrx, "rest", "server"), hrx[1:])
         self.assertEqual(part_suites(["api", "asr"], "chat", "http"), ["asr"])
 
+    def test_the_split_follows_the_panel_only_where_plan_honours_it(self):
+        from types import SimpleNamespace
+        from npu_test.run import parts_panel
+        def args(**kw):
+            return SimpleNamespace(**{"panel": "server", "tier": "pr", "backend": "", "models": "", **kw})
+        self.assertEqual(parts_panel(args()), "server")
+        for kw in ({"tier": "full"}, {"tier": "install"}, {"backend": "oga-hipep"}, {"models": "qwen3:0.6b"},
+                   {"panel": ""}):
+            with self.subTest(**kw):
+                self.assertEqual(parts_panel(args(**kw)), "")
+
     def test_a_new_model_no_part_tests_still_warns(self):
         from types import SimpleNamespace
         from npu_test.harness import SKIP, WARN

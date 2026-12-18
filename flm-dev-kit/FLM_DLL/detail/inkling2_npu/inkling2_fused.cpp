@@ -20,6 +20,7 @@
 
 #if !defined(FLM_USE_HRX)
 #include "launch/txn/elf.hpp"
+#include "npu_utils/runtime_wait.hpp"
 #endif
 
 #if !defined(FLM_USE_HRX)   // see inkling2_fused.hpp
@@ -824,6 +825,7 @@ bool inkling2_fused::run_token_pipe() {
     const auto t2 = std::chrono::steady_clock::now();
     const ert_cmd_state st = wait_run(*run, 5000);
     if (st != ERT_CMD_STATE_COMPLETED) {
+        flm::npu::release_failed_run(*run);   // freeing a run still in progress aborts the process (XRT)
         this->next_run.reset();
         this->next_pos = -1;
         return false;
@@ -1079,7 +1081,10 @@ bool inkling2_fused::submit(int stages) {
     {
         run.start();
         const ert_cmd_state st = wait_run(run, 5000);
-        if (st != ERT_CMD_STATE_COMPLETED) return false;
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            flm::npu::release_failed_run(run);   // freeing a run still in progress aborts the process (XRT)
+            return false;
+        }
     }
     const auto t2 = std::chrono::steady_clock::now();
     if (this->sync_all) this->io.sync_from_device();

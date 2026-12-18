@@ -138,13 +138,15 @@ def api_get(path: str, params: Optional[dict] = None) -> dict:
 
 
 def list_jobs(repo: str, run_id: int) -> list[dict]:
+    """A run's jobs, 30 a page: GitHub answers 502 to 100 of a large run's
+    (devkit_swap.py JOBS_PER_PAGE)."""
     out, page = [], 1
     while True:
         data = api_get(f"repos/{repo}/actions/runs/{run_id}/jobs",
-                       {"filter": "latest", "per_page": 100, "page": page})
+                       {"filter": "latest", "per_page": 30, "page": page})
         batch = data.get("jobs") or []
         out += batch
-        if len(batch) < 100:
+        if len(batch) < 30:
             return out
         page += 1
 

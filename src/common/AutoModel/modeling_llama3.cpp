@@ -62,14 +62,14 @@ bool Llama3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
@@ -166,15 +166,17 @@ bool DeepSeek_r1_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inp
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
-    tokens.erase(tokens.begin());
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
+    // drop the leading BOS the template renders, as before; a Text Completions prompt
+    // that has none (add_bos_token false) keeps its first token
+    if (!tokens.empty() && tokens.front() == this->bos_token_id) tokens.erase(tokens.begin());
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
     int restore_idx = -1;
@@ -200,7 +202,7 @@ std::string DeepSeek_r1_8b::generate(chat_meta_info_t& meta_info, int length_lim
     std::vector<int> sampled_tokens;
     std::string result;
     // A continued message already carries its own text: no think preamble of ours.
-    if (!meta_info.continue_final_message) {
+    if (!meta_info.preserve_prompt_tokens()) {
         os << "<think>\n\n";
     }
     if (length_limit > 0){
@@ -293,7 +295,7 @@ std::string DeepSeek_r1_8b::generate(chat_meta_info_t& meta_info, int length_lim
     }
     std::cout << std::endl;
     this->print_raw_output(result);
-    if (!meta_info.continue_final_message) {
+    if (!meta_info.preserve_prompt_tokens()) {
         result = "<think>\n\n" + result;
     }
     return result;
