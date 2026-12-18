@@ -52,6 +52,7 @@ class ModelArch(IntEnum):
     BONSAI_8B = auto()
     FLINT = auto()
     QWEN3_TTS = auto()
+    SWEEP_NEXT_EDIT = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -60,6 +61,7 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN3_ASR: ["qwen3-asr", "qwen3asr", "confucius4-r2t2", "r2t2"],
     # Qwen3-TTS: a GGUF made with load_safetensor_to_gguf.py (HF names); select it with -f qwen3-tts. Also ahead of "qwen3".
     ModelArch.QWEN3_TTS: ["qwen3-tts", "qwen3tts", "qwen3_tts"],
+    ModelArch.SWEEP_NEXT_EDIT: ["sweep-next-edit"],
     # Qwen3.8 reports general.architecture = "qwen35", so it is recognised by
     # general.basename ("Qwen3.8") instead -- keep it ahead of the "qwen3" entry,
     # which "qwen3.8" also prefix-matches.
@@ -164,6 +166,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.DFLASH: "dflash.json",
     ModelArch.QWEN38_DFLASH2: "qwen3.8_dflash2.json",
     ModelArch.QWEN3_ASR: "qwen3_asr.json",
+    ModelArch.SWEEP_NEXT_EDIT: "sweep_next_edit.json",
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
