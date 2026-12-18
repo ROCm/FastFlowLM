@@ -135,7 +135,27 @@ def off_by_default_contract(api: Api) -> None:
     status, hdr, raw = raw_request(api, "POST", CHAT, json.dumps({"model": "auto", "messages": user("hi"), "max_tokens": 4}).encode())
     body = json.loads(raw)
     expect(status == 404 and body["error"]["param"] == "model", f"chat auto off: {status} {body}")
+    expect("flm serve auto" in body["error"]["message"], f"chat auto off missing hint: {body}")
     expect(not hdr.get_all("x-flm-route"), "disabled chat auto emitted x-flm-route")
+
+    # WP-75: Messages and Responses also return 404 hinting `flm serve auto` when --auto-model is off.
+    st_m, hdr_m, raw_m = raw_request(api, "POST", "/v1/messages", json.dumps({
+        "model": "auto", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}],
+    }).encode())
+    body_m = json.loads(raw_m)
+    expect(st_m == 404 and "flm serve auto" in body_m.get("error", {}).get("message", ""),
+           f"messages auto off: {st_m} {body_m}")
+    expect(not hdr_m.get_all("x-flm-route") and not hdr_m.get_all("x-flm-warning"),
+           "disabled messages auto emitted route/warning header")
+
+    st_r, hdr_r, raw_r = raw_request(api, "POST", "/v1/responses", json.dumps({
+        "model": "auto", "input": "hi", "max_output_tokens": 4,
+    }).encode())
+    body_r = json.loads(raw_r)
+    expect(st_r == 404 and "flm serve auto" in body_r.get("error", {}).get("message", ""),
+           f"responses auto off: {st_r} {body_r}")
+    expect(not hdr_r.get_all("x-flm-route") and not hdr_r.get_all("x-flm-warning"),
+           "disabled responses auto emitted route/warning header")
 
     if any(tag.startswith("qwen3.5") for tag in ps_models(api)):
         st_tok, _, tok_body = call(api, "POST", "/tokenize", {"content": "hello"})
@@ -778,7 +798,7 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     if auto_mode() == "on":
         st_a, _, raw_a = raw_request(api, "POST", ROUTE, json.dumps({"model": "auto", "messages": audio_msgs}).encode())
         body_a = json.loads(raw_a)
-        expect((st_a == 200 and body_a.get("model") != r2t2_tag) or (st_a == 404 and body_a.get("error", {}).get("param") == "model"),
+        expect((st_a == 200 and body_a.get("model") != r2t2_tag) or (st_a in (400, 404) and body_a.get("error", {}).get("param") == "model"),
                f"literal auto audio /v1/route: {st_a} {body_a}")
 
     # 3. Transcription still succeeds afterward.
@@ -806,7 +826,7 @@ def disjoint_capabilities_return_404(api: Api) -> None:
     }
     for path in (ROUTE, CHAT):
         status, _, body = call(api, "POST", path, payload)
-        expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
+        expect(status == 400 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
 
 
 @case(tier="manual", os_reviewed=OS_REVIEWED)
@@ -996,7 +1016,7 @@ def tool_image_history_routing(api: Api) -> None:
                 if path == CHAT:
                     expect("red" in body["choices"][0]["message"]["content"].lower(), str(body))
             else:
-                expect(status == 404 and "ordered tool images" in body["error"]["message"], f"{path}: {status} {body}")
+                expect(status == 400 and "ordered tool images" in body["error"]["message"], f"{path}: {status} {body}")
     if pool == "e2b":
         expect(state() == before, "auto refusal changed resident or installed models")
 
@@ -1075,9 +1095,9 @@ def candidate_context_fit_tool_history(api: Api) -> None:
     if cands4 and all((c.get("context_length") or 0) <= 2048 for c in cands4.values()):
         st640, _, prev640 = call(api, "POST", ROUTE, archive_payload(640))
         if all(c.get("context_check") == "exact" for c in cands4.values()):
-            expect(st640 == 404, f"640-ID preview should refuse 404 when all exact at ctx<=2048, got {st640} {prev640}")
+            expect(st640 == 400, f"640-ID preview should refuse 400 when all exact at ctx<=2048, got {st640} {prev640}")
             st640_chat, _, chat640 = call(api, "POST", CHAT, archive_payload(640))
-            expect(st640_chat == 404, f"640-ID auto chat should refuse 404 when all exact at ctx<=2048, got {st640_chat} {chat640}")
+            expect(st640_chat == 400, f"640-ID auto chat should refuse 400 when all exact at ctx<=2048, got {st640_chat} {chat640}")
         else:
             expect(st640 == 200, f"640-ID preview with cold peer failed: {st640} {prev640}")
             cands640 = {c["id"]: c for c in prev640.get("candidates") or []}
@@ -1144,6 +1164,135 @@ def candidate_context_fit_tool_history(api: Api) -> None:
         st_ob_auto, _, ob_auto = call(api, "POST", CHAT, archive_payload(355, model="auto", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
         expect(st_ob_auto == 200 and ob_auto.get("model") == "qwen3.5:4b", f"expected auto Chat 200 on over-budget max_tokens=4096: {st_ob_auto} {ob_auto}")
         expect(ob_auto["choices"][0].get("finish_reason") == "length", f"expected auto Chat finish_reason=length: {ob_auto}")
+
+
+@case(tier="variant", os_reviewed=OS_REVIEWED)
+def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
+    """WP-75: model='auto' works on /v1/messages & /v1/responses (JSON + SSE), emits x-flm-warning on
+    thinking.budget_tokens fallback, applies CJK cold estimation, returns 400 on hard capability
+    mismatch when >=1 chat model is installed, and resets headers cleanly across keep-alive reuse."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with >=1 installed model and live engine")
+
+    # 1. CJK cold estimate & warnings[] field on /v1/route.
+    st_zh, _, body_zh = call(api, "POST", ROUTE, {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "\u4e2d" * 3000}],
+    })
+    expect(st_zh == 200, f"/v1/route CJK failed: {st_zh} {body_zh}")
+    expect(isinstance(body_zh.get("warnings"), list), f"/v1/route missing warnings array: {body_zh}")
+    expect(body_zh["signals"]["estimated_prompt_tokens"] >= 4500,
+           f"CJK cold estimate still undercounting: {body_zh['signals']}")
+
+    # 2. Anthropic /v1/messages non-stream + stream with model="auto".
+    st_m, hdr_m, raw_m = raw_request(
+        api, "POST", "/v1/messages",
+        json.dumps({"model": "auto", "max_tokens": 16, "messages": [{"role": "user", "content": "Say ok"}]}).encode(),
+        {"Origin": "http://localhost:3000"},
+    )
+    body_m = json.loads(raw_m)
+    expect(st_m == 200 and body_m.get("model") and body_m["model"] != "auto", f"/v1/messages auto: {st_m} {body_m}")
+    expect(bool(hdr_m.get("x-flm-route")), f"/v1/messages auto missing x-flm-route: {dict(hdr_m.items())}")
+    expect(not hdr_m.get("x-flm-warning"), f"/v1/messages plain auto emitted unexpected warning: {dict(hdr_m.items())}")
+    expect("x-flm-route" in (hdr_m.get("Access-Control-Expose-Headers") or ""),
+           f"/v1/messages auto did not expose x-flm-route: {dict(hdr_m.items())}")
+
+    st_ms, hdr_ms, raw_ms = raw_request(
+        api, "POST", "/v1/messages",
+        json.dumps({"model": "auto", "max_tokens": 16, "stream": True,
+                    "messages": [{"role": "user", "content": "Say ok"}]}).encode(),
+    )
+    expect(st_ms == 200 and bool(hdr_ms.get("x-flm-route")), f"/v1/messages SSE auto: {st_ms} {raw_ms[:200]!r}")
+    expect(b'"model":"auto"' not in raw_ms and b'"model": "auto"' not in raw_ms,
+           f"/v1/messages SSE leaked literal auto: {raw_ms[:300]!r}")
+    expect(b"event: message_start" in raw_ms and b"event: message_stop" in raw_ms,
+           f"/v1/messages SSE missing events: {raw_ms[:300]!r}")
+
+    # 3. Invalid Anthropic budget_tokens with stream=True still returns Anthropic JSON 400 (never 404 or SSE).
+    st_bad, hdr_bad, raw_bad = raw_request(
+        api, "POST", "/v1/messages",
+        json.dumps({"model": "auto", "max_tokens": 2048, "stream": True,
+                    "thinking": {"type": "enabled", "budget_tokens": 1023},
+                    "messages": [{"role": "user", "content": "Hi"}]}).encode(),
+    )
+    body_bad = json.loads(raw_bad)
+    expect(st_bad == 400 and body_bad.get("type") == "error", f"/v1/messages invalid budget: {st_bad} {body_bad}")
+    expect(not hdr_bad.get("x-flm-route") and not hdr_bad.get("x-flm-warning"),
+           f"400 error emitted route/warning header: {dict(hdr_bad.items())}")
+
+    # 4. Valid Anthropic thinking.budget_tokens on auto: 200 everywhere, x-flm-warning when non-Qwen3-NPU chosen.
+    st_tb, hdr_tb, raw_tb = raw_request(
+        api, "POST", "/v1/messages",
+        json.dumps({"model": "auto", "max_tokens": 2048,
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "messages": [{"role": "user", "content": "Reply with 4."}]}).encode(),
+        {"Origin": "http://localhost:3000"},
+    )
+    body_tb = json.loads(raw_tb)
+    expect(st_tb == 200 and body_tb.get("model") and body_tb["model"] != "auto",
+           f"/v1/messages thinking.budget_tokens auto failed: {st_tb} {body_tb}")
+    chosen_tb = body_tb["model"]
+    if not chosen_tb.startswith("qwen3:"):
+        warn = hdr_tb.get("x-flm-warning") or ""
+        expect(warn.startswith("thinking_budget_ignored:"),
+               f"expected thinking_budget_ignored warning on {chosen_tb}, got {warn!r}")
+        expect("x-flm-warning" in (hdr_tb.get("Access-Control-Expose-Headers") or ""),
+               f"x-flm-warning not exposed in CORS: {dict(hdr_tb.items())}")
+
+    # 5. OpenAI /v1/responses non-stream + stream + invalid stream type with model="auto".
+    st_r, hdr_r, raw_r = raw_request(
+        api, "POST", "/v1/responses",
+        json.dumps({"model": "auto", "input": "Say ok", "max_output_tokens": 16}).encode(),
+    )
+    body_r = json.loads(raw_r)
+    expect(st_r == 200 and body_r.get("model") and body_r["model"] != "auto",
+           f"/v1/responses auto: {st_r} {body_r}")
+    expect(bool(hdr_r.get("x-flm-route")), f"/v1/responses auto missing x-flm-route: {dict(hdr_r.items())}")
+
+    st_rs, hdr_rs, raw_rs = raw_request(
+        api, "POST", "/v1/responses",
+        json.dumps({"model": "auto", "input": "Say ok", "max_output_tokens": 16, "stream": True}).encode(),
+    )
+    expect(st_rs == 200 and bool(hdr_rs.get("x-flm-route")), f"/v1/responses SSE auto: {st_rs} {raw_rs[:200]!r}")
+    expect(b'"model":"auto"' not in raw_rs and b'"model": "auto"' not in raw_rs,
+           f"/v1/responses SSE leaked literal auto: {raw_rs[:300]!r}")
+    expect(b"event: response.created" in raw_rs and b"event: response.completed" in raw_rs,
+           f"/v1/responses SSE missing events: {raw_rs[:300]!r}")
+
+    st_rb, _, raw_rb = raw_request(
+        api, "POST", "/v1/responses",
+        json.dumps({"model": "auto", "input": "hi", "stream": "true"}).encode(),
+    )
+    body_rb = json.loads(raw_rb)
+    expect(st_rb == 400 and body_rb.get("error", {}).get("param") == "stream",
+           f"/v1/responses bad stream type: {st_rb} {body_rb}")
+
+    # 6. Keep-alive header isolation: routed warning request followed by named request on same socket.
+    parsed = urlsplit(api.url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=api.timeout)
+    try:
+        conn.request("POST", "/v1/messages", body=json.dumps({
+            "model": "auto", "max_tokens": 2048,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "Say ok."}],
+        }).encode(), headers={"Content-Type": "application/json", "Origin": "http://localhost:3000"})
+        r1 = conn.getresponse()
+        b1 = json.loads(r1.read())
+        expect(r1.status == 200 and b1.get("model") and b1["model"] != "auto", f"keep-alive req1: {r1.status} {b1}")
+
+        conn.request("POST", "/v1/messages", body=json.dumps({
+            "model": b1["model"], "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Say ok."}],
+        }).encode(), headers={"Content-Type": "application/json", "Origin": "http://localhost:3000"})
+        r2 = conn.getresponse()
+        b2 = json.loads(r2.read())
+        expect(r2.status == 200, f"keep-alive req2: {r2.status} {b2}")
+        expect(not r2.getheader("x-flm-route") and not r2.getheader("x-flm-warning"),
+               f"keep-alive req2 leaked route/warning headers: {r2.getheaders()}")
+        expect("x-flm-warning" not in (r2.getheader("Access-Control-Expose-Headers") or ""),
+               f"keep-alive req2 leaked x-flm-warning in CORS: {r2.getheaders()}")
+    finally:
+        conn.close()
 
 
 CASES = flm_api.collect(globals())

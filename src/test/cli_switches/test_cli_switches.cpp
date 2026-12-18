@@ -127,6 +127,34 @@ void test_auto_model_flags() {
         program_args_t args;
         TEST_REQUIRE(!parse({"flm", "serve", "--auto-model", "--auto-models", bad}, args));
     }
+    // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (and composes with --auto-models / --decision),
+    // while plain 'flm serve' remains default-off and non-serve commands do not rewrite positional 'auto'.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve"}, args));
+        TEST_REQUIRE(!args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto", "--auto-models", "qwen3.5:4b", "--decision", "d3:mini"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+        TEST_REQUIRE(args.auto_models == "qwen3.5:4b");
+        TEST_REQUIRE(args.decision == "d3:mini");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "run", "auto"}, args));
+        TEST_REQUIRE(!args.auto_model);
+        TEST_REQUIRE(args.model_tag == "auto");
+    }
 }
 
 void test_timestamps_flag() {

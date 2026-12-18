@@ -128,6 +128,11 @@ chat_error prefill_failed_error(const chat_meta_info_t& meta_info) {
 
 /// \brief A model name the catalog does not have: a 404, as OpenAI's
 chat_error unknown_model_error(const std::string& model) {
+    if (model == "auto") {
+        return {404, "invalid_request_error",
+                "The model 'auto' does not exist. Start the server with `flm serve auto` or `flm serve --auto-model` to enable automatic routing.",
+                "model", std::nullopt};
+    }
     return {404, "invalid_request_error", "The model '" + model + "' does not exist. Please check with `flm list`.",
             "model", std::nullopt};
 }
@@ -711,8 +716,43 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
 
     auto_model_enabled = args.auto_model;
     auto_model_allowlist = validate_auto_model_config(supported_models, args, this->ctx_length);
-    if (auto_model_enabled && !this->decision_engine) {
-        header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
+    if (auto_model_enabled) {
+        if (!this->decision_engine) {
+            header_print("INFO", "--auto-model active in fast rules-only mode (optional classifier: --decision <d3 tag>).");
+        }
+        std::vector<flm::route::Candidate> startup_cands;
+        flm::route::DeviceState startup_dev;
+        std::vector<std::string> startup_excluded;
+        collect_route_snapshot("", startup_cands, startup_dev, nullptr, &startup_excluded);
+        std::string excl_suffix;
+        if (!startup_excluded.empty()) {
+            std::sort(startup_excluded.begin(), startup_excluded.end());
+            excl_suffix = "; excluded specialized/single-turn: ";
+            for (std::size_t i = 0; i < startup_excluded.size(); ++i) {
+                if (i > 0) excl_suffix += ", ";
+                excl_suffix += startup_excluded[i];
+            }
+        }
+        if (startup_cands.empty()) {
+            header_print("WARNING", "Auto pool: 0 eligible chat models" << excl_suffix
+                         << ". Install a chat model with 'flm pull' (see 'flm list --filter installed').");
+        } else {
+            std::ostringstream pool_os;
+            for (std::size_t i = 0; i < startup_cands.size(); ++i) {
+                const auto& c = startup_cands[i];
+                if (i > 0) pool_os << ", ";
+                pool_os << c.tag << " [" << (c.device.empty() ? c.backend : c.device);
+                if (c.context_length > 0) pool_os << ", ctx=" << c.context_length;
+                if (c.vision) pool_os << ", vision";
+                if (c.tools) pool_os << ", tools";
+                if (c.audio) pool_os << ", audio";
+                if (c.thinking) pool_os << ", thinking";
+                pool_os << "]";
+            }
+            header_print("INFO", "Auto pool: " << startup_cands.size()
+                         << (startup_cands.size() == 1 ? " model ready (" : " models ready (")
+                         << pool_os.str() << ")" << excl_suffix);
+        }
     }
 
     if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
@@ -1708,9 +1748,11 @@ void RestHandler::collect_device_state(flm::route::DeviceState& device_state) {
 void RestHandler::collect_route_snapshot(const std::string& request_backend,
                                          std::vector<flm::route::Candidate>& candidates,
                                          flm::route::DeviceState& device_state,
-                                         std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out) {
+                                         std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out,
+                                         std::vector<std::string>* excluded_tags_out) {
     candidates.clear();
     if (diagnostics_out) diagnostics_out->clear();
+    if (excluded_tags_out) excluded_tags_out->clear();
     collect_device_state(device_state);
 
     struct ResidentSnap {
@@ -1786,9 +1828,19 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.audio = caps.audio;
         c.thinking = caps.thinking;
         c.single_turn = flm::is_single_turn(info);
+        c.supports_manual_thinking_budget =
+            c.thinking && family == "qwen3" && sel.backend == flm::backend::kFlmBackendId;
+        c.supports_continue_final =
+            (sel.provider == flm::backend::kBuiltinProviderId)
+                ? (!c.single_turn && family != "gpt-oss")
+                : !c.single_turn;
+        c.supports_logprobs = true;
         c.context_length = caps.context_length;
         c.installed = true;
-        if (flm::route::is_auto_pool_excluded(c)) continue;
+        if (flm::route::is_auto_pool_excluded(c)) {
+            if (excluded_tags_out) excluded_tags_out->push_back(c.tag);
+            continue;
+        }
 
         std::shared_ptr<DiagnosticFrontend> matched_diag;
         for (const auto& r : residents) {
@@ -1798,6 +1850,13 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                 if (r.effective_context_length > 0) c.context_length = r.effective_context_length;
                 if (!matched_diag) matched_diag = r.diagnostic;
             }
+        }
+        if (matched_diag && matched_diag->renderer) {
+            std::lock_guard lock(matched_diag->mutex);
+            c.supports_continue_final = !matched_diag->renderer->single_turn &&
+                                        matched_diag->renderer->supports_continue_final_message();
+            c.supports_logprobs = matched_diag->renderer->supports_logprobs();
+            c.supports_manual_thinking_budget = matched_diag->renderer->supports_manual_thinking_budget();
         }
         candidates.push_back(std::move(c));
         if (diagnostics_out) diagnostics_out->push_back(std::move(matched_diag));
@@ -2368,6 +2427,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         auto& renderer = *diag->renderer;
         if (continue_final && (renderer.single_turn || !renderer.supports_continue_final_message())) {
             fit.source = flm::route::ContextCheckSource::Unknown;
+            fit.rejection_deficit = "continue_final_message";
             return fit;
         }
         renderer.configure_parameter("enable_think", diag->default_think);
@@ -2451,15 +2511,18 @@ bool RestHandler::evaluate_auto_route(
     const json& request, const json& effective_tools, bool continue_final,
     const std::string& effort_param,
     const std::shared_ptr<CancellationToken>& cancellation_token,
-    std::function<void(AutoRouteOutcome, bool)> on_complete) {
+    std::function<void(AutoRouteOutcome, bool)> on_complete,
+    bool needs_manual_thinking_budget) {
     AutoRouteOutcome out;
     const flm::route::RouteSettings settings;
     const std::string request_backend = value_or(request, "backend", std::string());
-    out.signals = flm::route::extract_request_signals(request, !effective_tools.empty());
+    out.signals = flm::route::extract_request_signals(
+        request, !effective_tools.empty(), needs_manual_thinking_budget);
 
     std::vector<flm::route::Candidate> candidates;
     std::vector<std::shared_ptr<DiagnosticFrontend>> candidate_diags;
-    collect_route_snapshot(request_backend, candidates, out.device_state, &candidate_diags);
+    std::vector<std::string> excluded_tags;
+    collect_route_snapshot(request_backend, candidates, out.device_state, &candidate_diags, &excluded_tags);
 
     // Preserve baseline request-wide complexity estimate when a public-diagnostic resident (Qwen3) is warm,
     // without advertising it as exact or substituting it for per-candidate capacity checks.
@@ -2491,6 +2554,7 @@ bool RestHandler::evaluate_auto_route(
                     out.signals.estimated_prompt_tokens =
                         static_cast<long long>(complexity_diag->tokenizer->encode(all_text).size()) +
                         static_cast<long long>(request.at("messages").size() * 4);
+                    out.signals.estimated_prompt_tokens_min = out.signals.estimated_prompt_tokens;
                     out.signals.prompt_tokens_exact = false;
                 }
             } catch (const std::exception&) {
@@ -2552,9 +2616,12 @@ bool RestHandler::evaluate_auto_route(
     std::vector<flm::route::Candidate> eligible;
     std::vector<flm::route::CandidateEvaluation> evals;
     std::string filter_err;
+    int filter_status = 404;
+    std::vector<std::string> filter_warnings;
     if (!flm::route::filter_candidates(out.signals, candidates, eligible, evals, filter_err,
-                                       /*exclude_auto_ineligible=*/true)) {
-        out.error_json = openai_error_json({404, "invalid_request_error", filter_err, "model", std::nullopt});
+                                       /*exclude_auto_ineligible=*/true, &filter_status, &filter_warnings,
+                                       excluded_tags)) {
+        out.error_json = openai_error_json({filter_status, "invalid_request_error", filter_err, "model", std::nullopt});
         on_complete(std::move(out), false);
         return false;
     }
@@ -2562,9 +2629,9 @@ bool RestHandler::evaluate_auto_route(
     auto finish_sync = [&](AutoRouteOutcome o) -> bool {
         o.result = flm::route::select_route_from_eligible(
             o.signals, o.decision, eligible, std::move(evals),
-            o.device_state, settings, o.decision_fallback_reason);
+            o.device_state, settings, o.decision_fallback_reason, std::move(filter_warnings));
         if (!o.result.ok) {
-            o.error_json = openai_error_json({404, "invalid_request_error", o.result.error_message, "model", std::nullopt});
+            o.error_json = openai_error_json({o.result.error_status, "invalid_request_error", o.result.error_message, "model", std::nullopt});
         }
         on_complete(std::move(o), false);
         return false;
@@ -2619,7 +2686,8 @@ bool RestHandler::evaluate_auto_route(
     auto run_d3_and_finish = [self = weak_from_this(), this, settings, d3_payload,
                               cancellation_token, lease_guard,
                               out = std::move(out), eligible = std::move(eligible),
-                              evals = std::move(evals), done_sp](bool is_async) mutable {
+                              evals = std::move(evals), filter_warnings = std::move(filter_warnings),
+                              done_sp](bool is_async) mutable {
         auto keep_alive = self.lock();
         if (cancellation_token && cancellation_token->cancelled()) {
             lease_guard->complete();
@@ -2650,9 +2718,9 @@ bool RestHandler::evaluate_auto_route(
         }
         out.result = flm::route::select_route_from_eligible(
             out.signals, out.decision, eligible, std::move(evals),
-            out.device_state, settings, out.decision_fallback_reason);
+            out.device_state, settings, out.decision_fallback_reason, std::move(filter_warnings));
         if (!out.result.ok) {
-            out.error_json = openai_error_json({404, "invalid_request_error", out.result.error_message, "model", std::nullopt});
+            out.error_json = openai_error_json({out.result.error_status, "invalid_request_error", out.result.error_message, "model", std::nullopt});
         }
         (*done_sp)(std::move(out), is_async);
     };
@@ -2674,46 +2742,160 @@ bool RestHandler::evaluate_auto_route(
     return false;
 }
 
-bool RestHandler::prepare_auto_chat_route(
-    json& body, bool& auto_routed, bool& preflighted,
-    std::string& routed_rule, std::string& effort_param,
+bool RestHandler::prepare_auto_request(
+    AutoPrepareState state,
     const std::shared_ptr<CancellationToken>& cancellation_token,
     std::function<void(std::optional<json>, bool)> done) {
-    auto_routed = false;
-    preflighted = false;
-    routed_rule.clear();
-    effort_param = "reasoning_effort";
+    state.auto_routed = false;
+    state.preflighted = false;
+    state.routed_rule.clear();
+    state.warning_header.clear();
+    state.effort_param = "reasoning_effort";
+    state.wire_stream = false;
+    state.show_local_thinking = true;
+    state.thinking_budget = 0;
 
-    if (!auto_model_enabled || !body.is_object()) {
+    if (!auto_model_enabled || !state.body.is_object()) {
         done(std::nullopt, false);
         return false;
     }
-    const auto model_it = body.find("model");
-    if (model_it == body.end() || !model_it->is_string() || model_it->get_ref<const std::string&>() != "auto") {
+    const auto model_it = state.body.find("model");
+    if (model_it == state.body.end() || !model_it->is_string() || model_it->get_ref<const std::string&>() != "auto") {
         done(std::nullopt, false);
         return false;
+    }
+
+    auto format_warnings = [](const std::vector<std::string>& warnings) {
+        std::string joined;
+        for (std::size_t i = 0; i < warnings.size(); ++i) {
+            if (i > 0) joined += "; ";
+            joined += warnings[i];
+        }
+        return joined;
+    };
+
+    if (state.route_path == "/v1/messages") {
+        decltype(flm::anthropic::convert(state.body)) converted;
+        try {
+            converted = flm::anthropic::convert(state.body);
+        } catch (const flm::anthropic::request_error& e) {
+            done(flm::error_model::make_error(400, e.what()), false);
+            return false;
+        }
+        const bool client_stream = converted.chat.value("stream", false);
+        const bool show_thinking = converted.show_local_thinking;
+        const int requested_budget = converted.thinking_budget;
+
+        json effective_tools = value_or(converted.chat, "tools", json::array());
+        if (!effective_tools.is_array()) effective_tools = json::array();
+        chat_constraint_request constraint;
+        std::string constraint_err;
+        if (!chat_constraint_request_from_openai(converted.chat, effective_tools, constraint, constraint_err)) {
+            done(openai_error_json({400, "invalid_request_error", constraint_err, "", std::nullopt}), false);
+            return false;
+        }
+        if (constraint.tool_choice == chat_tool_choice::NONE) effective_tools = json::array();
+        const bool continue_final = converted.chat.value("continue_final_message", false);
+
+        auto converted_sp = std::make_shared<json>(std::move(converted.chat));
+        return evaluate_auto_route(
+            *converted_sp, effective_tools, continue_final, "reasoning_effort", cancellation_token,
+            [state, converted_sp, client_stream, show_thinking, requested_budget, format_warnings,
+             done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+                if (outcome.error_json) {
+                    done(std::move(outcome.error_json), is_async);
+                    return;
+                }
+                bool budget_degraded = false;
+                for (const auto& w : outcome.result.warnings) {
+                    if (w.rfind("thinking_budget_ignored:", 0) == 0) {
+                        budget_degraded = true;
+                        break;
+                    }
+                }
+                state.auto_routed = true;
+                state.routed_rule = outcome.result.rule;
+                state.warning_header = format_warnings(outcome.result.warnings);
+                state.wire_stream = client_stream;
+                state.show_local_thinking = show_thinking;
+                state.thinking_budget = budget_degraded ? 0 : requested_budget;
+                (*converted_sp)["model"] = outcome.result.model;
+                (*converted_sp)["stream"] = true;  // capture block order in JSON as well as SSE
+                state.body = std::move(*converted_sp);
+                header_print("FLM", "Auto-routed /v1/messages request -> " << outcome.result.model
+                             << " (rule=" << state.routed_rule << ")");
+                if (!state.warning_header.empty()) {
+                    header_print("WARNING", "Auto routing notice: " << state.warning_header);
+                }
+                done(std::nullopt, is_async);
+            },
+            /*needs_manual_thinking_budget=*/requested_budget > 0);
+    }
+
+    if (state.route_path == "/v1/responses") {
+        json converted_chat;
+        try {
+            converted_chat = flm::responses::to_chat_request(state.body);
+        } catch (const flm::responses::request_error& e) {
+            done(openai_error_json({400, "invalid_request_error", e.what(), e.param, std::nullopt}), false);
+            return false;
+        }
+        json effective_tools = value_or(converted_chat, "tools", json::array());
+        if (!effective_tools.is_array()) effective_tools = json::array();
+        chat_constraint_request constraint;
+        std::string constraint_err;
+        if (!chat_constraint_request_from_openai(converted_chat, effective_tools, constraint, constraint_err)) {
+            done(openai_error_json({400, "invalid_request_error", constraint_err, "", std::nullopt}), false);
+            return false;
+        }
+        if (constraint.tool_choice == chat_tool_choice::NONE) effective_tools = json::array();
+        const bool continue_final = converted_chat.value("continue_final_message", false);
+
+        return evaluate_auto_route(
+            converted_chat, effective_tools, continue_final, "reasoning_effort", cancellation_token,
+            [state, format_warnings, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+                if (outcome.error_json) {
+                    done(std::move(outcome.error_json), is_async);
+                    return;
+                }
+                state.auto_routed = true;
+                state.routed_rule = outcome.result.rule;
+                state.warning_header = format_warnings(outcome.result.warnings);
+                // Keep original Responses JSON shape for flm::responses::sink; only rewrite model.
+                state.body["model"] = outcome.result.model;
+                header_print("FLM", "Auto-routed /v1/responses request -> " << outcome.result.model
+                             << " (rule=" << state.routed_rule << ")");
+                if (!state.warning_header.empty()) {
+                    header_print("WARNING", "Auto routing notice: " << state.warning_header);
+                }
+                done(std::nullopt, is_async);
+            });
     }
 
     ChatPreflight preflight;
-    if (auto err = preflight_openai_chat(body, preflight, /*routing=*/true, /*auto_media=*/true)) {
+    if (auto err = preflight_openai_chat(state.body, preflight, /*routing=*/true, /*auto_media=*/true)) {
         done(openai_error_json(*err), false);
         return false;
     }
-    effort_param = preflight.effort_param;
-    preflighted = true;
+    state.effort_param = preflight.effort_param;
+    state.preflighted = true;
 
     return evaluate_auto_route(
-        body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
-        [&body, &auto_routed, &routed_rule, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+        state.body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
+        [state, format_warnings, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
             if (outcome.error_json) {
                 done(std::move(outcome.error_json), is_async);
                 return;
             }
-            auto_routed = true;
-            routed_rule = outcome.result.rule;
-            body["model"] = outcome.result.model;
+            state.auto_routed = true;
+            state.routed_rule = outcome.result.rule;
+            state.warning_header = format_warnings(outcome.result.warnings);
+            state.body["model"] = outcome.result.model;
             header_print("FLM", "Auto-routed chat request -> " << outcome.result.model
-                         << " (rule=" << routed_rule << ")");
+                         << " (rule=" << state.routed_rule << ")");
+            if (!state.warning_header.empty()) {
+                header_print("WARNING", "Auto routing notice: " << state.warning_header);
+            }
             done(std::nullopt, is_async);
         });
 }
@@ -2909,6 +3091,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
                     {"model", outcome.result.model},
                     {"rule", outcome.result.rule},
                     {"reasons", outcome.result.reasons},
+                    {"warnings", outcome.result.warnings},
                     {"signals", {
                         {"has_image", outcome.signals.has_image},
                         {"has_audio", outcome.signals.has_audio},
@@ -2943,7 +3126,9 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                const std::string& preflight_effort_param,
                                                const std::string& routed_rule,
                                                std::function<void(const std::string&)> set_route_header,
-                                               bool batched) {
+                                               bool batched,
+                                               const std::string& warning_header,
+                                               std::function<void(const std::string&)> set_warning_header) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
     const bool batch = has_value(request, "batch_messages");
@@ -2985,8 +3170,12 @@ void RestHandler::handle_openai_chat_completion(json request,
     }
 
     std::function<void()> on_before_begin;
-    if (auto_routed && !routed_rule.empty() && set_route_header) {
-        on_before_begin = [cb = std::move(set_route_header), rule = routed_rule] { cb(rule); };
+    if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
+        on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
+                           warn_cb = std::move(set_warning_header), warn = warning_header] {
+            if (route_cb && !rule.empty()) route_cb(rule);
+            if (warn_cb && !warn.empty()) warn_cb(warn);
+        };
     }
     if (batch) {
         run_chat_batch(request, send_response, cancellation_token, effort_param);
@@ -3133,8 +3322,28 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
 }
 
 void RestHandler::handle_anthropic_messages(const json& request, std::function<void(const json&)> send,
-                                            StreamResponseCallback stream, std::shared_ptr<CancellationToken> cancel) {
+                                            StreamResponseCallback stream, std::shared_ptr<CancellationToken> cancel,
+                                            bool auto_routed, const std::string& routed_rule,
+                                            std::function<void(const std::string&)> set_route_header,
+                                            const std::string& warning_header,
+                                            std::function<void(const std::string&)> set_warning_header,
+                                            bool wire_stream, bool show_local_thinking, int thinking_budget) {
     try {
+        std::function<void()> on_before_begin;
+        if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
+            on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
+                               warn_cb = std::move(set_warning_header), warn = warning_header] {
+                if (route_cb && !rule.empty()) route_cb(rule);
+                if (warn_cb && !warn.empty()) warn_cb(warn);
+            };
+        }
+        if (auto_routed) {
+            flm::anthropic::sink sink(send, std::move(stream), wire_stream, show_local_thinking);
+            run_chat_turn(request, sink, std::move(cancel), /*discard_failed_stream_tail=*/true,
+                          "reasoning_effort", thinking_budget, true, Target::exclusive,
+                          /*allow_pull=*/false, /*report_canonical_tag=*/true, on_before_begin);
+            return;
+        }
         auto converted = flm::anthropic::convert(request);
         if (!converted.first_image.empty()) {
             std::string tag = converted.chat.at("model");
@@ -3146,9 +3355,9 @@ void RestHandler::handle_anthropic_messages(const json& request, std::function<v
                 throw flm::anthropic::request_error(converted.first_image, "this model does not accept images");
             }
         }
-        const bool wire_stream = converted.chat.value("stream", false);
+        const bool non_auto_wire_stream = converted.chat.value("stream", false);
         converted.chat["stream"] = true; // capture block order in JSON as well as SSE
-        flm::anthropic::sink sink(send, std::move(stream), wire_stream, converted.show_local_thinking);
+        flm::anthropic::sink sink(send, std::move(stream), non_auto_wire_stream, converted.show_local_thinking);
         run_chat_turn(converted.chat, sink, std::move(cancel), /*discard_failed_stream_tail=*/true,
                       "reasoning_effort", converted.thinking_budget, true);
     } catch (const flm::anthropic::request_error& e) {
@@ -3159,11 +3368,24 @@ void RestHandler::handle_anthropic_messages(const json& request, std::function<v
 void RestHandler::handle_openai_responses(const json& request,
                                          std::function<void(const json&)> send_response,
                                          StreamResponseCallback send_streaming_response,
-                                         std::shared_ptr<CancellationToken> cancellation_token) {
+                                         std::shared_ptr<CancellationToken> cancellation_token,
+                                         bool auto_routed, const std::string& routed_rule,
+                                         std::function<void(const std::string&)> set_route_header,
+                                         const std::string& warning_header,
+                                         std::function<void(const std::string&)> set_warning_header) {
     flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
     try {
+        std::function<void()> on_before_begin;
+        if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
+            on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
+                               warn_cb = std::move(set_warning_header), warn = warning_header] {
+                if (route_cb && !rule.empty()) route_cb(rule);
+                if (warn_cb && !warn.empty()) warn_cb(warn);
+            };
+        }
         run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token,
-                      /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true);
+                      /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true, Target::exclusive,
+                      /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin);
     } catch (const flm::responses::request_error& e) {
         sink.on_error({400, "invalid_request_error", e.what(), e.param, std::nullopt});
     }
