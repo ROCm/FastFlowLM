@@ -5,78 +5,14 @@
 #include "models/qwen4/adaptive/attention.hpp"
 #include "models/qwen4/adaptive/iq4_rows.hpp"
 #include "models/qwen4/adaptive/routed_ir.hpp"
-#include <hipep_backend.h>
-
-#include <algorithm>
-#include <bit>
-#include <iterator>
+#include "models/qwen4/adaptive/hipep_split.hpp"
 
 namespace flm::qwen4::adaptive {
 
-static_assert(HIPEP_BACKEND_ABI_VERSION == 6, "recheck HIP EP split ABI and operator parameters");
-
 namespace detail {
-inline auto dense(hipep_backend_tensor_desc t, int type, uint64_t bytes) {
-    t.type = type;
-    t.nb[0] = bytes;
-    for (int d = 1; d < 4; ++d) t.nb[d] = t.nb[d - 1] * t.ne[d - 1];
-    return t;
-}
-
-inline hipep_backend_tensor_desc tensor(const char* name, int64_t x, int64_t y, int64_t z,
-                                        const char* op = nullptr, int a = -1, int b = -1, int c = -1) {
-    hipep_backend_tensor_desc t{};
-    t.name = name;
-    t.op = op ? op : "NONE";
-    t.role = static_cast<uint8_t>(op ? HIPEP_BACKEND_ROLE_NODE : HIPEP_BACKEND_ROLE_INPUT);
-    t.in_split = op != nullptr;
-    t.flags = op ? 16 : 1; // COMPUTE or INPUT
-    t.ne[0] = x;
-    t.ne[1] = y;
-    t.ne[2] = z;
-    t.ne[3] = 1;
-    t.view_src = -1;
-    std::fill(std::begin(t.src), std::end(t.src), -1);
-    t.src[0] = a;
-    t.src[1] = b;
-    t.src[2] = c;
-    return dense(t, 0, sizeof(float));
-}
-
-inline auto weight(const char* name, int64_t x, int64_t y) {
-    auto t = tensor(name, x, y, 1);
-    t.role = HIPEP_BACKEND_ROLE_WEIGHT;
-    t.flags = 0;
-    return t;
-}
-
 inline auto softmax(const char* name, int64_t width, int64_t rows, int source) {
     auto t = tensor(name, width, rows, 1, "SOFT_MAX", source);
     t.op_params[0] = std::bit_cast<int32_t>(1.0f);
-    return t;
-}
-
-inline auto reshape(const auto& g, const char* name, int src, int64_t x, int64_t y, int64_t z) {
-    auto t = dense(tensor(name, x, y, z, "RESHAPE", src), g[src].type, g[src].nb[0]);
-    t.view_src = g[src].view_src < 0 ? src : g[src].view_src;
-    return t;
-}
-
-/// Contiguous channels cut from each row of a dense F32 activation.
-inline auto channels(const auto& g, const char* name, int src, int64_t width, uint64_t start) {
-    auto t = tensor(name, width, g[src].ne[1], g[src].ne[2], "VIEW", src);
-    t.view_src = g[src].view_src < 0 ? src : g[src].view_src;
-    t.view_offs = start * sizeof(float);
-    for (int d = 1; d < 4; ++d) t.nb[d] = g[src].nb[d];
-    return t;
-}
-
-inline auto q8_weight(const char* name, int64_t width, int64_t height) {
-    auto t = weight(name, width, height);
-    t.type = 8; // Q8_0
-    t.nb[0] = 34;
-    t.nb[1] = 34 * (width / 32);
-    t.nb[2] = t.nb[3] = t.nb[1] * height;
     return t;
 }
 
@@ -121,7 +57,7 @@ inline auto lower_attention(int64_t rows) {
     std::array<hipep_backend_tensor_desc, 39> g{};
     constexpr auto epsilon = std::bit_cast<int32_t>(1e-6f);
     // The packed projection holds [Q_h, gate_h] per head, not all Q first.
-    g[0] = detail::q8_weight("attn_q", 2048, 8192);
+    g[0] = detail::packed_weight<8>("attn_q", 2048, 8192);
     g[1] = tensor("x", 2048, rows, 1);
     g[2] = tensor("q_gate", 8192, rows, 1, "MUL_MAT", 0, 1);
     g[3] = reshape(g, "by_head", 2, 512, 16, rows);
@@ -133,7 +69,7 @@ inline auto lower_attention(int64_t rows) {
     g[8] = tensor("positions", rows, 1, 1);
     g[8].type = 26; // I32
     g[9] = detail::text_rope("rotated_q", 16, rows, 7, 8);
-    g[10] = detail::q8_weight("attn_k", 2048, 512);
+    g[10] = detail::packed_weight<8>("attn_k", 2048, 512);
     g[11] = tensor("key", 512, rows, 1, "MUL_MAT", 10, 1);
     g[12] = reshape(g, "key_heads", 11, 256, 2, rows);
     g[13] = tensor("key_rms", 256, 2, rows, "RMS_NORM", 12);
@@ -153,7 +89,7 @@ inline auto lower_attention(int64_t rows) {
         result.view_src = cache;
     };
     write(19, "cache_k", 17);
-    g[21] = detail::q8_weight("attn_v", 2048, 512);
+    g[21] = detail::packed_weight<8>("attn_v", 2048, 512);
     g[22] = tensor("value_rows", 512, rows, 1, "MUL_MAT", 21, 1);
     write(23, "cache_v", 22);
     g[25] = reshape(g, "updated_k", 20, 256, 2, attention_capacity);
@@ -189,10 +125,8 @@ inline auto lower_attention(int64_t rows) {
     g[34].op_params[0] = std::bit_cast<int32_t>(1.0f);
     g[35] = reshape(g, "head_gates", 34, 4096, 1, rows);
     // A feature-gated reduction of one stream is x * sigmoid(g), not SwiGLU.
-    g[36] = tensor("gated", 4096, rows, 1, "DSV4_HC_PRE", 32, 35);
-    g[36].op_params[0] = std::bit_cast<int32_t>(1.0f);
-    g[36].op_params[1] = 1;
-    g[37] = detail::q8_weight("attn_output", 4096, 2048);
+    g[36] = detail::gated_sum("gated", 4096, rows, 32, 35, 1.0f);
+    g[37] = detail::packed_weight<8>("attn_output", 4096, 2048);
     g[38] = tensor("attention", 2048, rows, 1, "MUL_MAT", 37, 36);
     g[38].exported = 1;
     g[38].flags |= 2;
@@ -231,23 +165,15 @@ inline auto lower_router(int64_t rows) {
 inline auto lower_shared_join(int64_t rows) {
     if (rows <= 0 || rows > 2048) throw std::invalid_argument("invalid Qwen4 shared rows");
     using detail::tensor;
-    const auto projection = [](const char* name, int64_t width, int64_t height) {
-        auto t = detail::weight(name, width, height);
-        t.type = 13; // Q5_K: 176 bytes per 256 values
-        t.nb[0] = 176;
-        t.nb[1] = 176 * (width / 256);
-        t.nb[2] = t.nb[3] = t.nb[1] * height;
-        return t;
-    };
     std::array<hipep_backend_tensor_desc, 16> graph{};
-    graph[0] = projection("shared_gate", 2048, 512);
+    graph[0] = detail::packed_weight<13>("shared_gate", 2048, 512);
     graph[1] = tensor("x", 2048, rows, 1);
     graph[2] = tensor("gate_product", 512, rows, 1, "MUL_MAT", 0, 1);
-    graph[3] = projection("shared_up", 2048, 512);
+    graph[3] = detail::packed_weight<13>("shared_up", 2048, 512);
     graph[4] = tensor("up_product", 512, rows, 1, "MUL_MAT", 3, 1);
     graph[5] = tensor("hidden", 512, rows, 1, "GLU", 2, 4);
     graph[5].op_params[0] = 2; // unswapped SwiGLU
-    graph[6] = projection("shared_down", 512, 2048);
+    graph[6] = detail::packed_weight<13>("shared_down", 512, 2048);
     graph[7] = tensor("shared", 2048, rows, 1, "MUL_MAT", 6, 5);
     graph[8] = detail::weight("shared_gate_inp", 2048, 1);
     graph[9] = tensor("gate_logit", 1, rows, 1, "MUL_MAT", 8, 1);
@@ -317,13 +243,5 @@ inline auto lower_routed(const RoutedRegion& region) {
     graph.back().flags |= 2; // OUTPUT
     return graph;
 }
-
-/// Non-owning C view; 10000 denotes the 1.0 operation-parameter encoding.
-template<size_t N>
-hipep_backend_split_desc describe_split(const std::array<hipep_backend_tensor_desc, N>& graph) {
-    return {HIPEP_BACKEND_ABI_VERSION, sizeof(hipep_backend_tensor_desc), 10000, 0, graph.data(), graph.size()};
-}
-template<size_t N>
-hipep_backend_split_desc describe_split(const std::array<hipep_backend_tensor_desc, N>&&) = delete;
 
 } // namespace flm::qwen4::adaptive

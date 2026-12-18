@@ -2,6 +2,8 @@
 /// \brief Plan compact IQ4_NL row reads for the pinned Qwen4 UD-IQ2_M shards.
 #pragma once
 
+#include "models/qwen4/adaptive/vocabulary.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,8 +16,6 @@ namespace flm::qwen4::adaptive {
 /// files. Read only unique rows into a zeroed 1152-byte window and bind it as
 /// one weight. Only indices() determines the order consumed by GET_ROWS.
 class Iq4Window {
-    static constexpr int32_t kTextRows = 248077;
-
 public:
     struct Read {
         uint64_t file_offset, packed_offset, bytes;

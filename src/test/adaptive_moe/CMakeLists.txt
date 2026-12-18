@@ -15,9 +15,18 @@ adaptive_test(attention attention.cpp)
 adaptive_test(admission admission.cpp)
 adaptive_test(placement placement.cpp)
 adaptive_test(ir routed_ir.cpp)
+adaptive_test(readout readout.cpp)
+target_sources(test_adaptive_moe_readout PRIVATE ../../common/modules/sampler.cpp)
+# As in test/sampler, only the runtime header is stubbed; use the real sampler.
+target_include_directories(test_adaptive_moe_readout BEFORE PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../model_frontend/stubs")
+if(WIN32)
+    target_compile_definitions(test_adaptive_moe_readout PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
 
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
+    adaptive_test(mixer mixer.cpp)
+    target_include_directories(test_adaptive_moe_mixer PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
     foreach(target IN ITEMS test_adaptive_moe_ir test_adaptive_moe_attention)
         target_include_directories(${target} PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
         target_compile_definitions(${target} PRIVATE FLM_TEST_HIPEP_DESCRIPTORS)
