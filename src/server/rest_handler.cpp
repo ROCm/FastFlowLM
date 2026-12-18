@@ -1718,6 +1718,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         std::string backend;
         std::string provider;
         bool is_default = false;
+        long long effective_context_length = 0;
         std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     std::vector<ResidentSnap> residents;
@@ -1726,8 +1727,9 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
+            const long long engine_max = rec->engine ? static_cast<long long>(rec->engine->get_max_length()) : 0;
             residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
-                                 i == last_chat, rec->diagnostic});
+                                 i == last_chat, engine_max, rec->diagnostic});
         }
     }
 
@@ -1786,12 +1788,14 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.single_turn = flm::is_single_turn(info);
         c.context_length = caps.context_length;
         c.installed = true;
+        if (flm::route::is_auto_pool_excluded(c)) continue;
 
         std::shared_ptr<DiagnosticFrontend> matched_diag;
         for (const auto& r : residents) {
             if (r.tag == c.tag && r.backend == c.backend && r.provider == c.provider) {
                 c.warm = true;
                 if (r.is_default) c.is_default = true;
+                if (r.effective_context_length > 0) c.context_length = r.effective_context_length;
                 if (!matched_diag) matched_diag = r.diagnostic;
             }
         }
@@ -2420,11 +2424,17 @@ bool RestHandler::evaluate_auto_route(
             return false;
         }
         if (candidates.empty() && has_value(request, "reasoning_effort")) {
+            bool allow_inkling = auto_model_allowlist.empty();
+            for (const auto& tag : auto_model_allowlist) {
+                const auto info = supported_models.get_model_info(tag).second;
+                const std::string fam = info.contains("details") && info["details"].is_object()
+                    ? info["details"].value("family", std::string()) : std::string();
+                if (fam == "inkling-2" || fam == "inkling-2-dflash2") { allow_inkling = true; break; }
+            }
             std::optional<std::string> eff;
             std::string err_msg;
-            const auto& raw_eff = request.at("reasoning_effort").get_ref<const std::string&>();
-            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg) &&
-                !Inkling2::valid_effort(raw_eff)) {
+            // Hy-Memory is excluded from conversational Auto, so "no_think" is never valid here.
+            if (!resolve_chat_reasoning_effort(request, allow_inkling, false, /*is_hy_memory=*/false, eff, err_msg)) {
                 out.error_json = openai_error_json({400, "invalid_request_error", err_msg, effort_param, std::nullopt});
                 on_complete(std::move(out), false);
                 return false;
@@ -2443,7 +2453,8 @@ bool RestHandler::evaluate_auto_route(
     std::vector<flm::route::Candidate> eligible;
     std::vector<flm::route::CandidateEvaluation> evals;
     std::string filter_err;
-    if (!flm::route::filter_candidates(out.signals, candidates, eligible, evals, filter_err)) {
+    if (!flm::route::filter_candidates(out.signals, candidates, eligible, evals, filter_err,
+                                       /*exclude_auto_ineligible=*/true)) {
         out.error_json = openai_error_json({404, "invalid_request_error", filter_err, "model", std::nullopt});
         on_complete(std::move(out), false);
         return false;

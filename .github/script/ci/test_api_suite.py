@@ -248,6 +248,54 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
         self.assertTrue(all(r.status == PASS and r.model == "qwen3:0.6b" for r in auto_results))
         self.assertFalse(any(r.status == FAIL for r in self.ctx.results))
 
+    def test_auto_model_anchor_skips_excluded_and_handles_excluded_only_plan(self) -> None:
+        auto_model = self.root / "src" / "test" / "openai_api_test" / "test_auto_model.py"
+        auto_model.parent.mkdir(parents=True)
+        auto_model.write_text(
+            "import json, os, sys\n"
+            "print('ENV ' + json.dumps({k: os.environ[k] for k in sorted(os.environ) if k.startswith('FLM_TEST_AUTO')}))\n"
+            "cases = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == '-k']\n"
+            "for c in cases: print(f'PASS  test_auto_model.{c} (0.1s)')\n"
+            "print(f'{len(cases)} passed, 0 failed, 0 skipped')\n",
+            encoding="utf-8",
+        )
+        seen: list[tuple[str, bool]] = []
+
+        @contextmanager
+        def fake_server(name: str, args: list[str] | None = None, env: dict[str, str] | None = None):
+            log_path = self.out_dir / f"server-{name}.log"
+            log_path.write_text("", encoding="utf-8")
+            yield _FakeServer(log_path, env=env, args=args)
+
+        self.ctx.server = fake_server
+        self.ctx.case = lambda *a, **kw: _FakeCase()
+        self.ctx.record = self.ctx.results.append
+
+        # Excluded-only plan (e.g. families_only=['hunyuan'] -> ['hy-mt2-flash:1.8b']) runs empty-pool cases.
+        self.ctx.plan = SimpleNamespace(
+            suite=lambda name: ["hy-mt2-flash:1.8b"],
+            model=lambda m: SimpleNamespace(always_thinks=False, single_turn=True, size=1.8),
+        )
+        api.test_auto_model_rules_only(self.ctx, "hy-mt2-flash:1.8b", auto_model, excluded_only=True)
+        log = (self.out_dir / "api-test_auto_model-hy-mt2-flash_1.8b.log").read_text(encoding="utf-8")
+        env_line = next(l for l in log.splitlines() if l.startswith("ENV "))
+        self.assertEqual(json.loads(env_line[4:])["FLM_TEST_AUTO_EMPTY"], "1")
+        self.assertEqual([r.case for r in self.ctx.results],
+                         [f"{api.AUTO_MODEL_CASE_PREFIX}test_auto_model.{n}" for n in api.AUTO_MODEL_EMPTY_CASES])
+
+        # Mixed plan prefers the conversational model over an excluded first entry.
+        self.ctx.plan = SimpleNamespace(
+            suite=lambda name: ["hy-mt2-flash:1.8b", "qwen3:0.6b"],
+            model=lambda m: SimpleNamespace(always_thinks=False, single_turn=(m == "hy-mt2-flash:1.8b"), size=1.0),
+        )
+        with mock.patch.object(api, "test_model"),              mock.patch.object(api, "test_auto_model_rules_only",
+                               side_effect=lambda c, m, p, excluded_only=False: seen.append((m, excluded_only))):
+            (self.root / "src" / "test" / "openai_api_test" / "run_all.py").write_text("", encoding="utf-8")
+            (self.root / "src" / "test" / "openai_usage").mkdir(parents=True)
+            (self.root / "src" / "test" / "openai_usage" / "test_usage_contract.py").write_text("", encoding="utf-8")
+            api.run(self.ctx)
+        self.assertEqual(seen, [("qwen3:0.6b", False)])
+
     def test_auto_model_rules_only_rejects_skip_and_non_execution(self) -> None:
         auto_model = self.root / "src" / "test" / "openai_api_test" / "test_auto_model.py"
         auto_model.parent.mkdir(parents=True)
