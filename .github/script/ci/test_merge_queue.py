@@ -1148,9 +1148,10 @@ class TestJobParts(unittest.TestCase):
 class PartRunsAgreesWithRunPy(unittest.TestCase):
     """PART_RUNS repeats run.py's part split (part_suites, chat_part): for
     every selection of one or two suites and all of them, with and without
-    a panel, from changes or from devkit-stage, a part runs iff run.py gives
-    it a suite. The HRX jobs' selections never hold api or serving
-    (detect-changes and devkit_stage.py drop them)."""
+    a panel (each of plan.py PANELS, the stand-in "model" too), from changes
+    or from devkit-stage, a part runs iff run.py gives it a suite. The HRX
+    jobs' selections never hold api or serving (detect-changes and
+    devkit_stage.py drop them)."""
 
     JOBS = TestJobParts.JOBS
 
@@ -1160,8 +1161,10 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
         sys.path.insert(0, str(REPO / ".github/script"))
 
     def test_every_selection(self):
+        from npu_test.plan import PANELS
         from npu_test.run import part_suites
         from npu_test.suites import ORDER
+        self.assertIn("model", PANELS)
         for jid, (_, _, output) in self.JOBS.items():
             pool = [s for s in ORDER if output == "suites" or s not in ("api", "serving")]
             selections = ([[s] for s in pool] + [[a, b] for i, a in enumerate(pool) for b in pool[i + 1:]]
@@ -1170,7 +1173,7 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
             source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
             for names in selections:
                 suites = ",".join(names)
-                for panel in ("", "server"):
+                for panel in ("", *PANELS):
                     for staged in (False, True):
                         for part in ("chat", "rest"):
                             with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part):
@@ -1184,7 +1187,7 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
                                 self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
         # "all" is the same as every suite.
         for jid, (_, _, output) in self.JOBS.items():
-            for panel in ("", "server"):
+            for panel in ("", *PANELS):
                 for part in ("chat", "rest"):
                     ctx = context("pull_request", outputs={output: "all", "panel": panel})
                     ctx["matrix"] = {"part": part}

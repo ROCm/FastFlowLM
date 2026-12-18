@@ -579,6 +579,256 @@ class AsrChatPanel(unittest.TestCase):
                 self.assertEqual(plans[0].suite("asr_chat"), self.WHOLE if expected else ["gemma4-it:e2b"])
 
 
+class StandInPanel(unittest.TestCase):
+    """--panel model (changes.py model_panel): a model change whose reach
+    beyond its families is code no family owns alone runs the stand-in
+    (PANELS["model"]) for that code in chat, api and prefix_cache on both
+    OSes, beside what the touched families and the required models run
+    there on any pull request (chat and api their models, prefix_cache the
+    required ones); no other suite runs its fixed list, only its touched
+    families' and required models', as with --families-only. No part of a
+    test job loads a model the server panel's would not."""
+
+    STAND_IN = "gemma4-it:e2b"
+    FLINT = "flint1.1:40b-a2.5b"
+    FIXED = ("serving", "asr_chat", "embedding", "rerank", "decision", "whisper")
+
+    def catalog(self) -> dict:
+        cat = gemma_catalog()
+        cat.update({m.id: m for m in (
+            Model(id="gemma4-it:12b", family="gemma4-12b", size=12e9, asr=True),
+            Model(id="llama3.2:1b", family="llama3", size=1e9),
+            Model(id="qwen3.5:0.8b", family="qwen3.5", size=0.8e9),
+            Model(id="d3:lite", family="d3", size=0.8e9, labels=["decision"]),
+            Model(id="embed-gemma:300m", family="embed-gemma", size=0.3e9),
+            Model(id="whisper-v3:turbo", family="whisper-v3", size=0.8e9, asr=True),
+            # A new family PR_CHAT leaves out (None), as #1529 adds it.
+            Model(id=self.FLINT, family="flint1.1", size=24e9),
+        )})
+        return cat
+
+    def plan(self, families=(), host="linux", **kw) -> Plan:
+        return Plan(self.catalog(), "pr", list(families), host_os=host, **kw)
+
+    def test_the_stand_in(self):
+        self.assertEqual(PANELS["model"], [self.STAND_IN])
+        # It has vision, reasoning and tool calling: the shared paths a model
+        # change edits meet one model that uses them all. Its audio is the
+        # asr suites', which the stand-in panel leaves out (changes.py keeps
+        # the server panel for speech code).
+        entry = real_catalog()[self.STAND_IN]
+        self.assertTrue(entry.get("vlm") and entry.get("tools") and (entry.get("details") or {}).get("think"))
+        self.assertFalse(changes.runs_on_gpu(self.STAND_IN, entry))
+
+    def test_a_new_model_beside_shared_code(self):
+        # #1529: Flint 1.1 and minja.hpp. The new model and the stand-in, on both OSes.
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = self.plan(["flint1.1"], host, required=[self.FLINT], panel="model")
+                self.assertEqual(p.chat(), [self.STAND_IN, self.FLINT])
+                self.assertEqual(p.suite("api"), [self.STAND_IN, self.FLINT])
+                self.assertEqual(p.suite("prefix_cache"), [self.STAND_IN, self.FLINT])
+                for name in self.FIXED:
+                    self.assertEqual(p.suite(name), [], name)
+                self.assertEqual(p.planned(["chat", "serving", "prefix_cache", "api", "embedding", "rerank",
+                                            "decision", "asr"]), [self.STAND_IN, self.FLINT])
+                # The server panel and the fixed lists, as before.
+                server = self.plan(["flint1.1"], host, required=[self.FLINT], panel="server")
+                self.assertEqual(server.chat(), PANELS["server"] + [self.FLINT])
+                self.assertIn("d3:lite", server.suite("decision"))
+
+    def test_per_suite_lists_beside_touched_families(self):
+        # An engine (every model), a frontend (one model), a decision family.
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = self.plan(["lfm3", "d1"], host, panel="model", one_model_families=["gemma4e"])
+                self.assertEqual(sorted(p.chat()), [self.STAND_IN, "lfm3:1.7b", "lfm3:8b"])
+                self.assertEqual(sorted(p.suite("api")), [self.STAND_IN, "lfm3:1.7b"])
+                # The stand-in alone, as the server panel runs its fixed list
+                # alone beside no touched pick: no model is added.
+                self.assertEqual(p.suite("prefix_cache"), [self.STAND_IN])
+                self.assertEqual(sorted(p.suite("decision")), ["d1-omni:600m", "d1:2b"])
+                # The touched gemma4e's one model with audio, not the fixed list or PANEL_ASR_CHAT's own.
+                self.assertEqual(p.suite("asr_chat"), [self.STAND_IN])
+                for name in ("serving", "embedding", "rerank", "whisper"):
+                    self.assertEqual(p.suite(name), [], name)
+
+    CASES = ((["lfm3"], [], []), (["gpt-oss"], [], []), ([], ["gemma4e", "lfm3"], []),
+             (["flint1.1"], [], [FLINT]), (["d1", "embed-gemma", "whisper-v3"], [], ["d3:lite"]),
+             (["gemma4e-dflash"], ["gemma4e"], []), (["gemma4e", "gemma4-12b"], [], []),
+             ([], [], ["qwen3:0.6b"]), (["lfm3"], [], [FLINT]))
+
+    def test_families_only_beside_the_stand_in(self):
+        """Every suite runs what --families-only runs, plus the stand-in in
+        chat and api, but prefix_cache: there --families-only runs the
+        touched families' api picks, as no fixed model stands in for them,
+        and the stand-in panel, as any panel, its model and the required
+        chat models alone."""
+        from npu_test.plan import STAND_IN_SUITES, is_chat
+        self.assertEqual(STAND_IN_SUITES, ("api", "prefix_cache"))
+        for families, one_model, required in self.CASES:
+            for host in ("linux", "windows", ""):
+                with self.subTest(families=families, one_model=one_model, required=required, host=host):
+                    kw = {"one_model_families": one_model, "required": required}
+                    stand_in = self.plan(families, host, panel="model", **kw)
+                    only = self.plan(families, host, families_only=True, **kw)
+                    self.assertEqual(set(stand_in.chat()), set(only.chat()) | {self.STAND_IN})
+                    added = {m for m in required if is_chat(stand_in.catalog[m])}
+                    self.assertEqual(set(stand_in.suite("prefix_cache")), {self.STAND_IN} | added)
+                    for name in SUITE_MODELS:
+                        if name != "prefix_cache":
+                            extra = {self.STAND_IN} if name in STAND_IN_SUITES else set()
+                            self.assertEqual(set(stand_in.suite(name)), set(only.suite(name)) | extra, name)
+
+    def test_no_part_loads_a_model_the_server_panel_would_not(self):
+        """The stand-in panel never makes a test job heavier than the server
+        panel would: each suite runs a subset of the server panel's models
+        (api the stand-in in place of the Windows OS pick, qwen3:0.6b), so
+        each part (run.py part_suites) of an XRT job (every suite) and of an
+        HRX one (no api or serving) loads a subset of them. A draft family's
+        change, whose api picks are every model of the family, keeps
+        prefix_cache on the stand-in (#1314's shape: rest is a panel pull
+        request's critical path)."""
+        from npu_test.run import part_suites
+        from npu_test.suites import ORDER
+        hrx = [n for n in ORDER if n not in ("api", "serving")]
+        for families, one_model, required in self.CASES:
+            for host in ("linux", "windows"):
+                kw = {"one_model_families": one_model, "required": required}
+                stand_in = self.plan(families, host, panel="model", **kw)
+                server = self.plan(families, host, panel="server", **kw)
+                for name in ("chat", *SUITE_MODELS):
+                    with self.subTest(families=families, one_model=one_model, required=required, host=host,
+                                      suite=name):
+                        ours, theirs = ((p.chat() if name == "chat" else p.suite(name)) for p in (stand_in, server))
+                        swapped = {self.STAND_IN} if name == "api" else set()
+                        self.assertLessEqual(set(ours) - swapped, set(theirs))
+                for job, names in (("xrt", list(ORDER)), ("hrx", hrx)):
+                    for part in ("chat", "rest"):
+                        with self.subTest(families=families, one_model=one_model, required=required, host=host,
+                                          job=job, part=part):
+                            suites = part_suites(names, part, "model")
+                            self.assertEqual(suites, part_suites(names, part, "server"))
+                            self.assertLessEqual(set(stand_in.planned(suites)), set(server.planned(suites)))
+        p = self.plan(["gemma4e-dflash"], "windows", panel="model", one_model_families=["gemma4e"])
+        self.assertEqual(p.suite("prefix_cache"), [self.STAND_IN])
+        self.assertEqual(set(p.suite("api")), {self.STAND_IN, "gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"})
+
+    def test_families_only_is_unaffected(self):
+        # changes.py never gives both; families_only wins, as it does over the server panel.
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                only = self.plan(["lfm3"], host, families_only=True)
+                both = self.plan(["lfm3"], host, families_only=True, panel="model")
+                self.assertEqual(both.chat(), only.chat())
+                for name in SUITE_MODELS:
+                    self.assertEqual(both.suite(name), only.suite(name), name)
+                self.assertEqual(only.suite("api"), ["lfm3:1.7b"])
+
+    def test_only_on_the_npu_pr_tier(self):
+        cat = self.catalog()
+        for tier in ("install", "full"):
+            with self.subTest(tier=tier):
+                p, plain = Plan(cat, tier, ["lfm3"], panel="model"), Plan(cat, tier, ["lfm3"])
+                self.assertEqual((p.panel, p.chat()), ("", plain.chat()))
+                for name in SUITE_MODELS:
+                    self.assertEqual(p.suite(name), plain.suite(name), name)
+        named = Plan(cat, "pr", ["lfm3"], host_os="linux", panel="model", only_models=["llama3.2:1b"])
+        self.assertEqual((named.panel, named.chat(), named.suite("api")), ("", ["llama3.2:1b"], []))
+
+    def test_speech_code_is_never_the_stand_ins(self):
+        # changes.py gives the stand-in only with asr_full false; a hand run
+        # that passes both still leaves the fixed asr lists out.
+        p = self.plan(panel="model", asr_full=True)
+        self.assertEqual((p.suite("asr_chat"), p.suite("whisper")), ([], []))
+
+    def test_a_broad_change_keeps_the_stand_in_on_the_whole_contract(self):
+        n = API_BROAD_FAMILIES + 1
+        models = [Model(id=f"fam{i}:1b", family=f"fam{i}", size=1e9) for i in range(n)]
+        models += [Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+                   Model(id=self.STAND_IN, family="gemma4e", size=3e9)]
+        cat = {m.id: m for m in models}
+        broad = [f"fam{i}" for i in range(n)] + ["gemma4e"]
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = Plan(cat, "pr", broad, host_os=host, panel="model")
+                capped = p.api_capped()
+                self.assertNotIn(self.STAND_IN, capped)
+                self.assertEqual(len(capped), n + 1 - API_BROAD_MIN_FULL)
+                self.assertEqual(p.suite("api")[0], self.STAND_IN)
+                self.assertNotIn("qwen3:0.6b", p.suite("api"))
+
+    def test_every_panel_splits_the_parts_as_the_server_panel(self):
+        """run.py's part split goes by whether a panel runs, not which: with
+        the stand-in (and the http panel) the chat part takes the per-model
+        suites beside api as with the server panel (Parts), wherever Plan
+        honours the panel (parts_panel)."""
+        from types import SimpleNamespace
+        from npu_test.run import part_suites, parts_panel
+        from npu_test.suites import ORDER
+        self.assertEqual(set(PANELS), {"server", "http", "model"})
+        hrx = [n for n in ORDER if n not in ("api", "serving")]
+        for panel in PANELS:
+            for names in (list(ORDER), hrx, ["api", "asr"], ["chat", "decision"]):
+                for part in ("chat", "rest"):
+                    with self.subTest(panel=panel, names=names, part=part):
+                        self.assertEqual(part_suites(names, part, panel), part_suites(names, part, "server"))
+        args = {"panel": "model", "tier": "pr", "backend": "", "models": ""}
+        self.assertEqual(parts_panel(SimpleNamespace(**args)), "model")
+        self.assertEqual(parts_panel(SimpleNamespace(**{**args, "tier": "full"})), "")
+
+    def test_the_part_split(self):
+        """run.py's parts with the stand-in: chat runs it and the new model in
+        chat (and the per-model suites, empty here); rest runs them in api
+        and prefix_cache."""
+        from npu_test.run import part_suites
+        from npu_test.suites import ORDER
+        for host in ("linux", "windows"):
+            p = self.plan(["flint1.1"], host, required=[self.FLINT], panel="model")
+            for part in ("chat", "rest"):
+                with self.subTest(host=host, part=part):
+                    names = part_suites(list(ORDER), part, "model")
+                    self.assertEqual(p.planned(names), [self.STAND_IN, self.FLINT])
+                    with_models = [n for n in names if p.planned([n])]
+                    self.assertEqual(with_models, ["chat"] if part == "chat" else ["prefix_cache", "api"])
+
+    def test_run_takes_the_panel(self):
+        """run.py --panel model reaches the plan; another value is refused."""
+        import subprocess
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest import mock
+        from npu_test import run
+        cat = {m.id: m for m in self.catalog().values()}
+        plans = []
+        suite = SimpleNamespace(NAME="chat", DESCRIPTION="records the plan", run=lambda ctx: plans.append(ctx.plan))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(run, "load_catalog", return_value=cat), \
+                mock.patch.object(run.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, "FLM v0.0.0", "")), \
+                mock.patch.object(run.Context, "pull", lambda self, *a, **k: None), \
+                mock.patch.dict(run.SUITES, {"chat": suite}), redirect_stdout(StringIO()) as out:
+            run.main(["--label", "x", "--suites", "chat", "--panel", "model", "--families", "flint1.1",
+                      "--required-models", self.FLINT, "--output-dir", tmp])
+        self.assertEqual([(p.panel, p.chat()) for p in plans], [("model", [self.STAND_IN, self.FLINT])])
+        self.assertIn(", model panel", out.getvalue())
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse_args(["--label", "x", "--panel", "nope"])
+
+    def test_changes_py_names_the_stand_in(self):
+        """changes.py, which imports no npu_test module, names the stand-in in
+        its reasons: the model PANELS["model"] holds."""
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(changes.main(["--files", "src/lib/xrt/lfm3_npu.dll", "src/include/minja/minja.hpp",
+                                           "--event", "pull_request"]), 0)
+        self.assertIn("\npanel=model\n", out.getvalue())
+        self.assertIn(f"one stand-in model, {PANELS['model'][0]}, tests that code", out.getvalue())
+
+
 class FamiliesOnly(unittest.TestCase):
     """--families-only: the pr tier tests the touched families and the
     required models alone."""

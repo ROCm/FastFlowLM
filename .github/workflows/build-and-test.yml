@@ -402,13 +402,25 @@ jobs:
       # changes.py families_only: "true" on a pull request whose changed
       # product files reach only their own model families; the product test
       # jobs then test those families (and the required models) alone, not
-      # the pr tier's one model of every family. Pushes, the merge queue and
-      # the nightly always get the whole tier.
+      # the pr tier's one model of every family. A new model's lines in the
+      # shared registries and engine link list count as its own
+      # (model_wiring; a speech model's, as its speech code, run the whole
+      # ASR set and the server panel too), comment-only Python and engine
+      # build timings as no change (drop_unchanged). Pushes, the merge queue
+      # and the nightly always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
       # a pull request whose change reaches beyond the families it names; the
       # product test jobs' chat suite then runs that panel (npu_test plan.py
-      # PANELS), not one model of every family.
+      # PANELS), not one model of every family. "model" for a model change
+      # whose reach beyond its families is code no family owns alone: one
+      # stand-in model runs chat, api and prefix_cache beside the touched
+      # families and the new models (in prefix_cache the new models only),
+      # and no other suite's fixed models, serving's included. The HTTP
+      # plumbing among that code (changes.py HTTP_PANEL's four headers) keeps
+      # "http" or "server", and the suites their fixed models; the rest of
+      # the server code the serving suite tests (the NPU queue, /api/cancel,
+      # /v1/models) runs the stand-in, and the merge queue tests it.
       panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
       # changes.py hipep_smoke: the models Test Windows HIPEP tests on a pull
       # request, a merge queue entry or a push to main: the smoke model, plus
@@ -1915,11 +1927,12 @@ jobs:
   # run.py --part), on two runners at once: chat, about half of each job's
   # time on the whole tier (Windows XRT 650 s of ~21 min, Windows HRX 629 s
   # of ~16, Linux HRX 473 s of ~12), and the rest. On a pull request whose
-  # chat suite runs the panel (four small models) while api runs in rest,
-  # chat also takes asr, embedding, rerank and decision (run.py
-  # CHAT_PANEL_EXTRA): there rest was the critical path, 11.9 min against
-  # chat's 1.9 on Windows XRT (20 pull requests' medians; api 328 s, asr
-  # 194, chat 42). The HRX jobs run no api and keep chat against the rest.
+  # chat suite runs a panel (four small models, or one: any panel value)
+  # while api runs in rest, chat also takes asr, embedding, rerank and
+  # decision (run.py CHAT_PANEL_EXTRA): there rest was the critical path,
+  # 11.9 min against chat's 1.9 on Windows XRT (20 pull requests' medians;
+  # api 328 s, asr 194, chat 42). The HRX jobs run no api and keep chat
+  # against the rest.
   # rest keeps the job's name and label; chat adds " (chat)" to the name and
   # "-chat" to the label, whose prefix still picks the primary variant and
   # the os- and runtime-sensitive cases. PART_RUNS says whether a part has a
@@ -1933,7 +1946,18 @@ jobs:
   # (changes.py panel: code no family owns, the tests and harness, speech
   # code, every dev-kit engine), their chat suite runs the server panel of
   # four small models (npu_test plan.py PANELS), not one model of every
-  # family; the merge queue runs the whole tier.
+  # family; the merge queue runs the whole tier. A model change whose reach
+  # beyond its families is code no family owns alone (panel "model": a new
+  # model's pull request that also fixes the chat template engine, say)
+  # runs one stand-in model, gemma4-it:e2b, in chat, api and prefix_cache
+  # instead, beside the touched families and the new models (in
+  # prefix_cache the new models only), and no other suite's fixed models
+  # (serving, asr, embedding, rerank, decision); with the HTTP plumbing
+  # among that code (changes.py HTTP_PANEL's four headers) it keeps the http
+  # panel (the server one beside other such code), and the suites their
+  # fixed models. The rest of the server code the serving suite tests (the
+  # NPU queue, /api/cancel, /v1/models) runs the stand-in beside a model
+  # change; the merge queue tests it.
 
   test-lin-xrt-portable:
     name: Test Linux XRT portable${{ matrix.part == 'chat' && ' (chat)' || '' }}
