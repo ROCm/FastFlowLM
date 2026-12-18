@@ -41,6 +41,8 @@ has_children: true
 - [Confucius4-R2T2](r2t2/)
 - [Cohere Transcribe 2](cohere-transcribe2/) (FLM v1.0.16 or later)
 - [Parakeet-TDT](parakeet-tdt-v2/) (FLM v1.0.17 or later)
+- [Qwen3-ASR](qwen3-asr/) (FLM v1.0.17 or later)
+- [Qwen3-TTS](qwen3-tts/) (text to speech, voice cloning; FLM v1.0.17 or later)
 - [Qwen3-Reranker](qwen3-reranker/) (FLM v1.0.17 or later)
 - [EmbeddingGemma 2](embeddinggemma2/) (FLM v1.0.17 or later)
 - [Inkling](inkling/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)

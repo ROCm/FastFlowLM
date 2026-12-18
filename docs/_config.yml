@@ -167,6 +167,10 @@ docs_nav:
         url: "/docs/models/cohere-transcribe2/"
       - label: Parakeet-TDT
         url: "/docs/models/parakeet-tdt-v2/"
+      - label: Qwen3-ASR
+        url: "/docs/models/qwen3-asr/"
+      - label: Qwen3-TTS
+        url: "/docs/models/qwen3-tts/"
       - label: Qwen3-Reranker
         url: "/docs/models/qwen3-reranker/"
       - label: EmbeddingGemma 2
@@ -239,6 +243,10 @@ docs_nav:
         url: "/docs/benchmarks/r2t2_results/"
       - label: Parakeet-TDT
         url: "/docs/benchmarks/parakeet-tdt-v2_results/"
+      - label: Qwen3-ASR
+        url: "/docs/benchmarks/qwen3-asr_results/"
+      - label: Qwen3-TTS
+        url: "/docs/benchmarks/qwen3-tts_results/"
       - label: Qwen3-Reranker
         url: "/docs/benchmarks/qwen3-reranker_results/"
       - label: EmbeddingGemma 2
