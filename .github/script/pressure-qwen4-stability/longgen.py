@@ -76,7 +76,7 @@ TASKS = [
     "Traduis ce document en anglais, puis commente tes choix de traduction paragraphe par paragraphe et propose une "
     "version simplifiée en français facile.",
 ]
-BAD = re.compile(r"did not (end|complete)|on the host \(|destructed while|\[XRT\] ERROR|\*ERROR\*|SIGABRT|"
+BAD = re.compile(r"did not (end|complete)|not completed|failed twice|on the host \(|destructed while|\[XRT\] ERROR|\*ERROR\*|SIGABRT|"
                  r"Aborted \(core|abort\(\)|terminate called|[Ss]egmentation fault|unhandled exception|npu_error")
 # a client's hang-up after its stream ended (Windows: "connection was aborted by the software in your host machine")
 # and the streamed text are not server faults

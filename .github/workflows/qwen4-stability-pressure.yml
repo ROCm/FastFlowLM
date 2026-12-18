@@ -1,8 +1,9 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-# qwen4-dflash2:35b-a3b and qwen4:35b-a3b stability on main's CI packages (issue #1449's long-generation workload plus
-# the 4-thread hammer), Linux and Windows, on branch pressure/qwen4-stability only (temporary, never merged).
+# qwen4-dflash2:35b-a3b and qwen4:35b-a3b stability on main's CI packages, Linux and Windows, on branch
+# pressure/qwen4-stability only (temporary, never merged): ROUNDS rounds of the 4-thread hammer on each model (a prefill
+# mhc run timed out once on Windows after the base model's hammer), one job per runner.
 
 name: qwen4-stability pressure (temporary)
 
@@ -16,10 +17,7 @@ permissions:
 env:
   PKG_RUN: "50273622817"
   PKG_SHA: f7680d64e5552c005ae5a3308706303f95a4425e
-  LONG_S: "3600"
-  CONC_S: "1200"
-  BASE_LONG_S: "1200"
-  BASE_CONC_S: "600"
+  ROUNDS: "6"
   HAMMER_S: "600"
 
 concurrency:
@@ -84,14 +82,12 @@ jobs:
             echo "=== ${n}: rc ${rc}"
             if [ "${rc}" -ne 0 ]; then echo "STOP after ${n}"; exit 1; fi
           }
-          step dflash2-longgen python3 ${sd}/longgen.py --flm-bin "${flm}" --model qwen4-dflash2:35b-a3b \
-            --seconds "${LONG_S}" --concurrent-seconds "${CONC_S}" --out pressure-out/dflash2-longgen
-          step dflash2-hammer python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4-dflash2:35b-a3b --skip-pull \
-            --seconds "${HAMMER_S}" --out pressure-out/dflash2-hammer
-          step base-longgen python3 ${sd}/longgen.py --flm-bin "${flm}" --model qwen4:35b-a3b \
-            --seconds "${BASE_LONG_S}" --concurrent-seconds "${BASE_CONC_S}" --seed 7 --out pressure-out/base-longgen
-          step base-hammer python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4:35b-a3b --skip-pull \
-            --seconds "${HAMMER_S}" --out pressure-out/base-hammer
+          for r in $(seq 1 "${ROUNDS}"); do
+            step base-hammer-${r} python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4:35b-a3b --skip-pull \
+              --seconds "${HAMMER_S}" --out pressure-out/base-hammer-${r}
+            step dflash2-hammer-${r} python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4-dflash2:35b-a3b --skip-pull \
+              --seconds "${HAMMER_S}" --out pressure-out/dflash2-hammer-${r}
+          done
           echo "ALL PASS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.guard.outputs.run == '1'
@@ -114,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slot: [1, 2, 3, 4, 5, 6, 7, 8]
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,7 +125,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python .github\script\pressure-qwen4-stability\guard.py --job-name 'Pressure Windows (${{ matrix.slot }})' `
-            --prefix 'Pressure Windows' --kinds 'halo=xconucstrhl,gpt=xconucgpt1,strix=xconucstr[0-9]'
+            --prefix 'Pressure Windows' --kinds 'g21=xconucgpt1-21,g22=xconucgpt1-22,s244=xconucstr244,s283=xconucstr283,h101=xconucstrhl101,h102=xconucstrhl102'
           exit $LASTEXITCODE
       - name: Clean workspace
         if: steps.guard.outputs.run == '1'
@@ -166,11 +162,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Get-Content -Tail 20 "pressure-out\pull-$($tag.Replace(':', '_')).log"; throw "pull $tag failed" }
           }
           # stop at the first failure (no run is stacked on a stuck NPU)
-          $steps = @(
-            @('dflash2-longgen', "$sd\longgen.py", '--model', 'qwen4-dflash2:35b-a3b', '--seconds', $env:LONG_S, '--concurrent-seconds', $env:CONC_S, '--out', 'pressure-out\dflash2-longgen'),
-            @('dflash2-hammer', "$sd\pressure.py", '--model', 'qwen4-dflash2:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', 'pressure-out\dflash2-hammer'),
-            @('base-longgen', "$sd\longgen.py", '--model', 'qwen4:35b-a3b', '--seconds', $env:BASE_LONG_S, '--concurrent-seconds', $env:BASE_CONC_S, '--seed', '7', '--out', 'pressure-out\base-longgen'),
-            @('base-hammer', "$sd\pressure.py", '--model', 'qwen4:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', 'pressure-out\base-hammer'))
+          $steps = foreach ($r in 1..[int]$env:ROUNDS) {
+            ,@("base-hammer-$r", "$sd\pressure.py", '--model', 'qwen4:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', "pressure-out\base-hammer-$r")
+            ,@("dflash2-hammer-$r", "$sd\pressure.py", '--model', 'qwen4-dflash2:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', "pressure-out\dflash2-hammer-$r")
+          }
           foreach ($s in $steps) {
             $n = $s[0]
             Write-Host "=== $n $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))"

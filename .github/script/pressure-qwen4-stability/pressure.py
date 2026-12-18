@@ -19,7 +19,7 @@ usage: pressure.py --flm-bin FLM --model TAG [--switch-model TAG] [--out DIR] [-
 4. after the threads, the reference again: it must still match. Resident memory is logged once a minute.
 Prints RESULT PASS / FAIL; exit 1 on FAIL.
 """
-import argparse, base64, http.client, json, os, random, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, http.client, json, os, random, re, subprocess, sys, threading, time, urllib.error, urllib.request
 
 GSM = ("Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips "
        "did Natalia sell altogether in April and May?")
@@ -31,6 +31,12 @@ SAMPLED = [GSM, CODE, "Write a JSON object describing a book with title, author,
 WORDS = ("the river carried stone and silt past seven old mills while the miller counted sacks of grain and the "
          "central bank raised rates as inflation stayed above target").split()
 TIMEOUT = 300
+# server log lines of an NPU fault (a run that timed out and the host fallback it leads to, an XRT error, a crash);
+# a client's hang-up and the streamed text are not
+BAD = re.compile(r"did not (end|complete)|not completed|failed twice|on the host \(|destructed while|\[XRT\] ERROR|"
+                 r"\*ERROR\*|SIGABRT|Aborted \(core|abort\(\)|terminate called|[Ss]egmentation fault|"
+                 r"unhandled exception|npu_error")
+BENIGN = re.compile(r"Client connection lost|ChatCompletionChunk|Usage: ")
 A = None  # the parsed arguments
 
 
@@ -304,6 +310,11 @@ def main():
         print(f"server memory at the end {mem(pid)}", flush=True)
     finally:
         s.stop()
+    faults = [ln.strip() for ln in s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+              if BAD.search(ln) and not BENIGN.search(ln)]
+    for ln in faults[:20]:
+        print(f"  server log: {ln[:240]}", flush=True)
+    failed |= bool(faults)
     print("RESULT", "FAIL" if failed else "PASS", flush=True)
     return 1 if failed else 0
 
