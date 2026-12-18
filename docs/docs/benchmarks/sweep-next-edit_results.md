@@ -11,7 +11,7 @@ This section reports the speed of Sweep Next-Edit 1.5B (`sweep-next-edit:1.5b`) 
 [below](#sweep-next-edit-05b)) on the NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Results are based on FastFlowLM v1.0.17 pre-release builds (1.5B: 1.0.16-122-g033b7e3e4; 0.5B: 1.0.16-141-ga58a95866), under FLM's default NPU power mode (Performance), Linux (XRT).
+> - Results are based on FastFlowLM v1.0.17 pre-release builds (1.5B: 1.0.16-122-g033b7e3e4; 0.5B: a pre-release build of this change), under FLM's default NPU power mode (Performance), Linux (XRT).
 > - Times are from the server log of `flm serve` (1.5B: `POST /v1/chat/completions`, the 7.6k prompts `POST /v1/completions`; 0.5B: `POST /v1/completions`), greedy, prefix cache missed.
 > - Newer versions may deliver improved performance.
 
