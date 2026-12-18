@@ -1,0 +1,197 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# qwen4-dflash2:35b-a3b and qwen4:35b-a3b stability on main's CI packages (issue #1449's long-generation workload plus
+# the 4-thread hammer), Linux and Windows, on branch pressure/qwen4-stability only (temporary, never merged).
+
+name: qwen4-stability pressure (temporary)
+
+on:
+  push:
+    branches: [pressure/qwen4-stability]
+
+permissions:
+  contents: read
+
+env:
+  PKG_RUN: "50273622817"
+  PKG_SHA: f7680d64e5552c005ae5a3308706303f95a4425e
+  LONG_S: "3600"
+  CONC_S: "1200"
+  BASE_LONG_S: "1200"
+  BASE_CONC_S: "600"
+  HAMMER_S: "600"
+
+concurrency:
+  group: qwen4-stability-pressure-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  pressure-lin:
+    name: Pressure Linux (${{ matrix.slot }})
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/npu_test
+            .github/script/pressure-qwen4-stability
+      - name: Runner guard
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/script/pressure-qwen4-stability/guard.py --job-name 'Pressure Linux (${{ matrix.slot }})' \
+            --prefix 'Pressure Linux' --kinds 'krck02=xsjnuckrck02,krck03=xsjnuckrck03,strix=xconucstr[0-9]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.guard.outputs.run == '1'
+        with:
+          name: portable
+          path: package-xrt
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        if: steps.guard.outputs.run == '1'
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set +e -uo pipefail
+          export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch/pressure-qwen4-dflash2-35b-a3b}"
+          mkdir -p "${FLM_MODEL_PATH}" && rm -rf new-* pressure-out && mkdir -p pressure-out new-xrt
+          echo "runner ${RUNNER_NAME}, weights in ${FLM_MODEL_PATH}"; grep -m1 "model name" /proc/cpuinfo; grep MemTotal /proc/meminfo
+          uname -r; cat /sys/module/amdxdna/version 2>/dev/null; xrt-smi examine 2>/dev/null | grep -i -e version -e firmware -e "NPU" | head
+          tar xzf "$(ls package-xrt/*_linux.tar.gz | head -1)" -C new-xrt
+          flm="$(realpath "$(find new-xrt -name flm -type f | head -1)")"
+          "${flm}" version
+          sd=.github/script/pressure-qwen4-stability
+          for tag in qwen4:35b-a3b qwen4-dflash2:35b-a3b; do
+            "${flm}" pull "${tag}" > "pressure-out/pull-${tag/:/_}.log" 2>&1 || { echo "pull ${tag} failed"; tail -20 "pressure-out/pull-${tag/:/_}.log"; exit 1; }
+          done
+          step() {  # name, command...: stop at the first failure (no run is stacked on a stuck NPU)
+            local n="$1"; shift
+            echo "=== ${n} $(date -u +%H:%M:%S)"
+            "$@" 2>&1 | tee "pressure-out/${n}.log"
+            local rc="${PIPESTATUS[0]}"
+            echo "=== ${n}: rc ${rc}"
+            if [ "${rc}" -ne 0 ]; then echo "STOP after ${n}"; exit 1; fi
+          }
+          step dflash2-longgen python3 ${sd}/longgen.py --flm-bin "${flm}" --model qwen4-dflash2:35b-a3b \
+            --seconds "${LONG_S}" --concurrent-seconds "${CONC_S}" --out pressure-out/dflash2-longgen
+          step dflash2-hammer python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4-dflash2:35b-a3b --skip-pull \
+            --seconds "${HAMMER_S}" --out pressure-out/dflash2-hammer
+          step base-longgen python3 ${sd}/longgen.py --flm-bin "${flm}" --model qwen4:35b-a3b \
+            --seconds "${BASE_LONG_S}" --concurrent-seconds "${BASE_CONC_S}" --seed 7 --out pressure-out/base-longgen
+          step base-hammer python3 ${sd}/pressure.py --flm-bin "${flm}" --model qwen4:35b-a3b --skip-pull \
+            --seconds "${HAMMER_S}" --out pressure-out/base-hammer
+          echo "ALL PASS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.guard.outputs.run == '1'
+        with:
+          name: qwen4-stability-pressure-lin-${{ matrix.slot }}
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always() && steps.guard.outputs.run == '1'
+        run: pkill -f "${GITHUB_WORKSPACE}/new-" || true
+
+  pressure-win:
+    name: Pressure Windows (${{ matrix.slot }})
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/npu_test
+            .github/script/pressure-qwen4-stability
+      - name: Runner guard
+        id: guard
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github\script\pressure-qwen4-stability\guard.py --job-name 'Pressure Windows (${{ matrix.slot }})' `
+            --prefix 'Pressure Windows' --kinds 'halo=xconucstrhl,gpt=xconucgpt1,strix=xconucstr[0-9]'
+          exit $LASTEXITCODE
+      - name: Clean workspace
+        if: steps.guard.outputs.run == '1'
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new-*, package-*, pressure-out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.guard.outputs.run == '1'
+        with:
+          name: fastflowlm-windows-${{ env.PKG_SHA }}
+          path: new-xrt
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        if: steps.guard.outputs.run == '1'
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # native stderr through *>&1 must not stop the step; every exit code is checked below
+          $ErrorActionPreference = 'Continue'
+          if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm\pressure-qwen4-dflash2-35b-a3b" }
+          New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH, pressure-out | Out-Null
+          Write-Host "runner $env:RUNNER_NAME, weights in $env:FLM_MODEL_PATH"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Write-Host ("RAM {0:N1} GB" -f ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB))
+          Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -match 'NPU' } | Format-Table DeviceName, DriverVersion
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          $flm = (Resolve-Path new-xrt\flm.exe).Path
+          & $flm version
+          $sd = ".github\script\pressure-qwen4-stability"
+          foreach ($tag in @('qwen4:35b-a3b', 'qwen4-dflash2:35b-a3b')) {
+            & $flm pull $tag *> "pressure-out\pull-$($tag.Replace(':', '_')).log"
+            if ($LASTEXITCODE -ne 0) { Get-Content -Tail 20 "pressure-out\pull-$($tag.Replace(':', '_')).log"; throw "pull $tag failed" }
+          }
+          # stop at the first failure (no run is stacked on a stuck NPU)
+          $steps = @(
+            @('dflash2-longgen', "$sd\longgen.py", '--model', 'qwen4-dflash2:35b-a3b', '--seconds', $env:LONG_S, '--concurrent-seconds', $env:CONC_S, '--out', 'pressure-out\dflash2-longgen'),
+            @('dflash2-hammer', "$sd\pressure.py", '--model', 'qwen4-dflash2:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', 'pressure-out\dflash2-hammer'),
+            @('base-longgen', "$sd\longgen.py", '--model', 'qwen4:35b-a3b', '--seconds', $env:BASE_LONG_S, '--concurrent-seconds', $env:BASE_CONC_S, '--seed', '7', '--out', 'pressure-out\base-longgen'),
+            @('base-hammer', "$sd\pressure.py", '--model', 'qwen4:35b-a3b', '--skip-pull', '--seconds', $env:HAMMER_S, '--out', 'pressure-out\base-hammer'))
+          foreach ($s in $steps) {
+            $n = $s[0]
+            Write-Host "=== $n $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))"
+            python $s[1] --flm-bin $flm @($s[2..($s.Length - 1)]) *>&1 | Tee-Object -FilePath "pressure-out\$n.log"
+            $rc = $LASTEXITCODE
+            Write-Host "=== ${n}: rc $rc"
+            if ($rc -ne 0) { throw "STOP after $n" }
+          }
+          Write-Host "ALL PASS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.guard.outputs.run == '1'
+        with:
+          name: qwen4-stability-pressure-win-${{ matrix.slot }}
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always() && steps.guard.outputs.run == '1'
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
