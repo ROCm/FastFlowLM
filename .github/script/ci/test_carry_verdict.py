@@ -4,13 +4,15 @@
 python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
 The GitHub API is FakeApi (carry_verdict.Api, whose _get answers its
-requests from in-memory runs and the jobs of each attempt of them); git
-is real, on throwaway repositories with a bare "origin", where each run's
-merge commit is made as GitHub makes refs/pull/<n>/merge. Once main moved
-since the anchor, the delta is git's merge of main (git merge-tree
---write-tree, git 2.38): those tests skip on an older git. The workflow
-tests read build-and-test.yml, its conditions evaluated with
-test_merge_queue.py's evaluator."""
+requests from in-memory runs and the jobs of each attempt of them, and
+whose _text a job's log); JobLog tests the real Api's log download
+against a local server, and HarnessLines checks FAIL_LINE against what
+the npu_test harness prints. git is real, on throwaway repositories with
+a bare "origin", where each run's merge commit is made as GitHub makes
+refs/pull/<n>/merge. Once main moved since the anchor, the delta is
+git's merge of main (git merge-tree --write-tree, git 2.38): those tests
+skip on an older git. The workflow tests read build-and-test.yml, its
+conditions evaluated with test_merge_queue.py's evaluator."""
 
 from __future__ import annotations
 
@@ -82,11 +84,12 @@ def jobs(summary: str = "success", npu: bool = True) -> list:
                   else [{"name": n, "conclusion": "skipped"} for n in skipped])
 
 
-def stopped(name: str, job_id: int) -> dict:
+def stopped(name: str, job_id: int, conclusion: str = "cancelled") -> dict:
     """A job the cancel of its run stopped once a runner had taken it, as
-    the API lists it: with its runner and its steps."""
-    return {"id": job_id, "name": name, "conclusion": "cancelled", "runner_name": "npu-runner",
-            "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test", "conclusion": "cancelled"}]}
+    the API lists it: with its runner and its steps. With conclusion
+    "success", one that ran to the end, listed the same way."""
+    return {"id": job_id, "name": name, "conclusion": conclusion, "runner_name": "npu-runner",
+            "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test", "conclusion": conclusion}]}
 
 
 def logged(*lines: str, end: str = "\n") -> str:
@@ -484,15 +487,18 @@ class Anchor(Case):
         """Run 150 of a docs push, cancelled while its Test Linux XRT
         portable (job 1501), Test Windows XRT (job 1502) and MSI smoke test
         (job 1503, no NPU test) ran and before a runner took its Test
-        Windows HIPEP, its chat parts done: its summary failed on them.
-        logs: job id -> its log. The head, as the report names it."""
+        Windows HIPEP, its chat parts done (passed, listed with their
+        runner and steps, as the API lists a job that ran: jobs 16xx, no
+        log here): its summary failed on them. logs: job id -> its log. The
+        head, as the report names it."""
         self.commit({"docs/notes.md": b"x\n"}, "docs")
         self.ran(150, summary="failure", conclusion="cancelled")
         ids = {"Test Linux XRT portable": 1501, "Test Windows XRT": 1502, "MSI smoke test (hosted)": 1503}
         self.api.jobs_by_run["150"] = [
             stopped(j["name"], ids[j["name"]]) if j["name"] in ids
-            else dict(j, conclusion="cancelled") if j["name"].startswith("Test Windows HIPEP") else j
-            for j in jobs("failure")]
+            else dict(j, conclusion="cancelled") if j["name"].startswith("Test Windows HIPEP")
+            else stopped(j["name"], 1600 + k, "success") if j["name"].startswith("Test ") else j
+            for k, j in enumerate(jobs("failure"))]
         self.api.logs.update(logs)
         return self.head()[:10]
 
