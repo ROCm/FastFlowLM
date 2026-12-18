@@ -65,13 +65,13 @@ inline auto channels(const auto& g, const char* name, int src, int64_t width, ui
     return t;
 }
 
-/// The blocked weights are never dense scalar rows. Types 8, 13 and 14
-/// are the split ABI codes for Q8_0, Q5_K and Q6_K, not kernel formats.
+/// The blocked weights are never dense scalar rows. Types 8, 12, 13 and 14
+/// are the split ABI codes for Q8_0, Q4_K, Q5_K and Q6_K, not kernel formats.
 template<int Type>
 inline auto packed_weight(const char* name, int64_t width, int64_t height) {
-    static_assert(Type == 8 || Type == 13 || Type == 14);
+    static_assert(Type == 8 || Type == 12 || Type == 13 || Type == 14);
     constexpr int block = Type == 8 ? 32 : 256;
-    constexpr int bytes = Type == 8 ? 34 : (Type == 13 ? 176 : 210);
+    constexpr int bytes = Type == 8 ? 34 : Type == 12 ? 144 : Type == 13 ? 176 : 210;
     auto t = weight(name, width, height);
     t.type = Type;
     t.nb[0] = bytes;
