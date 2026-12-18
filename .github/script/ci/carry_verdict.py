@@ -36,9 +36,14 @@ A run that passes the first two checks but whose summary job failed in
 its latest attempt (FAILED: a failure or a time-out) ends the search: no
 older run's verdict is carried past a failure, which may be the one run
 that tested the pull request with main's latest change. A run whose
-summary was cancelled (a newer push cancels a pull request's run),
-skipped, not finished or not listed tells nothing of what it tested and
-is passed over, as is one that passed without an NPU test.
+summary was cancelled, skipped, not finished or not listed tells nothing
+of what it tested and is passed over, as is one that passed without an NPU
+test. So is a run cancelled before any of its jobs failed: a newer push
+cancels a pull request's run (or a person does), GitHub concludes the run
+cancelled, and its summary job, which runs whatever happens, fails on the
+jobs the cancel stopped (cancelled_untested). A cancelled run in which a
+job had already failed ends the search; a failed bench job does not count,
+as summary only warns about it.
 MAX_CANDIDATES runs at most have their jobs read. No anchor: no carry.
 
 The delta: what this run tests (--merge, M_H: GitHub's merge of --head into
@@ -121,8 +126,9 @@ SHOWN = 5
 # holds for a draft. test_carry_verdict.py checks the names against it.
 NPU_TEST_JOB = re.compile(r"^(Test|Install test) (Linux|Windows) ")
 # The summary job's conclusions that fail the required check on what a run
-# tested: the search for the anchor stops at such a run. Not cancelled (a
-# newer push cancels a pull request's run), skipped or none (unfinished).
+# tested: the search for the anchor stops at such a run, unless the run was
+# cancelled before any job failed (cancelled_untested). Not cancelled,
+# skipped or none (unfinished).
 FAILED = ("failure", "timed_out")
 # Files that turn test results into the verdict, which no NPU test runs:
 # the known failures (a matching FAIL is a WARN until the entry expires)
@@ -229,6 +235,17 @@ def failed_summary(jobs: list) -> str:
     return summary["conclusion"] + (f": {', '.join(steps[:SHOWN])}" if steps else "")
 
 
+def cancelled_untested(run: dict, jobs: list) -> bool:
+    """Whether a run whose summary job failed was cancelled before any of
+    its other jobs failed: GitHub concludes the run cancelled, and summary,
+    which runs whatever happens, fails on the jobs the cancel stopped. A
+    failed bench job does not count (summary only warns about it)."""
+    return run.get("conclusion") == "cancelled" and not any(
+        isinstance(j, dict) and j.get("name") != ds.SUMMARY_JOB
+        and not str(j.get("name")).startswith(ds.BENCH_JOB_PREFIX) and j.get("conclusion") in FAILED
+        for j in jobs)
+
+
 def job_problems(jobs: list) -> list[str]:
     """Why a run's latest attempt, which did not fail, vouches for nothing:
     its summary job did not pass (cancelled, skipped, unfinished or not
@@ -267,10 +284,11 @@ def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
             read += 1
             jobs = api.jobs(str(run["id"]))
             how = failed_summary(jobs)
-            if how:
+            if how and not cancelled_untested(run, jobs):
                 return None, rejected, (f"{name} failed its summary job ({how}): no older run's verdict is carried "
                                         "past it")
-            why = job_problems(jobs)
+            why = ([f"was cancelled before any job failed (its summary job: {how})"] if how
+                   else job_problems(jobs))
         if not why:
             return Anchor(run, run["head_sha"], merge_of(run, repo, pull.number), created), rejected, ""
         rejected.append(f"{name} {'; '.join(why)}")
