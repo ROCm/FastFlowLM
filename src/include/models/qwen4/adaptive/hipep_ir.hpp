@@ -2,6 +2,7 @@
 /// \brief Lower FLM's selected rows and routed region to HIP EP metadata without opening HIP.
 #pragma once
 
+#include "models/qwen4/adaptive/iq4_rows.hpp"
 #include "models/qwen4/adaptive/routed_ir.hpp"
 #include <hipep_backend.h>
 
@@ -36,24 +37,25 @@ inline hipep_backend_tensor_desc tensor(const char* name, int64_t x, int64_t y, 
 }
 } // namespace detail
 
-/// Packed IQ4_NL is not a legal GET_ROWS table. Use the HIP EP sixteen-level
-/// F32 codebook and Iq4Rows inputs instead. The output is contiguous in the
-/// original order: 64 blocks of 32 values, 2048 values in total.
-inline auto lower_iq4_rows() {
+/// Bind a fixed-size packed table and local I32 IDs. Repeated rows change only
+/// the inputs, never the graph signature. The kernel produces one F32 row per ID.
+inline auto lower_iq4_window(const Iq4Window& window) {
     using detail::tensor;
-    std::array<hipep_backend_tensor_desc, 6> graph{};
-    graph[0] = tensor("iq4_nl_levels", 1, 16, 1);
-    graph[0].role = HIPEP_BACKEND_ROLE_WEIGHT;
-    graph[0].flags = 0;
-    graph[1] = tensor("codes", 2048, 1, 1);
+    const auto rows = static_cast<int64_t>(window.indices().size());
+    std::array<hipep_backend_tensor_desc, 3> graph{};
+    auto& table = graph[0];
+    table = tensor("iq4_nl_table", window.width(), rows, 1);
+    table.role = HIPEP_BACKEND_ROLE_WEIGHT;
+    table.flags = 0;
+    table.type = 20; // IQ4_NL
+    table.nb[0] = 18;
+    table.nb[1] = window.reads().front().bytes;
+    table.nb[2] = table.nb[3] = table.nb[1] * rows;
+    graph[1] = tensor("row_ids", rows, 1, 1);
     graph[1].type = 26; // I32
-    graph[2] = tensor("levels", 1, 2048, 1, "GET_ROWS", 0, 1);
-    graph[3] = tensor("blocks", 32, 64, 1, "RESHAPE", 2);
-    graph[3].view_src = 2;
-    graph[4] = tensor("scales", 1, 64, 1);
-    graph[5] = tensor("values", 32, 64, 1, "MUL", 3, 4);
-    graph[5].exported = 1;
-    graph[5].flags |= 2;
+    graph[2] = tensor("values", window.width(), rows, 1, "GET_ROWS", 0, 1);
+    graph[2].exported = 1;
+    graph[2].flags |= 2;
     return graph;
 }
 

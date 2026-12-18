@@ -1,39 +1,56 @@
 /// \file iq4_rows.hpp
-/// \brief Stage a bounded selection of IQ4_NL blocks for HIP EP, not a dense table.
+/// \brief Plan compact IQ4_NL row reads for the pinned Qwen4 UD-IQ2_M shards.
 #pragma once
 
 #include <array>
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
 
 namespace flm::qwen4::adaptive {
 
-/// One token embedding or sixteen gathered PLE rows in logical order. Only
-/// unpack the wire representation here; lookup and scaling belong to the split.
-struct Iq4Rows {
-    std::array<int32_t, 2048> codes;
-    std::array<float, 64> scales;
+/// Exactly one token or sixteen PLE lookups. The authenticated package owns the
+/// files. Read only unique rows into a zeroed 1152-byte window and bind it as
+/// one weight. Only indices() determines the order consumed by GET_ROWS.
+class Iq4Window {
+public:
+    struct Read {
+        uint64_t file_offset, packed_offset, bytes;
+    };
 
-    explicit Iq4Rows(std::span<const uint8_t> packed) {
-        if (packed.size() != scales.size() * 18)
-            throw std::invalid_argument("expected 64 selected IQ4_NL blocks");
-        for (size_t block = 0; block < scales.size(); ++block) {
-            const auto bytes = packed.subspan(block * 18, 18);
-            const unsigned bits = bytes[0] | (bytes[1] << 8);
-            const int exponent = (bits >> 10) & 31;
-            if (exponent == 31) throw std::invalid_argument("non-finite IQ4_NL scale");
-            // Exact little-endian binary16 widening, including signed zero
-            // and subnormals; no alignment assumptions or host ISA requirement.
-            const auto mantissa = static_cast<float>((bits & 1023) + (exponent ? 1024 : 0));
-            scales[block] = std::ldexp(bits & 0x8000 ? -mantissa : mantissa, exponent ? exponent - 25 : -24);
-            for (size_t j = 0; j < 16; ++j) {
-                codes[32 * block + j] = bytes[j + 2] & 15;
-                codes[32 * block + 16 + j] = bytes[j + 2] >> 4;
-            }
+    static Iq4Window token(int32_t id) {
+        // The last 243 rows of the 248320-row table are tokenizer padding.
+        return Iq4Window(std::array{id}, 248077, 14806671456ULL);
+    }
+    static Iq4Window ple(const std::array<int32_t, 16>& ids) {
+        return Iq4Window(ids, 160003584, 192);
+    }
+
+    int shard() const { return count_ == 1 ? 0 : 1; }
+    int64_t width() const { return count_ == 1 ? 2048 : 128; }
+    std::span<const Read> reads() const { return {reads_.data(), unique_}; }
+    std::span<const int32_t> indices() const { return {indices_.data(), count_}; }
+
+private:
+    template<size_t N>
+    Iq4Window(const std::array<int32_t, N>& ids, int32_t limit, uint64_t base) : count_(N) {
+        static_assert(N == 1 || N == 16);
+        constexpr uint64_t bytes = 1152 / N; // 18 bytes per block of 32 values
+        for (size_t i = 0; i < N; ++i) {
+            if (ids[i] < 0 || ids[i] >= limit)
+                throw std::invalid_argument("invalid Qwen4 IQ4_NL row");
+            const auto offset = base + bytes * ids[i];
+            size_t slot = 0;
+            while (slot < unique_ && reads_[slot].file_offset != offset) ++slot;
+            if (slot == unique_) reads_[unique_++] = {offset, slot * bytes, bytes};
+            indices_[i] = static_cast<int32_t>(slot);
         }
     }
+
+    size_t count_, unique_ = 0;
+    std::array<Read, 16> reads_{};
+    std::array<int32_t, 16> indices_{};
 };
 
 } // namespace flm::qwen4::adaptive

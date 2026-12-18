@@ -2,9 +2,7 @@
 /// \brief CPU checks for the Qwen4 routed region, including optional HIP EP metadata.
 #include "models/qwen4/adaptive/routed_ir.hpp"
 #include "models/qwen4/adaptive/iq4_rows.hpp"
-#ifdef FLM_TEST_HIPEP_DESCRIPTORS
-#include "models/qwen4/adaptive/hipep_ir.hpp"
-#endif
+#include "iq4_reference.hpp"
 #include "../phi4_core/test_support.hpp"
 
 #include <algorithm>
@@ -174,7 +172,55 @@ void selected_rows() {
     RequireThrows<std::invalid_argument>([&] { Iq4Rows bad(packed); });
 }
 
+void packed_windows() {
+    const auto token = Iq4Window::token(248076);
+    TEST_REQUIRE(token.shard() == 0 && token.width() == 2048);
+    TEST_REQUIRE(token.indices().size() == 1 && token.indices()[0] == 0);
+    TEST_REQUIRE(token.reads().size() == 1 && token.reads()[0].file_offset == 15092455008ULL);
+    TEST_REQUIRE(token.reads()[0].packed_offset == 0 && token.reads()[0].bytes == 1152);
+    TEST_REQUIRE(Iq4Window::token(0).reads()[0].file_offset == 14806671456ULL);
+    for (int id : {-1, 248077, 248319, 248320, std::numeric_limits<int32_t>::max()})
+        RequireThrows<std::invalid_argument>([&] { Iq4Window::token(id); });
+
+    std::array<int32_t, 16> ids{160003583, 0, 7, 0, 160003583, 7};
+    const auto ple = Iq4Window::ple(ids);
+    TEST_REQUIRE(ple.shard() == 1 && ple.width() == 128 && ple.indices().size() == 16);
+    TEST_REQUIRE(ple.reads().size() == 3 && ple.reads()[0].file_offset == 11520258168ULL);
+    TEST_REQUIRE(ple.reads()[1].file_offset == 192 && ple.reads()[2].file_offset == 696);
+    for (size_t i = 0; i < ple.indices().size(); ++i) {
+        const auto slot = static_cast<size_t>(ple.indices()[i]);
+        TEST_REQUIRE(slot < ple.reads().size());
+        const auto& read = ple.reads()[slot];
+        TEST_REQUIRE(read.file_offset == 192 + 72ULL * ids[i]);
+        TEST_REQUIRE(read.packed_offset == 72 * slot && read.bytes == 72);
+    }
+    for (int i = 0; i < 16; ++i) ids[i] = 15 - i;
+    const auto full = Iq4Window::ple(ids);
+    TEST_REQUIRE(full.reads().size() == 16 && full.reads().back().packed_offset == 1080);
+    for (int bad : {-1, 160003584, std::numeric_limits<int32_t>::max()}) {
+        ids.back() = bad;
+        RequireThrows<std::invalid_argument>([&] { Iq4Window::ple(ids); });
+    }
+}
+
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+void window_descriptors() {
+    for (const auto& window : {Iq4Window::token(42), Iq4Window::ple({})}) {
+        const auto ts = lower_iq4_window(window);
+        const auto split = describe_split(ts);
+        const auto rows = static_cast<int64_t>(window.indices().size());
+        TEST_REQUIRE(split.n_tensors == 3 && split.tensors == ts.data());
+        TEST_REQUIRE(ts[0].role == HIPEP_BACKEND_ROLE_WEIGHT && !ts[0].flags && !ts[0].in_split);
+        TEST_REQUIRE(ts[0].type == 20 && ts[0].ne[0] == window.width() && ts[0].ne[1] == rows);
+        TEST_REQUIRE(ts[0].nb[0] == 18 && ts[0].nb[1] == window.reads()[0].bytes);
+        TEST_REQUIRE(ts[0].nb[2] == 1152 && ts[0].nb[3] == 1152);
+        TEST_REQUIRE(ts[1].role == HIPEP_BACKEND_ROLE_INPUT && ts[1].type == 26 && ts[1].ne[0] == rows);
+        TEST_REQUIRE(std::string_view(ts[2].op) == "GET_ROWS" && ts[2].src[0] == 0 && ts[2].src[1] == 1);
+        TEST_REQUIRE(ts[2].type == 0 && ts[2].ne[0] == window.width() && ts[2].ne[1] == rows);
+        TEST_REQUIRE(ts[2].exported && ts[2].flags == 18 && ts[2].nb[3] == 8192);
+    }
+}
+
 void row_descriptors() {
     const auto ts = lower_iq4_rows();
     const auto split = describe_split(ts);
@@ -249,7 +295,9 @@ int main() {
     RunTest(swapped_ranges, "do not swap or shift same-codec gate/up matrix ranges");
     RunTest(bad_routes, "reject incomplete, inconsistent or aliased routes");
     RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
+    RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+    RunTest(window_descriptors, "HIP EP C ABI: fixed token and PLE packed GET_ROWS");
     RunTest(descriptors, "HIP EP C ABI: projections, SwiGLU and ordered weighted reduction");
     RunTest(row_descriptors, "HIP EP C ABI: codebook gather and per-block scale");
 #endif
