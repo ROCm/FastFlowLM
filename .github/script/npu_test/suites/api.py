@@ -50,7 +50,7 @@ AUTO_MODEL_EMPTY_CASES = ("q2_enabled_discovery_and_isolation", "validation_orde
 AUTO_MODEL_EXCLUDED = frozenset({
     "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
-    "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
 })
 AUTO_MODEL_CASE_PREFIX = "auto_model."
