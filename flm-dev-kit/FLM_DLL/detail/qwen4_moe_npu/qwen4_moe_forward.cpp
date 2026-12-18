@@ -1799,7 +1799,9 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         int td = 0;
         while (td < T && sel[td].empty()) td++;
         // the dense tokens on the device when it has the attention
-        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, s.kc[a].data(), s.vc[a].data(), P0, td, o);
+        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, kc_dense, vc_dense, P0, td, o);
+        // on the plane4 path kc_dense/vc_dense are the per-layer staging rows [0, P0 + td) unpacked above;
+        // an unsuccessful device call falls through to attn_dense on those same rows (no second unpack)
         const int nb = dev ? 0 : (td + AB_Q - 1) / AB_Q;
         const int64_t blocks = (int64_t)nb * NKV;
         static std::vector<std::unique_ptr<attn_scratch>> scratch(pool().threads());

@@ -174,8 +174,8 @@ TEST_JOBS = {
 # The other parts of a product test job split into parts (build-and-test.yml
 # runs each one's chat part, run.py --part, as a job of its own): they test
 # the same package, so the staged files count as tested only when they pass
-# too. A run
-# from before the split has no such job; its absence does not count.
+# too. A run from before the split has no such job; its absence does not
+# count.
 # devkit_check.py checks that the workflow names these jobs too.
 TEST_JOB_PARTS = {
     ("linux", "xrt"): ("Test Linux XRT portable (chat)",),

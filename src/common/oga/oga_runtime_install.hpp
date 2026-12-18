@@ -47,8 +47,9 @@ struct HipEpInstallHooks {
 
 /// \brief the hip-ep version of the fixed release, as a model's min_version is compared with it
 /// \note On Windows that is the file version of the release's EP library, which is what the
-///       load compares (InspectPackage), not the release's name: v0.5.5 ships a hipgpu.dll
-///       that states 0.5.4. A Linux package states none, so there it is the release's name.
+///       load compares (InspectPackage), not the release's name. The two are the same for
+///       v0.5.6; they were not for v0.5.5, whose hipgpu.dll states 0.5.4. A Linux package
+///       states none, so there it is the release's name.
 std::string BuiltInHipEpVersion();
 
 /// \brief find a usable hip-ep package, or auto-install the fixed per-user runtime

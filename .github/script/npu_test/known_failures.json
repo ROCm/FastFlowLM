@@ -68,5 +68,19 @@
     "issue": "https://github.com/ROCm/FastFlowLM/issues/1400",
     "expires": "2027-01-15",
     "why": "step3.5-flash leaks a raw <function= marker into reasoning_content on the nested bounded-pattern call, intermittently on main"
+  },
+  {
+    "suite": "api",
+    "case": "test_reasoning.think_on_nonstream",
+    "models": [
+      "minicpm-v-4.7-moe:35b-a3b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "tawei-amd",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1560",
+    "expires": "2027-01-15",
+    "why": "minicpm-v-4.7-moe answers the yes/no prompt with Yes and EOS inside the template's open <think>, so content is empty"
   }
 ]
