@@ -294,10 +294,26 @@ class JudgeStep(unittest.TestCase):
         cls.judge = mq.step(cls.changes, "Judge the build from main's copy")
         cls.reuse = mq.step(cls.changes, "Find main's packages")
 
+    def test_no_step_archives_a_commit_of_main(self):
+        # git archive of a commit reads the commit's whole tree and so, in the
+        # changes job's blob:none sparse clone, fetches every prebuilt binary
+        # the checkout left out (about 1 GB, 50-60 s on every run); main's
+        # script tree (origin/main:.github/script/ci) fetches the scripts
+        # alone. Both the judge step and the carry-verdict job take main's
+        # code this way.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        archives = [line.strip() for line in text.splitlines()
+                    if "git archive" in line and not line.lstrip().startswith("#")]
+        self.assertEqual(len(archives), 2, archives)
+        for line in archives:
+            with self.subTest(line=line):
+                self.assertRegex(line, r"git archive --prefix=\.github/script/ci/ origin/main:\.github/script/ci ")
+
     def test_main_judges(self):
         self.assertIn("        id: judge\n", self.judge)
         self.assertEqual(mq.value(self.judge, "continue-on-error", 8), "true")
-        self.assertIn('git archive origin/main .github/script/ci | tar -x -C "${judge}"', self.judge)
+        self.assertIn('git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"',
+                      self.judge)
         self.assertIn('python3 -I "${ci}/changes.py"', self.judge)
         self.assertIn('--repo "${GITHUB_WORKSPACE}" --build-judge', self.judge)
         self.assertIn("OWN_BUILD: ${{ steps.detect.outputs.build }}", self.judge)

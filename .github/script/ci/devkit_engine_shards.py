@@ -45,8 +45,8 @@ sharded.
 
 --max-shards: the repository variable CI_ENGINE_SHARDS when set, else
 ENGINE_SHARDS (a tuning knob, here so that a change to it runs the dev-kit
-builds on its own pull request: the smoke build alone, every engine in
-shards beside engine source, changes.py ENGINE_BUILD_CI). 1 builds every
+builds on its own pull request: every engine in shards, alone or beside
+engine source, changes.py ENGINE_BUILD_CI). 1 builds every
 runtime in one job, as before the shards, the smoke build's too.
 
 assemble: checks that <dir>/devkit-engine-shard-<key>-<n>/ (as
@@ -92,12 +92,10 @@ BUILD_FILE = {"lin": "Makefile", "win": "CMakeLists.txt"}
 # to 3 min) stays one job; every engine (14-24 min of engines) gets 4 to 6.
 PER_SHARD_SECONDS = 240
 # The most shards each engine build (lin-xrt, lin-hrx, win-xrt, win-hrx) is
-# split into: a tuning knob. A change to it alone gets the smoke build on its
-# pull request (this file is DEVKIT_CI, and ENGINE_BUILD_CI builds every
-# engine only beside engine source), which splits and assembles the HRX
-# builds, of two engines each; the split of every engine into this many
-# shards is tested here (test_devkit_engine_shards.py) and run by the
-# nightly, which builds every engine in shards.
+# split into: a tuning knob. A change to it builds every engine in this
+# many shards on its own pull request (this file is ENGINE_BUILD_CI, which
+# builds every engine, alone or beside engine source); the split is also
+# tested here (test_devkit_engine_shards.py) and run by the nightly.
 ENGINE_SHARDS = 6
 # The repository variable CI_ENGINE_SHARDS overrides ENGINE_SHARDS without a
 # pull request (rollback value 1): a D7 switch, whose dates are in

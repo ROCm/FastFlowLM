@@ -203,7 +203,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              devkit_overlay.units_to_overlay picks them) and the changed
              engines and every engine that uses them (engines.json "uses";
              an engine serving no family is built, not staged). "smoke"
-             when the dev-kit CI alone selected the dll area (devkit_smoke):
+             when the dev-kit CI alone, bar the engine build CI, selected the
+             dll area (devkit_smoke):
              devkit_engine_shards.py builds the engines
              devkit_engine_seconds.json measures fastest, on each OS the
              XRT build as one job of one engine and the HRX build as two
@@ -221,8 +222,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              that build into no engine library; an engine serving no
              family on its own), so a partial build always comes with
              staging, and every engine it does not build ships from
-             src/lib; also when the engine build CI changed beside dev-kit
-             engine source (ENGINE_BUILD_CI: devkit-engines.yml, the
+             src/lib; also when the engine build CI changed, alone or beside
+             dev-kit engine source (ENGINE_BUILD_CI: devkit-engines.yml, the
              devkit-build-lib-* actions, devkit_symbol_clash.py, the shard
              planner devkit_engine_shards.py and its timings, the Windows
              dependencies: setup_windows_deps.ps1, windows-deps/). Empty
@@ -557,10 +558,10 @@ DEVKIT_CI = re.compile(
     r"|actions/devkit(?!-bench)[^/]*/|script/ci/(?!(changes|reuse_main)\.py$))")
 
 # The part of DEVKIT_CI that builds and checks the engines themselves: with
-# it changed beside dev-kit engine source, a pull request builds every engine
-# (devkit_engines), not only the ones it stages; alone, it gets the smoke
-# build as the rest of DEVKIT_CI does, which on each OS runs a single job
-# and a build split into shards and assembled. The Windows dependencies
+# it changed, alone or beside dev-kit engine source, a pull request builds
+# every engine (devkit_engines), not only the ones it stages or the smoke
+# build the rest of DEVKIT_CI gets: its flags reach every engine and its
+# shards and their assembly only show with many engines. The Windows dependencies
 # every Windows engine compiles and links against (setup_windows_deps.ps1
 # and windows-deps/, which devkit-build-lib-win lays out) count too, and so
 # does the shard planner (devkit_engine_shards.py and its

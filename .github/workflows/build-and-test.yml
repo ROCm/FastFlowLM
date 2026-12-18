@@ -79,8 +79,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # anything is staged); a pull request whose dev-kit builds stage nothing
 # (a dev-kit CI change, the engines' tests, a change after its swap
 # commit) builds them as devkit-engines-check and devkit-xclbins-check,
-# which only summary waits for. A change to the CI the dev-kit jobs run,
-# with no dev-kit source beside it, gets a smoke build there: the fastest
+# which only summary waits for. A change to the CI the dev-kit jobs run
+# but the engine build CI, with no dev-kit source beside it, gets a smoke
+# build there: the fastest
 # engines (changes.py devkit_engines "smoke"), on each OS the XRT build as
 # one job and the HRX build as two shards and their assembly, the two
 # shapes a pull request's own engine build takes, and the canary kernels.
@@ -662,9 +663,12 @@ jobs:
 
       # Whether a pull request builds its own packages or may test main's
       # (changes build, which "Find main's packages" acts on) is judged by
-      # main's copy of the deciding code, never the pull request's: git
-      # archive origin/main .github/script/ci, run with python3 -I, as
-      # "Carried verdict (shadow)" runs its script. A pull request that
+      # main's copy of the deciding code, never the pull request's: main's
+      # .github/script/ci tree (git archive origin/main:.github/script/ci,
+      # which fetches main's scripts alone; a commit's archive would read
+      # its whole tree and fetch every prebuilt binary the blob:none clone
+      # left out), run with python3 -I, as the carry-verdict job runs its
+      # script. A pull request that
       # changes changes.py, reuse_main.py, detect-changes or this file's
       # jobs cannot judge its own reuse with that change, so main's
       # changes.py --build-judge counts none of the deciding code as a build
@@ -691,7 +695,7 @@ jobs:
           judge="${RUNNER_TEMP}/build-judge"
           ci="${judge}/.github/script/ci"
           mkdir -p "${judge}"
-          if ! git archive origin/main .github/script/ci | tar -x -C "${judge}"; then
+          if ! git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"; then
             echo "build judge: main's .github/script/ci cannot be read: this run builds its own packages"
             echo "build=true" >> "$GITHUB_OUTPUT"
             exit 0

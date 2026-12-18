@@ -52,7 +52,8 @@ name: Dev-kit engines
 # and the users of the changed ones (changes.py devkit_engines; the shared
 # priority units always build): devkit-libs-* then hold only those, and
 # the Linux singleton check reads the other engines from src/lib. "smoke",
-# for a change to the dev-kit CI alone, builds the engines
+# for a change to the dev-kit CI alone, bar the engine build CI (which
+# builds every engine), builds the engines
 # devkit_engine_seconds.json measures fastest (devkit_engine_shards.py
 # smoke_engines): on each OS the XRT build as one job of one engine, and the
 # HRX build as two shards of one engine each and their assemble job, so a
