@@ -28,7 +28,16 @@ inputs:
   units:
     description: >
       JSON list of builds, one shard of devkit-xclbin-plan's plan:
-      [{"unit", "model_type" (null or absent: none), "artifact_name"}, ...].
+      [{"unit", "model_type" (null or absent: none), "artifact_name",
+      "ported" (absent: true)}, ...]. A build with "ported": false is not
+      yet ported to upstream mlir-aie (FLM_Xclbin/upstream_ported.json): it is
+      built and reported, but its failure does not fail the job and its
+      kernels are never uploaded. Every build's addresses (ported or not,
+      passed or failed, wherever aiecc got far enough to place buffers) go
+      to devkit-xclbins-addresses-shard-<shard>: one folder per artifact
+      name with buffer_addresses.json, rtp_addresses.txt and status.json
+      (.github/script/ci/devkit_xclbin_report.py status: built or not, a
+      stack overflow, the first error, verify_rtp.py's verdict), no kernels.
     required: true
   shard:
     description: The shard's index, for the artifact name.
@@ -117,13 +126,16 @@ runs:
         set -euo pipefail
         src="flm-dev-kit/FLM_Xclbin"
         out="${RUNNER_TEMP}/devkit-xclbins-shard"
-        rm -rf "${out}"
-        mkdir -p "${out}"
+        # Addresses of every build, kernels of none: a separate artifact the
+        # assembly never downloads (its pattern is devkit-xclbins-shard-*).
+        addr="${RUNNER_TEMP}/devkit-xclbins-addresses"
+        rm -rf "${out}" "${addr}"
+        mkdir -p "${out}" "${addr}"
         [[ -d "${src}" ]] || { echo "::error::${src} not found: check out the repository first."; exit 1; }
         [[ "${SHARD}" =~ ^[0-9]+$ && "${LIMIT}" =~ ^[0-9]+$ ]] || { echo "::error::shard and timeout-minutes must be numbers"; exit 1; }
         docker image inspect "${IMAGE}" > /dev/null || { echo "::error::${IMAGE} is not on the runner: pull or load it first."; exit 1; }
 
-        # unit|model_type|artifact_name per line, each checked: they become
+        # unit|model_type|artifact_name|ported (1/0) per line, each checked: they become
         # paths and make arguments. Not tab-separated: read would merge the
         # two tabs around an empty model_type.
         python3 -c '
@@ -134,7 +146,8 @@ runs:
             if not ok.match(unit) or ".." in unit.split("/") or (mt and not ok.match(mt)) \
                     or "/" in mt or not ok.match(name) or "/" in name:
                 sys.exit(f"bad build entry: {b}")
-            print(f"{unit}|{mt}|{name}")
+            ported = "1" if b.get("ported", True) else "0"
+            print(f"{unit}|{mt}|{name}|{ported}")
         ' > "${RUNNER_TEMP}/xclbin-builds.txt"
         mapfile -t builds < "${RUNNER_TEMP}/xclbin-builds.txt"
         echo "${#builds[@]} builds in shard ${SHARD}, ${LIMIT} min each at most, $(nproc) cores"
@@ -143,11 +156,35 @@ runs:
         # addresses carry their own provenance out of the artifact.
         cp "${RUNNER_TEMP}/devkit-toolchain.txt" "${out}/toolchain.txt" 2>/dev/null || true
 
+        # Where one build put its buffers, into ${addr}/<artifact>/; prints
+        # the summary cell. Runs after every build, whatever the result: a
+        # failed or unported build that got through placement still tells
+        # where its RTPs landed.
+        grab_addresses() {
+          local unit="$1" mt="$2" name="$3"
+          local dir="${addr}/${name}"
+          mkdir -p "${dir}"
+          if python3 -I flm-dev-kit/FLM_Xclbin/tools/rtp/dump_buffer_addresses.py \
+               --build-dir "${src}/${unit}/build" --unit "${unit}" --model-type "${mt}" \
+               --out "${dir}/buffer_addresses.json" > /dev/null 2>&1; then
+            jq -r '"\(.buffer_count) buffers, \(.design_count) design(s)"' "${dir}/buffer_addresses.json"
+          else
+            rm -f "${dir}/buffer_addresses.json"
+            echo "—"
+          fi
+          find "${src}/${unit}/build" -mindepth 2 -maxdepth 3 -type f -path '*/xclbins/rtp_addresses.txt' \
+            -exec cp {} "${dir}/" \; 2>/dev/null || true
+          rmdir "${dir}" 2>/dev/null || true
+        }
+
         failed=()
         rows=()
         no_dump=()
+        # Not ported yet (report only): how each went, never a failure.
+        unported_fail=()
+        builds_now=()
         for entry in "${builds[@]}"; do
-          IFS='|' read -r unit mt name <<< "${entry}"
+          IFS='|' read -r unit mt name ported <<< "${entry}"
           label="${unit}${mt:+ ${mt}}"
           [[ -f "${src}/${unit}/Makefile" ]] || { echo "::error::${label}: ${src}/${unit} has no Makefile"; failed+=("${name}"); rows+=("| \`${label}\` | no Makefile | | |"); continue; }
           echo "::group::make bitstream in ${label}"
@@ -160,15 +197,41 @@ runs:
           # registry's guess at a bare local tag.
           docker run --rm --pull=never -u "$(id -u):$(id -g)" -e HOME=/tmp -e MT="${mt}" -e LIMIT="${LIMIT}" \
             -v "${PWD}/flm-dev-kit:/src/flm-dev-kit" -w "/src/${src}/${unit}" "${IMAGE}" \
-            bash -c 'rm -rf build && timeout -k 30 "${LIMIT}m" make -j"$(nproc)" bitstream ${MT:+MODEL_TYPE="$MT"}' || rc=$?
+            bash -c 'rm -rf build && timeout -k 30 "${LIMIT}m" make -j"$(nproc)" bitstream ${MT:+MODEL_TYPE="$MT"}' \
+            2>&1 | tee "${RUNNER_TEMP}/xclbin-build.log" || rc=$?
           secs=$((SECONDS - start))
           echo "::endgroup::"
+          grabbed="$(grab_addresses "${unit}" "${mt}" "${name}")"
+          # What this build still needs (reporting only, never a failure).
+          group="$(python3 -I .github/script/ci/devkit_xclbin_report.py status --unit "${unit}" \
+            --model-type "${mt}" --artifact "${name}" --ported "${ported}" --rc "${rc}" \
+            --log "${RUNNER_TEMP}/xclbin-build.log" --build-dir "${src}/${unit}/build" \
+            --out "${addr}/${name}/status.json")" || group="unknown"
+          echo "${label}: ${group}"
+          if [[ "${ported}" == "0" ]]; then
+            # Report only. Nothing uploaded: the assembly would take it as built.
+            n=0
+            (( rc == 0 )) && n=$(find "${src}/${unit}/build" -mindepth 2 -maxdepth 3 -type f -path '*/xclbins/*.xclbin' | wc -l)
+            if (( n > 0 )); then
+              echo "::warning::${label}: not in upstream_ported.json, but it now builds. Check its RTPs (verify_rtp.py) and add ${name} to the list."
+              builds_now+=("${label}")
+              rows+=("| \`${label}\` | not ported: **builds now** | ${secs} s | ${grabbed} |")
+            else
+              why="fails (exit ${rc})"
+              (( rc == 124 || rc == 137 )) && why="timed out after ${LIMIT} min"
+              (( rc == 0 )) && why="made no .xclbin"
+              echo "::notice::${label}: not ported yet, make bitstream ${why} (report only)"
+              unported_fail+=("${label}")
+              rows+=("| \`${label}\` | not ported: ${why} | ${secs} s | ${grabbed} |")
+            fi
+            continue
+          fi
           if (( rc != 0 )); then
             why="failed (exit ${rc})"
             (( rc == 124 || rc == 137 )) && why="timed out after ${LIMIT} min"
             echo "::error::${label}: make bitstream ${why}"
             failed+=("${name}")
-            rows+=("| \`${label}\` | ${why} | ${secs} s | — |")
+            rows+=("| \`${label}\` | ${why} | ${secs} s | ${grabbed} |")
             continue
           fi
           # build/xclbins/ or build/<MODEL_TYPE>/xclbins/, the units'
@@ -190,7 +253,7 @@ runs:
             # Not uploaded: the assembly would take it as built.
             rm -rf "${dest}"
             failed+=("${name}")
-            rows+=("| \`${label}\` | no usable xclbin | ${secs} s | — |")
+            rows+=("| \`${label}\` | no usable xclbin | ${secs} s | ${grabbed} |")
             continue
           fi
 
@@ -205,11 +268,9 @@ runs:
           # ships its .xclbin files. But it is never silent, because a check
           # that reports success while reading nothing is the exact bug this
           # record exists to kill.
-          addresses="—"
-          if python3 -I flm-dev-kit/FLM_Xclbin/tools/rtp/dump_buffer_addresses.py \
-               --build-dir "${src}/${unit}/build" --unit "${unit}" --model-type "${mt}" \
-               --out "${dest}/buffer_addresses.json"; then
-            addresses="$(jq -r '"\(.buffer_count) buffers, \(.design_count) design(s)"' "${dest}/buffer_addresses.json")"
+          addresses="${grabbed}"
+          if [[ -f "${addr}/${name}/buffer_addresses.json" ]]; then
+            cp "${addr}/${name}/buffer_addresses.json" "${dest}/"
           else
             echo "::warning::${label}: no buffer_addresses.json. This build shipped its kernels, but nobody can tell where it put its buffers."
             no_dump+=("${label}")
@@ -236,12 +297,23 @@ runs:
             echo
             printf -- '- `%s`\n' "${no_dump[@]}"
           fi
+          if (( ${#unported_fail[@]} + ${#builds_now[@]} > 0 )); then
+            echo
+            echo "Not ported to upstream mlir-aie yet (report only, never a failure):"
+            echo "${#unported_fail[@]} still fail, ${#builds_now[@]} build now."
+            if (( ${#builds_now[@]} > 0 )); then
+              echo "Check these and add them to \`flm-dev-kit/FLM_Xclbin/upstream_ported.json\`:"
+              echo
+              printf -- '- `%s`\n' "${builds_now[@]}"
+            fi
+          fi
         } >> "${GITHUB_STEP_SUMMARY}"
         if (( ${#no_dump[@]} > 0 )); then
           echo "::warning::${#no_dump[@]} build(s) in shard ${SHARD} have no buffer address dump: ${no_dump[*]}"
         fi
         echo "failed=${failed[*]}" >> "${GITHUB_OUTPUT}"
         echo "dir=${out}" >> "${GITHUB_OUTPUT}"
+        echo "addr=${addr}" >> "${GITHUB_OUTPUT}"
 
     # Whatever built, including when some builds failed.
     - name: Upload kernels
@@ -253,6 +325,17 @@ runs:
         retention-days: ${{ inputs.retention-days }}
         if-no-files-found: warn
         # A re-run of a failed shard replaces what its first attempt uploaded.
+        overwrite: true
+
+    # Every build's buffer and RTP addresses, ported or not, failed or not.
+    - name: Upload addresses
+      if: ${{ !cancelled() && steps.build.outputs.addr != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: devkit-xclbins-addresses-shard-${{ inputs.shard }}
+        path: ${{ steps.build.outputs.addr }}/
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
         overwrite: true
 
     - name: Fail on failed builds

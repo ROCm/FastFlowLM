@@ -12,17 +12,21 @@ count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
 
   {"mode": <mode actually used>,
    "units": [{"unit", "model_type" (null when the unit does not fan out),
-              "artifact_name" (xclbins-<unit, / as _>[_<MODEL_TYPE>])}, ...],
+              "artifact_name" (xclbins-<unit, / as _>[_<MODEL_TYPE>]),
+              "ported" (false: report only, see below)}, ...],
    "shards": [[<unit entry>, ...], ...],
    "touched_models": [<kernel_assignment.json models using a built artifact>],
    "bench_models": [<the models worth benching: see below>],
-   "skipped": [<unit entries left out: not ported to upstream mlir-aie>]}
+   "unported": <how many planned builds are report only>}
 
 Ported builds: flm-dev-kit/FLM_Xclbin/upstream_ported.json lists the
-artifacts known to build with upstream mlir-aie. In every mode, a planned
-build it does not list is moved to "skipped" (not built, so not a failure).
-Without the file nothing is skipped. Porting a unit means adding its
-artifacts to that file.
+artifacts known to build with upstream mlir-aie. Every planned build is
+still built; one the file does not list gets "ported": false, and the build
+action reports how it went without failing the run or uploading its kernels.
+So CI keeps telling which units still need porting, and which now build.
+touched_models and bench_models count ported builds only (the others ship
+nothing). Without the file every build is ported. Porting a unit means
+adding its artifacts to that file.
 
 bench_models: in mode changed, the models
 using a build selected because its source (or its build_units.json entry)
@@ -392,36 +396,40 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
                      base_lock, head_lock, base_ported, ported)
     else:
         plan.add_all(only_used=(mode == "assigned"))
-    builds, skipped = split_ported(plan, ported)
-    touched = touched_models(assignment, builds)
+    builds = mark_ported(plan, ported)
+    shipped = [b for b in builds if b["ported"]]
+    touched = touched_models(assignment, shipped)
     if mode == "changed":
         bench = sorted(m for m, e in assignment.items()
                        if m in plan.assign_models
-                       or plan.source & built_names(builds) & set((e.get("kernels") or {}).values()))
+                       or plan.source & built_names(shipped) & set((e.get("kernels") or {}).values()))
     else:
         bench = touched
     return {"mode": mode, "units": builds, "shards": shard(builds, max_shards, per_shard),
-            "touched_models": touched, "bench_models": bench, "skipped": skipped, "reasons": plan.reasons}
+            "touched_models": touched, "bench_models": bench, "unported": len(builds) - len(shipped),
+            "reasons": plan.reasons}
 
 
 def built_names(builds: list[dict]) -> set[str]:
     return {b["artifact_name"] for b in builds}
 
 
-def split_ported(plan: Plan, ported: Optional[set]) -> tuple[list[dict], list[dict]]:
-    """(builds to make, builds skipped as not ported); no list skips nothing."""
+def mark_ported(plan: Plan, ported: Optional[set]) -> list[dict]:
+    """Every planned build, each with "ported"; no list marks them all ported."""
     builds = plan.builds()
+    for b in builds:
+        b["ported"] = ported is None or b["artifact_name"] in ported
     if ported is None:
-        return builds, []
-    skipped = [b for b in builds if b["artifact_name"] not in ported]
-    if skipped:
-        plan.reasons.append(f"{len(skipped)} builds not ported to upstream mlir-aie: skipped ({PORTED})")
+        return builds
+    unported = sum(not b["ported"] for b in builds)
+    if unported:
+        plan.reasons.append(f"{unported} builds not ported to upstream mlir-aie: report only ({PORTED})")
     known = {b["artifact_name"] for u, mts in plan.units.items() for b in builds_of(u, mts)}
     unknown = sorted(ported - known)
     if unknown:
         plan.reasons.append(f"warning: {PORTED} names {len(unknown)} artifacts no build unit produces: "
                             f"{', '.join(unknown)}")
-    return [b for b in builds if b["artifact_name"] in ported], skipped
+    return builds
 
 
 def read(repo: Path, path: str) -> Optional[str]:
@@ -499,7 +507,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"devkit_xclbin_plan: {reason}", file=sys.stderr)
     print(f"devkit_xclbin_plan: mode {result['mode']}: {len(result['units'])} builds in "
           f"{len(result['shards'])} shards, {len(result['touched_models'])} models served, "
-          f"{len(result['bench_models'])} to bench, {len(result['skipped'])} skipped (not ported)",
+          f"{len(result['bench_models'])} to bench, {result['unported']} report only (not ported)",
           file=sys.stderr)
     text = json.dumps(result, separators=(",", ":"))
     print(text)

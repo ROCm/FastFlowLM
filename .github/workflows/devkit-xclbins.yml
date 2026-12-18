@@ -37,7 +37,14 @@ name: Dev-kit xclbins
 #             zstd)
 #   build     one job per shard: .github/actions/devkit-build-xclbins makes
 #             each build in the image and uploads devkit-xclbins-shard-<i>.
-#             A failed build fails its shard, after the others in it
+#             A failed build fails its shard, after the others in it; a
+#             build not in FLM_Xclbin/upstream_ported.json is report only
+#             (built, never a failure, never uploaded). Every build's
+#             addresses and status go to devkit-xclbins-addresses-shard-<i>
+#   report    every build sorted by what it still needs (RTPs fine, RTPs
+#             moved, RTPs unchecked, stack overflow, other errors):
+#             devkit_xclbin_report.py, job summary and devkit-xclbins-report;
+#             never fails
 #   assemble  .github/actions/devkit-assemble-xclbins: the shards' kernels as
 #             <model folder>/<slot>.xclbin per kernel_assignment.json,
 #             uploaded as devkit-xclbins; its touched-models are the models
@@ -311,6 +318,41 @@ jobs:
           shard: ${{ matrix.shard }}
           # The longest measured build takes about a minute.
           timeout-minutes: '20'
+
+  # Every build sorted by what it still needs: RTPs fine, RTPs moved (pin),
+  # RTPs unchecked, stack overflow (rework the kernel), other errors. Reads
+  # the status.json each build wrote (devkit_xclbin_report.py). Reporting only.
+  report:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.empty == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download addresses
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: devkit-xclbins-addresses-shard-*
+          path: ${{ runner.temp }}/devkit-xclbins-addresses
+
+      - name: Sort the builds
+        run: |
+          set -euo pipefail
+          python3 .github/script/ci/devkit_xclbin_report.py summary "${RUNNER_TEMP}/devkit-xclbins-addresses" \
+            --json "${RUNNER_TEMP}/devkit-xclbins-report.json" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-xclbins-report
+          path: ${{ runner.temp }}/devkit-xclbins-report.json
+          if-no-files-found: warn
 
   assemble:
     needs: [plan, build]

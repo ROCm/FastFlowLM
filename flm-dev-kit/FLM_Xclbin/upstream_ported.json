@@ -1,5 +1,5 @@
 {
-  "_doc": "Builds (artifact names, as in build_units.json) known to build with upstream mlir-aie and the Peano toolchain.lock pins as the default. The devkit-xclbins CI builds only these; every other build is listed as skipped, not failed. Add a unit's artifacts here when you port it (see UPSTREAM_PORT.md). First filled from Dev-kit xclbins run 50402905688 (commit 11adfbd3b, the assigned builds only): every build that passed there. Since then: the two Sweep_Next_Edit builds (ported in f9e8b9cf3).",
+  "_doc": "Builds (artifact names, as in build_units.json) known to build with upstream mlir-aie and the Peano toolchain.lock pins as the default. The devkit-xclbins CI requires these to build; it builds every other build too, as report only (a failure does not fail the run, nothing is uploaded) and says which of them now build. Add a unit's artifacts here when you port it (see UPSTREAM_PORT.md). First filled from Dev-kit xclbins run 50402905688 (commit 11adfbd3b, the assigned builds only): every build that passed there. Since then: the two Sweep_Next_Edit builds (ported in f9e8b9cf3).",
   "artifacts": [
     "xclbins-Dequant_Q4_0_w128x512",
     "xclbins-Dequant_Q4_1_w128x512",

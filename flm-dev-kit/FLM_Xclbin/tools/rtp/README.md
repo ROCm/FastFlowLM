@@ -56,7 +56,7 @@ not close when you go back to the fork:
 | File | What it does |
 |---|---|
 | `verify_rtp.py` | the check. Reads `input_with_addresses.mlir` from a build and compares every load-bearing RTP with what the engine writes |
-| `dump_buffer_addresses.py` | writes `buffer_addresses.json` for one finished build: every buffer, its core tile and the address the compiler gave it. CI runs it for every build it makes |
+| `dump_buffer_addresses.py` | writes `buffer_addresses.json` for one finished build: every buffer, its core tile and the address the compiler gave it. CI runs it for every build it makes, ported or not and passed or failed (when aiecc got as far as placing buffers), and uploads the results with each build's `rtp_addresses.txt` as `devkit-xclbins-addresses-shard-<n>` |
 | `rtp_lib.py` | the shared library behind the others. Not run directly |
 | `engine_rtp_map.json` | the snapshot: which engine hard-codes which address for which buffer |
 | `pins.override.json` | hand-confirmed records, each with a `why` naming the engine line somebody actually read |

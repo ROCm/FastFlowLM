@@ -49,9 +49,10 @@ class Modes(unittest.TestCase):
     def test_all_builds_every_model_type(self):
         r = plan("all")
         self.assertEqual(len(r["units"]), 1 + 2 + 3 + 1 + 1)
-        self.assertIn({"unit": "MM/host", "model_type": "VISION", "artifact_name": "xclbins-MM_host_VISION"},
+        self.assertIn({"unit": "MM/host", "model_type": "VISION", "artifact_name": "xclbins-MM_host_VISION",
+                       "ported": True}, r["units"])
+        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant", "ported": True},
                       r["units"])
-        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant"}, r["units"])
         self.assertEqual(r["touched_models"], ["m:1b", "m:3b"])
 
     def test_assigned_builds_only_assigned_artifacts(self):
@@ -264,30 +265,35 @@ class Canary(unittest.TestCase):
 
 
 class Ported(unittest.TestCase):
-    """upstream_ported.json: builds it does not list are skipped, not built."""
+    """upstream_ported.json: builds it does not list are still built, as report only."""
     PORTED = {"xclbins-Dequant", "xclbins-Fam_decoding_A", "xclbins-MM_host_GENERIC"}
 
-    def test_no_list_skips_nothing(self):
+    def ported(self, result):
+        return [(b["unit"], b["model_type"]) for b in result["units"] if b["ported"]]
+
+    def test_no_list_marks_everything_ported(self):
         r = plan("all")
-        self.assertEqual(r["skipped"], [])
-        self.assertEqual(len(r["units"]), 8)
+        self.assertEqual(r["unported"], 0)
+        self.assertTrue(all(b["ported"] for b in r["units"]))
 
-    def test_all_builds_only_ported(self):
+    def test_all_still_builds_everything(self):
         r = plan("all", ported=self.PORTED)
-        self.assertEqual(builds(r), [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
-        self.assertEqual(len(r["skipped"]), 5)
-        self.assertIn({"unit": "Fam/prefill", "model_type": None, "artifact_name": "xclbins-Fam_prefill"},
-                      r["skipped"])
-        # m:3b uses only skipped builds: nothing of it was built.
+        self.assertEqual(len(r["units"]), 8)
+        self.assertEqual(sum(len(s) for s in r["shards"]), 8)
+        self.assertEqual(r["unported"], 5)
+        self.assertEqual(self.ported(r), [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
+        self.assertIn({"unit": "Fam/prefill", "model_type": None, "artifact_name": "xclbins-Fam_prefill",
+                       "ported": False}, r["units"])
+        # m:3b uses only unported builds: they ship nothing, so it is not served.
         self.assertEqual(r["touched_models"], ["m:1b"])
-        self.assertEqual(sum(len(s) for s in r["shards"]), 3)
 
-    def test_assigned_and_changed_skip_too(self):
-        self.assertEqual(builds(plan("assigned", ported=self.PORTED)),
-                         [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
+    def test_assigned_and_changed_mark_too(self):
+        r = plan("assigned", ported=self.PORTED)
+        self.assertEqual(len(r["units"]), 5)
+        self.assertEqual(r["unported"], 2)
         r = plan("changed", [f"{X}/Fam/prefill/kernel.cc", f"{X}/Dequant/k.cc"], ported=self.PORTED)
-        self.assertEqual(builds(r), [("Dequant", None)])
-        self.assertEqual([b["artifact_name"] for b in r["skipped"]], ["xclbins-Fam_prefill"])
+        self.assertEqual(builds(r), [("Dequant", None), ("Fam/prefill", None)])
+        self.assertEqual(self.ported(r), [("Dequant", None)])
         self.assertEqual(r["bench_models"], ["m:1b"])
 
     def test_newly_ported_builds_are_built(self):

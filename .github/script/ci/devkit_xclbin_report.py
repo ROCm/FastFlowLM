@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""Sorts a Dev-kit xclbins run's builds by what each one still needs.
+
+    devkit_xclbin_report.py status --unit U [--model-type MT] --artifact A
+        --ported 1|0 --rc N --log <build log> --build-dir <unit>/build --out <status.json>
+    devkit_xclbin_report.py summary <dir> [--json <report.json>]
+
+status (once per build, in the build action): reads the build's log and runs
+flm-dev-kit/FLM_Xclbin/tools/rtp/verify_rtp.py on its build directory, and
+writes one status.json:
+
+  {"artifact", "unit", "model_type", "ported", "built" (make passed),
+   "stack": {"declared", "needed"} or null  (aiecc's stack check failed),
+   "error": the first error line of a failed build, or null,
+   "rtp": VERIFIED | NO-RTPS-EXPECTED | NO-ENGINE | MISMATCH | UNKNOWN | NO-ADDRESSES,
+   "rtp_problems": [the lines verify_rtp gave for a MISMATCH]}
+
+NO-ADDRESSES: the build left no input_with_addresses.mlir (it failed before
+aiecc placed its buffers), so there was nothing to check.
+
+summary (once per run): reads every status.json under <dir> and prints a
+Markdown report, one group per kind of work left:
+
+  rtp_ok        builds, and every RTP is where the engines write it (or it
+                has none, or no shipped model reads it)
+  rtp_moved     builds, but an RTP moved: pin it in the kernel (stack_address, or an explicit address)
+  rtp_unknown   builds, but the RTP map has nothing to check it against
+  stack         fails aiecc's stack check: the kernel needs reworking
+  other         fails for another reason (mostly not ported yet)
+
+Reporting only: nothing here fails a run. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+VERIFY_RTP = REPO_ROOT / "flm-dev-kit/FLM_Xclbin/tools/rtp/verify_rtp.py"
+
+OUTCOMES = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "MISMATCH", "UNKNOWN")
+RTP_OK = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE")
+STACK = re.compile(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes")
+ERROR = re.compile(r"(\b[A-Z][A-Za-z]*(Error|Exception): .*|fatal error: .*|\berror: .*)")
+TIMESTAMP = re.compile(r"^\S+Z ")
+GROUPS = (
+    ("rtp_ok", "Builds, RTPs where the engines expect them"),
+    ("rtp_moved", "Builds, but an RTP moved: needs pinning"),
+    ("rtp_unknown", "Builds, but its RTPs are not in the map: unchecked"),
+    ("stack", "Fails: stack overflow, the kernel needs reworking"),
+    ("other", "Fails: other errors (mostly not ported yet)"),
+)
+
+
+def read_stack(log_text: str) -> Optional[dict]:
+    """The largest stack aiecc asked for, and what was declared; None when none."""
+    hits = [(int(declared), int(needed)) for declared, needed in STACK.findall(log_text)]
+    if not hits:
+        return None
+    declared = max(declared for declared, _ in hits)
+    needed = max(needed for _, needed in hits)
+    return {"declared": declared, "needed": needed}
+
+
+def first_error(log_text: str) -> Optional[str]:
+    """The first error line of a log, without its timestamp; None when none."""
+    for raw in log_text.splitlines():
+        line = TIMESTAMP.sub("", raw).strip()
+        if STACK.search(line):
+            continue
+        match = ERROR.search(line)
+        if match:
+            return match.group(1)[:200]
+    return None
+
+
+def check_rtp(unit: str, model_type: str, build_dir: str) -> tuple[str, list[str]]:
+    """verify_rtp.py's verdict on one build directory, and its problem lines."""
+    command = [sys.executable, "-I", str(VERIFY_RTP), "--unit", unit, "--build-dir", build_dir]
+    if model_type:
+        command += ["--model-type", model_type]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return "NO-ADDRESSES", []
+    if done.returncode == 2:
+        return "NO-ADDRESSES", []
+    text = done.stdout + done.stderr
+    outcome = next((word for line in text.splitlines() for word in OUTCOMES
+                    if line.startswith(word + ":")), "UNKNOWN")
+    problems = [line.strip()[2:] for line in done.stderr.splitlines()
+                if line.startswith("    - ")] if outcome == "MISMATCH" else []
+    return outcome, problems[:20]
+
+
+def build_status(args: argparse.Namespace) -> dict:
+    try:
+        log_text = Path(args.log).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log_text = ""
+    built = args.rc == 0
+    rtp, problems = check_rtp(args.unit, args.model_type, args.build_dir)
+    return {
+        "artifact": args.artifact,
+        "unit": args.unit,
+        "model_type": args.model_type or None,
+        "ported": args.ported == "1",
+        "built": built,
+        "stack": None if built else read_stack(log_text),
+        "error": None if built else first_error(log_text),
+        "rtp": rtp,
+        "rtp_problems": problems,
+    }
+
+
+def group_of(status: dict) -> str:
+    if status.get("built"):
+        if status.get("rtp") in RTP_OK:
+            return "rtp_ok"
+        if status.get("rtp") == "MISMATCH":
+            return "rtp_moved"
+        return "rtp_unknown"
+    if status.get("stack"):
+        return "stack"
+    return "other"
+
+
+def load_statuses(root: Path) -> list[dict]:
+    statuses = []
+    for path in sorted(root.rglob("status.json")):
+        try:
+            statuses.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return sorted(statuses, key=lambda s: s.get("artifact", ""))
+
+
+def label(status: dict) -> str:
+    unit = f"`{status.get('unit')}`"
+    mark = "" if status.get("ported") else " (not ported)"
+    return f"{unit} {status['model_type']}{mark}" if status.get("model_type") else unit + mark
+
+
+def detail(group: str, status: dict) -> str:
+    if group == "rtp_moved":
+        return "; ".join(status.get("rtp_problems") or []) or "see verify_rtp.py"
+    if group == "stack":
+        stack = status["stack"]
+        return f"declares {stack['declared']} B, needs {stack['needed']} B"
+    if group == "other":
+        return f"`{status['error']}`" if status.get("error") else "no error line found"
+    return status.get("rtp") or ""
+
+
+def summary_markdown(statuses: list[dict]) -> str:
+    grouped = {key: [] for key, _ in GROUPS}
+    for status in statuses:
+        grouped[group_of(status)].append(status)
+    lines = [f"### Dev-kit kernels by what they still need ({len(statuses)} builds)", "",
+             "| Group | Builds | of them not ported |", "|---|---|---|"]
+    for key, title in GROUPS:
+        unported = sum(not s.get("ported") for s in grouped[key])
+        lines.append(f"| {title} | {len(grouped[key])} | {unported} |")
+    for key, title in GROUPS:
+        if not grouped[key]:
+            continue
+        lines += ["", f"<details><summary>{title}: {len(grouped[key])}</summary>", "",
+                  "| Build | Detail |", "|---|---|"]
+        for status in grouped[key]:
+            lines.append(f"| {label(status)} | {detail(key, status)} |")
+        lines += ["", "</details>"]
+    return "\n".join(lines) + "\n"
+
+
+def summary_json(statuses: list[dict]) -> dict:
+    report = {key: [] for key, _ in GROUPS}
+    for status in statuses:
+        report[group_of(status)].append(status)
+    return report
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    status = commands.add_parser("status", help="write one build's status.json")
+    status.add_argument("--unit", required=True)
+    status.add_argument("--model-type", default="")
+    status.add_argument("--artifact", required=True)
+    status.add_argument("--ported", choices=("0", "1"), required=True)
+    status.add_argument("--rc", type=int, required=True, help="make's exit code")
+    status.add_argument("--log", required=True)
+    status.add_argument("--build-dir", required=True)
+    status.add_argument("--out", required=True)
+    summary = commands.add_parser("summary", help="report every status.json under a directory")
+    summary.add_argument("dir", type=Path)
+    summary.add_argument("--json", type=Path, help="also write the grouped report here")
+    args = parser.parse_args(argv)
+
+    if args.command == "status":
+        result = build_status(args)
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(group_of(result))
+        return 0
+
+    statuses = load_statuses(args.dir)
+    print(summary_markdown(statuses), end="")
+    if args.json:
+        args.json.write_text(json.dumps(summary_json(statuses), indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

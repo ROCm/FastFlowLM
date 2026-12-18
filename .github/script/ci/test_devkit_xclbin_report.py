@@ -1,0 +1,143 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""Tests for devkit_xclbin_report.py: python3 -m unittest discover -s ci -p 'test_*.py' -t ci"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import devkit_xclbin_report as xr  # noqa: E402
+
+STACK_LOG = """\
+2026-12-18T22:46:30.1Z ../../mlir/dequant_mm.mlir:160:17: error: stack_size = 2048 is insufficient: this core needs 2240 bytes; increase stack_size to 2240
+2026-12-18T22:46:30.2Z ../../mlir/dequant_mm.mlir:170:17: error: stack_size = 2048 is insufficient: this core needs 2304 bytes; increase stack_size to 2304
+"""
+IMPORT_LOG = """\
+Traceback (most recent call last):
+  File "/src/flm-dev-kit/FLM_Xclbin/Bonsai/decoding/iron/utils.py", line 15, in <module>
+ModuleNotFoundError: No module named 'aie.helpers.dialects.ext'
+make: *** [makefiles/bitstream.mk:27: build/BONSAI_8B/mlir/layer.mlir] Error 1
+"""
+ADF_LOG = """\
+/opt/mlir-aie/include/aie_api/adf/stream.hpp:12:10: fatal error: 'adf.h' file not found
+"""
+
+# A stand-in for verify_rtp.py: prints what the real one prints for each outcome.
+FAKE_VERIFY = '''import sys
+mode = open(sys.argv[0] + ".mode").read().strip()
+if mode == "missing":
+    print("error: no input_with_addresses.mlir", file=sys.stderr); sys.exit(2)
+if mode == "verified":
+    print("VERIFIED: U (xclbins-U): checked 3 RTP buffer(s) in 1 family, for 1 model(s): m."); sys.exit(0)
+if mode == "mismatch":
+    print("MISMATCH: U (xclbins-U): checked 3 RTP buffer(s) in 1 family, for 1 model(s): m. "
+          "1 RTP(s) are at the wrong address or missing.", file=sys.stderr)
+    print("    - rtp_act: engine writes 5440, built at 5504", file=sys.stderr)
+    print("    The engine writes these addresses.", file=sys.stderr); sys.exit(1)
+print("UNKNOWN: U (xclbins-U): checked 0 RTP buffer(s).", file=sys.stderr); sys.exit(3)
+'''
+
+
+def status(artifact, built=True, rtp="VERIFIED", stack=None, error=None, ported=True, model_type=None):
+    return {"artifact": artifact, "unit": artifact.replace("xclbins-", ""), "model_type": model_type,
+            "ported": ported, "built": built, "stack": stack, "error": error, "rtp": rtp,
+            "rtp_problems": ["rtp_act: engine writes 5440, built at 5504"] if rtp == "MISMATCH" else []}
+
+
+class Logs(unittest.TestCase):
+    def test_stack_takes_the_largest_need(self):
+        self.assertEqual(xr.read_stack(STACK_LOG), {"declared": 2048, "needed": 2304})
+        self.assertIsNone(xr.read_stack(IMPORT_LOG))
+
+    def test_first_error(self):
+        self.assertEqual(xr.first_error(IMPORT_LOG),
+                         "ModuleNotFoundError: No module named 'aie.helpers.dialects.ext'")
+        self.assertEqual(xr.first_error(ADF_LOG), "fatal error: 'adf.h' file not found")
+        # A stack line is the stack group's, not an "other" error.
+        self.assertIsNone(xr.first_error(STACK_LOG))
+        self.assertIsNone(xr.first_error("all good\nmake: Nothing to be done\n"))
+
+
+class VerifyRtp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = Path(self.tmp.name) / "verify_rtp.py"
+        self.fake.write_text(FAKE_VERIFY, encoding="utf-8")
+        patcher = mock.patch.object(xr, "VERIFY_RTP", self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def verdict(self, mode):
+        Path(str(self.fake) + ".mode").write_text(mode, encoding="utf-8")
+        return xr.check_rtp("U", "", self.tmp.name)
+
+    def test_outcomes(self):
+        self.assertEqual(self.verdict("verified"), ("VERIFIED", []))
+        self.assertEqual(self.verdict("mismatch"), ("MISMATCH", ["rtp_act: engine writes 5440, built at 5504"]))
+        self.assertEqual(self.verdict("unknown"), ("UNKNOWN", []))
+        self.assertEqual(self.verdict("missing"), ("NO-ADDRESSES", []))
+
+    def test_status_command(self):
+        Path(str(self.fake) + ".mode").write_text("missing", encoding="utf-8")
+        log = Path(self.tmp.name) / "build.log"
+        log.write_text(STACK_LOG, encoding="utf-8")
+        out = Path(self.tmp.name) / "a" / "status.json"
+        args = ["status", "--unit", "dq", "--model-type", "SHARE", "--artifact", "xclbins-dq_SHARE",
+                "--ported", "0", "--rc", "2", "--log", str(log), "--build-dir", self.tmp.name, "--out", str(out)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(xr.main(args), 0)
+        written = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(written["stack"], {"declared": 2048, "needed": 2304})
+        self.assertEqual((written["built"], written["ported"], written["rtp"]), (False, False, "NO-ADDRESSES"))
+        self.assertEqual(xr.group_of(written), "stack")
+
+
+class Groups(unittest.TestCase):
+    def test_group_of(self):
+        self.assertEqual(xr.group_of(status("a")), "rtp_ok")
+        self.assertEqual(xr.group_of(status("a", rtp="NO-ENGINE")), "rtp_ok")
+        self.assertEqual(xr.group_of(status("a", rtp="NO-RTPS-EXPECTED")), "rtp_ok")
+        self.assertEqual(xr.group_of(status("a", rtp="MISMATCH")), "rtp_moved")
+        self.assertEqual(xr.group_of(status("a", rtp="UNKNOWN")), "rtp_unknown")
+        self.assertEqual(xr.group_of(status("a", rtp="NO-ADDRESSES")), "rtp_unknown")
+        self.assertEqual(xr.group_of(status("a", built=False, stack={"declared": 1, "needed": 2})), "stack")
+        self.assertEqual(xr.group_of(status("a", built=False, error="TypeError: x")), "other")
+
+    def test_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [status("xclbins-ok"), status("xclbins-moved", rtp="MISMATCH"),
+                    status("xclbins-big", built=False, ported=False, model_type="SHARE",
+                           stack={"declared": 2048, "needed": 2304}),
+                    status("xclbins-old", built=False, ported=False, error="TypeError: dma_start()")]
+            for row in rows:
+                path = root / "shard" / row["artifact"] / "status.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(row), encoding="utf-8")
+            (root / "broken").mkdir()
+            (root / "broken" / "status.json").write_text("{", encoding="utf-8")
+            statuses = xr.load_statuses(root)
+            self.assertEqual(len(statuses), 4)
+            text = xr.summary_markdown(statuses)
+            self.assertIn("(4 builds)", text)
+            self.assertIn("| Fails: stack overflow, the kernel needs reworking | 1 | 1 |", text)
+            self.assertIn("declares 2048 B, needs 2304 B", text)
+            self.assertIn("rtp_act: engine writes 5440, built at 5504", text)
+            self.assertIn("`TypeError: dma_start()`", text)
+            report = xr.summary_json(statuses)
+            self.assertEqual({k: len(v) for k, v in report.items()},
+                             {"rtp_ok": 1, "rtp_moved": 1, "rtp_unknown": 0, "stack": 1, "other": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
