@@ -811,12 +811,22 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             if hit is None:
                 continue
         if hit and hit[1]:
-            # changes.add_family_hit: code's families (a frontend's, an
-            # engine's) are one model each on a pull request or a merge queue
-            # entry (one_model_families), a kernel folder's models one per
-            # family (kernel_models), a draft family of two kinds of drafter
-            # in full.
-            changes.add_family_hit(d, path, hit, folder_models=folder_models)
+            if m.rule.impact == "suite":
+                # A suite's own file naming the families its pr tier lists no
+                # model of: changes.SUITE_FAMILIES, every model (families),
+                # as changes.py adds them for the file's TEST_SCOPES suite.
+                new = set(hit[1]) - d.families
+                if new:
+                    d.families |= new
+                    d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))} (its suite lists no pr "
+                                     "model: every model)")
+            else:
+                # changes.add_family_hit: code's families (a frontend's, an
+                # engine's) are one model each on a pull request or a merge
+                # queue entry (one_model_families), a kernel folder's models
+                # one per family (kernel_models), a draft family of two kinds
+                # of drafter in full.
+                changes.add_family_hit(d, path, hit, folder_models=folder_models)
             d.gpu_path_families |= changes.gpu_path_hit(path, hit, gpu_fams)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
