@@ -463,6 +463,10 @@ void bonsai_npu::Impl::update_max_length(uint32_t new_max) {
         kv_caches[i] = fresh;
     }
     if (on_npu) _invalidate_slots();
+    if (pf) {
+        pf->ovl.invalidate_attn();
+        pf->plain.invalidate_attn();
+    }
     bfp16_chunks = 0;
     _update_bfp16(current_context_length);
     is_checkpoint_valid = false;

@@ -103,6 +103,14 @@ struct bonsai_pf_apps {
     npu_app attn;
     int attn_begin = -1;
     int attn_rows = -1;
+
+    /// @brief the attention sequences bake MAX_L into the K/V addresses: rebuild them all on next use
+    void invalidate_attn() {
+        attn_begin = -1;
+        attn_rows = -1;
+        part_attn_begin.fill(-1);
+        part_attn_rows.fill(-1);
+    }
 };
 
 /// @brief the array side of the NPU prefill: apps, their sequences and the BOs they read and write
