@@ -752,6 +752,15 @@ static int run_flm(int argc, char* argv[]) {
 #endif
     }
 
+    if (!parsed_args.model_dir.empty()) {
+        try {
+            flm::catalog::check_adaptive_package(parsed_args.model_dir);
+        } catch (const std::exception& error) {
+            header_print("ERROR", "--model-dir: " << error.what());
+            return 1;
+        }
+    }
+
     // Get the command, model tag, and force flag
     std::string exe_dir = utils::get_executable_directory();
     std::string config_path;

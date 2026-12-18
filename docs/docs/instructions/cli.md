@@ -403,7 +403,7 @@ flm run  qwen3.5-oga-hipep:9b
 
 ### 📁 Run an OGA Model Folder Without a Catalog Entry (GPU)
 
-> **One package per `--model-dir` folder.** Both `flm serve` and `flm run` reject a folder containing `adaptive_moe.json`. This build cannot load adaptive MoE packages. If the folder also contains `genai_config.json` or `model.q4nx`, FLM reports a conflict rather than choosing another package. Point `--model-dir` at a separate OGA or NPU package folder. A `.gguf` file alone does not select a backend.
+> **One package per `--model-dir` folder.** This build cannot load adaptive MoE packages. Both `flm serve` and `flm run` reject `adaptive_moe.json` before loading model extensions. A directory or broken link with that name also counts. If the folder also contains `genai_config.json` or `model.q4nx`, FLM reports a conflict rather than choosing another package. Point `--model-dir` at a separate OGA or NPU package folder. A `.gguf` file alone does not select a backend.
 
 Run an OGA model package that is already on disk, and is not in `model_list.json`, with `--model-dir` and `--family`:
 

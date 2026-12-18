@@ -5,6 +5,7 @@
 #include "AutoModel/local_model_npu.hpp"
 #include "../phi4_core/test_support.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -78,6 +79,50 @@ void invalid_marker() {
     TEST_REQUIRE(fs::create_directory(folder.path / "adaptive_moe.json"));
     RequireContains(RequireThrows<std::runtime_error>([&] { folder.inspect(); }), "adaptive_moe.json");
 }
+
+void reserved_with_reader() {
+    auto& formats = flm::catalog::local_package_formats();
+    const auto adaptive = std::find_if(formats.begin(), formats.end(), [](const auto& f) {
+        return f.marker == "adaptive_moe.json";
+    });
+    TEST_REQUIRE(adaptive != formats.end() && !adaptive->read);
+    struct Reset {
+        flm::catalog::LocalPackageFormat& format;
+        ~Reset() { format.read = nullptr; }
+    } reset{*adaptive};
+    int reads = 0;
+    adaptive->read = [&](const auto&, const auto&) {
+        ++reads;
+        return flm::catalog::LocalPackageFacts{};
+    };
+    for (const auto* other : {"model.q4nx", "genai_config.json", ""}) {
+        for (bool dangling : {false, true}) {
+            Folder folder;
+            folder.put("config.json");
+            folder.put("tokenizer.json");
+            if (*other) folder.put(other);
+            const auto marker = folder.path / adaptive->marker;
+            if (dangling) {
+                std::error_code error;
+                fs::create_symlink(folder.path / "missing", marker, error);
+#ifdef _WIN32
+                if (error.value() == 1314) continue; // no symlink privilege on this machine
+#endif
+                TEST_REQUIRE(!error);
+            } else {
+                TEST_REQUIRE(fs::create_directory(marker));
+            }
+            const auto error = RequireThrows<std::runtime_error>([&] { folder.inspect(); });
+            RequireContains(error, adaptive->marker);
+            RequireContains(error, *other ? "more than one package" : "regular file");
+            TEST_REQUIRE(reads == 0);
+        }
+    }
+    Folder valid;
+    valid.put("adaptive_moe.json");
+    valid.inspect();
+    TEST_REQUIRE(reads == 1);
+}
 }  // namespace
 
 int main() {
@@ -86,4 +131,5 @@ int main() {
     RunTest([] { mixed("model.q4nx", "flm"); }, "NPU with adaptive manifest");
     RunTest([] { mixed("genai_config.json", "oga-hipep"); }, "OGA with adaptive manifest");
     RunTest(invalid_marker, "invalid manifest path must not select NPU");
+    RunTest(reserved_with_reader, "reserved marker remains exclusive with a reader");
 }

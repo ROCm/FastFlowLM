@@ -72,6 +72,7 @@ struct LocalPackageFormat {
     /// \param folder the absolute model folder
     /// \param platform the NPU platform id this process runs on, "" if not known
     std::function<LocalPackageFacts(const std::filesystem::path& folder, const std::string& platform)> read;
+    bool reserved = false;  ///< only an absent marker allows fallback, even with a reader
 };
 
 /// \brief the formats this build recognises, in the order their headers were loaded
@@ -145,6 +146,47 @@ inline nlohmann::json parse_file(const std::filesystem::path& file, const char* 
     }
 }
 
+/// Resolve collisions by name before any reader sees the folder.
+inline const LocalPackageFormat& resolve_format(const std::filesystem::path& absolute) {
+    namespace fs = std::filesystem;
+    bool invalid_marker = false;
+    std::vector<const LocalPackageFormat*> found;
+    std::vector<std::string> known;
+    for (const auto& format : local_package_formats()) {
+        if (format.read) known.push_back(format.marker + " (" + format.name + ")");
+        if (!format.reserved && format.read) {
+            if (!is_file(absolute / format.marker)) continue;
+        } else {
+            // Even a broken link or directory at a reserved marker must not
+            // silently select another package. Only absence permits fallback.
+            std::error_code error;
+            const auto status = fs::symlink_status(absolute / format.marker, error);
+            if (status.type() == fs::file_type::not_found) continue;
+            if (error) throw std::runtime_error("cannot inspect " + format.marker + ": " + error.message());
+            invalid_marker = !fs::is_regular_file(status);
+        }
+        found.push_back(&format);
+    }
+    std::sort(known.begin(), known.end());
+    if (found.size() > 1) {
+        std::vector<std::string> markers;
+        for (const auto* format : found) markers.push_back(format->marker);
+        std::sort(markers.begin(), markers.end());
+        throw std::runtime_error("model folder " + absolute.string() + " holds more than one package (" +
+                                 local_detail::join(markers) + "); keep one of them in the folder");
+    }
+    if (found.empty()) {
+        throw std::runtime_error("not a model package: " + absolute.string() + " has none of: " +
+                                 local_detail::join(known));
+    }
+    const LocalPackageFormat& format = *found.front();
+    if (!format.read) {
+        throw std::runtime_error(format.name + " (" + format.marker + ") is not supported in this build");
+    }
+    if (invalid_marker) throw std::runtime_error(format.marker + " must be a regular file");
+    return format;
+}
+
 }  // namespace local_detail
 
 /// \brief read a model folder and describe it as a catalog entry
@@ -184,39 +226,7 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
     // The folder name becomes the tag.
     const std::string stem = local_detail::tag_name_from(absolute.filename().string());
 
-    // The marker files say which format the folder holds.
-    std::vector<const LocalPackageFormat*> found;
-    std::vector<std::string> known;
-    for (const auto& format : local_package_formats()) {
-        if (format.read) {
-            known.push_back(format.marker + " (" + format.name + ")");
-            if (!is_file(absolute / format.marker)) continue;
-        } else {
-            // Even a broken link or directory at a reserved marker must not
-            // silently select another package. Only absence permits fallback.
-            const auto status = fs::symlink_status(absolute / format.marker, error);
-            if (status.type() == fs::file_type::not_found) continue;
-            if (error) throw std::runtime_error("cannot inspect " + format.marker + ": " + error.message());
-        }
-        found.push_back(&format);
-    }
-    std::sort(known.begin(), known.end());
-    if (found.size() > 1) {
-        std::vector<std::string> markers;
-        for (const auto* format : found) markers.push_back(format->marker);
-        std::sort(markers.begin(), markers.end());
-        throw std::runtime_error("model folder " + absolute.string() + " holds more than one package (" +
-                                 local_detail::join(markers) + "); keep one of them in the folder");
-    }
-    if (found.empty()) {
-        throw std::runtime_error("not a model package: " + absolute.string() + " has none of: " +
-                                 local_detail::join(known));
-    }
-    const LocalPackageFormat& format = *found.front();
-    if (!format.read) {
-        throw std::runtime_error(format.name + " (" + format.marker + ") is not supported in this build");
-    }
-
+    const auto& format = local_detail::resolve_format(absolute);
     LocalPackageFacts facts = format.read(absolute, platform);
 
     std::vector<std::string> missing;
