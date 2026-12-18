@@ -15,22 +15,49 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              A package or installer input no test observes (BUILD_ONLY)
              builds the packages with suites "none" and no HIPEP
   families   comma-separated model families (details.family in
-             src/model_list.json) whose engine or NPU catalog entry changed;
-             the pr tier tests every model in them instead of one per engine.
-             A pull request and its merge queue entry put a family they
-             reach only through its frontend in one_model_families instead;
-             every other event names it here, so a push still tests each model
+             src/model_list.json) the pr tier tests every model of, instead
+             of one per engine. On a pull request or a merge queue entry:
+             those whose NPU catalog entries the change adds, removes or
+             edits (a new model's among them), those a changed test's suite
+             needs (SUITE_FAMILIES), and a draft family whose frontend serves
+             two kinds of drafter (TWO_DRAFTER_FAMILIES) when code or kernels
+             reach it. A family it reaches only through code every model of
+             the family runs is in one_model_families instead, and the
+             models whose kernels it changes are in kernel_models. Every
+             other event names all of those families here, so a push to
+             main, the nightly or a dispatch tests each of their models
   one_model_families
-             comma-separated families a pull request or its merge queue entry
-             reaches only through their frontend (FRONTEND:
-             src/{common,include}/AutoModel/modeling_*), not through their
-             engine, catalog entries or a new model: the pr tier tests one
-             model of each (npu_test plan.py: PR_CHAT's pick, else the
-             family's smallest, in each suite its models run), not every
-             model. A family the change also reaches another way is in
-             families alone, tested in full, and so is a draft family whose
-             frontend serves two kinds of drafter (TWO_DRAFTER_FAMILIES: one
-             model would test one kind). Empty on every other event
+             comma-separated families a pull request or a merge queue entry
+             reaches only through code every model of theirs runs: their
+             frontend (FRONTEND: src/{common,include}/AutoModel/modeling_*),
+             their engine (its headers, prebuilt library or tests, a core
+             backend: engine_families), a SUBSYSTEMS entry's code or a
+             model's wiring (model_wiring), not their catalog entries or a
+             new model. The pr tier tests one model of each (npu_test
+             plan.py: PR_CHAT's pick, else the family's smallest, in each
+             suite its models run), not every model: what tells a family's
+             models apart (weights, shapes, quantization, kernels) is in
+             their catalog entries and kernels. A family the change also
+             reaches another way is in families alone, tested in full, and
+             so is a draft family whose frontend serves two kinds of drafter
+             (TWO_DRAFTER_FAMILIES: one model would test one kind); one with
+             a model in kernel_models is tested through its kernel pick
+             instead (plan.py). Empty on every other event
+  kernel_models
+             comma-separated NPU catalog entries (model ids) whose kernels a
+             pull request or a merge queue entry changes, bar those of a
+             family in families: a file under src/xclbins/<folder>/ reaches
+             the entries that load <folder> (their xclbin_folder, else their
+             name: xclbin_folder_models). The pr tier requires one of them
+             per family (npu_test plan.py: PR_CHAT's pick when it is one of
+             them, else the smallest), in every suite of its kind and
+             downloaded whatever its size, as a new model, and it stands for
+             its family: a change to the kernels of every qwen3.5 size runs
+             qwen3.5:0.8b, one to Qwen3.5-9B-NPU2 alone qwen3.5:9b, so a
+             changed kernel always runs on a model that loads it. The other
+             models go untested until the nightly, which tests every model.
+             Every such model, sorted (plan.py picks); empty on every other
+             event, which names their families in families
   asr_full   true when speech-recognition code changed, so the pr tier runs
              the whole ASR evaluation set
   suites     "all", or the comma-separated npu_test suites the change can
@@ -362,11 +389,12 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              "true" on a pull request or its merge queue entry whose product
              files are all confined to the model families they name
              (Decision.families_only): the pr tier tests those families
-             (families, one_model_families) and the required models alone.
-             A new model's lines in the shared registries and engine link
-             list count as confined to its families (model_wiring; a speech
-             family's do not), and comment-only Python and engine build
-             timings as no change (drop_unchanged): see below
+             (families, one_model_families, kernel_models) and the required
+             models alone. A new model's lines in the shared registries and
+             engine link list count as confined to its families
+             (model_wiring; a speech family's do not), and comment-only
+             Python and engine build timings as no change (drop_unchanged):
+             see below
   panel      "server" on a pull request or its merge queue entry whose
              change reaches beyond the families it names (code no family
              owns, the tests and harness, speech code, every dev-kit
@@ -375,13 +403,13 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              panel (npu_test plan.py PANELS), not one model of every family
              (Decision.panel). "model" instead of "server" on a pull
              request that touches model families (families,
-             one_model_families, new_models, devkit_families) and reaches
-             beyond them only through code no family owns (UNCONFINE_KINDS
-             "shared": a model's pull request that also edits, say,
-             src/include/minja/minja.hpp, the Jinja engine every chat
-             template goes through; no test or harness file, no speech code,
-             asr_full false, not every dev-kit engine), none of it the HTTP
-             plumbing (HTTP_PANEL's four headers), which keeps "http" alone
+             one_model_families, kernel_models, new_models, devkit_families)
+             and reaches beyond them only through code no family owns
+             (UNCONFINE_KINDS "shared": a model's pull request that also
+             edits, say, src/include/minja/minja.hpp, the Jinja engine every
+             chat template goes through; no test or harness file, no speech
+             code, asr_full false, not every dev-kit engine), none of it the
+             HTTP plumbing (HTTP_PANEL's four headers), which keeps "http" alone
              and "server" beside other such code, so the suites keep their
              fixed models for it: the product test jobs run one stand-in
              model, qwen3:0.6b (PANELS["model"]), in chat, api and
@@ -1486,6 +1514,8 @@ ENGINES = {
     ("nanbeige",):                           ("nanbeige",),
     # Bonsai-8B (1-bit Qwen3-8B): its own engine and frontend.
     ("bonsai",):                             ("bonsai",),
+    # A copy of the qwen3 engine with the QKV bias, Q8_0 weights and 4 KV heads.
+    ("sweep_next_edit",):                    ("sweep-next-edit",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("embedding_gemma2",):                   ("embed-gemma2",),
@@ -1527,15 +1557,21 @@ FRONTEND_FAMILIES = {
 # A family's frontend (src/{common,include}/AutoModel/modeling_<name>.{cpp,hpp}
 # and its _image and _audio parts, which engine_families maps) is the code
 # every model of its families runs through: the chat template, the prompt,
-# images and audio, the generation loop. What differs between those models
-# (their weights, shapes, quantization and kernels) is in their engine and
-# catalog entries, so a change there, or a new model, tests every model of
-# the family (families). A pull request that reaches a family only through
-# its frontend tests one model of it (one_model_families): the others would
-# run the same frontend code over other weights. A frontend can still branch
-# on its model (a size, a draft package): the nightly tests every model and
-# is the net for that (the merge queue selects as the pull request does), bar
-# TWO_DRAFTER_FAMILIES, which a pull request tests in full.
+# images and audio, the generation loop (frontend_families). So is its
+# engine (its headers, its prebuilt library and tests, a core backend), a
+# SUBSYSTEMS entry's code and a model's backend registration or engine link
+# line (model_wiring): code_families. What differs between those models
+# (their weights, shapes and quantization) is in their catalog entries, so
+# a change there, or a new model, tests every model of the family
+# (families), and in their kernels, so a change to those tests a model that
+# loads them (kernel_models). A pull request or a merge queue entry that
+# reaches a family only through its code tests one model of it
+# (one_model_families): the others would run the same code over other
+# weights. That code can still branch on its model (a size, a draft
+# package, a shape the engine tiles another way): the nightly tests every
+# model, and a push to main that runs its NPU tests every model of those
+# families; they are the net for that, bar TWO_DRAFTER_FAMILIES, which a
+# pull request and a merge queue entry test in full.
 FRONTEND = re.compile(r"^src/(include|common)/AutoModel/modeling_\w+\.(hpp|cpp)$")
 
 # The draft families whose one frontend serves two kinds of drafter:
@@ -1544,8 +1580,9 @@ FRONTEND = re.compile(r"^src/(include|common)/AutoModel/modeling_\w+\.(hpp|cpp)$
 # (load_mtp_assistant) and a DFlash draft otherwise (load_draft), and
 # _speculative_loop runs with whichever loaded. Each family has models of both kinds (gemma4-mtp:e4b and
 # nemotron3.5-bolt-dflash:e4b), so its one smallest model would leave the
-# other drafter untested until the nightly: a change to their frontend
-# tests every model of them (families), as their engine's does. npu_test
+# other drafter untested until the nightly: a change to their frontend,
+# their engine or the kernels they load tests every model of them
+# (families), on a pull request and a merge queue entry too. npu_test
 # plan.py's API_EVERY_TOUCHED_MODEL holds the same families, for the same
 # reason; test_plan.py checks the two agree and that every family of the
 # catalog whose drafts come in two kinds is one of them.
@@ -2429,9 +2466,19 @@ class Git:
 class Decision:
     run_tests: bool = True
     families: set = field(default_factory=set)
-    # The families a frontend (FRONTEND) reaches: a pull request tests one
-    # model of each that families lacks (one_model_families).
+    # The families a frontend (FRONTEND) reaches, and those other code every
+    # model of theirs runs reaches (an engine's headers, library or tests, a
+    # core backend, a SUBSYSTEMS entry's code, a model's backend
+    # registration or engine link line): a pull request or a merge queue
+    # entry tests one model of each that families lacks (one_model_families;
+    # add_family_hit).
     frontend_families: set = field(default_factory=set)
+    code_families: set = field(default_factory=set)
+    # The catalog entries whose kernels a changed file under src/xclbins/
+    # <folder>/ is (xclbin_folder_models) -> their family: a pull request or
+    # a merge queue entry requires one of them per family that families
+    # lacks (kernel_models_value; add_family_hit).
+    kernel_models: dict = field(default_factory=dict)
     asr_full: bool = False
     # None: every suite. Otherwise the suites every changed file is scoped to.
     suites: Optional[set] = field(default_factory=set)
@@ -2601,10 +2648,11 @@ class Decision:
     def model_panel(self) -> bool:
         """Whether a pull request's panel, when it runs one, is the stand-in
         ("model"): the change touches model families (families,
-        frontend_families, new_models or devkit_families: a model's own pull
-        request, as a rule; a family's code outside the per-engine layout,
-        SUBSYSTEMS, such as the rerank endpoint or the embedding and
-        decision engines, counts as its family's), and every file that
+        frontend_families, code_families, kernel_models, new_models or
+        devkit_families: a model's own pull request, as a rule; a family's
+        code outside the per-engine layout, SUBSYSTEMS, such as the rerank
+        endpoint or the embedding and decision engines, counts as its
+        family's), and every file that
         reaches beyond them is code no family owns (unconfined_kinds
         "shared") other than the HTTP plumbing (below), such as
         src/include/minja/minja.hpp, the Jinja engine every chat template
@@ -2660,8 +2708,7 @@ class Decision:
         server panel and the whole ASR set, as the wiring read would give,
         never less."""
         return (self.unconfined_kinds == {"shared"} and "http" not in self.panel_kinds
-                and not self.devkit_everything and not self.asr_full
-                and bool(self.families or self.frontend_families or self.new_models or self.devkit_families))
+                and not self.devkit_everything and not self.asr_full and self.touches_families())
 
     def families_only(self) -> bool:
         """families_only (see the docstring): a pull request whose product
@@ -2697,24 +2744,50 @@ class Decision:
         product = self.run_tests and self.suites is not None
         return (self.pr_selection() and self.unconfined is None and not self.devkit_everything
                 and (product or (not self.run_tests and bool(self.devkit_families)))
-                and bool(self.families or self.frontend_families or self.new_models or self.devkit_families))
+                and self.touches_families())
+
+    def touches_families(self) -> bool:
+        """Whether the change touches a model family: in full (families),
+        through code every model of it runs (frontend_families,
+        code_families), its kernels (kernel_models), a new model or a
+        dev-kit engine staged for it (devkit_families)."""
+        return bool(self.families or self.frontend_families or self.code_families or self.kernel_models
+                    or self.new_models or self.devkit_families)
     reasons: list = field(default_factory=list)
     # How the change moves the derived engine and frontend tables, base ->
     # head (family_table_changes), which main reports: in no output, and
     # nothing here decides by it.
     table_changes: list = field(default_factory=list)
 
+    def kernel_families(self) -> set:
+        """The families of the models whose kernels changed (kernel_models)."""
+        return set(self.kernel_models.values())
+
     def full_families(self) -> set:
         """families (see the docstring): those the pr tier tests every model
         of. Off a pull request and its merge queue entry (pr_selection) the
-        frontends' too, so a push still tests each of their models."""
-        return set(self.families) if self.pr_selection() else self.families | self.frontend_families
+        families code or kernels reach too, so a push to main, the nightly
+        or a dispatch still tests each of their models."""
+        if self.pr_selection():
+            return set(self.families)
+        return self.families | self.frontend_families | self.code_families | self.kernel_families()
 
     def one_model_families(self) -> set:
         """one_model_families (see the docstring): on a pull request and its
-        merge queue entry, the families only a frontend reaches (FRONTEND),
-        one model of each."""
-        return self.frontend_families - self.families if self.pr_selection() else set()
+        merge queue entry (pr_selection), the families only code every model
+        of theirs runs reaches (a frontend, an engine), one model of each."""
+        if not self.pr_selection():
+            return set()
+        return (self.frontend_families | self.code_families) - self.families
+
+    def kernel_models_value(self) -> str:
+        """kernel_models (see the docstring): on a pull request and its merge
+        queue entry (pr_selection), every model whose kernels changed, bar
+        those of a family tested in full; npu_test plan.py requires one of
+        them per family."""
+        if not self.pr_selection():
+            return ""
+        return ",".join(sorted(m for m, family in self.kernel_models.items() if family not in self.families))
 
     def pr_selection(self) -> bool:
         """Whether the run selects its tests as a pull request's: a pull
@@ -2762,6 +2835,8 @@ class Decision:
         self.suites = set()
         self.families = set()
         self.frontend_families = set()
+        self.code_families = set()
+        self.kernel_models = {}
         self.hipep = False
         self.source_build = False
         self.new_models = []
@@ -2985,7 +3060,10 @@ class Decision:
         parts = ["NPU tests run"]
         parts.append("families in full: " + (", ".join(sorted(self.full_families())) or "none"))
         if self.one_model_families():
-            parts.append("one model each (frontend only): " + ", ".join(sorted(self.one_model_families())))
+            parts.append("one model each (reached through code): " + ", ".join(sorted(self.one_model_families())))
+        if self.kernel_models_value():
+            parts.append("one model per family of those whose kernels changed: "
+                         + self.kernel_models_value().replace(",", ", "))
         parts.append("ASR: whole set" if self.asr_full else "ASR: pr subset")
         parts.append("suites: " + self.suites_value().replace(",", ", "))
         if self.new_models:
@@ -3032,6 +3110,7 @@ class Decision:
         return {**npu, "run_tests": str(self.run_tests).lower(),
                 "families": ",".join(sorted(self.full_families())),
                 "one_model_families": ",".join(sorted(self.one_model_families())),
+                "kernel_models": self.kernel_models_value(),
                 "asr_full": str(self.asr_full).lower(),
                 # No product suite when no product code changed, even if the
                 # portable packages build with staged dev-kit files (whose
@@ -3880,40 +3959,88 @@ def engine_families(path: str, xclbin_families: dict[str, set],
     return None
 
 
-def add_family_hit(d: Decision, path: str, hit: tuple, frontend: Optional[bool] = None) -> None:
+# A file under a kernel folder, src/xclbins/<folder>/ (engine_families'
+# "xclbins" hit): group 1 is the folder.
+XCLBIN_FOLDER = re.compile(r"^src/xclbins/([^/]+)/")
+
+
+def add_family_hit(d: Decision, path: str, hit: tuple, frontend: Optional[bool] = None,
+                   folder_models: Optional[dict] = None) -> None:
     """The families one changed file reaches (hit: engine_families' or a
-    SUBSYSTEMS (why, families)): a frontend's (FRONTEND) go to
-    d.frontend_families, one model of each on a pull request
-    (one_model_families), but for TWO_DRAFTER_FAMILIES; those, and any other
-    file's, to d.families, every model. frontend says which a file that is
-    neither counts as (a model's wiring: Wiring.frontend). ci_select.py calls
-    it too, so the two selectors draw the line alike."""
+    SUBSYSTEMS (why, families)), by what reaches them. A frontend's
+    (FRONTEND) go to d.frontend_families, any other code's (an engine's
+    headers, library or tests, a core backend, a SUBSYSTEMS entry's code)
+    to d.code_families: one model of each on a pull request or a merge queue
+    entry (one_model_families). A kernel folder's (XCLBIN_FOLDER) reach the
+    models that load it, which folder_models (xclbin_folder_models of the
+    head catalog) names: d.kernel_models, one of them per family there
+    (kernel_models). TWO_DRAFTER_FAMILIES go to d.families, every model,
+    whatever reaches them, and so does a kernel folder's family of which
+    folder_models names no model. frontend says which a file that is
+    neither counts as (a model's wiring: Wiring.frontend). ci_select.py
+    calls it too, so the two selectors draw the line alike."""
     frontend = bool(FRONTEND.match(path)) if frontend is None else frontend
     reached = set(hit[1])
-    one = reached - TWO_DRAFTER_FAMILIES if frontend else set()
-    for known, fams, note in (
-            (d.frontend_families, one, " (frontend only: one model of each on a pull request)"),
-            (d.families, reached - one, " (two kinds of drafter: every model)" if frontend else "")):
-        new = fams - known
+    folder = XCLBIN_FOLDER.match(path)
+    if folder:
+        kernels = {model: family for model, family in (folder_models or {}).get(folder.group(1), {}).items()
+                   if family in reached - TWO_DRAFTER_FAMILIES}
+        new = sorted(set(kernels) - set(d.kernel_models))
+        d.kernel_models.update(kernels)
+        if new:
+            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(new)} (kernels: one of these models per family on "
+                             "a pull request or a merge queue entry)")
+        one = set(kernels.values())
+    else:
+        one = reached - TWO_DRAFTER_FAMILIES
+        known = d.frontend_families if frontend else d.code_families
+        what = "frontend only" if frontend else "code every model of theirs runs"
+        new = one - known
         if new:
             known |= new
-            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))}{note}")
+            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))} ({what}: one model of each on a pull "
+                             "request or a merge queue entry)")
+    new = reached - one - d.families
+    if new:
+        d.families |= new
+        why = "two kinds of drafter" if new <= TWO_DRAFTER_FAMILIES else "no model known to load these kernels"
+        d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))} ({why}: every model)")
+
+
+def xclbin_folder(entry: dict) -> Optional[str]:
+    """The folder under src/xclbins a catalog entry loads its kernels from.
+    As AutoModel::_shared_initialize_model_state
+    (src/common/AutoModel/automodel.cpp): its xclbin_folder when it is a
+    non-empty string, on any entry, else its own name (model_list::
+    resolve_source only defaults it for dependants); qwen3.8-dflash2 runs the
+    kernels of Qwen3.8-27B-NPU2. None for neither."""
+    own = entry.get("xclbin_folder")
+    folder = own if isinstance(own, str) and own else entry.get("name")
+    return folder if isinstance(folder, str) and folder else None
 
 
 def xclbin_folders(head_catalog: dict[str, dict]) -> dict[str, set]:
     """xclbin folder under src/xclbins -> the families of the catalog entries
-    that load it. As AutoModel::_shared_initialize_model_state
-    (src/common/AutoModel/automodel.cpp): an entry's xclbin_folder when it is
-    a non-empty string, on any entry, else its own name (model_list::
-    resolve_source only defaults it for dependants); qwen3.8-dflash2 runs the
-    kernels of Qwen3.8-27B-NPU2."""
+    that load it (xclbin_folder)."""
     out: dict[str, set] = {}
     for entry in head_catalog.values():
-        own = entry.get("xclbin_folder")
-        folder = own if isinstance(own, str) and own else entry.get("name")
-        if isinstance(folder, str) and folder:
+        folder = xclbin_folder(entry)
+        if folder:
             out.setdefault(folder, set()).add(family_of(entry))
     return {k: v - {""} for k, v in out.items()}
+
+
+def xclbin_folder_models(head_catalog: dict[str, dict]) -> dict[str, dict]:
+    """xclbin folder under src/xclbins -> {model id: family} of the catalog
+    entries with a family that load it (xclbin_folder; the models behind
+    xclbin_folders' families): what a change to its kernels reaches
+    (add_family_hit, kernel_models)."""
+    out: dict[str, dict] = {}
+    for model, entry in head_catalog.items():
+        folder = xclbin_folder(entry)
+        if folder and family_of(entry):
+            out.setdefault(folder, {})[model] = family_of(entry)
+    return out
 
 
 # A new model's wiring (model_wiring). Beside its own files (catalog entries,
@@ -3936,9 +4063,10 @@ def xclbin_folders(head_catalog: dict[str, dict]) -> dict[str, set]:
 # adds, removes or edits: a registration's own family, an #include's or a
 # library's through engine_families and SUBSYSTEMS (engines.json, the
 # frontend registry, as for the files themselves), each as its engine (a
-# backend registration, an engine header, a library: every model) or its
-# frontend (a frontend registration or header: one model each,
-# one_model_families) would. A family served by speech code (ASR_ONLY: the
+# backend registration, an engine header, a library: code_families) or its
+# frontend (a frontend registration or header: frontend_families) would:
+# one model of each (one_model_families; a draft family of two kinds of
+# drafter every model). A family served by speech code (ASR_ONLY: the
 # qwen3_asr and whisper engines, the qwen3_asr frontend; speech_families)
 # also gets what that code's own files get: the whole ASR set and the server
 # panel, which unconfine the change. Test Windows HIPEP runs for a family
@@ -4006,11 +4134,12 @@ ADD_LIBRARY = re.compile(r"(?<![\w$.{}-])(?i:add_library)\s*\(\s*([A-Za-z_][\w.+
 class Wiring:
     """A pull request's change to one of WIRING_FILES that is only a model's
     wiring (model_wiring): what changed (why, for the reasons), the families
-    it reaches, whether they count as their frontend's (one model each) or
-    their engine's (every model), whether it still reaches the
-    models-from-source jobs (SOURCE_BUILD), and those of its families speech
-    code serves (speech_families; or an ASR_ONLY header or library whose
-    line changed), which get what that code's files get (add_wiring)."""
+    it reaches, whether they count as their frontend's (frontend_families)
+    or their engine's (code_families; one model of each either way,
+    add_family_hit), whether it still reaches the models-from-source jobs
+    (SOURCE_BUILD), and those of its families speech code serves
+    (speech_families; or an ASR_ONLY header or library whose line
+    changed), which get what that code's files get (add_wiring)."""
     why: str
     families: tuple
     frontend: bool
@@ -4449,9 +4578,11 @@ def add_unread_wiring(d: Decision, code: list[str], wired: dict, tables: FamilyT
     not read as a model's wiring (WIRING_FILES among code, not in wired: it
     fails closed, and its path decides it, as code no family owns, "shared")
     beside a family speech code serves (speech_families) that the change
-    touches: its families and one_model_families, its new models' families,
-    and the families of the dev-kit engines it stages (devkit_families; not
-    every engine's, devkit_everything). The edit may be that family's
+    touches: its families, those code reaches (frontend_families,
+    code_families) and those of the models whose kernels it changes
+    (kernel_models), its new models' families, and the families of the
+    dev-kit engines it stages (devkit_families; not every engine's,
+    devkit_everything). The edit may be that family's
     wiring, a speech model's registrations in an #ifndef FLM_NO_AUDIO block
     of their own, say, which read would run the whole ASR set and the server
     panel (add_wiring). Decided by its path alone, beside the touched
@@ -4471,7 +4602,7 @@ def add_unread_wiring(d: Decision, code: list[str], wired: dict, tables: FamilyT
     unread = [f for f in code if f in WIRING_FILES and f not in wired]
     if not unread:
         return
-    touched = d.families | d.frontend_families | {
+    touched = d.families | d.frontend_families | d.code_families | d.kernel_families() | {
         family_of(head_catalog[m]) for m in d.new_models if m in (head_catalog or {})}
     if not d.devkit_everything:
         touched |= d.devkit_families
@@ -4901,6 +5032,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     gpu_fams = gpu_families(head_catalog)
     d.gpu_smallest = gpu_smallest_models(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
+    folder_models = xclbin_folder_models(head_catalog)
     tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
     # A pull request's edits of the shared files a model is wired in by,
     # read as that model's (see BUILTIN_BACKENDS).
@@ -4939,7 +5071,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             if hit is None:
                 continue
         if hit and hit[1]:
-            add_family_hit(d, path, hit)
+            add_family_hit(d, path, hit, folder_models=folder_models)
             d.gpu_path_families |= gpu_path_hit(path, hit, gpu_fams)
             if GPU_FRONTEND.match(path) and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models,"
@@ -5121,10 +5253,12 @@ def drop_unlisted_families(d: Decision, head_catalog: dict[str, dict]) -> None:
     model the plan could run."""
     if head_catalog:
         known = {family_of(e) for e in head_catalog.values()}
-        gone = (d.families | d.frontend_families) - known
+        gone = (d.families | d.frontend_families | d.code_families | d.kernel_families()) - known
         if gone:
             d.families -= gone
             d.frontend_families -= gone
+            d.code_families -= gone
+            d.kernel_models = {m: family for m, family in d.kernel_models.items() if family not in gone}
             d.reasons.append(f"not in the head catalog, so not tested: {', '.join(sorted(gone))}")
 
 
@@ -5269,8 +5403,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             decision.reasons.append(f"{decision.tier_block}: its reach is not known file by file, so the whole "
                                     "tier runs (no panel)")
     if decision.one_model_families():
-        decision.reasons.append("reached through their frontend alone: the pr tier tests one model of each of "
+        decision.reasons.append("reached through code every model of theirs runs alone (a frontend, an engine), not "
+                                "their catalog entries: the pr tier tests one model of each of "
                                 + ", ".join(sorted(decision.one_model_families())) + " (one_model_families)")
+    if decision.kernel_models_value():
+        decision.reasons.append("reached through their kernels: the pr tier requires one model per family of "
+                                + decision.kernel_models_value().replace(",", ", ")
+                                + ", downloaded whatever its size (kernel_models)")
     # Here, not in decide: it decides nothing, and ci_select.py's compare
     # and the HRX pin's second decision would derive both sides' tables again.
     if git and files and any(FAMILY_TABLE_INPUTS.match(f) for f in files):

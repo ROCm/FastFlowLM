@@ -43,6 +43,7 @@ has_children: true
 - [Parakeet-TDT](parakeet-tdt-v2/) (FLM v1.0.17 or later)
 - [Qwen3-Reranker](qwen3-reranker/) (FLM v1.0.17 or later)
 - [EmbeddingGemma 2](embeddinggemma2/) (FLM v1.0.17 or later)
+- [Sweep Next-Edit](sweep-next-edit/) (FLM v1.0.17 or later)
 - [Inkling](inkling/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 - [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later)
 - [Flint](flint/) (FLM v1.0.17 or later)

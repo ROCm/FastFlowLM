@@ -46,6 +46,7 @@
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
 #include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
+#include "models/sweep_next_edit/flm/aie2p/sweep_next_edit_npu.hpp"
 
 #if defined(FLM_MINICPM_V_FAKE_ENGINE)
 #include "AutoModel/minicpm_v_q80_fake_engine.hpp"
@@ -136,6 +137,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
     RegisterFlm<bonsai_npu>(registry, "bonsai");
     RegisterFlm<phi4_npu>(registry, "phi4");
+    RegisterFlm<sweep_next_edit_npu>(registry, "sweep-next-edit");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,
