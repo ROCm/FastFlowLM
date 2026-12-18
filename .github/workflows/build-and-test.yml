@@ -47,9 +47,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # catalog entries (a new model's among them), a changed test's suite or, for
 # a draft family of two kinds of drafter, any of its code or kernels: a
 # family it reaches only through code every model of it runs (its frontend,
-# its engine; changes.py one_model_families) gets one model, and the models
-# whose kernels it changes (changes.py kernel_models) one of them per
-# family, required as a new model is. A model the change adds to
+# its engine; changes.py one_model_families) gets one model, and each kernel
+# output it changes runs on the smallest model that loads it, unless a model
+# the run tests anyway does (changes.py kernel_models), required as a new
+# model is. A model the change adds to
 # src/model_list.json, or whose weights it republishes (new files, hashes in
 # src/model_info.json, or a raised flm_min_version), is tested whatever its
 # size: the test jobs get 600 minutes, of which the new models' downloads get
@@ -78,10 +79,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # committed. The packages are then what main would ship after the swap
 # (below), and one NPU test pass tests them: the four portable test jobs
 # run the union of the product's selection and the staged files' (one model
-# of each family of the staged engines; one per family of the staged
-# kernels' models and the new models, required), even when only the dev
-# kit changed. The Linux and Windows, XRT and HRX portable packages build
-# for that even then. The
+# of each family of the staged engines; the smallest model that loads each
+# staged kernel output, unless a model the run tests anyway does, and the
+# new models, required), even when only the dev kit changed. The Linux and
+# Windows, XRT and HRX portable packages build for that even then. The
 # product builds wait for the dev-kit builds that stage on such a pull
 # request (devkit-engines when it stages engines, devkit-xclbins whenever
 # anything is staged); a pull request whose dev-kit builds stage nothing
@@ -412,10 +413,12 @@ jobs:
       # (their frontend, modeling_*; their engine; a subsystem's code; a
       # model's wiring); the product test jobs test one model of each
       # (npu_test plan.py), not every model as for families. kernel-models
-      # (changes.py kernel_models): the models whose kernels it changes, bar
-      # those of a family in families; the product test jobs require one of
-      # them per family, whatever its size. Every other event (the weekly
-      # run among them) names their families in families.
+      # (changes.py kernel_models): the models its changed kernels run on,
+      # for each changed kernel output the smallest model that loads it,
+      # unless a model the run tests anyway does (a family in families, a
+      # new model); the product test jobs require each, whatever its size.
+      # Every other event (the weekly run among them) names their families
+      # in families.
       one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
       kernel-models: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.kernel-models || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
@@ -443,9 +446,9 @@ jobs:
       # ASR set and the server panel too), comment-only Python and engine
       # build timings as no change (drop_unchanged). A merge queue entry gets
       # its pull request's answer (changes.py Decision.pr_selection), one model
-      # of a family its code reaches and one per family of the models whose
-      # kernels it changes among it (one-model-families, kernel-models);
-      # pushes and the nightly always get the whole tier.
+      # of a family its code reaches and the models its changed kernels run on
+      # among it (one-model-families, kernel-models); pushes and the nightly
+      # always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
       # a pull request whose change reaches beyond the families it names; the
@@ -1445,9 +1448,11 @@ jobs:
           DEVKIT_KERNEL_MODELS: ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.bench-models || '[]' }}
           SUITES: ${{ needs.changes.outputs.suites }}
           PRODUCT_FAMILIES: ${{ needs.changes.outputs.families }}
-          # The product's families reached through code or kernels alone: the
-          # staged engines' families join the former, the staged kernels'
-          # models the latter (devkit_stage.py).
+          # The product's families reached through code alone, which the
+          # staged engines' families join, and the models its changed
+          # kernels run on, which the staged kernels' picks join (a staged
+          # kernel one of them loads needs no pick of its own:
+          # devkit_stage.py).
           ONE_MODEL_FAMILIES: ${{ needs.changes.outputs.one-model-families }}
           PRODUCT_KERNEL_MODELS: ${{ needs.changes.outputs.kernel-models }}
           NEW_MODELS: ${{ needs.changes.outputs.new-models }}
@@ -2017,11 +2022,12 @@ jobs:
   # dev kit's one NPU test pass: when devkit-stage staged files into their
   # packages, they run the union of the product's selection and the staged
   # files' (devkit-stage's suites, families, one-model families: the staged
-  # engines' families, one model each; kernel models: the staged kernels'
-  # models, one per family; and required models: the new models), even when
-  # no product suite runs. They get 600 minutes when models are required or
-  # kernel models given, by devkit-stage or changes (npu_test plan.py
-  # requires one kernel model per family, whatever its size). devkit_swap.py
+  # engines' families, one model each; kernel models: for each staged kernel
+  # output, the smallest model that loads it, unless a model the run tests
+  # anyway does; and required models: the new models), even when no product
+  # suite runs. They get 600 minutes when models are required or kernel
+  # models given, by devkit-stage or changes (npu_test plan.py requires each
+  # kernel model, whatever its size). devkit_swap.py
   # counts a system's and runtime's staged files as tested when its job
   # passed (TEST_JOBS: keep their names). Their npu_test harness is the pull
   # request's own (its merge commit), as for any product change: one pass
