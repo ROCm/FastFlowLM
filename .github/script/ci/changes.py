@@ -885,7 +885,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 # an added file. Only C/C++ sources: host.mk is parsed by make bitstream and
 # -includes host/*.d. minicpm_ocr/vision_overlay/, MiniCPM_V_Q80/vision_overlay/,
 # MiniCPM_V_Q80/vision_overlay2/ and MiniCPM_V_Q80/prefill_overlay/ are left out: their bitstream recipes write and
-# compare host/op_configs.hpp and host/overlay_layout.hpp.
+# compare host/op_configs.hpp and host/overlay_layout.hpp. So is Bonsai/prefill_overlay/ (its check_engine).
 # The regex is the shape; xclbin_no_bitstream() also requires host/ or
 # visualize.py to sit directly in the deepest build unit (build_units.json)
 # holding the file, so a unit named host, or a host/ inside a unit's kernel
@@ -893,7 +893,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
 XCLBIN_NO_BITSTREAM = re.compile(
-    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/)(?:[^/]+/)+"
+    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/|Bonsai/prefill_overlay/)(?:[^/]+/)+"
     r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
 
 
@@ -1156,6 +1156,8 @@ ENGINES = {
     # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
     ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
+    # Bonsai-8B (1-bit Qwen3-8B): its own engine and frontend.
+    ("bonsai",):                             ("bonsai",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("embedding_gemma2",):                   ("embed-gemma2",),

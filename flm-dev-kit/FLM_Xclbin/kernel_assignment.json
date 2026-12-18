@@ -774,6 +774,15 @@
         "prefill_overlay.xclbin": "xclbins-Hy_MT2_1.8B_prefill_overlay"
       }
     },
+    "bonsai:8b": {
+      "folder": "Bonsai-8B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-Bonsai_decoding",
+        "prefill_attn.xclbin": "xclbins-Bonsai_prefill_attn",
+        "prefill_mm.xclbin": "xclbins-Bonsai_prefill_mm",
+        "prefill_overlay.xclbin": "xclbins-Bonsai_prefill_overlay"
+      }
+    },
     "r2t2:1.7b": {
       "folder": "Confucius4-R2T2-NPU2",
       "kernels": {
