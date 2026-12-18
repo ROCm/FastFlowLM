@@ -656,6 +656,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_context = false;
     bool missing_prompt_incompatible = false;
     bool any_exact_context_miss = false;
+    std::string exact_miss_detail;
     bool any_estimated_context_miss = false;
     bool any_estimated_output_miss = false;
     const long long req_out = signals.requested_output_tokens.value_or(0);
@@ -740,7 +741,17 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                     ctx_ok = *fit.prompt_tokens < c.context_length &&
                              required_output <= (c.context_length - *fit.prompt_tokens);
                 }
-                if (!ctx_ok) any_exact_context_miss = true;
+                if (!ctx_ok) {
+                    any_exact_context_miss = true;
+                    if (exact_miss_detail.empty() && fit.prompt_tokens.has_value() && c.context_length > 0) {
+                        exact_miss_detail = c.tag + " rendered " + std::to_string(*fit.prompt_tokens) +
+                                            " tokens vs window " + std::to_string(c.context_length);
+                        if (fit.max_output_tokens.has_value() && strict_output_budget && req_out > 0) {
+                            exact_miss_detail += " (offered output " + std::to_string(*fit.max_output_tokens) +
+                                                 " < requested " + std::to_string(req_out) + ")";
+                        }
+                    }
+                }
                 handled_context = true;
             }
         }
@@ -803,10 +814,10 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         }
     }
 
-    // Tier-1A: If all otherwise-capable candidates missed ONLY on a rough non-ASCII cold estimate
-    // whose byte/4 floor still fits, pass the largest-window candidate(s) through with a warning so
-    // exact tokenization decides (never defensively rejecting a working cold 1-model install).
-    if (eligible.empty() && !estimated_uncertain_misses.empty()) {
+    // Tier-1A (Auto only, when warnings_out != nullptr): If all otherwise-capable candidates missed
+    // ONLY on a rough non-ASCII cold estimate whose byte/4 floor still fits, pass the largest-window
+    // candidate(s) through with a warning so exact tokenization decides.
+    if (eligible.empty() && warnings_out != nullptr && !estimated_uncertain_misses.empty()) {
         long long max_ctx = 0;
         for (const auto& item : estimated_uncertain_misses) {
             if (item.candidate.context_length > max_ctx) max_ctx = item.candidate.context_length;
@@ -887,7 +898,9 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (missing_prompt_incompatible) reqs.push_back("compatible prompt tokens");
     if (missing_context) {
         if (any_exact_context_miss && !any_estimated_context_miss) {
-            reqs.push_back("context capacity for rendered prompt and requested output");
+            reqs.push_back(exact_miss_detail.empty()
+                ? std::string("context capacity for rendered prompt and requested output")
+                : ("context capacity (" + exact_miss_detail + ")"));
         } else if (any_estimated_output_miss) {
             reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) +
                            " estimated prompt + " + std::to_string(req_out) + " requested output tokens");
@@ -1075,6 +1088,7 @@ RouteResult select_route_from_eligible(const RequestSignals& signals,
         for (const auto& c : eligible) {
             if (c.tag == chosen_tag) {
                 if (!c.supports_manual_thinking_budget) {
+                    res.thinking_budget_degraded = true;
                     if (c.thinking) {
                         res.warnings.push_back(
                             "thinking_budget_ignored: model '" + chosen_tag +

@@ -278,8 +278,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         }
 
         // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (normalized before
-        // --auto-models validation so 'flm serve auto --auto-models ...' works identically).
-        if (parsed_args.command == "serve" && !vm.count("version") && parsed_args.model_tag == "auto") {
+        // --auto-models and --model-dir validation so it behaves identically to --auto-model).
+        const bool positional_auto =
+            parsed_args.command == "serve" && !vm.count("version") && parsed_args.model_tag == "auto";
+        if (positional_auto) {
             parsed_args.auto_model = true;
             parsed_args.model_tag = "model-faker";
         }
@@ -403,11 +405,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         }
 
         // Handle all options
-        if (vm.count("model_tag")) {
-            const auto raw_tag = vm["model_tag"].as<std::string>();
-            if (!(parsed_args.command == "serve" && !vm.count("version") && raw_tag == "auto")) {
-                parsed_args.model_tag = raw_tag;
-            }
+        if (vm.count("model_tag") && !positional_auto) {
+            parsed_args.model_tag = vm["model_tag"].as<std::string>();
         }
 
         // --model-dir names the model, so it replaces the tag instead of adding to it
@@ -421,7 +420,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                              "flm " << parsed_args.command << " --model-dir <folder> --family <family>" << std::endl;
                 return false;
             }
-            if (vm.count("model_tag")) {
+            if (vm.count("model_tag") && !positional_auto) {
                 std::cerr << "Error: --model-dir replaces the model tag; give one or the other, not both" << std::endl;
                 return false;
             }

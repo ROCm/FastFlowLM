@@ -1358,12 +1358,21 @@ void test_wp75_novice_auto_routing() {
         CHECK(r_sole_cold.warnings.size() == 1 &&
               r_sole_cold.warnings[0].find("context_estimate_uncertain:") == 0);
 
-        // Warm Exact overflow remains a hard 400 rejection (never silently passed through).
+        // Named preview (warnings_out == nullptr) keeps strict rejection without Tier-1A passthrough.
+        {
+            std::vector<Candidate> named_elig;
+            std::vector<CandidateEvaluation> named_evals;
+            std::string named_err;
+            CHECK(!filter_candidates(sig_zh, {cold_4k}, named_elig, named_evals, named_err));
+        }
+
+        // Warm Exact overflow remains a hard 400 rejection naming rendered prompt vs window (never passed through).
         auto warm_4k_over = cold_4k;
         warm_4k_over.warm = true;
         warm_4k_over.context_fit = CandidateContextFit{ContextCheckSource::Exact, 4096, 0, ""};
         const auto r_warm_over = select_route(sig_zh, std::nullopt, {warm_4k_over}, dev, settings);
-        CHECK(!r_warm_over.ok && r_warm_over.error_status == 400);
+        CHECK(!r_warm_over.ok && r_warm_over.error_status == 400 &&
+              r_warm_over.error_message.find("rendered 4096 tokens vs window 4096") != std::string::npos);
 
         // Huge CJK prompt where even byte/4 floor (7504) exceeds 4096 -> hard 400 immediately.
         std::string huge_zh;
@@ -1387,16 +1396,16 @@ void test_wp75_novice_auto_routing() {
         auto llama_no_think = make_candidate("llama3.2:3b", "npu", "3B", false, false, true, false, 32768);
 
         const auto r_with_q3 = select_route(sig, std::nullopt, {qwen35, qwen3_npu}, dev, settings);
-        CHECK(r_with_q3.ok && r_with_q3.model == "qwen3:8b" && r_with_q3.warnings.empty());
+        CHECK(r_with_q3.ok && r_with_q3.model == "qwen3:8b" && r_with_q3.warnings.empty() && !r_with_q3.thinking_budget_degraded);
 
         const auto r_degrade_think = select_route(sig, std::nullopt, {llama_no_think, qwen35}, dev, settings);
-        CHECK(r_degrade_think.ok && r_degrade_think.model == "qwen3.5:4b");
+        CHECK(r_degrade_think.ok && r_degrade_think.model == "qwen3.5:4b" && r_degrade_think.thinking_budget_degraded);
         CHECK(r_degrade_think.warnings.size() == 1 &&
               r_degrade_think.warnings[0].find("thinking_budget_ignored:") == 0 &&
               r_degrade_think.warnings[0].find("standard reasoning") != std::string::npos);
 
         const auto r_degrade_plain = select_route(sig, std::nullopt, {llama_no_think}, dev, settings);
-        CHECK(r_degrade_plain.ok && r_degrade_plain.model == "llama3.2:3b");
+        CHECK(r_degrade_plain.ok && r_degrade_plain.model == "llama3.2:3b" && r_degrade_plain.thinking_budget_degraded);
         CHECK(r_degrade_plain.warnings.size() == 1 &&
               r_degrade_plain.warnings[0].find("does not support thinking") != std::string::npos);
     }

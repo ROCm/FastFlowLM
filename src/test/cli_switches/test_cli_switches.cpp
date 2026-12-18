@@ -151,6 +151,13 @@ void test_auto_model_flags() {
     }
     {
         program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto", "--model-dir", "./pkg", "--family", "qwen3.5"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+        TEST_REQUIRE(args.model_dir == "./pkg" && args.family == "qwen3.5");
+    }
+    {
+        program_args_t args;
         TEST_REQUIRE(parse({"flm", "run", "auto"}, args));
         TEST_REQUIRE(!args.auto_model);
         TEST_REQUIRE(args.model_tag == "auto");
