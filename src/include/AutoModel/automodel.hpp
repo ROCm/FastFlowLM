@@ -120,6 +120,10 @@ struct chat_meta_info_t {
 	///       prompt, and the turn starts right after the message's text: insert()
 	///       trims no prompt tokens and generate() feeds no preamble of its own.
 	bool continue_final_message = false;
+	// Raw text and assistant continuations both keep the entire prefix and
+	// start with the prefill sample. Only the latter renders chat messages.
+	bool text_completion = false;
+	bool preserve_prompt_tokens() const { return text_completion || continue_final_message; }
 	/// \brief Why insert() returned false, for the reply to the client; empty when it did not say
 	/// \note A cancelled prefill leaves it empty: stop_reason (CANCEL_DETECTED) tells that case.
 	std::string error_message;
@@ -226,6 +230,9 @@ protected:
     std::string eos_token;
     std::string boi_token;
     std::string eoi_token;
+    bool add_completion_bos_ = false;
+    std::vector<int> _encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                    const std::string& rendered);
     bool has_bos_token;
     int bos_token_id;
     std::vector<int> eos_token_ids;
