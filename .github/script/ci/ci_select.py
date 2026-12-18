@@ -24,14 +24,15 @@ oga-hipep path, the dev-kit link inputs).
 
 The semantic parts are changes.py's, imported rather than copied: the
 catalog diff (families, new weights, oga-hipep entries), the engine and
-frontend family lookup (and changes.add_family_hit, which keeps a frontend's
-families to one model each on a pull request), the dev-kit engine families
-and bench selection (devkit_bench_select.py), the headers the from-source
-build includes, the audio wording of shared server lines, the swap-commit
-rules, and what a pull request and its merge queue entry read by content
-rather than path (a new model's wiring, changes.model_wiring; comment-only
-Python and engine build timings, changes.drop_unchanged). Until the cutover
-the two must agree;
+frontend family lookup (and changes.add_family_hit, which keeps the families
+code reaches to one model each on a pull request and its merge queue entry,
+and a kernel folder's to its models), the dev-kit engine families and bench
+selection (devkit_bench_select.py), the headers the from-source build
+includes, the audio wording of shared server lines, the swap-commit rules,
+and what a pull request and its merge queue entry read by content rather
+than path (a new model's wiring, changes.model_wiring; comment-only Python
+and engine build timings, changes.drop_unchanged). Until the cutover the two
+must agree;
 test_select.py replays the last 100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
@@ -778,6 +779,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     gpu_fams = changes.gpu_families(head_catalog)
     d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
+    folder_models = changes.xclbin_folder_models(head_catalog)
     tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
     # changes.py's reading of a pull request's model wiring (changes.model_wiring):
     # the registries' and the link list's lines reach their families alone.
@@ -811,9 +813,22 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             if hit is None:
                 continue
         if hit and hit[1]:
-            # A frontend's families are one model each on a pull request
-            # (changes.FRONTEND, one_model_families), anything else's in full.
-            changes.add_family_hit(d, path, hit)
+            if m.rule.impact == "suite":
+                # A suite's own file naming the families its pr tier lists no
+                # model of: changes.SUITE_FAMILIES, every model (families),
+                # as changes.py adds them for the file's TEST_SCOPES suite.
+                new = set(hit[1]) - d.families
+                if new:
+                    d.families |= new
+                    d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))} (its suite lists no pr "
+                                     "model: every model)")
+            else:
+                # changes.add_family_hit: code's families (a frontend's, an
+                # engine's) are one model each on a pull request or a merge
+                # queue entry (one_model_families), a kernel folder's models
+                # one per family (kernel_models), a draft family of two kinds
+                # of drafter in full.
+                changes.add_family_hit(d, path, hit, folder_models=folder_models)
             d.gpu_path_families |= changes.gpu_path_hit(path, hit, gpu_fams)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
