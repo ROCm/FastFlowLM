@@ -24,7 +24,7 @@ def get(api, path):
         return json.load(r)
 
 
-@case(tier="variant", sensitive=("os",), guards="#1152, #1160")
+@case(tier="variant", scope="once", sensitive=("os",), guards="#1152, #1160")
 def device_load_snapshot(api: Api) -> None:
     data = get(api, '/v1/flm/devices')
     expect(set(data) == {'server', 'devices', 'sampled_at', 'system_memory_available_bytes'}, str(data))
@@ -48,7 +48,7 @@ def device_load_snapshot(api: Api) -> None:
            and type(s['queued_requests']) is int and s['queued_requests'] >= 0, str(s))
 
 
-@case(tier="full", sensitive=("os",), guards="#1160")
+@case(tier="full", scope="once", sensitive=("os",), guards="#1160")
 def activity_belongs_to_the_serving_process(api: Api) -> None:
     kind = os.environ.get('FLM_TEST_DEVICE_LOAD')
     if not kind:

@@ -110,8 +110,11 @@ inputs:
     default: ""
   panel:
     description: >
-      "server" or "http": on the pr tier, the chat suite runs that panel's
-      models instead of one model of every family (detect-changes panel).
+      "server", "http" or "model": on the pr tier, the chat suite runs that
+      panel's models instead of one model of every family (detect-changes
+      panel); "model", the stand-in for a model change's shared code, also
+      runs its model in api and prefix_cache in place of their fixed models,
+      and no other suite's fixed models.
     required: false
     default: ""
   families-only:
@@ -154,9 +157,10 @@ runs:
   steps:
     # A runner takes one job at a time, so an flm left running from an earlier
     # job's workspace is stale and holds the NPU: a new server then hangs at
-    # start. Only processes under the runner's work directory are touched,
-    # never one a person started. One that survives SIGKILL is stuck in the
-    # NPU driver, and only a reboot frees the runner.
+    # start. Only processes under the runner's work directory are touched
+    # (its path and a separator: not a sibling such as _work2), never one a
+    # person started. One that survives SIGKILL is stuck in the NPU driver,
+    # and only a reboot frees the runner.
     - name: Clear stale flm processes (Linux)
       if: runner.os == 'Linux'
       shell: bash
@@ -177,7 +181,7 @@ runs:
       if: runner.os == 'Windows'
       shell: powershell
       run: |
-        $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+        $work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar
         $stale = Get-Process -Name flm -ErrorAction SilentlyContinue |
           Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }
         if (-not $stale) { exit 0 }

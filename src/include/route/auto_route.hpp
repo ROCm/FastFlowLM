@@ -44,6 +44,9 @@ struct RequestSignals {
     bool has_raw_image = false;
     bool has_audio = false;
     bool has_tools = false;  ///< effective tools (false when tools empty or tool_choice == "none")
+    bool has_forced_tool_choice = false;  ///< validated tool_choice is REQUIRED or FUNCTION
+    bool has_tool_history = false;        ///< role=="tool"/"function" or non-empty tool_calls in messages
+    bool has_history = false;             ///< multi-turn history (assistant/tool turns, continuation, or >1 user msg)
     bool requires_multi_turn = false;  ///< assistant history or an assistant continuation
     bool stream = false;
     bool has_system = false;
@@ -51,6 +54,44 @@ struct RequestSignals {
     bool prompt_tokens_exact = false;
     std::optional<long long> requested_output_tokens;
 };
+
+enum class CapabilityTier : int {
+    Tier0 = 0,     ///< productivity (reviewed)
+    Tier1 = 1,     ///< agent-capable (reviewed)
+    Tier2 = 2,     ///< general assistant (reviewed)
+    Tier3 = 3,     ///< fast (reviewed)
+    Unranked = 4,  ///< eligible unreviewed / custom / non-scoped backend
+    Excluded = 5,  ///< dedicated or single-turn (excluded from conversational Auto)
+};
+
+inline const char* capability_tier_to_string(CapabilityTier t) {
+    switch (t) {
+        case CapabilityTier::Tier0: return "tier0";
+        case CapabilityTier::Tier1: return "tier1";
+        case CapabilityTier::Tier2: return "tier2";
+        case CapabilityTier::Tier3: return "tier3";
+        case CapabilityTier::Unranked: return "unranked";
+        case CapabilityTier::Excluded: return "excluded";
+    }
+    return "unranked";
+}
+
+enum class RequestClass {
+    Agent,            ///< forced tool choice or supplied tool-call/result history
+    Demanding,        ///< valid d3 hard (non-Agent)
+    ReliableDefault,  ///< default for ambiguous/interactive/optional-tools/no-d3
+    Fast,             ///< text-only, tool-free, history-free, valid d3 easy AND background
+};
+
+inline const char* request_class_to_string(RequestClass c) {
+    switch (c) {
+        case RequestClass::Agent: return "agent";
+        case RequestClass::Demanding: return "demanding";
+        case RequestClass::ReliableDefault: return "reliable";
+        case RequestClass::Fast: return "fast";
+    }
+    return "reliable";
+}
 
 enum class ContextCheckSource { Estimated, Exact, Unknown };
 
@@ -239,6 +280,25 @@ inline bool parse_auto_models_list(std::string_view raw, std::vector<std::string
 /// Examples: "0.8B" -> 0.8, "30B-A3B" -> 30.0, "8B+0.36B" -> 8.0, "300M" -> 0.3, "local" -> nullopt.
 std::optional<double> parse_parameter_size(std::string_view raw);
 
+/// \brief Whether a backend participates in the reviewed capability-tier lookup table.
+inline bool is_capability_ranked_backend(std::string_view backend) {
+    return backend == "flm" || backend == "oga-hipep";
+}
+
+/// \brief Exact reviewed capability disposition for a canonical package tag on its backend.
+/// Scoped to native "flm" and "oga-hipep"; unreviewed/custom/other-backend tags return Unranked.
+CapabilityTier capability_tier_for(std::string_view tag, std::string_view backend);
+
+/// \brief Whether a candidate is excluded from the conversational Auto pool (single-turn or dedicated).
+inline bool is_auto_pool_excluded(const Candidate& candidate) {
+    return candidate.single_turn ||
+           capability_tier_for(candidate.tag, candidate.backend) == CapabilityTier::Excluded;
+}
+
+/// \brief Deterministic request class computed independently of the candidate pool.
+RequestClass classify_request(const RequestSignals& signals,
+                              const std::optional<DecisionAnswer>& decision);
+
 /// \brief Extract deterministic routing signals from a validated OpenAI Chat Completions body.
 /// Never counts base64 image/audio payloads as prose tokens.
 RequestSignals extract_request_signals(const ojson& request, bool tools_effective);
@@ -273,9 +333,10 @@ constexpr bool model_family_supports_raw_image(std::string_view family) {
 }
 
 /// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
+/// When exclude_auto_ineligible is true, single-turn and dedicated packages are excluded upstream.
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
-                       std::string& error_message);
+                       std::string& error_message, bool exclude_auto_ineligible = false);
 
 /// \brief Whether querying d3 can change the selected model over this eligible set.
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,

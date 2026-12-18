@@ -8,7 +8,13 @@
 /// \note Nothing is constructed: no engine library is loaded (they are delay-loaded),
 ///       and neither an NPU nor a GPU is needed. Built with the oga-hipep backend and
 ///       without the core backend, like the Windows XRT product build of this suite.
+/// \note On a pull request an engine's library may be pending its dev-kit swap; the engine
+///       is then registered with the factory of engine_swap_pending.hpp (CMakeLists.txt).
+///       The last test checks that factory on an engine whose members are declared and never
+///       defined. The static_asserts after that engine check that the factory's macro still
+///       refuses an engine FlmBackend could not build.
 #include "AutoModel/model_backend.hpp"
+#include "engine_swap_pending.hpp"
 #include "test_support.hpp"
 
 #include <cstddef>
@@ -16,12 +22,61 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+using flm::backend::BackendContext;
 using flm::backend::BackendFeature;
 using flm::backend::BackendRegistry;
 using flm::backend::BackendTraits;
 using flm::backend::kFlmBackendId;
 using flm::backend::kOgaHipepBackendId;
+
+/// \brief an engine pending its dev-kit swap: it declares what an engine header declares,
+///        and none of it is defined
+class engine_pending_swap : public causal_lm {
+public:
+    engine_pending_swap(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L = 4096);
+    ~engine_pending_swap() override;
+    buffer<bf16> forward(int ids) override;
+    buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
+    void set_context_length(int L) override;
+    void load_weights(Q4NX& q4nx) override;
+    void update_max_length(uint32_t MAX_L) override;
+    void clear_context() override;
+    buffer<bf16> get_k_cache(int layer_idx, int idx) override;
+    buffer<bf16> get_v_cache(int layer_idx, int idx) override;
+    int get_current_context_length() override;
+    int checkpoint() override;
+    int restore() override;
+};
+FLM_ENGINE_SWAP_PENDING(engine_pending_swap)
+
+// FLM_ENGINE_SWAP_PENDING asserts FlmBackendEngine<Engine>, so it fails the build on an
+// engine FlmBackend<Engine> could not build, as the product's compile of that does:
+
+/// \brief built from one more argument than FlmBackend passes
+class engine_with_another_constructor : public engine_pending_swap {
+public:
+    engine_with_another_constructor(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L,
+                                    bool extra);
+};
+static_assert(!flm::backend::FlmBackendEngine<engine_with_another_constructor>);
+
+/// \brief a causal_lm that overrides none of its pure virtuals
+class engine_left_abstract : public causal_lm {
+public:
+    engine_left_abstract(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L = 4096);
+};
+static_assert(!flm::backend::FlmBackendEngine<engine_left_abstract>);
+
+/// \brief built, loaded and cleared as an engine is, but no causal_lm
+class engine_not_a_causal_lm {
+public:
+    engine_not_a_causal_lm(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L = 4096);
+    void load_weights(Q4NX& q4nx);
+    void clear_context();
+};
+static_assert(!flm::backend::FlmBackendEngine<engine_not_a_causal_lm>);
 
 namespace {
 
@@ -81,6 +136,14 @@ void TestTheNpuBackendOfMiniCpmVStatesNoFeature() {
     }
 }
 
+void TestTheFactoryOfAnEnginePendingItsSwapNamesNoSymbolOfIt() {
+    // none of engine_pending_swap is defined: the general flm_factory would not link for it,
+    // and this one names nothing of it, so the test links without a library
+    const flm::backend::BackendFactory factory = flm::backend::flm_factory<engine_pending_swap>();
+    RequireContains(RequireThrows<std::runtime_error>([&] { factory(BackendContext{}); }),
+                    "engine_pending_swap is not linked");
+}
+
 }  // namespace
 
 int main() {
@@ -88,6 +151,8 @@ int main() {
             "only minicpm-v-4.7 on oga-hipep states the chat batch");
     RunTest(TestTheNpuBackendOfMiniCpmVStatesNoFeature,
             "the NPU backend of minicpm-v-4.7 states no feature");
+    RunTest(TestTheFactoryOfAnEnginePendingItsSwapNamesNoSymbolOfIt,
+            "the factory of an engine pending its swap names no symbol of it");
     std::cout << "All builtin backend tests passed\n";
     return 0;
 }

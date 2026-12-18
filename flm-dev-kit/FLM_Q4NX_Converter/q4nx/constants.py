@@ -49,6 +49,8 @@ class ModelArch(IntEnum):
     GEMMA4_MTP = auto()
     EMBEDDING_GEMMA2 = auto()
     GEMMA4_MOE = auto()
+    BONSAI_8B = auto()
+    FLINT = auto()
     SWEEP_NEXT_EDIT = auto()
 
 
@@ -123,6 +125,10 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
     # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
     ModelArch.GEMMA4_MTP: [],
+    # Bonsai-8B (prism-ml, 1-bit Q1_0) reports general.architecture = "qwen3": only reached with -f bonsai-8b.
+    ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
+    # RecursiveSI Flint 1.1 reports general.architecture = "flint".
+    ModelArch.FLINT: ["flint"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -168,4 +174,6 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
     ModelArch.EMBEDDING_GEMMA2: "embedding_gemma2.json",
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
+    ModelArch.BONSAI_8B: "bonsai_8b.json",
+    ModelArch.FLINT: "flint.json",
 }

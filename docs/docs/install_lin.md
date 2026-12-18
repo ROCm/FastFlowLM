@@ -31,7 +31,7 @@ This article will help you:
 
 ### Supported processors
 
-FastFlowLM on Linux requires an **AMD XDNA2 NPU**.
+NPU models (the `flm` family, for example `qwen3.5:9b`) on Linux require an **AMD XDNA2 NPU**. GPU models (the `-oga-hipep` family) do not need an NPU. They need a supported AMD GPU and the hip-ep package; see [oga-hipep](instructions/cli.md#oga-hipep-oga-models-on-the-gpu).
 
 | Ryzen AI family | Codename | Status |
 |---|---|---|

@@ -67,6 +67,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Qwen3.8 MTP](#qwen38-mtp)
 - [Hy-Memory](#hy-memory)
 - [MiniCPM5](#minicpm5)
+- [Flint](#flint)
 - [Qwen4](#qwen4)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
@@ -719,6 +720,24 @@ reading the decode weight buffers.
 | `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
 
+### Flint
+
+#### `flint1.1:40b-a2.5b` → `Flint-v1.1-NPU2`
+
+RecursiveSI Flint 1.1 (40B-A2.5B MoE, 49 layers). Layers 0 and 1 are dense (6,144 wide) and run on
+their own xclbin; one MoE xclbin serves the other 47 (256 experts of 512, top 6, sigmoid router, a
+1,024-wide shared expert). Attention has learned sinks, per-head QK norms, a 513-token sliding window
+on most layers and no RoPE on the full-attention ones. Batched prefill has its own overlay: a bfp16
+dequant_mm with a run-time row count and a fused GLU beside the prefill attention (sinks, sliding
+window), reading the decode weight buffers.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `dense_layer.xclbin` | `xclbins-Flint_dense_decoding` | Peano |
+| `moe_layer.xclbin` | `xclbins-Flint_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-Flint_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Flint_prefill_overlay` | Peano |
+
 ### Qwen4
 
 #### `qwen4:35b-a3b` → `Qwen4-35B-A3B-NPU2`
@@ -1074,6 +1093,20 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 |---|---|---|
 | `layer.xclbin` | `xclbins-Hy_MT2_1.8B_decoding` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Hy_MT2_1.8B_prefill_overlay` | Peano |
+
+### Bonsai
+
+#### `bonsai:8b` → `Bonsai-8B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-Bonsai_decoding` | Peano |
+| `prefill_attn.xclbin` | `xclbins-Bonsai_prefill_attn` | Peano |
+| `prefill_mm.xclbin` | `xclbins-Bonsai_prefill_mm` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Bonsai_prefill_overlay` | Peano |
+
+`prefill_overlay.xclbin` runs the prefill matmuls and attention in one hardware context; `prefill_mm.xclbin` and `prefill_attn.xclbin`
+are the fallback when the overlay cannot load (or with `BONSAI_PREFILL_OVERLAY=0`).
 
 ### Confucius4-R2T2 (Qwen3-ASR)
 

@@ -23,7 +23,8 @@ name: Dev-kit engines
 # than 4 minutes of engines (every engine: 14-24 minutes of engines, 23-32
 # minute jobs on Windows) into up to CI_ENGINE_SHARDS shards (repository
 # variable; unset: devkit_engine_shards.py's ENGINE_SHARDS, 6; 1: one job per
-# build, as before), longest engines first onto the least loaded shard.
+# build, as before), longest engines first onto the least loaded shard (and
+# the HRX builds of the smoke build, below, into two shards of one engine).
 # Each shard job ("win-xrt (shard 2 of 6)") builds the priority units and
 # its engines and uploads devkit-engine-shard-<key>-<n> (seven days, this run
 # only, a name devkit-stage's devkit-libs-* never matches); the assemble
@@ -50,7 +51,14 @@ name: Dev-kit engines
 # engines narrows a pull request's build to the engines devkit-stage stages
 # and the users of the changed ones (changes.py devkit_engines; the shared
 # priority units always build): devkit-libs-* then hold only those, and
-# the Linux singleton check reads the other engines from src/lib.
+# the Linux singleton check reads the other engines from src/lib. "smoke",
+# for a change to the dev-kit CI alone, bar the engine build CI (which
+# builds every engine), builds the engines
+# devkit_engine_seconds.json measures fastest (devkit_engine_shards.py
+# smoke_engines): on each OS the XRT build as one job of one engine, and the
+# HRX build as two shards of one engine each and their assemble job, so a
+# single job and a build split into shards both run; the nightly builds
+# every engine, in shards.
 #
 # No compiler cache: 21 of the 36 FLM_DLL Makefiles compile and link in one
 # g++ call, which ccache cannot cache (the other 15, such as gemma4e*,
@@ -63,7 +71,9 @@ on:
       engines:
         description: >
           Engines to build after the priority units (flm-dev-kit/FLM_DLL/detail
-          directory names, comma-separated), or "all".
+          directory names, comma-separated), "all", or "smoke" (the fastest:
+          one job per XRT build, two shards per HRX build, picked by
+          devkit_engine_shards.py).
         type: string
         default: all
       runtimes:
@@ -73,7 +83,7 @@ on:
   workflow_dispatch:
     inputs:
       engines:
-        description: Engines to build after the priority units (comma-separated detail/ names), or "all"
+        description: Engines to build after the priority units (comma-separated detail/ names), "all" or "smoke"
         type: string
         default: all
 

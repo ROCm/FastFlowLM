@@ -45,6 +45,14 @@ AUTO_MODEL_CASE = "routed_chat_json_sse_headers_and_named_isolation"
 # split pool, or r2t2, and are manual.
 AUTO_MODEL_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview",
                     AUTO_MODEL_CASE)
+AUTO_MODEL_EMPTY_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview")
+# Dedicated / single-turn catalog packages excluded from the conversational Auto pool (WP-71).
+AUTO_MODEL_EXCLUDED = frozenset({
+    "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
+    "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0",
+    "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+})
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
     "FLM_TEST_AUTO_MODEL": "on",
@@ -72,7 +80,10 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # on the primary package only once the merge queue tests the others
 # (CI_MQ_LIVE=true; until then on every package, as before), full only on the
 # nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
-# to the OS and a Linux HRX job those sensitive to the runtime.
+# to the OS and a Linux HRX job those sensitive to the runtime. The nightly's
+# Windows XRT job runs every case on NIGHTLY_WINDOWS_FULL_API only: its
+# other models run their core and OS-sensitive cases there, and every case
+# in the nightly's Linux XRT job.
 # FLM_CASE_TIERS=off runs every case on every tier, as before the tiers;
 # build-and-test.yml sets it for a release, which runs on the pr tier but has
 # no nightly to catch what the full cases would, and from vars.FLM_CASE_TIERS.
@@ -89,10 +100,29 @@ CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
 # gives both --primary-variant, which the harness's ctx.primary carries).
 PRIMARY_LABELS = ("linux-xrt", "windows-hipep")
 SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
+# The scheduled nightly's Windows XRT job (GITHUB_EVENT_NAME schedule, the
+# full tier, its own model list: no --models or --required-models) runs
+# every case on these models of plan.SUITE_MODELS' full api list: qwen3:0.6b,
+# Windows' pick on a pull request, with the cases gated on it, and
+# gpt-oss:20b, whose engine has failed on Windows alone (#1442). Each other
+# model there runs its core cases and those sensitive to what the job
+# names (--sensitive os, which reaches the full-tier #1160 guard), as on a
+# pull request's Windows XRT job: the Linux XRT nightly runs every case on
+# every model of the list, and the 7 models' variant and full cases took
+# about 46 of Windows XRT's 147 minutes on 2026-12-17. A model the change
+# adds, a module it changes and the rollback switch still run every case.
+NIGHTLY_WINDOWS_LABEL = "windows-xrt"
+NIGHTLY_WINDOWS_FULL_API = ("qwen3:0.6b", "gpt-oss:20b")
+# Modules whose every case such a model still runs there: gemma4-it:e2b's
+# image cases pass on no model of the whole contract above, and the
+# Windows pull request pick is qwen3:0.6b, so image decoding would
+# otherwise run on no Windows job.
+NIGHTLY_WINDOWS_EVERY_TIER = {"gemma4-it:e2b": ["test_images", "test_models"]}
+NIGHTLY_WINDOWS_WHY = "nightly: Linux XRT runs this model's variant and full cases"
 USAGE_MODULE = "openai_usage"
 USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
 # run_all.py --list: "test_x.case tier=core scope=model [sensitive=os]".
-LIST_LINE = re.compile(r"^(\S+) tier=(\w+) ")
+LIST_LINE = re.compile(r"^(\S+) tier=(\w+)(?: scope=(\w+))? ?")
 LIST_TIMEOUT = 120
 MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
 # A capped pick of a broad change (plan.api_capped): the cases of the modules
@@ -100,34 +130,67 @@ MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
 CAPPED_WHY = ("broad change: api capped to test_response_shape and the changed "
               "modules (plan.API_BROAD_FAMILIES)")
 
+# A case of scope once (flm_api.SCOPES) checks what the server does before
+# any model sees the request, or what no model changes: a refusal, a route,
+# a header, the catalog listing, device telemetry. One model per job runs it
+# (once_per_job): the job's first model whose run_all.py printed a PASS for
+# it, or a FAIL that reached the server; every later model gets it in
+# --skip-once and reports it left out with ONCE_WHY. The anchor is per case,
+# so a case that skipped on a model (an image case on a text model) or that
+# its run did not reach (a crash, a timeout) still runs on the next one. A
+# model whose selection is cut for it alone (a --core-only-models smoke
+# model, a capped pick, the Windows nightly's core-and-os models) anchors
+# nothing; a model the change adds runs every case, and every model runs
+# every case of the modules the change touches. Not tagged once, as each
+# model's own code runs them: the cases of test_connections that send a
+# chat request (a dropped connection reaches the frontend's own cancel
+# checks, #608; the slots its requests hold), continue_final_message
+# (legacy_empty_media_is_unset), the grammar each model's tokenizer compiles
+# (uncompilable_schema) and the Ollama route's logging
+# (test_generate_prompt_and_system_are_not_logged).
+ONCE_WHY = "scope once: ran with {model}"
+
 
 class CaseSelection:
     """The cases of this suite one job runs: tiers None means every CI tier
-    (sensitive then adds nothing); modules are those of which every case of
-    a CI tier runs whatever the tiers."""
+    (sensitive then adds nothing); modules are the ones the change touches,
+    of which every case of a CI tier runs whatever the tiers, and so of
+    every_tier, which the job runs in full for other reasons. why is the
+    reason deselect() gives for the cases the tiers leave out, if not
+    their tier."""
 
     def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
-                 modules: list[str] | None = None, only_modules: list[str] | None = None):
+                 modules: list[str] | None = None, only_modules: list[str] | None = None,
+                 every_tier: list[str] | None = None, why: str = "", partial: bool = False):
         self.tiers = tiers
         self.sensitive = sensitive
         self.modules = list(modules or [])
         # A capped pick of a broad change (plan.api_capped): run_all.py runs
         # only these modules and the changed ones, and the usage script not.
         self.only_modules = None if only_modules is None else list(only_modules)
+        self.every_tier = list(every_tier or [])
+        self.why = why
+        # Cut for this model alone (core-only, capped, the Windows nightly's
+        # core-and-os rule): the scope-once cases it runs anchor nothing.
+        self.partial = partial
+        # The cases of scope once this model leaves out (--skip-once).
+        self.skip_once: list[str] = []
 
     def args(self) -> list[str]:
         """run_all.py's arguments for this selection."""
+        skip = ["--skip-once", ",".join(self.skip_once)] if self.skip_once else []
         if self.tiers is None:
-            return ["--tier", ",".join(CI_CASE_TIERS)]
+            return ["--tier", ",".join(CI_CASE_TIERS)] + skip
         args = ["--tier", ",".join(self.tiers)]
         if self.sensitive:
             args += ["--sensitive", ",".join(self.sensitive)]
-        run_all_modules = [m for m in self.modules if m != USAGE_MODULE]
+        changed = [m for m in self.modules if m != USAGE_MODULE]
+        run_all_modules = list(dict.fromkeys(changed + self.every_tier))
         if self.only_modules is not None:
             args += ["--modules", ",".join(dict.fromkeys(self.only_modules + run_all_modules))]
         if run_all_modules:
             args += ["--all-tiers", ",".join(run_all_modules)]
-        return args
+        return args + skip
 
     def runs_usage(self, tier: str | None) -> bool:
         """Whether the usage script, whose tests are of this tier, runs."""
@@ -142,22 +205,32 @@ class CaseSelection:
 def case_selection(ctx, model: str = "") -> CaseSelection:
     """Which cases ctx's job runs for model.
 
-    Every case of a CI tier runs off the pr tier, with the case tiers off
-    (FLM_CASE_TIERS, or the harness's ctx.case_tiers False), and for a model
-    the change adds (ctx.added). On the pr tier, core and variant run until
-    the merge queue is live (ctx.mq_live), then core only except on the
-    primary package (ctx.primary), and core alone for a model the run names
-    in ctx.core_only_models; the sensitivities the job names
-    (ctx.sensitive) run whatever their tier, and so does every case of a CI
-    tier in the modules the change touches (ctx.api_modules). Without those
-    harness fields they follow from the label and CI_MQ_LIVE.
+    Every case of a CI tier runs with the case tiers off (FLM_CASE_TIERS,
+    or the harness's ctx.case_tiers False), for a model the change adds
+    (ctx.added), and off the pr tier, but for a model of the scheduled
+    nightly's Windows XRT job outside NIGHTLY_WINDOWS_FULL_API
+    (nightly_windows_core), which runs its core and sensitive cases. On the
+    pr tier, core and variant run until the merge queue is live
+    (ctx.mq_live), then core only except on the primary package
+    (ctx.primary), and core alone for a model the run names in
+    ctx.core_only_models; the sensitivities the job names (ctx.sensitive)
+    run whatever their tier, and so does every case of a CI tier in the
+    modules the change touches (ctx.api_modules). Without those harness
+    fields they follow from the label and CI_MQ_LIVE.
     """
     tier = getattr(ctx, "tier", None)
     label = getattr(ctx, "label", "") or ""
     modules = list(getattr(ctx, "api_modules", None) or [])
     added = getattr(ctx, "added", None)
     if (os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False
-            or tier != "pr" or (model and callable(added) and added(model))):
+            or (model and callable(added) and added(model))):
+        return CaseSelection(None, None, modules)
+    if tier != "pr":
+        if nightly_windows_core(ctx, model):
+            sensitive = job_sensitivities(ctx, label)
+            return CaseSelection(["core"], sorted(sensitive) if sensitive else None, modules,
+                                 every_tier=NIGHTLY_WINDOWS_EVERY_TIER.get(model), why=NIGHTLY_WINDOWS_WHY,
+                                 partial=True)
         return CaseSelection(None, None, modules)
     mq_live = getattr(ctx, "mq_live", None)
     if mq_live is None:
@@ -166,20 +239,77 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     if primary is None:
         primary = label.startswith(PRIMARY_LABELS)
     tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
-    if model and model in (getattr(ctx, "core_only_models", None) or ()):
+    core_only = bool(model) and model in (getattr(ctx, "core_only_models", None) or ())
+    if core_only:
         tiers = ["core"]  # --core-only-models: its variant cases are the nightly's
-    sensitive = getattr(ctx, "sensitive", None)
-    if sensitive is None:
-        sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
-                          if label.startswith(prefix)), None)
+    sensitive = job_sensitivities(ctx, label)
     # A broad change caps the api picks of most touched families (plan.py
     # API_BROAD_FAMILIES): such a model runs the response shape module and the
-    # changed ones; the full contract stays on the OS pick and the server panel.
+    # changed ones; the full contract stays on the OS pick (the stand-in on
+    # both OSes with plan.py's stand-in panel, "model") and the server panel.
     plan = getattr(ctx, "plan", None)
     capped = plan.api_capped() if model and plan is not None and hasattr(plan, "api_capped") else set()
     only_modules = list(API_CAPPED_MODULES) if model in capped else None
     return CaseSelection(list(tiers) if tiers is not None else None,
-                         sorted(sensitive) if sensitive else None, modules, only_modules)
+                         sorted(sensitive) if sensitive else None, modules, only_modules,
+                         partial=core_only or only_modules is not None)
+
+
+def once_per_job(ctx) -> bool:
+    """Whether the cases of scope once run with one model per job
+    (ONCE_WHY): as the harness's own (Context.once_only), on the pr and
+    full tiers with the case tiers on; never with FLM_CASE_TIERS=off, which
+    a release and the rollback set."""
+    if os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False:
+        return False
+    once_only = getattr(ctx, "once_only", None)
+    if callable(once_only):
+        return bool(once_only())
+    return getattr(ctx, "tier", None) in ("pr", "full")
+
+
+def once_skips(ctx, model: str, selection: CaseSelection, once: dict[str, str] | None,
+               scopes: dict[str, tuple[str, str]] | None) -> dict[str, str]:
+    """The cases of scope once model leaves out, each with the model it ran
+    with: those in once (the job's anchors, case -> model) whose scope the
+    listing (scopes, case_tags) says is once, but none for a model the
+    change adds and none of the modules the change touches."""
+    added = getattr(ctx, "added", None)
+    if not once or scopes is None or not once_per_job(ctx) or (callable(added) and added(model)):
+        return {}
+    changed = set(selection.modules)
+    skips = {name: ran_with for name, ran_with in once.items()
+             if scopes.get(name, ("", ""))[1] == "once" and name.split(".")[0] not in changed}
+    if selection.only_modules is not None:
+        # A capped pick runs these modules only; the others' cases say so.
+        runs = set(selection.only_modules) | set(selection.every_tier)
+        skips = {name: ran_with for name, ran_with in skips.items() if name.split(".")[0] in runs}
+    return skips
+
+
+def job_sensitivities(ctx, label: str):
+    """The sensitivities the job names: the harness's ctx.sensitive (even
+    empty), else those of its label (SENSITIVE_BY_LABEL), else None."""
+    sensitive = getattr(ctx, "sensitive", None)
+    if sensitive is None:
+        sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
+                          if label.startswith(prefix)), None)
+    return sensitive
+
+
+def nightly_windows_core(ctx, model: str) -> bool:
+    """Whether model runs only its core and sensitive cases because it is
+    one of the scheduled nightly's own models in its Windows XRT job, and
+    not one of NIGHTLY_WINDOWS_FULL_API. Never for a run that names its
+    models or required models, nor for a dispatch on the full tier, say one
+    to chase a Windows failure: those run every case, and so does a run
+    without GITHUB_EVENT_NAME (by hand, or the npu-test action's clean-env)."""
+    plan = getattr(ctx, "plan", None)
+    return (getattr(ctx, "tier", None) == "full" and bool(model)
+            and (getattr(ctx, "label", "") or "").startswith(NIGHTLY_WINDOWS_LABEL)
+            and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+            and not getattr(plan, "only_models", None) and not getattr(plan, "required", None)
+            and model not in NIGHTLY_WINDOWS_FULL_API)
 
 
 def usage_tier(script: Path) -> str | None:
@@ -193,6 +323,13 @@ def list_cases(run_all: Path, args: list[str],
     """The cases run_all.py picks with these selection arguments (none:
     every case), by name, with their tiers; None if it cannot list them,
     after appending why to errors."""
+    tags = case_tags(run_all, args, errors)
+    return None if tags is None else {name: tier for name, (tier, _) in tags.items()}
+
+
+def case_tags(run_all: Path, args: list[str],
+              errors: list[str] | None = None) -> dict[str, tuple[str, str]] | None:
+    """list_cases with each case's scope: name -> (tier, scope)."""
     why = ""
     try:
         out = subprocess.run([sys.executable, str(run_all), "--list", *args],
@@ -204,7 +341,8 @@ def list_cases(run_all: Path, args: list[str],
         why = f"cannot run run_all.py --list {' '.join(args)}: {e}"
     else:
         if out.returncode == 0:
-            return {m.group(1): m.group(2) for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
+            return {m.group(1): (m.group(2), m.group(3) or "model")
+                    for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
         why = (f"run_all.py --list {' '.join(args)} exited {out.returncode}: "
                f"{(out.stderr or out.stdout).strip()[-300:]}")
     print(f"  [{NAME}] {why}", flush=True)
@@ -269,20 +407,26 @@ def run_all_modules(run_all: Path) -> set[str] | None:
 
 
 def deselect(ctx, model: str, every_case: dict[str, str] | None,
-             picked: dict[str, str] | None, run_modules: set[str] | None = None) -> None:
+             picked: dict[str, str] | None, run_modules: set[str] | None = None,
+             why: str = "", once: dict[str, str] | None = None) -> None:
     """Reports the cases of run_all.py this job leaves out for model in
     ctx.deselected, as the harness does its own (Case.gate): the summary
     counts them and results.json lists them. A manual case is among them on
     every job, the nightly too. run_modules, for a capped pick of a broad
-    change, the modules it runs: the cases of the others say so (CAPPED_WHY)."""
+    change, the modules it runs: the cases of the others say so (CAPPED_WHY).
+    once, the cases of scope once it leaves out (once_skips): each names the
+    model it ran with (ONCE_WHY). why, if given, is the reason of the others
+    in place of their tier (CaseSelection.why)."""
     if every_case is None or picked is None:
         return
     for name, tier in every_case.items():
         if name not in picked:
-            why = MANUAL_WHY if tier == "manual" else f"{tier} tier"
+            reason = MANUAL_WHY if tier == "manual" else why or f"{tier} tier"
+            if tier != "manual" and once and name in once:
+                reason = ONCE_WHY.format(model=once[name])
             if tier != "manual" and run_modules is not None and name.split(".")[0] not in run_modules:
-                why = CAPPED_WHY
-            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier, "why": why})
+                reason = CAPPED_WHY
+            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier, "why": reason})
 
 
 # test_device_load.activity_belongs_to_the_serving_process (the #1160 guard)
@@ -340,18 +484,26 @@ def run(ctx) -> None:
         "FLM_LOG_CONTENT": LOG_CONTENT,
         "FLM_LOG_RAW_OUTPUT": LOG_CONTENT,
     }) as server:
+        # The cases of scope once that ran, each with the model it ran with
+        # (once_skips): later models leave them out.
+        once: dict[str, str] = {}
         for i, model in enumerate(models):
             try:
-                test_model(ctx, server, model, run_all, usage)
+                test_model(ctx, server, model, run_all, usage, once)
             except ServerGone:
                 ctx.not_attempted(NAME, models[i + 1:], "server could not be restarted")
                 raise
 
-    # Its routing is host logic, so one model will do: on a GPU backend run the
-    # smallest, which loads fastest, else the first.
-    anchor = (min(models, key=lambda m: (ctx.plan.model(m).size, m)) if getattr(ctx.plan, "backend", "")
-              else models[0])
-    test_auto_model_rules_only(ctx, anchor, auto_model_test)
+    # Its routing is host logic, so one conversational model will do: prefer non-excluded
+    # candidates (on a GPU backend the smallest, else the first). If every planned model is
+    # excluded from conversational Auto (e.g. a dedicated/single-turn-only family plan),
+    # verify the excluded-only empty-pool contract instead.
+    conversational = [m for m in models if not getattr(ctx.plan.model(m), "single_turn", False)
+                      and m not in AUTO_MODEL_EXCLUDED]
+    pool = conversational or models
+    anchor = (min(pool, key=lambda m: (ctx.plan.model(m).size, m)) if getattr(ctx.plan, "backend", "")
+              else pool[0])
+    test_auto_model_rules_only(ctx, anchor, auto_model_test, excluded_only=not conversational)
 
 
 def auto_model_changed(ctx, auto_model_test: Path) -> bool:
@@ -362,26 +514,32 @@ def auto_model_changed(ctx, auto_model_test: Path) -> bool:
     return bool(modules) and auto_model_test.stem in with_importers(auto_model_test.parent, modules)
 
 
-def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
+def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path, *,
+                               excluded_only: bool = False) -> None:
     """Runs the auto row, validation ordering and routed JSON/SSE/header
     contracts (AUTO_MODEL_CASES) on one rules-only --auto-model server.
 
-    Pinned to the already-planned first model via --auto-models (no --decision /
-    d3 sidecar, no new pulls), covering both NPU and GPU API plans.
+    Pinned to the already-planned anchor model via --auto-models (no --decision /
+    d3 sidecar, no new pulls), covering both NPU and GPU API plans. When the
+    entire planned model set is excluded from conversational Auto, verifies the
+    empty-pool contract (AUTO_MODEL_EMPTY_CASES, FLM_TEST_AUTO_EMPTY=1).
     """
+    cases = AUTO_MODEL_EMPTY_CASES if excluded_only else AUTO_MODEL_CASES
+    env = ({**AUTO_MODEL_ENV, "FLM_TEST_AUTO_EMPTY": "1", "FLM_TEST_NO_ENGINE": "1"}
+           if excluded_only else AUTO_MODEL_ENV)
     server_args = ["--auto-model", "--auto-models", model]
     always_thinks = ["--always-thinks"] if ctx.plan.model(model).always_thinks else []
-    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in AUTO_MODEL_CASES]
-    expected_summary = (len(AUTO_MODEL_CASES), 0, 0)
+    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in cases]
+    expected_summary = (len(cases), 0, 0)
     with ctx.server(f"{NAME}-auto-model", server_args) as server:
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout),
-                *always_thinks, *(arg for name in AUTO_MODEL_CASES for arg in ("-k", name))]
+                *always_thinks, *(arg for name in cases for arg in ("-k", name))]
         with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
                       os_reviewed="runs test_auto_model.py; routing is host logic") as case:
             case.gate(changed=auto_model_changed(ctx, auto_model_test))
             parser = RunAllParser(ctx, model, server, case_prefix=AUTO_MODEL_CASE_PREFIX)
             out = run_script(ctx, auto_model_test, args, model, AUTO_MODEL_TIMEOUT,
-                             on_line=parser.feed, extra_env=AUTO_MODEL_ENV)
+                             on_line=parser.feed, extra_env=env)
             case.data.update(out.data())
             parser.flush()
             expect(server.alive(),
@@ -391,13 +549,14 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
             if parser.summary != expected_summary or parser.cases != expected_cases:
                 case.data["output_tail"] = out.tail()
             expect(parser.summary == expected_summary,
-                   f"expected {len(AUTO_MODEL_CASES)} passed, 0 failed, 0 skipped from "
+                   f"expected {len(cases)} passed, 0 failed, 0 skipped from "
                    f"{auto_model_test.name}, got {parser.summary}")
             expect(parser.cases == expected_cases,
                    f"expected cases {expected_cases}, ran {parser.cases}")
 
 
-def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
+def test_model(ctx, server, model: str, run_all: Path, usage: Path,
+               once: dict[str, str] | None = None) -> None:
     # The first load on Windows: the model directory (SHGetFolderPathA or
     # FLM_MODEL_PATH), paths joined with backslashes and opened as ANSI, the
     # delay-loaded engine DLL. Every api case depends on it.
@@ -429,11 +588,15 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     known = run_all_modules(run_all)
     selection.modules = [m for m in changed
                          if m == USAGE_MODULE or (known is not None and m in known)]
+    selection.every_tier = [m for m in selection.every_tier if known is not None and m in known]
     errors: list[str] = []
     if known is None and any(m != USAGE_MODULE for m in changed):
         errors.append(f"no MODULES list in {run_all.name}: the changed modules "
                       f"run only the cases of this job's tiers")
-    every_case = list_cases(run_all, [], errors)
+    scopes = case_tags(run_all, [], errors)
+    every_case = None if scopes is None else {name: tier for name, (tier, _) in scopes.items()}
+    skips = once_skips(ctx, model, selection, once, scopes)
+    selection.skip_once = sorted(skips)
     picked = list_cases(run_all, selection.args(), errors)
     if every_case is None or picked is None:
         errors.append("the cases this job leaves out are not reported")
@@ -442,8 +605,9 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         # as if this job left nothing out.
         ctx.record(Result(NAME, "case_listing", WARN, model, "; ".join(errors)))
     run_modules = (None if selection.only_modules is None else
-                   set(selection.only_modules) | {m for m in selection.modules if m != USAGE_MODULE})
-    deselect(ctx, model, every_case, picked, run_modules)
+                   set(selection.only_modules) | {m for m in selection.modules if m != USAGE_MODULE}
+                   | set(selection.every_tier))
+    deselect(ctx, model, every_case, picked, run_modules, selection.why, skips)
     with ctx.case(NAME, "openai_api_test", model, server, tier="core",
                   os_reviewed="runs run_all.py as a process; its modules' cases carry "
                               "their own sensitivities") as case:
@@ -458,12 +622,17 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         expect(server.alive(), f"flm serve exited during run_all.py, in "
                                f"{parser.module} after {parser.last_case or 'no case'}")
         parser.check(out)
+    if once is not None and scopes is not None and not selection.partial and once_per_job(ctx):
+        for name in parser.ran:
+            if scopes.get(name, ("", ""))[1] == "once":
+                once.setdefault(name, model)
     tier = usage_tier(usage)
     if not selection.runs_usage(tier):
         capped = selection.only_modules is not None and tier != "manual"
         ctx.deselected.extend(
             {"suite": NAME, "case": name, "model": model, "tier": tier or "full",
-             "why": MANUAL_WHY if tier == "manual" else CAPPED_WHY if capped else f"{tier or 'full'} tier"}
+             "why": MANUAL_WHY if tier == "manual" else CAPPED_WHY if capped
+             else selection.why or f"{tier or 'full'} tier"}
             for name in USAGE_TESTS.values())
         return
     with ctx.case(NAME, "openai_usage", model, server, tier="core",
@@ -525,8 +694,8 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     if extra_env:
         env.update(extra_env)
     # The catalog the package under test ships (beside flm in the Linux portable tarball
-    # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
-    # Absolute: the script runs in its own directory.
+    # and the Windows zip), which its server reads, not the src/model_list.json the test
+    # jobs also get beside the test scripts. Absolute: the script runs in its own directory.
     flm = shutil.which(ctx.flm_bin) or ctx.flm_bin
     catalog = Path(flm).absolute().parent / "model_list.json"
     if catalog.is_file():
@@ -584,6 +753,8 @@ class RunAllParser:
         self.counts = {PASS: 0, FAIL: 0, SKIP: 0}
         self.last_case = ""
         self.cases: list[str] = []
+        # The cases that ran: a PASS, or a FAIL that reached the server.
+        self.ran: list[str] = []
         self._pending: Result | None = None
 
     def feed(self, line: str) -> str | None:
@@ -620,6 +791,9 @@ class RunAllParser:
             self.counts[self._pending.status] += 1
             self.last_case = self._pending.case
             self.cases.append(self._pending.case)
+            if self._pending.status == PASS or (self._pending.status == FAIL and not
+                                                self._pending.detail.startswith("cannot reach the server")):
+                self.ran.append(self._pending.case)
             self._pending = None
 
     def check(self, out: ScriptOutput) -> None:

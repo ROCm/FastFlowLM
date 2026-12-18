@@ -30,13 +30,16 @@ and "runtime" likewise (the Linux HRX job). A case whose code touches
 processes, sockets, paths, encodings or signals names one, or says in
 os_reviewed why it needs none (ci/test_sensitive_tags.py). scope is where
 the check's subject lives: "model" (the default), "family", or "once" for a
-check of the server that one model per job covers, which runs once per job
-once the merge queue is live. The tier gates nothing on the install and
-full tiers, whose own selection (plan.py, the suites' install checks) is
-unchanged. A model the change adds (--required-models) runs every case,
-whatever its tier: its own pull request is where it is tested in full. So
-does a case whose suite says the change touches what it runs
-(case.gate(changed=True)).
+check of the server that one model per job covers (a request it refuses
+before any model sees it), which runs with the first model of a job that
+runs it, on the pr and full tiers (Context.once_only); the api suite does
+the same with the API tests' once cases (suites/api.py). The tier gates
+nothing on the install and full tiers, whose own selection (plan.py, the
+suites' install checks) is unchanged. A model the change adds
+(--required-models) runs every case, whatever its tier and scope: its own
+pull request is where it is tested in full. A case whose suite says the
+change touches what it runs (case.gate(changed=True)) runs whatever its
+tier.
 --case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
 switch) turns the selection off, and every tier runs every case its suites
 reach, as before tiers. A case other than core calls case.gate() first,
@@ -116,8 +119,9 @@ class KnownFailures:
     case, models and labels (the job's --label) are fnmatch patterns; models
     and labels default to every one. A portable test job runs its chat
     part (the chat suite, and on a pull request whose chat suite runs a
-    panel beside api also asr, embedding, rerank and decision: run.py
-    chat_part) as a job of its own, labelled <label>-chat
+    panel beside api, any of plan.py PANELS, the stand-in "model" too, also
+    asr, embedding, rerank and decision: run.py chat_part) as a job of its
+    own, labelled <label>-chat
     (build-and-test.yml): an entry for that part's failures names
     <label>-chat, or <label>* for both parts. An entry for asr, embedding,
     rerank or decision names <label>* (or "*"): which part runs them, and
@@ -367,9 +371,10 @@ class Context:
         return self.tier != "pr" or suite in self.full_suites
 
     def once_only(self) -> bool:
-        """Whether a scope-once case runs with the first model only: the pr
-        tier's, once the merge queue is live and the case tiers are on."""
-        return self.case_tiers and self.tier == "pr" and self.mq_live
+        """Whether a scope-once case runs with one model per job only: on the
+        pr and full tiers, the case tiers on (the api suite asks the same of
+        the API tests' scope-once cases, suites/api.py once_per_job)."""
+        return self.case_tiers and self.tier in ("pr", "full")
 
     def record(self, result: Result) -> None:
         # A known failure is kept as a WARN copy: the caller's Result (a
@@ -522,13 +527,26 @@ def render_markdown(report: dict) -> str:
         # for that reason, not their tier: counted by model on their own.
         capped = sorted({d.get("model") for d in report["deselected"]
                          if str(d.get("why", "")).startswith("broad change:")})
-        rows = [d for d in report["deselected"] if not str(d.get("why", "")).startswith("broad change:")]
+        # The nightly's Windows XRT job leaves most api models' variant and
+        # full cases to its Linux XRT job (suites/api.py NIGHTLY_WINDOWS_WHY),
+        # not to another tier: counted on their own.
+        linux = [d for d in report["deselected"] if str(d.get("why", "")).startswith("nightly: Linux XRT")]
+        # A case of scope once ran in this job, with another model.
+        once = {(d.get("suite"), d.get("case")) for d in report["deselected"]
+                if str(d.get("why", "")).startswith("scope once:")}
+        apart = ("broad change:", "nightly: Linux XRT", "scope once:")
+        rows = [d for d in report["deselected"] if not str(d.get("why", "")).startswith(apart)]
         cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in rows}
         manual = sum(1 for tier in cases.values() if tier == "manual")
         tiered = len(cases) - manual
         left = [f"{tiered} cases left to another tier"] if tiered else []
         if manual:
             left.append(f"{manual} manual cases no CI job runs")
+        if linux:
+            left.append(f"{len({(d.get('suite'), d.get('case')) for d in linux})} cases left to the "
+                        f"Linux XRT nightly on {len({d.get('model') for d in linux})} models")
+        if once:
+            left.append(f"{len(once)} cases of scope once run with one model only")
         if capped:
             left.append(f"api capped on {len(capped)} models of a broad change")
         lines[-2] += f" {' and '.join(left)} (results.json lists them)."

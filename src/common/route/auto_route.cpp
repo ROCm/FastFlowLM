@@ -2,6 +2,7 @@
 /// \brief Pure automatic model routing implementation for WP-41.
 #include "route/auto_route.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -98,6 +99,111 @@ bool is_candidate_default(const Candidate& c, const DeviceState& dev) {
     return !dev.default_tag.empty() && c.tag == dev.default_tag;
 }
 
+bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
+    if (dev.exclusive_busy) return false;
+    if (c.device == "npu") return !dev.npu_busy;
+    if (c.device == "gpu") return !dev.gpu_busy;
+    return true;
+}
+
+// Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
+// 85 current aie2p + HiPEP tag aliases (8/20/14/30/13); the CPU catalog drift check enforces coverage.
+constexpr std::array<std::string_view, 8> kTier0Tags = {
+    "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
+    "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
+    "qwen3.8-flash-next-oga-hipep:125b-a6b",
+};
+
+constexpr std::array<std::string_view, 20> kTier1Tags = {
+    "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
+    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
+    "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
+    "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
+    "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",
+    "nemotron3.5-lightning-oga-hipep:30b-a3b", "step3.5-flash-oga-hipep:196b-a11b",
+    "flint1.1:40b-a2.5b", "minicpm-v-4.7-moe:35b-a3b",
+};
+
+constexpr std::array<std::string_view, 14> kTier2Tags = {
+    "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b", "gemma4-mtp:e4b",
+    "llama3.1:8b", "deepseek-r1:8b", "deepseek-r1-0528:8b", "qwen3:8b", "gpt-oss:20b",
+    "gpt-oss-sg:20b", "qwen2.5-it-oga-hipep:14b", "qwen2.5-coder-it-oga-hipep:14b",
+    "gpt-oss-oga-hipep:120b", "bonsai:8b",
+};
+
+constexpr std::array<std::string_view, 30> kTier3Tags = {
+    "nanbeige4.1:3b", "qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
+    "qwen3.5:4b", "qwen3.5-dflash2:4b", "minicpm-v-4.7:1b", "minicpm-v-4.7-bf16:1b",
+    "minicpm-v-4.7-q80:1b", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm3:1.7b",
+    "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
+    "llama3.2:1b", "llama3.2:3b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3-tk:4b",
+    "qwen3-it:4b", "qwen2.5-it:3b", "qwen2.5vl-it:3b", "gemma3-oga-hipep:4b",
+    "minicpm-v-4.7-oga-hipep:1b",
+};
+
+constexpr std::array<std::string_view, 13> kExcludedTags = {
+    "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
+    "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0",
+    "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+};
+
+template <size_t N>
+bool tag_in_list(std::string_view tag, const std::array<std::string_view, N>& list) {
+    return std::find(list.begin(), list.end(), tag) != list.end();
+}
+
+// Keep Core/dev04 pools (including mixed core + oga-hipep) on legacy ordering so unreviewed
+// core packages are never ranked behind Tier 3 oga-hipep entries.
+bool pool_uses_capability_policy(const std::vector<Candidate>& eligible) {
+    bool has_scoped = false;
+    for (const auto& c : eligible) {
+        if (c.backend == "core") return false;
+        if (is_capability_ranked_backend(c.backend)) has_scoped = true;
+    }
+    return has_scoped;
+}
+
+int tier_priority(CapabilityTier tier, RequestClass cls) {
+    const int t = static_cast<int>(tier);
+    return (cls == RequestClass::Fast && t <= 3) ? (3 - t) : t;
+}
+
+bool better_capability(const Candidate& a, const Candidate& b,
+                       RequestClass cls, const DeviceState& dev, bool preserve_warm) {
+    const int pa = tier_priority(capability_tier_for(a.tag, a.backend), cls);
+    const int pb = tier_priority(capability_tier_for(b.tag, b.backend), cls);
+    if (pa != pb) return pa < pb;
+    if (cls != RequestClass::Fast && a.context_length != b.context_length) {
+        return a.context_length > b.context_length;
+    }
+    const bool a_idle = is_candidate_idle(a, dev);
+    const bool b_idle = is_candidate_idle(b, dev);
+    const bool a_warm = is_candidate_warm(a, dev);
+    const bool b_warm = is_candidate_warm(b, dev);
+    if (preserve_warm) {
+        if (a_warm != b_warm) return a_warm;
+        if (a_idle != b_idle) return a_idle;
+    } else {
+        if (a_idle != b_idle) return a_idle;
+        if (a_warm != b_warm) return a_warm;
+    }
+    return a.tag < b.tag;
+}
+
+const Candidate* choose_capability_winner(RequestClass cls,
+                                          const std::vector<Candidate>& eligible,
+                                          const DeviceState& dev,
+                                          bool preserve_warm) {
+    const Candidate* best = nullptr;
+    for (const auto& c : eligible) {
+        if (!best || better_capability(c, *best, cls, dev, preserve_warm)) {
+            best = &c;
+        }
+    }
+    return best;
+}
+
 std::string join_strings(const std::vector<std::string>& items, std::string_view sep) {
     std::string out;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -149,6 +255,36 @@ std::optional<double> parse_parameter_size(std::string_view raw) {
     return billions;
 }
 
+CapabilityTier capability_tier_for(std::string_view tag, std::string_view backend) {
+    if (!is_capability_ranked_backend(backend)) return CapabilityTier::Unranked;
+    if (tag_in_list(tag, kExcludedTags)) return CapabilityTier::Excluded;
+    if (tag_in_list(tag, kTier0Tags)) return CapabilityTier::Tier0;
+    if (tag_in_list(tag, kTier1Tags)) return CapabilityTier::Tier1;
+    if (tag_in_list(tag, kTier2Tags)) return CapabilityTier::Tier2;
+    if (tag_in_list(tag, kTier3Tags)) return CapabilityTier::Tier3;
+    return CapabilityTier::Unranked;
+}
+
+RequestClass classify_request(const RequestSignals& signals,
+                              const std::optional<DecisionAnswer>& decision) {
+    if (signals.has_forced_tool_choice || signals.has_tool_history) {
+        return RequestClass::Agent;
+    }
+    if (decision.has_value()) {
+        if (decision->difficulty == Difficulty::Hard) {
+            return RequestClass::Demanding;
+        }
+        const bool can_fast =
+            !signals.stream &&
+            !signals.has_image && !signals.has_audio && !signals.has_tools &&
+            !signals.requires_multi_turn && !signals.has_tool_history && !signals.has_history;
+        if (can_fast && decision->difficulty == Difficulty::Easy && decision->background) {
+            return RequestClass::Fast;
+        }
+    }
+    return RequestClass::ReliableDefault;
+}
+
 RequestSignals extract_request_signals(const ojson& request, bool tools_effective) {
     RequestSignals sig;
     if (!request.is_object()) return sig;
@@ -161,9 +297,20 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
         sig.requires_multi_turn = continuation->get<bool>();
     }
     sig.has_tools = tools_effective;
+    if (tools_effective) {
+        if (const auto tc = request.find("tool_choice"); tc != request.end() && !tc->is_null()) {
+            if (tc->is_string() && *tc == "required") {
+                sig.has_forced_tool_choice = true;
+            } else if (tc->is_object() && tc->contains("type") && (*tc)["type"].is_string() &&
+                       (*tc)["type"] == "function") {
+                sig.has_forced_tool_choice = true;
+            }
+        }
+    }
 
     size_t text_bytes = 0;
     size_t message_count = 0;
+    size_t user_turn_count = 0;
     size_t image_count = 0;
     size_t audio_count = 0;
 
@@ -174,6 +321,8 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
             if (!msg.is_object()) continue;
             const std::string role = (msg.contains("role") && msg["role"].is_string())
                 ? msg["role"].get<std::string>() : std::string();
+            if (role == "user") ++user_turn_count;
+            if (role == "tool" || role == "function") sig.has_tool_history = true;
             sig.requires_multi_turn = sig.requires_multi_turn || role == "assistant";
             const bool is_sys = (role == "system" || role == "developer");
 
@@ -218,10 +367,12 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
                 audio_count += auds->size();
             }
             if (const auto calls = msg.find("tool_calls"); calls != msg.end() && calls->is_array() && !calls->empty()) {
+                sig.has_tool_history = true;
                 text_bytes += calls->dump().size();
             }
         }
     }
+    sig.has_history = sig.requires_multi_turn || sig.has_tool_history || (user_turn_count > 1);
 
     if (tools_effective) {
         if (const auto tools = request.find("tools"); tools != request.end() && tools->is_array() && !tools->empty()) {
@@ -445,7 +596,7 @@ AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candi
     AutoCapabilities agg;
     bool first = true;
     for (const auto& c : candidates) {
-        if (!c.completion || !c.installed) continue;
+        if (!c.completion || !c.installed || is_auto_pool_excluded(c)) continue;
         if (first) {
             agg.completion = true;
             agg.thinking = c.thinking;
@@ -465,7 +616,7 @@ AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candi
 
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
-                       std::string& error_message) {
+                       std::string& error_message, bool exclude_auto_ineligible) {
     eligible.clear();
     evaluations.clear();
     error_message.clear();
@@ -485,6 +636,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     const long long exact_req_out = req_out > 0 ? req_out : 1;
     for (const auto& c : all_candidates) {
         if (!c.completion || !c.installed) continue;
+        if (exclude_auto_ineligible && is_auto_pool_excluded(c)) continue;
         considered_tags.push_back(c.tag);
 
         std::vector<std::string> deficits;
@@ -695,17 +847,60 @@ std::pair<std::string, std::string> choose_from_eligible(
     return {pick_smallest(all_ptrs)->tag, "default-smallest"};
 }
 
+// In a mixed Core + reviewed (flm/oga-hipep) pool, first reduce the reviewed subset by
+// capability-tier ranking so a warm weaker-tier reviewed model never beats a stronger-tier
+// reviewed peer on non-Fast requests, then compare that winner against unreviewed Core
+// candidates with legacy size/warm ordering so Core packages are never demoted behind tiers.
+std::pair<std::string, std::string> choose_legacy_or_mixed(
+    const RequestSignals& signals,
+    const std::optional<DecisionAnswer>& decision,
+    bool is_hard,
+    bool is_background,
+    const std::vector<Candidate>& eligible,
+    const DeviceState& device_state) {
+    std::vector<Candidate> unscoped;
+    std::vector<Candidate> scoped;
+    for (const auto& c : eligible) {
+        if (is_capability_ranked_backend(c.backend)) scoped.push_back(c);
+        else unscoped.push_back(c);
+    }
+    if (!unscoped.empty() && scoped.size() > 1) {
+        const RequestClass req_class = classify_request(signals, decision);
+        const Candidate* best_scoped =
+            choose_capability_winner(req_class, scoped, device_state, signals.has_history);
+        std::vector<Candidate> reduced = std::move(unscoped);
+        if (best_scoped) reduced.push_back(*best_scoped);
+        return choose_from_eligible(signals, is_hard, is_background, reduced, device_state);
+    }
+    return choose_from_eligible(signals, is_hard, is_background, eligible, device_state);
+}
+
 }  // namespace
 
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
                                 const DeviceState& device_state, const RouteSettings& settings) {
     (void)settings;
     if (eligible.size() <= 1) return false;
-    const std::string first = choose_from_eligible(signals, false, false, eligible, device_state).first;
-    if (choose_from_eligible(signals, false, true, eligible, device_state).first != first) return true;
-    if (choose_from_eligible(signals, true, false, eligible, device_state).first != first) return true;
-    if (choose_from_eligible(signals, true, true, eligible, device_state).first != first) return true;
-    return false;
+    if (!pool_uses_capability_policy(eligible)) {
+        const DecisionAnswer d_ef{Difficulty::Easy, 1.0, false, 1.0};
+        const DecisionAnswer d_et{Difficulty::Easy, 1.0, true, 1.0};
+        const DecisionAnswer d_mt{Difficulty::Medium, 1.0, true, 1.0};
+        const DecisionAnswer d_hf{Difficulty::Hard, 1.0, false, 1.0};
+        const DecisionAnswer d_ht{Difficulty::Hard, 1.0, true, 1.0};
+        const std::string first = choose_legacy_or_mixed(signals, d_ef, false, false, eligible, device_state).first;
+        if (choose_legacy_or_mixed(signals, d_et, false, true, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_mt, false, true, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_hf, true, false, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_ht, true, true, eligible, device_state).first != first) return true;
+        return false;
+    }
+
+    const RequestClass base_cls = classify_request(signals, std::nullopt);
+    const RequestClass fast_cls = classify_request(signals, DecisionAnswer{Difficulty::Easy, 1.0, true, 1.0});
+    if (fast_cls == base_cls) return false;
+    const Candidate* base_w = choose_capability_winner(base_cls, eligible, device_state, signals.has_history);
+    const Candidate* fast_w = choose_capability_winner(fast_cls, eligible, device_state, signals.has_history);
+    return base_w && fast_w && base_w->tag != fast_w->tag;
 }
 
 RouteResult select_route_from_eligible(const RequestSignals& signals,
@@ -723,39 +918,82 @@ RouteResult select_route_from_eligible(const RequestSignals& signals,
         return res;
     }
 
-    if (eligible.size() == 1) {
+    if (!pool_uses_capability_policy(eligible)) {
+        if (eligible.size() == 1) {
+            res.ok = true;
+            res.model = eligible[0].tag;
+            res.rule = "single-candidate";
+            res.reasons.push_back("single_eligible_candidate");
+            return res;
+        }
+
+        bool is_hard = false;
+        bool is_background = false;
+        if (decision.has_value()) {
+            is_hard = decision->difficulty == Difficulty::Hard;
+            is_background = decision->background;
+            res.reasons.push_back(std::string("d3_difficulty:") + difficulty_to_string(decision->difficulty));
+            res.reasons.push_back(decision->background ? "d3_background:true" : "d3_background:false");
+        } else {
+            if (!decision_fallback_reason.empty()) {
+                res.reasons.push_back("d3_skipped:" + std::string(decision_fallback_reason));
+            }
+            is_hard = signals.has_tools || (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens);
+            is_background = !signals.stream;
+            if (signals.has_tools) res.reasons.push_back("rule_hard:tools");
+            if (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens) {
+                res.reasons.push_back("rule_hard:long_prompt");
+            }
+            if (is_background) res.reasons.push_back("rule_background:non_streamed");
+        }
+
+        auto [chosen, sub_rule] = choose_legacy_or_mixed(signals, decision, is_hard, is_background, eligible, device_state);
         res.ok = true;
-        res.model = eligible[0].tag;
-        res.rule = "single-candidate";
-        res.reasons.push_back("single_eligible_candidate");
+        res.model = std::move(chosen);
+        res.reasons.push_back("selected_by:" + sub_rule);
+        res.rule = decision.has_value() ? std::move(sub_rule) : std::string("rules-only");
         return res;
     }
 
-    bool is_hard = false;
-    bool is_background = false;
+    const RequestClass req_class = classify_request(signals, decision);
+    const Candidate* chosen = choose_capability_winner(req_class, eligible, device_state, signals.has_history);
+    const CapabilityTier chosen_tier = capability_tier_for(chosen->tag, chosen->backend);
+    const bool below_agent_target =
+        req_class == RequestClass::Agent &&
+        chosen_tier != CapabilityTier::Tier0 &&
+        chosen_tier != CapabilityTier::Tier1;
+
+    res.ok = true;
+    res.model = chosen->tag;
+    res.reasons.push_back(std::string("class:") + request_class_to_string(req_class));
+    res.reasons.push_back(std::string("selected_tier:") + capability_tier_to_string(chosen_tier));
+    if (eligible.size() == 1) {
+        res.reasons.push_back("single_eligible_candidate");
+    }
     if (decision.has_value()) {
-        is_hard = decision->difficulty == Difficulty::Hard;
-        is_background = decision->background;
         res.reasons.push_back(std::string("d3_difficulty:") + difficulty_to_string(decision->difficulty));
         res.reasons.push_back(decision->background ? "d3_background:true" : "d3_background:false");
-    } else {
-        if (!decision_fallback_reason.empty()) {
-            res.reasons.push_back("d3_skipped:" + std::string(decision_fallback_reason));
-        }
-        is_hard = signals.has_tools || (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens);
-        is_background = !signals.stream;
-        if (signals.has_tools) res.reasons.push_back("rule_hard:tools");
-        if (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens) {
-            res.reasons.push_back("rule_hard:long_prompt");
-        }
-        if (is_background) res.reasons.push_back("rule_background:non_streamed");
+    } else if (!decision_fallback_reason.empty()) {
+        res.reasons.push_back("d3_skipped:" + std::string(decision_fallback_reason));
+    }
+    if (signals.has_forced_tool_choice) {
+        res.reasons.push_back("agent_signal:forced_tool_choice");
+    }
+    if (signals.has_tool_history) {
+        res.reasons.push_back("agent_signal:tool_history");
+    }
+    if (below_agent_target) {
+        res.reasons.push_back("fallback:agent_below_target");
     }
 
-    auto [chosen, sub_rule] = choose_from_eligible(signals, is_hard, is_background, eligible, device_state);
-    res.ok = true;
-    res.model = std::move(chosen);
+    const std::string sub_rule = below_agent_target
+        ? std::string("agent-below-target")
+        : (eligible.size() == 1
+            ? std::string("single-candidate")
+            : (std::string("capability-") + request_class_to_string(req_class)));
     res.reasons.push_back("selected_by:" + sub_rule);
-    res.rule = decision.has_value() ? std::move(sub_rule) : std::string("rules-only");
+    res.rule = (below_agent_target || eligible.size() == 1 || decision.has_value())
+        ? sub_rule : std::string("rules-only");
     return res;
 }
 
@@ -764,7 +1002,8 @@ RouteResult select_route(const RequestSignals& signals, const std::optional<Deci
                          const RouteSettings& settings, std::string_view decision_fallback_reason) {
     RouteResult res;
     std::vector<Candidate> eligible;
-    if (!filter_candidates(signals, all_candidates, eligible, res.evaluations, res.error_message)) {
+    if (!filter_candidates(signals, all_candidates, eligible, res.evaluations, res.error_message,
+                           /*exclude_auto_ineligible=*/true)) {
         res.ok = false;
         return res;
     }

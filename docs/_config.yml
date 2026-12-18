@@ -175,6 +175,10 @@ docs_nav:
         url: "/docs/models/sweep-next-edit/"
       - label: Inkling
         url: "/docs/models/inkling/"
+      - label: Bonsai
+        url: "/docs/models/bonsai/"
+      - label: Flint
+        url: "/docs/models/flint/"
   - label: Benchmarks
     children:
       - label: Overview
@@ -245,3 +249,7 @@ docs_nav:
         url: "/docs/benchmarks/sweep-next-edit_results/"
       - label: Inkling
         url: "/docs/benchmarks/inkling_results/"
+      - label: Bonsai
+        url: "/docs/benchmarks/bonsai_results/"
+      - label: Flint
+        url: "/docs/benchmarks/flint_results/"

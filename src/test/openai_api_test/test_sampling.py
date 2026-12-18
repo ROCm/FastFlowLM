@@ -151,7 +151,7 @@ def settings_do_not_carry_over(api: Api) -> None:
     expect_same(api, plain, plain, "an earlier request's sampling fields carried over", between=contaminating)
 
 
-@case(tier="full")
+@case(tier="full", scope="once")
 def bad_repeat_last_n(api: Api) -> None:
     """repeat_last_n below -1, or not an integer, is refused."""
     expect_400(api, {"repeat_last_n": -2}, "repeat_last_n must be an integer")
@@ -159,7 +159,7 @@ def bad_repeat_last_n(api: Api) -> None:
     expect_400(api, {"repeat_last_n": "64"}, "repeat_last_n must be an integer")
 
 
-@case(tier="full")
+@case(tier="full", scope="once")
 def bad_seed(api: Api) -> None:
     """A seed that is not an integer is refused."""
     expect_400(api, {"seed": "7"}, "seed must be an integer")

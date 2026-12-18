@@ -79,7 +79,7 @@ request with images; mind this when the chat model and others already use most o
 
 ## Automatic Model Routing (Experimental)
 
-Add `--auto-model` (and optionally `--auto-models "<tag1>,<tag2>"`) to `flm serve` to enable `model: "auto"` on `POST /v1/chat/completions`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` enables dual-device busy bypass and semantic difficulty routing. See [Automatic Model Routing](auto_model_routing.md).
+Add `--auto-model` (and optionally `--auto-models "<tag1>,<tag2>"`) to `flm serve` to enable capability-based `model: "auto"` selection on `POST /v1/chat/completions`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Cooperating clients should send `model: "auto"` on turn one and reuse the returned canonical `model` tag on follow-up turns; combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` adds equal-tier dual-device load tie-breaking and optional fast-path classification. See [Automatic Model Routing](auto_model_routing.md).
 
 ## Set Context Length at Launch
 

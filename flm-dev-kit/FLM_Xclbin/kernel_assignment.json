@@ -362,6 +362,15 @@
         "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
+    "flint1.1:40b-a2.5b": {
+      "folder": "Flint-v1.1-NPU2",
+      "kernels": {
+        "dense_layer.xclbin": "xclbins-Flint_dense_decoding",
+        "moe_layer.xclbin": "xclbins-Flint_moe_decoding",
+        "lm_head.xclbin": "xclbins-Flint_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Flint_prefill_overlay"
+      }
+    },
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {
@@ -772,6 +781,15 @@
       "kernels": {
         "layer.xclbin": "xclbins-Hy_MT2_1.8B_decoding",
         "prefill_overlay.xclbin": "xclbins-Hy_MT2_1.8B_prefill_overlay"
+      }
+    },
+    "bonsai:8b": {
+      "folder": "Bonsai-8B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-Bonsai_decoding",
+        "prefill_attn.xclbin": "xclbins-Bonsai_prefill_attn",
+        "prefill_mm.xclbin": "xclbins-Bonsai_prefill_mm",
+        "prefill_overlay.xclbin": "xclbins-Bonsai_prefill_overlay"
       }
     },
     "r2t2:1.7b": {

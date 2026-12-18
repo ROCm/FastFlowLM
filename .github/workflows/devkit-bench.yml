@@ -479,7 +479,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar
           Get-Process -Name flm -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
             Stop-Process -Force -ErrorAction SilentlyContinue
@@ -613,7 +613,7 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: powershell
         run: |
-          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar
           Get-Process -Name flm -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
             Stop-Process -Force -ErrorAction SilentlyContinue

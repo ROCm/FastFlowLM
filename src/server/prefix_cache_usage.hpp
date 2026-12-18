@@ -29,5 +29,6 @@ inline nlohmann::ordered_json prefix_cache_usage_json(const prefix_cache_report_
     out["slots_max"] = r.slots_max;
     out["bytes_used"] = r.bytes_used;
     out["bytes_budget"] = r.bytes_budget;
+    if (!r.end_snapshots) out["end_snapshots"] = false; // shared heads only: no request saves its own end
     return out;
 }

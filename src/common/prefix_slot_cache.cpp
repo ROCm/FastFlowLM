@@ -61,6 +61,7 @@ prefix_cache_report_t PrefixSlotCache::report() const {
     r.slots_max = static_cast<int>(slot_limit());
     r.bytes_used = bytes_used();
     r.bytes_budget = budget_bytes();
+    r.end_snapshots = !boundary_only;
     return r;
 }
 

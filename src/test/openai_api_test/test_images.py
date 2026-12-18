@@ -179,43 +179,43 @@ def bare_base64(api: Api) -> None:
 # ---------------------------------------------------------------- refused
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def unsupported_formats(api: Api) -> None:
     """GIF, BMP and TIFF are refused by name."""
     for data, media_type, name in ((GIF, "image/gif", "GIF"), (BMP, "image/bmp", "BMP"), (TIFF, "image/tiff", "TIFF")):
         expect_400(api, ask(image_part(data_url(data, media_type))), f"unsupported image format {name}")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def truncated_png(api: Api) -> None:
     """A PNG cut short."""
     expect_400(api, ask(image_part(data_url(RED_PNG[: len(RED_PNG) // 2]))), "truncated or corrupt")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def not_an_image(api: Api) -> None:
     """Bytes that are no image at all."""
     junk = bytes((i * 151 + 7) % 256 for i in range(2048))
     expect_400(api, ask(image_part(data_url(junk))), "not a PNG, JPEG or WebP image")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def over_pixel_limit(api: Api) -> None:
     """An image larger than the pixel limit is refused from its header, before any decoding."""
     expect_400(api, ask(image_part(data_url(png(20000, 20000, pixels=False)))), "over the limit")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def empty_url(api: Api) -> None:
     expect_400(api, ask(image_part("")), "is empty")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def not_base64(api: Api) -> None:
     expect_400(api, ask(image_part("data:image/png;base64,!!!not*base64###")), "not valid base64")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def remote_url(api: Api) -> None:
     """http(s) URLs are not fetched."""
     expect_400(api, ask(image_part("https://example.com/cat.png")), "remote image URLs are not supported",
@@ -224,7 +224,7 @@ def remote_url(api: Api) -> None:
                param="messages[0].content[1].image_url.url")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def malformed_parts(api: Api) -> None:
     """image_url without url, image_url as a string, a non-image or non-base64 data URL."""
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "'image_url.url' is missing")
@@ -233,7 +233,7 @@ def malformed_parts(api: Api) -> None:
     expect_400(api, ask(image_part("data:image/png,abc")), "must be base64-encoded")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def image_outside_user_message(api: Api) -> None:
     """Images in a system or assistant message."""
     system = [{"role": "system", "content": [{"type": "text", "text": "Be brief."}, image_part(data_url(RED_PNG))]},
@@ -607,7 +607,7 @@ def anthropic_parallel_tool_image_binding_and_replay(api: Api) -> None:
                {"role": "user", "content": "Repeat only the LEFT and RIGHT colors in that order."}], colors)
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def one_bad_image_refuses_the_request(api: Api) -> None:
     """A good image next to a bad one: the whole request is refused, naming the bad part."""
     expect_400(api, ask(image_part(data_url(RED_PNG)), image_part(data_url(GIF, "image/gif"))), "content[2]")
@@ -620,7 +620,7 @@ def request_indices_before_user_merge(api: Api) -> None:
     expect_400(api, messages, "'image_url.url' is missing", param="messages[1].content[1].image_url.url")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def media_validation_precedes_model_load(api: Api) -> None:
     """The invalid backend would fail model loading, but must not mask the image error."""
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "'image_url.url' is missing",
@@ -640,12 +640,12 @@ def invalid_template_kwargs_still_precede_media(api: Api) -> None:
                param="chat_template_kwargs", chat_template_kwargs="yes")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def malformed_known_text(api: Api) -> None:
     expect_400(api, ask({"type": "text", "text": 42}), "must be a string", param="messages[0].content[1].text")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def malformed_audio_fields(api: Api) -> None:
     prefix = "messages[0].content[1].input_audio"
     expect_400(api, ask({"type": "input_audio", "input_audio": "wav"}), "must be an object", param=prefix)
