@@ -67,6 +67,12 @@ public:
     /// Builds the talker prompt like the reference (throws std::invalid_argument on a bad request).
     prompt build_prompt(const request& req) const;
 
+    /// Base voice clone, on the host (loaded on first use). Input: mono 24 kHz samples of the reference clip.
+    /// The speaker encoder's vector (request::speaker_vector, hidden_size floats); needs more than 384 samples.
+    std::vector<float> speaker_vector(const float* samples, size_t count);
+    /// The codec encoder's codes of the clip (request::ref_codes, frames x 16, frames = ceil(count / 1920)).
+    std::vector<int> reference_codes(const float* samples, size_t count);
+
     /// The talker's input row for the next step: the 16 code rows of the frame just made plus text_row.
     void frame_input(const int* codes16, const float* text_row, float* out) const;
 
@@ -131,6 +137,8 @@ public:
         ~codec_stream();
         codec_stream(codec_stream&&) noexcept;
         void push(const int* codes, int frames, std::vector<float>& samples);
+        /// frames whose samples are not needed (an ICL clone's reference codes): the state push() leaves, cheaper
+        void prime(const int* codes, int frames);
         void reset();
 
     private:
@@ -150,6 +158,8 @@ public:
     /// dropped) or after max_frames frames. The talker and the code predictor are loaded on first use;
     /// QWEN3_TTS_TALKER (npu | cpu; default npu when the NPU and its xclbins are there) and QWEN3_TTS_CP (cpu by default; npu opt-in) pick
     /// where each runs. The codec stream runs on its own thread beside the frames (QWEN3_TTS_CODEC_THREAD=0: in the loop).
+    /// An ICL clone (ref_codes) first primes the codec stream with the reference codes, so the audio is the reference's
+    /// decode of ref codes + new codes with the reference part cut off.
     struct synthesis_options {
         uint64_t seed = 0;
         int max_frames = 0;      ///< 0: generation_config.json's max_new_tokens

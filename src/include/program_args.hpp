@@ -30,6 +30,9 @@ struct program_args_t {
     std::string tts_instructions; // tts: --instructions (CustomVoice style instruction)
     std::string tts_language = "auto"; // tts: --language
     unsigned long long tts_seed = 0; // tts: --seed
+    std::string tts_ref_audio; // tts: --ref-audio, the clip whose voice the Base model clones (WAV / FLAC / MP3)
+    std::string tts_ref_text; // tts: --ref-text, the clip's transcript (ICL clone; empty: x-vector only)
+    bool tts_x_vector_only = false; // tts: --x-vector-only
     std::string tts_output = "speech.wav"; // tts: -o / --output, the WAV file to write
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool auto_model = false; // --auto-model: enable experimental automatic model routing (serve)

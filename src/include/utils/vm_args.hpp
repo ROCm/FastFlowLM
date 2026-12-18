@@ -115,6 +115,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "For tts: auto, or the language of the text (english, chinese, german, ...)")
             ("seed", po::value<unsigned long long>(&parsed_args.tts_seed)->default_value(0),
              "For tts: the sampling seed (the same seed gives the same audio on the same build)")
+            ("ref-audio", po::value<std::string>(&parsed_args.tts_ref_audio)->default_value(""),
+             "For tts with qwen3-tts:1.7b-base: the voice to clone, a WAV, FLAC or MP3 clip of 0.5 to 30 s")
+            ("ref-text", po::value<std::string>(&parsed_args.tts_ref_text)->default_value(""),
+             "For tts with --ref-audio: what the clip says (closest copy of the voice); without it only the voice timbre is used")
+            ("x-vector-only", po::bool_switch(&parsed_args.tts_x_vector_only),
+             "For tts with --ref-audio: use only the voice timbre, even with --ref-text")
             ("output,o", po::value<std::string>(&parsed_args.tts_output)->default_value("speech.wav"),
              "For tts: the WAV file to write (24 kHz, 16-bit, mono)")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
@@ -320,7 +326,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             std::cerr << "Error: --tts is only supported with serve; use `flm tts <tag> \"<text>\"` to speak a text" << std::endl;
             return false;
         }
-        for (const char* name : {"voice", "instructions", "language", "seed", "output"}) {
+        for (const char* name : {"voice", "instructions", "language", "seed", "output", "ref-audio", "ref-text", "x-vector-only"}) {
             if (!vm[name].defaulted() && parsed_args.command != "tts") {
                 std::cerr << "Error: --" << name << " is only supported with tts" << std::endl;
                 return false;
@@ -329,7 +335,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.command == "tts" && (parsed_args.model_tag.empty() || parsed_args.model_tag == "model-faker" ||
                                              parsed_args.tts_text.empty())) {
             std::cerr << "Error: usage: flm tts <model_tag> \"<text>\" [--voice v] [--instructions s] [--language l] "
-                         "[--seed n] [-o out.wav]" << std::endl;
+                         "[--ref-audio clip.wav [--ref-text \"...\"] [--x-vector-only]] [--seed n] [-o out.wav]" << std::endl;
             return false;
         }
         if (parsed_args.timestamps && (parsed_args.command != "run" || vm.count("version"))) {

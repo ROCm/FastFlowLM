@@ -30,6 +30,7 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -724,6 +725,16 @@ static int run_tts(model_list& models, ModelDownloader& downloader, const progra
     o.instructions = args.tts_instructions;
     o.language = args.tts_language;
     o.seed = args.tts_seed;
+    o.ref_text = args.tts_ref_text;
+    o.x_vector_only = args.tts_x_vector_only;
+    if (!args.tts_ref_audio.empty()) {
+        std::ifstream clip(args.tts_ref_audio, std::ios::binary);
+        if (!clip) {
+            header_print("ERROR", "cannot read --ref-audio " << args.tts_ref_audio);
+            return 1;
+        }
+        o.ref_audio.assign(std::istreambuf_iterator<char>(clip), std::istreambuf_iterator<char>());
+    }
     try {
         const Qwen3TTS::result r = tts.synthesize(o, tag);
         std::ofstream out(args.tts_output, std::ios::binary);
@@ -733,7 +744,8 @@ static int run_tts(model_list& models, ModelDownloader& downloader, const progra
             header_print("ERROR", "could not write " << args.tts_output);
             return 1;
         }
-        header_print("FLM", "Wrote " << args.tts_output << ": " << r.seconds << " s of speech, voice " << r.voice
+        header_print("FLM", "Wrote " << args.tts_output << ": " << r.seconds << " s of speech, "
+                            << (r.clone.empty() ? "voice " + r.voice : "cloned voice (" + r.clone + ")")
                             << ", language " << r.language << ", seed " << o.seed);
     } catch (const Qwen3TTS::request_error& e) {
         header_print("ERROR", e.what());

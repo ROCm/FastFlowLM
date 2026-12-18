@@ -9,9 +9,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 
+#include "audio/audio_reader.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "utils/utils.hpp"
@@ -91,12 +93,11 @@ std::string Qwen3TTS::parts() {
 }
 
 std::string Qwen3TTS::clone_message(const std::string& tag) {
-    return tag + " clones a voice from a sample (ref_audio, ref_text): voice clone arrives with a later FastFlowLM "
-                 "release. Use qwen3-tts:1.7b-customvoice with one of its voices for now.";
+    return tag + " speaks with its named voices; to clone a voice from a sample (ref_audio, optional ref_text) use "
+                 "qwen3-tts:1.7b-base";
 }
 
 void Qwen3TTS::check(const options& o, const std::string& tag) const {
-    if (is_base()) throw request_error(clone_message(tag), "model");
     if (o.text.empty()) throw request_error("'input' must be a non-empty string", "input");
     if (utf8_chars(o.text) > max_input_chars)
         throw request_error("'input' has " + std::to_string(utf8_chars(o.text)) + " characters; the limit is " +
@@ -105,9 +106,24 @@ void Qwen3TTS::check(const options& o, const std::string& tag) const {
     if (utf8_chars(o.instructions) > max_input_chars)
         throw request_error("'instructions' is longer than " + std::to_string(max_input_chars) + " characters",
                             "instructions");
-    const std::string voice = o.voice.empty() ? default_voice : lower(o.voice);
-    if (!contains(voices(), voice))
-        throw request_error("unknown voice '" + o.voice + "'; " + tag + " has: " + voices_text(), "voice");
+    if (is_base()) {
+        if (!o.voice.empty())
+            throw request_error(tag + " has no named voices: it clones the voice of 'ref_audio' (plus 'ref_text', its "
+                                "transcript, for the closest copy). Named voices: qwen3-tts:1.7b-customvoice", "voice");
+        if (!o.instructions.empty())
+            throw request_error(tag + " takes no 'instructions' (qwen3-tts:1.7b-customvoice does)", "instructions");
+        if (o.ref_audio.empty())
+            throw request_error(tag + " clones a voice: 'ref_audio' (a WAV, FLAC or MP3 clip of 0.5 to 30 s) is required",
+                                "ref_audio");
+        if (utf8_chars(o.ref_text) > max_input_chars)
+            throw request_error("'ref_text' is longer than " + std::to_string(max_input_chars) + " characters", "ref_text");
+    } else {
+        if (!o.ref_audio.empty() || !o.ref_text.empty() || o.x_vector_only)
+            throw request_error(clone_message(tag), o.ref_audio.empty() ? (o.ref_text.empty() ? "x_vector_only" : "ref_text") : "ref_audio");
+        const std::string voice = o.voice.empty() ? default_voice : lower(o.voice);
+        if (!contains(voices(), voice))
+            throw request_error("unknown voice '" + o.voice + "'; " + tag + " has: " + voices_text(), "voice");
+    }
     if (!contains(languages(), lower(o.language)))
         throw request_error("unknown language '" + o.language + "'; use one of: " + languages_text(), "language");
     if (o.temperature && !(*o.temperature > 0.0f && *o.temperature <= 2.0f))
@@ -124,6 +140,9 @@ std::vector<int> Qwen3TTS::tokenize(const std::string& text) {
     return tokenizer_->encode(qwen3_tts_npu::assistant_text(text));
 }
 
+static void clone_inputs(qwen3_tts_npu& engine, Tokenizer& tokenizer, const Qwen3TTS::options& o,
+                         qwen3_tts_npu::request& req, Qwen3TTS::result& r);
+
 Qwen3TTS::result Qwen3TTS::synthesize(const options& o, const std::string& tag,
                                       const std::function<void(const float*, size_t)>& on_audio,
                                       const std::function<bool()>& cancelled) {
@@ -136,13 +155,17 @@ Qwen3TTS::result Qwen3TTS::synthesize(const options& o, const std::string& tag,
     req.text_ids = tokenizer_->encode(qwen3_tts_npu::assistant_text(o.text));
     if (!o.instructions.empty()) req.instruct_ids = tokenizer_->encode(qwen3_tts_npu::instruct_text(o.instructions));
     req.language = lower(o.language);
-    req.speaker = o.voice.empty() ? default_voice : lower(o.voice);
-    req.non_streaming = true;
-
     result r;
+    if (is_base()) {
+        clone_inputs(*engine_, *tokenizer_, o, req, r);
+    } else {
+        req.speaker = o.voice.empty() ? default_voice : lower(o.voice);
+        req.non_streaming = true;
+    }
+
     r.voice = req.speaker;
     r.language = req.language;
-    r.input_tokens = (int)(req.text_ids.size() + req.instruct_ids.size());
+    r.input_tokens = (int)(req.text_ids.size() + req.instruct_ids.size() + req.ref_ids.size());
     r.prompt_rows = engine_->build_prompt(req).rows;
     const int room = std::max(1, context_rows() - r.prompt_rows);
     qwen3_tts_npu::sampling talker = engine_->talker_sampling();
@@ -183,6 +206,45 @@ Qwen3TTS::result Qwen3TTS::synthesize(const options& o, const std::string& tag,
                         << " s, RTFx " << rtfx << ", prompt " << r.prompt_rows << " rows, prefill " << s.time.prefill_ms
                         << " ms, first audio " << r.first_audio_ms << " ms" << (r.ended ? "" : ", hit max frames"));
     return r;
+}
+
+/// Base: the reference clip -> speaker vector (both clone modes) and, for ICL, reference codes and transcript ids
+static void clone_inputs(qwen3_tts_npu& engine, Tokenizer& tokenizer, const Qwen3TTS::options& o,
+                         qwen3_tts_npu::request& req, Qwen3TTS::result& r) {
+    using request_error = Qwen3TTS::request_error;
+    constexpr int sample_rate = Qwen3TTS::sample_rate;
+    constexpr double max_ref_seconds = Qwen3TTS::max_ref_seconds, min_ref_seconds = Qwen3TTS::min_ref_seconds;
+    double t = now_ms();
+    AudioReader reader;
+    audio_data_t clip;
+    if (!reader.load_audio_from_memory((const uint8_t*)o.ref_audio.data(), o.ref_audio.size(), clip, sample_rate,
+                                       MonoDownmixMode::MEAN) ||
+        clip.samples.empty())
+        throw request_error("'ref_audio' could not be decoded: send a WAV, FLAC or MP3 file", "ref_audio");
+    r.ref_seconds = (double)clip.samples.size() / sample_rate;
+    if (r.ref_seconds > max_ref_seconds || r.ref_seconds < min_ref_seconds) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "'ref_audio' is %.2f s long; use a clip of %.1f to %.0f s", r.ref_seconds,
+                      min_ref_seconds, max_ref_seconds);
+        throw request_error(text, "ref_audio");
+    }
+    r.ref_decode_ms = now_ms() - t;
+    t = now_ms();
+    req.speaker_vector = engine.speaker_vector(clip.samples.data(), clip.samples.size());
+    r.speaker_ms = now_ms() - t;
+    const bool icl = !o.x_vector_only && !o.ref_text.empty();
+    if (icl) {
+        t = now_ms();
+        req.ref_codes = engine.reference_codes(clip.samples.data(), clip.samples.size());
+        r.ref_codes_ms = now_ms() - t;
+        req.ref_ids = tokenizer.encode(qwen3_tts_npu::ref_text(o.ref_text));
+        r.ref_frames = (int)(req.ref_codes.size() / qwen3_tts_npu::code_groups);
+    }
+    req.non_streaming = false;
+    r.clone = icl ? "icl" : "x_vector";
+    header_print("FLM", "Qwen3-TTS voice clone (" << r.clone << "): " << r.ref_seconds << " s reference, decode "
+                        << r.ref_decode_ms << " ms, speaker encoder " << r.speaker_ms << " ms"
+                        << (icl ? ", codec encoder " + std::to_string(r.ref_codes_ms) + " ms" : std::string()));
 }
 
 std::string Qwen3TTS::to_pcm16(const float* samples, size_t count) {

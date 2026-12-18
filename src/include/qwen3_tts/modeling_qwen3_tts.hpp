@@ -27,6 +27,9 @@ public:
     static constexpr const char* default_voice = "vivian";
     /// OpenAI's limit on `input`, in characters (code points)
     static constexpr size_t max_input_chars = 4096;
+    /// Base voice clone: the reference clip's length limits (seconds, after decoding)
+    static constexpr double max_ref_seconds = 30.0;
+    static constexpr double min_ref_seconds = 0.5;
 
     /// a bad request (HTTP 400); param names the field
     struct request_error : std::invalid_argument {
@@ -49,6 +52,9 @@ public:
         std::optional<float> temperature, top_p, repetition_penalty;
         std::optional<int> top_k;
         std::optional<int> max_new_tokens;   ///< frames (80 ms each); capped at the context
+        std::string ref_audio;             ///< Base: the reference clip as a WAV / FLAC / MP3 file (bytes)
+        std::string ref_text;              ///< Base: the clip's transcript -> ICL clone; empty: x-vector-only clone
+        bool x_vector_only = false;        ///< Base: x-vector-only clone even with ref_text
     };
 
     struct result {
@@ -62,6 +68,10 @@ public:
         std::string voice, language;
         double seconds = 0;           ///< audio length
         double wall_ms = 0, first_audio_ms = 0;
+        std::string clone;            ///< Base: "icl" or "x_vector"; empty for CustomVoice
+        double ref_seconds = 0;       ///< Base: the reference clip's length
+        int ref_frames = 0;           ///< Base ICL: the reference codes' frames
+        double ref_decode_ms = 0, speaker_ms = 0, ref_codes_ms = 0;   ///< Base: decode + resample, speaker / codec encoder
     };
 
     Qwen3TTS(flm_rt::device* device, bool enable_preemption);
@@ -83,10 +93,11 @@ public:
     /// "talker=npu cp=host"
     std::string parts();
 
-    /// the reason every Base request is refused until voice cloning lands
+    /// the hint for voice-clone fields sent to a CustomVoice model
     static std::string clone_message(const std::string& tag);
 
-    /// \throws request_error for a bad voice, language, instructions or sampling value, or a Base model
+    /// \throws request_error for a bad voice, language, instructions, sampling or clone field (Base: ref_audio is
+    ///         required, voice and instructions are refused; CustomVoice: clone fields are refused)
     void check(const options& o, const std::string& tag) const;
 
     /// \param on_audio each block of samples as soon as the codec made it (optional)

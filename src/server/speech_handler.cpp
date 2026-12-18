@@ -7,6 +7,8 @@
 #include "rest_handler.hpp"
 
 #include <cmath>
+#include <string_view>
+#include <utility>
 
 #include "base64.hpp"
 #include "error_model.hpp"
@@ -96,6 +98,38 @@ std::string read_sampling(const json& request, Qwen3TTS::options& o) {
     return "";
 }
 
+/// reads ref_audio (base64 in JSON, optionally a data: URL; raw bytes under __ref_audio_bytes from a multipart
+/// file field), ref_text and x_vector_only into o; returns {field, message} of a bad field, or empty
+std::pair<std::string, std::string> read_clone(const json& request, Qwen3TTS::options& o) {
+    if (const auto it = request.find("__ref_audio_bytes"); it != request.end() && it->is_string()) {
+        o.ref_audio = it->get<std::string>();
+    } else if (has_field(request, "ref_audio")) {
+        if (!request["ref_audio"].is_string()) return {"ref_audio", "'ref_audio' must be a base64 string (or a multipart file)"};
+        std::string_view data = request["ref_audio"].get_ref<const std::string&>();
+        if (data.rfind("data:", 0) == 0) {
+            const size_t comma = data.find(',');
+            if (comma == std::string_view::npos || data.substr(0, comma).find(";base64") == std::string_view::npos)
+                return {"ref_audio", "'ref_audio' data URL must be base64-encoded (data:audio/wav;base64,...)"};
+            data = data.substr(comma + 1);
+        }
+        try {
+            o.ref_audio = base64::from_base64(data);
+        } catch (const std::runtime_error&) {
+            return {"ref_audio", "'ref_audio' is not valid base64"};
+        }
+        if (o.ref_audio.empty()) return {"ref_audio", "'ref_audio' is empty"};
+    }
+    if (has_field(request, "ref_text")) {
+        if (!request["ref_text"].is_string()) return {"ref_text", "'ref_text' must be a string"};
+        o.ref_text = request["ref_text"].get<std::string>();
+    }
+    if (has_field(request, "x_vector_only")) {
+        if (!request["x_vector_only"].is_boolean()) return {"x_vector_only", "'x_vector_only' must be true or false"};
+        o.x_vector_only = request["x_vector_only"].get<bool>();
+    }
+    return {};
+}
+
 std::string sse_event(const json& event) {
     return "data: " + event.dump() + "\n\n";
 }
@@ -105,8 +139,10 @@ std::string sse_event(const json& event) {
 ///@brief POST /v1/audio/speech (OpenAI's create speech): model, input, voice, instructions, response_format (wav, pcm),
 ///       speed (1.0 only), stream_format (audio: one body; sse: speech.audio.delta events with base64 16-bit PCM, then
 ///       speech.audio.done), and the extensions language, seed, do_sample, temperature, top_k, top_p,
-///       repetition_penalty, max_new_tokens (frames). The served Qwen3-TTS model answers; a request naming another
-///       qwen3-tts model loads that one in its place.
+///       repetition_penalty, max_new_tokens (frames), and for the Base model the voice clone fields ref_audio (base64
+///       WAV / FLAC / MP3, or a multipart file field), ref_text (its transcript: ICL clone; missing: x-vector only) and
+///       x_vector_only. The served Qwen3-TTS model answers; a request naming another qwen3-tts model loads that one in
+///       its place.
 void RestHandler::handle_openai_audio_speech(const json& request, std::function<void(const json&)> send_response,
                                              StreamResponseCallback send_streaming_response,
                                              std::shared_ptr<CancellationToken> cancellation_token) {
@@ -184,12 +220,9 @@ void RestHandler::handle_openai_audio_speech(const json& request, std::function<
             return;
         }
     }
-    for (const char* name : {"ref_audio", "ref_text", "x_vector_only"}) {
-        if (has_field(request, name)) {
-            send_response(speech_error(std::string("'") + name + "' is for voice cloning: " +
-                                       Qwen3TTS::clone_message("qwen3-tts:1.7b-base"), name));
-            return;
-        }
+    if (const auto [field, message] = read_clone(request, o); !field.empty()) {
+        send_response(speech_error(message, field));
+        return;
     }
     if (const std::string bad = read_sampling(request, o); !bad.empty()) {
         send_response(speech_error("'" + bad + "' has the wrong type", bad));
