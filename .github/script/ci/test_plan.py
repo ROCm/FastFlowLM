@@ -135,6 +135,24 @@ class Required(unittest.TestCase):
                     self.assertNotIn(tag, p.chat())
             self.assertNotIn(tag, Plan(cat, "pr", []).suite("whisper"))
 
+    def test_tts_models_join_the_tts_suite_not_chat(self):
+        """A text-to-speech model is served alone and tested by the tts suite:
+        never by chat, on a pull request only when its family is touched or
+        it is added, and always on the full tier."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="qwen3-tts:1.7b-customvoice", family="qwen3-tts", size=2.7e9, labels=["tts"]),
+            Model(id="qwen3-tts:1.7b-base", family="qwen3-tts", size=2.7e9, labels=["tts"]),
+        )}
+        both = ["qwen3-tts:1.7b-customvoice", "qwen3-tts:1.7b-base"]
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                chat = Plan(cat, tier, ["qwen3-tts"]).chat()
+                self.assertFalse(set(both) & set(chat))
+        self.assertEqual(Plan(cat, "pr", []).suite("tts"), [])
+        self.assertEqual(sorted(Plan(cat, "pr", ["qwen3-tts"]).suite("tts")), sorted(both))
+        self.assertEqual(sorted(Plan(cat, "full", []).suite("tts")), sorted(both))
+
     def test_reranking_models_join_the_rerank_suite_not_chat(self):
         """A reranking model is served alone and tested by the rerank suite:
         never by chat, on a pull request only when its family is touched or
@@ -409,7 +427,8 @@ class Parts(unittest.TestCase):
         names = list(ORDER)
         chat, rest = part_suites(names, "chat", "server"), part_suites(names, "rest", "server")
         self.assertEqual(chat, [n for n in ORDER if n in {"chat", *CHAT_PANEL_EXTRA}])
-        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "shutdown"})
+        # tts stays in rest: build-and-test.yml PART_RUNS lists the chat part's extra suites too.
+        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "tts", "shutdown"})
         self.assertEqual(sorted(chat + rest), sorted(names))
         # No panel (the whole tier: a push, the queue, the nightly): chat alone.
         self.assertEqual(part_suites(names, "chat", ""), ["chat"])
