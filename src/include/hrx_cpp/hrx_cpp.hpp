@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -157,6 +158,147 @@ inline Runtime& rt() {
     Runtime& r = Runtime::get();
     r.ensure();
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// Phase-tagged device-wait accounting + true device-busy (host<->device profiling).
+//
+// Every NPU device wait funnels through hrx_stream_wait on the single runtime
+// stream (rt().stream). timed_stream_wait() wraps it, measures the host-blocked
+// wall time (npu_wait), and accumulates it into the currently-active phase so the
+// device (NPU) time of each phase can be separated from host work. In addition a
+// device-busy "segment" (note_flush .. note_busy_done) measures the true NPU-busy
+// wall so the report can split host time into host_overlap (hidden behind the NPU)
+// and npu_idle (reclaimable). Shared process-wide via the same inline-singleton
+// (vague linkage) mechanism as rt(); the bench harness sets the phase and reads
+// the totals. Near-zero overhead (a couple of steady_clock pairs per dispatch).
+//
+// NOTE: this block is kept BYTE-IDENTICAL to the flm app's hrx_cpp.hpp copy
+// (src/include/hrx_cpp/hrx_cpp.hpp) so the `hrx::ph_accum()` singleton
+// (STB_GNU_UNIQUE on ELF; __HRX_PH_ACCUM_PTR env on Windows/PE) resolves to a
+// single process-wide PhaseAccum shared by flm.exe and every engine .so. That is
+// what lets the harness's set_phase() and this shim's timed waits read/write the
+// same accumulator and report a real NPU-vs-host split for the shim HRX engines.
+// ---------------------------------------------------------------------------
+enum hrx_phase { HRX_PHASE_OTHER = 0, HRX_PHASE_PREFILL = 1, HRX_PHASE_DECODE = 2 };
+// Serializes the device-busy segment state (device_running / segment_start).
+// Some engines (e.g. the gemma4e family) dispatch/flush from a background
+// pipeline thread while the main thread waits, so without this lock two threads
+// race the single busy segment and double-count overlapping intervals, yielding
+// npu_busy > wall. One shared (STB_GNU_UNIQUE) mutex keeps npu_busy a correct
+// union of device-busy wall. Byte-identical in the flm app and engine copies.
+inline std::mutex& busy_accum_mu() { static std::mutex m; return m; }
+struct PhaseAccum {
+    int phase = HRX_PHASE_OTHER;
+    double prefill_ms = 0.0, decode_ms = 0.0, other_ms = 0.0;
+    long long prefill_n = 0, decode_n = 0, other_n = 0;
+    // --- true device-busy (npu_busy) accounting --------------------------------
+    // npu_busy = NPU-executing wall, measured on the single in-order runtime
+    // stream as the union of [flush-submit, drain-wait-return] intervals. A busy
+    // segment OPENS at the first stream flush after the device went idle
+    // (note_flush(), called right after hrx_stream_flush submits) and CLOSES when
+    // the stream wait that drains it returns (note_busy_done(), from
+    // timed_stream_wait). Unlike note()/*_ms -- which times only the host-EXPOSED
+    // wait (npu_wait) -- this also counts device time hidden behind concurrent
+    // host prep. Per phase the report derives host_overlap = busy - wait and
+    // npu_idle (== reclaimable) = wall - busy. These fields are APPENDED at the
+    // end of PhaseAccum so the struct prefix (offsets of phase / *_ms / *_n) is
+    // unchanged: a module built against the older layout stays binary-compatible
+    // with the shared STB_GNU_UNIQUE instance (it simply never touches this tail).
+    // Kept byte-identical in the flm app and engine-shim copies.
+    double prefill_busy_ms = 0.0, decode_busy_ms = 0.0, other_busy_ms = 0.0;
+    bool device_running = false;
+    std::chrono::steady_clock::time_point segment_start{};
+    void reset() {
+        prefill_ms = decode_ms = other_ms = 0.0;
+        prefill_n = decode_n = other_n = 0;
+        prefill_busy_ms = decode_busy_ms = other_busy_ms = 0.0;
+        device_running = false;
+    }
+    void note(double ms) {
+        if (phase == HRX_PHASE_PREFILL) { prefill_ms += ms; ++prefill_n; }
+        else if (phase == HRX_PHASE_DECODE) { decode_ms += ms; ++decode_n; }
+        else { other_ms += ms; ++other_n; }
+    }
+    // Open a device-busy segment at submit time (first flush after an idle gap).
+    void note_flush() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        if (!device_running) {
+            device_running = true;
+            segment_start = std::chrono::steady_clock::now();
+        }
+    }
+    // Close the current device-busy segment when its draining stream wait returns.
+    void note_busy_done() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        if (!device_running) return;
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - segment_start).count();
+        if (phase == HRX_PHASE_PREFILL) prefill_busy_ms += ms;
+        else if (phase == HRX_PHASE_DECODE) decode_busy_ms += ms;
+        else other_busy_ms += ms;
+        device_running = false;
+    }
+    // Called from set_phase at each prefill/decode/other boundary: drop any
+    // still-open device-busy segment. A segment cannot legitimately span a phase
+    // boundary, and a fire-and-forget async dispatch (e.g. the decode async
+    // lm_head) left running at phase end would otherwise make the next phase's
+    // first wait attribute a giant cross-phase span -> npu_busy > wall. The next
+    // flush opens a fresh, in-phase segment.
+    void note_phase_boundary() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        device_running = false;
+    }
+};
+#if defined(_WIN32)
+// Windows/PE does not merge inline function-local statics across DLL boundaries
+// the way ELF vague linkage does: flm.exe and every engine DLL would otherwise
+// each get a *separate* PhaseAccum, so the engine accumulates device time into
+// its own copy while the harness reads an all-zero copy (NPU% would show 0).
+// Publish the single instance's pointer through the OS process environment
+// (shared by all modules in the process regardless of which CRT they link) so
+// every module resolves the same accumulator. The two kernel32 entry points are
+// forward-declared to avoid pulling <windows.h> into this widely-included header.
+extern "C" __declspec(dllimport) unsigned long __stdcall
+    GetEnvironmentVariableA(const char*, char*, unsigned long);
+extern "C" __declspec(dllimport) int __stdcall
+    SetEnvironmentVariableA(const char*, const char*);
+inline PhaseAccum& ph_accum() {
+    static PhaseAccum& inst = *[]() -> PhaseAccum* {
+        char buf[32];
+        unsigned long n = GetEnvironmentVariableA(
+            "__HRX_PH_ACCUM_PTR", buf, (unsigned long)sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            unsigned long long v = std::strtoull(buf, nullptr, 16);
+            if (v) return reinterpret_cast<PhaseAccum*>((std::uintptr_t)v);
+        }
+        PhaseAccum* np = new PhaseAccum();
+        std::snprintf(buf, sizeof(buf), "%llx",
+                      (unsigned long long)(std::uintptr_t)np);
+        SetEnvironmentVariableA("__HRX_PH_ACCUM_PTR", buf);
+        return np;
+    }();
+    return inst;
+}
+#else
+inline PhaseAccum& ph_accum() {
+    static PhaseAccum a;
+    return a;
+}
+#endif
+inline void set_phase(int p) { ph_accum().note_phase_boundary(); ph_accum().phase = p; }
+
+// Time hrx_stream_wait and attribute the host-blocked device time to the active
+// phase. All device-wait sites (hrx::run::wait, hrx::runlist::wait) call through
+// here so prefill/decode NPU time is captured uniformly for the shim engines.
+inline hrx_status_t timed_stream_wait() {
+    auto t0 = std::chrono::steady_clock::now();
+    hrx_status_t s = hrx_stream_wait(rt().stream);
+    double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+    ph_accum().note(ms);
+    ph_accum().note_busy_done();  // close the device-busy segment this wait drained
+    return s;
 }
 
 // Report (do not swallow) an HRX error. Returns true if status was an error.
@@ -811,6 +953,7 @@ public:
             return;
         }
         flushed_ = true;
+        ph_accum().note_flush();  // device starts executing at submit
     }
 
     ert_cmd_state wait() {
@@ -818,7 +961,7 @@ public:
         if (!flushed_) {
             return submitted_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
         }
-        hrx_status_t s = hrx_stream_wait(rt().stream);
+        hrx_status_t s = timed_stream_wait();
         bool err = hrx_report(s, "run::wait hrx_stream_wait");
         if (!err && submitted_) hrx_mark_dispatched(binds_);
         return err ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
@@ -860,12 +1003,13 @@ public:
             return;
         }
         flushed_ = true;
+        ph_accum().note_flush();  // device starts executing at submit
     }
     ert_cmd_state wait() {
         if (!flushed_) {
             return submit_error_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
         }
-        hrx_status_t s = hrx_stream_wait(rt().stream);
+        hrx_status_t s = timed_stream_wait();
         bool err = hrx_report(s, "runlist::wait hrx_stream_wait");
         if (!err) {
             for (auto& r : runs_) {

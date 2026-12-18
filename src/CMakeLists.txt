@@ -752,6 +752,12 @@ target_link_libraries(flm PUBLIC
 if(FLM_USE_HRX)
     # (Windows: hrx.lib import lib for hrx.dll; Linux: libhrx.so.)
     target_link_libraries(flm PUBLIC hrx::hrx)
+    # Export flm's dynamic symbols so the inline hrx::ph_accum()/PhaseAccum
+    # (STB_GNU_UNIQUE) merges into one process-wide instance shared with every
+    # dlopen'd engine .so. Without this the [hrxphase] profiler's device-busy /
+    # phase totals would stay zero in the app's own copy. (On Windows the
+    # __HRX_PH_ACCUM_PTR env trick in hrx_cpp.hpp does the merging instead.)
+    set_target_properties(flm PROPERTIES ENABLE_EXPORTS ON)
     if(NOT WIN32)
         set_target_properties(flm PROPERTIES
             BUILD_RPATH "$<TARGET_FILE_DIR:hrx::hrx>;${FLM_ENGINE_LIB_DIR}")

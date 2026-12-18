@@ -20,6 +20,12 @@
 #include "nlohmann/json.hpp"
 #include "model_list.hpp"
 
+#ifdef FLM_USE_HRX
+// hrx_cpp provides the [hrxphase] host/device phase profiler (HRX-only): the
+// shared PhaseAccum, set_phase() and the device-busy totals. XRT builds skip it.
+#include "hrx_cpp/hrx_cpp.hpp"
+#endif
+
 
 namespace benchmarking {
 
@@ -329,7 +335,16 @@ BenchmarkResults_t run_benchmarks(std::string model_tag, std::string bench_confi
     ttft.resize(stages);
     prefill_speed.resize(stages);
     decoding_speed.resize(stages);
-    
+
+    // Reset the shared device-wait/device-busy accumulator and bracket
+    // insert()/generate() with the active phase so prefill/decode NPU time
+    // (and true device-busy) can be split from host work. HRX-only.
+#ifdef FLM_USE_HRX
+    hrx::ph_accum().reset();
+#endif
+    double tot_prefill_wall_ms = 0.0, tot_decode_wall_ms = 0.0;
+    long long tot_prompt_tokens = 0, tot_gen_tokens = 0, tot_bench_iters = 0;
+
     for (int it = 0; it < bench_config["iterations"]; it++) {
         for (int bench_len = stages - 1; bench_len >= 0; bench_len--)
         {
@@ -347,14 +362,29 @@ BenchmarkResults_t run_benchmarks(std::string model_tag, std::string bench_confi
 
             chat_meta_info_t meta_info;
             auto_chat_engine->start_ttft_timer();
+#ifdef FLM_USE_HRX
+            hrx::set_phase(hrx::HRX_PHASE_PREFILL);
+#endif
             auto_chat_engine->insert(meta_info, uniformed_input);
             auto_chat_engine->stop_ttft_timer();
+#ifdef FLM_USE_HRX
+            hrx::set_phase(hrx::HRX_PHASE_DECODE);
+#endif
             auto_chat_engine->generate(meta_info, 32, null_stream);
+#ifdef FLM_USE_HRX
+            hrx::set_phase(hrx::HRX_PHASE_OTHER);
+#endif
 
             ttft[bench_len].push_back((float)auto_chat_engine->get_ttft()); // in second
             prefill_speed[bench_len].push_back((float)meta_info.prompt_tokens / (meta_info.prefill_duration / 1e9)); // in tokens per second
             decoding_speed[bench_len].push_back((float)meta_info.generated_tokens / (meta_info.decoding_duration / 1e9)); // in second
             header_print("FLM", "\tTTFT: " << ttft[bench_len].back() << "s, Prefill Speed: " << prefill_speed[bench_len].back() << " tokens/s, Decoding Speed: " << decoding_speed[bench_len].back() << " tokens/s");
+            // accumulate wall-clock phase durations (ns -> ms) + token counts for the NPU/host split
+            tot_prefill_wall_ms += (double)meta_info.prefill_duration / 1e6;
+            tot_decode_wall_ms  += (double)meta_info.decoding_duration / 1e6;
+            tot_prompt_tokens   += meta_info.prompt_tokens;
+            tot_gen_tokens      += meta_info.generated_tokens;
+            tot_bench_iters     += 1;
             auto_chat_engine->clear_context();
             // sleep for 1 second between benchmarks to avoid overheating or memory issues
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -366,6 +396,51 @@ BenchmarkResults_t run_benchmarks(std::string model_tag, std::string bench_confi
         results.prefill_speed[bench_len].calculate_statistics(prefill_speed[bench_len]);
         results.decoding_speed[bench_len].calculate_statistics(decoding_speed[bench_len]);
     }
+
+    // ---- host<->device phase summary (parseable; gated on FLM_PUREHRX_PROFILE) ----
+    // Raw totals feed the 4 report tables (prefill-all, per-token decode,
+    // all-token decode, whole-run). The device-busy totals (prefill/decode) let
+    // the parser split host into host_overlap (hidden) vs npu_idle (reclaimable).
+    // HRX-only: the phase accumulator lives in hrx_cpp; XRT builds skip this block.
+#ifdef FLM_USE_HRX
+    if (std::getenv("FLM_PUREHRX_PROFILE")) {
+        hrx::PhaseAccum& A = hrx::ph_accum();
+        double pf_wall = tot_prefill_wall_ms, pf_npu = A.prefill_ms;
+        double de_wall = tot_decode_wall_ms,  de_npu = A.decode_ms;
+        long long iters = tot_bench_iters > 0 ? tot_bench_iters : 1;
+        long long gtoks = tot_gen_tokens  > 0 ? tot_gen_tokens  : 1;
+        double whole_wall = pf_wall + de_wall;
+        double whole_npu  = pf_npu + de_npu + A.other_ms;
+        std::fprintf(stderr,
+            "\n===== [hrxphase] engine=%s iters=%lld =====\n"
+            "  prompt_tokens_total=%lld gen_tokens_total=%lld\n"
+            "  prefill_wall_ms_total=%.4f prefill_npu_ms_total=%.4f prefill_waits=%lld\n"
+            "  decode_wall_ms_total=%.4f decode_npu_ms_total=%.4f decode_waits=%lld\n"
+            "  other_npu_ms_total=%.4f other_waits=%lld\n"
+            "  prefill_npu_busy_ms_total=%.4f decode_npu_busy_ms_total=%.4f\n"
+            "  [T1 prefill-all]   wall/iter=%.4f ms  npu/iter=%.4f ms  npu%%=%.2f host%%=%.2f\n"
+            "  [T2 decode/token]  wall=%.4f ms  npu=%.4f ms  npu%%=%.2f host%%=%.2f\n"
+            "  [T3 decode-all]    wall/iter=%.4f ms  npu/iter=%.4f ms  (tokens/iter=%.1f)\n"
+            "  [T4 whole-run]     wall/iter=%.4f ms  npu/iter=%.4f ms  npu%%=%.2f host%%=%.2f\n"
+            "=====================================================\n\n",
+            new_tag.c_str(), iters,
+            tot_prompt_tokens, tot_gen_tokens,
+            pf_wall, pf_npu, A.prefill_n,
+            de_wall, de_npu, A.decode_n,
+            A.other_ms, A.other_n,
+            A.prefill_busy_ms, A.decode_busy_ms,
+            pf_wall / iters, pf_npu / iters,
+            pf_wall > 0 ? 100.0 * pf_npu / pf_wall : 0.0,
+            pf_wall > 0 ? 100.0 * (pf_wall - pf_npu) / pf_wall : 0.0,
+            de_wall / gtoks, de_npu / gtoks,
+            de_wall > 0 ? 100.0 * de_npu / de_wall : 0.0,
+            de_wall > 0 ? 100.0 * (de_wall - de_npu) / de_wall : 0.0,
+            de_wall / iters, de_npu / iters, (double)gtoks / iters,
+            whole_wall / iters, whole_npu / iters,
+            whole_wall > 0 ? 100.0 * whole_npu / whole_wall : 0.0,
+            whole_wall > 0 ? 100.0 * (whole_wall - whole_npu) / whole_wall : 0.0);
+    }
+#endif
 
     auto_chat_engine.reset();
 
