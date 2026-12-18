@@ -90,8 +90,10 @@ each engine the pr tier loads no model of, unpicked_engine_models) and
 hrx-required (the same for the HRX jobs: the unpicked models go to the jobs
 of the runtimes staged; none with --panel, when the jobs run a panel on
 this pull request (any of npu_test plan.py PANELS: server, http, or model,
-the stand-in beside the touched families) and load its models only, and the
-merge queue loads the rest). The dev-kit full refresh (--require-all,
+the stand-in beside the touched families) and load its models only; the
+merge queue, after the swap, selects as the pull request does: one model of
+each swapped engine's families, one per family of the swapped kernels'
+models). The dev-kit full refresh (--require-all,
 --full-refresh) splits nothing: families holds the staged engines' families
 too (none when every engine is staged), required every NPU catalog model,
 and one-model-families and kernel-models are empty. When something is
@@ -150,7 +152,7 @@ SUMS_FILE = "devkit-stage.sha256"
 # (os, runtime) pairs, in output order.
 TARGETS = (("linux", "xrt"), ("linux", "hrx"), ("windows", "xrt"), ("windows", "hrx"))
 # detect-changes' HRX suites for "all": the HRX packages skip api and serving.
-HRX_ALL = "chat,prefix_cache,embedding,rerank,decision,asr"
+HRX_ALL = "chat,prefix_cache,embedding,rerank,tts,decision,asr"
 HRX_SKIP = {"api", "serving", "none"}
 # A Windows import library is an ar archive.
 AR_MAGIC = b"!<arch>\n"
@@ -408,9 +410,11 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     # Test jobs that run a panel on this pull request (--panel, changes.py
     # panel) load the panel's models, not the pr tier's (with the stand-in
     # panel, model, its one model beside the touched families and the new
-    # models), and get none of these either: the merge queue, which runs the
-    # whole tier and, after the swap, one model of each swapped engine's
-    # families, loads the staged engines before main has them.
+    # models), and get none of these either: the merge queue, which after the
+    # swap selects as the pull request does (one model of each swapped
+    # engine's families and one per family of the swapped kernels' models:
+    # changes.py one_model_families, kernel_models), loads the staged
+    # engines before main has them.
     panel = getattr(args, "panel", "")
     if unpicked and panel:
         plan.notes.append(f"every engine is staged; the test jobs run the {panel} panel and load its models "

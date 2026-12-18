@@ -28,8 +28,9 @@ changed kernels. The draft families (API_EVERY_TOUCHED_MODEL) still run in
 full, whichever way the change reaches them: their frontend serves two kinds
 of drafter, and one model would test one kind.
 
-A pull request narrows the NPU pr tier further (changes.py families_only and
-panel). One whose product files are confined to the families they name
+A pull request and its merge queue entry, which selects as the pull request
+does, narrow the NPU pr tier further (changes.py families_only and panel).
+One whose product files are confined to the families they name
 (--families-only) tests those families and the required models alone: no
 model of another family, no suite's fixed list. One that reaches beyond its
 families runs a panel (--panel, PANELS) in the chat suite in place of one
@@ -45,8 +46,8 @@ other suite's fixed list, serving's included. The HTTP plumbing among that
 code (changes.py HTTP_PANEL's four headers) keeps the http or server panel,
 and the suites their fixed lists; the rest of the server code the serving
 suite tests (the NPU queue, /api/cancel, /v1/models) runs the stand-in, and
-no serving case. The merge queue, a push and the nightly keep the whole
-tier.
+no serving case. A push and the nightly keep the whole tier; the nightly's
+full tier is the only run that tests every family whatever changed.
 
 A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
@@ -146,18 +147,21 @@ ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2", "parakeet-tdt-v3"}
 # Reranking models: served alone and tested through /v1/rerank by the rerank suite.
 RERANK_FAMILIES = {"qwen3-reranker"}
 
+# Text-to-speech models: served alone and tested through /v1/audio/speech by the tts suite.
+TTS_FAMILIES = {"qwen3-tts"}
+
 # Embedding models: tested through /v1/embeddings by the embedding suite.
 EMBEDDING_FAMILIES = {"embed-gemma", "embed-gemma2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
+NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES | TTS_FAMILIES
 
 # Catalog labels that mark a model no chat suite tests, whatever its family
 # (changes.py LABEL_SUITES routes a change by the same labels): decision
 # models answer /v1/systemone only and the decision suite tests them, so a new
 # family of them needs no line in NON_CHAT_FAMILIES.
 DECISION_LABEL = "decision"
-NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "reranking"}
+NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "reranking", "tts"}
 
 
 def is_chat(model: "Model") -> bool:
@@ -243,12 +247,12 @@ SUITE_MODELS = {
     # always tested; these are the chat models with an audio encoder.
     "asr_chat": {
         "install": [],
-        # The whole pr tier (the merge queue, a push, a pull request without a
-        # panel; one with a panel runs PANEL_ASR_CHAT). 12b has its own audio
-        # front end, separate from the e2b/e4b one. e4b keeps the e4b-shaped
-        # kernels covered (the chat suite picks e2b); nemotron3.5-bolt:e4b,
-        # the same engine, front end and shape, runs nightly and when its
-        # family is touched.
+        # The whole pr tier (a push, a pull request or merge queue entry
+        # without a panel; one with a panel runs PANEL_ASR_CHAT). 12b has its
+        # own audio front end, separate from the e2b/e4b one. e4b keeps the
+        # e4b-shaped kernels covered (the chat suite picks e2b);
+        # nemotron3.5-bolt:e4b, the same engine, front end and shape, runs
+        # nightly and when its family is touched.
         "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"],
         "full": None,  # every catalog model with asr=true, Whisper aside
     },
@@ -263,6 +267,13 @@ SUITE_MODELS = {
         "install": [],
         "pr": [],
         "full": None,  # every model of RERANK_FAMILIES
+    },
+    # Two 2.7 GB packages: a pull request loads them only when it touches or
+    # adds a text-to-speech family; the nightly tests them all.
+    "tts": {
+        "install": [],
+        "pr": [],
+        "full": None,  # every model of TTS_FAMILIES
     },
     "decision": {
         "install": ["d3:lite"],
@@ -284,42 +295,53 @@ SUITE_MODELS = {
 # OS per pull request and on both nightly (the full tier keeps every model;
 # its Windows XRT job runs gemma4-it:e2b's image modules in full, and its
 # core and OS-sensitive cases: suites/api.py NIGHTLY_WINDOWS_FULL_API):
-# Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
-# server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
-# nested thinking switch) touch OS-dependent file and HTTP handling; Linux
-# takes gemma4-it:e2b, whose gated cases are image decoding (test_images, the
-# image-input listing). A Plan with no host_os (the unit tests) or a run that
-# names its models (--models) keeps the full pr list.
+# Windows takes qwen3:0.6b, whose gated pr-tier cases (messages_pr_budget
+# reading the server log; resident_prompt, the /health, /apply-template and
+# /tokenize routes and the qwen3 alias; text_completion_uses_supplied_prefix;
+# the nested thinking switch) touch OS-dependent file and HTTP handling;
+# Linux takes gemma4-it:e2b, whose gated cases are image decoding
+# (test_images, the image-input listing). A pull request that runs the
+# stand-in panel (PANELS["model"], STAND_IN_SUITES) runs qwen3:0.6b on both
+# OSes instead, so its gated cases run on both and gemma4-it:e2b's on
+# neither, but for a touched gemma4e family's own models. A Plan with no
+# host_os (the unit tests) or a run that names its models (--models) keeps
+# the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 # A pull request whose change reaches beyond the families it names (changes.py
 # panel: shared code, the NPU runtime, the harness, every dev-kit engine): the
 # chat suite runs one small model of each output format and kind instead of
-# one model of every family on the pr tier; the merge queue runs the whole
-# tier. The chat suite sends no tools: per model it checks the content and
-# reasoning split (think on and off), the thinking switch, streaming, two
-# turns, usage and pictures. server: Qwen3 (<think>), LFM3 (the thinking
-# switch through its template, which model_reads_template_think reads),
-# Qwen3.5 (the Qwen3_5VL frontend, its template switch, a second vision
-# model) and Gemma 4 (its reasoning channel, pictures). Tool calls are the
-# api suite's (its pr list, gemma4-it:e2b on Linux, is unchanged) and the
-# chat-tools CPU test's; d3:lite and embed-gemma:300m keep their suites.
+# one model of every family on the pr tier, and so does its merge queue entry
+# (the nightly tests every family). The chat suite sends no tools: per model
+# it checks the content and reasoning split (think on and off), the thinking
+# switch, streaming, two turns, usage and pictures. server: Qwen3 (<think>),
+# LFM3 (the thinking switch through its template, which
+# model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL frontend, its
+# template switch, a second vision model) and Gemma 4 (its reasoning
+# channel, pictures). Tool calls are the api suite's (its pr list,
+# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's;
+# d3:lite and embed-gemma:300m keep their suites.
 # http: the HTTP plumbing, which no model's format reaches.
 # model: the stand-in for a model change (changes.py model_panel: the pull
 # request touches model families, a new model's as a rule, and reaches beyond
 # them only through code no family owns, such as src/include/minja/minja.hpp,
-# the Jinja engine every chat template goes through). gemma4-it:e2b alone
-# stands in for that code: it has vision, reasoning (a switch) and tool
-# calling, so the shared paths such a change edits (the chat template, tool
-# calls, the reasoning split, pictures) meet one model that uses them all.
-# Its audio is the asr suites', which this panel leaves out: speech code, and
-# audio lines in the shared server files (asr_full), keep the server panel
-# (changes.py model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
+# the Jinja engine every chat template goes through). qwen3:0.6b alone
+# stands in for that code: a 0.6 GB model, in every other panel too, with
+# reasoning and its switch, so the chat template and the reasoning split
+# such a change edits meet it, and the api cases gated on it
+# (API_PR_BY_OS: messages_pr_budget, resident_prompt,
+# text_completion_uses_supplied_prefix) run on both OSes. It shows no
+# pictures and is shown no tools (no vlm or tools in the catalog): those
+# paths are the touched families' own models' to test (a vision model's
+# pull request runs its models), and the nightly's. Audio is the asr
+# suites', which this panel leaves out: speech code, and audio lines in the
+# shared server files (asr_full), keep the server panel (changes.py
+# model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
 # headers) keeps its panel too (http alone, server beside other code no
 # family owns), and so the suites their fixed lists, serving's among them,
 # which runs none with this one; the rest of the server code the serving
 # suite tests (the NPU queue, /api/cancel, /v1/models) beside a model change
-# gets this panel, and the merge queue tests it. The stand-in runs the chat
+# gets this panel, and the nightly tests it. The stand-in runs the chat
 # suite, and api and prefix_cache on both OSes in place of their fixed lists
 # (STAND_IN_SUITES); beside it the touched families and the new models run
 # what they run on any pull request (chat and api their models, prefix_cache
@@ -328,12 +350,12 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 # touched families' and new models', as with families_only. So no part of a
 # test job loads a model the server panel's would not (test_plan.py
 # StandInPanel). What the stand-in would not show (another family's template
-# or format) is the merge queue's to find: it runs the whole tier before main
-# has the change.
+# or format) is the nightly's to find, whose full tier tests every family:
+# the merge queue runs the same panel.
 PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
-    "model": ["gemma4-it:e2b"],
+    "model": ["qwen3:0.6b"],
 }
 # The suites besides chat in which the stand-in panel's model replaces the
 # fixed pr list (API_PR_BY_OS, SUITE_MODELS), on both OSes.
@@ -353,9 +375,10 @@ STAND_IN_SUITES = ("api", "prefix_cache")
 # no job, and gemma4-it:e4b only in the models-from-source jobs' chat suite
 # (an engine built from source, no audio): a break only they would show
 # (the e4b-shaped kernels; 12b's audio front end, which shares nothing with
-# e2b's after decoding) fails its merge queue entry instead, which runs the
-# whole tier. From 2026-11-03 to 2026-12-17 neither failed chat-audio
-# without e2b failing it in the same job.
+# e2b's after decoding) fails the nightly instead, whose full tier runs
+# every model with audio (the merge queue entry runs the same panel). From
+# 2026-11-03 to 2026-12-17 neither failed chat-audio without e2b failing it
+# in the same job.
 PANEL_ASR_CHAT = ["gemma4-it:e2b"]
 ASR_CHAT_SPEECH = ["gemma4-it:e4b", "gemma4-it:12b"]
 
@@ -489,7 +512,7 @@ class Plan:
         self.catalog = catalog
         self.tier = tier
         # --one-model-families (changes.py one_model_families, on a pull
-        # request and in the merge queue; devkit_stage.py's when it stages
+        # request and its merge queue entry; devkit_stage.py's when it stages
         # the dev kit): families the change reaches only through code every
         # model of them runs, their frontend or engine. The pr tier tests one
         # model of each (_pick) in every suite their models run, not every
@@ -535,18 +558,19 @@ class Plan:
         # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
         # tier's api model (API_PR_BY_OS).
         self.host_os = host_os
-        # --families-only (changes.py families_only, pull requests only): the
-        # change reaches only the families it touches, so the NPU pr tier
-        # tests those families and the required models alone. No model of an
-        # untouched family (PR_CHAT's one per family, the suites' fixed pr
-        # lists) would see anything the change did. Not with --models, a GPU
-        # backend or another tier.
+        # --families-only (changes.py families_only, pull requests and their
+        # merge queue entries only): the change reaches only the families it
+        # touches, so the NPU pr tier tests those families and the required
+        # models alone. No model of an untouched family (PR_CHAT's one per
+        # family, the suites' fixed pr lists) would see anything the change
+        # did. Not with --models, a GPU backend or another tier.
         self.families_only = families_only and tier == "pr" and not backend and not only_models
-        # --panel (changes.py panel, pull requests only): the chat suite's panel
-        # (PANELS) stands in for one model of every family on the NPU pr tier.
-        # The stand-in panel (model) also replaces the fixed lists of api and
-        # prefix_cache (STAND_IN_SUITES), and leaves every other suite's out,
-        # as --families-only does (suite).
+        # --panel (changes.py panel, pull requests and their merge queue
+        # entries only): the chat suite's panel (PANELS) stands in for one
+        # model of every family on the NPU pr tier. The stand-in panel (model)
+        # also replaces the fixed lists of api and prefix_cache
+        # (STAND_IN_SUITES), and leaves every other suite's out, as
+        # --families-only does (suite).
         if panel and panel not in PANELS:
             raise ValueError(f"unknown panel {panel!r}")
         self.panel = panel if tier == "pr" and not backend and not only_models else ""
@@ -730,6 +754,7 @@ class Plan:
                              if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._families(EMBEDDING_FAMILIES),
                 "rerank": [m.id for m in self.catalog.values() if m.family in RERANK_FAMILIES],
+                "tts": [m.id for m in self.catalog.values() if m.family in TTS_FAMILIES],
                 "decision": [m.id for m in self.catalog.values() if is_decision(m)],
                 "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
@@ -740,6 +765,7 @@ class Plan:
                 "decision": self._added(is_decision),
                 "embedding": self._added(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._added(lambda m: m.family in RERANK_FAMILIES),
+                "tts": self._added(lambda m: m.family in TTS_FAMILIES),
                 "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
@@ -760,6 +786,7 @@ class Plan:
                 "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._touched(lambda m: m.family in RERANK_FAMILIES),
+                "tts": self._touched(lambda m: m.family in TTS_FAMILIES),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         else:

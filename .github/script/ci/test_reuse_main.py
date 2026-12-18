@@ -299,12 +299,12 @@ class JudgeStep(unittest.TestCase):
         # changes job's blob:none sparse clone, fetches every prebuilt binary
         # the checkout left out (about 1 GB, 50-60 s on every run); main's
         # script tree (origin/main:.github/script/ci) fetches the scripts
-        # alone. Both the judge step and the carry-verdict job take main's
+        # alone. The two judge steps and the carry-verdict job take main's
         # code this way.
         text = WORKFLOW.read_text(encoding="utf-8")
         archives = [line.strip() for line in text.splitlines()
                     if "git archive" in line and not line.lstrip().startswith("#")]
-        self.assertEqual(len(archives), 2, archives)
+        self.assertEqual(len(archives), 3, archives)
         for line in archives:
             with self.subTest(line=line):
                 self.assertRegex(line, r"git archive --prefix=\.github/script/ci/ origin/main:\.github/script/ci ")

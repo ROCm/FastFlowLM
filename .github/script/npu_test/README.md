@@ -31,7 +31,7 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--kernel-models a,b` | Models a change reaches through their kernels (`changes.py` `kernel_models`, or `devkit_stage.py`'s for the kernels it stages): the pr tier requires one of each family, as `--required-models` (`PR_CHAT`'s pick when it is one of them, else the smallest), in place of that family's `--one-model-families` model; another tier, `--models` and `--backend` require every one |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
-| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead (`changes.py` gives the stand-in panel, `model`, only without it) |
+| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails the nightly instead, as its merge queue entry runs the same panel (`changes.py` gives the stand-in panel, `model`, only without it) |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
@@ -121,7 +121,8 @@ that names the models (below) tests only those. Such a run gives `api` the
 backend's models in place of its NPU list, so the OpenAI contract tests, tool
 calls included, run on the GPU too.
 
-On a pull request, `.github/script/ci/changes.py` also picks the suites: only
+On a pull request and its merge queue entry, which selects as the pull
+request does, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
@@ -133,26 +134,29 @@ the other suites keeping their lists (`asr_chat` its panel one,
 `PANEL_ASR_CHAT`: `gemma4-it:e2b`); and a model change whose reach beyond
 its families is code no family owns alone (a new model's pull request that
 also fixes `src/include/minja/minja.hpp`, say) runs the stand-in panel,
-`model`: `gemma4-it:e2b` in `chat`, `api` and `prefix_cache` on both OSes in
-place of the panel and those suites' lists, beside its families and new
-models (in `prefix_cache` the new models only, as with any panel), and no
-other suite's fixed models, `serving`'s included. With the HTTP plumbing
+`model`: `qwen3:0.6b` in `chat`, `api` and `prefix_cache` on both OSes in
+place of the panel and those suites' lists (so the `api` cases gated on it
+run on both), beside its families and new models (in `prefix_cache` the new
+models only, as with any panel), and no other suite's fixed models,
+`serving`'s included. With the HTTP plumbing
 among that code (`changes.py` `HTTP_PANEL`'s four headers) the change keeps
 the `http` panel, or `server` beside other code no family owns, and the
 suites their fixed models; the rest of the server code `serving` tests (the
 NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
-change, and no `serving` case. The merge queue runs the whole tier. On a
-pull request and in the merge queue alike, a family the change reaches only
-through code every model of it runs, its frontend or engine
-(`one_model_families`), runs one model, `PR_CHAT`'s pick, else its smallest;
-one it reaches through kernels (`kernel_models`: the models that load a
-changed `src/xclbins/<folder>/`, or those the dev kit rebuilt kernels for)
-runs one of those models instead, `PR_CHAT`'s pick when it is one of them,
-else the smallest, as a required model (`qwen3.5:0.8b` for the kernels of
-the four Qwen3.5 sizes, `qwen3.5:9b` for those of `Qwen3.5-9B-NPU2` alone).
-Their other models are the nightly's. A family the change touches in full (its catalog
-entries, say) and a draft family (`plan.py` `API_EVERY_TOUCHED_MODEL`) still
-run every model.
+change, and no `serving` case. A push to main the queue did not test and
+the nightly keep the whole tier; the nightly's `full` tier is the only run
+that tests every family whatever changed. On a pull request and in the merge
+queue alike, a family the change reaches only through code every model of it
+runs, its frontend or engine (`one_model_families`), runs one model,
+`PR_CHAT`'s pick, else its smallest; one it reaches through kernels
+(`kernel_models`: the models that load a changed `src/xclbins/<folder>/`, or
+those the dev kit rebuilt kernels for) runs one of those models instead,
+`PR_CHAT`'s pick when it is one of them, else the smallest, as a required
+model (`qwen3.5:0.8b` for the kernels of the four Qwen3.5 sizes,
+`qwen3.5:9b` for those of `Qwen3.5-9B-NPU2` alone). Their other models are
+the nightly's. A family the change touches in full (its catalog entries, say)
+and a draft family (`plan.py` `API_EVERY_TOUCHED_MODEL`) still run every
+model.
 A broad change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
 touched families, keeps the whole `api` contract on the picks among the OS
 pick, the server panel and the models

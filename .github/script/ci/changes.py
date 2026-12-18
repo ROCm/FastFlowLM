@@ -353,13 +353,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              dispatches build that .deb whatever changed, and the weekly run
              and a release every distribution's (.github/script/ci/
              package_plan.py); a verified swap commit builds nothing
-  msi        true when a pull request's run gives its MSI the hosted MSI
-             smoke test (build-and-test.yml msi-smoke): a changed file is an
-             MSI input (MSI_INPUTS: src/wix/, the src/inno files
-             get_files.bat copies, the third-party notices, the MSI and Windows
-             build workflows and actions, msi_smoke.py), or the changed
-             files are unknown or none. Every other run smoke-tests the MSI
-             it builds whatever changed; a verified swap commit builds none
+  msi        true when a pull request's or its merge queue entry's run
+             gives its MSI the hosted MSI smoke test (build-and-test.yml
+             msi-smoke): a changed file is an MSI input (MSI_INPUTS:
+             src/wix/, the src/inno files get_files.bat copies, the
+             third-party notices, the MSI and Windows build workflows and
+             actions, msi_smoke.py), or the changed files are unknown or
+             none. Every other run smoke-tests the MSI it builds whatever
+             changed; a verified swap commit builds none
   build      false only with --event pull_request when no changed file is a
              build input (builds_from: everything but NO_BINARY and the CI
              files outside build_closure) and nothing else asks for a build
@@ -385,20 +386,22 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              so a new or changed case runs on the pull request that adds it.
              Empty when none changed or the changed files are unknown
   families_only
-             "true" on a pull request whose product files are all confined
-             to the model families they name (Decision.families_only): the
-             pr tier tests those families (families, one_model_families,
-             kernel_models) and the required models alone. A new model's
-             lines in the shared registries and engine link list count as
-             confined to its families (model_wiring; a speech family's do
-             not), and comment-only Python and engine build timings as no
-             change (drop_unchanged): see below
-  panel      "server" on a pull request whose change reaches beyond the
-             families it names (code no family owns, the tests and harness,
-             speech code, every dev-kit engine), "http" when that is the HTTP
-             plumbing alone (HTTP_PANEL): every product test job's chat suite
-             runs that panel (npu_test plan.py PANELS), not one model of every
-             family (Decision.panel). "model" instead of "server" on a pull
+             "true" on a pull request or its merge queue entry whose product
+             files are all confined to the model families they name
+             (Decision.families_only): the pr tier tests those families
+             (families, one_model_families, kernel_models) and the required
+             models alone. A new model's lines in the shared registries and
+             engine link list count as confined to its families
+             (model_wiring; a speech family's do not), and comment-only
+             Python and engine build timings as no change (drop_unchanged):
+             see below
+  panel      "server" on a pull request or its merge queue entry whose
+             change reaches beyond the families it names (code no family
+             owns, the tests and harness, speech code, every dev-kit
+             engine), "http" when that is the HTTP plumbing alone
+             (HTTP_PANEL): every product test job's chat suite runs that
+             panel (npu_test plan.py PANELS), not one model of every family
+             (Decision.panel). "model" instead of "server" on a pull
              request that touches model families (families,
              one_model_families, kernel_models, new_models, devkit_families)
              and reaches beyond them only through code no family owns
@@ -409,19 +412,23 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              HTTP plumbing (HTTP_PANEL's four headers), which keeps "http" alone
              and "server" beside other such code, so the suites keep their
              fixed models for it: the product test jobs run one stand-in
-             model, gemma4-it:e2b (PANELS["model"]), in chat, api and
+             model, qwen3:0.6b (PANELS["model"]), in chat, api and
              prefix_cache, beside the touched families and the new models
              (in prefix_cache the new models only), and no other suite's
              fixed models, serving's included: the rest of the server code
              the serving suite tests (the NPU queue, /api/cancel,
-             /v1/models) beside a model change is the merge queue's to test
+             /v1/models) beside a model change is the nightly's to test
              (Decision.model_panel). Empty when the change is confined to its
              families (families_only) or its reach is not known file by file
-             (tier_block), and on every other event, which keep the whole tier
+             (tier_block), and on every other event (a push, the nightly, a
+             dispatch), which keep the whole tier
   summary    one line for the job log
 
 A pull request (--event pull_request) reads two kinds of change by their
-content, both sides from git, where every other event goes by the path. A
+content, both sides from git, where every other event goes by the path; its
+merge queue entry (--event merge_group) is decided as the pull request is,
+here and in every output but build (Decision.pr_selection), so the queue
+tests what the pull request tested, on the tree main will have. A
 new model's wiring (model_wiring: nothing but registrations and #includes
 changed in src/common/AutoModel/builtin_frontends.cpp or
 builtin_backends.cpp, nothing but engine libraries in src/CMakeLists.txt's
@@ -439,12 +446,14 @@ path's rules (a registry or the link list is then code no family owns:
 beside the families a pull request touches, the stand-in panel, model;
 beside a family speech code serves, speech code too, which its wiring
 read would be: the server panel and the whole ASR set, add_unread_wiring).
-The merge queue and the push to main always do, so the NPU and HIPEP
-tiers run whole before main has the change; the dev kit, which no merge
-queue run builds, is built by the push to main (devkit-engines-main: every
-engine for the engine build CI, the timings among it, a smoke build for
-the rest of the dev-kit CI) and whole by the nightly, and the CI unit tests
-run on every event.
+A push to main and every other event always do: a push the queue did not
+test (a bypass) runs the NPU and HIPEP tiers whole, and the nightly's full
+tier, now the only run that tests every family whatever changed, is the
+net for what a pull request's selection leaves out; the dev kit, which no
+merge queue run builds, is built by the push to main (devkit-engines-main:
+every engine for the engine build CI, the timings among it, a smoke build
+for the rest of the dev-kit CI) and whole by the nightly, and the CI unit
+tests run on every event.
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
 range git cannot diff (shallow clone, force-push), counts as "everything
@@ -805,14 +814,15 @@ def jobs_view(text: str, jobs) -> dict:
     replaced by the step its name last anchored above it (as YAML binds it),
     every line rstripped, comment and blank lines left out.
     UnknownWorkflowShape as workflow_job_of_lines, and when one of those jobs
-    uses any other alias or one no anchor above it defines."""
+    uses any other alias or one no anchor above it defines (a comment, which
+    the view leaves out, holds none)."""
     anchors = step_anchors(text)
     view: dict = {}
     for i, (line, job) in enumerate(zip(text.splitlines(), workflow_job_of_lines(text))):
         if job is not None and job not in jobs:
             continue
         expanded = [line]
-        if job is not None:
+        if job is not None and not line.strip().startswith("#"):
             alias = STEP_ALIAS.match(line)
             above = [block for at, block in anchors.get(alias.group(2), ()) if at < i] if alias else []
             if above:
@@ -957,6 +967,95 @@ def bat_build_change(git) -> Optional[str]:
         if not jobs:
             return "no job builds a package"
         b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
+
+
+# The jobs of build-and-test.yml that run the product's NPU tests: those
+# that need npu-gate (every job on the NPU and sweep runners must, so a new
+# one needs no entry here) but summary, which reports on them, and the
+# dev-kit bench, which only engine or kernel source runs (BENCH_CI); with
+# npu-gate and npu-approve, which gate them. Read with them: the lines
+# outside the jobs (the env they read, CI_MQ_LIVE and FLM_CASE_TIERS, the
+# triggers and permissions) and the steps of changes that collect the test
+# scripts they run (NPU_INPUT_STEPS). A change only elsewhere (changes,
+# which decides what runs, summary, ci-checks, the dev-kit jobs, a comment)
+# changes no NPU test (bat_npu_change).
+NPU_GATE_JOBS = ("npu-gate", "npu-approve")
+NPU_REPORT_JOBS = ("summary",)
+NPU_BENCH_JOB = re.compile(r"^devkit-bench")
+# The steps of other jobs the NPU test jobs take their test scripts from:
+# changes' collection of the &test-scripts directories (the npu_test
+# harness, the actions, the API tests), which the Linux test jobs check out
+# and the Windows ones download, and its upload, the test-scripts artifact.
+# test_changes.py checks that every anchor an NPU test job aliases is
+# defined in one of those jobs or these steps, and every artifact one
+# downloads by name is uploaded by one of them or a package build.
+NPU_INPUT_STEPS = {"changes": ("Collect test scripts", "Upload test scripts")}
+# A scalar alias (`key: *name`), which jobs_view resolves only as a step.
+SCALAR_ALIAS = re.compile(r"^(\s*[A-Za-z0-9_-]+:[ \t]+)\*([A-Za-z0-9_-]+)([ \t]*(#.*)?)$")
+STEP_NAME = re.compile(r"^      (?:- |  )(?:&[A-Za-z0-9_-]+[ \t]+)?name:[ \t]*(.+?)[ \t]*$")
+
+
+def npu_bat_jobs(text: str) -> set:
+    """The NPU test jobs of a workflow and their gates (see above); empty
+    when no job needs npu-gate. UnknownWorkflowShape as workflow_jobs."""
+    jobs = workflow_jobs(text)
+    tests = {job for job, lines in jobs.items() if "npu-gate" in job_needs(lines)
+             and job not in NPU_REPORT_JOBS and not NPU_BENCH_JOB.match(job)}
+    return tests | (set(NPU_GATE_JOBS) & set(jobs)) if tests else set()
+
+
+def step_lines(lines: list, name: str) -> Optional[list]:
+    """The lines of the step whose `name:` is name in a job's lines (from
+    its `- ` line to the next step's, or the end of the job), or None."""
+    starts = [i for i, line in enumerate(lines) if line.startswith("      - ")]
+    for n, i in enumerate(starts):
+        step = lines[i:starts[n + 1] if n + 1 < len(starts) else len(lines)]
+        if any((m := STEP_NAME.match(line)) and m.group(1) == name for line in step):
+            return step
+    return None
+
+
+def npu_bat_view(text: str) -> dict:
+    """build-and-test.yml as the NPU test jobs see it: jobs_view of
+    npu_bat_jobs (None: the lines outside the jobs), and "job: step" for
+    each of NPU_INPUT_STEPS, comment and blank lines left out. A scalar
+    alias to an anchor defined in one of those jobs or steps stays as
+    written, since the anchor's own lines are in the view. UnknownWorkflowShape
+    as jobs_view, when no job needs npu-gate, and when a step of
+    NPU_INPUT_STEPS is missing."""
+    jobs = npu_bat_jobs(text)
+    if not jobs:
+        raise UnknownWorkflowShape("no job needs npu-gate")
+    every = workflow_jobs(text)
+    view: dict = {}
+    anchored = "\n".join(line for job in jobs for line in every.get(job, []))
+    for job, names in NPU_INPUT_STEPS.items():
+        for name in names:
+            lines = step_lines(every.get(job, []), name)
+            if lines is None:
+                raise UnknownWorkflowShape(f"job {job} has no step {name!r}")
+            anchored += "\n" + "\n".join(lines)
+            view[f"{job}: {name}"] = [l.rstrip() for l in lines if l.strip() and not l.strip().startswith("#")]
+    defined = set(re.findall(r"&([A-Za-z0-9_-]+)", anchored))
+    masked = "\n".join(SCALAR_ALIAS.sub(r"\1(alias \2)\3", line) if (m := SCALAR_ALIAS.match(line))
+                       and m.group(2) in defined else line for line in text.splitlines())
+    view.update(jobs_view(masked, jobs))
+    return view
+
+
+def bat_npu_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml changes an NPU test, or None when
+    its NPU view (npu_bat_view) is the same on both sides. Fails closed as
+    bat_hipep_change."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        b_view, h_view = npu_bat_view(base), npu_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
     return views_change(b_view, h_view)
@@ -1788,7 +1887,7 @@ TEST_SCOPES = (
 # workflow). build-and-test.yml, which hands the test jobs their inputs among
 # every other job's, is not the harness: it counts as shared code, as the
 # rest of the CI no family owns does, and a model change beside it runs the
-# stand-in panel (the merge queue runs the whole tier).
+# stand-in panel (in the merge queue too; the nightly tests every family).
 NPU_TEST_HARNESS = re.compile(r"^\.github/(script/npu_test/|actions/(npu-test|install-package)/)")
 
 
@@ -2073,6 +2172,181 @@ def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None, jud
                          + "): a pull request may test main's packages")
 
 
+# What the NPU test jobs run or read besides the package and the CI
+# (npu_runs_closure, bat_npu_change): the npu_test harness and its suites,
+# the test assets, and the src/test directories they check out (the
+# &test-scripts list; the model extension tests are build inputs).
+NPU_TEST_FILES = re.compile(r"^(\.github/script/(npu_test|assets)/"
+                            r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
+# A script/ci file run or read by its path (python3 .github/script/ci/x.py,
+# a hashFiles key), with either separator.
+CI_SCRIPT_PATH = re.compile(r"script[/\\]ci[/\\]([\w.-]+\.(?:py|ps1|sh|json))")
+YAML_DESCRIPTION = re.compile(r"^(\s*)description:")
+
+
+def code_text(text: str, yaml: bool) -> str:
+    """The lines of a workflow, action or script that can run something:
+    without comment lines and, in YAML, the description: values (an
+    action's or an input's, which only document)."""
+    out: list = []
+    inside = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if inside is not None and (not stripped or len(line) - len(line.lstrip()) > inside):
+            continue
+        inside = None
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = YAML_DESCRIPTION.match(line) if yaml else None
+        if m:
+            inside = len(m.group(1))
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def runs_closure(repo: Path, starts: tuple, texts: tuple = ()) -> frozenset:
+    """The CI files that run from the workflows starts names (under
+    .github/workflows) and from texts (workflow lines): the workflows and
+    actions they call through uses:, transitively, every file of such an
+    action, and the script/ci files any of those runs or reads by its path
+    in a line that can run something (code_text), or a script imports.
+    Unlike ci_closure, a file name a comment, a description or a docstring
+    mentions does not count: only what runs."""
+    gh = repo / ".github"
+    ci = gh / "script" / "ci"
+    names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
+    out: set = set()
+    todo = [gh / "workflows" / s for s in starts]
+
+    def follow(text: str, suffix: str) -> None:
+        code = code_text(text, suffix in (".yml", ".yaml"))
+        todo.extend(gh / "workflows" / m for m in USES_WORKFLOW.findall(code))
+        for action in USES_ACTION.findall(code):
+            key = f".github/actions/{action}/"
+            if key not in out:
+                out.add(key)
+                todo.extend(f for f in (gh / "actions" / action).rglob("*") if f.is_file())
+        todo.extend(ci / n for n in set(CI_SCRIPT_PATH.findall(code)))
+        if suffix == ".py":
+            todo.extend(ci / (m + ".py") for m in PY_IMPORT.findall(code) if m + ".py" in names)
+
+    for text in texts:
+        follow(text, ".yml")
+    while todo:
+        path = todo.pop()
+        rel = path.relative_to(repo).as_posix()
+        if rel in out:
+            continue
+        out.add(rel)
+        if path.is_file():
+            follow(path.read_text(encoding="utf-8", errors="replace"), path.suffix)
+    return frozenset(p for p in out if not (p.startswith(".github/actions/") and not p.endswith("/")))
+
+
+@lru_cache(maxsize=None)
+def npu_runs_closure(repo: Path = REPO_ROOT) -> Optional[frozenset]:
+    """The CI files the product package builds (PACKAGE_WORKFLOWS) and the
+    NPU test jobs (npu_bat_view of build-and-test.yml) run (runs_closure).
+    None when one of them cannot be read or viewed: then every CI file
+    counts as run."""
+    workflows = repo / ".github" / "workflows"
+    try:
+        view = npu_bat_view((repo / BUILD_AND_TEST).read_text(encoding="utf-8"))
+    except (OSError, UnknownWorkflowShape):
+        return None
+    if not all((workflows / w).is_file() for w in PACKAGE_WORKFLOWS):
+        return None
+    return runs_closure(repo, PACKAGE_WORKFLOWS, ("\n".join(line for lines in view.values() for line in lines),))
+
+
+def in_ci_closure(path: str, closure: frozenset) -> bool:
+    """Whether a workflow, action or script/ci file is in closure (an
+    action by its directory; a file below a script/ci subdirectory always
+    is, as for unused_ci). False for any other path."""
+    if path.startswith(".github/actions/"):
+        return "/".join(path.split("/")[:3]) + "/" in closure
+    if path.startswith(".github/workflows/"):
+        return path in closure
+    if path.startswith(".github/script/ci/"):
+        return "/" in path[len(".github/script/ci/"):] or path in closure
+    return False
+
+
+# Whether a pull request runs its product builds and NPU test jobs (npu),
+# judged by main's copy (--npu-judge: build-and-test.yml "Judge the NPU
+# tests from main's copy", as the build is judged, so a pull request does
+# not judge itself). Its merge queue entry runs them before it merges, so a
+# pull request whose change can alter neither the packages they test nor
+# how they test them runs none. That is when the change stages no dev-kit
+# file, runs no models-from-source job and changes no MSI or .deb input
+# (msi, deb: the hosted MSI smoke test and the .deb builds need run "true"
+# as well, msi_smoke.py included), and every changed file that
+# counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
+# build_and_test_closure, the bench CI or an inert model_info.json change)
+# is:
+#   - CI no product build or NPU test job runs (npu_runs_closure, which
+#     counts what runs, not what a comment names, unlike the closures above);
+#   - build-and-test.yml with its package builds and NPU test jobs unchanged
+#     (bat_build_change, bat_npu_change);
+#   - the kernel build image (DEVKIT_ONLY), or another NO_BINARY file no NPU
+#     test reads (NPU_TEST_FILES).
+# That leaves the CI that decides and reports (changes.py and the other
+# deciders; the changes, summary and ci-checks jobs and the scripts only
+# they run; hipep-machines.json) and the dev-kit CI, whose smoke build still
+# runs. A broken wiring of the NPU jobs then fails in the queue, not on the
+# pull request.
+def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[Path] = None) -> None:
+    """d.npu and its reason, for main's copy judging a pull request (see
+    above): False only for a pull request whose selected builds and NPU
+    tests would test nothing its change can alter."""
+    why = None
+    if not d.pull_request:
+        why = "not a pull request"
+    elif not d.run_tests:
+        why = "no NPU test is selected"
+    elif not files:
+        why = "the changed files are unknown"
+    elif d.devkit_stage():
+        why = "it stages dev-kit files into the product builds"
+    elif d.source_build:
+        why = "it runs the models-from-source and extension jobs"
+    elif d.msi or d.deb:
+        # The MSI smoke test and the .deb builds need run "true" too.
+        why = "an MSI or .deb input changed (msi, deb): it builds and tests its own MSI or .debs"
+    root = repo or REPO_ROOT
+    rest: list = []
+    if why is None:
+        unused = outside_build_and_test(files, root)
+        rest = [f for f in files if not is_non_code(f) and f not in unused and f not in d.inert
+                and not BENCH_CI.match(f)]
+        closure = npu_runs_closure(root)
+        for f in rest:
+            if f == BUILD_AND_TEST:
+                change = bat_build_change(git) or bat_npu_change(git)
+                if change:
+                    why = f"{f}: {change}, which a package build or an NPU test job reads"
+            elif f.startswith(CLOSURE_DIRS):
+                if closure is None or in_ci_closure(f, closure):
+                    why = f"{f}: a package build or an NPU test job runs it (npu_runs_closure)"
+            elif NPU_TEST_FILES.match(f):
+                why = f"{f}: the NPU test jobs run or read it (NPU_TEST_FILES)"
+            elif not (NO_BINARY.match(f) or devkit_only_areas(f) is not None):
+                why = f"{f}: a product package is built from it"
+            if why:
+                break
+        if why is None and not rest:
+            why = "no changed file is one this judges"
+    d.npu = why is not None
+    if why:
+        d.reasons.append(f"NPU tests: {why} -> the pull request runs its product builds and NPU test jobs "
+                         "(as main's copy judges it)")
+    else:
+        d.reasons.append(f"NPU tests: {len(rest)} changed file(s), e.g. {rest[0]}, alter neither the packages the "
+                         "NPU test jobs test nor how they test them -> the pull request builds no package and "
+                         "runs no NPU test job; its merge queue entry runs them (as main's copy judges it)")
+
+
 def is_non_code(path: str) -> bool:
     return bool(NON_CODE.match(path))
 
@@ -2285,11 +2559,15 @@ class Decision:
     # The changed files a product package is built from (binary_files);
     # None: the changed files are unknown or none.
     binary: Optional[list] = None
+    # Whether a pull request runs its NPU test jobs, as main's copy judges it
+    # (--npu-judge, add_npu); None when not asked, and then no npu output.
+    npu: Optional[bool] = None
     # The run is a pull request's (--event pull_request): only it may reuse
     # main's packages (build).
     pull_request: bool = False
-    # The run is a merge queue entry's (--event merge_group): like a pull
-    # request, it gets the HIPEP smoke test (hipep_smoke).
+    # The run is a merge queue entry's (--event merge_group): it selects as
+    # its pull request's run does (pr_selection), the HIPEP smoke test
+    # (hipep_smoke) among it.
     merge_group: bool = False
     # The run is a push's (--event push), to main or a tag: with known
     # changed files it gets the HIPEP smoke test too (hipep_smoke).
@@ -2339,28 +2617,26 @@ class Decision:
         self.unconfined_kinds.add(kind)
 
     def panel(self) -> str:
-        """panel (see the docstring): on a pull request whose change reaches
-        beyond the families it names, every product test job's chat suite
-        runs a panel of small models (npu_test plan.py PANELS) instead of one
-        model of every family; the touched families' and the required models
-        still run, and the other suites keep their lists. "http" for the HTTP
-        plumbing alone (HTTP_PANEL); "server" for anything else: code no
-        family owns (the server, the chat formats, the NPU runtime, the
-        AutoModel glue), the tests and harness, speech code, or every dev-kit
-        engine rebuilt from shared code. "model", the stand-in panel, in
-        place of "server" for a model change that reaches beyond its
-        families only through code no family owns, none of it the HTTP
-        plumbing, whose change keeps "http" or "server" (model_panel). A
-        fault that shows on other models only is the merge queue's to
-        find: it runs the whole tier (after a dev-kit swap, one model of
-        each swapped engine's families and one per family of the swapped
-        kernels' models) before main has the change. Empty when
-        the change is confined to its families (families_only; a new model's
-        lines in the AutoModel registries and the engine link list are,
-        model_wiring, but a speech family's), when its reach is not known
-        file by file (tier_block; the changed files unknown), and on every
-        other event, which keep the whole tier."""
-        if not (self.pull_request and (self.run_tests or self.devkit_families)) or self.tier_block \
+        """panel (see the docstring): on a pull request or its merge queue
+        entry (pr_selection) whose change reaches beyond the families it
+        names, every product test job's chat suite runs a panel of small
+        models (npu_test plan.py PANELS) instead of one model of every
+        family; the touched families' and the required models still run,
+        and the other suites keep their lists. "http" for the HTTP plumbing
+        alone (HTTP_PANEL); "server" for anything else: code no family owns
+        (the server, the chat formats, the NPU runtime, the AutoModel glue),
+        the tests and harness, speech code, or every dev-kit engine rebuilt
+        from shared code. "model", the stand-in panel, in place of "server"
+        for a model change that reaches beyond its families only through
+        code no family owns, none of it the HTTP plumbing, whose change keeps
+        "http" or "server" (model_panel). A fault that shows on other models
+        only is the nightly's to find (the full tier): the merge queue runs
+        the same panel. Empty when the change is confined to its families
+        (families_only; a new model's lines in the AutoModel registries and
+        the engine link list are, model_wiring, but a speech family's), when
+        its reach is not known file by file (tier_block; the changed files
+        unknown), and on every other event, which keep the whole tier."""
+        if not (self.pr_selection() and (self.run_tests or self.devkit_families)) or self.tier_block \
                 or not (self.panel_kinds or self.devkit_everything):
             return ""
         if self.model_panel():
@@ -2380,14 +2656,15 @@ class Decision:
         src/include/minja/minja.hpp, the Jinja engine every chat template
         goes through, which a new model's template may need fixed. The
         product test jobs then run one stand-in model for that code
-        (npu_test plan.py PANELS["model"], gemma4-it:e2b, which has vision,
-        reasoning and tool calling; its audio is the asr suites', which this
-        panel leaves out) in chat, api and prefix_cache, beside the touched
-        families and the new models (in prefix_cache the new models only),
-        and leave the other suites' fixed models out, as families_only does:
+        (npu_test plan.py PANELS["model"], qwen3:0.6b, a 0.6 GB model that
+        reasons with a switch; pictures and tools are the touched families'
+        own models', audio the asr suites', which this panel leaves out) in
+        chat, api and prefix_cache, beside the touched families and the new
+        models (in prefix_cache the new models only), and leave the other
+        suites' fixed models out, as families_only does:
         a model change whose shared code another model would show broken is
-        the merge queue's to find, which runs the whole tier before main has
-        it. A test or harness file
+        the nightly's to find (the full tier), as the merge queue runs the
+        same panel. A test or harness file
         (TEST_SCOPES, NPU_TEST_HARNESS: the npu_test package and the
         npu-test and install-package actions) or speech code (kinds "tests",
         "speech"), every dev-kit engine rebuilt (devkit_everything) and a
@@ -2412,7 +2689,7 @@ class Decision:
         /api/cancel route, server_routes.cpp; /v1/models and the model
         switch, rest_handler.cpp) is code no family owns like any other, so
         beside a model change it runs the stand-in and no serving case, and
-        a fault there is the merge queue's to find. A model's pull request
+        a fault there is the nightly's to find. A model's pull request
         edits rest_handler.cpp often, for its own model's requests (a family
         check, its image input), which chat and api test on the stand-in and
         the touched families' models.
@@ -2442,8 +2719,9 @@ class Decision:
         process: devkit_symbol_clash.py catches shared symbols, but not every
         process-wide effect (a frontend's static registrations, NPU resources
         one engine takes from another, Windows-only behaviour). Those surface
-        in the runs that keep the whole tier: the merge queue's and the push to
-        main's. They are the cross-family net; keep them whole.
+        in the nightly's full tier, the only run that tests every family
+        whatever changed: the merge queue selects as the pull request does
+        (pr_selection), and a push to main the queue tested runs no NPU test.
 
         So does a new model's wiring (model_wiring): its registrations and
         #includes in the frontend and backend registries and its library in
@@ -2458,11 +2736,11 @@ class Decision:
         engine libraries (devkit_check's -Bsymbolic-functions rule and
         devkit_symbol_clash.py cover part of that, on the engines a model
         pull request builds). Comment-only Python and engine build timings
-        (drop_unchanged) count as no change. Both on a pull request only: the
-        merge queue's and the push to main's runs, which test the NPU and
-        HIPEP tiers whole, are their net."""
+        (drop_unchanged) count as no change. Both on a pull request and its
+        merge queue entry (pr_selection) only: the nightly's full tier is
+        their net."""
         product = self.run_tests and self.suites is not None
-        return (self.pull_request and self.unconfined is None and not self.devkit_everything
+        return (self.pr_selection() and self.unconfined is None and not self.devkit_everything
                 and (product or (not self.run_tests and bool(self.devkit_families)))
                 and self.touches_families())
 
@@ -2485,28 +2763,44 @@ class Decision:
 
     def full_families(self) -> set:
         """families (see the docstring): those the pr tier tests every model
-        of. Off a pull request and a merge queue entry the families code or
-        kernels reach too, so a push to main, the nightly or a dispatch
-        still tests each of their models."""
-        if self.pull_request or self.merge_group:
+        of. Off a pull request and its merge queue entry (pr_selection) the
+        families code or kernels reach too, so a push to main, the nightly
+        or a dispatch still tests each of their models."""
+        if self.pr_selection():
             return set(self.families)
         return self.families | self.frontend_families | self.code_families | self.kernel_families()
 
     def one_model_families(self) -> set:
-        """one_model_families (see the docstring): on a pull request or a
-        merge queue entry, the families only code every model of theirs runs
-        reaches (a frontend, an engine), one model of each."""
-        if not (self.pull_request or self.merge_group):
+        """one_model_families (see the docstring): on a pull request and its
+        merge queue entry (pr_selection), the families only code every model
+        of theirs runs reaches (a frontend, an engine), one model of each."""
+        if not self.pr_selection():
             return set()
         return (self.frontend_families | self.code_families) - self.families
 
     def kernel_models_value(self) -> str:
-        """kernel_models (see the docstring): on a pull request or a merge
-        queue entry, every model whose kernels changed, bar those of a family
-        tested in full; npu_test plan.py requires one of them per family."""
-        if not (self.pull_request or self.merge_group):
+        """kernel_models (see the docstring): on a pull request and its merge
+        queue entry (pr_selection), every model whose kernels changed, bar
+        those of a family tested in full; npu_test plan.py requires one of
+        them per family."""
+        if not self.pr_selection():
             return ""
         return ",".join(sorted(m for m, family in self.kernel_models.items() if family not in self.families))
+
+    def pr_selection(self) -> bool:
+        """Whether the run selects its tests as a pull request's: a pull
+        request's own run, or its merge queue entry's (merge_group), which
+        selects exactly what the pull request's run of the same change does
+        (families, one_model_families, families_only, panel, and the content
+        rules, model_wiring and drop_unchanged), so the queue tests what the
+        pull request tested, on the tree main will have. Every other event
+        keeps the whole tier. The nightly's full tier is then the only run
+        that tests every family whatever changed: a push to main the queue
+        tested runs no NPU test job, and one it did not (a bypass) the whole
+        pr tier. Only a pull request may test main's packages (builds); the
+        dev-kit staging, benches and swap checks are build-and-test.yml's,
+        for a pull request alone."""
+        return self.pull_request or self.merge_group
 
     def keep_swap(self, swap: str, since: "Decision") -> None:
         """A swap commit is in the pull request and nothing a dev-kit build
@@ -2810,7 +3104,8 @@ class Decision:
         return ",".join(s for s in SUITES if s in self.suites)
 
     def outputs(self) -> dict[str, str]:
-        return {"run_tests": str(self.run_tests).lower(),
+        npu = {} if self.npu is None else {"npu": str(self.npu).lower()}
+        return {**npu, "run_tests": str(self.run_tests).lower(),
                 "families": ",".join(sorted(self.full_families())),
                 "one_model_families": ",".join(sorted(self.one_model_families())),
                 "kernel_models": self.kernel_models_value(),
@@ -3123,15 +3418,16 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # devkit_symbol_clash.py ran the whole tier and rebuilt every engine. On a
 # pull request, with both sides readable, they count as no change for every
 # NPU test, dev-kit and HIPEP decision (inert): nothing is built, tested or
-# staged for them, and they unconfine nothing. Every other event decides
-# them as before, by the path: the merge queue and the push to main run the
-# NPU and HIPEP tiers whole. No merge queue run builds the dev kit
-# (build-and-test.yml's devkit-engines* and devkit-xclbins* jobs), so for
-# the dev kit their net is the push to main, whose dev-kit build
-# (devkit-engines-main) these files select (every engine for the engine
-# build CI, a smoke build for the rest of the dev-kit CI), and the nightly,
-# which builds every engine; before the merge, the CI unit tests, which run
-# on every event whatever changed (the ci-checks job has no if:;
+# staged for them, and they unconfine nothing; the same in the pull
+# request's merge queue entry (Decision.pr_selection). Every other event
+# decides them as before, by the path: a push to main the queue did not test
+# runs the NPU and HIPEP tiers whole, and the nightly every family. No merge
+# queue run builds the dev kit (build-and-test.yml's devkit-engines* and
+# devkit-xclbins* jobs), so for the dev kit their net is the push to main,
+# whose dev-kit build (devkit-engines-main) these files select (every engine
+# for the engine build CI, a smoke build for the rest of the dev-kit CI),
+# and the nightly, which builds every engine; before the merge, the CI unit
+# tests, which run on every event whatever changed (the ci-checks job has no if:;
 # test_devkit_engine_shards.py plans shards from the seconds file itself).
 # The internal reference scan and CPU Tests (cpu-tests.yml has no paths
 # filter) run on every event too, so a comment is still checked there. The
@@ -3790,8 +4086,9 @@ def xclbin_folder_models(head_catalog: dict[str, dict]) -> dict[str, dict]:
 # anything else changed. Beside a family speech code serves that the pull
 # request touches, such an edit may be that family's wiring, so it is speech
 # code too, as the wiring read would be (add_unread_wiring): failing closed
-# never tests less than reading. Every other event keeps those rules: the
-# merge queue's and main's runs test the whole tier, the net for whatever a
+# never tests less than reading. The pull request's merge queue entry reads
+# it the same way (Decision.pr_selection); every other event keeps the
+# file's rules, and the nightly's full tier is the net for whatever a
 # registration or a link does beyond its families (Decision.families_only).
 BUILTIN_BACKENDS = "src/common/AutoModel/builtin_backends.cpp"
 PRODUCT_CMAKE = "src/CMakeLists.txt"
@@ -4298,7 +4595,7 @@ def add_unread_wiring(d: Decision, code: list[str], wired: dict, tables: FamilyT
     alone decide it (beside the touched families, the stand-in). Called
     after the catalog files (add_catalog_files), which add a new model's
     family; ci_select.py calls it too."""
-    if not d.pull_request:
+    if not d.pr_selection():
         return
     unread = [f for f in code if f in WIRING_FILES and f not in wired]
     if not unread:
@@ -4485,10 +4782,10 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     dev-kit CI (which builds every area to exercise it) nor a src/lib/xrt
     file (a library an earlier swap brought in: the XRT engines are rebuilt
     from the current source, so a stale one asks for a swap again).
-    pull_request: the change is a pull request's (--event pull_request),
-    which reads a model's wiring and the changes no build or test reads as
-    such (model_wiring, drop_unchanged); the API modules leave out the
-    latter."""
+    pull_request: the change is a pull request's or its merge queue entry's
+    (--event pull_request or merge_group: Decision.pr_selection), which
+    reads a model's wiring and the changes no build or test reads as such
+    (model_wiring, drop_unchanged); the API modules leave out the latter."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo, pull_request)
     if files:
         add_binary(d, files, repo, judged, git)
@@ -4526,10 +4823,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     catalogs; without it those checks fall back as described inline.
     devkit_engines is the head engines.json; None reads the checkout's.
     engine_libs is engine_library_files' answer; None reads the checkout.
-    pull_request: a pull request's change, whose comment-only Python and
-    engine build timings count as no change (drop_unchanged) and whose
-    model's wiring reaches that model's families alone (model_wiring); both
-    need git, and every other event decides those files as before.
+    pull_request: a pull request's change or its merge queue entry's,
+    whose comment-only Python and engine build timings count as no change
+    (drop_unchanged) and whose model's wiring reaches that model's families
+    alone (model_wiring); both need git, and every other event decides those
+    files by their paths.
     """
     d = Decision(suites=None, pull_request=pull_request)
     if devkit_engines is None:
@@ -4857,8 +5155,9 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 # small model of each output format and kind of model; HTTP_PANEL, the HTTP
 # plumbing alone, which no model's format reaches, runs one (http). What
 # only other models would show (a family's template, a large model's
-# buffers) is the merge queue's to find: it runs the whole tier before main
-# has the change, as pushes to main and the nightly do. The dev-kit engines
+# buffers) is the nightly's to find, whose full tier tests every family: the
+# merge queue runs the pull request's panel (Decision.pr_selection), and a
+# push to main the queue tested runs no NPU test job. The dev-kit engines
 # a change rebuilds all of (the HRX pin, a library the engines link, shared
 # engine code) are staged all the same; devkit_stage.py loads no extra model
 # for them when the jobs run a panel (--panel). A model change, one that
@@ -4876,7 +5175,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 # (the queue and its 503 in server.cpp and accelerator_queue.hpp, the
 # /api/cancel route in server_routes.cpp, /v1/models and the model switch in
 # rest_handler.cpp) is shared code like any other, which beside a model
-# change runs the stand-in and no serving case; the merge queue tests it.
+# change runs the stand-in and no serving case; the nightly tests it.
 HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
                         r"|openai_response_id\.hpp)$")
 
@@ -5024,7 +5323,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="Also append the outputs to $GITHUB_OUTPUT, and the change to the engine and "
                              "frontend tables (family_table_changes) to $GITHUB_STEP_SUMMARY when that is set.")
     parser.add_argument("--event", default="",
-                        help="The GitHub event; only pull_request may reuse main's packages (build).")
+                        help="The GitHub event; merge_group selects as pull_request does (Decision.pr_selection), "
+                             "and only pull_request may reuse main's packages (build).")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"),
                         help="\"true\": the head is a verified dev-kit swap commit (devkit_swap.py verify), "
                              "so nothing is built or tested again")
@@ -5035,6 +5335,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="This copy is main's, judging a pull request's build (Build and Test's \"Judge the "
                              "build from main's copy\"): the code that decides the reuse (DECIDERS) is no build "
                              "input, and build-and-test.yml one only when a job that builds a package changed.")
+    parser.add_argument("--npu-judge", action="store_true",
+                        help="This copy is main's, judging whether a pull request runs its NPU test jobs (Build "
+                             "and Test's \"Judge the NPU tests from main's copy\"): prints npu (add_npu), with "
+                             "the build inputs judged as --build-judge judges them.")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
@@ -5062,7 +5366,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         decision = decide(files, git, head_catalog, devkit_engines,
                           engine_library_files(devkit_engines, args.repo), args.repo,
-                          pull_request=args.event == "pull_request", judged=args.build_judge)
+                          pull_request=args.event in ("pull_request", "merge_group"),
+                          judged=args.build_judge or args.npu_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1
@@ -5073,7 +5378,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
-    if decision.pull_request and (decision.run_tests or decision.devkit_families):
+    if args.npu_judge:
+        add_npu(decision, files, git, args.repo)
+    if decision.pr_selection() and (decision.run_tests or decision.devkit_families):
         if decision.families_only():
             decision.reasons.append("every changed product file is confined to its model families: the pr tier "
                                     "tests those families and the required models only (families_only), "
@@ -5082,14 +5389,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             decision.reasons.append(f"not families_only: {decision.unconfined or 'every dev-kit engine is rebuilt'}")
         if decision.panel() == "model":
             decision.reasons.append("a model change that reaches beyond its families only through code no family "
-                                    "owns: one stand-in model, gemma4-it:e2b, tests that code in chat, api and "
+                                    "owns: one stand-in model, qwen3:0.6b, tests that code in chat, api and "
                                     "prefix_cache beside the touched families and the new models (in prefix_cache "
                                     "the new models only), and no other suite runs its fixed models, serving's "
-                                    "included (panel model, npu_test plan.py PANELS); the merge queue runs the "
-                                    "whole tier")
+                                    "included (panel model, npu_test plan.py PANELS); the nightly tests every "
+                                    "family")
         elif decision.panel():
             decision.reasons.append(f"every product test job's chat suite runs the {decision.panel()} panel (panel), "
-                                    "not one model of every family; the merge queue runs the whole tier")
+                                    "not one model of every family; the nightly tests every family")
         elif decision.tier_block:
             decision.reasons.append(f"{decision.tier_block}: its reach is not known file by file, so the whole "
                                     "tier runs (no panel)")
