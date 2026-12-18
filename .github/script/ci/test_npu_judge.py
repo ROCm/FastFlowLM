@@ -549,9 +549,13 @@ class QueueJudge(unittest.TestCase):
 
 class NpuJudgeStep(unittest.TestCase):
     """Build and Test's "Judge the NPU tests from main's copy": main's copy
-    of changes.py judges, never the pull request's; run is "false" for a
-    pull request it judges CI only, and "Find main's packages" does not run
-    for it; until main's changes.py has --npu-judge, the tests run."""
+    of changes.py judges, never the pull request's or the merge queue
+    entry's; run is "false" for a pull request it judges CI only, and for an
+    entry it judges CI or NPU test code only, and "Find main's packages"
+    does not run for it; until main's changes.py has the judge (--npu-judge
+    for a pull request, --queue-judge for an entry), the tests run.
+    CI_ONLY_NPU "run" turns the pull request's judge off, CI_MQ_JUDGE "off"
+    the entry's."""
 
     @classmethod
     def setUpClass(cls):
@@ -566,37 +570,66 @@ class NpuJudgeStep(unittest.TestCase):
         self.assertIn('git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"',
                       self.step)
         call = self.step.split('python3 -I "${ci}/changes.py"', 1)[1].split(");", 1)[0]
-        self.assertEqual(set(re.findall(r"(--[a-z-]+)", call)), {"--base", "--head", "--event", "--repo",
-                                                                 "--npu-judge"})
-        self.assertIn('grep -q -- "--npu-judge" "${ci}/changes.py"', self.step)
-        self.assertIn("--npu-judge", (HERE / "changes.py").read_text(encoding="utf-8"))
+        self.assertEqual(set(re.findall(r"(--[a-z-]+)", call)), {"--base", "--head", "--event", "--repo"})
+        self.assertIn('--event "${EVENT}"', call)
+        self.assertTrue(call.rstrip().endswith('"${FLAG}"'), call)
+        self.assertIn('grep -q -- "${FLAG}" "${ci}/changes.py"', self.step)
+        text = (HERE / "changes.py").read_text(encoding="utf-8")
+        self.assertIn('"--npu-judge"', text)
+        self.assertIn('"--queue-judge"', text)
         # After the build judge, before the reuse it holds back.
-        self.assertLess(self.changes.index("Judge the build from main's copy"), self.changes.index(STEP))
-        self.assertLess(self.changes.index(STEP), self.changes.index("- name: Find main's packages"))
+        self.assertLess(self.changes.index("- name: Judge the build from main's copy"),
+                        self.changes.index(f"- name: {STEP}"))
+        self.assertLess(self.changes.index(f"- name: {STEP}"), self.changes.index("- name: Find main's packages"))
+
+    def test_its_inputs(self):
+        # The event and the judge's flag by event; the base and head are the
+        # event-aware pair (test_merge_queue checks them on every event): an
+        # entry's own change, merge_group.base_sha to its head.
+        event, flag = mq.value(self.step, "EVENT", 10), mq.value(self.step, "FLAG", 10)
+        base, head = mq.value(self.step, "BASE", 10), mq.value(self.step, "HEAD", 10)
+        for name, want_flag, want_base, want_head in (("pull_request", "--npu-judge", "b" * 40, "c" * 40),
+                                                      ("merge_group", "--queue-judge", "a" * 40, "d" * 40)):
+            with self.subTest(event=name):
+                ctx = mq.context(name)
+                self.assertEqual(mq.text(mq.render(event, ctx)), name)
+                self.assertEqual(mq.text(mq.render(flag, ctx)), want_flag)
+                self.assertEqual(mq.text(mq.render(base, ctx)), want_base)
+                self.assertEqual(mq.text(mq.render(head, ctx)), want_head)
 
     def test_when_it_runs(self):
+        # A pull request unless CI_ONLY_NPU is "run"; a merge queue entry
+        # unless CI_MQ_JUDGE is "off" (the legacy value: today's queue, never
+        # judged); never another event, a release or a run with nothing to test.
         cond = mq.value(self.step, "if", 8)
         for event in mq.EVENTS:
-            for variables in ({}, {"CI_ONLY_NPU": "skip"}, {"CI_ONLY_NPU": "run"}):
+            for variables in ({}, {"CI_ONLY_NPU": "skip"}, {"CI_ONLY_NPU": "run"}, {"CI_MQ_JUDGE": "on"},
+                              {"CI_MQ_JUDGE": "off"}, {"CI_ONLY_NPU": "run", "CI_MQ_JUDGE": "on"},
+                              {"CI_ONLY_NPU": "skip", "CI_MQ_JUDGE": "off"}):
                 for run in ("true", "false"):
                     with self.subTest(event=event, variables=variables, run=run):
                         ctx = mq.context(event, variables=variables)
                         ctx["steps"] = {"detect": {"outputs": {"run": run}}}
-                        self.assertEqual(mq.truthy(mq.evaluate(cond, ctx)),
-                                         event == "pull_request" and variables.get("CI_ONLY_NPU") != "run"
-                                         and run == "true")
+                        want = run == "true" and (
+                            (event == "pull_request" and variables.get("CI_ONLY_NPU") != "run")
+                            or (event == "merge_group" and variables.get("CI_MQ_JUDGE") != "off"))
+                        self.assertEqual(mq.truthy(mq.evaluate(cond, ctx)), want)
+                        ctx["inputs"] = {"release": True}
+                        self.assertFalse(mq.truthy(mq.evaluate(cond, ctx)))
 
     def test_what_it_sets(self):
         outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
         run = re.search(r"^      run: (.+)$", outputs, re.M).group(1)
         only = re.search(r"^      ci-only: (.+)$", outputs, re.M).group(1)
-        for npu, detect, want_run, want_only in (("false", "true", "false", True), ("true", "true", "true", False),
-                                                 ("", "true", "true", False), ("", "false", "false", False)):
-            with self.subTest(npu=npu, detect=detect):
-                ctx = mq.context("pull_request")
-                ctx["steps"] = {"npu-judge": {"outputs": {"npu": npu}}, "detect": {"outputs": {"run": detect}}}
-                self.assertEqual(mq.render(run, ctx), want_run)
-                self.assertEqual(mq.render(only, ctx), want_only)
+        for event in ("pull_request", "merge_group"):
+            for npu, detect, want_run, want_only in (("false", "true", "false", True),
+                                                     ("true", "true", "true", False),
+                                                     ("", "true", "true", False), ("", "false", "false", False)):
+                with self.subTest(event=event, npu=npu, detect=detect):
+                    ctx = mq.context(event)
+                    ctx["steps"] = {"npu-judge": {"outputs": {"npu": npu}}, "detect": {"outputs": {"run": detect}}}
+                    self.assertEqual(mq.render(run, ctx), want_run)
+                    self.assertEqual(mq.render(only, ctx), want_only)
         # No reuse for it: with run "false" and no reuse run, nothing builds and no NPU job runs.
         cond = mq.value(self.reuse, "if", 8)
         ctx = mq.context("pull_request", variables={"CI_REUSE_MAIN_PACKAGES": "on"})
@@ -634,14 +667,47 @@ class NpuJudgeStep(unittest.TestCase):
         step = mq.step(summary, "Main's packages")
         self.assertIn("CI_ONLY: ${{ needs.changes.outputs.ci-only }}", step)
         self.assertIn("::notice title=CI only::", step)
+        self.assertIn("::notice title=Merge queue: nothing to test::", step)
+        cond = mq.value(step, "if", 8)
+        for event in mq.EVENTS:
+            with self.subTest(event=event):
+                self.assertEqual(mq.truthy(mq.render(cond, mq.context(event))),
+                                 event in ("pull_request", "merge_group"))
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_the_summary_notes(self):
+        # The pull request's note says whether its queue entry will run the
+        # tests (CI_MQ_JUDGE); the entry's says it ran none and why. Neither
+        # fails the job.
+        step = mq.step(mq.job(self.wf, "summary"), "Main's packages")
+        script = "\n".join(l[10:] for l in step.split("        run: |\n", 1)[1].splitlines())
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for event, judge, want, unwanted in (
+                ("pull_request", "", "its merge queue entry will not either (CI_MQ_JUDGE)", "runs them before"),
+                ("pull_request", "on", "its merge queue entry will not either (CI_MQ_JUDGE)", "runs them before"),
+                ("pull_request", "off", "its merge queue entry runs them before it merges", "will not either"),
+                ("merge_group", "", "so this entry built no package and ran no NPU test job", "CI only,")):
+            with self.subTest(event=event, judge=judge):
+                summary = tmp / f"{event}-{judge}.md"
+                env = {"PATH": os.environ["PATH"], "EVENT": event, "CI_ONLY": "true", "MQ_JUDGE": judge,
+                       "GITHUB_STEP_SUMMARY": str(summary)}
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(want, res.stdout)
+                self.assertNotIn(unwanted, res.stdout)
+                self.assertIn(want, summary.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("git"),
                          "needs bash, tar and git")
     def test_the_script_of_the_step(self):
         # Run as the runner runs it, in a checkout whose own changes.py would
-        # fail: main's copy judges a change to changes.py CI only; a main
-        # without --npu-judge, one whose copy fails or one that cannot be
-        # read runs the tests.
+        # fail: main's copy judges a change to changes.py CI only on a pull
+        # request and in the merge queue, and one beside the npu_test harness
+        # CI and NPU test code only in the merge queue alone; a main without
+        # the event's judge (--npu-judge, --queue-judge), one whose copy fails
+        # or one that cannot be read runs the tests.
         script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -672,9 +738,14 @@ class NpuJudgeStep(unittest.TestCase):
                                    f"core.hooksPath={hooks}", *args], cwd=work, capture_output=True,
                                   text=True, check=check).stdout.strip()
 
-        def commit_on(base, text, message):
+        def commit_on(base, text, message, harness=False):
             git("checkout", "-q", "--detach", base)
             script_ci.write_text(text, encoding="utf-8")
+            if harness:
+                path = work / ".github/script/npu_test/harness.py"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# the npu_test harness\n", encoding="utf-8")
+                git("add", str(path))
             git("commit", "-q", "-am", message)
             return git("rev-parse", "HEAD")
 
@@ -682,12 +753,16 @@ class NpuJudgeStep(unittest.TestCase):
         git("add", "-A")
         git("commit", "-q", "-m", "main")
         main = git("rev-parse", "HEAD")
-        old = commit_on(main, "print('npu=false')\n", "a main without the judge")
-        broken = commit_on(main, "# --npu-judge\nraise SystemExit(3)\n", "a main whose judge fails")
-        # The pull request: it changes changes.py alone, and its copy must not run.
+        old = commit_on(main, "print('npu=false')\n", "a main without either judge")
+        # The main #1553 left: a pull request's judge, no merge queue entry's.
+        pr_only = commit_on(main, "# --npu-judge\nprint('npu=false')\n", "a main without the queue's judge")
+        broken = commit_on(main, "# --npu-judge --queue-judge\nraise SystemExit(3)\n", "a main whose judge fails")
+        # The pull request: it changes changes.py alone, and its copy must not
+        # run; the second also changes the npu_test harness.
         head = commit_on(main, "raise SystemExit('the pull request copy ran')\n", "the pull request")
+        tests = commit_on(main, "raise SystemExit('the pull request copy ran')\n", "and its tests", harness=True)
 
-        def run(origin_main):
+        def run(origin_main, event="pull_request", change=head):
             if origin_main:
                 git("update-ref", "refs/remotes/origin/main", origin_main)
             else:
@@ -695,8 +770,11 @@ class NpuJudgeStep(unittest.TestCase):
             runner = Path(tempfile.mkdtemp(dir=tmp))
             out = runner / "output"
             out.write_text("", encoding="utf-8")
+            # The step's EVENT and FLAG, as GitHub sets them on the event.
+            flag = mq.text(mq.render(mq.value(self.step, "FLAG", 10), mq.context(event)))
             env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": posix(runner),
-                   "GITHUB_WORKSPACE": str(work), "GITHUB_OUTPUT": str(out), "BASE": main, "HEAD": head}
+                   "GITHUB_WORKSPACE": str(work), "GITHUB_OUTPUT": str(out), "BASE": main, "HEAD": change,
+                   "EVENT": event, "FLAG": flag}
             res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
                                   f'PATH="{posix(bin_dir)}:$PATH"\n{script}'], cwd=work,
                                  env=env, capture_output=True, text=True)
@@ -717,6 +795,33 @@ class NpuJudgeStep(unittest.TestCase):
         values, log = run("")
         self.assertEqual(values, {"npu": "true"}, log)
         self.assertIn("main's .github/script/ci cannot be read", log)
+        # The npu_test harness beside it: the pull request runs its NPU tests.
+        values, log = run(main, change=tests)
+        self.assertEqual(values, {"npu": "true"}, log)
+        self.assertIn(".github/script/npu_test/harness.py: the NPU test jobs run or read it", log)
+
+        # The merge queue entry: CI and NPU test code its pull request's run
+        # tested build and test nothing there.
+        for change in (head, tests):
+            values, log = run(main, "merge_group", change)
+            self.assertEqual(values, {"npu": "false"}, log)
+            self.assertIn("NPU judge: main's copy says npu=false", log)
+            self.assertIn("-> the merge queue entry builds no package and runs no NPU test job", log)
+        self.assertIn("1 is NPU test code its pull request's run tested on the NPU", log)
+        # The bootstrap: a main without --queue-judge (this change's own
+        # entry: main's copy then has the pull request's judge alone), whose
+        # copy fails or that cannot be read runs the tests, as before.
+        for origin_main, words in ((pr_only, "main's changes.py has no --queue-judge yet: the NPU tests run"),
+                                   (old, "main's changes.py has no --queue-judge yet: the NPU tests run"),
+                                   (broken, "::warning::NPU judge: main's changes.py failed"),
+                                   ("", "main's .github/script/ci cannot be read")):
+            with self.subTest(origin_main=origin_main):
+                values, log = run(origin_main, "merge_group", tests)
+                self.assertEqual(values, {"npu": "true"}, log)
+                self.assertIn(words, log)
+        # The main #1553 left judges a pull request as before.
+        values, log = run(pr_only)
+        self.assertEqual(values, {"npu": "false"}, log)
 
 
 if __name__ == "__main__":
