@@ -27,6 +27,8 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--backend oga-hipep` | Test this GPU backend's models instead of the NPU models: one per family, every one on the `full` tier |
 | `--max-model-gb GB` | Skip the models larger than this (catalog size), which the runner's memory cannot hold, `--required-models` too (default 0, no limit) |
 | `--families a,b` | Families a change touches; the pr tier tests all their models (with `--backend`, the model of each family it tests only when touched) |
+| `--one-model-families a,b` | Families a change reaches only through code every model of them runs, their frontend or engine (`changes.py` `one_model_families`): the pr tier tests one model of each (`PR_CHAT`'s pick, else the smallest), not every one |
+| `--kernel-models a,b` | Models a change reaches through their kernels (`changes.py` `kernel_models`, or `devkit_stage.py`'s for the kernels it stages): the pr tier requires one of each family, as `--required-models` (`PR_CHAT`'s pick when it is one of them, else the smallest), in place of that family's `--one-model-families` model; another tier, `--models` and `--backend` require every one |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
 | `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails the nightly instead, as its merge queue entry runs the same panel (`changes.py` gives the stand-in panel, `model`, only without it) |
@@ -51,8 +53,9 @@ The models a change adds or republishes (`--required-models`, from
 the oga-hipep entries with weights no runner has yet) are pulled first and outside
 that budget, with 7 hours for all of them (`--required-pull-budget MINUTES`),
 so a new model is tested however large it is; one left undownloaded is a
-failure. Build and Test gives its test jobs 600 minutes when a change adds
-one. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
+failure. The kernel picks (`--kernel-models`) are required models too. Build
+and Test gives its test jobs 600 minutes when a change adds one, or has
+kernel models. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
 not a failure: a HIPEP machine without that limit tests it. A model whose
 reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`)
 gets 120 minutes for its `run_all.py` rather than 30, and a Test Windows HIPEP
@@ -82,7 +85,7 @@ warnings and skips do not fail a run.
 | Tier | Runs on | Covers |
 |---|---|---|
 | `install` | an installed .deb or MSI | one chat model, Whisper on two clips, embeddings, `d3:lite` |
-| `pr` | pull requests, pushes, release tags | one model per engine family, every model of a touched family, the feature suites, a subset of the ASR set |
+| `pr` | pull requests, pushes, release tags | one model per engine family, every model of a family the change touches in full, one of a family it reaches only through its frontend, engine or kernels, the feature suites, a subset of the ASR set |
 | `full` | nightly | every catalog model, the whole ASR set (on a transcription model whose rates `expected.json` does not hold, 41 of its 84 clips, and the long-form one on Cohere and Parakeet: `suites/asr.py` `EXPECTED_RATES_FAMILIES`), every d3 size |
 
 Which models each suite runs at each tier is in `plan.py`, in one place.
@@ -142,8 +145,19 @@ suites their fixed models; the rest of the server code `serving` tests (the
 NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
 change, and no `serving` case. A push to main the queue did not test and
 the nightly keep the whole tier; the nightly's `full` tier is the only run
-that tests every family whatever changed. A broad
-change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
+that tests every family whatever changed. On a pull request and in the merge
+queue alike, a family the change reaches only through code every model of it
+runs, its frontend or engine (`one_model_families`), runs one model,
+`PR_CHAT`'s pick, else its smallest; one it reaches through kernels
+(`kernel_models`: the models that load a changed `src/xclbins/<folder>/`, or
+those the dev kit rebuilt kernels for) runs one of those models instead,
+`PR_CHAT`'s pick when it is one of them, else the smallest, as a required
+model (`qwen3.5:0.8b` for the kernels of the four Qwen3.5 sizes,
+`qwen3.5:9b` for those of `Qwen3.5-9B-NPU2` alone). Their other models are
+the nightly's. A family the change touches in full (its catalog entries, say)
+and a draft family (`plan.py` `API_EVERY_TOUCHED_MODEL`) still run every
+model.
+A broad change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
 touched families, keeps the whole `api` contract on the picks among the OS
 pick, the server panel and the models
 it adds (at least `API_BROAD_MIN_FULL`, 4, topped up in family order, so a

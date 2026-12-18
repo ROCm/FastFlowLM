@@ -37,6 +37,10 @@ def one_model(out: dict[str, str]) -> set[str]:
     return set(filter(None, out["one_model_families"].split(",")))
 
 
+def kernel_models(out: dict[str, str]) -> set[str]:
+    return set(filter(None, out["kernel_models"].split(",")))
+
+
 def engine_fams(engine: str, users: bool = False) -> set[str]:
     """The families the checkout's engines.json gives a dev-kit engine; with
     users, also those of every engine using it (what a change to its source
@@ -595,7 +599,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -822,7 +826,7 @@ class Panel(unittest.TestCase):
 
     def test_beside_a_family_file(self):
         # The touched family still runs beside the panel: one model when only
-        # its frontend changed (one_model_families), every model for its engine.
+        # its frontend or its engine changed (one_model_families).
         # Beside code no family owns alone, the panel is the stand-in
         # (ModelPanel); a test, or the shared server files whose lines
         # cannot be read without git (asr_full), keep the server panel.
@@ -833,7 +837,7 @@ class Panel(unittest.TestCase):
                 out = self.out(extra, "src/common/AutoModel/modeling_lfm3.cpp")
                 self.assertEqual((out["panel"], "lfm3" in one_model(out)), (panel, True))
                 out = self.out(extra, "src/lib/xrt/lfm3_npu.dll")
-                self.assertEqual((out["panel"], "lfm3" in families(out)), (panel, True))
+                self.assertEqual((out["panel"], "lfm3" in one_model(out)), (panel, True))
 
     def test_only_on_pull_requests_and_their_merge_queue_entries(self):
         # An entry selects as its pull request does (Decision.pr_selection).
@@ -905,7 +909,7 @@ class ModelPanel(unittest.TestCase):
                 with self.subTest(family_file=family_file, shared=shared):
                     out = self.out(family_file, *shared)
                     self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("model", "false", "all"))
-                    self.assertTrue(families(out) | one_model(out) | devkit_families(out))
+                    self.assertTrue(families(out) | one_model(out) | devkit_families(out) | kernel_models(out))
 
     def test_a_new_model_beside_code_no_family_owns(self):
         # #1529's shape: a new model's catalog entry, and a fix to the chat
@@ -1026,7 +1030,7 @@ class ModelPanel(unittest.TestCase):
             with self.subTest(family_file=family_file):
                 out = self.out(family_file, shared)
                 self.assertEqual((out["panel"], out["families_only"]), ("model", "false"))
-                self.assertIn(family, families(out))
+                self.assertIn(family, one_model(out))
                 self.assertEqual(self.out(shared)["panel"], "server")
 
     def test_audio_lines_in_the_shared_server_files_keep_the_server_panel(self):
@@ -1078,7 +1082,8 @@ class ModelPanel(unittest.TestCase):
             with self.subTest(cli=event):
                 out = self.out(self.LFM3, self.MINJA, event=event)
                 self.assertEqual((out["panel"], out["families_only"], out["suites"]), (panel, "false", "all"))
-                self.assertIn("lfm3", families(out))
+                # The engine's families: one model each in the merge queue, every model on a push.
+                self.assertIn("lfm3", one_model(out) if event == "merge_group" else families(out))
 
     def test_unconfine_keeps_the_first_reason_and_every_kind(self):
         d = changes.Decision()
@@ -1145,7 +1150,7 @@ class HipepSmoke(unittest.TestCase):
         # Engine libraries, kernels, NPU catalog entries: the oga-hipep backend loads none of them.
         out = self.out("src/lib/xrt/gemma4e_npu.dll", "src/server/rest_handler.cpp")
         self.assertEqual((self.smoke(out), out["hipep_families"]), ([self.SMOKE], ""))
-        self.assertIn("gemma4e", families(out))
+        self.assertIn("gemma4e", one_model(out))
         # A frontend of a family with no oga-hipep entry runs no HIPEP for it.
         out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
         self.assertEqual((out["hipep"], out["hipep_families"]), ("false", ""))
@@ -1241,7 +1246,7 @@ class HipepSmoke(unittest.TestCase):
 
     def test_rerank_endpoint_tests_the_reranker(self):
         out = self.out("src/server/rerank_handler.cpp")
-        self.assertEqual((families(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
+        self.assertEqual((one_model(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
 
     def test_no_hipep_no_smoke(self):
         out = self.out("src/lib/xrt/lfm3_npu.dll")
@@ -1366,10 +1371,12 @@ class FamiliesOnly(unittest.TestCase):
 
 
 class OneModelFamilies(unittest.TestCase):
-    """one_model_families: a pull request that reaches a family through its
-    frontend alone tests one model of it; its engine, its catalog entries or
-    a new model test every model (families), and win when both reach it. The
-    draft families whose frontend serves two kinds of drafter stay in full."""
+    """one_model_families: a pull request or a merge queue entry that
+    reaches a family only through code every model of it runs (its
+    frontend, its engine) tests one model of it; its catalog entries or a
+    new model test every model (families), and win where both reach it. The
+    draft families whose frontend serves two kinds of drafter stay in full.
+    Every other event tests every model of each."""
 
     # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
     DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
@@ -1402,7 +1409,7 @@ class OneModelFamilies(unittest.TestCase):
                 self.assertEqual((families(out), one_model(out)), (full, one))
                 # Test Windows HIPEP treats as touched those with an oga-hipep entry (gemma4e's).
                 self.assertEqual(set(filter(None, out["hipep_families"].split(","))), (full | one) & self.GPU)
-                self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
+                self.assertIn("one model each (reached through code): " + ", ".join(sorted(one)), out["summary"])
         # Confined to its families, so families_only too; beside shared code, still one model each.
         self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
         out = self.out("src/common/AutoModel/modeling_lfm3.cpp", "src/common/AutoModel/automodel.cpp")
@@ -1430,31 +1437,36 @@ class OneModelFamilies(unittest.TestCase):
         out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
         self.assertEqual((families(out), one_model(out)), (set(), self.LFM3))
         self.assertNotIn("decision", out["suites"].split(","))
-        self.assertEqual(families(self.out("src/lib/xrt/lfm3_npu.dll")), self.LFM3_ENGINE)
+        self.assertEqual(one_model(self.out("src/lib/xrt/lfm3_npu.dll")), self.LFM3_ENGINE)
 
-    def test_engine_code_keeps_every_model(self):
+    def test_engine_code_is_one_model_of_each_family(self):
+        # An engine's library and headers, a core backend, a subsystem's code: one model of each
+        # family they serve, but a draft family of two kinds of drafter, on a pull request and a
+        # merge queue entry alike.
         for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3_ENGINE),
                                 (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
                                 (("src/lib/hrx/gemma4e_dflash.dll",), engine_fams("gemma4e_dflash")),
-                                (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
+                                (("src/common/models/qwen35/core/qwen35_core.cpp",), {"qwen3.5"}),
                                 (("src/detail/gemm/gemm.cpp",), {"gemma4e", "gemma4e-flash"}),
                                 # The modeling_* frontends only: a subsystem's own frontend counts as its engine.
                                 (("src/common/parakeet_tdt/x.cpp",), {"parakeet-tdt-v2", "parakeet-tdt-v3"})):
-            with self.subTest(files=files):
-                out = self.out(*files)
-                self.assertEqual((families(out), one_model(out)), (expected, set()))
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    out = self.out(*files, event=event)
+                    self.assertEqual((families(out), one_model(out), out["kernel_models"]),
+                                     (expected & self.DRAFT, expected - self.DRAFT, ""))
+                    self.assertEqual(out["families_only"], "true" if event == "pull_request" else "false")
 
-    def test_the_engine_wins_where_both_reach(self):
+    def test_a_frontend_and_its_engine_are_one_model_of_each(self):
         for files in (("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"),
                       ("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp")):
             with self.subTest(files=files):
                 out = self.out(*files)
-                self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
-        # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
+                self.assertEqual((families(out), one_model(out)), (set(), self.LFM3 | self.LFM3_ENGINE))
+        # The gemma4e frontend beside the gemma4e-flash engine: one model of each but the draft families.
         flash = engine_fams("gemma4e_flash")
         out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
-        self.assertEqual((families(out), one_model(out)),
-                         (self.DRAFT | flash, self.GEMMA4E_FRONTEND - self.DRAFT - flash))
+        self.assertEqual((families(out), one_model(out)), (self.DRAFT, (self.GEMMA4E_FRONTEND | flash) - self.DRAFT))
         # Its frontend reaches gemma4e's oga-hipep entry; an NPU engine library reaches none.
         self.assertIn("gemma4e", self.GPU)
         self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E_FRONTEND & self.GPU)
@@ -1476,28 +1488,185 @@ class OneModelFamilies(unittest.TestCase):
 
     def test_only_on_pull_requests_and_their_merge_queue_entries(self):
         # An entry selects as its pull request does (Decision.pr_selection); a
-        # push and the rest: every model, as before (the nightly is the net
-        # for a frontend that branches by model).
-        frontend = "src/common/AutoModel/modeling_gemma4e.cpp"
-        self.assertEqual(self.out(frontend, event="merge_group"), self.out(frontend))
-        for event in ("push", "schedule", ""):
-            with self.subTest(event=event):
-                out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
-                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E_FRONTEND, set()))
-                self.assertNotIn("one model each", out["summary"])
+        # push, the nightly, a dispatch: every model, as before (with the
+        # nightly, the net for code that branches by model).
+        for files, full in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.GEMMA4E_FRONTEND),
+                            (("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp"),
+                             self.LFM3_ENGINE | self.LFM3)):
+            out = self.out(*files, event="merge_group")
+            self.assertEqual(out, self.out(*files))
+            self.assertEqual((families(out), one_model(out)), (full & self.DRAFT, full - self.DRAFT))
+            self.assertIn("one model each (reached through code)", out["summary"])
+            for event in ("push", "schedule", "workflow_dispatch", ""):
+                with self.subTest(files=files, event=event):
+                    out = self.out(*files, event=event)
+                    self.assertEqual((families(out), one_model(out), out["kernel_models"]), (full, set(), ""))
+                    self.assertNotIn("one model each", out["summary"])
 
     def test_a_family_the_head_catalog_lacks_is_dropped(self):
-        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"], None, catalog(lfm3__a=("LFM3", "lfm3")))
-        d.pull_request = True
-        self.assertEqual((d.outputs()["families"], d.outputs()["one_model_families"]), ("", "lfm3"))
+        for path in ("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"):
+            with self.subTest(path=path):
+                d = changes.decide([path], None, catalog(lfm3__a=("LFM3", "lfm3")))
+                d.pull_request = True
+                self.assertEqual((d.outputs()["families"], d.outputs()["one_model_families"]), ("", "lfm3"))
 
     def test_a_verified_swap_names_none(self):
-        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"])
+        d = changes.decide(["src/common/AutoModel/modeling_qwen3_5vl.cpp", "src/lib/xrt/libqwen3_5vl_npu.so",
+                            "src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], None, json.dumps(qwen35_catalog()))
         d.pull_request = True
+        self.assertTrue(d.frontend_families and d.code_families and d.kernel_models)
         d.skip_for_swap()
         out = d.outputs()
-        self.assertEqual((out["families"], out["one_model_families"], out["hipep_families"]), ("", "", ""))
+        self.assertEqual((out["families"], out["one_model_families"], out["kernel_models"], out["hipep_families"]),
+                         ("", "", "", ""))
         self.assertFalse(d.families_only())
+
+
+def qwen35_catalog() -> dict:
+    """model_list.json data shaped as the catalog has these models: each
+    qwen3.5 size loads a kernel folder of its own (its name), and the draft
+    package qwen3.5-dflash2:4b the 4B's (xclbin_folder); the gemma4e draft
+    families' MTP packages share one folder; minicpm-v-4.7:1b stands for
+    another family."""
+    def entry(name, family, size, **more):
+        return {"name": name, "size": size, "supported_platforms": ["aie2p"], "details": {"family": family},
+                **more}
+    return {"model_path": "models", "models": {
+        "qwen3.5": {tag: entry(f"Qwen3.5-{tag.upper()}-NPU2", "qwen3.5", size)
+                    for tag, size in (("0.8b", 8e8), ("2b", 2e9), ("4b", 4e9), ("9b", 9e9))},
+        "qwen3.5-dflash2": {"4b": entry("Qwen3.5-4B-DFlash2-NPU2", "qwen3.5-dflash2", 5.9e8,
+                                        xclbin_folder="Qwen3.5-4B-NPU2", base_model="qwen3.5:4b")},
+        "gemma4-mtp": {"e4b": entry("Gemma4-E4B-MTP-NPU2", "gemma4e-dflash", 1.6e8)},
+        "gemma4e-mtp-flash": {"e4b": entry("Gemma4e-E4B-MTP-Flash-NPU2", "gemma4e-dflash-flash", 1.6e8,
+                                           xclbin_folder="Gemma4-E4B-MTP-NPU2")},
+        "minicpm-v-4.7": {"1b": entry("MiniCPM-V-4.7-1B-NPU2", "minicpm-v-4.7", 2.2e9)}}}
+
+
+class KernelModels(unittest.TestCase):
+    """kernel_models: a pull request or a merge queue entry that changes a
+    kernel folder (src/xclbins/<folder>/) reaches the catalog entries that
+    load it (xclbin_folder_models: their xclbin_folder, else their name),
+    not every model of their families; npu_test plan.py requires one of them
+    per family (PR_CHAT's pick when it is one of them, else the smallest).
+    A draft family of two kinds of drafter stays in full, and so does a
+    family the change also reaches through its catalog entries. Every other
+    event names their families in families."""
+
+    QWEN35 = ("qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b")
+
+    def decide(self, *files: str, event: str = "pull_request", base: dict | None = None,
+               head: dict | None = None) -> changes.Decision:
+        """The decision for files on an event, with qwen35_catalog() (or head)
+        as the head catalog; with base, the catalog changed from it."""
+        text = json.dumps(head or qwen35_catalog())
+        git = FakeGit(base={changes.MODEL_LIST: json.dumps(base)}, head={changes.MODEL_LIST: text}) if base else None
+        d = changes.decide(list(files), git, text, pull_request=event == "pull_request")
+        d.pull_request, d.merge_group, d.push = event == "pull_request", event == "merge_group", event == "push"
+        return d
+
+    def kernels(self, out: dict) -> list:
+        return [m for m in out["kernel_models"].split(",") if m]
+
+    def test_a_kernel_folder_reaches_the_models_that_load_it(self):
+        # The 9B's folder only qwen3.5:9b loads; the 4B's qwen3.5:4b and, through its
+        # xclbin_folder, the draft package qwen3.5-dflash2:4b; the kernels of every size, every
+        # size (plan.py picks qwen3.5:0.8b, PR_CHAT's, for the family).
+        for files, models in ((("src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin",), ["qwen3.5:9b"]),
+                              (("src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin",), ["qwen3.5-dflash2:4b", "qwen3.5:4b"]),
+                              (tuple(f"src/xclbins/Qwen3.5-{m.split(':')[1].upper()}-NPU2/a.xclbin"
+                                     for m in self.QWEN35), ["qwen3.5-dflash2:4b", *self.QWEN35])):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    d = self.decide(*files, event=event)
+                    out = d.outputs()
+                    self.assertEqual((families(out), one_model(out), self.kernels(out)), (set(), set(), models))
+                    # The suites its families' models run, and confined to them on a pull request.
+                    self.assertEqual((out["suites"], out["families_only"]),
+                                     ("chat,prefix_cache,api", str(event == "pull_request").lower()))
+                    self.assertIn("one model per family of those whose kernels changed: " + ", ".join(models),
+                                  out["summary"])
+                    self.assertIn(f"{files[0]}: xclbins ", "\n".join(d.reasons))
+
+    def test_draft_families_of_two_kinds_of_drafter_stay_in_full(self):
+        d = self.decide("src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin")
+        out = d.outputs()
+        self.assertEqual((families(out), one_model(out), out["kernel_models"]),
+                         (set(changes.TWO_DRAFTER_FAMILIES), set(), ""))
+        self.assertIn("(two kinds of drafter: every model)", "\n".join(d.reasons))
+
+    def test_a_family_in_full_takes_no_kernel_model(self):
+        # #1551's shape after its swap: a qwen3.5 catalog entry edited beside the kernels of the 9B
+        # and 4B folders: qwen3.5 in full, the draft family's model alone a kernel model.
+        base = qwen35_catalog()
+        head = qwen35_catalog()
+        head["models"]["qwen3.5"]["9b"]["default_context_length"] = 8192
+        files = (changes.MODEL_LIST, "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin", "src/xclbins/Qwen3.5-4B-NPU2/a.xclbin")
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                out = self.decide(*files, event=event, base=base, head=head).outputs()
+                self.assertEqual((families(out), one_model(out), self.kernels(out), out["new_models"]),
+                                 ({"qwen3.5"}, set(), ["qwen3.5-dflash2:4b"], ""))
+        # A new model of the family: in full, the new model required.
+        head = qwen35_catalog()
+        head["models"]["qwen3.5"]["27b"] = dict(head["models"]["qwen3.5"]["9b"], name="Qwen3.5-27B-NPU2")
+        out = self.decide(changes.MODEL_LIST, "src/xclbins/Qwen3.5-27B-NPU2/a.xclbin", base=base,
+                          head=head).outputs()
+        self.assertEqual((families(out), self.kernels(out), out["new_models"]), ({"qwen3.5"}, [], "qwen3.5:27b"))
+
+    def test_every_other_event_names_their_families(self):
+        for event in ("push", "schedule", "workflow_dispatch", ""):
+            with self.subTest(event=event):
+                out = self.decide("src/xclbins/Qwen3.5-4B-NPU2/a.xclbin", "src/xclbins/MiniCPM-V-4.7-1B-NPU2/a.xclbin",
+                                  event=event).outputs()
+                self.assertEqual((families(out), one_model(out), out["kernel_models"]),
+                                 ({"qwen3.5", "qwen3.5-dflash2", "minicpm-v-4.7"}, set(), ""))
+                self.assertNotIn("kernels changed", out["summary"])
+
+    def test_a_folder_no_entry_loads_is_shared_as_before(self):
+        d = self.decide("src/xclbins/NoSuch-NPU2/a.xclbin")
+        out = d.outputs()
+        self.assertEqual((families(out), one_model(out), out["kernel_models"], out["suites"], out["panel"]),
+                         (set(), set(), "", "all", "server"))
+        self.assertEqual(d.unconfined, "src/xclbins/NoSuch-NPU2/a.xclbin belongs to no model family")
+
+    def test_the_stand_in_and_families_only_count_them(self):
+        # Kernel models touch their families as families did: confined alone, and beside code no
+        # family owns the stand-in panel, not the server one.
+        kernel = "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin"
+        self.assertEqual(self.decide(kernel).outputs()["families_only"], "true")
+        d = self.decide(kernel, "src/include/minja/minja.hpp")
+        self.assertEqual((d.families_only(), d.panel(), d.touches_families()), (False, "model", True))
+
+    def test_a_family_the_head_catalog_lacks_is_dropped(self):
+        d = self.decide("src/xclbins/Qwen3.5-9B-NPU2/a.xclbin")
+        changes.drop_unlisted_families(d, changes.load_catalog(catalog(other__a=("Other", "other"))))
+        self.assertEqual((d.kernel_models, d.outputs()["kernel_models"]), ({}, ""))
+        self.assertIn("not in the head catalog, so not tested: qwen3.5", "\n".join(d.reasons))
+
+    def test_folder_models_agree_with_xclbin_folders(self):
+        """xclbin_folder_models names the models behind xclbin_folders'
+        families, folder by folder (the same rule, xclbin_folder), in the
+        checkout's catalog and the one above; an entry with no family stands
+        for none."""
+        real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        nameless = {"x:a": {"name": "X-NPU2", "details": {}}}
+        for cat in (real, changes.load_catalog(json.dumps(qwen35_catalog())), nameless):
+            with self.subTest(catalog=len(cat)):
+                models = changes.xclbin_folder_models(cat)
+                self.assertEqual({folder: set(m.values()) for folder, m in models.items()},
+                                 {folder: fams for folder, fams in changes.xclbin_folders(cat).items() if fams})
+                self.assertEqual({m: f for ms in models.values() for m, f in ms.items()},
+                                 {m: changes.family_of(e) for m, e in cat.items() if changes.family_of(e)})
+        self.assertEqual(changes.xclbin_folder_models(nameless), {})
+        self.assertEqual(changes.xclbin_folder_models(changes.load_catalog(json.dumps(qwen35_catalog())))[
+            "Qwen3.5-4B-NPU2"], {"qwen3.5:4b": "qwen3.5", "qwen3.5-dflash2:4b": "qwen3.5-dflash2"})
+
+    def test_without_the_folders_models_every_model(self):
+        # add_family_hit given no folder_models: a kernel folder's families in full, as before.
+        d = changes.Decision(suites=set(), pull_request=True)
+        changes.add_family_hit(d, "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin", ("xclbins Qwen3.5-9B-NPU2", ("qwen3.5",)))
+        self.assertEqual((d.families, d.kernel_models), ({"qwen3.5"}, {}))
+        self.assertIn("(no model known to load these kernels: every model)", d.reasons[-1])
 
 
 BAT_TEXT = """name: Build and Test
@@ -2384,7 +2553,7 @@ class Decide(unittest.TestCase):
 
     def test_families_missing_from_catalog_are_dropped(self):
         d = changes.decide(["src/lib/hrx/libqwen3_npu.so"], None, catalog(a__b=("A", "qwen3")))
-        self.assertEqual(d.families, {"qwen3"})
+        self.assertEqual((d.families, d.code_families), (set(), {"qwen3"}))
 
     def test_table_matches_catalog(self):
         """Every family the written tables name exists in the real catalog,
@@ -3270,7 +3439,9 @@ class Prebuilts(unittest.TestCase):
             "other": {"1b": {"name": "Other-NPU2", "xclbin_folder": "Base-NPU2",
                              "details": {"family": "fam-c"}}}}})
         d = changes.decide(["src/xclbins/Base-NPU2/attn.xclbin"], None, cat)
-        self.assertEqual(d.families, {"fam-a", "fam-b", "fam-c"})
+        self.assertEqual((d.families, d.kernel_models), (set(), {"base:1b": "fam-a", "draft:1b": "fam-b",
+                                                                 "other:1b": "fam-c"}))
+        self.assertEqual(d.kernel_families(), {"fam-a", "fam-b", "fam-c"})
         for folder in ("Draft-NPU2", "Other-NPU2"):
             with self.subTest(folder=folder):
                 d = changes.decide([f"src/xclbins/{folder}/attn.xclbin"], None, cat)
@@ -3284,6 +3455,9 @@ class Prebuilts(unittest.TestCase):
         out = cli("--files", "src/xclbins/Qwen3.8-27B-NPU2/layer.xclbin")
         self.assertEqual(families(out), loads)
         self.assertEqual(out["suites"], "chat,prefix_cache,api")
+        # A pull request names the models that load them instead (kernel_models).
+        out = cli("--files", "src/xclbins/Qwen3.8-27B-NPU2/layer.xclbin", "--event", "pull_request")
+        self.assertEqual((families(out), {changes.family_of(real[m]) for m in kernel_models(out)}), (set(), loads))
 
     def test_unknown_xclbin_paths_run_every_suite(self):
         for path in ("src/xclbins/No-Such-Model-NPU2/a.xclbin", "src/xclbins/README.txt"):
@@ -3555,12 +3729,12 @@ class DerivedTables(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(changes.engine_families(path, {}, tables), want)
         # Through decide, with the head's files read from the checkout of repo:
-        # confined to the new families, the frontend's one model each.
+        # confined to the new families, one model each, the engine's as the frontend's.
         d = changes.decide(["src/common/AutoModel/modeling_newm.cpp", "src/lib/xrt/libnewm_npu.so"], None, cat,
                            engines, frozenset({"libnewm_npu.so"}), root)
         d.pull_request = True
-        self.assertEqual((d.families, d.one_model_families(), d.families_only()),
-                         ({"newm", "newm-flash"}, {"sub"}, True))
+        self.assertEqual((d.families, d.code_families, d.one_model_families(), d.families_only()),
+                         (set(), {"newm", "newm-flash"}, {"newm", "newm-flash", "sub"}, True))
 
     def test_the_head_files_come_from_git(self):
         """With git, the registry and headers are the head's; a file the head
@@ -5102,10 +5276,10 @@ class ModelWiring(unittest.TestCase):
 
     def test_a_new_models_registrations_reach_its_family_alone(self):
         self.add_newm()
-        # The backend registry's family is its engine's (every model), the
-        # frontend registry's its frontend's (one model): the engine wins.
-        for files, fams, one in (((self.FRONTENDS,), "", "newm"), ((self.BACKENDS,), "newm", ""),
-                                 ((self.FRONTENDS, self.BACKENDS), "newm", "")):
+        # The backend registry's family is its engine's, the frontend
+        # registry's its frontend's: one model of it either way.
+        for files, fams, one in (((self.FRONTENDS,), "", "newm"), ((self.BACKENDS,), "", "newm"),
+                                 ((self.FRONTENDS, self.BACKENDS), "", "newm")):
             with self.subTest(files=files):
                 d = self.decide(*files)
                 out = d.outputs()
@@ -5114,20 +5288,21 @@ class ModelWiring(unittest.TestCase):
                                  (fams, one, "chat,prefix_cache,api", "true", "", "false", "false"))
                 self.assertIn(f"{files[0]}: only a model's wiring changed (registrations and #includes: +#include ",
                               "\n".join(d.reasons))
-        # Every other event decides the registries by their path: code no family owns.
+        # Every other event, the merge queue's too, decides the registries by their path: code no
+        # family owns, no family in full or one model each.
         for event, out in self.outs(self.FRONTENDS, self.BACKENDS).items():
             if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
-                    self.assertEqual((out["families"], out["suites"], out["hipep"], out["families_only"], out["panel"]),
-                                     ("", "all", "true", "false", ""))
+                    self.assertEqual((out["families"], out["one_model_families"], out["suites"], out["hipep"],
+                                      out["families_only"], out["panel"]), ("", "", "all", "true", "false", ""))
 
     def test_a_family_with_an_oga_hipep_entry_keeps_test_windows_hipep(self):
-        # Its oga-hipep registration gains a feature: gpufam, as its engine's, and its
-        # smallest oga-hipep model beside the smoke model.
+        # Its oga-hipep registration gains a feature: gpufam, as its engine's (one model), and
+        # its smallest oga-hipep model beside the smoke model.
         self.repo.edit(self.BACKENDS, "flm::oga::hipep_traits());",
                        "flm::oga::hipep_traits(flm::backend::BackendFeature::kChatBatch));")
         out = self.decide(self.BACKENDS).outputs()
-        self.assertEqual((out["families"], out["hipep"], out["hipep_families"], out["hipep_smoke"],
+        self.assertEqual((out["one_model_families"], out["hipep"], out["hipep_families"], out["hipep_smoke"],
                           out["families_only"], out["panel"]),
                          ("gpufam", "true", "gpufam", f"{changes.HIPEP_SMOKE_MODEL},gpufam-oga-hipep:a", "true", ""))
 
@@ -5208,14 +5383,14 @@ class ModelWiring(unittest.TestCase):
         self.repo.edit(self.BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
                        '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n')
         out = self.out(self.BACKENDS)
-        self.assertEqual((out["families"], out["families_only"], out["panel"]), ("alpha,newm", "true", ""))
+        self.assertEqual((out["one_model_families"], out["families_only"], out["panel"]), ("alpha,newm", "true", ""))
 
     def test_a_registration_with_more_string_arguments(self):
         # The aie4 dev kit's RegisterFlm<engine>(registry, "family", "library").
         self.repo.edit(self.BACKENDS, 'RegisterFlm<alpha_npu>(registry, "alpha");',
                        'RegisterFlm<alpha_npu>(registry, "alpha", "alpha_npu_aie4");')
         out = self.out(self.BACKENDS)
-        self.assertEqual((out["families"], out["families_only"], out["panel"]), ("alpha", "true", ""))
+        self.assertEqual((out["one_model_families"], out["families_only"], out["panel"]), ("alpha", "true", ""))
         self.assertEqual(changes.registry_items(WIRING_BACKENDS.replace(
             '(registry, "alpha");', '(registry, "alpha", kAie4);'))[0], None)
 
@@ -5241,7 +5416,7 @@ class ModelWiring(unittest.TestCase):
                 out = d.outputs()
                 # As an ASR_ONLY file of the engine's: the whole ASR set and the
                 # server panel, the change unconfined; still no every suite or HIPEP.
-                self.assertEqual((out["families"], out["asr_full"], out["suites"], out["panel"],
+                self.assertEqual((out["one_model_families"], out["asr_full"], out["suites"], out["panel"],
                                   out["families_only"], out["hipep"]),
                                  ("r2t2", "true", "asr", "server", "false", "false"))
                 self.assertIn("wires the speech code of r2t2", d.unconfined)
@@ -5307,7 +5482,7 @@ class ModelWiring(unittest.TestCase):
             with self.subTest(shared=shared):
                 d = self.decide(self.FRONTENDS, self.BACKENDS, *shared)
                 out = d.outputs()
-                self.assertEqual((out["families"], out["panel"], out["families_only"], out["suites"]),
+                self.assertEqual((out["one_model_families"], out["panel"], out["families_only"], out["suites"]),
                                  ("newm", panel, "false", "all"))
                 self.assertEqual(d.unconfined_kinds, {"shared"})
                 self.assertEqual(d.unconfined, f"{shared[0]} belongs to no model family")
@@ -5320,7 +5495,7 @@ class ModelWiring(unittest.TestCase):
         # beside the backend registry's newm.
         self.repo.edit(self.FRONTENDS, "return own(device);", "return own(device, 1);")
         d = self.decide(self.FRONTENDS, self.BACKENDS)
-        self.assertEqual((d.outputs()["families"], d.panel(), d.unconfined_kinds, d.unconfined),
+        self.assertEqual((d.outputs()["one_model_families"], d.panel(), d.unconfined_kinds, d.unconfined),
                          ("newm", "model", {"shared"}, f"{self.FRONTENDS} belongs to no model family"))
         # A speech family's wiring beside minja.hpp: speech code, the server panel.
         self.repo.reset()
@@ -5330,7 +5505,7 @@ class ModelWiring(unittest.TestCase):
                        '    RegisterFlm<speech_npu>(registry, "speech");\n'
                        '    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n')
         d = self.decide(self.BACKENDS, minja)
-        self.assertEqual((d.outputs()["families"], d.asr_full, d.panel(), d.unconfined_kinds),
+        self.assertEqual((d.outputs()["one_model_families"], d.asr_full, d.panel(), d.unconfined_kinds),
                          ("r2t2", True, "server", {"speech", "shared"}))
 
     def test_a_library_the_models_from_source_packages_link_against_their_own(self):
@@ -5345,7 +5520,8 @@ class ModelWiring(unittest.TestCase):
         self.repo.edit(self.CMAKE, "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)",
                        "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)\nlist(APPEND FLM_ENGINE_LINK_LIBS gemma4e_flash)")
         out = self.out(self.CMAKE)
-        self.assertEqual((out["families"], out["source"], out["families_only"]), ("gemma4e-flash", "true", "true"))
+        self.assertEqual((out["one_model_families"], out["source"], out["families_only"]),
+                         ("gemma4e-flash", "true", "true"))
         # One whose code the built library compiles, too.
         self.repo.reset()
         engines["engines"] = {**json.loads(wiring_files()[changes.DEVKIT_ENGINES])["engines"]}
@@ -5353,7 +5529,7 @@ class ModelWiring(unittest.TestCase):
         self.repo.write(changes.DEVKIT_ENGINES, json.dumps(engines, indent=1))
         self.repo.edit(self.CMAKE, "    alpha_npu\n", "")
         out = self.out(self.CMAKE)
-        self.assertEqual((out["families"], out["source"]), ("alpha", "true"))
+        self.assertEqual((out["one_model_families"], out["source"]), ("alpha", "true"))
         self.assertEqual(changes.source_build_reach(None, frozenset({"gemma4e_npu"})), None)
 
     def test_the_engine_link_list(self):
@@ -5366,8 +5542,8 @@ class ModelWiring(unittest.TestCase):
                 d = self.decide(self.CMAKE)
                 out = d.outputs()
                 # Still a build and .deb input; no models-from-source, Test Windows HIPEP or every suite.
-                self.assertEqual((out["families"], out["suites"], out["source"], out["hipep"], out["deb"], out["build"],
-                                  out["families_only"], out["panel"]),
+                self.assertEqual((out["one_model_families"], out["suites"], out["source"], out["hipep"], out["deb"],
+                                  out["build"], out["families_only"], out["panel"]),
                                  ("newm", "chat,prefix_cache,api", "false", "false", "true", "true", "true", ""))
                 self.assertIn(f"{self.CMAKE}: only a model's wiring changed (engine link list: +newm_npu)",
                               "\n".join(d.reasons))
@@ -5379,12 +5555,12 @@ class ModelWiring(unittest.TestCase):
         # A library the models-from-source build defines (src/detail: add_library) still runs those jobs.
         self.repo.edit(self.CMAKE, "list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_npu)", "")
         out = self.out(self.CMAKE)
-        self.assertEqual((out["families"], out["source"], out["families_only"]), ("gemma4e", "true", "true"))
+        self.assertEqual((out["one_model_families"], out["source"], out["families_only"]), ("gemma4e", "true", "true"))
         self.repo.reset()
         # A family with an oga-hipep entry keeps Test Windows HIPEP.
         self.repo.edit(self.CMAKE, "    gpufam_npu\n", "")
         out = self.out(self.CMAKE)
-        self.assertEqual((out["families"], out["hipep"], out["hipep_families"], out["panel"]),
+        self.assertEqual((out["one_model_families"], out["hipep"], out["hipep_families"], out["panel"]),
                          ("gpufam", "true", "gpufam", ""))
 
     def test_the_engine_link_list_fails_closed(self):
@@ -5417,8 +5593,8 @@ class ModelWiring(unittest.TestCase):
         self.assertIn("engine build timings", out["summary"])
         # Beside a model's own change it unconfines nothing.
         out = self.out(changes.ENGINE_SECONDS, "src/include/models/newm/flm/aie2p/newm_npu.hpp")
-        self.assertEqual((out["families"], out["families_only"], out["panel"], out["suites"], out["devkit"]),
-                         ("newm", "true", "", "chat,prefix_cache,api", "false"))
+        self.assertEqual((out["one_model_families"], out["families_only"], out["panel"], out["suites"],
+                          out["devkit"]), ("newm", "true", "", "chat,prefix_cache,api", "false"))
         for event, out in self.outs(changes.ENGINE_SECONDS).items():
             if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
