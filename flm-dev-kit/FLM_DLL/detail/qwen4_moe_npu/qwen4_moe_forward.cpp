@@ -32,6 +32,7 @@
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
 #include "qwen4_moe_res16.hpp"
+#include "qwen4_moe_tq4.hpp"
 #include "qwen4_moe_xbfp.hpp"
 
 namespace q4m {
@@ -481,12 +482,25 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 // =============================================================================
 struct model::state {
     int max_len = 0;
+    int plane_rows = 0;                    // max_len rounded up to 16 for plane4_layout::build
+    bool p4 = q4m::tq4::plane4();          // FLM_TQ4=1 FLM_TQ4_PLANE4=1: plane4 KV cache
     int chunk = 512;                       // run() takes at most this many tokens per pass
     std::vector<int> tokens;               // the sequence so far (the n-gram hash reads the two before each token)
     std::vector<int> pos;                  // [max_len][3]: each token's M-RoPE (t, h, w) position
     int next_pos = 0;                      // the next text token's position
     // full-attention layers
-    std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // bf16 [max_len][KVD]; keys normed + rotated
+    std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // bf16 [max_len][KVD]; keys normed + rotated (base path)
+    // plane4 KV cache (p4): one buffer per attention layer, K plane then V plane
+    q4m::tq4::plane4_layout p4_lay;
+    std::vector<u8> p4_kv[N_ATTN];
+    // lazy per-current-layer scratch, reused across layers: bf16 rows (K+V) for
+    // prefill/dense staging (indexed by absolute position) and compact gather
+    std::vector<u16> p4_stage_k, p4_stage_v;
+    std::vector<u16> p4_scratch_k, p4_scratch_v;
+    std::vector<u16> p4_write_k, p4_write_v;  // [T][KVD] bf16 rows to pack
+    // compact sparse selection mapping, reused across layers and tokens
+    std::vector<int> p4_spos;                  // sorted union of selected positions
+    std::vector<std::vector<int>> sel_compact; // per sparse token: positions in p4_scratch rows
     std::vector<float> idx_raw[N_ATTN];        // [max_len][IDX_DH]: the indexer's raw keys
     std::vector<float> idx_pool[N_ATTN];       // [max_len / IDX_POOL][IDX_DH]: complete pools' keys, normed + rotated
     // GDN layers (index il)
@@ -528,6 +542,18 @@ struct model::state {
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
         }
         std::fill(ple_hist.begin(), ple_hist.end(), 0.0f);
+        std::vector<u16>().swap(p4_stage_k);
+        std::vector<u16>().swap(p4_stage_v);
+        std::vector<u16>().swap(p4_scratch_k);
+        std::vector<u16>().swap(p4_scratch_v);
+        std::vector<int>().swap(p4_spos);
+        std::vector<std::vector<int>>().swap(sel_compact);
+    }
+    /// \brief release the prefill staging buffers once they exceed `min_bytes`
+    void p4_release_stage(size_t min_bytes) {
+        const size_t min_elems = min_bytes / sizeof(u16);
+        if (p4_stage_k.capacity() > min_elems) std::vector<u16>().swap(p4_stage_k);
+        if (p4_stage_v.capacity() > min_elems) std::vector<u16>().swap(p4_stage_v);
     }
 
     std::vector<u16> res16;   // a long pass's bf16 residual (qwen4_moe_res16.hpp), a work buffer as scratch
@@ -590,6 +616,14 @@ const int* model::positions() const { return s_->pos.data(); }
 void model::set_max_length(int max_len) {
     if (max_len <= 0) throw std::runtime_error("qwen4_moe: max length must be positive");
     state& s = *s_;
+    if (max_len < s.max_len) {
+        std::vector<u16>().swap(s.p4_stage_k);
+        std::vector<u16>().swap(s.p4_stage_v);
+        std::vector<u16>().swap(s.p4_scratch_k);
+        std::vector<u16>().swap(s.p4_scratch_v);
+        std::vector<int>().swap(s.p4_spos);
+        std::vector<std::vector<int>>().swap(s.sel_compact);
+    }
     if (s.ple_hist.empty()) {
         for (int il = 0; il < NL; il++)
             if (!is_attn(il)) {
@@ -600,11 +634,37 @@ void model::set_max_length(int max_len) {
     }
     if ((int)s.tokens.size() > max_len) s.clear();
     s.pos.resize((size_t)max_len * 3);
-    for (int a = 0; a < N_ATTN; a++) {
-        s.kc[a].resize((size_t)max_len * KVD);
-        s.vc[a].resize((size_t)max_len * KVD);
-        s.idx_raw[a].resize((size_t)max_len * IDX_DH);
-        s.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+    if (s.p4) {
+        // plane4_layout::build requires a multiple of 16; keep the logical
+        // max_len and a rounded plane height.
+        const int plane_rows = ((max_len + 15) / 16) * 16;
+        auto new_lay = q4m::tq4::plane4_layout::build((size_t)plane_rows);
+        for (int a = 0; a < N_ATTN; a++) {
+            if (s.p4_lay.max_l != (size_t)plane_rows || s.p4_kv[a].empty()) {
+                std::vector<u8> nb(new_lay.total, 0);
+                if (s.p4_lay.max_l > 0 && !s.p4_kv[a].empty()) {
+                    const size_t old_plane = s.p4_lay.max_l * q4m::tq4::plane4_layout::KEY_BYTES;
+                    const size_t new_plane = new_lay.max_l * q4m::tq4::plane4_layout::KEY_BYTES;
+                    const size_t keep = std::min(old_plane, new_plane);
+                    // group layout is independent of the plane height: only the
+                    // V plane starts at a different offset in the new buffer.
+                    std::copy_n(s.p4_kv[a].data() + s.p4_lay.k_plane, keep, nb.data() + new_lay.k_plane);
+                    std::copy_n(s.p4_kv[a].data() + s.p4_lay.v_plane, keep, nb.data() + new_lay.v_plane);
+                }
+                s.p4_kv[a].swap(nb);
+            }
+            s.idx_raw[a].resize((size_t)max_len * IDX_DH);
+            s.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+        }
+        s.p4_lay = new_lay;
+        s.plane_rows = plane_rows;
+    } else {
+        for (int a = 0; a < N_ATTN; a++) {
+            s.kc[a].resize((size_t)max_len * KVD);
+            s.vc[a].resize((size_t)max_len * KVD);
+            s.idx_raw[a].resize((size_t)max_len * IDX_DH);
+            s.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+        }
     }
     s.max_len = max_len;
 }
@@ -649,8 +709,19 @@ int model::save(snapshot& out, int kv_from) const {
     out.tokens = s.tokens;
     copy_rows(out.pos, s.pos, from, L, 3);
     for (int a = 0; a < N_ATTN; a++) {
-        copy_rows(out.kc[a], s.kc[a], from, L, KVD);
-        copy_rows(out.vc[a], s.vc[a], from, L, KVD);
+        if (s.p4) {
+            const int n = L - from;
+            out.kc[a].resize((size_t)n * KVD);
+            out.vc[a].resize((size_t)n * KVD);
+            if (n > 0) {
+                const u8* const bo = s.p4_kv[a].data();
+                ::flm::tq4::unpack_plane_bf16(s.p4_lay, bo, n, ::flm::tq4::CB, out.kc[a].data(), from);
+                ::flm::tq4::unpack_plane_v_bf16(s.p4_lay, bo, n, ::flm::tq4::CB, out.vc[a].data(), from);
+            }
+        } else {
+            copy_rows(out.kc[a], s.kc[a], from, L, KVD);
+            copy_rows(out.vc[a], s.vc[a], from, L, KVD);
+        }
         copy_rows(out.idx_raw[a], s.idx_raw[a], from, L, IDX_DH);
         copy_rows(out.idx_pool[a], s.idx_pool[a], from / IDX_POOL, std::max(from / IDX_POOL, L / IDX_POOL), IDX_DH);
     }
@@ -665,11 +736,27 @@ int model::save(snapshot& out, int kv_from) const {
 
 int model::load_rows(const snapshot& in) {
     state& s = *s_;
-    if (!in.filled || in.length > s.max_len) return -1;
+    if (!in.filled || in.length > s.max_len || in.kv_from < 0 || in.kv_from > in.length) return -1;
+    const int n = in.length - in.kv_from;
+    if (in.pos.size() != (size_t)n * 3) return -1;
+    const int pools = in.length / IDX_POOL - in.kv_from / IDX_POOL;
+    for (int a = 0; a < N_ATTN; a++) {
+        if (in.kc[a].size() != (size_t)n * KVD || in.vc[a].size() != (size_t)n * KVD) return -1;
+        if (in.idx_raw[a].size() != (size_t)n * IDX_DH) return -1;
+        if (in.idx_pool[a].size() != (size_t)pools * IDX_DH) return -1;
+    }
     put_rows(s.pos, in.pos, in.kv_from, 3);
     for (int a = 0; a < N_ATTN; a++) {
-        put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
-        put_rows(s.vc[a], in.vc[a], in.kv_from, KVD);
+        if (s.p4) {
+            if (n > 0) {
+                u8* const bo = s.p4_kv[a].data();
+                ::flm::tq4::pack_plane_bf16(s.p4_lay, in.kc[a].data(), n, ::flm::tq4::SEED, ::flm::tq4::CB, bo, in.kv_from);
+                ::flm::tq4::pack_plane_v_bf16(s.p4_lay, in.vc[a].data(), n, ::flm::tq4::SEED, ::flm::tq4::CB, bo, in.kv_from);
+            }
+        } else {
+            put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
+            put_rows(s.vc[a], in.vc[a], in.kv_from, KVD);
+        }
         put_rows(s.idx_raw[a], in.idx_raw[a], in.kv_from, IDX_DH);
         put_rows(s.idx_pool[a], in.idx_pool[a], in.kv_from / IDX_POOL, IDX_DH);
     }
@@ -1472,7 +1559,9 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
 
 /// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
 void attn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
-    const int a = il / 4;
+    const int a = q4m::tq4::kv_layer_idx(il);
+    if (a < 0 || a >= N_ATTN) throw std::logic_error("qwen4_moe: attn_block called for a non-attention layer");
+    const bool p4 = s.p4;
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
@@ -1498,6 +1587,10 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     dense_mm(s.idx_raw[a].data() + (size_t)P0 * IDX_DH, L.idx_k, IDX_DH, D, x, T);
     sp.lap("at_idxk");
 
+    if (p4 && s.p4_write_k.size() < (size_t)T * KVD) {
+        s.p4_write_k.resize((size_t)T * KVD);
+        s.p4_write_v.resize((size_t)T * KVD);
+    }
     par_for(T, [&](int t) {
         const int P = P0 + t;
         float rc[ROPE_H], rs[ROPE_H];
@@ -1512,13 +1605,18 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             rms_norm(k, k, L.k_norm, DH);
             rope(k, rc, rs);
         }
-        u16* kc = s.kc[a].data() + (size_t)P * KVD;
-        u16* vc = s.vc[a].data() + (size_t)P * KVD;
+        u16* kc = p4 ? s.p4_write_k.data() + (size_t)t * KVD : s.kc[a].data() + (size_t)P * KVD;
+        u16* vc = p4 ? s.p4_write_v.data() + (size_t)t * KVD : s.vc[a].data() + (size_t)P * KVD;
         for (int i = 0; i < KVD; i++) {
             kc[i] = f2bf(kk[(size_t)t * KVD + i]);
             vc[i] = f2bf(vv[(size_t)t * KVD + i]);
         }
     }, T > 1);
+    if (p4) {
+        u8* const bo = s.p4_kv[a].data();
+        ::flm::tq4::pack_plane_bf16(s.p4_lay, s.p4_write_k.data(), T, ::flm::tq4::SEED, ::flm::tq4::CB, bo, P0);
+        ::flm::tq4::pack_plane_v_bf16(s.p4_lay, s.p4_write_v.data(), T, ::flm::tq4::SEED, ::flm::tq4::CB, bo, P0);
+    }
 
     // pools completed by this pass: the mean of 4 raw keys, normed, rotated to the pool's first position
     for (int b = P0 / IDX_POOL; b < (P0 + T) / IDX_POOL; b++) {
@@ -1574,6 +1672,80 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     }
     sp.lap("at_sel");
 
+    // ---- plane4 read path: bf16 staging/gather, one current layer at a time ----
+    const u16* kc_main = s.kc[a].data();
+    const u16* vc_main = s.vc[a].data();
+    const u16* kc_dense = kc_main;
+    const u16* vc_dense = vc_main;
+    const u16* kc_sparse = kc_main;
+    const u16* vc_sparse = vc_main;
+    bool p4_compact = false;
+    if (p4) {
+        const q4m::tq4::plane4_layout lay = s.p4_lay;
+        const u8* const bo = s.p4_kv[a].data();
+        auto unpack_range = [&](int t0, int n, std::vector<u16>& kb, std::vector<u16>& vb) {
+            if (n <= 0) return;
+            kb.resize((size_t)n * KVD);
+            vb.resize((size_t)n * KVD);
+            u16* const kd = kb.data();
+            u16* const vd = vb.data();
+            par_for(n, [&](int64_t r) {
+                const int t = t0 + (int)r;
+                q4m::tq4::unpack_row_k_bf16(lay, bo, t, kd + (size_t)r * KVD);
+                q4m::tq4::unpack_row_v_bf16(lay, bo, t, vd + (size_t)r * KVD);
+            });
+        };
+        auto gather_pos = [&](const std::vector<int>& ps, std::vector<u16>& kb, std::vector<u16>& vb) {
+            const int n = (int)ps.size();
+            if (n <= 0) return;
+            kb.resize((size_t)n * KVD);
+            vb.resize((size_t)n * KVD);
+            const int* const pp = ps.data();
+            u16* const kd = kb.data();
+            u16* const vd = vb.data();
+            par_for(n, [&](int64_t r) {
+                const int t = pp[r];
+                q4m::tq4::unpack_row_k_bf16(lay, bo, t, kd + (size_t)r * KVD);
+                q4m::tq4::unpack_row_v_bf16(lay, bo, t, vd + (size_t)r * KVD);
+            });
+        };
+        int td = 0;
+        while (td < T && sel[td].empty()) td++;
+        if (td > 0) {
+            // dense tokens attend to the active prefix [0, P0 + td); prefill does this only for its dense tokens
+            unpack_range(0, P0 + td, s.p4_stage_k, s.p4_stage_v);
+            kc_dense = s.p4_stage_k.data();
+            vc_dense = s.p4_stage_v.data();
+        }
+        if (td < T) {
+            // sparse tokens: gather only the union of selected positions into compact scratch rows
+            p4_compact = true;
+            if (T == 1) {
+                // sel[0] is already sorted and contains no duplicates: gather its rows directly
+                gather_pos(sel[0], s.p4_scratch_k, s.p4_scratch_v);
+            } else {
+                size_t total = 0;
+                for (int t = td; t < T; ++t) total += sel[t].size();
+                s.p4_spos.clear();
+                if (s.p4_spos.capacity() < total) s.p4_spos.reserve(total);
+                for (int t = td; t < T; ++t)
+                    s.p4_spos.insert(s.p4_spos.end(), sel[t].begin(), sel[t].end());
+                std::sort(s.p4_spos.begin(), s.p4_spos.end());
+                s.p4_spos.erase(std::unique(s.p4_spos.begin(), s.p4_spos.end()), s.p4_spos.end());
+                gather_pos(s.p4_spos, s.p4_scratch_k, s.p4_scratch_v);
+                s.sel_compact.resize(T);
+                for (int t = td; t < T; ++t) {
+                    auto& dst = s.sel_compact[t];
+                    dst.resize(sel[t].size());
+                    for (size_t j = 0; j < sel[t].size(); ++j)
+                        dst[j] = (int)(std::lower_bound(s.p4_spos.begin(), s.p4_spos.end(), sel[t][j]) - s.p4_spos.begin());
+                }
+            }
+            kc_sparse = s.p4_scratch_k.data();
+            vc_sparse = s.p4_scratch_v.data();
+        }
+    }
+
     float* const o = s.buf(state::SC_O, (size_t)T * QD);
     const float scale = 1.0f / std::sqrt((float)DH);
     // one (token, head) per work item; sc: the caller thread's scores
@@ -1584,11 +1756,18 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         const float* q = qf + (size_t)t * 2 * QD + h * DH;
         const bool dense = sel[t].empty();
         const int n = dense ? P + 1 : (int)sel[t].size();
+        const u16* const kbase = dense ? kc_dense : kc_sparse;
+        const u16* const vbase = dense ? vc_dense : vc_sparse;
+        auto pos_of = [&](int j) {
+            if (dense) return j;
+            if (!p4_compact) return sel[t][j];
+            return T == 1 ? j : s.sel_compact[t][j];
+        };
         sc.resize(n);
         float mx = -1e30f;
         for (int j = 0; j < n; j++) {
-            const int pj = dense ? j : sel[t][j];
-            sc[j] = dot_bf16(s.kc[a].data() + (size_t)pj * KVD + kvh * DH, q, DH) * scale;
+            const int pj = pos_of(j);
+            sc[j] = dot_bf16(kbase + (size_t)pj * KVD + kvh * DH, q, DH) * scale;
             mx = std::max(mx, sc[j]);
         }
         float sum = 0.0f;
@@ -1596,8 +1775,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         __m512 acc[DH / 16];
         for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_setzero_ps();
         for (int j = 0; j < n; j++) {
-            const int pj = dense ? j : sel[t][j];
-            const u16* v = s.vc[a].data() + (size_t)pj * KVD + kvh * DH;
+            const int pj = pos_of(j);
+            const u16* v = vbase + (size_t)pj * KVD + kvh * DH;
             const __m512 p = _mm512_set1_ps(sc[j] / sum);
             for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_fmadd_ps(p, load_bf16x16(v + d * 16), acc[d]);
         }
@@ -1609,7 +1788,13 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     // ones in blocks over the union of their selections; one token: attn_decode() (Q4M_ATTN_HEADS=1: by (token, head))
     static const bool per_head = std::getenv("Q4M_ATTN_HEADS") != nullptr;
     if (T == 1 && !per_head) {
-        attn_decode(qf, s.kc[a].data(), s.vc[a].data(), sel[0], sel[0].empty() ? P0 + 1 : (int)sel[0].size(), scale, o);
+        if (p4 && !sel[0].empty()) {
+            // compact rows are in sel[0]'s order; attn_decode renumbers them 0 .. n - 1
+            static const std::vector<int> no_sel;
+            attn_decode(qf, kc_sparse, vc_sparse, no_sel, (int)sel[0].size(), scale, o);
+        } else {
+            attn_decode(qf, kc_dense, vc_dense, sel[0], sel[0].empty() ? P0 + 1 : (int)sel[0].size(), scale, o);
+        }
     } else if (T > 1) {
         int td = 0;
         while (td < T && sel[td].empty()) td++;
@@ -1624,7 +1809,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                 if (i >= blocks) return head(td * NH + (i - blocks), scs[part]);
                 const int b = nb - 1 - (int)(i / NKV);
                 if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
-                attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
+                attn_dense(qf, kc_dense, vc_dense, P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
                            o, *scratch[part]);
             });
         } else {
@@ -1639,19 +1824,25 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                 if (marks[part].size() < (size_t)(P0 + T)) marks[part].assign(std::max(P0 + T, s.max_len), 0);
                 sparse_union(sel, td + (int)b * SQ, std::min(SQ, T - td - (int)b * SQ), marks[part], keys[b]);
             });
+            if (p4_compact) {
+                // renumber absolute selection positions into the compact scratch rows
+                for (sparse_keys& k : keys)
+                    for (int& p : k.pos)
+                        p = (int)(std::lower_bound(s.p4_spos.begin(), s.p4_spos.end(), p) - s.p4_spos.begin());
+            }
             // the sparse blocks first (similar cost each), then the dense ones, the latest first
             const int64_t sblocks = (int64_t)ns * NKV;
             par_dynamic(sblocks + blocks, [&](int64_t i, int part) {
                 if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
                 if (i < sblocks) {
                     const int b = (int)(i / NKV);
-                    attn_sparse(qf, s.kc[a].data(), s.vc[a].data(), keys[b], td + b * SQ, std::min(SQ, T - td - b * SQ),
+                    attn_sparse(qf, kc_sparse, vc_sparse, keys[b], td + b * SQ, std::min(SQ, T - td - b * SQ),
                                 (int)(i % NKV), scale, o, *scratch[part]);
                     return;
                 }
                 i -= sblocks;
                 const int b = nb - 1 - (int)(i / NKV);
-                attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
+                attn_dense(qf, kc_dense, vc_dense, P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
                            o, *scratch[part]);
             });
         }
@@ -1670,6 +1861,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                   {{L.o, o, 0}}, out, D, T);
     else qmm1(L.o, o, T, out);
     sp.lap("at_out");
+    // a prefill pass may have grown the staging buffers well beyond the next decode's needs: release them
+    if (p4 && T > 8) s.p4_release_stage((size_t)4096 * KVD * sizeof(u16));
 }
 
 /// \brief gated delta net
