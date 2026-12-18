@@ -434,10 +434,11 @@ quarantine: []
 # required, 2026-12-15). They are in the deleted merge queue runbook,
 # under "Exit criteria (P6c to P6d)":
 #   git show e13fd2442:.github/ci/MERGE_QUEUE.md
-# Roll back (--body false) when, in any week up to delete_by, the queue
-# removes more than 2 entries for a failure in a Windows or Linux HRX job
-# (either part) that had passed in the pull request's run: a variant case
-# the pull request no longer runs there. Tag the case sensitive=("os",)
+# Roll back (--body false) when, in any week up to delete_by, the nightly
+# fails more than 2 variant cases in a Windows or Linux HRX job (either
+# part) that a merged pull request broke: cases neither the pull request
+# nor its merge queue entry (which selects as the pull request does) runs
+# there any more. Tag the case sensitive=("os",)
 # where it is Windows-specific or sensitive=("runtime",) where it is
 # HRX-specific, then set it to "true" again.
 switches:
@@ -515,9 +516,10 @@ switches:
     observe_until: null
     delete_by: null
     # Not a dual path until the merge queue goes live: "false" keeps today's
-    # pull request coverage. What "true" changes is in build-and-test.yml
-    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Only a pull request reads it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    # pull request and merge queue coverage. What "true" changes is in
+    # build-and-test.yml ("Merge queue" at the top); test_merge_queue.py
+    # holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does; false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on

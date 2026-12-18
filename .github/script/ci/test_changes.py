@@ -835,8 +835,10 @@ class Panel(unittest.TestCase):
                 out = self.out(extra, "src/lib/xrt/lfm3_npu.dll")
                 self.assertEqual((out["panel"], "lfm3" in families(out)), (panel, True))
 
-    def test_only_on_pull_requests(self):
-        for event in ("push", "merge_group", "schedule", ""):
+    def test_only_on_pull_requests_and_their_merge_queue_entries(self):
+        # An entry selects as its pull request does (Decision.pr_selection).
+        self.assertEqual(self.panel("src/common/AutoModel/automodel.cpp", event="merge_group"), "server")
+        for event in ("push", "schedule", ""):
             with self.subTest(event=event):
                 self.assertEqual(self.panel("src/common/AutoModel/automodel.cpp", event=event), "")
 
@@ -883,7 +885,8 @@ class ModelPanel(unittest.TestCase):
     headers: the http panel alone, the server panel beside other code no
     family owns), for which the suites keep their fixed models, serving's
     among them; the rest of the server code the serving suite tests runs the
-    stand-in. Every other event keeps the whole tier."""
+    stand-in. A merge queue entry selects as its pull request does; every
+    other event keeps the whole tier."""
 
     MINJA = "src/include/minja/minja.hpp"
     LFM3 = "src/lib/xrt/lfm3_npu.dll"
@@ -944,10 +947,10 @@ class ModelPanel(unittest.TestCase):
                     self.assertIn("lfm3", families(out) | one_model(out))
         self.assertEqual(self.out(self.LFM3, guard)["panel"], "http")
         self.assertEqual(self.out(self.LFM3, guard, self.MINJA)["panel"], "server")
-        for event in ("merge_group", "push"):
+        for event, panel in (("merge_group", "http"), ("push", "")):
             with self.subTest(event=event):
                 out = self.out(self.LFM3, guard, event=event)
-                self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+                self.assertEqual((out["panel"], out["families_only"], out["suites"]), (panel, "false", "all"))
 
     def test_the_rest_of_the_server_code_runs_the_stand_in(self):
         """Those four headers only: the rest of the server code the serving
@@ -955,7 +958,7 @@ class ModelPanel(unittest.TestCase):
         server.cpp and accelerator_queue.hpp; the /api/cancel route,
         server_routes.cpp; /v1/models and the model switch, rest_handler.cpp)
         is code no family owns like any other. Beside a model change it runs
-        the stand-in, and no serving case: the merge queue tests it. A model's
+        the stand-in, and no serving case: the nightly tests it. A model's
         pull request edits rest_handler.cpp often, for its own model's
         requests. Alone, each keeps the server panel; lines about audio keep
         it beside a model change too (asr_full,
@@ -1002,7 +1005,7 @@ class ModelPanel(unittest.TestCase):
         """build-and-test.yml hands the test jobs their inputs among every
         other job's; it is not the harness (NPU_TEST_HARNESS), and a model
         change beside it runs the stand-in, as beside the rest of the CI no
-        family owns. The merge queue runs the whole tier."""
+        family owns, in its merge queue entry too."""
         for other in (".github/workflows/build-and-test.yml", ".github/actions/detect-changes/action.yml"):
             with self.subTest(other=other):
                 self.assertIsNone(changes.NPU_TEST_HARNESS.match(other))
@@ -1056,26 +1059,25 @@ class ModelPanel(unittest.TestCase):
         self.assertEqual((d.tier_block, d.panel()), (f"{changes.DEVKIT_ENGINES} (cannot compare it with the base)", ""))
 
     def test_only_the_panel_follows_the_kinds(self):
-        """The kinds decide a pull request's panel and nothing else: off a
-        pull request (the merge queue, a push to main, the nightly) a model
-        change beside code no family owns has the outputs of the same change
-        beside a test, the whole tier's."""
+        """The kinds decide the panel of a pull request and its merge queue
+        entry (Decision.pr_selection) and nothing else: off them (a push to
+        main, the nightly) a model change beside code no family owns has the
+        outputs of the same change beside a test, the whole tier's."""
         for event in ("pull_request", "merge_group", "push", "schedule"):
             with self.subTest(event=event):
+                selects = event in ("pull_request", "merge_group")
                 d = changes.decide([self.LFM3, self.MINJA])
                 d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
                                                          event == "push")
                 stand_in = d.outputs()
                 d.unconfined_kinds.add("tests")
                 server = d.outputs()
-                self.assertEqual({k for k in stand_in if stand_in[k] != server[k]},
-                                 {"panel"} if event == "pull_request" else set())
-                self.assertEqual((stand_in["panel"], server["panel"]),
-                                 ("model", "server") if event == "pull_request" else ("", ""))
-        for event in ("merge_group", "push"):
+                self.assertEqual({k for k in stand_in if stand_in[k] != server[k]}, {"panel"} if selects else set())
+                self.assertEqual((stand_in["panel"], server["panel"]), ("model", "server") if selects else ("", ""))
+        for event, panel in (("merge_group", "model"), ("push", "")):
             with self.subTest(cli=event):
                 out = self.out(self.LFM3, self.MINJA, event=event)
-                self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+                self.assertEqual((out["panel"], out["families_only"], out["suites"]), (panel, "false", "all"))
                 self.assertIn("lfm3", families(out))
 
     def test_unconfine_keeps_the_first_reason_and_every_kind(self):
@@ -1252,6 +1254,67 @@ class HipepSmoke(unittest.TestCase):
         self.assertLess(entry.get("size", 0), 8e9)
 
 
+class MergeQueue(unittest.TestCase):
+    """--event merge_group gives every output --event pull_request gives
+    for the same change (Decision.pr_selection) but build: only a pull
+    request may test main's packages, and a merge queue entry builds its
+    own. A push and the nightly keep the whole tier, which the pull
+    request's selection does not reach. ModelWiring.outs checks the same
+    of a model's wiring and of the changes no build or test reads, which
+    take git."""
+
+    # A harness change, documentation alone, a frontend-only fix, every
+    # dev-kit engine rebuilt, a model change beside code no family owns and
+    # beside the HTTP plumbing.
+    CHANGES = ((".github/script/npu_test/harness.py",), ("docs/index.md",),
+               ("src/common/AutoModel/modeling_lfm3.cpp",), ("flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",),
+               ("src/lib/xrt/lfm3_npu.dll", "src/include/minja/minja.hpp"),
+               ("src/lib/xrt/lfm3_npu.dll", "src/server/http_guard.hpp"))
+    # The outputs a pull request's selection gives it alone.
+    SELECTION = ("families", "one_model_families", "families_only", "panel", "build", "summary")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.outputs = {files: {event: cli("--files", *files, "--event", event)
+                               for event in ("pull_request", "merge_group", "push", "schedule")}
+                       for files in cls.CHANGES}
+
+    def outs(self, files) -> dict:
+        return self.outputs[files]
+
+    def test_an_entry_selects_as_its_pull_request(self):
+        chosen = []
+        for files in self.CHANGES:
+            with self.subTest(files=files):
+                out = self.outs(files)
+                pr, mq = out["pull_request"], out["merge_group"]
+                self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
+                self.assertEqual(mq["build"], "true")
+                chosen.append((mq["run_tests"], mq["panel"], mq["families_only"], "lfm3" in one_model(mq)))
+        self.assertEqual(chosen, [("true", "server", "false", False), ("false", "", "false", False),
+                                  ("true", "", "true", True), ("false", "server", "false", False),
+                                  ("true", "model", "false", False), ("true", "http", "false", False)])
+
+    def test_a_push_and_the_nightly_keep_the_whole_tier(self):
+        """No panel, no families_only, a frontend's families in full, a
+        build of their own; every other output the pull request's (the
+        nightly runs no HIPEP smoke test: the whole GPU panel)."""
+        smoke = ("hipep_smoke", "hipep_core_only")
+        for files in self.CHANGES:
+            out = self.outs(files)
+            pr = out["pull_request"]
+            for event in ("push", "schedule"):
+                got = out[event]
+                with self.subTest(files=files, event=event):
+                    self.assertEqual((got["one_model_families"], got["families_only"], got["panel"], got["build"]),
+                                     ("", "false", "", "true"))
+                    self.assertEqual(families(got), families(pr) | one_model(pr))
+                    rest = [k for k in pr if k not in self.SELECTION and (event == "push" or k not in smoke)]
+                    self.assertEqual({k: got[k] for k in rest}, {k: pr[k] for k in rest})
+                    if event == "schedule":
+                        self.assertEqual((got["hipep_smoke"], got["hipep_core_only"]), ("", ""))
+
+
 class FamiliesOnly(unittest.TestCase):
     """families_only: a pull request whose product files reach only their
     own families tests those alone."""
@@ -1268,8 +1331,9 @@ class FamiliesOnly(unittest.TestCase):
                 # The frontend's family is one model (one_model_families), the engine's every model.
                 self.assertIn("lfm3", families(out) | one_model(out))
 
-    def test_only_on_pull_requests(self):
-        for event in ("push", "merge_group", "schedule", ""):
+    def test_only_on_pull_requests_and_their_merge_queue_entries(self):
+        self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", event="merge_group")["families_only"], "true")
+        for event in ("push", "schedule", ""):
             with self.subTest(event=event):
                 self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", event=event)["families_only"], "false")
 
@@ -1410,9 +1474,13 @@ class OneModelFamilies(unittest.TestCase):
         self.assertEqual((families(out), one_model(out), out["new_models"]),
                          ({"lfm3", "d1"}, {"lfm3-dspark"}, "d1:b"))
 
-    def test_only_on_pull_requests(self):
-        # A push, a merge queue entry: every model, as before (the net for a frontend that branches by model).
-        for event in ("push", "merge_group", "schedule", ""):
+    def test_only_on_pull_requests_and_their_merge_queue_entries(self):
+        # An entry selects as its pull request does (Decision.pr_selection); a
+        # push and the rest: every model, as before (the nightly is the net
+        # for a frontend that branches by model).
+        frontend = "src/common/AutoModel/modeling_gemma4e.cpp"
+        self.assertEqual(self.out(frontend, event="merge_group"), self.out(frontend))
+        for event in ("push", "schedule", ""):
             with self.subTest(event=event):
                 out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
                 self.assertEqual((families(out), one_model(out)), (self.GEMMA4E_FRONTEND, set()))
@@ -4965,7 +5033,10 @@ class ModelWiring(unittest.TestCase):
     FRONTENDS, BACKENDS, CMAKE = changes.BUILTIN_FRONTENDS, changes.BUILTIN_BACKENDS, changes.PRODUCT_CMAKE
     CLASH = ".github/script/ci/devkit_symbol_clash.py"
     API_TEST = "src/test/openai_api_test/test_alpha.py"
-    EVENTS = ("merge_group", "push", "schedule", "workflow_dispatch", "")
+    # A merge queue entry reads the change as its pull request does
+    # (changes.py main, Decision.pr_selection); every other event by the path.
+    PR_EVENTS = ("pull_request", "merge_group")
+    EVENTS = ("push", "schedule", "workflow_dispatch", "")
     # The outputs that tell a family's change from code no family owns.
     KEYS = ("families", "one_model_families", "suites", "hipep", "hipep_families", "source", "families_only",
             "panel", "run_tests", "devkit", "devkit_areas", "devkit_engines", "deb", "build", "api_modules")
@@ -4985,16 +5056,21 @@ class ModelWiring(unittest.TestCase):
     def outs(self, *files: str) -> dict:
         """event -> the outputs (KEYS) changes.py main gives on that event for
         files changed between the base and the head as it stands: a pull
-        request's decision and every other event's."""
+        request's and its merge queue entry's decision, which agree on every
+        output but build (only a pull request may test main's packages), and
+        every other event's."""
         git, catalog_text, engines = self.repo.inputs()
         out = {}
         for pull_request in (True, False):
             d = changes.decide(list(files), git, catalog_text, engines, frozenset(), self.repo.root,
                                pull_request=pull_request)
-            for event in ("pull_request",) if pull_request else self.EVENTS:
-                d.pull_request, d.merge_group, d.push = pull_request, event == "merge_group", event == "push"
+            for event in self.PR_EVENTS if pull_request else self.EVENTS:
+                d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                         event == "push")
                 outputs = d.outputs()
                 out[event] = {k: outputs[k] for k in self.KEYS}
+        pr, mq = out["pull_request"], out["merge_group"]
+        self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
         return out
 
     def out(self, *files: str) -> dict:
@@ -5009,7 +5085,7 @@ class ModelWiring(unittest.TestCase):
             with self.subTest(files=files, event=event):
                 self.assertEqual((out["suites"], out["hipep"], out["families_only"], out["families"],
                                   out["one_model_families"]), ("all", "true", "false", "", ""))
-                self.assertEqual(out["panel"], "server" if event == "pull_request" else "")
+                self.assertEqual(out["panel"], "server" if event in self.PR_EVENTS else "")
 
     def add_newm(self) -> None:
         """newm's registrations and #includes, as its pull request adds them."""
@@ -5040,7 +5116,7 @@ class ModelWiring(unittest.TestCase):
                               "\n".join(d.reasons))
         # Every other event decides the registries by their path: code no family owns.
         for event, out in self.outs(self.FRONTENDS, self.BACKENDS).items():
-            if event != "pull_request":
+            if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
                     self.assertEqual((out["families"], out["suites"], out["hipep"], out["families_only"], out["panel"]),
                                      ("", "all", "true", "false", ""))
@@ -5172,7 +5248,7 @@ class ModelWiring(unittest.TestCase):
                 # As speech code (UNCONFINE_KINDS), so never the stand-in panel.
                 self.assertEqual((d.unconfined_kinds, d.model_panel()), ({"speech"}, False))
         for event, out in self.outs(self.BACKENDS).items():
-            if event != "pull_request":
+            if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
                     self.assertEqual((out["families"], out["suites"], out["hipep"]), ("", "all", "true"))
 
@@ -5235,10 +5311,11 @@ class ModelWiring(unittest.TestCase):
                                  ("newm", panel, "false", "all"))
                 self.assertEqual(d.unconfined_kinds, {"shared"})
                 self.assertEqual(d.unconfined, f"{shared[0]} belongs to no model family")
-        for event, out in self.outs(self.FRONTENDS, self.BACKENDS, minja).items():
-            if event != "pull_request":
-                with self.subTest(event=event):
-                    self.assertEqual((out["panel"], out["families_only"], out["suites"]), ("", "false", "all"))
+        for shared, panel in (((minja,), "model"), ((guard,), "http"), ((guard, minja), "server")):
+            for event, out in self.outs(self.FRONTENDS, self.BACKENDS, *shared).items():
+                with self.subTest(shared=shared, event=event):
+                    self.assertEqual((out["panel"], out["families_only"], out["suites"]),
+                                     (panel if event in self.PR_EVENTS else "", "false", "all"))
         # The frontend registry's other code changed too: its path decides it, code no family owns
         # beside the backend registry's newm.
         self.repo.edit(self.FRONTENDS, "return own(device);", "return own(device, 1);")
@@ -5295,7 +5372,7 @@ class ModelWiring(unittest.TestCase):
                 self.assertIn(f"{self.CMAKE}: only a model's wiring changed (engine link list: +newm_npu)",
                               "\n".join(d.reasons))
                 for event, out in self.outs(self.CMAKE).items():
-                    if event != "pull_request":
+                    if event not in self.PR_EVENTS:
                         self.assertEqual((out["families"], out["suites"], out["source"], out["hipep"], out["deb"]),
                                          ("", "all", "true", "true", "true"), event)
                 self.repo.reset()
@@ -5343,7 +5420,7 @@ class ModelWiring(unittest.TestCase):
         self.assertEqual((out["families"], out["families_only"], out["panel"], out["suites"], out["devkit"]),
                          ("newm", "true", "", "chat,prefix_cache,api", "false"))
         for event, out in self.outs(changes.ENGINE_SECONDS).items():
-            if event != "pull_request":
+            if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
                     self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"], out["devkit_engines"]),
                                      ("true", "all", "xclbin,dll,converter,pybind,launchlib", "all"))
@@ -5379,7 +5456,7 @@ class ModelWiring(unittest.TestCase):
                          ("false", "false", "false", "", "false"))
         self.assertEqual(d.inert, [self.CLASH, self.API_TEST])
         for event, out in self.outs(self.CLASH, self.API_TEST).items():
-            if event != "pull_request":
+            if event not in self.PR_EVENTS:
                 with self.subTest(event=event):
                     self.assertEqual((out["run_tests"], out["suites"], out["devkit_engines"], out["api_modules"]),
                                      ("true", "all", "all", "test_alpha"))
