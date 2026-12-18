@@ -271,12 +271,13 @@ void bonsai_npu::Impl::_pf_build_mm(std::array<npu_app, bonsai_pf_apps::MM_KINDS
     }
 }
 
-void bonsai_npu::Impl::_pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0) {
+/// @param attn the piece's attention runs on the array (else no attention sequence: past ATTN_MAX_KEYS it cannot be made)
+void bonsai_npu::Impl::_pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0, bool attn) {
     if (a.mm_rows != L) {
         _pf_build_mm(a.mm, overlay, L);
         a.mm_rows = L;
     }
-    _pf_build_attn(a, overlay, L, L0);
+    if (attn) _pf_build_attn(a, overlay, L, L0);
 }
 
 /// @param begin part p = piece rows [begin[p], begin[p + 1]); attn: also each part's attention (its query rows)
@@ -386,7 +387,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     if ((size_t)L0 + Lp > sequence->MAX_L) {
         throw std::runtime_error("bonsai_npu: prefill rows past the KV cache");
     }
-    auto build = [&](bonsai_pf_apps& a, bool overlay) { _pf_build(a, overlay, L, L0); };
+    auto build = [&](bonsai_pf_apps& a, bool overlay) { _pf_build(a, overlay, L, L0, attn_npu); };
     bool use_ovl = _pf_prepare(build);
     if (pf->y.size() == 0) {
         const size_t widest = std::max({(size_t)I, (size_t)QKV, (size_t)D});
