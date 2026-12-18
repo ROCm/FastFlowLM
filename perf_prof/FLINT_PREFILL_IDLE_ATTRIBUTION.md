@@ -216,3 +216,60 @@ Work needed in `flint_prefill_overlay`:
 
 Keep `FLINT_BATCH_GROUPS=4` while doing this: the whole point is that grouping should pay
 once a dispatch stops costing a round-trip.
+
+### #3 runlist batching of the expert runs — ❌ NEUTRAL, discarded (but it settles the question)
+
+Implemented exactly as planned above: `enqueue_batch()` / `wait_batches()` on the overlay
+(record into a `flm_rt::runlist`, one `hrx_stream_flush` + one `hrx_stream_wait` for the whole
+submission, SYNC_X at enqueue, SYNC_Y after the wait, whole-submission re-run on failure), and
+`_moe_batched` submitting `{U(g+1), D(g)}` together — they are adjacent in NPU order, touch
+different buffer sets, and with the fused GLU the host has nothing to do between them. At G=4
+that is 5 submissions per layer instead of 8 dispatches.
+
+Bit-identical (`970 → b67f6026baa21ae2`, `1938 → ac64eb9c6f672c03`), 0 wedges, and **no change
+at all**: 970 tok 2.538 s vs 2.534 s baseline, 1938 tok 3.448 s vs 3.431 s, npu_busy 1405 vs
+1399 ms. Discarded.
+
+**This is a useful negative.** It disproves the submit-round-trip theory: if a
+`flush`+`wait` pair cost anything meaningful, removing 3 of 8 per layer would have shown.
+
+### Two hypotheses for the per-dispatch cost, both now dead
+
+1. ~~Submit-and-drain round-trip per matmul~~ — disproved by #3 above.
+2. ~~A hardware-context switch per run~~ (each slot has its own executable, and
+   `hrx_cpp.hpp` warns an executable is "backed by its own NPU hardware context") — disproved by
+   reading the HAL. `runtime/src/iree/hal/drivers/amdxdna/context_cache.h:62-68`:
+
+   > Two contexts are interchangeable only when they use the same native context image inputs.
+   > For Linux KMQ PDI contexts this is PDI + CU name; for native-xclbin backends this is the
+   > xclbin image. **Dispatch control code is command identity, not context identity**: the
+   > native context constructor does not consume it, and splitting one logical PDI context by
+   > control-code content creates redundant hwctx objects.
+
+   Every overlay slot uses the same xclbin and kernel name, so they all share **one** cached
+   hardware context. HRX is already doing the right thing; there is no per-run context switch
+   to remove.
+
+### Where the ~2.1–2.8 ms/run actually is: inside the device run
+
+From the 4096-tok attribution: G=1 is 1321 ms over 56 runs (23.6 ms/run), G=4 is 1799 ms over
+224 runs (8.0 ms/run). A quarter of the rows should cost 5.9 ms, so each run carries
+**~2.1 ms that does not scale with rows**. Two candidates, both device-side:
+
+- **The full op-configuration write every run does.** `gen_dq_seq` emits
+  `if (switched) gen_switch(seq, OP_DQ, from)` with `switched = from != OP_DQ`, and on HRX
+  `after()` returns `OP_NONE` *unconditionally* (`flint_prefill_overlay.hpp`), so **every**
+  overlay run writes the whole configuration into the array. The header justifies this with
+  "HRX ... may destroy the overlay's context and create a new one between two overlay runs".
+  **The context-cache contract above says that fear is unfounded for same-xclbin runs.**
+- The kernel's round pipeline fill/drain (`in_flight = 3`), paid once per run. Kernel territory,
+  out of scope.
+
+### #4 (next): stop writing the configuration on every run
+
+Make `after(OP_DQ)` return `OP_DQ` on HRX (env-gated, e.g. `FLINT_KEEP_OVERLAY_CFG=1`) so a DQ
+run that follows a DQ run skips `gen_switch`, and measure. This is the first candidate that
+*removes* per-run device work instead of rearranging host work, it is justified by the HAL
+contract rather than by hope, and it should pay at every G — most at G=4, where there are 4x as
+many runs each paying the switch. Risk if the assumption is wrong is a hang on the cores, so it
+stays env-gated until a 20-iter run is clean.
