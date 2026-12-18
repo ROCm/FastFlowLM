@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-# qwen4-dflash2:35b-a3b and qwen4:35b-a3b stability on PR #1567's CI packages (the NPU backends are made again after a
+# qwen4-dflash2:35b-a3b and qwen4:35b-a3b stability on main 70cd10ae (PR #1567 merged; its merge-queue CI packages) (the NPU backends are made again after a
 # run that did not complete), Linux and Windows, on branch pressure/qwen4-rebuild only (temporary, never merged): ROUNDS
 # rounds of the 4-thread hammer on each model, one job per runner. A fault the engine recovers on the NPU is counted;
 # the host taking over fails the step.
@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 env:
-  PKG_RUN: "50386283252"
-  PKG_SHA: f1219c55f8dc6b68a018f4e67c9e01b84a9e94f6
+  PKG_RUN: "50397029595"
+  PKG_SHA: 70cd10ae03f1d5ce35e0fe0071fde83761a25e4f
   ROUNDS: "4"
   HAMMER_S: "600"
 
