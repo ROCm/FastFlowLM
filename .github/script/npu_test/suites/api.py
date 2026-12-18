@@ -31,8 +31,12 @@ DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
 # A model with a larger plan.REASONING_BUDGETS entry gets the longer one: Step
 # 3.5 Flash at 4096 tokens takes 34 minutes on one STX Halo and about 80 on the
 # CI's, which decodes it at 10 tokens/s rather than 23 (hipep_machines.py gives
-# a job that tests such a model the time for it).
-RUN_ALL_TIMEOUT = 30 * 60
+# a job that tests such a model the time for it). The pr tier's whole contract
+# on the large models a staged Qwen3.5 kernel requires (ci/devkit_stage.py)
+# took, on the XRT runners (#1551): qwen3.5:9b 22 minutes on both OSes,
+# qwen3.6-moe:35b-a3b 18 and minicpm-v-4.7-moe:35b-a3b 19 on Linux, the latter
+# past 30 on Windows, and qwen3.8-mtp:27b more than 24 on Linux.
+RUN_ALL_TIMEOUT = 60 * 60
 LONG_REASONING_RUN_ALL_TIMEOUT = 120 * 60
 AUTO_MODEL_TIMEOUT = 10 * 60
 USAGE_TIMEOUT = 10 * 60
