@@ -27,18 +27,18 @@ inline auto text_rope(const char* name, int64_t heads, int64_t rows, int source,
 }
 } // namespace detail
 
-/// Bind a fixed-size packed table and local I32 IDs. Repeated rows change only
-/// the inputs, never the graph signature. The kernel produces one F32 row per ID.
+/// Bind one 1152-byte table. Each token writes [4,2048] directly into its
+/// first mixer input; PLE writes [16,128] into its separate gate input.
 inline auto lower_iq4_window(const Iq4Window& window) {
     using detail::tensor;
     const auto rows = static_cast<int64_t>(window.indices().size());
     std::array<hipep_backend_tensor_desc, 3> graph{};
     auto& table = graph[0];
-    table = detail::weight("iq4_nl_table", window.width(), rows);
+    table = detail::weight("iq4_nl_table", window.width(), window.table_rows());
     table.type = 20; // IQ4_NL
     table.nb[0] = 18;
     table.nb[1] = window.reads().front().bytes;
-    table.nb[2] = table.nb[3] = table.nb[1] * rows;
+    table.nb[2] = table.nb[3] = table.nb[1] * window.table_rows();
     graph[1] = tensor("row_ids", rows, 1, 1);
     graph[1].type = 26; // I32
     graph[2] = tensor("values", window.width(), rows, 1, "GET_ROWS", 0, 1);

@@ -56,14 +56,19 @@ public:
         return ple(rows);
     }
 
-    int shard() const { return count_ == 1 ? 0 : 1; }
-    int64_t width() const { return count_ == 1 ? 2048 : 128; }
+    int shard() const { return table_rows_ == 1 ? 0 : 1; }
+    int64_t table_rows() const { return static_cast<int64_t>(table_rows_); }
+    int64_t width() const { return 2048 / table_rows(); }
     std::span<const Read> reads() const { return {reads_.data(), unique_}; }
-    std::span<const int32_t> indices() const { return {indices_.data(), count_}; }
+    // Four streams start with the same token embedding. Select the sole
+    // packed row four times, not four file reads or four packed weights.
+    std::span<const int32_t> indices() const {
+        return {indices_.data(), table_rows_ == 1 ? 4 : table_rows_};
+    }
 
 private:
     template<size_t N>
-    Iq4Window(const std::array<int32_t, N>& ids, int32_t limit, uint64_t base) : count_(N) {
+    Iq4Window(const std::array<int32_t, N>& ids, int32_t limit, uint64_t base) : table_rows_(N) {
         static_assert(N == 1 || N == 16);
         constexpr uint64_t bytes = 1152 / N; // 18 bytes per block of 32 values
         for (size_t i = 0; i < N; ++i) {
@@ -77,7 +82,7 @@ private:
         }
     }
 
-    size_t count_, unique_ = 0;
+    size_t table_rows_, unique_ = 0;
     std::array<Read, 16> reads_{};
     std::array<int32_t, 16> indices_{};
 };

@@ -3,6 +3,9 @@
 #include "models/qwen4/adaptive/routed_ir.hpp"
 #include "models/qwen4/adaptive/iq4_rows.hpp"
 #include "iq4_reference.hpp"
+#ifdef FLM_TEST_HIPEP_DESCRIPTORS
+#include "models/qwen4/adaptive/hipep_mixer.hpp"
+#endif
 #include "../phi4_core/test_support.hpp"
 
 #include <algorithm>
@@ -176,7 +179,8 @@ void selected_rows() {
 void packed_windows() {
     const auto token = Iq4Window::token(248076);
     TEST_REQUIRE(token.shard() == 0 && token.width() == 2048);
-    TEST_REQUIRE(token.indices().size() == 1 && token.indices()[0] == 0);
+    TEST_REQUIRE(token.indices().size() == 4);
+    TEST_REQUIRE(std::ranges::all_of(token.indices(), [](int id) { return id == 0; }));
     TEST_REQUIRE(token.reads().size() == 1 && token.reads()[0].file_offset == 15092455008ULL);
     TEST_REQUIRE(token.reads()[0].packed_offset == 0 && token.reads()[0].bytes == 1152);
     TEST_REQUIRE(Iq4Window::token(0).reads()[0].file_offset == 14806671456ULL);
@@ -307,16 +311,24 @@ void window_descriptors() {
     for (const auto& window : {Iq4Window::token(42), Iq4Window::ple({})}) {
         const auto ts = lower_iq4_window(window);
         const auto split = describe_split(ts);
-        const auto rows = static_cast<int64_t>(window.indices().size());
+        const bool token = window.shard() == 0;
+        const int64_t rows = token ? 4 : 16;
         TEST_REQUIRE(split.n_tensors == 3 && split.tensors == ts.data());
         TEST_REQUIRE(ts[0].role == HIPEP_BACKEND_ROLE_WEIGHT && !ts[0].flags && !ts[0].in_split);
-        TEST_REQUIRE(ts[0].type == 20 && ts[0].ne[0] == window.width() && ts[0].ne[1] == rows);
+        TEST_REQUIRE(ts[0].type == 20 && ts[0].ne[0] == window.width() && ts[0].ne[1] == (token ? 1 : 16));
         TEST_REQUIRE(ts[0].nb[0] == 18 && ts[0].nb[1] == window.reads()[0].bytes);
         TEST_REQUIRE(ts[0].nb[2] == 1152 && ts[0].nb[3] == 1152);
         TEST_REQUIRE(ts[1].role == HIPEP_BACKEND_ROLE_INPUT && ts[1].type == 26 && ts[1].ne[0] == rows);
         TEST_REQUIRE(std::string_view(ts[2].op) == "GET_ROWS" && ts[2].src[0] == 0 && ts[2].src[1] == 1);
         TEST_REQUIRE(ts[2].type == 0 && ts[2].ne[0] == window.width() && ts[2].ne[1] == rows);
-        TEST_REQUIRE(ts[2].exported && ts[2].flags == 18 && ts[2].nb[3] == 8192);
+        TEST_REQUIRE(ts[2].exported && ts[2].flags == 18 && ts[2].nb[3] == (token ? 32768u : 8192u));
+        if (token) {
+            for (int n : {1, 26, 27, 32, 33}) {
+                const auto input = lower_hc_mix(n)[0];
+                TEST_REQUIRE(input.ne[0] == ts[2].ne[0] && input.ne[1] == ts[2].ne[1]);
+                TEST_REQUIRE(input.nb[2] == ts[2].nb[3] && input.nb[3] == n * ts[2].nb[3]);
+            }
+        }
     }
 }
 
@@ -399,7 +411,7 @@ int main() {
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
     RunTest(router_descriptors, "HIP EP C ABI: router exports ordered Top-8 IDs and normalized weights");
     RunTest(shared_descriptors, "HIP EP C ABI: one gated Q5_K shared expert plus one routed result");
-    RunTest(window_descriptors, "HIP EP C ABI: fixed token and PLE packed GET_ROWS");
+    RunTest(window_descriptors, "HIP EP C ABI: one packed token seeds four mixer streams; PLE stays 16x128");
     RunTest(descriptors, "HIP EP C ABI: projections, SwiGLU and ordered weighted reduction");
     RunTest(row_descriptors, "HIP EP C ABI: codebook gather and per-block scale");
 #endif
