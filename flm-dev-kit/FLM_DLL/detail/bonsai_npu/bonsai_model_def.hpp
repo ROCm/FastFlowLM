@@ -342,19 +342,26 @@ struct bonsai_desc {
                 std::memcpy(dst + (2 * s + 1) * slab, gate.data() + s * slab, slab);
             }
         }
+        auto load_norm = [&](const char* what, buffer<bf16>& out, size_t elems) {
+            const std::string n = name(what);
+            if (q4nx.get_tensor_metadata(n).byte_size != elems * sizeof(bf16)) {
+                throw std::runtime_error("bonsai_npu: " + n + " is not " + std::to_string(elems) + " bf16 values");
+            }
+            q4nx.load_weights(out, n);
+        };
         {
             buffer<bf16> pre;
             buffer<bf16> post;
-            q4nx.load_weights(pre, name("input_layernorm.weight"));
-            q4nx.load_weights(post, name("post_attention_layernorm.weight"));
+            load_norm("input_layernorm.weight", pre, D);
+            load_norm("post_attention_layernorm.weight", post, D);
             std::memcpy(rms.data(), pre.data(), D * sizeof(bf16));
             std::memcpy(rms.data() + D, post.data(), D * sizeof(bf16));
         }
         {
             buffer<bf16> qn;
             buffer<bf16> kn;
-            q4nx.load_weights(qn, name("self_attn.q_norm.weight"));
-            q4nx.load_weights(kn, name("self_attn.k_norm.weight"));
+            load_norm("self_attn.q_norm.weight", qn, DH);
+            load_norm("self_attn.k_norm.weight", kn, DH);
             std::memcpy(rope.data() + DH, qn.data(), DH * sizeof(bf16));
             std::memcpy(rope.data() + 2 * DH, kn.data(), DH * sizeof(bf16));
         }

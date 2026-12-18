@@ -122,6 +122,7 @@ struct bonsai_npu::Impl {
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
     void clear_context();
+    void _check_kv_index(int layer_idx, int idx) const;
     buffer<bf16> get_k_cache(int layer_idx, int idx);
     buffer<bf16> get_v_cache(int layer_idx, int idx);
     int checkpoint();

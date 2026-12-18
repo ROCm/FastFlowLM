@@ -146,6 +146,9 @@ void bonsai_npu::Impl::load_weights(Q4NX& q4nx) {
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
         desc.load_layer((int)i, q4nx, proj_weights[i], rms_weights[i], rope_rms_weights[i]);
     }
+    if (q4nx.get_tensor_metadata("model.norm.weight").byte_size != (size_t)desc.D * sizeof(bf16)) {
+        throw std::runtime_error("bonsai_npu: model.norm.weight is not " + std::to_string(desc.D) + " bf16 values");
+    }
     {
         buffer<bf16> w;
         q4nx.load_weights(w, "model.norm.weight");
@@ -387,7 +390,17 @@ buffer<bf16> bonsai_npu::Impl::get_logits(const bf16* hidden) {
     return logits_valid;
 }
 
+void bonsai_npu::Impl::_check_kv_index(int layer_idx, int idx) const {
+    if (layer_idx < 0 || (uint32_t)layer_idx >= desc.num_hidden_layers) {
+        throw std::runtime_error("bonsai_npu: KV cache layer " + std::to_string(layer_idx) + " is out of range");
+    }
+    if (idx < 0 || (uint32_t)idx >= sequence->MAX_L) {
+        throw std::runtime_error("bonsai_npu: KV cache row " + std::to_string(idx) + " is out of range");
+    }
+}
+
 buffer<bf16> bonsai_npu::Impl::get_k_cache(int layer_idx, int idx) {
+    _check_kv_index(layer_idx, idx);
     buffer<bf16>& cache = kv_caches[layer_idx];
     const size_t row = sequence->quadrant_row();
     buffer<bf16> out(desc.DK);
@@ -401,6 +414,7 @@ buffer<bf16> bonsai_npu::Impl::get_k_cache(int layer_idx, int idx) {
 }
 
 buffer<bf16> bonsai_npu::Impl::get_v_cache(int layer_idx, int idx) {
+    _check_kv_index(layer_idx, idx);
     buffer<bf16>& cache = kv_caches[layer_idx];
     const size_t row = sequence->quadrant_row();
     buffer<bf16> out(desc.DV);
