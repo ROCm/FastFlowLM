@@ -5059,16 +5059,31 @@ jobs:
 """
 
 
+# A module (x, for script/ci's x.py) a command line runs (python3 -m x) or
+# inline Python imports (import x, y; from x import y), for code_names.
+RUNS_MODULE = re.compile(r"(?<![\w-])-m\s+([A-Za-z_]\w*)")
+IMPORTS_MODULES = re.compile(r"\bimport\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)")
+FROM_MODULE = re.compile(r"\bfrom\s+([A-Za-z_][\w.]*)\s+import\b")
+
+
 def code_names(path: Path, names: set) -> set:
-    """The file names among names that path names where it can run or read
-    them: in a Python script, in a string that is no docstring; in any other
-    file, in a line of changes.code_text (no comment, no YAML description).
-    A build script that reads a sibling by its bare name (HERE / "x.json")
-    names it so, and the judged build closure's walk (changes.runs_closure)
-    does not follow that."""
+    """The file names among names that path names where it can run, read or
+    import them: in a Python script, in a string that is no docstring; in
+    any other file, in a line of changes.code_text (no comment, no YAML
+    description). A module names its file (x.py) where such a string or
+    line runs it (python3 -m x) or imports it (import x, y; from x import y:
+    inline Python), and where a Python script imports it (every module of
+    an import statement) or a list there runs it ([..., "-m", "x"]). A
+    build script that reads a sibling by its bare name (HERE / "x.json"),
+    runs one from that directory (python3 -m x), imports one after the
+    first module of an import line or imports one in inline Python names it
+    so, and the judged build closure's walk (changes.runs_closure, which
+    reads the first module of a .py file's import lines: PY_IMPORT) does
+    not follow that."""
     if not names:
         return set()
     text = path.read_text(encoding="utf-8", errors="replace")
+    modules: set = set()
     if path.suffix == ".py":
         tree = ast.parse(text)
         kinds = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -5076,11 +5091,37 @@ def code_names(path: Path, names: set) -> set:
                 and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
         texts = [n.value for n in ast.walk(tree)
                  if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                modules.update(a.name for a in n.names)
+            elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+                modules.add(n.module)
+            elif isinstance(n, (ast.List, ast.Tuple)):
+                args = [e.value if isinstance(e, ast.Constant) else None for e in n.elts]
+                modules.update(m for flag, m in zip(args, args[1:]) if flag == "-m" and isinstance(m, str))
     else:
         texts = [changes.code_text(text, path.suffix in (".yml", ".yaml"))]
+    for t in texts:
+        modules.update(RUNS_MODULE.findall(t) + FROM_MODULE.findall(t))
+        modules.update(m.split()[0] for found in IMPORTS_MODULES.findall(t) for m in found.split(","))
     named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
                        + r")(?!\w)")
-    return {m for t in texts for m in named.findall(t)}
+    return {m for t in texts for m in named.findall(t)} | ({m.split(".")[0] + ".py" for m in modules} & names)
+
+
+def judged_walk_misses(root: Path) -> list:
+    """A "path: name" line for each script/ci file a file of root's judged
+    build closure names where it can run, read or import it (code_names)
+    that the closure leaves out, bar the deciding code (changes.DECIDERS),
+    which is no judged build input wherever the closure stands
+    (builds_from)."""
+    judged = changes.build_closure(root, judged=True)
+    ci = root / ".github/script/ci"
+    names = {p.name for p in ci.iterdir() if p.is_file()}
+    files = [f for p in sorted(judged) for f in ((root / p).rglob("*") if p.endswith("/") else [root / p])
+             if f.is_file()]
+    return sorted(f"{f.relative_to(root).as_posix()}: {n}" for f in files for n in code_names(f, names)
+                  if f".github/script/ci/{n}" not in judged and not changes.DECIDERS.match(f".github/script/ci/{n}"))
 
 
 class BuildJudge(unittest.TestCase):
@@ -5203,35 +5244,82 @@ class BuildJudge(unittest.TestCase):
 
     def test_no_build_reads_what_the_judged_walk_leaves_out(self):
         """The judged walk follows the paths a line that can run something
-        names, and imports. A build script that ran or read a script/ci file
-        by its bare name (HERE / "x.json", python3 x.py in that directory)
-        would use a file the walk can leave out, and a change to that file
-        would test main's packages. So every script/ci file a file of the
-        judged closure names where it can run or read it (code_names: not in
-        a comment, a description or a docstring) is in that closure:
-        devkit_engine_shards.py reads devkit_engine_seconds.json by its
-        name, which changes.py names by its path."""
+        names, and the first module of a .py file's import lines. A build
+        script that ran, read or imported a script/ci file otherwise (by its
+        bare name: HERE / "x.json", python3 x.py or python3 -m x in that
+        directory; import json, x; inline Python in a workflow) would use a
+        file the walk can leave out, and a change to that file would test
+        main's packages. So every script/ci file a file of the judged
+        closure names where it can run, read or import it (code_names: not
+        in a comment, a description or a docstring) is in that closure, bar
+        the deciding code, no judged build input wherever it stands
+        (judged_walk_misses): devkit_engine_shards.py reads
+        devkit_engine_seconds.json by its name, which changes.py names by
+        its path."""
         root = changes.REPO_ROOT
         judged = changes.build_closure(judged=True)
         self.assertIsNotNone(judged)
         ci = root / ".github/script/ci"
-        names = {p.name for p in ci.iterdir() if p.is_file()}
-        files = [f for p in sorted(judged) for f in ((root / p).rglob("*") if p.endswith("/") else [root / p])
-                 if f.is_file()]
-        self.assertIn(ci / "devkit_engine_shards.py", files)
-        self.assertIn("devkit_engine_seconds.json", code_names(ci / "devkit_engine_shards.py", names))
-        self.assertEqual(sorted(f"{f.relative_to(root).as_posix()}: {n}" for f in files
-                                for n in code_names(f, names) if f".github/script/ci/{n}" not in judged), [])
+        self.assertIn(".github/script/ci/devkit_engine_shards.py", judged)
+        self.assertIn("devkit_engine_seconds.json",
+                      code_names(ci / "devkit_engine_shards.py", {p.name for p in ci.iterdir() if p.is_file()}))
+        self.assertEqual(judged_walk_misses(root), [],
+                         "files of the judged build closure name these where they could run, read or import them, "
+                         "by a name the judged walk (changes.runs_closure) does not follow: if a build does use one, "
+                         "name it by its .github/script/ci/ path in a line of code, or in a .py file import it on a "
+                         "line of its own, so the walk takes it in; if only a message shows the name, put it in a "
+                         "comment or a docstring")
         # What code_names counts, and what it does not.
         with tempfile.TemporaryDirectory() as tmp:
             py, yml = Path(tmp) / "x.py", Path(tmp) / "x.yml"
-            py.write_text('"""Names a.py."""\n# b.py\nSECONDS = HERE / "c.json"\n\n\n'
-                          'def f():\n    """d.py"""\n    return run(["python3", f"{HERE}/e.py"])\n', encoding="utf-8")
-            yml.write_text("description: a.py\n# b.py\nruns:\n  steps:\n    - name: c.json\n"
-                           "      working-directory: .github/script/ci\n      run: python3 e.py\n", encoding="utf-8")
-            some = {"a.py", "b.py", "c.json", "d.py", "e.py"}
-            self.assertEqual(code_names(py, some), {"c.json", "e.py"})
-            self.assertEqual(code_names(yml, some), {"c.json", "e.py"})
+            py.write_text('"""Names a.py; import a."""\n# b.py\n# import b\nimport json, f\nfrom g import x\n'
+                          'SECONDS = HERE / "c.json"\n\n\n'
+                          'def f():\n    """d.py, python3 -m d"""\n    run([sys.executable, "-m", "h"])\n'
+                          '    run("python3 -m i", shell=True)\n    run(["python3", "-c", "import sys; import j"])\n'
+                          '    return run(["python3", f"{HERE}/e.py"])\n', encoding="utf-8")
+            yml.write_text("description: a.py, or python3 -m a\n# b.py\n# import b\nruns:\n  steps:\n"
+                           "    - name: c.json\n      working-directory: .github/script/ci\n"
+                           "      run: python3 e.py && python3 -m f\n"
+                           "    - run: |\n        python3 - <<'PY'\n        import sys, g\n        from h import x\n"
+                           "        PY\n", encoding="utf-8")
+            some = {"a.py", "b.py", "c.json", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py", "j.py"}
+            self.assertEqual(code_names(py, some), {"c.json", "e.py", "f.py", "g.py", "h.py", "i.py", "j.py"})
+            self.assertEqual(code_names(yml, some), {"c.json", "e.py", "f.py", "g.py", "h.py"})
+        # A checkout whose build runs a script that imports a module after
+        # the first of its import line, runs one with -m from script/ci and
+        # imports one in inline Python: each is in the judged closure or a
+        # miss; a script naming the reuse's code (DECIDERS) in a message is
+        # no miss.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh, ci = repo / ".github", repo / ".github/script/ci"
+            for d in (gh / "workflows", ci):
+                d.mkdir(parents=True)
+            for w in changes.BUILD_WORKFLOWS:
+                (gh / "workflows" / w).write_text("jobs: {}\n", encoding="utf-8")
+            (gh / "workflows/lin-build.yml").write_text(
+                "jobs:\n  build:\n    steps:\n      - run: python3 .github/script/ci/runs.py\n"
+                "      - run: python3 -m modrun\n        working-directory: .github/script/ci\n"
+                "      - run: |\n          python3 - <<'PY'\n"
+                "          import sys; sys.path.insert(0, '.github/script/ci')\n"
+                "          import inlined\n          PY\n", encoding="utf-8")
+            (ci / "runs.py").write_text('import json, helper\nHINT = "main\'s packages: reuse_main.py"\n',
+                                        encoding="utf-8")
+            for name in ("helper.py", "modrun.py", "inlined.py", "reuse_main.py"):
+                (ci / name).write_text("x = 1\n", encoding="utf-8")
+            changes.build_closure.cache_clear()
+            try:
+                closure, misses = changes.build_closure(repo, judged=True), judged_walk_misses(repo)
+                for where, name in ((".github/script/ci/runs.py", "helper.py"),
+                                    (".github/workflows/lin-build.yml", "modrun.py"),
+                                    (".github/workflows/lin-build.yml", "inlined.py")):
+                    with self.subTest(name=name):
+                        self.assertTrue(f".github/script/ci/{name}" in closure or f"{where}: {name}" in misses,
+                                        misses)
+                self.assertIn("reuse_main.py", code_names(ci / "runs.py", {"reuse_main.py"}))
+                self.assertNotIn(".github/script/ci/runs.py: reuse_main.py", misses)
+            finally:
+                changes.build_closure.cache_clear()
 
     def test_build_and_test_by_the_jobs_that_build(self):
         for old, new, build in (
