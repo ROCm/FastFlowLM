@@ -12,7 +12,7 @@ parent: Models
 - **Think:** No (the chat template always turns thinking off)
 - **Tool Calling Support:** Yes
 - **Prefix cache (server mode):** No
-- **Base Model:** [prism-ml/Bonsai-8B-gguf](https://huggingface.co/prism-ml/Bonsai-8B-gguf) (Apache-2.0)
+- **Base Model:** [prism-ml/Bonsai-8B-gguf](https://huggingface.co/prism-ml/Bonsai-8B-gguf) (Q1_0 GGUF, converted as is; unpacked weights: [prism-ml/Bonsai-8B-unpacked](https://huggingface.co/prism-ml/Bonsai-8B-unpacked)) (Apache-2.0)
 - **Quantization:** Q1_0 (1 sign bit per weight and one FP16 scale per 128 weights, 1.125 bits per weight), the same weights as the upstream GGUF
 - **Package:** [FastFlowLM/Bonsai-8B-NPU2](https://huggingface.co/FastFlowLM/Bonsai-8B-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Bonsai-8B-NPU2)), 1.17 GB
 - **Max Context Length:** 64k tokens
