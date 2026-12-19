@@ -5971,14 +5971,19 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # anyone's text, so it never reaches a command line or an expression. A line
 # counts whatever its markdown decoration (a list bullet, a quote, bold,
 # italics, code: TEST_MODELS_LINE) and the case of its key, unless it is in
-# an HTML comment or a fenced code block, which do not show as text; its
-# tags are split on commas and white space and stripped of the punctuation
-# around them. Every such line counts, in order, without repeats. Each tag
-# must be a model of the head's src/model_list.json (whatever its case)
-# that a test runner runs (an NPU entry for a runner's platform,
-# RUNNER_PLATFORMS, or an oga-hipep one), and a line must name one:
-# otherwise the changes job fails, naming the tag and the catalog models
-# closest to it (ModelsLineError).
+# an HTML comment or a code block, which do not show as text: a fenced one,
+# whatever the fence's indentation or quote, or an indented one, four spaces
+# in after a blank line (a list item's paragraph indented as much counts as
+# code too: models_line_tags errs on the side of no line, the usual
+# selection). Its tags are split on commas and white space and stripped of
+# the punctuation around them. Every such line counts, in order, without
+# repeats. The changes job of every pull request and merge queue entry reads
+# the description, line or none, so reading it takes time linear in its
+# length, whatever it holds. Each tag must be a model of the head's
+# src/model_list.json (whatever its case) that a test runner runs (an NPU
+# entry for a runner's platform, RUNNER_PLATFORMS, or an oga-hipep one), and
+# a line must name one: otherwise the changes job fails, naming the tag and
+# the catalog models closest to it (ModelsLineError).
 #
 # A merge queue entry tests the list its description names when the entry
 # runs, and an edit of the description starts no run and keeps the
@@ -5988,15 +5993,32 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # list waits for the record of its pull request's run on its head and fails
 # when there is none or the lists differ (--test-models-guard,
 # models_line_guard).
+#
+# The line: quote markers, a list bullet, then decoration (bold, italics,
+# code, strike-through) and white space around the key and its colon. A run
+# of decoration starts with a decoration character, so no two parts of the
+# pattern can take the same text and a line is matched in time linear in its
+# length. (A nested (?:[*_`~]+[ \t]*)* tried every split of such a run: a
+# separator of 40 underscores took hours.) The key in any case of ASCII.
 TEST_MODELS_LINE = re.compile(
-    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(?:[*_`~]+[ \t]*)*"
-    r"test[ \t]+models[ \t]*(?:[*_`~]+[ \t]*)*:(?P<rest>.*)$", re.IGNORECASE)
+    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(?:[*_`~][*_`~ \t]*)?"
+    r"test[ \t]+models[*_`~ \t]*:(?P<rest>.*)$", re.IGNORECASE | re.ASCII)
 # What does not show as text: an HTML comment (to its end, or to the
-# description's when it has none), and the lines of a fenced code block.
+# description's when it has none), and a code block's lines
+# (models_line_tags): after a line's quote markers (TEST_MODELS_QUOTES) and
+# indentation (TEST_MODELS_INDENT), a code fence (TEST_MODELS_FENCE: its
+# marker, then its info string, which has no backtick after a backtick
+# fence's).
 TEST_MODELS_HIDDEN = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-TEST_MODELS_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+TEST_MODELS_QUOTES = re.compile(r"(?:[ \t]*>)*")
+TEST_MODELS_INDENT = re.compile(r"[ \t]*")
+TEST_MODELS_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 TEST_MODELS_SPLIT = re.compile(r"[,\s]+")
-TEST_MODELS_TRIM = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
+# A tag: a token from its first letter or digit to its last, without the
+# punctuation around it (a quote, brackets, a full stop).
+TEST_MODELS_TAG = re.compile(r"[A-Za-z0-9](?:.*[A-Za-z0-9])?")
+# How many unknown tags a message names (the rest are counted).
+TEST_MODELS_SHOWN = 10
 # The models-from-source jobs' own models (build-and-test.yml
 # test-lin-source-portable and test-win-source; test_changes.py keeps the
 # two equal), and the model-extension jobs' model, the extension's own
@@ -6082,22 +6104,59 @@ def shown_tag(tag: str) -> str:
     return re.sub(r"[^A-Za-z0-9._:+-]", "?", tag)[:60]
 
 
+def markdown_line(line: str) -> tuple[bool, int, str]:
+    """A description line as models_line_tags reads its block: whether
+    quote markers start it, how far its text is indented after them (in
+    columns, a tab to the next multiple of four, less the one space a quote
+    marker takes), and that text."""
+    quotes = TEST_MODELS_QUOTES.match(line).end()
+    indent = TEST_MODELS_INDENT.match(line, quotes).end()
+    columns = 0
+    for char in line[quotes:indent]:
+        columns += 4 - columns % 4 if char == "\t" else 1
+    return quotes > 0, max(columns - 1, 0) if quotes else columns, line[indent:]
+
+
 def models_line_tags(body: str) -> Optional[list]:
     """The tags of a description's Test models lines (TEST_MODELS_LINE), in
     order, without repeats; None when it has none. A line that names none
-    raises ModelsLineError."""
+    raises ModelsLineError. A line in an HTML comment or a code block does
+    not count. Code is a fenced block (TEST_MODELS_FENCE, at any indentation
+    and after quote markers; a block a quote opened ends with the quote, at
+    a line without markers; a closing fence is the opening one's kind and at
+    least its length, indented at most three columns further), or a line
+    indented four columns or more after a blank line or another such line,
+    which is CommonMark's indented code block outside a list, and a list
+    item's paragraph inside one: this reads it as code too, and so no line,
+    the usual selection, rather than a line its author did not mean. Linear
+    in the length of the body (TEST_MODELS_LINE)."""
     text = body.replace("\r\n", "\n").replace("\r", "\n")
     text = TEST_MODELS_HIDDEN.sub(lambda m: "\n" * m.group(0).count("\n"), text)
-    rests, fence = [], ""
+    rests: list = []
+    # The open fence's marker, whether a quote holds it, and its indentation.
+    fence, fence_quoted, fence_columns = "", False, 0
+    # In an indented code block; after a blank line (or at the top).
+    code, blank = False, True
     for line in text.split("\n"):
-        mark = TEST_MODELS_FENCE.match(line)
+        quoted, columns, rest = markdown_line(line)
+        mark = TEST_MODELS_FENCE.match(rest)
         if fence:
-            if (mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence)
-                    and not line[mark.end():].strip()):
+            if fence_quoted and not quoted:
                 fence = ""
+            else:
+                if (mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence)
+                        and not mark.group(2).strip() and columns <= fence_columns + 3):
+                    fence, blank = "", True
+                continue
+        if not rest:
+            blank = True
             continue
-        if mark:
-            fence = mark.group(1)
+        if columns >= 4 and (code or blank):
+            code, blank = True, False
+            continue
+        code = blank = False
+        if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            fence, fence_quoted, fence_columns = mark.group(1), quoted, columns
             continue
         m = TEST_MODELS_LINE.match(line)
         if m:
@@ -6106,7 +6165,7 @@ def models_line_tags(body: str) -> Optional[list]:
         return None
     tags: list = []
     for rest in rests:
-        found = [t for t in (TEST_MODELS_TRIM.sub("", token) for token in TEST_MODELS_SPLIT.split(rest)) if t]
+        found = [m.group(0) for m in (TEST_MODELS_TAG.search(token) for token in TEST_MODELS_SPLIT.split(rest)) if m]
         if not found:
             raise ModelsLineError("Test models: a line of the description names no model; write "
                                   "\"Test models: <model>, <model>\" with models of src/model_list.json, or "
@@ -6118,15 +6177,20 @@ def models_line_tags(body: str) -> Optional[list]:
 def check_line_models(tags: list, catalog: dict[str, dict]) -> list:
     """The catalog models the tags name (a tag matches a model id whatever
     its case), in order, without repeats. ModelsLineError when a tag names
-    no model of the head catalog (with the closest ones, difflib) or one no
-    test runner runs (an NPU entry of another platform only)."""
+    no model of the head catalog (with the closest ones, difflib, for the
+    first TEST_MODELS_SHOWN of them, which the message names) or one no test
+    runner runs (an NPU entry of another platform only)."""
     lower = {m.lower(): m for m in catalog}
     npu, gpu = split_downloads(catalog, catalog)
     runnable = set(npu) | set(gpu)
     out, unknown, unrunnable, close = [], [], [], []
+    missing = 0
     for tag in tags:
         model = tag if tag in catalog else lower.get(tag.lower())
         if model is None:
+            missing += 1
+            if missing > TEST_MODELS_SHOWN:
+                continue
             near = difflib.get_close_matches(tag.lower(), sorted(catalog), n=3, cutoff=0.6)
             close += [m for m in near if m not in close]
             unknown.append(f"`{shown_tag(tag)}`" + (f" (closest: {', '.join(near)})" if near else ""))
@@ -6136,7 +6200,8 @@ def check_line_models(tags: list, catalog: dict[str, dict]) -> list:
         elif model not in out:
             out.append(model)
     if unknown:
-        raise ModelsLineError(f"Test models: no model of {MODEL_LIST} is " + "; ".join(unknown)
+        more = f"; and {missing - len(unknown)} more" if missing > len(unknown) else ""
+        raise ModelsLineError(f"Test models: no model of {MODEL_LIST} is " + "; ".join(unknown) + more
                               + ": fix the line in the description (or delete it for the usual selection) and "
                               "re-run", "unknown", close)
     if unrunnable:

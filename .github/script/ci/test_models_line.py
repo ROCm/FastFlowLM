@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -133,6 +134,54 @@ class Line(unittest.TestCase):
         # A shorter fence of the same kind does not close a longer one.
         self.assertIsNone(self.tags("````\n```\nTest models: a:1\n````"))
 
+    def test_no_code_block_counts(self):
+        for body in (
+                # An indented code block: four columns in (a tab is four)
+                # after a blank line, or at the top, as the README shows it.
+                "The README says:\n\n    Test models: qwen3:0.6b, d3:edge\n",
+                "    Test models: a:1", "x\n\n\tTest models: a:1",
+                # A fence at any indentation (a list item's), or in a quote.
+                "- item\n\n      ```\n      Test models: a:1\n      ```\n",
+                "  ```\n  Test models: a:1\n  ```", "> ```\n> Test models: a:1\n> ```",
+                # A quote's indented code block.
+                ">\n>     Test models: a:1",
+                # A list item's paragraph indented four columns after a blank
+                # line counts as code too: no line rather than one not meant.
+                "1. item\n\n    Test models: a:1",
+                # A fence indented four columns further closes nothing.
+                "```\n       ```\nTest models: a:1\n```"):
+            with self.subTest(body=body):
+                self.assertIsNone(self.tags(body))
+        for body in (
+                # A paragraph's indented line goes on with it (no blank line).
+                "Some text\n    Test models: a:1", "- a\n    - Test models: a:1",
+                "> x\n>     Test models: a:1", "1. item\n\n   Test models: a:1",
+                # A fence a quote opened ends with the quote.
+                "> ```\n> Test models: b:1\n\nTest models: a:1", "> ```\n> code\nTest models: a:1",
+                # Three backticks with one after them are inline code, no fence.
+                "```inline``` text\nTest models: a:1",
+                # After a fence, a longer one of its kind closing it.
+                "```\ncode\n````\nTest models: a:1"):
+            with self.subTest(body=body):
+                self.assertEqual(self.tags(body), ["a:1"])
+
+    def test_any_description_reads_in_linear_time(self):
+        # Every pull request's and merge queue entry's changes job reads its
+        # description, line or none: runs of decoration, quote markers,
+        # bullets or white space that a backtracking pattern could split
+        # many ways (40 underscores once took hours), and long tags.
+        bodies = ["*" * 100000, "_" * 100000, "`" * 100000, "~" * 100000, "> " + "`" * 100000,
+                  " " * 100000 + "x", "\t" * 100000 + "x", "> " * 50000 + "x", ">" + " " * 100000 + "x",
+                  "- " * 50000, "* " * 50000, "1." * 50000, "<!--" * 25000, "```\n" * 30000,
+                  "**Test models" + "*" * 100000, "Test models" + " " * 100000 + "x",
+                  "\n".join(["_" * 40] * 2000), "Test models: a" + "!" * 100000 + "b",
+                  "Test models:" + " ," * 50000 + " a:1"]
+        start = time.perf_counter()
+        for body in bodies:
+            self.tags(body)
+        self.assertLess(time.perf_counter() - start, 5)
+        self.assertEqual(self.tags(bodies[-2]), ["a" + "!" * 100000 + "b"])
+
     def test_a_line_without_models_is_an_error(self):
         for body in ("Test models:", "Test models: `` , ;", "Test models: a:1\n**Test models:**"):
             with self.subTest(body=body):
@@ -152,6 +201,11 @@ class Line(unittest.TestCase):
         # Anyone's text: shown only in a safe spelling.
         self.assertIn("`nope?b?:1`", message)
         self.assertIn("qwen3:0.6b", cm.exception.suggestions)
+        # The first ten unknown tags are named, the rest counted.
+        with self.assertRaises(changes.ModelsLineError) as cm:
+            changes.check_line_models([f"x{i}:1" for i in range(6000)], cat)
+        self.assertIn("`x9:1`; and 5990 more:", str(cm.exception))
+        self.assertNotIn("`x10:1`", str(cm.exception))
         # An NPU entry no test runner's platform runs.
         with self.assertRaises(changes.ModelsLineError) as cm:
             changes.check_line_models(["qwen3-core:0.6b"], cat)

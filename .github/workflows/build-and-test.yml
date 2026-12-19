@@ -730,8 +730,12 @@ jobs:
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
       # otherwise block every refresh. -f tier=full runs it there.
+      # It takes seconds. Should it hang (it reads the description, anyone's
+      # text, though in time linear in its length), it fails in ten minutes,
+      # not at the job's six hours or the merge queue's two.
       - name: Detect changes
         id: detect
+        timeout-minutes: 10
         uses: ./.github/actions/detect-changes
         with:
           tier: ${{ inputs.tier }}

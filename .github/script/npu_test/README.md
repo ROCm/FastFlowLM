@@ -209,8 +209,10 @@ changes job's summary and a comment on the pull request
 it no listed model covers (a family, a changed or staged kernel output, a
 dev-kit engine, a panel, Test Windows HIPEP, the models-from-source jobs)
 with the smallest model that would. The line counts in any markdown
-decoration (a bullet, bold, code), and not in an HTML comment or a code
-block; a model the catalog lacks fails the run, naming the closest ones.
+decoration (a bullet, a quote, bold, code), and not in an HTML comment or a
+code block (fenced, or indented four spaces after a blank line, as above:
+in a list too, so start the line within three spaces of the bullet's
+text); a model the catalog lacks fails the run, naming the closest ones.
 The description is read when a run starts and an edit of it starts none, so
 after editing the line re-run the pull request's checks: the merge queue
 fails an entry whose list differs from the one its pull request's last run
