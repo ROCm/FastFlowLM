@@ -36476,6 +36476,250 @@
       "unit_build_time_check": null,
       "unit_rtp_scrape": null,
       "alloc_scheme_basic_sequential": false
+    },
+    "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B": {
+      "models": [
+        "sweep-next-edit:1.5b"
+      ],
+      "engines": [
+        "sweep_next_edit_npu"
+      ],
+      "in_lock_file": true,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "The map extractor is not in this repository, so this entry was written by hand from the engine source; the RTP rows are in pins.override.json. Read 2026-12-18.",
+      "unit": "Sweep_Next_Edit/decoding",
+      "model_type": "SWEEP_NEXT_EDIT_1_5B",
+      "slots": [
+        "layer.xclbin"
+      ],
+      "unit_build_time_check": null
+    },
+    "xclbins-Sweep_Next_Edit_prefill_switches": {
+      "models": [
+        "sweep-next-edit:1.5b"
+      ],
+      "engines": [
+        "sweep_next_edit_npu"
+      ],
+      "in_lock_file": true,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "The map extractor is not in this repository, so this entry was written by hand from the engine source; the RTP rows are in pins.override.json. Read 2026-12-18.",
+      "unit": "Sweep_Next_Edit/prefill_switches",
+      "model_type": null,
+      "slots": [
+        "attn.xclbin",
+        "mm_bfp16.xclbin",
+        "sne_prefill.switches"
+      ],
+      "unit_build_time_check": "build.sh: fails the build when the GEMM or attention RTPs move"
+    },
+    "xclbins-Gemma4_26B_A4B_moe_decoding": {
+      "model_type": null,
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "engines": [
+        "gemma4_moe_npu"
+      ],
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json (gemma4-it:26b-a4b) and the engine; the RTP rows are in pins.override.json. Read 2026-12-18.",
+      "unit": "Gemma4_26B_A4B/moe_decoding",
+      "slots": [
+        "layer.xclbin"
+      ],
+      "in_lock_file": true
+    },
+    "xclbins-Gemma4_26B_A4B_lm_head_npu_bin": {
+      "model_type": null,
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "engines": [
+        "gemma4_moe_npu"
+      ],
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json (gemma4-it:26b-a4b) and the engine; the RTP rows are in pins.override.json. Read 2026-12-18.",
+      "unit": "Gemma4_26B_A4B/lm_head_npu_bin",
+      "slots": [
+        "lm_head.xclbin"
+      ],
+      "in_lock_file": false
+    },
+    "xclbins-Flint_lm_head_npu_bin": {
+      "unit": "Flint/lm_head_npu_bin",
+      "model_type": null,
+      "slots": [
+        "lm_head.xclbin"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
+      ],
+      "engines": [
+        "flint_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Flint_dense_decoding": {
+      "unit": "Flint/dense_decoding",
+      "model_type": null,
+      "slots": [
+        "dense_layer.xclbin"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
+      ],
+      "engines": [
+        "flint_npu"
+      ],
+      "in_lock_file": true,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Flint_moe_decoding": {
+      "unit": "Flint/moe_decoding",
+      "model_type": null,
+      "slots": [
+        "moe_layer.xclbin"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
+      ],
+      "engines": [
+        "flint_npu"
+      ],
+      "in_lock_file": true,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Flint_prefill_overlay": {
+      "unit": "Flint/prefill_overlay",
+      "model_type": null,
+      "slots": [
+        "prefill_overlay.xclbin"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
+      ],
+      "engines": [
+        "flint_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Bonsai_decoding": {
+      "unit": "Bonsai/decoding",
+      "model_type": null,
+      "slots": [
+        "layer.xclbin"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "engines": [
+        "bonsai_npu"
+      ],
+      "in_lock_file": true,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Bonsai_prefill_attn": {
+      "unit": "Bonsai/prefill_attn",
+      "model_type": null,
+      "slots": [
+        "prefill_attn.xclbin"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "engines": [
+        "bonsai_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Bonsai_prefill_mm": {
+      "unit": "Bonsai/prefill_mm",
+      "model_type": null,
+      "slots": [
+        "prefill_mm.xclbin"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "engines": [
+        "bonsai_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
     }
   },
   "_name_match_quality": {

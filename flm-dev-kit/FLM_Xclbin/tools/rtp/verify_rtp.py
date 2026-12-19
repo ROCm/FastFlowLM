@@ -25,13 +25,18 @@ So this tool now reports one of these, and never blurs them:
                       why in pins.override.json under "_no_rtps". exit 0.
     NO-ENGINE         the design has RTP buffers, but no shipped model uses
                       this artifact, so no engine reads them. exit 0.
+    NO-RTPS-IN-DESIGN one build/ holds several designs (--variant names this
+                      one), the records name every RTP per design, none is
+                      listed for this design, and none of its buffers looks
+                      like an RTP. exit 0.
     UNKNOWN           the map has no entry, or only guesses, or the build has
                       an RTP-shaped buffer nobody has accounted for.
                       NOTHING WAS CHECKED. exit 3.
     MISMATCH          an RTP is at the wrong address or has vanished. exit 1.
 
 Exit codes:
-    0  VERIFIED, NO-RTPS-EXPECTED or NO-ENGINE - the line says which
+    0  VERIFIED, NO-RTPS-EXPECTED, NO-ENGINE or NO-RTPS-IN-DESIGN - the line
+       says which
     1  MISMATCH: an RTP is at the wrong address, or has disappeared
     2  the tool could not run (no built file, bad map, bad arguments)
     3  UNKNOWN: nothing was checked, and that is not a pass
@@ -55,10 +60,11 @@ import rtp_lib  # noqa: E402
 VERIFIED = "VERIFIED"
 NO_RTPS = "NO-RTPS-EXPECTED"
 NO_ENGINE = "NO-ENGINE"
+NO_RTPS_IN_DESIGN = "NO-RTPS-IN-DESIGN"
 UNKNOWN = "UNKNOWN"
 MISMATCH = "MISMATCH"
 
-EXIT_CODE = {VERIFIED: 0, NO_RTPS: 0, NO_ENGINE: 0, MISMATCH: 1, UNKNOWN: 3}
+EXIT_CODE = {VERIFIED: 0, NO_RTPS: 0, NO_ENGINE: 0, NO_RTPS_IN_DESIGN: 0, MISMATCH: 1, UNKNOWN: 3}
 
 
 class Result:
@@ -66,6 +72,7 @@ class Result:
         self.outcome = UNKNOWN
         self.checked = 0           # buffer instances actually compared
         self.families_checked = 0  # RTP families actually compared
+        self.other_designs = 0     # rows skipped: they belong to another design
         self.problems = []         # wrong address, or vanished
         self.unknowns = []         # (family, why nothing could be checked)
         self.conflicts = []        # one artifact, models that need different addresses
@@ -233,12 +240,18 @@ def consumers_of(entry, only_model):
 
 
 def check(entry, built, known_names=(), no_rtps_record=None, report_unbound=False,
-          only_model=None, variant=None, model_to_engines=None, rtp_map=None):
+          only_model=None, variant=None, model_to_engines=None, rtp_map=None,
+          one_design=False):
     """Compare one build against one map entry. Returns a Result.
 
     The shape of this function is the fix. It walks the BUILD as well as the
     map, so a buffer the map forgot still gets noticed, and it keeps a running
     count of what it really compared, so "nothing" can never print as "fine".
+
+    one_design: the build is one design out of several in one build/ (an app
+    of a .switches file, say), and `variant` names it. A row whose by_variant
+    does not list that design belongs to another design, so it is skipped
+    instead of being reported as gone.
     """
     result = Result()
     models = consumers_of(entry, only_model)
@@ -256,6 +269,9 @@ def check(entry, built, known_names=(), no_rtps_record=None, report_unbound=Fals
     rtp_families = set()   # families that are an RTP at all, whatever the grade
 
     for name, row in sorted((entry.get("rtps") or {}).items()):
+        if one_design and row.get("by_variant") and variant not in row["by_variant"]:
+            result.other_designs += 1
+            continue
         status = row["status"]
         instances = by_family.get(name)
         rtp_families.add(name)
@@ -362,6 +378,10 @@ def decide(result, entry, rtp_families, no_rtps_record):
         return NO_ENGINE
     if no_rtps_record:
         return NO_RTPS
+    if result.other_designs:
+        # Every recorded RTP lives in another design, and the backstop above
+        # found nothing RTP-shaped here. Not NO-ENGINE: an engine may read them.
+        return NO_RTPS_IN_DESIGN
     result.unknowns.append((
         "(whole unit)",
         "no RTP family was checked and nothing positively establishes that "
@@ -417,6 +437,11 @@ def report(result, unit, artifact, extra=(), models=()):
     elif result.outcome == NO_ENGINE:
         print("    This design has RTP buffers, but no shipped model uses this "
               "artifact, so nothing reads them.")
+    elif result.outcome == NO_RTPS_IN_DESIGN:
+        print("    This design has no RTP buffer. The records list %d RTP "
+              "famil%s, all for other designs of this build, and no buffer here "
+              "looks like an RTP." % (result.other_designs,
+                                      "y" if result.other_designs == 1 else "ies"))
     return EXIT_CODE[result.outcome]
 
 
@@ -566,6 +591,26 @@ def self_test():
     expect("25 mode base, buffer at a field offset, is MISMATCH",
            check(base, {"rtp_act_2_0": 5444}, known), MISMATCH)
 
+    # Several designs in one build/ (the apps of a .switches file): each row
+    # names its design in by_variant, and each design is checked on its own.
+    apps = {"unit": "fake/switches", "models": ["qwen3.5:4b"],
+            "rtps": {"K_div_k": {"status": "CONFIRMED", "address": 54784,
+                                 "by_variant": {"mm": [54784]},
+                                 "evidence": ["seq.hpp:43"]},
+                     "L_buffer": {"status": "CONFIRMED", "address": 49664,
+                                  "by_variant": {"conv": [49664]},
+                                  "evidence": ["seq.cpp:56"]}},
+            "source_rtp_buffers": [], "engine_addresses_not_bound_to_a_buffer": []}
+    conv_app = {"L_buffer_2_0": 49664, "w_0": 0}
+    expect("26 another design's row is skipped, not reported as gone",
+           check(apps, conv_app, known, variant="conv", one_design=True), VERIFIED, 1)
+    expect("27 a design every row skips, with no RTP-shaped buffer, is "
+           "NO-RTPS-IN-DESIGN",
+           check(apps, {"w_0": 0}, known, variant="lm", one_design=True),
+           NO_RTPS_IN_DESIGN, 0)
+    expect("28 without one_design, a missing by_variant row is still MISMATCH",
+           check(apps, conv_app, known, variant="conv"), MISMATCH)
+
     # The library must refuse to read a file it cannot parse.
     import tempfile
     with tempfile.TemporaryDirectory() as folder:
@@ -611,7 +656,7 @@ def self_test():
     if failures:
         print("SELF-TEST FAILED: %s" % ", ".join(failures))
         return 1
-    print("self-test: all 25 checks pass.")
+    print("self-test: all 28 checks pass.")
     return 0
 
 
@@ -631,7 +676,9 @@ def main():
                         help="which build variant this is, when one unit can "
                              "produce several designs of one artifact, e.g. "
                              "convb or VISION_MM_A. Matched against by_variant "
-                             "in pins.override.json.")
+                             "in pins.override.json. A row whose by_variant does "
+                             "not list it belongs to another design and is "
+                             "skipped.")
     parser.add_argument("--build-dir", default=None, help="the unit's build/ directory")
     parser.add_argument("--mlir", default=None, help="an input_with_addresses.mlir directly")
     parser.add_argument("--map", default=None, help="engine_rtp_map.json")
@@ -716,7 +763,8 @@ def main():
     known = rtp_lib.known_rtp_family_names(rtp_map)
     result = check(entry, built, known, record, options.report_unbound,
                    only_model=options.model, variant=variant,
-                   model_to_engines=model_to_engines, rtp_map=rtp_map)
+                   model_to_engines=model_to_engines, rtp_map=rtp_map,
+                   one_design=bool(options.variant))
     # A VERIFIED outcome with nothing compared is the bug this tool exists to
     # kill. Make it impossible rather than merely unlikely.
     assert not (result.outcome == VERIFIED and result.checked == 0)

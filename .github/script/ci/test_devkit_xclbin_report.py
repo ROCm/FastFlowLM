@@ -32,8 +32,15 @@ ADF_LOG = """\
 """
 
 # A stand-in for verify_rtp.py: prints what the real one prints for each outcome.
+# With --mlir, the built file itself holds the mode, so each design can answer
+# differently. Every call's arguments are logged for the tests to read back.
 FAKE_VERIFY = '''import sys
-mode = open(sys.argv[0] + ".mode").read().strip()
+with open(sys.argv[0] + ".calls", "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+if "--mlir" in sys.argv:
+    mode = open(sys.argv[sys.argv.index("--mlir") + 1]).read().strip()
+else:
+    mode = open(sys.argv[0] + ".mode").read().strip()
 if mode == "missing":
     print("error: no input_with_addresses.mlir", file=sys.stderr); sys.exit(2)
 if mode == "disagree":
@@ -41,6 +48,10 @@ if mode == "disagree":
     print("error: two built files under this directory disagree about buffer 'w_0'", file=sys.stderr)
     print("       Point --build-dir at one MODEL_TYPE subdirectory, or use --mlir.", file=sys.stderr)
     sys.exit(2)
+if mode == "badmap":
+    print("error: engine map engine_rtp_map.json is not valid JSON", file=sys.stderr); sys.exit(2)
+if mode == "no-rtps-in-design":
+    print("NO-RTPS-IN-DESIGN: U (xclbins-U): checked 0 RTP buffer(s) in 0 families, for 1 model(s): m."); sys.exit(0)
 if mode == "verified":
     print("VERIFIED: U (xclbins-U): checked 3 RTP buffer(s) in 1 family, for 1 model(s): m."); sys.exit(0)
 if mode == "mismatch":
@@ -94,9 +105,44 @@ class VerifyRtp(unittest.TestCase):
                          ("UNKNOWN", ["K_div_k: this artifact's map entry says nothing about it."]))
         self.assertEqual(self.verdict("missing"), ("NO-ADDRESSES", []))
         # Addresses exist but the tool cannot run: say why, never "no addresses".
+        self.assertEqual(self.verdict("badmap"),
+                         ("TOOL-ERROR", ["engine map engine_rtp_map.json is not valid JSON"]))
+
+    def design(self, folder, mode):
+        """One design's built file under the build dir, holding the fake's mode."""
+        path = Path(self.tmp.name) / folder / "input_with_addresses.mlir"
+        path.parent.mkdir(parents=True)
+        path.write_text(mode, encoding="utf-8")
+
+    def variants_passed(self):
+        calls = Path(str(self.fake) + ".calls").read_text(encoding="utf-8").splitlines()
+        return sorted(call.split("--variant ")[1].split()[0] for call in calls if "--variant" in call)
+
+    def test_several_designs_are_checked_one_by_one(self):
+        self.design("VISION_MM_A/bitstream/from_iron", "verified")
+        self.design("VISION_MM_B/bitstream/from_iron", "verified")
+        self.assertEqual(self.verdict("disagree"), ("VERIFIED", []))
+        self.assertEqual(self.variants_passed(), ["VISION_MM_A", "VISION_MM_B"])
+
+    def test_the_worst_design_decides(self):
+        # The apps of a .switches file: one has no RTP, one moved, one is fine.
+        self.design("work/mm", "verified")
+        self.design("work/lm", "no-rtps-in-design")
+        self.design("work/attn", "mismatch")
         self.assertEqual(self.verdict("disagree"),
-                         ("TOOL-ERROR", ["two built files under this directory disagree about buffer 'w_0' "
-                                         "Point --build-dir at one MODEL_TYPE subdirectory, or use --mlir."]))
+                         ("MISMATCH", ["attn: rtp_act: engine writes 5440, built at 5504"]))
+        self.assertEqual(self.variants_passed(), ["attn", "lm", "mm"])
+
+    def test_an_unchecked_design_is_not_a_pass(self):
+        self.design("work/mm", "verified")
+        self.design("work/gdn", "unknown")
+        self.assertEqual(self.verdict("disagree"),
+                         ("UNKNOWN", ["gdn: K_div_k: this artifact's map entry says nothing about it."]))
+
+    def test_designs_with_nothing_to_check_pass(self):
+        self.design("work/lm", "no-rtps-in-design")
+        self.design("work/mm", "verified")
+        self.assertEqual(self.verdict("disagree"), ("VERIFIED", []))
 
     def test_status_command(self):
         Path(str(self.fake) + ".mode").write_text("missing", encoding="utf-8")
@@ -113,11 +159,22 @@ class VerifyRtp(unittest.TestCase):
         self.assertEqual(xr.group_of(written), "stack")
 
 
+class DesignName(unittest.TestCase):
+    def test_design_folders(self):
+        build = Path("/b/build")
+        for relative, design in (("VISION_MM_A/bitstream/from_iron", "VISION_MM_A"),
+                                 ("work/mm", "mm"),
+                                 ("g1/bitstream/from_iron/dec_loop", "dec_loop")):
+            mlir = build / relative / "input_with_addresses.mlir"
+            self.assertEqual(xr.design_name(mlir, build), design)
+
+
 class Groups(unittest.TestCase):
     def test_group_of(self):
         self.assertEqual(xr.group_of(status("a")), "rtp_ok")
         self.assertEqual(xr.group_of(status("a", rtp="NO-ENGINE")), "rtp_ok")
         self.assertEqual(xr.group_of(status("a", rtp="NO-RTPS-EXPECTED")), "rtp_ok")
+        self.assertEqual(xr.group_of(status("a", rtp="NO-RTPS-IN-DESIGN")), "rtp_ok")
         self.assertEqual(xr.group_of(status("a", rtp="MISMATCH")), "rtp_moved")
         self.assertEqual(xr.group_of(status("a", rtp="UNKNOWN")), "rtp_unknown")
         self.assertEqual(xr.group_of(status("a", rtp="NO-ADDRESSES")), "rtp_unknown")

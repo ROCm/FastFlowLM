@@ -14,16 +14,19 @@ writes one status.json:
   {"artifact", "unit", "model_type", "ported", "built" (make passed),
    "stack": {"declared", "needed"} or null  (aiecc's stack check failed),
    "error": the first error line of a failed build, or null,
-   "rtp": VERIFIED | NO-RTPS-EXPECTED | NO-ENGINE | MISMATCH | UNKNOWN
-          | NO-ADDRESSES | TOOL-ERROR,
+   "rtp": VERIFIED | NO-RTPS-EXPECTED | NO-ENGINE | NO-RTPS-IN-DESIGN
+          | MISMATCH | UNKNOWN | NO-ADDRESSES | TOOL-ERROR,
    "rtp_problems": [the lines verify_rtp gave for a MISMATCH or UNKNOWN,
                     or its error line for a TOOL-ERROR]}
 
 NO-ADDRESSES: the build left no input_with_addresses.mlir (it failed before
 aiecc placed its buffers), so there was nothing to check.
-TOOL-ERROR: verify_rtp.py could not run for another reason. The usual one is
-a build/ holding several designs that place the same buffer name at
-different addresses; verify_rtp then needs one design at a time (--mlir).
+TOOL-ERROR: verify_rtp.py could not run for another reason.
+
+A build/ can hold several designs (VISION_MM_A and _B, the apps of a .switches
+file) that place one buffer name at different addresses. verify_rtp.py then
+refuses the whole folder, so each design is checked on its own (--mlir, with
+its folder name as --variant) and the worst verdict is the build's.
 
 summary (once per run): reads every status.json under <dir> and prints a
 Markdown report, one group per kind of work left:
@@ -52,8 +55,14 @@ from typing import Optional
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERIFY_RTP = REPO_ROOT / "flm-dev-kit/FLM_Xclbin/tools/rtp/verify_rtp.py"
 
-OUTCOMES = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "MISMATCH", "UNKNOWN")
-RTP_OK = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE")
+OUTCOMES = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "NO-RTPS-IN-DESIGN", "MISMATCH", "UNKNOWN")
+RTP_OK = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "NO-RTPS-IN-DESIGN")
+# Which design verdict stands for the whole build: the highest wins. Among the
+# passing ones, VERIFIED (something was compared) outranks "nothing to check".
+SEVERITY = {"NO-RTPS-IN-DESIGN": 0, "NO-RTPS-EXPECTED": 1, "NO-ENGINE": 2, "VERIFIED": 3,
+            "NO-ADDRESSES": 4, "UNKNOWN": 5, "TOOL-ERROR": 6, "MISMATCH": 7}
+# Folder names that say where a file is, not which design it is.
+NOT_A_DESIGN = ("from_iron", "bitstream", "xclbins", "work")
 STACK = re.compile(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes")
 ERROR = re.compile(r"(\b[A-Z][A-Za-z]*(Error|Exception): .*|fatal error: .*|\berror: .*)")
 TIMESTAMP = re.compile(r"^\S+Z ")
@@ -90,7 +99,40 @@ def first_error(log_text: str) -> Optional[str]:
 
 def check_rtp(unit: str, model_type: str, build_dir: str) -> tuple[str, list[str]]:
     """verify_rtp.py's verdict on one build directory, and its problem lines."""
-    command = [sys.executable, "-I", str(VERIFY_RTP), "--unit", unit, "--build-dir", build_dir]
+    outcome, problems = run_verify_rtp(unit, model_type, ["--build-dir", build_dir])
+    if outcome != "TOOL-ERROR" or "disagree" not in problems[0]:
+        return outcome, problems
+    return check_each_design(unit, model_type, Path(build_dir))
+
+
+def check_each_design(unit: str, model_type: str, build_dir: Path) -> tuple[str, list[str]]:
+    """One verify_rtp.py run per design in build_dir; the worst verdict wins."""
+    worst = None
+    problems = []
+    for mlir in sorted(build_dir.rglob("input_with_addresses.mlir")):
+        design = design_name(mlir, build_dir)
+        outcome, lines = run_verify_rtp(unit, model_type, ["--mlir", str(mlir), "--variant", design])
+        problems += [f"{design}: {line}" for line in lines]
+        if worst is None or SEVERITY[outcome] > SEVERITY[worst]:
+            worst = outcome
+    return worst or "NO-ADDRESSES", problems[:20]
+
+
+def design_name(mlir: Path, build_dir: Path) -> str:
+    """The design a built file belongs to: its nearest folder that names one.
+
+    build/VISION_MM_A/bitstream/from_iron/x -> VISION_MM_A, build/work/mm/x -> mm,
+    build/g1/bitstream/from_iron/dec_loop/x -> dec_loop.
+    """
+    for folder in mlir.relative_to(build_dir).parent.parts[::-1]:
+        if folder not in NOT_A_DESIGN:
+            return folder
+    return mlir.parent.name
+
+
+def run_verify_rtp(unit: str, model_type: str, where: list[str]) -> tuple[str, list[str]]:
+    """Run verify_rtp.py once; its verdict and problem lines."""
+    command = [sys.executable, "-I", str(VERIFY_RTP), "--unit", unit] + where
     if model_type:
         command += ["--model-type", model_type]
     try:

@@ -91,6 +91,48 @@
     },
     "LiquidAI/lfm3_lm_head_8": {
       "why": "TRUE ZERO, established three ways. (1) The IRON declares no RTP-shaped buffer: iron/utils.py mlir_context has no buffer() helper at all, every buffer is a raw aie.buffer with no use_write_rtp and no address, and the core call is qmm with five data arguments (iron/lm_head_aie.py:182, kernel/qmm.cc:132). (2) The only engine that serves this artifact's only slot, lm_head_8.xclbin, builds an RTP-free sequence: FLM_DLL/detail/lfm3_npu/verify/lfm3_verify.cpp:314-330 gen_lm8_sequence issues only npu_dma_memcpy_nd, npu_dma_wait and cmds2seq, with no rtp_write and no npu_maskwrite; it is the sole caller, from output_head's constructor at :474. (3) Its stanza in FLM_Xclbin/rtp_addresses.lock.txt is present and EMPTY, so the shipped build also produced no RTP line. What Gemma4/lm_head_8 sends as the RTP_LM8_FINAL_SCALE rtp, this design sends as data: x_ty is hidden*(tokens+1) rows (iron/lm_head_aie.py:174) and lfm3_verify.cpp:472 memcpys the final norm weight into that extra row before the single MM2S at :315 streams the whole thing. A number that arrives over DMA cannot drift when the allocator moves a buffer."
+    },
+    "cohere_asr/align": {
+      "why": "cohere_asr_npu builds this design's sequence in FLM_DLL/detail/cohere_asr_npu/npu/cohere_asr_align_seq.hpp gen_seq; its only rtp_write (:44, when c.timer) targets the register 0x32038 on tile (2,0), not a placed buffer. The iron/ declares no buffer with use_write_rtp. Read 2026-12-18."
+    },
+    "Inkling2/lm_head": {
+      "why": "A copy of Qwen3_5/lm_head_npu_bin, which already has a _no_rtps record: the iron/ declares no buffer with use_write_rtp or an rtp-shaped name, and no inkling2_npu rtp_write targets it. Read 2026-12-18."
+    },
+    "Inkling2/lm_head8": {
+      "why": "A copy of Qwen3_5/lm_head8, which already has a _no_rtps record: the iron/ declares no buffer with use_write_rtp or an rtp-shaped name, and no inkling2_npu rtp_write targets it. Read 2026-12-18."
+    },
+    "GPTOSS/gpt_dequant_q4_1_npu_bin": {
+      "why": "No kernel_assignment.json model loads this artifact (engine_rtp_map.json: models [] and engines []), and its iron/ declares no buffer with use_write_rtp or an rtp-shaped name. Read 2026-12-18."
+    },
+    "GPTOSS/gpt_lm_head_npu_bin": {
+      "why": "No kernel_assignment.json model loads this artifact (engine_rtp_map.json: models [] and engines []), and its iron/ declares no buffer with use_write_rtp or an rtp-shaped name. Read 2026-12-18."
+    },
+    "Qwen3_8/dequant_q4k": {
+      "why": "No kernel_assignment.json model loads this artifact (engine_rtp_map.json: models [] and engines []), and its iron/ declares no buffer with use_write_rtp or an rtp-shaped name. (iron/utils.py:46 has a use_write_rtp parameter that no call sets.) Read 2026-12-18."
+    },
+    "Qwen3_8/lm_head_8": {
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/common/npu/lm_head_sequence.cpp and lm_head8_sequence.cpp have no rtp_write at all; qwen3_8mtp_npu is the only engine that loads lm_head_8.xclbin. The iron/ declares no buffer with use_write_rtp. Read 2026-12-18."
+    },
+    "Qwen3_8/lm_head_npu_bin": {
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/common/npu/lm_head_sequence.cpp and lm_head8_sequence.cpp have no rtp_write at all; qwen3_8mtp_npu is the only engine that loads lm_head.xclbin. The iron/ declares no buffer with use_write_rtp. Read 2026-12-18."
+    },
+    "LiquidAI/lfm_lm_head_npu_bin": {
+      "why": "iron/ declares no rtp-shaped buffer: q4k_mm.py:30-35 compute buffers are x/w/y ping-pong only, :110-113 memtile x/w; qmm_aie.py has no use_write_rtp buffer; the built input_with_addresses.mlir has only x_*, w_*, y_*, core_data. No kernel_assignment.json model loads it."
+    },
+    "Gemma4_12B_QAT/dequant": {
+      "why": "No kernel_assignment.json model loads this artifact (engine_rtp_map.json: models [] and engines []), and its iron/ (dequant_aie.py, q4nx_dequant.py, utils.py) declares no buffer with use_write_rtp or an rtp-shaped name. Read 2026-12-18."
+    },
+    "Dequant_Q4_1_w128x512_chunk_reorder": {
+      "why": "No kernel_assignment.json model loads this artifact (engine_rtp_map.json: models [] and engines []), and its iron/ declares no buffer with use_write_rtp or an rtp-shaped name. Read 2026-12-18."
+    },
+    "Flint/lm_head_npu_bin": {
+      "why": "No RTP buffer: its iron/ declares no buffer with use_write_rtp or an rtp-shaped name, and the only engine that loads lm_head.xclbin builds its sequence in flint_npu gen_lm_head_seq (FLM_DLL/detail/flint_npu/flint_npu_sequence.cpp:299-360), which has no rtp_write. Read 2026-12-18."
+    },
+    "Hy_mem_30BA3B/lm_head_npu_bin": {
+      "why": "No RTP buffer: its iron/ declares no buffer with use_write_rtp or an rtp-shaped name, and the only engine that loads lm_head.xclbin builds its sequence in hy_mem_npu gen_lm_head_seq (FLM_DLL/detail/hy_mem_npu/hy_mem_npu_sequence.cpp:289-350), which has no rtp_write. Read 2026-12-18."
+    },
+    "MiniCPM5/lm_head_npu_bin": {
+      "why": "No RTP buffer: its iron/ declares no buffer with use_write_rtp or an rtp-shaped name, and the only engine that loads lm_head.xclbin builds its sequence in FLM_DLL/detail/minicpm5_moe_npu/minicpm5_moe_npu_sequence.cpp:221-282 gen_lm_head_seq, which only does DMA copies and waits (no rtp_write). Read 2026-12-18."
     }
   },
   "_no_rtps_doc": "Units positively established to have NO RTP buffer at all. Only add one after reading the engine: follow kernel_assignment.json from the unit's slot to every serving engine, find the function that builds that slot's sequence, and confirm it issues no rtp_write with an address below 65536. verify_rtp.py reports NO-RTPS-EXPECTED for a unit listed here and UNKNOWN for one that is not, so an empty map entry can never again read as a pass. A key is an artifact name or a build unit path.",
@@ -871,6 +913,916 @@
       ],
       "mode": "base",
       "why": "mode \"base\": the buffer starts at the FIRST address; the other numbers (5444, 5448, 5452, 5460) are fields the engine writes inside it, not places the buffer may sit. K_div_k is at 5376 and rtp_act at 5440, pinned by the unit itself at FLM_Xclbin/Embedding_Gemma2/mm_eg2/iron/dequant_mm_tile.py:22-23 (RTP_ACT_ADDR = 5440 -> 5504, so 5440 is a base and 5504 its end) and repeated independently by the unit's own host/seq_gen.hpp:23 (K_DIV_K_ADDR = 5376) and :24 (ACT_ADDR = 5440). The unit's build-time check FLM_Xclbin/Embedding_Gemma2/mm_eg2/check_rtp.py:15 demands exactly (5376, 5440) on core rows 2-5 and nothing else. Read 2026-12-17. See notes/22-shared-artifact-audit.md."
+    }
+  },
+  "xclbins-r2t2_switches": {
+    "K_div_k": {
+      "addresses": [
+        53760,
+        61952
+      ],
+      "mode": "all",
+      "why": "App mm (dequant_mm_mix_bfp16). FLM_DLL/detail/qwen3_asr_npu/prefill/qwen3_asr_prefill_seq.hpp:19 CT_rtp_address_even_row = 53760, :21 odd = 61952; parity picked at :133, words +0/+4/+8 written at :135-137. The switches mm app runs in the prefill.xclbin context (qwen3_asr_npu.cpp:126-136). Both parities in one build. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        53824,
+        62016
+      ],
+      "mode": "all",
+      "why": "App mm. qwen3_asr_prefill_seq.hpp:20 act_rtp_address_even_row = 53824, :22 odd = 62016; parity picked at :134, written at :138. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "App attn (attention_DH_128_GQA_1_2). FLM_DLL/detail/mha/mha_detail.hpp:24/37/50 (case mha_d128_q2), stored at mha.cpp:7-9, written at mha.cpp:219-221 (rtp_write l_begin / l_end / window_size). Read 2026-12-18."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "App attn. FLM_DLL/detail/mha/mha_detail.hpp:24/37/50 (case mha_d128_q2), stored at mha.cpp:7-9, written at mha.cpp:219-221 (rtp_write l_begin / l_end / window_size). Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "App attn. FLM_DLL/detail/mha/mha_detail.hpp:24/37/50 (case mha_d128_q2), stored at mha.cpp:7-9, written at mha.cpp:219-221 (rtp_write l_begin / l_end / window_size). Read 2026-12-18."
+    }
+  },
+  "xclbins-LiquidAI_d1_switches": {
+    "K_div_k": {
+      "address": 5376,
+      "why": "App mm (dequant_mm_bfp16_acc16_512x1024 TEXT_W16). FLM_DLL/detail/lfm3_npu/d1_acc16.hpp:26 K_DIV_K_ADDR = 5376, written at :139 on every core (gen_mm, called at d1_npu.cpp:230-232). Read 2026-12-18."
+    },
+    "rtp_act": {
+      "address": 5440,
+      "why": "App mm. FLM_DLL/detail/lfm3_npu/d1_acc16.hpp:27 ACT_ADDR = 5440, written at :140. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "address": 59776,
+      "why": "App attn (LiquidAI/d1_set_attention). FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0xE980), written at :65-73. Read 2026-12-18."
+    },
+    "L_end_attn_core": {
+      "address": 6528,
+      "why": "App attn. FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0x1980), written at :65-73. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 59808,
+      "why": "App attn. FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0xE9A0), written at :65-73. Read 2026-12-18."
+    }
+  },
+  "xclbins-LiquidAI_d1o_switches": {
+    "rtp": {
+      "address": 60160,
+      "why": "App mm (bfp16_gemm, GLU=1). FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp:55 (58112 + the 2 KB GLU shift), words +0/+4/+8 written at :211-213. The map row's evidence (d1o_attn.cpp:95) is the attn app's buffer, not this one. Read 2026-12-18."
+    },
+    "rtp_config_buffer": {
+      "address": 6144,
+      "why": "App attn (VisionAttention/hostAttention_whoel_array after attn_prep.py, stack raised to 6144). FLM_DLL/detail/d1o_npu/d1o_attn.cpp:32 CT_RTP_ADDR = 6144, words +0/+4/+8 written at :95-97. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_vision_switches_acc16": {
+    "K_div_k": {
+      "address": 5376,
+      "why": "App mm (dequant_mm_bfp16_acc16_512x1024 VISION). FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_acc16.hpp:31 K_DIV_K_ADDR = 5376, written at :442 by gen_mm_w16 (called from qwen3_5vl_image.cpp:182 when vis_acc16 is on), every core. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "address": 5440,
+      "why": "App mm. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_acc16.hpp:32 ACT_ADDR = 5440, written at :443. Read 2026-12-18."
+    },
+    "rtp_config_buffer": {
+      "address": 4096,
+      "why": "App attn (VisionAttention/hostAttention_whoel_array). FLM_DLL/include/npu_sequences/image_attention_sequence.hpp:1172 CT_rtp_address = 4096, written at :1265-1270. Read 2026-12-18."
+    }
+  },
+  "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B": {
+    "RTP_L_attn_qk_core": {
+      "address": 5120,
+      "why": "FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_npu_sequence_detail.hpp:51 l_qk_address = 5120, written at sweep_next_edit_npu_sequence.cpp:296. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 33536,
+      "why": "FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_npu_sequence.cpp:272 l_kv_address = 33536, written at :297. Read 2026-12-18."
+    },
+    "RTP_PROJ_IS_ATTN_BUFFER": {
+      "address": 49664,
+      "why": "FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_npu_sequence_detail.hpp:52 proj_addr = 49664, written at sweep_next_edit_npu_sequence.cpp:300 and :473. Read 2026-12-18."
+    },
+    "RTP_RMS_IS_ATTN_BUFFER": {
+      "address": 52224,
+      "why": "FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_npu_sequence.cpp:279 rms_addr = 52224, written at :302 and :475. Read 2026-12-18."
+    }
+  },
+  "xclbins-Sweep_Next_Edit_prefill_switches": {
+    "rtp": {
+      "address": 58112,
+      "why": "App mm (MiniCPM_V_BF16/bfp16_mm), also mm_bfp16.xclbin. FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_mm_bfp16.hpp:45 CT_RTP_ADDR = 58112, words +0/+4/+8 written at :116-118. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "address": 15360,
+      "why": "App attn (attention_DH_128_GQA_1_3), also attn.xclbin. FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_prefill.hpp:37 L_BEGIN_ADDR, written at :64. Read 2026-12-18."
+    },
+    "L_end_attn_core": {
+      "address": 25088,
+      "why": "App attn. FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_prefill.hpp:38 L_END_ADDR, written at :65. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 36992,
+      "why": "App attn. FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_prefill.hpp:39 WINDOW_SIZE_ADDR, written at :66. Read 2026-12-18."
+    }
+  },
+  "xclbins-d3_switches": {
+    "K_div_k": {
+      "addresses": [
+        54784,
+        61696
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54784,
+          61696
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (dequant_mm_bfp16_rtm2_glu_512x512x512). FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:18,20 (even rows 54784, odd 61696), written at d3_npu_sequence.cpp:40 (even) and :47 (odd). Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        54848,
+        61760
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54848,
+          61760
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm. d3_npu_sequence.hpp:19,21, written at d3_npu_sequence.cpp:41 and :48. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "address": 61568,
+      "by_variant": {
+        "attn": [
+          61568
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn (Qwen3_5/bidirectional_attention_prefill). FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:39, written at d3_npu_sequence.cpp:168. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "by_variant": {
+        "attn": [
+          11904
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn. d3_npu_sequence.hpp:40, written at d3_npu_sequence.cpp:169. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "by_variant": {
+        "attn": [
+          61600
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn. d3_npu_sequence.hpp:41, written at d3_npu_sequence.cpp:170. Read 2026-12-18."
+    },
+    "L_buffer": {
+      "address": 49664,
+      "by_variant": {
+        "conv": [
+          49664
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App conv (Qwen3_8/conv1d_prefill). FLM_DLL/detail/d3_npu/d3_npu_sequence.hpp:62, written at d3_npu_sequence.cpp:237-238. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_decode_switches": {
+    "RTP_L_attn_qk_core": {
+      "address": 53248,
+      "by_variant": {
+        "layer": [
+          53248
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App layer (Qwen3_5/qwen3_5_decoding QWEN3_5_4B). FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:40, written at :121 (gen_set_context). App lm gets no RTP write (gen_lm_head_seq, qwen3_5vl_npu_sequence.cpp:804-915). Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 53536,
+      "by_variant": {
+        "layer": [
+          53536
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App layer. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:41, written at :122. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_prefill_switches": {
+    "K_div_k": {
+      "addresses": [
+        54784,
+        61696
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54784,
+          61696
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:43-46 (K_div_k even 54784 / odd 61696, rtp_act even 54848 / odd 61760), written at qwen3_5vl_npu_sequence.cpp:726-727 (even core rows) and :733-734 (odd). Both parities are in one build, so mode all. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        54848,
+        61760
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54848,
+          61760
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:43-46 (K_div_k even 54784 / odd 61696, rtp_act even 54848 / odd 61760), written at qwen3_5vl_npu_sequence.cpp:726-727 (even core rows) and :733-734 (odd). Both parities are in one build, so mode all. Read 2026-12-18."
+    },
+    "L_buffer": {
+      "addresses": [
+        49152,
+        49664
+      ],
+      "by_variant": {
+        "conv": [
+          49664
+        ],
+        "convb": [
+          49152
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps conv (CONV_T=1) 49664 and convb (CONV_T=16) 49152. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:56, written at :96. Read 2026-12-18."
+    },
+    "rtp_config": {
+      "address": 48128,
+      "by_variant": {
+        "gdn": [
+          48128
+        ],
+        "gdn0": [
+          48128
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps gdn and gdn0 (Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill). FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169, words +0/+4 written at :222-223. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "addresses": [
+        61568,
+        64256
+      ],
+      "by_variant": {
+        "attn": [
+          61568
+        ],
+        "attnc": [
+          64256
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc (gated_attention_prefill_chunked): qwen3_5vl_npu_sequence.hpp:73 (64256), written at qwen3_5vl_npu_sequence.cpp:513 (UPSTREAM_PORT.md 7.5). Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "addresses": [
+        11904,
+        64288
+      ],
+      "by_variant": {
+        "attn": [
+          11904
+        ],
+        "attnc": [
+          64288
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:74 (64288), written at .cpp:514. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "addresses": [
+        61600,
+        64320
+      ],
+      "by_variant": {
+        "attn": [
+          61600
+        ],
+        "attnc": [
+          64320
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:75 (64320), written at .cpp:515. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_verify_switches": {
+    "RTP_L_attn_qk_core": {
+      "address": 57344,
+      "by_variant": {
+        "attn": [
+          57344
+        ],
+        "attn2": [
+          57344
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps attn and attn2 (Qwen3_8/gated_attention_verify). FLM_DLL/detail/qwen3_5vl_npu/verify/attn_sequence.hpp:81 (attn_rtp default, passed as attn_rtp{} at speculate_impl.hpp:383), written at verify/attn_sequence.cpp:99. Apps gdn, lm8 and draft get no RTP write (verify/gdn_sequence.hpp, verify/lm8.hpp, dflash2_*). Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 36864,
+      "by_variant": {
+        "attn": [
+          36864
+        ],
+        "attn2": [
+          36864
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps attn and attn2. FLM_DLL/detail/qwen3_5vl_npu/verify/attn_sequence.hpp:82, written at verify/attn_sequence.cpp:100. Read 2026-12-18."
+    },
+    "hub_out": {
+      "address": 32768,
+      "by_variant": {
+        "draft": [
+          32768
+        ]
+      },
+      "why": "App draft (Qwen3_5/dflash2_layer). Pinned in its iron/verify_aie.py:94 (HUB_OUT 0x8000, HUB_IN 0x8100, HUB_ARGS 0x8200, HUB_TR 0x8300), the same record as the Qwen3_5/dflash2_layer override. The qwen3_5vl drafter passes its task headers through the io BO (speculate/dflash2_matmul.cpp:8-16) and issues no rtp_write, so for this engine this is a layout guard for the shared hub block, not an engine write. One build/ holds several apps; by_variant names the app. Read 2026-12-18."
+    },
+    "hub_in": {
+      "address": 33024,
+      "by_variant": {
+        "draft": [
+          33024
+        ]
+      },
+      "why": "App draft (Qwen3_5/dflash2_layer). Pinned in its iron/verify_aie.py:94 (HUB_OUT 0x8000, HUB_IN 0x8100, HUB_ARGS 0x8200, HUB_TR 0x8300), the same record as the Qwen3_5/dflash2_layer override. The qwen3_5vl drafter passes its task headers through the io BO (speculate/dflash2_matmul.cpp:8-16) and issues no rtp_write, so for this engine this is a layout guard for the shared hub block, not an engine write. One build/ holds several apps; by_variant names the app. Read 2026-12-18."
+    },
+    "hub_args": {
+      "address": 33280,
+      "by_variant": {
+        "draft": [
+          33280
+        ]
+      },
+      "why": "App draft (Qwen3_5/dflash2_layer). Pinned in its iron/verify_aie.py:94 (HUB_OUT 0x8000, HUB_IN 0x8100, HUB_ARGS 0x8200, HUB_TR 0x8300), the same record as the Qwen3_5/dflash2_layer override. The qwen3_5vl drafter passes its task headers through the io BO (speculate/dflash2_matmul.cpp:8-16) and issues no rtp_write, so for this engine this is a layout guard for the shared hub block, not an engine write. One build/ holds several apps; by_variant names the app. Read 2026-12-18."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "by_variant": {
+        "draft": [
+          33536
+        ]
+      },
+      "why": "App draft (Qwen3_5/dflash2_layer). Pinned in its iron/verify_aie.py:94 (HUB_OUT 0x8000, HUB_IN 0x8100, HUB_ARGS 0x8200, HUB_TR 0x8300), the same record as the Qwen3_5/dflash2_layer override. The qwen3_5vl drafter passes its task headers through the io BO (speculate/dflash2_matmul.cpp:8-16) and issues no rtp_write, so for this engine this is a layout guard for the shared hub block, not an engine write. One build/ holds several apps; by_variant names the app. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_vision_switches": {
+    "CT_K_div_k": {
+      "address": 4096,
+      "by_variant": {
+        "mm": [
+          4096
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (MM/host7_mt_variant_bias, address=stack_size). FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_image.hpp:68, words +0..+16 written at FLM_DLL/include/npu_sequences/mmRuntimeSequence.hpp:512-520. Read 2026-12-18."
+    },
+    "rtp_config_buffer": {
+      "address": 4096,
+      "by_variant": {
+        "attn": [
+          4096
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn (VisionAttention/hostAttention_whoel_array). FLM_DLL/include/npu_sequences/image_attention_sequence.hpp:1172, written at :1265-1270. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_prefill_attention": {
+    "L_begin_attn_core": {
+      "address": 15680,
+      "why": "FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    },
+    "L_end_attn_core": {
+      "address": 30208,
+      "why": "FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 42112,
+      "why": "FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_decode_layer": {
+    "hub_args": {
+      "address": 33280,
+      "why": "hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_verify_layer": {
+    "hub_args": {
+      "address": 33280,
+      "why": "hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_decode_switches": {
+    "hub_args": {
+      "address": 33280,
+      "by_variant": {
+        "dec": [
+          33280
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App dec (decode_layer, or verify_layer with VERIFY=1). hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_verify_switches": {
+    "hub_args": {
+      "address": 33280,
+      "by_variant": {
+        "dec": [
+          33280
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App dec (decode_layer, or verify_layer with VERIFY=1). hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    }
+  },
+  "xclbins-Inkling2_switches": {
+    "K_div_k": {
+      "addresses": [
+        54784,
+        61696
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54784,
+          61696
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App mm (Inkling2/prefill_moe). FLM_DLL/detail/inkling2_npu/inkling2_npu_mm.hpp:33 CT_RTP_EVEN 54784 / ACT_RTP_EVEN 54848 / CT_RTP_ODD 61696 / ACT_RTP_ODD 61760 (even / odd core rows), pinned by Inkling2/prefill_moe/iron/dequant_mm_tile.py:398,412. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        54848,
+        61760
+      ],
+      "mode": "all",
+      "by_variant": {
+        "mm": [
+          54848,
+          61760
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App mm. FLM_DLL/detail/inkling2_npu/inkling2_npu_mm.hpp:33 CT_RTP_EVEN 54784 / ACT_RTP_EVEN 54848 / CT_RTP_ODD 61696 / ACT_RTP_ODD 61760 (even / odd core rows), pinned by Inkling2/prefill_moe/iron/dequant_mm_tile.py:398,412. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "address": 15680,
+      "by_variant": {
+        "attn": [
+          15680
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App attn (Inkling2/prefill_attention). FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    },
+    "L_end_attn_core": {
+      "address": 30208,
+      "by_variant": {
+        "attn": [
+          30208
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App attn. FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 42112,
+      "by_variant": {
+        "attn": [
+          42112
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App attn. FLM_DLL/detail/inkling2_npu/inkling2_npu_attn.hpp:50-52 (L_BEGIN_ADDR 15680, L_END_ADDR 30208, WINDOW_ADDR 42112), written at :94-96. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_6_gate_delta_net_prefill": {
+    "rtp_config": {
+      "address": 48128,
+      "why": "FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169 CT_rtp_address = 48128, words +0/+4 written at :222-223. Pinned at GateDeltaNet_prefill_CT.py:67. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_8_gate_delta_net_prefill": {
+    "rtp_config": {
+      "address": 48128,
+      "why": "FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169 CT_rtp_address = 48128, words +0/+4 written at :222-223. Pinned at GateDeltaNet_prefill_CT.py:68. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_8_gated_attention_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/prefill/npu/prefill_attn_sequence.hpp:102-105 struct prefill_attn_rtp_addresses (l_begin 61568, l_chunks 11904, window_size 61600), written at prefill_attn_sequence.cpp:81-83. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/prefill/npu/prefill_attn_sequence.hpp:102-105 struct prefill_attn_rtp_addresses (l_begin 61568, l_chunks 11904, window_size 61600), written at prefill_attn_sequence.cpp:81-83. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/prefill/npu/prefill_attn_sequence.hpp:102-105 struct prefill_attn_rtp_addresses (l_begin 61568, l_chunks 11904, window_size 61600), written at prefill_attn_sequence.cpp:81-83. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_8_dequant_mm": {
+    "K_div_k": {
+      "addresses": [
+        54784,
+        61696
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/speculate/npu/proj_sequence.hpp:106-109 struct dequant_mm_rtp_addresses (k_div_k_even 54784, act_even 54848 on core rows 2,4; k_div_k_odd 61696, act_odd 61760 on rows 3,5), written at proj_sequence.cpp:72-73 and :78-79. Both parities in one build. The map's CANDIDATE 4096 is wrong. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        54848,
+        61760
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/qwen3_8mtp_npu/speculate/npu/proj_sequence.hpp:106-109 struct dequant_mm_rtp_addresses (k_div_k_even 54784, act_even 54848 on core rows 2,4; k_div_k_odd 61696, act_odd 61760 on rows 3,5), written at proj_sequence.cpp:72-73 and :78-79. Both parities in one build. The map's CANDIDATE 4096 is wrong. Read 2026-12-18."
+    }
+  },
+  "Qwen4/decode_layer": {
+    "hub_args": {
+      "address": 33280,
+      "why": "iron/decode_aie.py:103 HUB_ARGS = 0x8200, pinned with address=HUB_ARGS. Engine: FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_decode.cpp:61 constexpr uint32_t HUB_ARGS = 0x8200, written by rtp_write(HUB, HUB_ARGS + 4*k)."
+    },
+    "hub_out": {
+      "address": 32768,
+      "why": "iron/decode_aie.py:103 HUB_OUT = 0x8000, pinned with address=HUB_OUT. Same fixed host-visible block as hub_args."
+    },
+    "hub_in": {
+      "address": 33024,
+      "why": "iron/decode_aie.py:103 HUB_IN = 0x8100, pinned with address=HUB_IN. Same fixed block as hub_args."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "why": "iron/decode_aie.py:103 HUB_TR = 0x8300, pinned with address=HUB_TR. Same fixed block as hub_args."
+    }
+  },
+  "Qwen4/verify_layer": {
+    "hub_args": {
+      "address": 61952,
+      "why": "iron/verify_aie.py:76 HUB_ARGS = 0xf200, pinned with address=HUB_ARGS. Engine: FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_verify.cpp:53 constexpr uint32_t HUB_ARGS = 0xf200, written by rtp_write(HUB, HUB_ARGS + 4*k)."
+    },
+    "hub_out": {
+      "address": 61440,
+      "why": "iron/verify_aie.py:76 HUB_OUT = 0xf000, pinned with address=HUB_OUT. Same fixed host-visible block as hub_args."
+    },
+    "hub_in": {
+      "address": 61696,
+      "why": "iron/verify_aie.py:76 HUB_IN = 0xf100, pinned with address=HUB_IN. Same fixed block as hub_args."
+    },
+    "hub_tr": {
+      "address": 62208,
+      "why": "iron/verify_aie.py:76 HUB_TR = 0xf300, pinned with address=HUB_TR. Same fixed block as hub_args."
+    }
+  },
+  "xclbins-Qwen4_prefill_overlay": {
+    "rtp": {
+      "address": 64768,
+      "why": "FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_overlay.hpp:34 constexpr uint32_t RTP_ADDR = 64768 (every core's RTP block), written by write_reg(..., RTP_ADDR + 4*idx) at :126-129 and :140, and qwen4_moe_prefill.cpp:926. = layout.STACK 4096 + CT_ARENA_BYTES 60672. Pinned in iron/overlay_aie.py with address=RTP_ADDR; the unit's Makefile also asserts it on every build."
+    }
+  },
+  "xclbins-Qwen4_vision_switches": {
+    "L_begin_attn_core": {
+      "address": 64192,
+      "why": "FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_vision_attn2.hpp:26 kv_blocks_address = 64192, written per core by seq->rtp_write at :61-63. That engine loads vision_attn2.xclbin, which Qwen4/vision_switches/build.sh builds from Qwen4/vision_attention (the kernel reads it as kv_blocks_buffer, kernel/attn.cc). Pinned in Qwen4/vision_attention/iron/attn_aie.py; build.sh fails the build if any of the 32 is elsewhere."
+    },
+    "L_chunks_attn_core": {
+      "address": 64224,
+      "why": "FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_vision_attn2.hpp:27 rounds_address = 64224, written per core by seq->rtp_write at :61-63. That engine loads vision_attn2.xclbin, which Qwen4/vision_switches/build.sh builds from Qwen4/vision_attention (the kernel reads it as L_chunks_buffer, kernel/attn.cc). Pinned in Qwen4/vision_attention/iron/attn_aie.py; build.sh fails the build if any of the 32 is elsewhere."
+    },
+    "window_size_attn_core": {
+      "address": 64256,
+      "why": "FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_vision_attn2.hpp:28 l_valid_address = 64256, written per core by seq->rtp_write at :61-63. That engine loads vision_attn2.xclbin, which Qwen4/vision_switches/build.sh builds from Qwen4/vision_attention (the kernel reads it as L_valid_buffer, kernel/attn.cc). Pinned in Qwen4/vision_attention/iron/attn_aie.py; build.sh fails the build if any of the 32 is elsewhere."
+    }
+  },
+  "xclbins-SMOLVLA_text": {
+    "rtp": {
+      "addresses": [
+        13568,
+        57472,
+        49408
+      ],
+      "mode": "all",
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/language/seq_gen.hpp:58-59 gen_text_attn_seq rtp_address_1 = 13568 (attention cores cols 0,1,7 rows 2-5) and rtp_address_0 = 57472 (col 6 rows 2-4), written at :71-76; :237 gen_text_mm_seq rtp_address = 49408 (mm cores cols 2-5 rows 2-5), written at :251. text.xclbin is registered at SmolVLA_language_exec.hpp:450."
+    }
+  },
+  "xclbins-SMOLVLA_expert": {
+    "rtp": {
+      "addresses": [
+        12544,
+        57472,
+        23040
+      ],
+      "mode": "all",
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/expert/seq_gen.hpp:87-88 (and :289-290) gen_expert_attn_seq rtp_address_1 = 12544 (attention cores cols 0,1,7) and rtp_address_0 = 57472 (col 6 rows 2-4); :416 gen_expert_mm_seq rtp_address = bf16_w ? 51200 : 23040, and expert.xclbin is the int8/bfp16 (not bf16) design, so 23040 on mm cores cols 2-5."
+    }
+  },
+  "xclbins-SMOLVLA_expert_bf16": {
+    "rtp": {
+      "addresses": [
+        12544,
+        57472,
+        51200
+      ],
+      "mode": "all",
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/expert/seq_gen.hpp:87-88 gen_expert_attn_seq 12544 (cols 0,1,7) and 57472 (col 6 rows 2-4); :416 gen_expert_mm_seq rtp_address = bf16_w ? 51200 : 23040, and expert_bf16.xclbin is the bf16-weight design, so 51200 on mm cores cols 2-5."
+    }
+  },
+  "xclbins-SMOLVLA_vision": {
+    "L_attn_core": {
+      "addresses": [
+        10496
+      ],
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:60 gen_vision_attn_seq l_begin_mha_address = 10496, written at :69-72 to cols 0,1,6,7 rows 2-5 (the SMOLVLA_VISION_L32=0 path on vision.xclbin)."
+    },
+    "rtp": {
+      "addresses": [
+        56832
+      ],
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:194 gen_vision_mm_seq rtp_address = 56832 (+4, +8), written to mm cores cols 2-5 rows 2-5 at :205-224."
+    }
+  },
+  "xclbins-SMOLVLA_vision_mm8": {
+    "rtp": {
+      "addresses": [
+        44480
+      ],
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:389 gen_vision_mm8_seq rtp_address = 44480 (+4, +8), written to all 32 cores at :401-403."
+    }
+  },
+  "xclbins-SMOLVLA_vision_switches": {
+    "L_attn_core": {
+      "addresses": [
+        10496
+      ],
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:446 gen_vision_attn32_seq l_begin_mha_address = 10496, written to all 32 cores at :450-452; the attn32 app of vision.switches (SMOLVLA/vision_attn32)."
+    },
+    "rtp": {
+      "addresses": [
+        44480
+      ],
+      "why": "FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:389 gen_vision_mm8_seq rtp_address = 44480, written to all 32 cores at :401-403; the mm8 app of vision.switches (SMOLVLA/vision_mm8)."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_attention_DH_512_prefill": {
+    "L_begin_attn_core": {
+      "address": 59520,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:84-89 global_attn_prefill_rtp (read off attention_DH_512_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:950-952. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 11520,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:84-89 global_attn_prefill_rtp (read off attention_DH_512_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:950-952. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 59552,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:84-89 global_attn_prefill_rtp (read off attention_DH_512_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:950-952. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_attention_DH_256_prefill": {
+    "L_begin_attn_core": {
+      "address": 61568,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:90-95 swa_attn_prefill_rtp (read off attention_DH_256_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1242-1244. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 11904,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:90-95 swa_attn_prefill_rtp (read off attention_DH_256_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1242-1244. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 61600,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:90-95 swa_attn_prefill_rtp (read off attention_DH_256_prefill), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1242-1244. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_attention_global_image": {
+    "KV_CHUNKS_attn_core": {
+      "address": 59520,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:113-118 global_image_attn_prefill_rtp (read off attention_global_image), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1106-1108. Read 2026-12-18."
+    },
+    "Q_CHUNKS_attn_core": {
+      "address": 11520,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:113-118 global_image_attn_prefill_rtp (read off attention_global_image), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1106-1108. Read 2026-12-18."
+    },
+    "L_attn_core": {
+      "address": 59552,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:113-118 global_image_attn_prefill_rtp (read off attention_global_image), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1106-1108. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_audio_image_mm": {
+    "rtp": {
+      "address": 57600,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:352 mm_projector_rtp.rtp_base_address = 57600, words +0..+12 written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:1497-1500. audio_image_mm.xclbin is registered at gemma4_12b_mm_projector.cpp:104. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_dequant_mm": {
+    "K_div_k": {
+      "addresses": [
+        54528,
+        61696
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:726-729 even_row_k_addr 54528 / even_row_act_addr 54592 / odd_row_k_addr 61696 / odd_row_act_addr 61760 (gen_dequant_mm_512), written at :783-784 (even core rows) and :790-791 (odd). Both parities in one build. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        54592,
+        61760
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:726-729 even_row_k_addr 54528 / even_row_act_addr 54592 / odd_row_k_addr 61696 / odd_row_act_addr 61760 (gen_dequant_mm_512), written at :783-784 (even core rows) and :790-791 (odd). Both parities in one build. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_12B_QAT_lm_head_npu_bin": {
+    "rtp": {
+      "address": 49280,
+      "why": "FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:130 rtp_addresses.lm_head_final_tune_address = 49280 (read off the 12B lm_head build), written at FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.cpp:240. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_26B_A4B_lm_head_npu_bin": {
+    "rtp": {
+      "address": 49280,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:29 lm_head_softcap_address = 49280, every core rows 2-5, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:344. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_26B_A4B_moe_decoding": {
+    "RTP_L_attn_qk_core": {
+      "address": 57344,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:20 L_attn_qk_address, cores (2,2) (4,2), written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:44. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 14976,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:21 L_attn_kv_address, cores (3,2) (5,2), written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:45. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_L_swa_attn_qk_core": {
+      "address": 9216,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:22 L_swa_attn_qk_address, cores (2,4) (4,4), written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:44. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_L_swa_attn_kv_core": {
+      "address": 40960,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:23 L_swa_attn_kv_address, cores (3,4) (5,4), written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:45. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_PROJ_IS_SWA_BUFFER": {
+      "address": 25856,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:24 proj_swa_address, every proj core, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:36. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_RMS_IS_SWA_BUFFER": {
+      "address": 38912,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:25 rms_swa_address, rms core (2,3), words +0/+4, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:14 and :47. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_router_expert_scale": {
+      "address": 54784,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:26 router_scale_address, router core, 128 fp32, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:20. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    },
+    "RTP_router_layer": {
+      "address": 55296,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:27 router_layer_address, router core, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:18. Matches the rtp_addresses.lock.txt stanza. Read 2026-12-18."
+    }
+  },
+  "xclbins-Flint_dense_decoding": {
+    "RTP_L_attn_qk_core": {
+      "address": 5120,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:92 l_attn_qk_address, written at flint_npu_sequence.cpp:20. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 34816,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:93 l_attn_kv_address, written at flint_npu_sequence.cpp:21. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_PROJ_IS_ATTN_BUFFER": {
+      "address": 33280,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:94 dense_proj_is_attn_address, written at flint_npu_sequence.cpp:62. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_RMS_IS_ATTN_BUFFER": {
+      "address": 53248,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:95 dense_rms_is_attn_address, written at flint_npu_sequence.cpp:66. Matches the lock stanza. Read 2026-12-18."
+    }
+  },
+  "xclbins-Flint_moe_decoding": {
+    "RTP_L_attn_qk_core": {
+      "address": 5120,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:92 l_attn_qk_address, written at flint_npu_sequence.cpp:20. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 34816,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:93 l_attn_kv_address, written at flint_npu_sequence.cpp:21. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_router_expert_bias": {
+      "address": 53248,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:96 router_bias_address, written at flint_npu_sequence.cpp:201. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_router_layer": {
+      "address": 54272,
+      "why": "FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:97 router_layer_address, written at flint_npu_sequence.cpp:196. Matches the lock stanza. Read 2026-12-18."
+    }
+  },
+  "xclbins-Flint_prefill_overlay": {
+    "rtp": {
+      "address": 64768,
+      "why": "FLM_DLL/detail/flint_npu/flint_prefill_overlay.cpp:40 RTP_ADDR = 64768 (every core's RTP block), written word by word through write_reg (:64). Pinned in the unit's iron/overlay_aie.py (rtp_<r>_<c>, address=RTP_ADDR). Read 2026-12-18."
+    }
+  },
+  "xclbins-Hy_mem_30BA3B_prefill_overlay": {
+    "rtp": {
+      "address": 61696,
+      "why": "FLM_DLL/detail/hy_mem_npu/hy_mem_prefill_overlay.cpp:27 RTP_ADDR = 61696 (every core's RTP block), written word by word through write_reg (:37, called at :121-122). Pinned in the unit's iron/overlay_aie.py (rtp_<r>_<c>, address=RTP_ADDR). Read 2026-12-18."
+    }
+  },
+  "xclbins-Bonsai_decoding": {
+    "RTP_L_attn_qk_core": {
+      "address": 5632,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_npu_sequence.hpp:44 l_qk_address (+4 holds the bfp16 chunks), written at bonsai_npu_sequence.cpp:158-159. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 39424,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_npu_sequence.hpp:45 l_kv_address (+4 holds the bfp16 chunks), written at bonsai_npu_sequence.cpp:160-161. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_PROJ_IS_ATTN_BUFFER": {
+      "address": 33280,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_npu_sequence.hpp:43 proj_addr, written at bonsai_npu_sequence.cpp:164. Matches the lock stanza. Read 2026-12-18."
+    },
+    "RTP_RMS_IS_ATTN_BUFFER": {
+      "address": 12352,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_npu_sequence.hpp:42 rms_addr, written at bonsai_npu_sequence.cpp:167. Matches the lock stanza. Read 2026-12-18."
+    }
+  },
+  "xclbins-Bonsai_prefill_attn": {
+    "L_begin_attn_core": {
+      "address": 8960,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:262-264 (l_begin 8960, l_end 43392, window 54912), written at :292-294. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 43392,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:262-264 (l_begin 8960, l_end 43392, window 54912), written at :292-294. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 54912,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:262-264 (l_begin 8960, l_end 43392, window 54912), written at :292-294. Read 2026-12-18."
+    }
+  },
+  "xclbins-Bonsai_prefill_mm": {
+    "K_div_k": {
+      "addresses": [
+        49408,
+        57344
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:19-22 (K_div_k even 49408 / odd 57344, rtp_act even 49472 / odd 57408), row parity picked at :184-186, written at :189-190. Both parities in one build. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        49472,
+        57408
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:19-22 (K_div_k even 49408 / odd 57344, rtp_act even 49472 / odd 57408), row parity picked at :184-186, written at :189-190. Both parities in one build. Read 2026-12-18."
+    }
+  },
+  "xclbins-minicpm_ocr_gated_attention_prefill": {
+    "L_begin_attn_core": {
+      "address": 64256,
+      "why": "FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.hpp:96-98 (mha_bfp16_l_begin 64256, l_end 64288, window_size 64320, attn_bfp16.xclbin), written at FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.cpp:304-306. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "address": 64288,
+      "why": "FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.hpp:96-98 (mha_bfp16_l_begin 64256, l_end 64288, window_size 64320, attn_bfp16.xclbin), written at FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.cpp:304-306. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 64320,
+      "why": "FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.hpp:96-98 (mha_bfp16_l_begin 64256, l_end 64288, window_size 64320, attn_bfp16.xclbin), written at FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.cpp:304-306. Read 2026-12-18."
+    }
+  },
+  "xclbins-minicpm_ocr_gate_delta_net_prefill": {
+    "rtp_config": {
+      "address": 48128,
+      "why": "FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169 CT_rtp_address = 48128, words +0/+4 written at :222-223; called from FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_prefill.hpp:334. Read 2026-12-18."
+    }
+  },
+  "xclbins-minicpm_ocr_dequant_mm_prefill": {
+    "K_div_k": {
+      "addresses": [
+        55552,
+        64512
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.hpp:100-103 mm_bfp16_ct_even 55552 / act_even 55616 / ct_odd 64512 / act_odd 64576, written at FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.cpp:413-414 (even core rows) and :420-421 (odd). Both parities in one build. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        55616,
+        64576
+      ],
+      "mode": "all",
+      "why": "FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.hpp:100-103 mm_bfp16_ct_even 55552 / act_even 55616 / ct_odd 64512 / act_odd 64576, written at FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu_sequence.cpp:413-414 (even core rows) and :420-421 (odd). Both parities in one build. Read 2026-12-18."
+    }
+  },
+  "xclbins-MiniCPM5_prefill_overlay": {
+    "rtp": {
+      "address": 64768,
+      "why": "FLM_DLL/detail/minicpm5_moe_npu/minicpm5_moe_prefill_overlay.cpp:39 RTP_ADDR = 64768 (every core's RTP block), written word by word through write_reg (:61-62, called at :146-148). Pinned in iron/overlay_aie.py:80 (rtp_<r>_<c>, address=RTP_ADDR). Read 2026-12-18."
     }
   }
 }
