@@ -11,8 +11,9 @@ The "Dev-kit xclbins" CI run in `all` mode,
 tried all 293 builds and passed.
 
 - **281 builds are ported** (`upstream_ported.json`). They build on upstream
-  mlir-aie with Peano main, and their RTPs were checked against the engines
-  with `tools/rtp/verify_rtp.py`: in that run, 0 moved and 0 unchecked.
+  mlir-aie with Peano main, and all pass `tools/rtp/verify_rtp.py`: in that
+  run, 0 RTPs moved and 0 builds were left unchecked. The next section says
+  how many of them were compared with an engine.
 - **12 builds are not ported.** They are listed below.
 
 An **RTP** (run-time parameter) is a small buffer the host writes at a fixed
@@ -24,6 +25,124 @@ step.
 To see only what is left, run "Dev-kit xclbins" by hand with mode
 `unported`. It skips the 281 ported builds and builds these 12, as report
 only. Its report job sorts them into groups.
+
+## How well each ported build is checked
+
+All 281 ported builds are in `upstream_ported.json`. `verify_rtp.py` gave
+each one of three verdicts in the final run:
+
+| Verdict | Builds | What it means |
+|---|---:|---|
+| VERIFIED | 195 | RTP addresses compared with the engine that uses the build: all match |
+| NO-ENGINE | 54 | Has RTPs, but no engine in the RTP map loads it, so nothing was compared |
+| NO-RTPS-EXPECTED | 32 | Has no RTP buffer, and a written reason says so: nothing to check |
+
+NO-ENGINE and NO-RTPS-EXPECTED builds are ported like the rest. Many
+NO-ENGINE builds are leaf designs of a `.switches` file or an overlay whose
+parent build is VERIFIED. One known gap: the RTP map does not read
+`FLM_Pybind/`, so a SmolVLA piece loaded only from there says NO-ENGINE even
+if that engine uses it. If a model starts loading one of these builds,
+record its RTPs in the map or in `tools/rtp/pins.override.json` first.
+
+None of the builds ported in this round has run on an NPU yet. CI proves
+they build and keep their RTPs, not that they compute the right answer.
+Section 5 lists the changes to test first.
+
+<details><summary>The 54 NO-ENGINE builds</summary>
+
+- `Dequant_Q8_0_w128x512_chunk_reorder`
+- `Dequant_mix_MM`
+- `Dequant_mix_MM_512`
+- `Dequant_mix_chunk_reorder`
+- `GPTOSS_gpt_prefill_attn_v1_884_npu_bin`
+- `GPTOSS_gpt_prefill_attntion_npu_bin`
+- `Gemma3_prefill_attention_DH256_GEMMA3_4B`
+- `Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP`
+- `Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP_RNE`
+- `Gemma3_small_gemma_text_prefill_attention`
+- `Gemma4_12B_QAT_causal_attention_decoding`
+- `Gemma4_12B_QAT_sliding_attention_decoding`
+- `Gemma4_attention_decoding`
+- `Hy_MT2_1.8B_attention_prefill`
+- `LiquidAI_lfm_attn_npu_bin`
+- `MiniCPM_V_BF16_vision_mm_c`
+- `MiniCPM_V_Q80_bfp16_mm`
+- `MiniCPM_V_Q80_gated_attention_prefill_chunked`
+- `MiniCPM_V_Q80_vision_attn_kv`
+- `MiniCPM_V_Q80_vision_mm_p`
+- `MiniCPM_V_Q80_vision_mm_p2`
+- `Nanbeige_prefill_attention`
+- `Non_linear`
+- `Qwen3_6_MM_256_512`
+- `Qwen3_6_MM_512_1024`
+- `Qwen3_6_attention_decoding`
+- `Qwen4_vision_attention`
+- `SMOLVLA_expert_attn`
+- `SMOLVLA_expert_mm`
+- `SMOLVLA_text_884`
+- `SMOLVLA_text_attn`
+- `SMOLVLA_text_mm`
+- `SMOLVLA_vision_attn`
+- `SMOLVLA_vision_attn32`
+- `SMOLVLA_vision_mm_884`
+- `SMOLVLA_vision_mm_888`
+- `Whisper_encoder_attention_884`
+- `cohere_asr_attention`
+- `cohere_asr_bnorm`
+- `cohere_asr_dec_rows`
+- `cohere_asr_gemm_bf16`
+- `cohere_asr_melfe`
+- `cohere_asr_rowops`
+- `cohere_asr_subsample`
+- `conv1d`
+- `dequant_mm_Q4_1_256x512x512`
+- `dequant_mm_Q4_1_512x512x512`
+- `dequant_mm_Q4_1_6col`
+- `generic_decoding_layer_HUNYUAN_DENSE_1_8B`
+- `generic_decoding_layer_QWEN3_ASR_1_7B`
+- `minicpm_ocr_conv1d_prefill`
+- `minicpm_ocr_dequant_mm`
+- `minicpm_ocr_vision_attn`
+- `minicpm_ocr_vision_mm`
+
+</details>
+
+<details><summary>The 32 NO-RTPS-EXPECTED builds</summary>
+
+- `Dequant_Q4_0_w128x512`
+- `Dequant_Q4_1_w128x512`
+- `Dequant_Q4_1_w128x512_chunk_reorder`
+- `Flint_lm_head_npu_bin`
+- `GPTOSS_gpt_dequant_q4_1_npu_bin`
+- `GPTOSS_gpt_lm_head_npu_bin`
+- `Gemma3_small_gemma_text_dequant_npu_bin`
+- `Gemma3_small_gemma_text_lm_head_npu_bin`
+- `Gemma4_12B_QAT_dequant`
+- `Hy_mem_30BA3B_lm_head_npu_bin`
+- `Inkling2_lm_head`
+- `Inkling2_lm_head8`
+- `LiquidAI_lfm3_lm_head_8_LFM3_1_7B`
+- `LiquidAI_lfm_lm_head_npu_bin`
+- `MiniCPM5_lm_head_npu_bin`
+- `Qwen3_5_lm_head8`
+- `Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B`
+- `Qwen3_5_lm_head_npu_bin_QWEN3_5_2B`
+- `Qwen3_5_lm_head_npu_bin_QWEN3_5_4B`
+- `Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K`
+- `Qwen3_5_lm_head_npu_bin_QWEN3_5_9B`
+- `Qwen3_8_dequant_q4k`
+- `Qwen3_8_gate_delta_net_verify`
+- `Qwen3_8_lm_head_8`
+- `Qwen3_8_lm_head_npu_bin`
+- `VisionAttention_hostWindowAttention_while_array_QWEN2_5-VISION-WINDOW`
+- `VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW`
+- `Whisper_encoder_dequant`
+- `Whisper_whisper_lm_head_npu_bin`
+- `Whisper_whisper_medium_lm_head_npu_bin`
+- `cohere_asr_align`
+- `parakeet_tdt_dec_loop_g1`
+
+</details>
 
 ## 1. Stack overflow: 7 builds
 
