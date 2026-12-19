@@ -1413,8 +1413,13 @@ class Resolve(unittest.TestCase):
         # Passed only to a base whose resolve.py knows the option.
         self.assertIn("grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py", bench)
         self.assertIn("PR_MODELS: ${{ inputs.pr-models }}", bench)
+        # A Test models line's picks instead (changes test-models-bench), and
+        # no bench without one (test_models_line.py).
         self.assertIn("pr-models: ${{ github.event_name == 'pull_request' "
-                      "&& needs.changes.outputs.devkit-bench-models || '' }}", build)
+                      "&& (needs.changes.outputs.test-models-bench || needs.changes.outputs.devkit-bench-models) "
+                      "|| '' }}", build)
+        self.assertIn("&& (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-bench "
+                      "!= '')\n", build)
         self.assertIn("devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}", build)
         # A new catalog tag alone stages nothing and still benches (once re-enabled:
         # the benches are off in Build and Test for now, `&& false`).
