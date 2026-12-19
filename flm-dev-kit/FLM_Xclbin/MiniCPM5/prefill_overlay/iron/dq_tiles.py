@@ -33,9 +33,9 @@ def bd(arena, off_bytes, length, dims=None, bd_id=None):
     """aie.dma_bd on a bf16 arena at a byte offset"""
     kw = {} if bd_id is None else dict(bd_id=bd_id)
     if dims is None:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length, **kw)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length, **kw)
     else:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length, dimensions=dims, **kw)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length, sizes=[dim[0] for dim in dims], strides=[dim[1] for dim in dims], **kw)
 
 
 def dq_core_pair(arena_e, arena_o, tile_e, tile_o):

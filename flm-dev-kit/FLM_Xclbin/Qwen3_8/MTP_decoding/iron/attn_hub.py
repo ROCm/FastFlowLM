@@ -97,7 +97,7 @@ class attn_hub_memtile(AIE_MT_IP):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             # ---- S2MM ch0: the whole padded q row from the RoPE tile ---------
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
 
             with block[1]:
                 lock_acquire(self.q_prod_lock, 1)
@@ -117,11 +117,11 @@ class attn_hub_memtile(AIE_MT_IP):
                 body  = block[3 + 2 * cu]
                 nxt   = block[2 + 2 * (cu + 1)]
                 with start:
-                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = cu,
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = cu,
                                   dest = body, chain = nxt)
                 with body:
                     lock_acquire(self.q_cons_locks[cu], 1)
-                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, len = self.q_slice)
+                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, transfer_len = self.q_slice)
                     lock_release(self.q_prod_lock if last else self.q_cons_locks[cu + 1], 1)
                     aie.next_bd(body)
 
@@ -133,28 +133,28 @@ class attn_hub_memtile(AIE_MT_IP):
             # onto a single channel would be a masterset error with no ordering
             # guarantee either way.
             with block[o_base]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2,
                               dest = block[o_base + 1], chain = block[o_base + 2])
 
             with block[o_base + 1]:
                 lock_acquire(self.o_prod_lock_0, 1)
-                aie.dma_bd(self.o_buffer, offset = 0, len = self.o_half)
+                aie.dma_bd(self.o_buffer, offset = 0, transfer_len = self.o_half)
                 lock_release(self.o_prod_lock_1, 1)
                 aie.next_bd(block[o_base + 1])
 
             with block[o_base + 2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3,
                               dest = block[o_base + 3], chain = block[o_base + 4])
 
             with block[o_base + 3]:
                 lock_acquire(self.o_prod_lock_1, 1)
-                aie.dma_bd(self.o_buffer, offset = self.o_half, len = self.o_half)
+                aie.dma_bd(self.o_buffer, offset = self.o_half, transfer_len = self.o_half)
                 lock_release(self.o_cons_lock, 1)
                 aie.next_bd(block[o_base + 3])
 
             # ---- MM2S ch4: the assembled DQ-wide row, to the shim ------------
             with block[o_base + 4]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 4,
                               dest = block[o_base + 5], chain = block[o_base + 6])
 
             with block[o_base + 5]:

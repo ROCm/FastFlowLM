@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -85,25 +85,32 @@ def flow_arch():
             mctx.parameter('m_slice', m_slice)
             mctx.parameter('k_slice', k_slice)
             mctx.parameter('n_slice', n_slice)
-            mctx.func("attn0", [o_ty, o_ty, q_ty_0, in_ty, in_ty, s_ty, attn_y_ty, L_ty])
-            mctx.func("attn1", [o_ty, o_ty, q_ty_1, in_ty, in_ty, s_ty, attn_y_ty, L_ty, T.i32()])
-            mctx.func("mm", [mctx.x_ty, mctx.x_ty, mctx.w_ty, mctx.w_ty, mctx.mm_y_ty, mctx.mm_y_ty, mctx.y_acc_ty, mctx.K_div_k_ty])
+            mctx.func("attn0", [o_ty, o_ty, q_ty_0, in_ty, in_ty, s_ty, attn_y_ty, L_ty], link_with = "attn0.o")
+            mctx.func("attn1", [o_ty, o_ty, q_ty_1, in_ty, in_ty, s_ty, attn_y_ty, L_ty, T.i32()], link_with = "attn1.o")
+            mctx.func("mm", [mctx.x_ty, mctx.x_ty, mctx.w_ty, mctx.w_ty, mctx.mm_y_ty, mctx.mm_y_ty, mctx.y_acc_ty, mctx.K_div_k_ty], link_with = "mm.o")
 
             attn_core_0 = [CT[i][6] for i in range(3)]
             attn_core_1 = [[CT[i][0], CT[i][1], CT[i][7]] for i in range(total_rows)]
             mm_core = [[CT[i][j + 2] for j in range(4)] for i in range(total_rows)]
 
+            # The engine writes these RTPs at fixed addresses (FLM_Pybind/SmolVLA/src/SmolVLA/expert/seq_gen.hpp:87-88 and :416, bf16 weights).
+            # The old mlir-aie allocator happened to put them there. Upstream's
+            # allocator does not, so they are pinned.
+            RTP_ATTN_ADDRESS = 12544       # attention cores of columns 0, 1, 7
+            RTP_ATTN_COL6_ADDRESS = 57472  # attention cores of column 6
+            RTP_MM_ADDRESS = 51200
+
             rtp_buffers = []
             for i in range(total_rows):
                 for j in range(3):
-                    rtp_buffers.append(mctx.buffer(f"rtp_{attn_core_1[i][j].row}_{attn_core_1[i][j].col}", attn_core_1[i][j], L_ty, use_write_rtp = True))
+                    rtp_buffers.append(mctx.buffer(f"rtp_{attn_core_1[i][j].row}_{attn_core_1[i][j].col}", attn_core_1[i][j], L_ty, use_write_rtp = True, address = RTP_ATTN_ADDRESS))
 
             for i in range(3):
-                    rtp_buffers.append(mctx.buffer(f"rtp_{attn_core_0[i].row}_{attn_core_0[i].col}", attn_core_0[i], L_ty, use_write_rtp = True))
+                    rtp_buffers.append(mctx.buffer(f"rtp_{attn_core_0[i].row}_{attn_core_0[i].col}", attn_core_0[i], L_ty, use_write_rtp = True, address = RTP_ATTN_COL6_ADDRESS))
 
             for i in range(total_rows):
                 for j in range(4):
-                    rtp_buffers.append(mctx.buffer(f"rtp_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    rtp_buffers.append(mctx.buffer(f"rtp_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = RTP_MM_ADDRESS))
 
 
             for j in range(3):

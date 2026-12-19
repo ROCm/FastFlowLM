@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
@@ -61,14 +61,15 @@ def conv_cu(tile: tile_with_location, mctx: mlir_context):
     o_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     o_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
 
-    @aie.core(ct, link_with = "conv.o", stack_size = 1024*8)
+    # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+    @aie.core(ct, stack_size = 1024*8)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             conv(o_buffer_0, o_buffer_1, x_buffer_0, x_buffer_1, x_buffer, w_buffer, L_buffer)
 
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -83,7 +84,7 @@ def conv_cu(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[3]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(o_cons_lock, 1)
@@ -149,14 +150,14 @@ def conv_memtile(tile: tile_with_location, mctx: mlir_context):
             first = counter[0] + 1
             end = first + len(bds)
             if counter[0] == 0:
-                aie.dma_start(channel_dir = direction, channel_index = ch, dest = block[first], chain = block[end])
+                aie.dma_start(channel_dir = direction, channel = ch, dest = block[first], chain = block[end])
             else:
                 with block[counter[0]]:
-                    aie.dma_start(channel_dir = direction, channel_index = ch, dest = block[first], chain = block[end])
+                    aie.dma_start(channel_dir = direction, channel = ch, dest = block[first], chain = block[end])
             for k, (acq, buf, off, ln, rel) in enumerate(bds):
                 with block[first + k]:
                     lock_acquire(acq[0], acq[1])
-                    aie.dma_bd(buf, offset = off, len = ln)
+                    aie.dma_bd(buf, offset = off, transfer_len = ln)
                     lock_release(rel[0], rel[1])
                     aie.next_bd(block[first + (k + 1) % len(bds)])
             counter[0] = end

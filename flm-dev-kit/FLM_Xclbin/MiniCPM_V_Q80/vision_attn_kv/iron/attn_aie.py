@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -62,7 +62,7 @@ def flow_arch(variant=""):
             mctx.parameter('d', d)
             # OVL, OVL48: the vision overlay's variants, whose buffers must start after the overlay's 3 KB stack
             mctx.parameter('stack_size', 1024 * 3 if variant in ('OVL', 'OVL48') else 1024 * 8)
-            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, y_ty, L_ty, T.i32(), T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, y_ty, L_ty, T.i32(), T.i32()], link_with = "attn.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_mt * 2 * d, T.bf16()), sym_visibility = "public")
@@ -73,7 +73,18 @@ def flow_arch(variant=""):
             L_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    # The engine hard-codes this RTP address: 57344 (L_pad)
+                    # and 57348 (L_valid). See FLM_DLL/detail/minicpm_v_4_7_npu/
+                    # image/npu/vision_attn_sequence.hpp:97 (its doc comment at
+                    # :98 names this unit by path) and .cpp:63-64, which write
+                    # rtp.l and rtp.l + 4 to all 32 cores. minicpm_v_4_7_npu.cpp
+                    # :270 builds attn_rtp{} with the default l and only sets
+                    # kv_once = true for this slot (:274), so l stays 57344.
+                    # kernel_assignment.json ties this artifact to
+                    # minicpm-v-4.7:1b only, i.e. to that one engine.
+                    # The old build kept it in place with
+                    # --alloc-scheme=basic-sequential, which upstream removed.
+                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = 57344))
 
             for j in range(total_cols):
                 for i in range(total_rows):

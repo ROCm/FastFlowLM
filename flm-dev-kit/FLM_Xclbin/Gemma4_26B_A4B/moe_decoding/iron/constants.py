@@ -52,3 +52,18 @@ class QuantType(IntEnum):
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.GEMMA4_26B_A4B: "GEMMA4_26B_A4B"
 }
+
+# RTP addresses the engine writes while layer.xclbin runs:
+# FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:19-26.
+# The old build left them there by luck of the allocator. Upstream mlir-aie's
+# allocator places them elsewhere, so the IRON pins them.
+RTP_ADDRESS = {
+    "l_qk": 57344,
+    "l_kv": 14976,
+    "swa_l_qk": 9216,
+    "swa_l_kv": 40960,
+    "proj_swa": 25856,
+    "rms_swa": 38912,
+    "router_scale": 54784,
+    "router_layer": 55296,
+}

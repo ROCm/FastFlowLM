@@ -8,11 +8,11 @@
 # switches; RTP lines dec.rtp and dec.rtp_dec_rows), or dec_rows alone (`dec dec_rows dec_rows_aie.py`: the step
 # switches between gemm and dec). Swap a decoder app by editing its line (its name is what cold_<name> and the RTP file
 # call it; the engine looks the decoder's apps up by these names).
-gemm gemm_bf16 gemm_bf16_aie.py --alloc-scheme=basic-sequential
+gemm gemm_bf16 gemm_bf16_aie.py
 rowops rowops rowops_aie.py
 attn attention attn_aie.py
 sub subsample subsample_aie.py
 bnorm bnorm bnorm_aie.py
 align align align_aie.py
 melfe melfe melfe_aie.py
-dec dec_one dec_one_aie.py --alloc-scheme=basic-sequential objs=gemm_bf16,dec_rows bds=0-3
+dec dec_one dec_one_aie.py objs=gemm_bf16,dec_rows bds=0-3

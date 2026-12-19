@@ -46,7 +46,7 @@ def flow_arch():
             rtp_ty = mctx.data_ty('rtp_ty', (16,), np.dtype[np.int32])
 
             mctx.parameter('d', d)
-            mctx.func("dec_rows", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()])
+            mctx.func("dec_rows", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()], link_with = "dec_rows.o")
 
             for j in range(total_cols):
                 memref.global_(f"x_{j}", T.memref(1 * d * 8, T.bf16()), sym_visibility = "public")

@@ -53,7 +53,7 @@ class router_w_memtile(AIE_MT_IP):
         def memtile_dma_body(block):
             # in: half 0 then half 1, each waits until its previous contents went out
             with block[0]:
-                aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=0, dest=block[1], chain=block[3])
+                aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(prod0, value=1)
                 aie.dma_bd(buf0)
@@ -67,14 +67,14 @@ class router_w_memtile(AIE_MT_IP):
 
             # out: half 0 -> router CT, half 1 -> router helper
             with block[3]:
-                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[4], chain=block[5])
+                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[4], chain=block[5])
             with block[4]:
                 lock_acquire(cons0, value=1)
                 aie.dma_bd(buf0)
                 lock_release(prod0, value=1)
                 aie.next_bd(block[4])
             with block[5]:
-                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=1, dest=block[6], chain=block[7])
+                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=1, dest=block[6], chain=block[7])
             with block[6]:
                 lock_acquire(cons1, value=1)
                 aie.dma_bd(buf1)

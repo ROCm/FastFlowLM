@@ -9,30 +9,39 @@
 #
 #   build.sh <out dir>        out/: vision.switches, vision_switches_base.xclbin (the mm8 build's xclbin)
 #
-# Every app is built as its own unit builds it (the unit's `make kernel`, its IRON design, aiecc with the unit's
-# bitstream.mk flags) plus --aie-generate-txn; the toolchain is the one on PATH (the aie-build image, or the
-# environment of FLM_Xclbin/README.md). The engine's hardware context is the vision_mm8 unit's xclbin.
+# Each app is built from a copy of its unit (the unit's `make kernel`, its IRON design, aiecc with the unit's
+# bitstream.mk flags) plus --get-txn, so the units' own build trees are left alone; the toolchain is the one on
+# PATH (the aie-build image, or the environment of FLM_Xclbin/README.md). The engine's hardware context is the
+# vision_mm8 unit's xclbin.
+#
+# Ported to upstream Xilinx/mlir-aie:
+#   1. aiecc.py -> aiecc, --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn.
+#   2. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#   3. --get-input-with-addresses is now needed; the file lands beside the xclbin.
+#   4. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
+#   5. Each leaf is built in a copy under work/, so `rm -rf build` no longer wipes the leaf's own build.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$HERE/build/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 
 # build_one APP UNIT IRON_SCRIPT
 build_one() {
-    local app=$1 unit=$X/SMOLVLA/$2 script=$3
-    local out=$WORK/$app
+    local app=$1 src=$X/SMOLVLA/$2 script=$3
+    local unit=$WORK/src_$app out=$WORK/$app
     echo "== $app (SMOLVLA/$2)"
-    (cd "$unit" && rm -rf build && make MODEL_TYPE=0 kernel)
+    mkdir -p "$unit"
+    (cd "$src" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) | (cd "$unit" && tar xf -)
+    (cd "$unit" && make MODEL_TYPE=0 kernel)
     mkdir -p "$out"
     python3 "$unit/iron/$script" 0 > "$out/design.mlir"
     cp "$unit"/build/0/kernel/*.o "$out/"
-    (cd "$out" && aiecc.py $FLAGS --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"

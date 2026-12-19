@@ -21,8 +21,16 @@ static inline T* at_byte(bfloat16* arena, int offset){
     return (T*)((char*)arena + offset);
 }
 
+// Upstream mlir-aie names the object file on the external_func declaration,
+// not on the core, and a symbol may be declared only once. The even and odd
+// rows run different objects, so each exports its own name instead of both
+// exporting "fused". FUSED_SYMBOL comes from fused_e.cc / fused_o.cc.
+#ifndef FUSED_SYMBOL
+#define FUSED_SYMBOL fused
+#endif
+
 extern "C" {
-    void fused(bfloat16* arena, bfloat16* other, int32* rtp, int row, int col){
+    void FUSED_SYMBOL(bfloat16* arena, bfloat16* other, int32* rtp, int row, int col){
         volatile int32* rtp_v = rtp;
         ovl_lock_acquire(OP_LOCK);
         const int op = rtp_v[RTP_OP];

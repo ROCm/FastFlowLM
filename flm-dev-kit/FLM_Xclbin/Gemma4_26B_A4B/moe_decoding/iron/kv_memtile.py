@@ -66,16 +66,16 @@ class kv_memtile(AIE_MT_IP):
                 nxt = block[3 * idx + 3] if idx + 1 < n else block[end]
                 if idx > 0:
                     with start:
-                        aie.dma_start(channel_dir = d, channel_index = ch, dest = b0, chain = nxt)
+                        aie.dma_start(channel_dir = d, channel = ch, dest = b0, chain = nxt)
                 else:
-                    aie.dma_start(channel_dir = d, channel_index = ch, dest = b0, chain = nxt)
+                    aie.dma_start(channel_dir = d, channel = ch, dest = b0, chain = nxt)
                 for k, (blk, other) in enumerate([(b0, b1), (b1, b0)]):
                     with blk:
                         aie.use_lock(acq, aie.LockAction.AcquireGreaterEqual, value = 1)
                         if l is None:
                             aie.dma_bd(bb[k])
                         else:
-                            aie.dma_bd(bb[k], offset = 0, len = l, dimensions = dims)
+                            aie.dma_bd(bb[k], offset = 0, transfer_len = l, sizes = [dim[0] for dim in dims], strides = [dim[1] for dim in dims])
                         aie.use_lock(rel, aie.LockAction.Release, value = 1)
                         aie.next_bd(other)
             with block[end]:

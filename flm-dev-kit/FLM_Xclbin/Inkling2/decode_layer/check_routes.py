@@ -32,6 +32,12 @@ WARN_PAIRS = []
 
 # ---- parse ------------------------------------------------------------------------
 text = open(sys.argv[1]).read()
+# Upstream mlir-aie appends a second aie.device, @ctrl_pkt_overlay, after the design.
+# It repeats the shim switchbox names, so a parser keyed on (col, row) would overwrite
+# the real routing rules with the overlay's. Read only the first device region.
+overlay = text.find("aie.device", text.find("aie.device") + 1)
+if overlay != -1:
+    text = text[:overlay]
 tile_xy = {m.group(1): (int(m.group(2)), int(m.group(3)))
            for m in re.finditer(r"%(\w+)\s*=\s*aie\.tile\((\d+),\s*(\d+)\)", text)}
 
@@ -52,8 +58,15 @@ for xy, body in blocks("switchbox"):
         for a in m.group(2).split(","):
             masters[a.strip()].append(port(m.group(1)))
     rules = defaultdict(list)
-    for m in re.finditer(r"aie\.packet_rules\(([^)]*)\)\s*\{(.*?)\}", body, re.S):
-        for r in re.finditer(r"aie\.rule\((\d+),\s*(\d+),\s*(%\w+)\)", m.group(2)):
+    for m in re.finditer(r"aie\.packet_rules\(([^)]*)\)\s*\{", body):
+        # Brace-match the body. Upstream prints an inline attribute dict on a rule,
+        # `aie.rule(31, 15, %3) {aie.priority_route}`, and a non-greedy `.*?}` would
+        # stop at that first brace and drop every rule after it.
+        depth, i = 1, m.end()
+        while depth:
+            depth += {"{": 1, "}": -1}.get(body[i], 0)
+            i += 1
+        for r in re.finditer(r"aie\.rule\((\d+),\s*(\d+),\s*(%\w+)\)", body[m.end():i - 1]):
             rules[port(m.group(1))].append((int(r.group(1)), int(r.group(2)), r.group(3)))
     arbiter = {m.group(1): int(m.group(2))
                for m in re.finditer(r"(%\w+)\s*=\s*aie\.amsel<(\d+)>\s*\((\d+)\)", body)}
@@ -63,6 +76,11 @@ for xy, body in blocks("switchbox"):
     switch[xy] = (rules, masters, arbiter, connects)
 shim_mux = {xy: [(port(a), port(b)) for a, b in re.findall(r"aie\.connect<([^,]+),\s*([^>]+)>", body)]
             for xy, body in blocks("shim_mux")}
+
+# A check that matched nothing must fail, not pass quietly.
+if not switch:
+    sys.exit(f"check_routes: FAILED - no aie.switchbox parsed from {sys.argv[1]}; "
+             "the routed file is empty or its print form changed")
 
 STEP = {"East": (1, 0, "West"), "West": (-1, 0, "East"), "North": (0, 1, "South"), "South": (0, -1, "North")}
 
@@ -134,6 +152,10 @@ for m in re.finditer(r"aie\.packet_flow\((\d+)\)\s*\{(.*?)\n\s*\}", asked, re.S)
 want_circuit = defaultdict(set)
 for s, sb, sc, d, db, dc in re.findall(r"aie\.flow\(%(\w+),\s*(\w+)\s*:\s*(\d+),\s*%(\w+),\s*(\w+)\s*:\s*(\d+)\)", asked):
     want_circuit[(asked_xy[s], sb, int(sc))].add((asked_xy[d], db, dc))
+
+if not want_packet and not want_circuit:
+    sys.exit(f"check_routes: FAILED - no aie.packet_flow and no aie.flow parsed from "
+             f"{sys.argv[2]}; nothing was checked")
 
 # ---- check ------------------------------------------------------------------------
 problems, warnings = [], []

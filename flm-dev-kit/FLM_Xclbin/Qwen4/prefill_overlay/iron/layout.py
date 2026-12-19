@@ -45,6 +45,8 @@ RTP = dict(op=0, calls=1, switched=2,      # dispatcher
            dqx_ring=9,                     # dqx: the core's x ring position (core-owned, reset at a switch)
            sx_ks=4, sx_mg=5, sx_act=6,     # sx: k slices of 256, m8 groups per core (multiple of 4, <= 16), act
            sx_ring=10)                     # sx: the core's y chunk ring position (core-owned, reset at a switch)
+# where the host writes every core's RTP block (FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_overlay.hpp RTP_ADDR)
+RTP_ADDR = STACK + CT_ARENA_BYTES
 
 # dqx = dq with x streamed as bfp16 A tiles: a ring of XB_RING chunks of XB_BYTES (16 rows x 128 k) at x0,
 # inside dq's x0 / x1

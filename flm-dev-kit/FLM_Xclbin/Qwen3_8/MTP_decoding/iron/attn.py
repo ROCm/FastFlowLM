@@ -13,7 +13,7 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
 
 from utils import connect_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -63,7 +63,7 @@ class qk_tile(AIE_CT_IP):
         self.attn_qk = ctx.func("attn_qk", [self.attn_q_ty, self.attn_q_ty,
                                             self.attn_k_ty, self.attn_k_ty,
                                             self.attn_s_ty, self.attn_s_ty,
-                                            self.L_ty])
+                                            self.L_ty], link_with = link_with)
 
         self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
         self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
@@ -99,12 +99,16 @@ class qk_tile(AIE_CT_IP):
         # One key count, written by the host before the run. T = 1, so the
         # kernel reads L[0] and nothing else; the buffer stays L_ty wide because
         # the type is shared with the kv tile and rtp_write works in whole words.
-        self.L_buffer = ctx.buffer(f"RTP_L_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
+        # The engine writes this RTP at a fixed address (FLM_DLL
+        # qwen3_8mtp_npu/speculate/npu/mtp_sequence.hpp: qk = 9216). Upstream
+        # mlir-aie's allocator put it at 24576, so pin it.
+        rtp_l_attn_qk_address = 9216
+        self.L_buffer = ctx.buffer(f"RTP_L_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True, use_address = rtp_l_attn_qk_address)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.attn_qk(self.q_buffer_0, self.q_buffer_1,
@@ -114,23 +118,23 @@ class qk_tile(AIE_CT_IP):
         @aie.mem(self.ct)
         def mem_body(block):
             # ---- S2MM ch0: q, this CU's padded GQA group --------------------
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
             with block[1]:
                 lock_acquire(self.q_prod_lock, 1)
-                aie.dma_bd(self.q_buffer_0, offset = 0, len = self.q_heads_len, dimensions = self.q_in_order)
+                aie.dma_bd(self.q_buffer_0, offset = 0, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_in_order], strides = [dim[1] for dim in self.q_in_order])
                 lock_release(self.q_cons_lock, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.q_prod_lock, 1)
-                aie.dma_bd(self.q_buffer_1, offset = 0, len = self.q_heads_len, dimensions = self.q_in_order)
+                aie.dma_bd(self.q_buffer_1, offset = 0, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_in_order], strides = [dim[1] for dim in self.q_in_order])
                 lock_release(self.q_cons_lock, 1)
                 aie.next_bd(block[1])
 
             # ---- S2MM ch1: k, one L_CHUNK of context per firing --------------
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
 
             with block[4]:
                 lock_acquire(self.k_prod_lock, 1)
@@ -190,9 +194,12 @@ class kv_tile(AIE_CT_IP):
         self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty,
                                             self.attn_v_ty, self.attn_v_ty,
                                             self.attn_o_ty, self.attn_o_ty,
-                                            self.L_ty])
+                                            self.L_ty], link_with = link_with)
 
-        self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
+        # Same for the kv tile: mtp_sequence.hpp writes kv = 36864, and upstream
+        # put it at 53248.
+        rtp_l_attn_kv_address = 36864
+        self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True, use_address = rtp_l_attn_kv_address)
         # Declared here, consumed by the qk tile to the north. The name carries
         # that tile's coordinates so the two agree on which buffer is which.
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
@@ -231,7 +238,7 @@ class kv_tile(AIE_CT_IP):
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.attn_kv(self.s_buffer_0, self.s_buffer_1,
@@ -241,7 +248,7 @@ class kv_tile(AIE_CT_IP):
         @aie.mem(self.ct)
         def mem_body(block):
             # ---- S2MM ch1: v, one L_CHUNK of context per firing --------------
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[1], chain=block[3])
 
             with block[1]:
                 lock_acquire(self.v_prod_lock, 1)
@@ -258,19 +265,19 @@ class kv_tile(AIE_CT_IP):
             # ---- MM2S ch0: o, this CU's real q heads -------------------------
             # The padded tail stays behind: len is the real heads only.
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[4], chain=block[6])
 
             with block[4]:
                 lock_acquire(self.o_cons_lock, 1)
-                aie.dma_bd(self.o_buffer_0, offset = 0, len = self.o_out_len,
-                           dimensions = self.o_out_order)
+                aie.dma_bd(self.o_buffer_0, offset = 0, transfer_len = self.o_out_len,
+                           sizes = [dim[0] for dim in self.o_out_order], strides = [dim[1] for dim in self.o_out_order])
                 lock_release(self.o_prod_lock, 1)
                 aie.next_bd(block[5])
 
             with block[5]:
                 lock_acquire(self.o_cons_lock, 1)
-                aie.dma_bd(self.o_buffer_1, offset = 0, len = self.o_out_len,
-                           dimensions = self.o_out_order)
+                aie.dma_bd(self.o_buffer_1, offset = 0, transfer_len = self.o_out_len,
+                           sizes = [dim[0] for dim in self.o_out_order], strides = [dim[1] for dim in self.o_out_order])
                 lock_release(self.o_prod_lock, 1)
                 aie.next_bd(block[4])
 
@@ -420,7 +427,7 @@ class attn_memtile(AIE_MT_IP):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             # ---- S2MM ch0: k chunks from the shim ----------------------------
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
             with block[1]:
                 lock_acquire(self.k_prod_lock, 1)
@@ -436,39 +443,39 @@ class attn_memtile(AIE_MT_IP):
 
             # ---- MM2S ch0: k to CU 0, its head only --------------------------
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[4], chain=block[6])
 
             with block[4]:
                 lock_acquire(self.k_cons_lock_0, 1)
-                aie.dma_bd(self.k_buffer_0, offset = 0, len = self.kv_len_per_cu, dimensions = self.k_order)
+                aie.dma_bd(self.k_buffer_0, offset = 0, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.k_order], strides = [dim[1] for dim in self.k_order])
                 lock_release(self.k_cons_lock_1, 1)
                 aie.next_bd(block[5])
 
             with block[5]:
                 lock_acquire(self.k_cons_lock_0, 1)
-                aie.dma_bd(self.k_buffer_1, offset = 0, len = self.kv_len_per_cu, dimensions = self.k_order)
+                aie.dma_bd(self.k_buffer_1, offset = 0, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.k_order], strides = [dim[1] for dim in self.k_order])
                 lock_release(self.k_cons_lock_1, 1)
                 aie.next_bd(block[4])
 
             # ---- MM2S ch1: k to CU 1, the column's second head ---------------
             with block[6]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest=block[7], chain=block[9])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest=block[7], chain=block[9])
 
             with block[7]:
                 lock_acquire(self.k_cons_lock_1, 1)
-                aie.dma_bd(self.k_buffer_0, offset = self.cu_row, len = self.kv_len_per_cu, dimensions = self.k_order)
+                aie.dma_bd(self.k_buffer_0, offset = self.cu_row, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.k_order], strides = [dim[1] for dim in self.k_order])
                 lock_release(self.k_prod_lock, 1)
                 aie.next_bd(block[8])
 
             with block[8]:
                 lock_acquire(self.k_cons_lock_1, 1)
-                aie.dma_bd(self.k_buffer_1, offset = self.cu_row, len = self.kv_len_per_cu, dimensions = self.k_order)
+                aie.dma_bd(self.k_buffer_1, offset = self.cu_row, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.k_order], strides = [dim[1] for dim in self.k_order])
                 lock_release(self.k_prod_lock, 1)
                 aie.next_bd(block[7])
 
             # ---- S2MM ch1: v chunks from the shim ----------------------------
             with block[9]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[10], chain=block[12])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[10], chain=block[12])
 
             with block[10]:
                 lock_acquire(self.v_prod_lock, 1)
@@ -484,33 +491,33 @@ class attn_memtile(AIE_MT_IP):
 
             # ---- MM2S ch2: v to CU 0 -----------------------------------------
             with block[12]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest=block[13], chain=block[15])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest=block[13], chain=block[15])
 
             with block[13]:
                 lock_acquire(self.v_cons_lock_0, 1)
-                aie.dma_bd(self.v_buffer_0, offset = 0, len = self.kv_len_per_cu, dimensions = self.v_order)
+                aie.dma_bd(self.v_buffer_0, offset = 0, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.v_order], strides = [dim[1] for dim in self.v_order])
                 lock_release(self.v_cons_lock_1, 1)
                 aie.next_bd(block[14])
 
             with block[14]:
                 lock_acquire(self.v_cons_lock_0, 1)
-                aie.dma_bd(self.v_buffer_1, offset = 0, len = self.kv_len_per_cu, dimensions = self.v_order)
+                aie.dma_bd(self.v_buffer_1, offset = 0, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.v_order], strides = [dim[1] for dim in self.v_order])
                 lock_release(self.v_cons_lock_1, 1)
                 aie.next_bd(block[13])
 
             # ---- MM2S ch3: v to CU 1 -----------------------------------------
             with block[15]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest=block[16], chain=block[18])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 3, dest=block[16], chain=block[18])
 
             with block[16]:
                 lock_acquire(self.v_cons_lock_1, 1)
-                aie.dma_bd(self.v_buffer_0, offset = self.cu_row, len = self.kv_len_per_cu, dimensions = self.v_order)
+                aie.dma_bd(self.v_buffer_0, offset = self.cu_row, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.v_order], strides = [dim[1] for dim in self.v_order])
                 lock_release(self.v_prod_lock, 1)
                 aie.next_bd(block[17])
 
             with block[17]:
                 lock_acquire(self.v_cons_lock_1, 1)
-                aie.dma_bd(self.v_buffer_1, offset = self.cu_row, len = self.kv_len_per_cu, dimensions = self.v_order)
+                aie.dma_bd(self.v_buffer_1, offset = self.cu_row, transfer_len = self.kv_len_per_cu, sizes = [dim[0] for dim in self.v_order], strides = [dim[1] for dim in self.v_order])
                 lock_release(self.v_prod_lock, 1)
                 aie.next_bd(block[16])
 
@@ -520,26 +527,26 @@ class attn_memtile(AIE_MT_IP):
             # onto one would be a masterset error and would have no ordering
             # anyway.
             with block[18]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[19], chain=block[20])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest=block[19], chain=block[20])
 
             with block[19]:
                 lock_acquire(self.o_prod_lock_0, 1)
-                aie.dma_bd(self.o_buffer, offset = 0, len = self.o_half)
+                aie.dma_bd(self.o_buffer, offset = 0, transfer_len = self.o_half)
                 lock_release(self.o_prod_lock_1, 1)
                 aie.next_bd(block[19])
 
             with block[20]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[21], chain=block[22])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest=block[21], chain=block[22])
 
             with block[21]:
                 lock_acquire(self.o_prod_lock_1, 1)
-                aie.dma_bd(self.o_buffer, offset = self.o_half, len = self.o_half)
+                aie.dma_bd(self.o_buffer, offset = self.o_half, transfer_len = self.o_half)
                 lock_release(self.o_cons_lock, 1)
                 aie.next_bd(block[21])
 
             # ---- MM2S ch4: the column's assembled half-row, to MT[3] ---------
             with block[22]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4, dest=block[23], chain=block[24])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 4, dest=block[23], chain=block[24])
 
             with block[23]:
                 lock_acquire(self.o_cons_lock, 1)

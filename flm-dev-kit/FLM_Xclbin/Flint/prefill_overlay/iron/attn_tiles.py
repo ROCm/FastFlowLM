@@ -21,9 +21,9 @@ lq_ct = 32
 
 def bd(arena, off_bytes, length, dims=None, bd_id=None):
     if dims is None:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length, bd_id=bd_id)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length, bd_id=bd_id)
     else:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length, dimensions=dims, bd_id=bd_id)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length, sizes = [dim[0] for dim in dims], strides = [dim[1] for dim in dims], bd_id=bd_id)
 
 
 class BdIds:

@@ -10,7 +10,7 @@ from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
 try:
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:
     from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
@@ -73,14 +73,23 @@ def flow_arch():
 
             attn_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
+            # The engine writes these three RTPs at fixed addresses, the same on all
+            # 32 cores (FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:262-264,
+            # l_begin_mha_address / l_end_mha_address / window_size_address; the
+            # unit's own host/seq_gen.hpp:11-13 says the same). The old build kept
+            # them there with --alloc-scheme=basic-sequential, which upstream
+            # mlir-aie removed, so pin them instead.
+            l_begin_address = 8960
+            l_chunks_address = 43392
+            window_size_address = 54912
             L_begin_buffers = []
             L_chunks_buffers = []
             window_size_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    L_chunks_buffers.append(mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_begin_address))
+                    L_chunks_buffers.append(mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_chunks_address))
+                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = window_size_address))
 
             for j in range(total_cols):
                 for i in range(total_rows):

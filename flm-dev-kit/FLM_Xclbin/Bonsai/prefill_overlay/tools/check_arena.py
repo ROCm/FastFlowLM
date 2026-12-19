@@ -5,7 +5,7 @@
 words where the layout says, and the program's own data (.data / .bss / .rodata) clear of every
 buffer of both ops and of the words.
 
-    python3 tools/check_arena.py BASE_ADDRESSES LAYOUT_JSON
+    python3 tools/check_arena.py BASE_ADDRESSES LAYOUT_JSON BASE_PRJ
 """
 import glob
 import json
@@ -42,8 +42,10 @@ def main():
             busy.append((a, a + n, "matmul buffer"))
 
     readelf = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "llvm-readelf")
-    prj = os.path.dirname(sys.argv[1])
-    elfs = sorted(glob.glob(os.path.join(prj, "core_*.elf")))
+    # Upstream aiecc writes BASE_ADDRESSES beside the xclbin and each core ELF
+    # in <prj>/elfs_main_core_<col>_<row>/; the elfs_ prefix skips the probe ELFs.
+    prj = sys.argv[3]
+    elfs = sorted(glob.glob(os.path.join(prj, "elfs_*", "elfs_*.elf")))
     assert len(elfs) == 32, f"{len(elfs)} core ELFs"
     top = 0
     for elf in elfs:

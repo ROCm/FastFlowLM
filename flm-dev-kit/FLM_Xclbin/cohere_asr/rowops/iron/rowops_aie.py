@@ -46,16 +46,21 @@ def flow_arch():
             rtp_ty = mctx.data_ty('rtp_ty', (16,), np.dtype[np.int32])
 
             mctx.parameter('d', d)
-            mctx.func("rowops", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()])
+            mctx.func("rowops", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()], link_with = "rowops.o")
 
             for j in range(total_cols):
                 memref.global_(f"x_{j}", T.memref(1 * d * 8, T.bf16()), sym_visibility = "public")
                 memref.global_(f"w_{j}", T.memref(W_ROWS * d * 4, T.bf16()), sym_visibility = "public")
                 memref.global_(f"o_{j}", T.memref(1 * d * 4, T.bf16()), sym_visibility = "public")
 
+            # The engine writes this RTP at a fixed address: package_rtp() in
+            # FLM_DLL/detail/cohere_asr_npu/npu/cohere_asr_chain.cpp ("rowops", 35456),
+            # also locked in rtp_addresses.lock.txt. Upstream mlir-aie has no
+            # --alloc-scheme=basic-sequential, so pin it explicitly.
+            rtp_address = 35456
             for i in range(total_rows):
                 for j in range(total_cols):
-                    mctx.buffer(f"rtp_rowops_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True)
+                    mctx.buffer(f"rtp_rowops_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True, address = rtp_address)
 
             for j in range(total_cols):
                 xs = [aie.buffer(tile = CT[i][j].tile, datatype = xs_ty, name = f"xs_{CT[i][j].row}_{CT[i][j].col}") for i in range(total_rows)]

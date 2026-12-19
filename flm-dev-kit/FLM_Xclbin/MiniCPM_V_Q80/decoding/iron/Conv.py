@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant
 from constants import kv_out_pkt_id
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
@@ -62,12 +62,12 @@ class Conv(AIE_CT_IP):
         self.tb_cons_lock = aie.lock(self.ct, lock_id = 8, init = 0)
         self.tb_flag: int = 1 if self.enable_tb else 0
 
-        self.conv = ctx.func("conv", [self.wx_ty, self.wx_ty, self.y_ty, self.y_ty, self.conv_result_ty, self.alpha_beta_w_ty, np.int32])
+        self.conv = ctx.func("conv", [self.wx_ty, self.wx_ty, self.y_ty, self.y_ty, self.conv_result_ty, self.alpha_beta_w_ty, np.int32], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.conv(self.wx_buffer_0, self.wx_buffer_1, self.y_buffer_0, self.y_buffer_1, self.conv_buffer, self.alpha_beta_buffer, self.tb_flag)
@@ -93,13 +93,13 @@ class Conv(AIE_CT_IP):
 
             with block[4]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 0, len = self.actual_valid_qkv_data_size * 3, dimensions=[(3, self.qkv_packet_size), (self.actual_valid_qkv_data_size, 1)])  
+                aie.dma_bd(self.y_buffer_0, offset = 0, transfer_len = self.actual_valid_qkv_data_size * 3, sizes = [3, self.actual_valid_qkv_data_size], strides = [self.qkv_packet_size, 1])  
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[5])
             
             with block[5]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 0, len = self.actual_valid_qkv_data_size * 3, dimensions=[(3, self.qkv_packet_size), (self.actual_valid_qkv_data_size, 1)])
+                aie.dma_bd(self.y_buffer_1, offset = 0, transfer_len = self.actual_valid_qkv_data_size * 3, sizes = [3, self.actual_valid_qkv_data_size], strides = [self.qkv_packet_size, 1])
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[4])
             
@@ -108,7 +108,7 @@ class Conv(AIE_CT_IP):
 
             with block[7]:
                 lock_acquire(self.tb_cons_lock, 1)
-                aie.dma_bd(self.conv_buffer, offset = 0, len = (64))
+                aie.dma_bd(self.conv_buffer, offset = 0, transfer_len = (64))
                 lock_release(self.tb_prod_lock, 1)
                 aie.next_bd(block[7])
 
