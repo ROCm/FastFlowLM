@@ -14,11 +14,16 @@ writes one status.json:
   {"artifact", "unit", "model_type", "ported", "built" (make passed),
    "stack": {"declared", "needed"} or null  (aiecc's stack check failed),
    "error": the first error line of a failed build, or null,
-   "rtp": VERIFIED | NO-RTPS-EXPECTED | NO-ENGINE | MISMATCH | UNKNOWN | NO-ADDRESSES,
-   "rtp_problems": [the lines verify_rtp gave for a MISMATCH]}
+   "rtp": VERIFIED | NO-RTPS-EXPECTED | NO-ENGINE | MISMATCH | UNKNOWN
+          | NO-ADDRESSES | TOOL-ERROR,
+   "rtp_problems": [the lines verify_rtp gave for a MISMATCH or UNKNOWN,
+                    or its error line for a TOOL-ERROR]}
 
 NO-ADDRESSES: the build left no input_with_addresses.mlir (it failed before
 aiecc placed its buffers), so there was nothing to check.
+TOOL-ERROR: verify_rtp.py could not run for another reason. The usual one is
+a build/ holding several designs that place the same buffer name at
+different addresses; verify_rtp then needs one design at a time (--mlir).
 
 summary (once per run): reads every status.json under <dir> and prints a
 Markdown report, one group per kind of work left:
@@ -26,7 +31,8 @@ Markdown report, one group per kind of work left:
   rtp_ok        builds, and every RTP is where the engines write it (or it
                 has none, or no shipped model reads it)
   rtp_moved     builds, but an RTP moved: pin it in the kernel (stack_address, or an explicit address)
-  rtp_unknown   builds, but the RTP map has nothing to check it against
+  rtp_unknown   builds, but its RTPs went unchecked (not in the map, or
+                verify_rtp.py could not run: see the detail column)
   stack         fails aiecc's stack check: the kernel needs reworking
   other         fails for another reason (mostly not ported yet)
 
@@ -54,7 +60,7 @@ TIMESTAMP = re.compile(r"^\S+Z ")
 GROUPS = (
     ("rtp_ok", "Builds, RTPs where the engines expect them"),
     ("rtp_moved", "Builds, but an RTP moved: needs pinning"),
-    ("rtp_unknown", "Builds, but its RTPs are not in the map: unchecked"),
+    ("rtp_unknown", "Builds, but its RTPs went unchecked (see why in the last column)"),
     ("stack", "Fails: stack overflow, the kernel needs reworking"),
     ("other", "Fails: other errors (mostly not ported yet)"),
 )
@@ -92,13 +98,24 @@ def check_rtp(unit: str, model_type: str, build_dir: str) -> tuple[str, list[str
     except (OSError, subprocess.TimeoutExpired):
         return "NO-ADDRESSES", []
     if done.returncode == 2:
-        return "NO-ADDRESSES", []
+        return tool_error(done.stderr)
     text = done.stdout + done.stderr
     outcome = next((word for line in text.splitlines() for word in OUTCOMES
                     if line.startswith(word + ":")), "UNKNOWN")
-    problems = [line.strip()[2:] for line in done.stderr.splitlines()
-                if line.startswith("    - ")] if outcome == "MISMATCH" else []
+    if outcome not in ("MISMATCH", "UNKNOWN"):
+        return outcome, []
+    problems = [line.strip()[2:] for line in text.splitlines() if line.startswith("    - ")]
     return outcome, problems[:20]
+
+
+def tool_error(stderr: str) -> tuple[str, list[str]]:
+    """verify_rtp.py's exit 2: no built file at all, or some other reason it could not run."""
+    if "no input_with_addresses.mlir" in stderr:
+        return "NO-ADDRESSES", []
+    # The error is several lines; join them into one short reason.
+    reason = " ".join(line.strip() for line in stderr.splitlines()
+                      if line.strip() and not line.startswith("warning:"))
+    return "TOOL-ERROR", [reason.removeprefix("error: ")[:300]]
 
 
 def build_status(args: argparse.Namespace) -> dict:
@@ -157,7 +174,8 @@ def detail(group: str, status: dict) -> str:
         return f"declares {stack['declared']} B, needs {stack['needed']} B"
     if group == "other":
         return f"`{status['error']}`" if status.get("error") else "no error line found"
-    return status.get("rtp") or ""
+    problems = "; ".join(status.get("rtp_problems") or [])
+    return f"{status.get('rtp')}: {problems}" if problems else status.get("rtp") or ""
 
 
 def summary_markdown(statuses: list[dict]) -> str:

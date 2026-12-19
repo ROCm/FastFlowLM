@@ -36,6 +36,11 @@ FAKE_VERIFY = '''import sys
 mode = open(sys.argv[0] + ".mode").read().strip()
 if mode == "missing":
     print("error: no input_with_addresses.mlir", file=sys.stderr); sys.exit(2)
+if mode == "disagree":
+    print("warning: engine_rtp_map.json is older than the engine source", file=sys.stderr)
+    print("error: two built files under this directory disagree about buffer 'w_0'", file=sys.stderr)
+    print("       Point --build-dir at one MODEL_TYPE subdirectory, or use --mlir.", file=sys.stderr)
+    sys.exit(2)
 if mode == "verified":
     print("VERIFIED: U (xclbins-U): checked 3 RTP buffer(s) in 1 family, for 1 model(s): m."); sys.exit(0)
 if mode == "mismatch":
@@ -43,7 +48,8 @@ if mode == "mismatch":
           "1 RTP(s) are at the wrong address or missing.", file=sys.stderr)
     print("    - rtp_act: engine writes 5440, built at 5504", file=sys.stderr)
     print("    The engine writes these addresses.", file=sys.stderr); sys.exit(1)
-print("UNKNOWN: U (xclbins-U): checked 0 RTP buffer(s).", file=sys.stderr); sys.exit(3)
+print("UNKNOWN: U (xclbins-U): checked 0 RTP buffer(s).", file=sys.stderr)
+print("    - K_div_k: this artifact's map entry says nothing about it.", file=sys.stderr); sys.exit(3)
 '''
 
 
@@ -84,8 +90,13 @@ class VerifyRtp(unittest.TestCase):
     def test_outcomes(self):
         self.assertEqual(self.verdict("verified"), ("VERIFIED", []))
         self.assertEqual(self.verdict("mismatch"), ("MISMATCH", ["rtp_act: engine writes 5440, built at 5504"]))
-        self.assertEqual(self.verdict("unknown"), ("UNKNOWN", []))
+        self.assertEqual(self.verdict("unknown"),
+                         ("UNKNOWN", ["K_div_k: this artifact's map entry says nothing about it."]))
         self.assertEqual(self.verdict("missing"), ("NO-ADDRESSES", []))
+        # Addresses exist but the tool cannot run: say why, never "no addresses".
+        self.assertEqual(self.verdict("disagree"),
+                         ("TOOL-ERROR", ["two built files under this directory disagree about buffer 'w_0' "
+                                         "Point --build-dir at one MODEL_TYPE subdirectory, or use --mlir."]))
 
     def test_status_command(self):
         Path(str(self.fake) + ".mode").write_text("missing", encoding="utf-8")
