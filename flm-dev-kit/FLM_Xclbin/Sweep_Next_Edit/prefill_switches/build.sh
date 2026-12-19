@@ -27,6 +27,12 @@ ATTN_UNIT=${2:-generic_prefill_attention/attention_DH_128_GQA_1_3}
 WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
 CT_RTP_ADDR=58112   # FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_mm_bfp16.hpp
+# the engine writes the attention RTPs (L_begin, L_end, window_size) here: sweep_next_edit_prefill.hpp sne_mha
+case "$ATTN_UNIT" in
+    generic_prefill_attention/attention_DH_128_GQA_1_3) ATTN_RTP_ADDR="15360 25088 36992" ;;
+    Sweep_Next_Edit/prefill_attention_d64) ATTN_RTP_ADDR="59392 12416 45184" ;;
+    *) echo "no attention RTP addresses known for $ATTN_UNIT" >&2; exit 1 ;;
+esac
 
 # build_one APP COPY_ROOT UNIT_SUBDIR IRON_SCRIPT EXTRA_AIECC_FLAGS
 build_one() {
@@ -59,6 +65,16 @@ if [ ! -s "$OUT/rtp_addresses.txt" ] || awk -v a=$CT_RTP_ADDR '$2 != a { bad = 1
     echo "GEMM RTPs not all at $CT_RTP_ADDR:" >&2; cat "$OUT/rtp_addresses.txt" >&2; exit 1
 fi
 build_one attn "$(dirname "$ATTN_UNIT")" "$(basename "$ATTN_UNIT")" attn_aie.py ""
+read -r L_BEGIN L_END WINDOW <<< "$ATTN_RTP_ADDR"
+printf 'L_begin_attn %s\nL_end_attn %s\nwindow_size_attn %s\n' "$L_BEGIN" "$L_END" "$WINDOW" > "$WORK/attn_rtp_expected.txt"
+grep -E "%(L_begin|L_end|window_size)_attn_core_" "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir |
+    grep "aie.buffer" | awk '{n = $1; sub(/^%/, "", n); sub(/_core_[0-9]+_[0-9]+$/, "", n); print n, $6}' |
+    sort -u > "$WORK/attn_rtp_addresses.txt"
+if ! cmp -s "$WORK/attn_rtp_expected.txt" "$WORK/attn_rtp_addresses.txt"; then
+    echo "attention RTPs moved (expected | built):" >&2
+    diff "$WORK/attn_rtp_expected.txt" "$WORK/attn_rtp_addresses.txt" >&2 || true
+    exit 1
+fi
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
 
