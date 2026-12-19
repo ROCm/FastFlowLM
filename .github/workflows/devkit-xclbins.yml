@@ -16,7 +16,9 @@ name: Dev-kit xclbins
 #             artifact assigned to each shipped kernel it replaces
 #             (src/xclbins/<folder>/<slot>, so the compare below reports
 #             it), or for a toolchain or CI change two canary kernels. assigned: every
-#             kernel the product ships; all: every build. A shard per 8
+#             kernel the product ships; all: every build; unported: every
+#             build upstream_ported.json does not list (what is left to port,
+#             report only, so assemble is skipped). A shard per 8
 #             builds, at most 16 (a pull request touching many kernels, as the
 #             import did with 137, spreads them instead of packing ~34 per
 #             shard). Each build gets 20 minutes (on a
@@ -67,7 +69,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: changed, assigned or all.
+        description: changed, assigned, all or unported.
         type: string
         default: changed
       base:
@@ -104,7 +106,9 @@ on:
       mode:
         description: Which kernels to build
         type: choice
-        options: [assigned, all]
+        # unported: skip the builds known good (upstream_ported.json) and
+        # report on the rest.
+        options: [assigned, all, unported]
         default: assigned
 
 # Read-only token; image and build add packages: read to pull from GHCR.
@@ -356,8 +360,9 @@ jobs:
 
   assemble:
     needs: [plan, build]
-    # Also after a failed shard: the others' kernels still assemble.
-    if: ${{ !cancelled() && needs.plan.outputs.empty == 'false' }}
+    # Also after a failed shard: the others' kernels still assemble. Mode
+    # unported uploads no kernels, so there is nothing to assemble.
+    if: ${{ !cancelled() && needs.plan.outputs.empty == 'false' && inputs.mode != 'unported' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

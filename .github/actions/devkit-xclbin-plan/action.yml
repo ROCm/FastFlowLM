@@ -12,7 +12,7 @@ description: >
 
 inputs:
   mode:
-    description: changed, assigned or all.
+    description: changed, assigned, all or unported.
     required: false
     default: changed
   base:

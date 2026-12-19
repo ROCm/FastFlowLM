@@ -276,6 +276,20 @@ class Ported(unittest.TestCase):
         self.assertEqual(r["unported"], 0)
         self.assertTrue(all(b["ported"] for b in r["units"]))
 
+    def test_unported_mode_skips_the_ported_builds(self):
+        everything = plan("all", ported=self.PORTED)
+        r = plan("unported", ported=self.PORTED)
+        self.assertEqual(r["mode"], "unported")
+        self.assertEqual(len(r["units"]), len(everything["units"]) - 3)
+        self.assertFalse(any(b["ported"] for b in r["units"]))
+        self.assertEqual(r["unported"], len(r["units"]))
+        # Nothing it builds ships, so it serves and benches no model.
+        self.assertEqual((r["touched_models"], r["bench_models"]), ([], []))
+
+    def test_unported_mode_with_everything_ported_is_empty(self):
+        r = plan("unported")
+        self.assertEqual((r["units"], r["shards"]), ([], []))
+
     def test_all_still_builds_everything(self):
         r = plan("all", ported=self.PORTED)
         self.assertEqual(len(r["units"]), 8)

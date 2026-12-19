@@ -44,6 +44,10 @@ its kernels are not uploaded. The shard summary lists which still fail and
 which now build. Porting a unit includes adding its artifacts to that file;
 from then on a failure fails the run.
 
+To check only what is left, run "Dev-kit xclbins" by hand with mode
+`unported`. It skips every listed build, since those are known good, and
+reports on the rest. `PORT_WORKLIST.md` is the current to-do list.
+
 **112 units are not ported.** They split like this:
 
 | Category | Units |

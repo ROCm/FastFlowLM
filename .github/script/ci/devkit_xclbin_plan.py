@@ -5,7 +5,7 @@
 
     devkit_xclbin_plan.py --mode changed --base <sha> [--head <sha>] [--shards N] [--per-shard K]
     devkit_xclbin_plan.py --mode changed --files <path>... [--base <sha>]
-    devkit_xclbin_plan.py --mode assigned|all [--shards N] [--per-shard K]
+    devkit_xclbin_plan.py --mode assigned|all|unported [--shards N] [--per-shard K]
 
 Prints one JSON object (and, with --github-output, appends plan=, matrix=,
 count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
@@ -27,6 +27,11 @@ So CI keeps telling which units still need porting, and which now build.
 touched_models and bench_models count ported builds only (the others ship
 nothing). Without the file every build is ported. Porting a unit means
 adding its artifacts to that file.
+
+Mode unported plans every build that file does NOT list, and nothing else.
+The listed builds are known to build and to keep their RTPs, so a run that
+only asks "what is left to port?" skips them. It uploads nothing (every
+build in it is report only), so it serves and benches no model.
 
 bench_models: in mode changed, the models
 using a build selected because its source (or its build_units.json entry)
@@ -118,7 +123,7 @@ BUILD_UNITS = f"{XCLBIN}/build_units.json"
 ASSIGNMENT = f"{XCLBIN}/kernel_assignment.json"
 PORTED = f"{XCLBIN}/upstream_ported.json"
 PINS = "docker/aie-build.pdi.sha256"
-MODES = ("changed", "assigned", "all")
+MODES = ("changed", "assigned", "all", "unported")
 
 # The kernel toolchain: a change rebuilds the canary builds. changes.py
 # selects the xclbin area for toolchain.image only; toolchain.lock and
@@ -397,6 +402,9 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
     else:
         plan.add_all(only_used=(mode == "assigned"))
     builds = mark_ported(plan, ported)
+    if mode == "unported":
+        # Skip what is already ported: those builds are known good.
+        builds = [b for b in builds if not b["ported"]]
     shipped = [b for b in builds if b["ported"]]
     touched = touched_models(assignment, shipped)
     if mode == "changed":

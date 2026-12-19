@@ -401,7 +401,8 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc` → `.x
    one of the rest. Do not assume an unported unit builds. `FLM_Xclbin/upstream_ported.json` lists the
    ported builds by artifact name; `devkit-xclbins` builds the rest too, as report only (no failure,
    no upload), and its summary says which of them now build. Add a unit's artifacts there when you
-   port it.
+   port it. To see only what is left, dispatch `devkit-xclbins` with mode `unported`: it skips the
+   listed builds. `FLM_Xclbin/PORT_WORKLIST.md` is the current to-do list.
 9. **RTP addresses move silently.** An engine writes run-time parameters to addresses compiled into
    it; nothing checks the kernel's buffer is still there. Upstream removed
    `--alloc-scheme=basic-sequential`, and raising a core's `stack_size` slides every unpinned buffer
