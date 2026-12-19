@@ -17,7 +17,8 @@ count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
    "shards": [[<unit entry>, ...], ...],
    "touched_models": [<kernel_assignment.json models using a built artifact>],
    "bench_models": [<the models worth benching: see below>],
-   "unported": <how many planned builds are report only>}
+   "unported": <how many planned builds are report only>,
+   "blocked": <how many planned builds are blocked on hardware>}
 
 Ported builds: flm-dev-kit/FLM_Xclbin/upstream_ported.json lists the
 artifacts known to build with upstream mlir-aie. Every planned build is
@@ -32,6 +33,15 @@ Mode unported plans every build that file does NOT list, and nothing else.
 The listed builds are known to build and to keep their RTPs, so a run that
 only asks "what is left to port?" skips them. It uploads nothing (every
 build in it is report only), so it serves and benches no model.
+
+Blocked builds: flm-dev-kit/FLM_Xclbin/upstream_blocked.json maps an artifact
+to the reason it cannot be finished on a build machine (today: overlays whose
+generated register tables no longer match the engine's saved copies, which
+needs `make engine` and an NPU run). Such a build gets "blocked": <why>, and
+is never ported. Mode unported skips it as well, so that run lists only what
+somebody can act on today; every other mode still builds it, as report only,
+so a change that breaks one is still seen. An artifact in both files is a
+mistake and the plan says so.
 
 bench_models: in mode changed, the models
 using a build selected because its source (or its build_units.json entry)
@@ -122,6 +132,7 @@ XCLBIN = "flm-dev-kit/FLM_Xclbin"
 BUILD_UNITS = f"{XCLBIN}/build_units.json"
 ASSIGNMENT = f"{XCLBIN}/kernel_assignment.json"
 PORTED = f"{XCLBIN}/upstream_ported.json"
+BLOCKED = f"{XCLBIN}/upstream_blocked.json"
 PINS = "docker/aie-build.pdi.sha256"
 MODES = ("changed", "assigned", "all", "unported")
 
@@ -177,6 +188,18 @@ def load_ported(text: Optional[str]) -> Optional[set[str]]:
     if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
         raise ValueError(f'{PORTED} must be {{"artifacts": [<artifact name>, ...]}}')
     return set(names)
+
+
+def load_blocked(text: Optional[str]) -> dict[str, str]:
+    """Artifact -> why it cannot be built here; empty when there is no file.
+    Raises ValueError when the file is not {"artifacts": {<name>: <why>}}."""
+    if text is None:
+        return {}
+    data = json.loads(text)
+    names = data.get("artifacts") if isinstance(data, dict) else None
+    if not isinstance(names, dict) or not all(isinstance(v, str) for v in names.values()):
+        raise ValueError(f'{BLOCKED} must be {{"artifacts": {{<artifact name>: <why>}}}}')
+    return names
 
 
 def used_artifacts(assignment: dict[str, dict]) -> set[str]:
@@ -388,6 +411,7 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
               base_assignment: Optional[dict] = None, canary: Optional[list] = None,
               base_lock: Optional[str] = None, head_lock: Optional[str] = None,
               base_ported: Optional[set] = None, ported: Optional[set] = None,
+              blocked: Optional[dict] = None,
               max_shards: int = 4, per_shard: int = 0, fallback_shards: int = 16) -> dict:
     plan = Plan(units, assignment)
     if mode == "changed" and files is None:
@@ -402,9 +426,12 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
     else:
         plan.add_all(only_used=(mode == "assigned"))
     builds = mark_ported(plan, ported)
+    mark_blocked(plan, builds, blocked)
     if mode == "unported":
-        # Skip what is already ported: those builds are known good.
-        builds = [b for b in builds if not b["ported"]]
+        # Skip what is already ported: those builds are known good. Skip what is
+        # blocked too: it is understood and waiting for hardware, so listing it
+        # as work left to port only hides the builds somebody can still act on.
+        builds = [b for b in builds if not b["ported"] and not b["blocked"]]
     shipped = [b for b in builds if b["ported"]]
     touched = touched_models(assignment, shipped)
     if mode == "changed":
@@ -415,11 +442,30 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
         bench = touched
     return {"mode": mode, "units": builds, "shards": shard(builds, max_shards, per_shard),
             "touched_models": touched, "bench_models": bench, "unported": len(builds) - len(shipped),
-            "reasons": plan.reasons}
+            "blocked": sum(1 for b in builds if b["blocked"]), "reasons": plan.reasons}
 
 
 def built_names(builds: list[dict]) -> set[str]:
     return {b["artifact_name"] for b in builds}
+
+
+def mark_blocked(plan: Plan, builds: list[dict], blocked: Optional[dict]) -> None:
+    """Give every build a "blocked": the reason it cannot be built here, or None.
+
+    A blocked build is never ported, so a name in both files is a mistake worth
+    saying out loud rather than resolving quietly.
+    """
+    blocked = blocked or {}
+    for b in builds:
+        b["blocked"] = blocked.get(b["artifact_name"])
+    count = sum(1 for b in builds if b["blocked"])
+    if count:
+        plan.reasons.append(f"{count} builds blocked on hardware: report only, skipped by mode "
+                            f"unported ({BLOCKED})")
+    both = sorted(n for n in blocked if n in (b["artifact_name"] for b in builds if b["ported"]))
+    if both:
+        plan.reasons.append(f"warning: {len(both)} artifacts are in both {PORTED} and {BLOCKED}: "
+                            f"{', '.join(both)}")
 
 
 def mark_ported(plan: Plan, ported: Optional[set]) -> list[dict]:
@@ -484,6 +530,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ValueError as err:
         print(f"devkit_xclbin_plan: error: {PORTED}: {err}", file=sys.stderr)
         return 1
+    try:
+        blocked = load_blocked(head_text(BLOCKED))
+    except ValueError as err:
+        print(f"devkit_xclbin_plan: error: {BLOCKED}: {err}", file=sys.stderr)
+        return 1
     if not units:
         print(f"devkit_xclbin_plan: error: {BUILD_UNITS} has no units", file=sys.stderr)
         return 1
@@ -508,14 +559,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     result = make_plan(args.mode, units, assignment, files=files, base_units=base_units,
                        base_assignment=base_assignment, canary=canary,
                        base_lock=base_lock, head_lock=head_lock,
-                       base_ported=base_ported, ported=ported,
+                       base_ported=base_ported, ported=ported, blocked=blocked,
                        max_shards=args.shards, per_shard=args.per_shard,
                        fallback_shards=args.fallback_shards)
     for reason in result.pop("reasons"):
         print(f"devkit_xclbin_plan: {reason}", file=sys.stderr)
     print(f"devkit_xclbin_plan: mode {result['mode']}: {len(result['units'])} builds in "
           f"{len(result['shards'])} shards, {len(result['touched_models'])} models served, "
-          f"{len(result['bench_models'])} to bench, {result['unported']} report only (not ported)",
+          f"{len(result['bench_models'])} to bench, {result['unported']} report only (not ported), "
+          f"{result['blocked']} blocked on hardware",
           file=sys.stderr)
     text = json.dumps(result, separators=(",", ":"))
     print(text)

@@ -37,6 +37,10 @@ Markdown report, one group per kind of work left:
   rtp_unknown   builds, but its RTPs went unchecked (not in the map, or
                 verify_rtp.py could not run: see the detail column)
   stack         fails aiecc's stack check: the kernel needs reworking
+  blocked       fails, and upstream_blocked.json says why it cannot be fixed
+                on a build machine (it names the artifact and the reason).
+                A blocked build that starts building again is reported on its
+                RTPs like any other, so progress is never hidden here
   other         fails for another reason (mostly not ported yet)
 
 Reporting only: nothing here fails a run. Standard library only.
@@ -54,6 +58,7 @@ from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERIFY_RTP = REPO_ROOT / "flm-dev-kit/FLM_Xclbin/tools/rtp/verify_rtp.py"
+BLOCKED_FILE = REPO_ROOT / "flm-dev-kit/FLM_Xclbin/upstream_blocked.json"
 
 OUTCOMES = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "NO-RTPS-IN-DESIGN", "MISMATCH", "UNKNOWN")
 RTP_OK = ("VERIFIED", "NO-RTPS-EXPECTED", "NO-ENGINE", "NO-RTPS-IN-DESIGN")
@@ -71,8 +76,23 @@ GROUPS = (
     ("rtp_moved", "Builds, but an RTP moved: needs pinning"),
     ("rtp_unknown", "Builds, but its RTPs went unchecked (see why in the last column)"),
     ("stack", "Fails: stack overflow, the kernel needs reworking"),
+    ("blocked", "Fails: known, and waiting for hardware (upstream_blocked.json)"),
     ("other", "Fails: other errors (mostly not ported yet)"),
 )
+
+
+def load_blocked() -> dict:
+    """Artifact -> why it cannot be built here, from upstream_blocked.json.
+
+    Read straight from the checkout rather than carried through the build
+    action, so a blocked build needs no extra field in its status.json.
+    """
+    try:
+        data = json.loads(BLOCKED_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    names = data.get("artifacts") if isinstance(data, dict) else None
+    return names if isinstance(names, dict) else {}
 
 
 def read_stack(log_text: str) -> Optional[dict]:
@@ -180,8 +200,10 @@ def build_status(args: argparse.Namespace) -> dict:
     }
 
 
-def group_of(status: dict) -> str:
+def group_of(status: dict, blocked: Optional[dict] = None) -> str:
     if status.get("built"):
+        # A blocked build that starts building again is good news, so let it be
+        # reported on its RTPs like any other rather than hidden under blocked.
         if status.get("rtp") in RTP_OK:
             return "rtp_ok"
         if status.get("rtp") == "MISMATCH":
@@ -189,6 +211,8 @@ def group_of(status: dict) -> str:
         return "rtp_unknown"
     if status.get("stack"):
         return "stack"
+    if (blocked or {}).get(status.get("artifact")):
+        return "blocked"
     return "other"
 
 
@@ -208,12 +232,14 @@ def label(status: dict) -> str:
     return f"{unit} {status['model_type']}{mark}" if status.get("model_type") else unit + mark
 
 
-def detail(group: str, status: dict) -> str:
+def detail(group: str, status: dict, blocked: Optional[dict] = None) -> str:
     if group == "rtp_moved":
         return "; ".join(status.get("rtp_problems") or []) or "see verify_rtp.py"
     if group == "stack":
         stack = status["stack"]
         return f"declares {stack['declared']} B, needs {stack['needed']} B"
+    if group == "blocked":
+        return (blocked or {}).get(status.get("artifact"), "")
     if group == "other":
         return f"`{status['error']}`" if status.get("error") else "no error line found"
     problems = "; ".join(status.get("rtp_problems") or [])
@@ -221,9 +247,10 @@ def detail(group: str, status: dict) -> str:
 
 
 def summary_markdown(statuses: list[dict]) -> str:
+    blocked = load_blocked()
     grouped = {key: [] for key, _ in GROUPS}
     for status in statuses:
-        grouped[group_of(status)].append(status)
+        grouped[group_of(status, blocked)].append(status)
     lines = [f"### Dev-kit kernels by what they still need ({len(statuses)} builds)", "",
              "| Group | Builds | of them not ported |", "|---|---|---|"]
     for key, title in GROUPS:
@@ -235,15 +262,16 @@ def summary_markdown(statuses: list[dict]) -> str:
         lines += ["", f"<details><summary>{title}: {len(grouped[key])}</summary>", "",
                   "| Build | Detail |", "|---|---|"]
         for status in grouped[key]:
-            lines.append(f"| {label(status)} | {detail(key, status)} |")
+            lines.append(f"| {label(status)} | {detail(key, status, blocked)} |")
         lines += ["", "</details>"]
     return "\n".join(lines) + "\n"
 
 
 def summary_json(statuses: list[dict]) -> dict:
+    blocked = load_blocked()
     report = {key: [] for key, _ in GROUPS}
     for status in statuses:
-        report[group_of(status)].append(status)
+        report[group_of(status, blocked)].append(status)
     return report
 
 

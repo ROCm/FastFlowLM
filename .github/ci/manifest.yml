@@ -155,6 +155,7 @@ rules:
              ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
+             ".github/script/ci/devkit_xclbin_report.py",
              ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule

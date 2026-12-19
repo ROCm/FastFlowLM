@@ -50,8 +50,9 @@ class Modes(unittest.TestCase):
         r = plan("all")
         self.assertEqual(len(r["units"]), 1 + 2 + 3 + 1 + 1)
         self.assertIn({"unit": "MM/host", "model_type": "VISION", "artifact_name": "xclbins-MM_host_VISION",
-                       "ported": True}, r["units"])
-        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant", "ported": True},
+                       "ported": True, "blocked": None}, r["units"])
+        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant",
+                       "ported": True, "blocked": None},
                       r["units"])
         self.assertEqual(r["touched_models"], ["m:1b", "m:3b"])
 
@@ -297,7 +298,7 @@ class Ported(unittest.TestCase):
         self.assertEqual(r["unported"], 5)
         self.assertEqual(self.ported(r), [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
         self.assertIn({"unit": "Fam/prefill", "model_type": None, "artifact_name": "xclbins-Fam_prefill",
-                       "ported": False}, r["units"])
+                       "ported": False, "blocked": None}, r["units"])
         # m:3b uses only unported builds: they ship nothing, so it is not served.
         self.assertEqual(r["touched_models"], ["m:1b"])
 
@@ -336,6 +337,57 @@ class Ported(unittest.TestCase):
         units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
         known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
         self.assertEqual(sorted(xp.load_ported(text) - known), [])
+
+
+class BlockedBuilds(unittest.TestCase):
+    """upstream_blocked.json: known, waiting for hardware, so mode unported skips it."""
+    PORTED = {"xclbins-Dequant"}
+    BLOCKED = {"xclbins-Fam_prefill": "check_engine: needs make engine and an NPU run"}
+
+    def test_every_build_gets_a_blocked_field(self):
+        r = plan("all")
+        self.assertTrue(all(b["blocked"] is None for b in r["units"]))
+        self.assertEqual(r["blocked"], 0)
+
+    def test_the_reason_is_carried_through(self):
+        r = plan("all", blocked=self.BLOCKED)
+        got = {b["artifact_name"]: b["blocked"] for b in r["units"] if b["blocked"]}
+        self.assertEqual(got, self.BLOCKED)
+        self.assertEqual(r["blocked"], 1)
+
+    def test_unported_mode_skips_blocked_builds(self):
+        plain = plan("unported", ported=self.PORTED)
+        r = plan("unported", ported=self.PORTED, blocked=self.BLOCKED)
+        self.assertNotIn("xclbins-Fam_prefill", [b["artifact_name"] for b in r["units"]])
+        self.assertEqual(len(r["units"]), len(plain["units"]) - 1)
+        self.assertEqual(r["blocked"], 0)
+
+    def test_all_mode_still_builds_blocked_builds(self):
+        r = plan("all", ported=self.PORTED, blocked=self.BLOCKED)
+        self.assertIn("xclbins-Fam_prefill", [b["artifact_name"] for b in r["units"]])
+        self.assertEqual(sum(len(s) for s in r["shards"]), len(r["units"]))
+
+    def test_an_artifact_in_both_files_is_called_out(self):
+        r = plan("all", ported={"xclbins-Fam_prefill"}, blocked=self.BLOCKED)
+        self.assertTrue(any("in both" in reason and "xclbins-Fam_prefill" in reason
+                            for reason in r["reasons"]), r["reasons"])
+
+    def test_load_blocked(self):
+        self.assertEqual(xp.load_blocked(None), {})
+        self.assertEqual(xp.load_blocked('{"artifacts": {"a": "why"}}'), {"a": "why"})
+        for bad in ('{"artifacts": ["a"]}', '{"artifacts": {"a": 1}}', '[]'):
+            with self.assertRaises(ValueError):
+                xp.load_blocked(bad)
+
+    def test_the_repo_file_parses_and_names_real_builds(self):
+        blocked = xp.load_blocked(xp.read(xp.REPO_ROOT, xp.BLOCKED))
+        units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
+        known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
+        self.assertTrue(blocked, "upstream_blocked.json should not be empty while work is left")
+        self.assertEqual(sorted(set(blocked) - known), [])
+        ported = xp.load_ported(xp.read(xp.REPO_ROOT, xp.PORTED)) or set()
+        self.assertEqual(sorted(set(blocked) & ported), [],
+                         "an artifact cannot be both ported and blocked")
 
 
 class Cli(unittest.TestCase):

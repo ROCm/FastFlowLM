@@ -234,7 +234,38 @@ class Groups(unittest.TestCase):
             self.assertIn("`TypeError: dma_start()`", text)
             report = xr.summary_json(statuses)
             self.assertEqual({k: len(v) for k, v in report.items()},
-                             {"rtp_ok": 1, "rtp_moved": 1, "rtp_unknown": 0, "stack": 1, "other": 1})
+                             {"rtp_ok": 1, "rtp_moved": 1, "rtp_unknown": 0, "stack": 1,
+                              "blocked": 0, "other": 1})
+
+
+class BlockedGroup(unittest.TestCase):
+    """A failed build upstream_blocked.json names is sorted apart from the rest."""
+    BLOCKED = {"xclbins-Waiting": "check_engine: needs make engine and an NPU run"}
+
+    def failed(self, artifact):
+        return {"artifact": artifact, "unit": "U", "model_type": None, "ported": False,
+                "built": False, "stack": None, "error": "error: cmp failed", "rtp": None,
+                "rtp_problems": []}
+
+    def test_a_blocked_failure_leaves_the_other_group(self):
+        self.assertEqual(xr.group_of(self.failed("xclbins-Waiting"), self.BLOCKED), "blocked")
+        self.assertEqual(xr.group_of(self.failed("xclbins-Other"), self.BLOCKED), "other")
+        self.assertEqual(xr.group_of(self.failed("xclbins-Waiting"), {}), "other")
+
+    def test_a_stack_overflow_still_wins(self):
+        status = self.failed("xclbins-Waiting") | {"stack": {"declared": 2048, "needed": 2304}}
+        self.assertEqual(xr.group_of(status, self.BLOCKED), "stack")
+
+    def test_a_blocked_build_that_builds_is_reported_normally(self):
+        status = self.failed("xclbins-Waiting") | {"built": True, "rtp": "VERIFIED"}
+        self.assertEqual(xr.group_of(status, self.BLOCKED), "rtp_ok")
+
+    def test_the_reason_is_the_detail_column(self):
+        self.assertEqual(xr.detail("blocked", self.failed("xclbins-Waiting"), self.BLOCKED),
+                         self.BLOCKED["xclbins-Waiting"])
+
+    def test_the_repo_file_loads(self):
+        self.assertIsInstance(xr.load_blocked(), dict)
 
 
 if __name__ == "__main__":
