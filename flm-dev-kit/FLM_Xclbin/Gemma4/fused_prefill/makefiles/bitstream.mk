@@ -42,10 +42,16 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	@# part of the contract and have to be re-read after every relink.  This
 	@# design names its RTP buffers by role rather than with an %RTP prefix, so
 	@# the filter is on the names use_write_rtp was given in iron/.
-	cat ${@D}/*.prj/input_with_addresses.mlir | grep "aie.buffer" \
+	@# Upstream aiecc writes input_with_addresses.mlir beside the xclbin, not
+	@# one level down in <design>.mlir.prj/. The `[ -s ]` guard turns "the
+	@# scrape matched nothing" into a failure: this file is what the lock
+	@# check compares against, so an empty one would pass while checking
+	@# nothing.
+	cat ${@D}/input_with_addresses.mlir | grep "aie.buffer" \
 	  | grep -E "K_div_k|rtp_act|q_type|L_begin_attn|L_end_attn|window_size_attn" \
 	  | sed 's/.*address = \([0-9]*\).*sym_name = "\([^"]*\)".*/\2 \1/' \
 	  | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt > /dev/null
+	@[ -s build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt ] || { echo "error: no RTP buffers scraped from ${@D}/input_with_addresses.mlir"; exit 1; }
 	@echo "RTP addresses -> build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt"
 
 ${BITSTREAM_O_DIR}/from_iron/%.txt: ${MLIR_O_DIR}/%.mlir
