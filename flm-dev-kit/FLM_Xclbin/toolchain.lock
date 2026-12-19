@@ -92,8 +92,13 @@ LLVM_AIE_WHEEL_URL=https://github.com/Xilinx/llvm-aie/releases/download/nightly/
 LLVM_AIE_WHEEL_SHA256=85e374f32c44ee96d6eca29470bd23c07b22d78465c64ef41ac440fdc1caaffc
 
 # LLVM_AIE_FLM_VERSION is the Peano the FastFlowLM kernels were developed
-# with. It is kept because two builds CANNOT be made without it, and the
-# reason is arithmetic, not tuning:
+# with. NOTHING NEEDS IT ANY MORE. No Makefile, build.sh or .mk under
+# FLM_Xclbin selects it, and every build makes on LLVM_AIE_VERSION above. It is
+# kept as a fallback, and because dropping it is a separate decision from the
+# kernel work that made it unnecessary.
+#
+# It used to be required, and the history is worth keeping because it shows how
+# to read a stack failure. Two builds could not be made without it:
 #
 #   dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE=TEXT and MODEL_TYPE=SHARE
 #
@@ -113,20 +118,30 @@ LLVM_AIE_WHEEL_SHA256=85e374f32c44ee96d6eca29470bd23c07b22d78465c64ef41ac440fdc1
 #     ---------------
 #     buffers   63488      leaving exactly 2048 for the stack
 #
-# On LLVM_AIE_VERSION this core's stack needs 2304 bytes, not 2048: one
+# On LLVM_AIE_VERSION this core's stack wanted 2304 bytes, not 2048: one
 # function, dq_half2 (the Q4_K dequantiser in kernel/dequant_mm_acc16.h),
-# spills 256 more bytes of vector registers than it does on the older Peano.
-# 63488 + 2304 = 65792, which is more than 65536. The tile is 100% allocated
-# with no padding anywhere, so there is nothing to recover. It is impossible,
-# not tight. TEXT fails the same way with a different cause (it has 640 spare
-# bytes, but in the wrong place: the two pinned RTPs split bank 0 and the
-# stack must start below them). The three MODEL_TYPEs share one source file
-# and one memory map, and SHARE cannot be fixed at all, so both are built
-# with the older Peano instead.
+# spilled 256 more bytes of vector registers than on the older Peano. With the
+# tile 100% allocated, no address change could win back 256 bytes, so this was
+# read as impossible rather than tight.
 #
-# Do NOT "fix" this with aiecc's --no-measure-stack-size. The core really does
-# need 2304 bytes; hiding the measurement lets the stack grow into tab_a and
-# corrupt the dequant tables, silently.
+# That read was wrong, in a useful way: it treated the demand for stack as
+# fixed. The fix was to spill less. The kt loop in dq_q_g is now rolled
+# (#pragma clang loop unroll(disable)) instead of fully unrolled, so the bfp16
+# output stream's block registers stay in registers. dq_half2 then wants 960
+# bytes, the same as on the older Peano. TEXT measures 1856 and SHARE 2048
+# against the declared 2048, and no address moved anywhere. The lesson: when a
+# stack does not fit, ask what is asking for it before you move anything.
+#
+# SHARE now has NO headroom: 24 of its 32 cores measure exactly 2048 of 2048.
+# It builds, but it is the first thing a later kernel or Peano change breaks.
+# Rolling the inner j loop as well drops dq_half2 to 192 bytes of stack and
+# costs about 700 bytes of program memory per core, if margin is ever wanted.
+#
+# Do NOT "fix" a stack error with aiecc's --no-measure-stack-size. Hiding the
+# measurement lets the stack grow into a buffer and corrupt it, silently. The
+# one exception in this tree is Bonsai/prefill_overlay, whose core really does
+# have two stacks (one op per configuration, never both at once) and whose own
+# tools/check_stack.py checks each one; its Makefile says so.
 #
 # Changing Peano does NOT move RTP buffer addresses (the allocator lives in
 # mlir-aie, not in Peano), but a stack_size you raise BECAUSE of Peano does:

@@ -91,9 +91,10 @@ Two Peanos are installed, on purpose:
 | upstream main's pin | the default, `$PEANO_INSTALL_DIR` |
 | the older FastFlowLM one | `PEANO_INSTALL_DIR=$FLM_PEANO_INSTALL_DIR make ...` |
 
-**Use the default, main's.** That is the decision for this port. Section 6
+**Use the default, main's.** That is the decision for this port, and every
+build in the tree now makes with it: nothing selects the older one. Section 6
 covers the one thing the newer Peano changes - cores want a bigger stack - and
-what to do about it, and names the two builds that still need the older one.
+what to do about it.
 
 If you build outside the image, point `$FLM_AIE_ENV` at a script that sets up
 mlir-aie and Peano; `tools/rtp/build_one.sh` and `tools/rtp/sweep_mt.sh` source
@@ -2150,10 +2151,10 @@ both and says why:
 | default | `$PEANO_INSTALL_DIR` | what upstream main pins in its own `utils/peano-requirements.txt`, so the version main is tested against |
 | the older one | `PEANO_INSTALL_DIR=$FLM_PEANO_INSTALL_DIR` | the Peano the FastFlowLM kernels were developed with |
 
-**Use the default, main's.** That is the decision for this port. This section
-is the part you need while porting a unit; `toolchain.lock` has the full
-reasoning and the exact version strings, and `UPSTREAM_STATUS.md` records
-which units still need the older one.
+**Use the default, main's.** That is the decision for this port, and no build
+needs the older one any more (6.5). The older Peano is kept as a fallback only.
+This section is the part you need while porting a unit; `toolchain.lock` has
+the full reasoning and the exact version strings.
 
 ### 6.1 What changing Peano does and does not change
 
@@ -2248,39 +2249,55 @@ So on a tile whose free space is above the pinned RTPs, the cheapest fix is to
 leave every buffer alone and move the stack up into the hole, as long as the
 hole is still inside bank 0.
 
-### 6.5 The one unit this does not save
+### 6.5 The unit that looked impossible, and was not
 
-`dequant_mm_bfp16_acc16_512x1024` `SHARE` fails question 2. Its buffers add up
-to 63488 bytes, leaving exactly 2048 for the stack, and main's Peano wants
-2304. The tile is 100% allocated, so no address change of any kind can fix it.
-`toolchain.lock` carries the full buffer-by-buffer sum, and that is why the
-older Peano is still installed.
+This section used to say `dequant_mm_bfp16_acc16_512x1024` `SHARE` could not be
+built on main's Peano. That was wrong, and how it was wrong is the useful part.
 
-Its `TEXT` variant fails question 3 only. `TEXT` measures **2112** bytes on 32
-cores against a declared 2048, and it has 2816 bytes free - but its two pinned
-RTPs (5376 and 5440) cut bank 0, so the free space sits **above** the stack. A
-`stack_address` layout would fix it. That was not applied, because all three
-MODEL_TYPEs share one source file and one memory map and `SHARE` cannot be
-fixed at all.
+`SHARE` fails question 2 of 6.3. Its buffers add up to 63488 bytes, leaving
+exactly 2048 for the stack, and main's Peano measured 2304. The tile is 100%
+allocated, so no address change of any kind can help. That much was right, and
+the conclusion drawn from it - "impossible, build it with the older Peano" -
+followed only because the question stopped there.
 
-**This reaches a switches unit.** The variant that matters is per app:
+The question to ask next is **why the core wants that much stack**, not where to
+put it. One function, `dq_half2`, spilled 256 bytes more than on the older
+Peano. In `dq_q_g` the 4-iteration `kt` loop was `#pragma clang loop
+unroll(full)`; unrolled, all 16 bfp16 tiles of a group are in flight at once and
+the output stream's block registers go to the stack. The loop is now
+`unroll(disable)`. `dq_half2` wants 960 bytes again, the arithmetic and the
+store order are untouched, and the object code of the two MODEL_TYPEs that do
+not reach `dq_q_g` is byte-identical.
 
-| MODEL_TYPE | main's Peano | used by |
-|---|---|---|
-| `TEXT_W16` | **builds** | `LiquidAI/d1_switches` (`mm`), `d1q_switches` (`mm16`) |
-| `TEXT` | fails, placement | `LiquidAI/d1q_switches` (`mmq`) |
-| `SHARE` | fails, capacity - impossible | the two acc16 prefill switches |
+| MODEL_TYPE | was | now | declared |
+|---|---:|---:|---:|
+| `TEXT` | 2112 | **1856** | 2048 |
+| `SHARE` | 2304 | **2048** (24 cores), 1984 (8 cores) | 2048 |
 
-So **`LiquidAI/d1q_switches` as a whole must be built with the older Peano**,
-because one of its three apps needs `TEXT`. That is written into its ported
-`build.sh`. A switches unit is only as portable as its least portable leaf, so
-check every app's MODEL_TYPE before you decide which compiler a switches unit
-uses.
+No address moved, so no RTP moved, and `TEXT_W16` and `VISION` could not be
+disturbed. All four MODEL_TYPEs build on main's Peano and all four verify.
 
-Expect roughly this ratio over the remaining units: 12 of 14 slots needed
-nothing at all, one needed a relayout, one cannot be done without a kernel
-change. The units at risk are the ones that declare a small `stack_size` **and**
-pin a buffer directly above the stack.
+**`SHARE` now has no headroom at all**: 24 of its 32 cores measure exactly 2048
+of 2048. It is the first thing a later kernel or Peano change will break.
+Rolling the inner `j` loop as well drops `dq_half2` to 192 bytes of stack and
+costs about 700 bytes of program memory per core, if margin is ever wanted.
+
+**This reached three switches units**, all now unblocked on main's Peano:
+
+| MODEL_TYPE | used by |
+|---|---|
+| `TEXT_W16` | `LiquidAI/d1_switches` (`mm`), `d1q_switches` (`mm16`) |
+| `TEXT` | `LiquidAI/d1q_switches` (`mmq`), `Qwen3_5/prefill_switches_acc16` |
+| `SHARE` | `Qwen3_5/prefill_switches_acc16s` |
+
+A switches unit is still only as portable as its least portable leaf, so check
+every app's MODEL_TYPE before deciding which compiler a switches unit uses.
+Nothing under `FLM_Xclbin` selects the older Peano any more.
+
+The general lesson, worth more than the fix: **a stack that does not fit has two
+sides.** Moving buffers changes the supply; changing the kernel changes the
+demand. Question 2 of 6.3 only closes off the supply side. When the tile is
+full, go and read what the deepest function is doing.
 
 Keep `-ffunction-sections -fdata-sections -fstack-size-section` (step 3)
 whichever Peano you use: without them aiecc cannot measure and only warns,
@@ -2470,17 +2487,27 @@ this round:
     Qwen3_5/dflash2_layer
     Qwen3_8/gated_attention_verify
 
-**No single Peano builds all seven switches files.**
-`Qwen3_5/dflash2_layer`'s two glue kernels crash the older Peano with
+**Main's Peano now builds all seven switches files.** It did not when this
+section was written, and the way out is worth remembering.
+
+`Qwen3_5/dflash2_layer`'s two glue kernels crash the OLDER Peano with
 
     fatal error: error in backend: unable to legalize instruction:
         %39:_(p0) = G_PTRMASK %36:_, %38:_(s20)
 
-and that unit is the `draft` app of `verify_switches`. Upstream main's Peano
-compiles it fine. Meanwhile `dequant_mm_bfp16_acc16_512x1024`, which the two
-acc16 prefill variants need, only builds on the older Peano (section 6.5). So
-six of the seven were built with the older Peano and
-`qwen3_5_verify.switches` with main's. **Record which one you used.**
+and that unit is the `draft` app of `verify_switches`. Meanwhile
+`dequant_mm_bfp16_acc16_512x1024`, which the two acc16 prefill variants need,
+was believed to build only on the older Peano. Those two facts together meant
+no single Peano could build the folder, and six of the seven were built with
+the older one.
+
+The deadlock was not real. It rested on one half of it being a hard limit, and
+section 6.5 shows it was not: a one-line kernel change took the acc16 stack
+back under its budget on main's Peano. All seven now build with main's, and
+nothing under `FLM_Xclbin` selects the older Peano.
+
+**Still record which compiler you used.** A switches unit is only as portable
+as its least portable leaf, and the next one may genuinely split.
 
 ---
 
