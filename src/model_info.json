@@ -6646,5 +6646,61 @@
             "xetHash": "b7cbafceaa573a2941b9a5f4a7cb8404c010951a4028181869abbdf721b81bcd",
             "path": "vision_weight.q4nx"
         }
+    ],
+    "muse-glimmer1.5:30b": [
+        {
+            "type": "file",
+            "oid": "97aa7c4346c138fad3bc23886105bd055b401f1f",
+            "size": 4878,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "41232f25d8a446ababd481eed337fd81569b7106",
+            "size": 18020623480,
+            "lfs": {
+                "oid": "aa8f59f02309e7390ddf394898c7239e69b3392446b4e5ddf5631b840f55c1cd",
+                "size": 18020623480,
+                "pointerSize": 136
+            },
+            "xetHash": "bc5ca69f8aad9f3400e4b2f5f19abf71a6320e627441645b6934fd7dec974c18",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "9489d8dc16cfee56aab409ad31c1796b71f81a13",
+            "size": 28129897,
+            "lfs": {
+                "oid": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+                "size": 28129897,
+                "pointerSize": 133
+            },
+            "xetHash": "f89930c709b5f7103e260b59259e1197c070b4905f44d102d859b81c3d662f83",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "0752c077352892e324cf74c0cb69496d81f127d3",
+            "size": 80041,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "57cf3bfd886ecc129d2a8e529c76fb7c83942915",
+            "size": 17034,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "446dfcc9d96dfa1f0a79a7a3a5443f128adbb6ea",
+            "size": 3843787312,
+            "lfs": {
+                "oid": "671af399974d8ccf9d8c5cc195c161d3e2a2ff50df1258b1cb945a9be9e5773e",
+                "size": 3843787312,
+                "pointerSize": 135
+            },
+            "xetHash": "874068a4fc14558157df0da3b82773419085219720587040640c6dcaebe996c0",
+            "path": "vision_weight.q4nx"
+        }
     ]
 }
