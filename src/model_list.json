@@ -1384,6 +1384,44 @@
             }
         },
 
+        "ornith1.5-dflash": {
+            "9b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Ornith-1.5-9B-DFlash-NPU2",
+                "base_model": "ornith1.5:9b",
+                "xclbin_folder": "Qwen3.5-9B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Ornith-1.5-9B-DFlash-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Ornith-1.5-9B-DFlash-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Ornith-1.5-9B-DFlash-NPU2",
+                "size": 747382769,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "ornith1.5-dflash",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "9B+1.3B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 9.0
+            }
+        },
+
         "minicpm-v-4.7": {
             "1b": {
                 "tools": true,

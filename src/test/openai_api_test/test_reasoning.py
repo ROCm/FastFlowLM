@@ -233,8 +233,8 @@ def reads_nested_switch(api: Api) -> bool:
         return declared == "on"
     family = loaded_family(api)
     if family is not None:
-        return family in ("qwen3", "qwen3.5", "qwen3.5-dflash2", "ornith1.5", "minicpm5", "qwen4", "qwen4-dflash2",
-                          "lfm3", "lfm3-dspark")
+        return family in ("qwen3", "qwen3.5", "qwen3.5-dflash2", "ornith1.5", "ornith1.5-dflash", "minicpm5", "qwen4",
+                          "qwen4-dflash2", "lfm3", "lfm3-dspark")
     model = api.model.lower()
     return (model.startswith(("qwen3:", "qwen3-core:", "qwen4:", "qwen4-dflash2:")) or "qwen3.5" in model
             or "ornith1.5" in model or "minicpm5" in model or model.startswith(("lfm3:", "lfm3-dspark:")))
