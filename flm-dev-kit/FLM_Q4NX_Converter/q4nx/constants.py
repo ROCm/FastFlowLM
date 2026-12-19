@@ -51,6 +51,7 @@ class ModelArch(IntEnum):
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
     FLINT = auto()
+    MUSE_GLIMMER = auto()
     SWEEP_NEXT_EDIT = auto()
 
 
@@ -129,6 +130,9 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
     # RecursiveSI Flint 1.1 reports general.architecture = "flint".
     ModelArch.FLINT: ["flint"],
+    # Meta Muse Glimmer 1.5 reports general.architecture = "muse-glimmer"; its mmproj (arch "clip")
+    # resolves through general.basename "Muse-Glimmer-1.5".
+    ModelArch.MUSE_GLIMMER: ["muse-glimmer", "muse_glimmer"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -176,4 +180,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
     ModelArch.FLINT: "flint.json",
+    ModelArch.MUSE_GLIMMER: "muse_glimmer.json",
 }
