@@ -2,14 +2,15 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file dflash2_draft.hpp
-/// \brief the DFlash2 block-diffusion drafter of Qwen3.5-4B (vllm/Qwen3.5-4B-DFlash2), on the host or with its matrix
-///        products and context attention on the NPU
+/// \brief the DFlash2 block-diffusion drafter of Qwen3.5-4B (vllm/Qwen3.5-4B-DFlash2) or Qwen3.5-9B
+///        (SpaceB-Lab/Qwen3.5-9B-DFlash2), on the host or with its matrix products and context attention on the NPU
 /// \note Reads dflash_weight.q4nx (Q4_K or bfp16 matrices, bf16 norms / convolutions / selector) in place. One sequence.
-///       Per cycle: draft() = 8 rows (the anchor token + 7 mask tokens, the target's token embeddings), 5 sliding-window
+///       Per cycle: draft() = 8 rows (the anchor token + 7 mask tokens, the target's token embeddings), NL sliding-window
 ///       (2048) layers with two-tap grouped dynamic convolutions around attention and MLP, attending to the context's K/V
-///       (computed from the target's 5 taps by extend()) and to the block (non-causal), then the low-rank candidate
-///       selector over the top 16 raw target logits (the tied embedding) of each drafted row.
-///       The interface is inkling2_npu's dflash2::drafter; the shapes are the 4B's (head dim 256, 4 kv heads).
+///       (computed from the target's NTAP taps by extend()) and to the block (non-causal), then the low-rank candidate
+///       selector over the top 16 raw target logits (the target's lm_head) of each drafted row.
+///       The interface is inkling2_npu's dflash2::drafter; the shapes are the package's (dims()): the 4B's 5 layers of
+///       16 heads x 256 (4 kv heads) on 5 taps, the 9B's 6 layers of 32 heads x 128 (8 kv heads) on 8 taps.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -19,9 +20,21 @@
 
 namespace qwen35_dflash2 {
 
-constexpr int D = 2560, NTAP = 5, BLOCK = 8, NDRAFT = BLOCK - 1;
-constexpr int VOCAB = 248320;   // the tied embedding's rows (= the selector codebooks' rows)
-constexpr int KV_ROW = 5 * 2 * 1024;   // a position's k / v projections of the 5 layers: [layer][k, v][KVD]
+constexpr int BLOCK = 8, NDRAFT = BLOCK - 1;
+constexpr int VOCAB = 248320;   // the target's lm_head rows (= the selector codebooks' rows)
+
+/// \brief the drafter's shapes (load() reads them off the package's tensors and config.json); the defaults are the 4B's
+struct shape {
+    int D = 2560;      //!< hidden size (= the target's)
+    int NTAP = 5;      //!< target taps (fc: [D][NTAP D])
+    int NL = 5;        //!< layers
+    int H = 16, KVH = 4, HD = 256, FF = 9216;
+    float theta = 10000.0f;   //!< rope
+    int QD() const { return H * HD; }
+    int KVD() const { return KVH * HD; }
+    int KV_ROW() const { return NL * 2 * KVD(); }   //!< a position's k / v projections of all layers: [layer][k, v][KVD]
+    int KP() const { return 4 * D / 16; }           //!< a convolution's kernel projection rows: [conv 2][tap 2][D / 16 groups]
+};
 
 /// \brief a block of rows of a package matrix: uint8 [N][K/8][9] (bfp16ebs8) or, q4k, the FLM q4_k blocks
 ///        [N/32][K/256][4736] (N a multiple of 32)
@@ -41,8 +54,9 @@ public:
     virtual void run(int id, const float* X, int T, float* Y, int ldy) = 0;
 
     /// \brief the attention over the context ring (2048 slots, non-causal, bfp16 K and V^T caches on the device). Optional:
-    ///        attn_init(layers) before commit() asks for it; has_attention() says whether it will be there
-    virtual void attn_init(int layers) { (void)layers; }
+    ///        attn_init(layers, head dim) before commit() asks for it (q width 4096, kv width 1024); has_attention() says
+    ///        whether it will be there
+    virtual void attn_init(int layers, int hd) { (void)layers; (void)hd; }
     virtual bool has_attention() const { return false; }
     /// \brief position pos's K / V rows [KVD] (after k_norm and rope) of a layer into the ring slot pos % 2048; attn_flush()
     ///        sends what changed
@@ -71,7 +85,9 @@ public:
 
     /// \brief map PKG_DIR/dflash_weight.q4nx (or a .q4nx file path); throws on a missing or misshapen tensor
     void load(const std::string& path);
-    /// \brief the matrix products (all of the 5 layers' projections, the MLPs, fc) on `mm` from now on (after load();
+    /// \brief the loaded drafter's shapes
+    const shape& dims() const;
+    /// \brief the matrix products (all of the layers' projections, the MLPs, fc) on `mm` from now on (after load();
     ///        the backend outlives the drafter's use of it); nullptr: the host. extend() takes longer chunks than 8 rows
     ///        on the host
     void set_backend(matmul_backend* mm);
@@ -87,17 +103,17 @@ public:
     void restart(int pos);
     /// \brief positions whose K/V are known: [0, context_length())
     int context_length() const;
-    /// \brief the taps of positions [pos0, pos0 + n) ([n][NTAP][D] fp32, the target's) into the context K/V.
+    /// \brief the taps of positions [pos0, pos0 + n) ([n][NTAP][D] fp32, the target's; dims()) into the context K/V.
     ///        pos0 <= context_length(): rows from it on are recomputed (a rollback); a pos0 beyond it drops the older
     ///        context (the taps kept by the target are a window)
     void extend(int pos0, int n, const float* taps);
     /// \brief the Q4_K blocks of fc ([D][NTAP D]) and of the layers' k / v projections ([KVD][D] each, l0 k, l0 v, l1 k
-    ///        ..., KV_ROW rows together) for a prime on another matmul; false when one of them is not Q4_K
+    ///        ..., KV_ROW() rows together) for a prime on another matmul; false when one of them is not Q4_K
     bool prime_weights(const uint8_t** fc, std::vector<const uint8_t*>* kv) const;
     /// \brief x[n][D] = rms(x) hidden_norm: fc's output into the k / v projections' input
     void hidden_norm(float* x, int n) const;
     /// \brief extend() with fc, the hidden norm and the k / v projections done elsewhere: row(t) is position pos0 + t's
-    ///        k / v projections, bf16 [KV_ROW] (before k_norm and rope)
+    ///        k / v projections, bf16 [KV_ROW()] (before k_norm and rope)
     void extend_kv(int pos0, int n, const std::function<const uint16_t*(int t)>& row);
     /// \brief DIAG: the context K (v = false) or V row [KVD] of a layer at a position in [base, context_length())
     const float* ctx_row(int layer, int pos, bool v) const;

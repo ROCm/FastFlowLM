@@ -25,11 +25,22 @@
 #ifndef LMH_VOCAB
 #define LMH_VOCAB 248320
 #endif
+#ifndef LMH_XSPLIT
+#define LMH_XSPLIT 0
+#endif
+#ifndef LMH_MODEL_TYPE
+#define LMH_MODEL_TYPE "QWEN3_5_4B_Q4K"
+#endif
 static constexpr int D = LMH_D, COLS = 8, M_PER_ROUND = 1024, ROUNDS = (LMH_VOCAB + 1023) / 1024, ROWS = ROUNDS * 1024;
 static constexpr int KB = D / 256, BLK = 4736, X_PKT_ID = 0, W_PKT_ID = 1, NO_PKT = -1, LOOKAHEAD = 3, TOK = 8;
 static constexpr int B_SCALES = 0, B_MINS = 256, B_QS = 512, B_S = 4608, B_M = 4672;
 static constexpr size_t COL_BYTES = (size_t)4 * KB * BLK, XT = (size_t)D / 8 * 72, XST = (size_t)KB * 72;
-static constexpr size_t XBYTES = (2 * XT + 2 * XST + 63) / 64 * 64;   // the kernel's x buffer, padded to 64 B
+// The kernel's x buffer, padded to 64 B: [hi tiles][lo tiles][sum hi tiles][sum lo tiles]; with LMH_XSPLIT two halves
+// of XH bytes, [hi tiles][sum hi tiles] then [lo tiles][sum lo tiles], one per core of a vertical pair.
+static constexpr size_t XH = (XT + XST + 63) / 64 * 64;
+static constexpr size_t XBYTES = LMH_XSPLIT ? 2 * XH : (2 * XT + 2 * XST + 63) / 64 * 64;
+static constexpr size_t X_LO = LMH_XSPLIT ? XH : XT, XS_HI = LMH_XSPLIT ? XT : 2 * XT, XS_LO = LMH_XSPLIT ? XH + XT : 2 * XT + XST;
+static constexpr int X_LO_PKT_ID = 2;
 static constexpr npu_tiles IT[COLS] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 
 static ert_cmd_state wait_run(xrt::run& run, int ms) {
@@ -100,7 +111,7 @@ int main(int argc, char** argv) {
 
     xrt::device dev(0);
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
-    npu_app_manager* am = mgr.register_xclbin("build/QWEN3_5_4B_Q4K/xclbins/lm_head8.xclbin");
+    npu_app_manager* am = mgr.register_xclbin("build/" LMH_MODEL_TYPE "/xclbins/lm_head8.xclbin");
     npu_app app = am->create_app();
     const size_t wbytes = (size_t)ROUNDS * COLS * COL_BYTES;
     buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wbytes);
@@ -108,11 +119,12 @@ int main(int argc, char** argv) {
     buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(XBYTES);
     memset(y.data(), 0xFF, y.size() * 2);
 
-    // x: [hi tiles][lo tiles][sum hi tiles][sum lo tiles], a tile = [token 8][9 B]
+    // x: [hi tiles][lo tiles][sum hi tiles][sum lo tiles] (LMH_XSPLIT: [hi tiles][sum hi tiles][lo tiles][sum lo tiles]),
+    // a tile = [token 8][9 B]
     std::vector<double> xe((size_t)TOK * D), xs((size_t)TOK * D / 32);   // decoded hi + lo x, and its group sums
     for (int kt = 0; kt < D / 8; kt++)
         for (int t = 0; t < TOK; t++)
-            bfp_pair8(xb.data() + (size_t)kt * 72 + t * 9, xb.data() + XT + (size_t)kt * 72 + t * 9, &x[(size_t)t * D + 8 * kt],
+            bfp_pair8(xb.data() + (size_t)kt * 72 + t * 9, xb.data() + X_LO + (size_t)kt * 72 + t * 9, &x[(size_t)t * D + 8 * kt],
                       &xe[(size_t)t * D + 8 * kt]);
     for (int b = 0; b < KB; b++)
         for (int t = 0; t < TOK; t++) {
@@ -121,7 +133,7 @@ int main(int argc, char** argv) {
                 s[g] = 0;
                 for (int k = 0; k < 32; k++) s[g] += xe[(size_t)t * D + b * 256 + g * 32 + k];
             }
-            bfp_pair8(xb.data() + 2 * XT + (size_t)b * 72 + t * 9, xb.data() + 2 * XT + XST + (size_t)b * 72 + t * 9, s, d);
+            bfp_pair8(xb.data() + XS_HI + (size_t)b * 72 + t * 9, xb.data() + XS_LO + (size_t)b * 72 + t * 9, s, d);
             for (int g = 0; g < 8; g++) xs[(size_t)t * D / 32 + b * 8 + g] = d[g];
         }
 
@@ -149,9 +161,12 @@ int main(int argc, char** argv) {
     const uint32_t W_PER_COL = COL_BYTES / 2, W_PER_ROUND = W_PER_COL * COLS, W_PER_STREAM = W_PER_COL / 2;
     npu_sequence* seq = app.seq();
     seq->clear_cmds();
-    const uint32_t x_len = (uint32_t)XBYTES, y_col = 1024;
+    const uint32_t x_len = (uint32_t)(LMH_XSPLIT ? XH : XBYTES), y_col = 1024;
     seq->npu_dma_memcpy_nd(1, x_arg, MM2S, IT[0], npu_bd_id(0), it_channel_0, {0, 0, 0, 0}, {1, 1, 1, x_len}, {0, 0, 0, 1},
                            X_PKT_ID, 0, false, aggressive_cache);
+    if (LMH_XSPLIT)   // the lo half, to the lower core of each pair (bd 13: the rounds take 1-12)
+        seq->npu_dma_memcpy_nd(1, x_arg, MM2S, IT[0], npu_bd_id(13), it_channel_0, {0, 0, 0, (uint32_t)XH}, {1, 1, 1, x_len},
+                               {0, 0, 0, 1}, X_LO_PKT_ID, 0, false, aggressive_cache);
     for (int r = 0; r < ROUNDS; r++) {
         const int bo = (r % (LOOKAHEAD + 1)) * 3;
         const npu_bd_id bd_y = npu_bd_id(1 + bo), bd_wa = npu_bd_id(2 + bo), bd_wb = npu_bd_id(3 + bo);

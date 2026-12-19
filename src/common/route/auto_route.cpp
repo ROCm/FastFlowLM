@@ -107,16 +107,16 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 }
 
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
-// 86 current aie2p + HiPEP tag aliases (8/20/14/30/14); the CPU catalog drift check enforces coverage.
+// 87 current aie2p + HiPEP tag aliases (8/21/14/30/14); the CPU catalog drift check enforces coverage.
 constexpr std::array<std::string_view, 8> kTier0Tags = {
     "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
     "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
     "qwen3.8-flash-next-oga-hipep:125b-a6b",
 };
 
-constexpr std::array<std::string_view, 20> kTier1Tags = {
+constexpr std::array<std::string_view, 21> kTier1Tags = {
     "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
-    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
+    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.5-dflash2:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
     "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
     "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
     "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",

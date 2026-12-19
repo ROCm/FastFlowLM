@@ -14,6 +14,7 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 > - Qwen3.5-4B prefill, decoding and image input are faster from v1.0.15: see [Test System 2](#test-system-2-qwen35-4b-from-v1015) below.  
 > - Coming in v1.0.17: Qwen3.5-4B prefill (`qwen3.5:4b` and `qwen3.5-dflash2:4b`) is a further 1.5× to 2.2× faster, and `qwen3.5-dflash2:4b` decodes faster too: see [v1.0.17](#coming-in-v1017-faster-prefill) below.  
 > - `qwen3.5-dflash2:4b` (v1.0.15) decodes Qwen3.5-4B with a DFlash 2 draft, 1.37× faster on average and up to 2.5× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash24b-against-qwen354b-tps-greedy-decode) below.  
+> - `qwen3.5-dflash2:9b` (v1.0.17) decodes Qwen3.5-9B with a DFlash 2 draft, 2.0× faster on average and up to 3.3× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash29b-against-qwen359b-tps-greedy-decode) below. From v1.0.17 `qwen3.5:9b` itself decodes about 9% faster (a 4-bit output projection).  
 > - Under FLM's default NPU power mode (Performance)    
 > - Newer versions may deliver improved performance.
 > - Fine-tuned models show performance comparable to their base models.   
@@ -162,3 +163,29 @@ Same machine as Test System 2, FLM v1.0.15, NPU power mode Performance. `qwen3.5
 > - When a reply turns out to be unpredictable (fewer than 2 tokens per step after 8 steps), the tag decodes it one token at a time, which keeps open writing and CJK text within about 3% of `qwen3.5:4b`.
 > - The prompts here are short (up to 3k tokens). A step costs more as the context grows, so the gain shrinks with it and the 2-token bar rises (2.7 at 8k tokens of context): from 8k to 16k expect about 0.93× to 1.2×. Past about 16k tokens of context the tag decodes one token at a time, at the speed of `qwen3.5:4b`.
 > - The answers do not change beyond near-ties: top-100 KL divergence of the checked rows against one-token decoding, mean 0.0016. With `FLM_DISABLE_SPECULATION=1` the output is bit for bit that of `qwen3.5:4b`.
+
+---
+
+### 🚀 DFlash 2 draft: `qwen3.5-dflash2:9b` against `qwen3.5:9b` (TPS, greedy, decode)
+
+AMD Ryzen™ AI MAX+ 395 (Strix Halo), Linux, FLM v1.0.17, NPU power mode Performance. `qwen3.5-dflash2:9b` is Qwen3.5-9B decoded with SpaceB Lab's [DFlash 2 draft](https://huggingface.co/SpaceB-Lab/Qwen3.5-9B-DFlash2): the draft proposes 7 tokens per step and the NPU checks them in one 8-row pass (about 3.2 tokens per step on average here). Decoding speed is **prompt-dependent**: predictable text gains the most.
+
+| **Group** | **Prompts** | **`qwen3.5:9b`** | **`qwen3.5-dflash2:9b`** | **Speed-up** |
+|-----------|------------:|-----------------:|-------------------------:|-------------:|
+| Math | 12 | 10.7 | 35.5 | 3.32× |
+| Math (thinking on) | 8 | 10.7 | 32.8 | 3.06× |
+| Code (thinking on) | 6 | 10.7 | 32.4 | 3.02× |
+| Extraction / structured output | 12 | 10.5 | 27.8 | 2.64× |
+| Code | 12 | 10.7 | 26.0 | 2.43× |
+| Chat (thinking on) | 6 | 10.7 | 23.6 | 2.20× |
+| Chat | 12 | 10.7 | 20.7 | 1.94× |
+| Long documents (2-4k tokens) | 8 | 10.4 | 15.6 | 1.51× |
+| Creative writing | 10 | 10.7 | 16.0 | 1.50× |
+| Tool calls | 8 | 10.5 | 15.2 | 1.46× |
+| Chinese / Japanese / Korean | 10 | 10.7 | 11.8 | 1.11× |
+| **All 104 (total tokens / total time)** | **104** | **10.6** | **21.4** | **2.01×** |
+
+> - At most 256 to 384 new tokens per prompt (by group), `temperature 0`, `top_k 1`, no penalties; both tags on the same machine, one after the other.
+> - When a reply turns out to be unpredictable (fewer than about 1.5 tokens per step after 8 steps), the tag decodes it one token at a time, which keeps CJK text close to `qwen3.5:9b`.
+> - Long context gains less. A step checks its 8 positions against the whole context, which costs more per token of context than decoding one token (about 0.21 s per step at 8k tokens of context, against 0.10 s per token), so the bar rises with the context: about 1.6 tokens per step at 2k, 2.0 at 8k and 2.5 at 16k. On predictable replies expect about 1.9x of `qwen3.5:9b` at 2k tokens of context, 1.6x to 1.8x at 4k and 1.2x at 8k. Past about 16k tokens of context the tag decodes one token at a time, at the speed of `qwen3.5:9b`.
+> - The answers do not change beyond near-ties: over 55 prompts (text, code, tool calls, long documents, images, multi-turn chat) the mean top-20 KL divergence from `qwen3.5:9b` is 0.0007 (same top-1 token 99.5% of the time); against the BF16 model it scores 0.027 (same top-1 token 95.6% of the time), `qwen3.5:9b` 0.024 (96.1%). With `FLM_DISABLE_SPECULATION=1` the output is bit for bit that of `qwen3.5:9b`.
