@@ -323,7 +323,14 @@ private:
         run(k_qkv, Mp, L, b_x, w_layers[layer].qkv, b_qkv, t_qkv);
         auto t0 = clk::now();
         rope_inplace(ptr(b_qkv), L, cos, sin);
-        b_qkv.sync_range_to_device_exact(0, (size_t)L * QKV * sizeof(u16));
+        // The kernel's bf16 products run as bfp16 blocks of 8 along k; in p . v that is 8 keys, so the masked keys
+        // [L, up(L, 8)) of the last segment share the block exponent of v with the last real ones. Those rows are
+        // whatever the qkv product made of b_x's rows past L, i.e. of the last larger image: zero them, or the
+        // output depends on the images before (the keys past the block get a probability of exactly 0 and do not
+        // matter; every segment but the last has a multiple of 8 rows, see tower::encode's windows).
+        const int L8 = up(L, 8);
+        if (L8 > L) memset(ptr(b_qkv) + (size_t)L * QKV, 0, (size_t)(L8 - L) * QKV * sizeof(u16));
+        b_qkv.sync_range_to_device_exact(0, (size_t)L8 * QKV * sizeof(u16));
         t_rope += ms_since(t0);
         // one app per segment layout: the window layers and the full ones alternate
         const bool full = seg.size() == 2;
