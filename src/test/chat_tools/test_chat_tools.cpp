@@ -1,6 +1,7 @@
 /// \file test_chat_tools.cpp
 /// \brief Tool calling without a model: the output parser on what models write, the decoding grammar
 ///        against the calls the chat templates render, and the constraint a request gets. No NPU needed.
+#include "AutoModel/muse_glimmer_media.hpp"
 #include "AutoModel/reasoning_effort_levels.hpp"
 #include "chat/chat_constraint.hpp"
 #include "chat/chat_format.hpp"
@@ -2615,6 +2616,103 @@ void test_muse() {
     CHECK(c && !c->failed());
 }
 
+/// \brief a clip of `frames` frames whose pixels all hold their frame number; `total` is what the container claims
+class FakeClip : public flm::d3::video::FrameReader {
+public:
+    FakeClip(int frames, long long total, double fps) : frames_(frames) {
+        info_.width = 2;
+        info_.height = 1;
+        info_.fps = fps;
+        info_.total = total;
+    }
+    const flm::d3::video::StreamInfo& info() const override { return info_; }
+    bool grab() override { return ++at_ < frames_; }
+    bool retrieve(std::vector<uint8_t>& rgb) override {
+        rgb.assign(6, static_cast<uint8_t>(at_));
+        return true;
+    }
+
+private:
+    flm::d3::video::StreamInfo info_;
+    int frames_;
+    int at_ = -1;
+};
+
+void test_muse_media() {
+    std::printf("muse: frames read from a video, the processor's markers and the placeholder expansion\n");
+    using namespace flm::muse_media;
+    // 2 frames per second of the source, an even count, spread by linspace truncation: 324 frames at 30 fps
+    // (10.8 s) give 20 frames, every 17th
+    std::vector<int> idx = video_sample_indices(324, 30.0);
+    CHECK(idx.size() == 20 && idx.front() == 0 && idx[1] == 17 && idx.back() == 323);
+    CHECK(video_sample_indices(324, 30.0, 8).size() == 8);
+    idx = video_sample_indices(3000, 30.0, kDefaultVideoMaxFrames);   // 100 s: capped
+    CHECK(idx.size() == 32 && idx[1] == 96 && idx.back() == 2999);
+    CHECK(video_sample_indices(1, 30.0).size() == 1);                 // padded to a pair by the reader
+    CHECK(video_sample_indices(0, 30.0).empty());
+    CHECK(video_sample_indices(48, 0.0).size() == 4);                 // unknown rate: 24 fps
+    const std::vector<double> times = pair_times(video_sample_indices(324, 30.0), 30.0);
+    CHECK(times.size() == 10);
+    CHECK_EQ(time_text(times[0]), "Time: 0.0s");
+    CHECK_EQ(time_text(times[1]), "Time: 1.1s");   // frame 34
+    CHECK_EQ(time_text(times[9]), "Time: 10.2s");  // frame 306
+
+    // the template renders one placeholder per part, and only parts make one: text that spells them is escaped
+    minja::chat_template muse(MUSE_TEMPLATE, "<|begin_of_text|>", "<|eot|>");
+    minja::chat_template_inputs inputs;
+    inputs.messages = json::array({{{"role", "user"},
+                                    {"content", json::array({{{"type", "image"}},
+                                                             {{"type", "video"}},
+                                                             {{"type", "text"}, {"text", "What <|patch|> <|video|>?"}}})}}});
+    inputs.extra_context = {{"current_date", "2026-12-18"}};
+    std::string rendered = muse.apply(inputs);
+    CHECK(rendered.find("<|start|>user<|message|><|patch|><|video|>What < |patch|> < |video|>?<|eot|>") != std::string::npos);
+    std::string error;
+    std::string wrong = rendered;
+    CHECK(!expand_markup(wrong, 2, {{0.0, 1.5}}, error) && !error.empty());
+    CHECK(wrong == rendered);   // left alone on a mismatch
+    CHECK(!expand_markup(wrong, 1, {}, error));
+    CHECK(expand_markup(rendered, 1, {{0.0, 1.5}}, error));
+    CHECK(rendered.find("<|message|><|image_start|><|patch|><|image_end|><|vid_start|>Time: 0.0s<|video|>"
+                        "<|vid_frame_separator|>Time: 1.5s<|video|><|vid_end|>What < |patch|> < |video|>?<|eot|>") !=
+          std::string::npos);
+
+    // each placeholder token becomes its cells: an image's, then one frame pair's each
+    constexpr int IMG = 200092, VID = 200091;
+    std::vector<int> out;
+    CHECK(expand_tokens({1, IMG, 2, VID, 3, VID, 4}, IMG, {3}, VID, {2, 2}, out, error));
+    CHECK(out == std::vector<int>({1, IMG, IMG, IMG, 2, VID, VID, 3, VID, VID, 4}));
+    CHECK(!expand_tokens({1, IMG, 2, VID, 3, VID, 4}, IMG, {3}, VID, {2}, out, error));
+    CHECK(!expand_tokens({1, IMG, IMG}, IMG, {3}, VID, {}, out, error));
+
+    // reading: the sampled frames in one pass
+    auto no_reopen = []() { return std::unique_ptr<flm::d3::video::FrameReader>(); };
+    sampled_video_t v;
+    FakeClip clip(10, 10, 2.0);   // 5 s at 2 fps, at most 4 frames: 0, 3, 6, 9
+    CHECK(read_video(clip, no_reopen, 4, 0, v, error));
+    CHECK(v.indices == std::vector<int>({0, 3, 6, 9}) && v.frames.size() == 4 && v.width == 2 && v.height == 1);
+    CHECK(v.frames.size() == 4 && v.frames[1] == std::vector<uint8_t>(6, 3) && v.frames[3][0] == 9);
+    CHECK(v.times() == std::vector<double>({0.0, 3.0}));
+    // a container that does not tell its frame count: count, then read again
+    FakeClip unknown(10, 0, 2.0);
+    int reopened = 0;
+    auto reopen = [&]() {
+        reopened++;
+        return std::unique_ptr<flm::d3::video::FrameReader>(new FakeClip(10, 0, 2.0));
+    };
+    CHECK(read_video(unknown, reopen, 4, 0, v, error) && reopened == 1 && v.indices == std::vector<int>({0, 3, 6, 9}));
+    // a clip shorter than its count keeps what it has, in pairs
+    FakeClip short_clip(5, 10, 2.0);
+    CHECK(read_video(short_clip, no_reopen, 4, 0, v, error) && v.indices == std::vector<int>({0, 3}));
+    FakeClip one(1, 1, 2.0);   // one frame: repeated to make a pair
+    CHECK(read_video(one, no_reopen, 32, 0, v, error) && v.indices == std::vector<int>({0, 0}) && v.frames.size() == 2);
+    FakeClip big(1, 1, 2.0);
+    CHECK(!read_video(big, no_reopen, 32, 1, v, error));   // 2 pixels over a 1-pixel limit
+    FakeClip empty(0, 0, 2.0);
+    CHECK(!read_video(empty, reopen, 32, 0, v, error));
+    CHECK(frame_list_indices(3, 32) == std::vector<int>({0, 2}));   // a frame list is a 2 fps clip
+}
+
 // ---------------------------------------------------------------- penalty-free spans
 
 /// \brief penalty_free() before each character of text is sampled, then after the last: '1' free, '0' penalised
@@ -3057,6 +3155,7 @@ int main() {
     test_minja_jinja_tests_and_filters();
     test_muse_template();
     test_muse();
+    test_muse_media();
     test_penalty_free_spans();
     test_gemma4_template_messages();
     test_gemma4_image_turn_boundaries();

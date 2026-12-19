@@ -12,15 +12,37 @@
 ///       goes on; the answer and the last call end it with <|eot|>. The model always reasons;
 ///       reasoning_effort low / medium / high / xhigh (default) sets the template's "Reasoning
 ///       strength", none and minimal mean low, max means xhigh.
+///       Images and videos go through the engine's own vision tower (vision_weight.q4nx in the model folder;
+///       without it they are dropped with a warning): a message's "images" (data URLs or, from the CLI, file
+///       names) and "videos" (a data:video/... URL, or {"frames": [image data URLs]}), see muse_glimmer_media.hpp.
 
 #pragma once
 #include "AutoModel/automodel.hpp"
+#include "AutoModel/muse_glimmer_media.hpp"
+#include "image/image_reader.hpp"
+
+#include <memory>
 
 /************              Muse Glimmer family            **************/
 class MuseGlimmer : public AutoModel {
 private:
     /// \brief the template's reasoning_effort: low, medium, high or xhigh
     std::string reasoning_effort = "xhigh";
+
+    ImageReader image_reader_;
+    /// \brief cap on the cells of one image, passed to the engine (0: its default, 1024; at most 4096);
+    ///        FLM_MUSE_IMAGE_MAX_TOKENS sets it
+    int image_max_tokens_ = 0;
+    /// \brief cap on the frames read from one video (FLM_MUSE_VIDEO_MAX_FRAMES, 2..600; default 32)
+    int video_max_frames_ = flm::muse_media::kDefaultVideoMaxFrames;
+    /// \brief the video decoder (FFmpeg, loaded at run time on first use)
+    std::shared_ptr<flm::d3::video::FrameBackend> video_backend_;
+
+    /// \brief decode one image (a file name, or a base64 / data URL string)
+    bool load_image(const std::string& source, bool base64, image_data_t& out);
+    /// \brief decode and sample one video of a message's "videos"
+    /// \throws ModelRequestError (400 / 422) when it cannot be read
+    flm::muse_media::sampled_video_t load_video(const nlohmann::ordered_json& value, size_t index);
 
 public:
     MuseGlimmer(flm_rt::device* npu_device_inst);

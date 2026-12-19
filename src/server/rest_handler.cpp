@@ -322,6 +322,67 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
     return true;
 }
 
+/// @brief Check the shape of an inline video (Muse Glimmer): a base64 data URL of a video container, or a list of
+///        inline images (its frames). The model decodes it; this only refuses what can never be one.
+/// @note Frames are checked as images are (and, like them, left as bare base64).
+static bool validate_inline_video(json& video, ImageReader& reader, std::string& why) {
+    json* frames = nullptr;
+    if (video.is_array()) frames = &video;
+    else if (video.is_object() && video.contains("frames") && video.at("frames").is_array() && video.size() == 1)
+        frames = &video.at("frames");
+    if (frames) {
+        if (frames->empty()) {
+            why = "a video given as frames needs at least one frame";
+            return false;
+        }
+        for (size_t i = 0; i < frames->size(); ++i) {
+            auto& frame = (*frames)[i];
+            if (!frame.is_string()) {
+                why = "frames[" + std::to_string(i) + "] must be an inline image string";
+                return false;
+            }
+            if (!validate_inline_image(frame.get_ref<std::string&>(), reader, why)) {
+                why = "frames[" + std::to_string(i) + "]: " + why;
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!video.is_string()) {
+        why = "a video is a data:video/...;base64 URL or a list of inline images (its frames)";
+        return false;
+    }
+    const std::string& url = video.get_ref<const std::string&>();
+    if (starts_with_ci(url, "http://") || starts_with_ci(url, "https://")) {
+        why = "remote video URLs are not supported; send the video inline as a base64 data URL "
+              "(data:video/mp4;base64,...)";
+        return false;
+    }
+    const size_t comma = url.find(',');
+    if (!starts_with_ci(url, "data:") || comma == std::string::npos) {
+        why = "send the video inline as a base64 data URL (data:video/mp4;base64,...)";
+        return false;
+    }
+    std::string header = url.substr(5, comma - 5);
+    std::transform(header.begin(), header.end(), header.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string media_type = header.substr(0, header.find(';'));
+    if (media_type != "video/mp4" && media_type != "video/webm" && media_type != "video/quicktime" &&
+        media_type != "video/x-matroska" && media_type != "image/gif") {
+        why = "video data URLs take video/mp4, video/webm, video/quicktime, video/x-matroska or image/gif";
+        return false;
+    }
+    if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {
+        why = "data URL must be base64-encoded (data:video/...;base64,...)";
+        return false;
+    }
+    if (comma + 1 == url.size()) {
+        why = "the video data is empty";
+        return false;
+    }
+    return true;
+}
+
 /// @brief Check what the audio readers can decode, independent of the model's resample rate or channels.
 /// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
 ///       and probed on every turn before the model is loaded.
@@ -410,6 +471,42 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
                         return invalid(path + ".input_audio.data", "'input_audio.data' must be a string");
                     if (!validate_inline_audio(data->get_ref<const std::string&>(), why))
                         return invalid(path + ".input_audio.data", why);
+                } else if (*type == "video_url") {
+                    if (!is_user)
+                        return invalid(path + ".video_url", "videos are only supported in user messages");
+                    auto video = part.find("video_url");
+                    if (video == part.end() || !video->is_object())
+                        return invalid(path + ".video_url", "'video_url' must be an object");
+                    auto url = video->find("url");
+                    auto frames = video->find("frames");
+                    if ((url == video->end()) == (frames == video->end()))
+                        return invalid(path + ".video_url", "'video_url' takes exactly one of 'url' or 'frames'");
+                    if (url != video->end()) {
+                        if (!url->is_string())
+                            return invalid(path + ".video_url.url", "'video_url.url' must be a string");
+                        if (!validate_inline_video(*url, image_reader, why))
+                            return invalid(path + ".video_url.url", why);
+                    } else {
+                        if (!frames->is_array())
+                            return invalid(path + ".video_url.frames", "'video_url.frames' must be an array of inline images");
+                        if (!validate_inline_video(*frames, image_reader, why))
+                            return invalid(path + ".video_url.frames", why);
+                    }
+                }
+            }
+        }
+        if (auto values = message.find("videos"); values != message.end()) {
+            // An explicit empty array or null is not media, as for images and audios below.
+            if (values->is_null() || (values->is_array() && values->empty())) {
+                message.erase(values);
+            } else {
+                const std::string path = message_param + ".videos";
+                if (!values->is_array()) return invalid(path, "must be an array of inline videos");
+                if (!is_user) return invalid(path, "videos are only supported in user messages");
+                for (size_t i = 0; i < values->size(); ++i) {
+                    std::string why;
+                    if (!validate_inline_video((*values)[i], image_reader, why))
+                        return invalid(path + "[" + std::to_string(i) + "]", why);
                 }
             }
         }
@@ -470,6 +567,7 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
         std::string merged_text;
         nlohmann::ordered_json::array_t merged_images;
         nlohmann::ordered_json::array_t merged_audio;
+        nlohmann::ordered_json::array_t merged_videos;
 
         if (message["content"].is_string()) {
             // Simple format: just text
@@ -517,6 +615,13 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                 else if (*type == "input_audio") {
                     merged_audio.push_back(contentItem.at("input_audio").at("data"));
                 }
+                else if (*type == "video_url") {
+                    // a data URL, or {"frames": [images]}; only models with video input read them (see
+                    // prepare_chat_messages_for_model)
+                    const auto& video = contentItem.at("video_url");
+                    if (video.contains("url")) merged_videos.push_back(video.at("url"));
+                    else merged_videos.push_back({ {"frames", video.at("frames")} });
+                }
             }
         }
 
@@ -535,6 +640,9 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
         }
         if (!merged_audio.empty()) {
             new_message["audios"] = merged_audio;
+        }
+        if (!merged_videos.empty()) {
+            new_message["videos"] = merged_videos;
         }
         
 
@@ -612,7 +720,7 @@ static bool continue_request_from_openai(const json& request, const json& messag
 ///@return the message for the client, empty when the message can be continued
 static std::string continue_final_message_error(const json& messages) {
     const json& last = messages.back();
-    if (last.contains("images") || last.contains("audios")) {
+    if (last.contains("images") || last.contains("audios") || last.contains("videos")) {
         return "continue_final_message requires the final assistant message to be text only";
     }
     const std::string text = last.value("content", std::string());
@@ -2161,6 +2269,18 @@ std::optional<chat_error> validate_auto_media_shape(const json& messages) {
                     const auto data = input->find("data");
                     if (data == input->end() || !data->is_string() || data->get_ref<const std::string&>().empty())
                         return invalid(path + ".input_audio.data", "'input_audio.data' must be a string");
+                } else if (*type == "video_url") {
+                    if (!is_user)
+                        return invalid(path + ".video_url", "videos are only supported in user messages");
+                    const auto video = part.find("video_url");
+                    if (video == part.end() || !video->is_object())
+                        return invalid(path + ".video_url", "'video_url' must be an object");
+                    const auto url = video->find("url");
+                    const auto frames = video->find("frames");
+                    const bool has_url = url != video->end() && url->is_string() && !url->get_ref<const std::string&>().empty();
+                    const bool has_frames = frames != video->end() && frames->is_array() && !frames->empty();
+                    if (has_url == has_frames)
+                        return invalid(path + ".video_url", "'video_url' takes exactly one of 'url' or 'frames'");
                 }
             }
         }
@@ -2306,6 +2426,15 @@ bool prepare_chat_messages_for_model(
         error_message = "'messages' must contain at least one non-empty message";
         error_param = "messages";
         return false;
+    }
+    if (dynamic_cast<MuseGlimmer*>(&model) == nullptr) {
+        for (size_t m = 0; m < out_messages.size(); ++m) {
+            if (out_messages[m].contains("videos")) {
+                error_message = "this model does not take video input";
+                error_param = "messages";
+                return false;
+            }
+        }
     }
     if (active_tool_reasoning) {
         flm::chat::apply_active_tool_reasoning(out_messages, original_messages, original_indices);
@@ -3081,7 +3210,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     for (const auto& message : *msgs) {
         if (!message.is_object() || !message.contains("role") || !message.at("role").is_string())
             return make_error(400, "Expected a chat message with a role", "messages");
-        if (has_value(message, "images") || has_value(message, "audios"))
+        if (has_value(message, "images") || has_value(message, "audios") || has_value(message, "videos"))
             return make_error(400, "Only text content can be previewed", "messages");
         if (has_value(message, "tool_calls")) {
             const auto& calls = message.at("tool_calls");
@@ -4117,6 +4246,10 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
             }
             if (messages.empty()) {
                 bad_request("'" + at(i) + "' must contain at least one non-empty message", "batch_messages");
+                return;
+            }
+            if (std::any_of(messages.begin(), messages.end(), [](const json& m) { return m.contains("videos"); })) {
+                bad_request(at(i) + ": video input is not supported with batch_messages", "batch_messages");
                 return;
             }
             for (const auto& frames : raw_rgb8) {

@@ -10,6 +10,8 @@
 ///       KV heads, a 2048-token sliding window on 3 layers of 4 and no RoPE on the
 ///       4th (full) one, sandwich norms, a soft-capped Q4_K lm_head. Q4_K body.
 ///       MUSE_HOST=1 runs everything on the host (bring-up and comparisons).
+///       Images and video go through the engine's own vision tower (prefill()'s
+///       muse_glimmer_payload_t, contract below).
 #pragma once
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -19,7 +21,53 @@
 #include "utils/utils.hpp"
 #include "causal_lm.hpp"
 #include "flm_state_api.h"
+#include <cstdint>
 
+
+// ---- images and video (the engine's own vision tower, vision_weight.q4nx) ------------------------------------------
+//
+// Contract with the frontend:
+//   * Pixels: RGB8, height x width x 3 bytes, row-major, no padding, exactly as decoded. Borrowed: read only during
+//     prefill(). The engine resizes (Pillow's Lanczos), normalizes (u8 / 127.5 - 1) and patchifies itself.
+//   * Image: gh x gw cells of 28 x 28 pixels, one <|patch|> token (muse_glimmer_npu::image_token_id) per cell, raster
+//     order. image_grid_for() gives the grid: the one closest to the image's aspect ratio with at most max_tokens cells
+//     (0: 1024, the engine's default; at most 4096, the model's cap); a tie takes the grid with more cells. grid_h /
+//     grid_w > 0 force a grid (the frontend's own smart resize, e.g. to match another processor).
+//   * Video: frames paired in order (0, 1), (2, 3), ..; an odd count repeats the last frame. Every pair is gh x gw cells
+//     of 56 x 56 pixels (at most 256 per pair; the 2 x 2 patches of a 28-pixel cell are pooled), one <|video|> token
+//     (video_token_id) per cell, raster order, pair after pair. All frames of a video have one size.
+//   * The prompt holds exactly the placeholders of the payload: the n-th <|patch|> of the prompt takes the n-th image
+//     row (images in payload order), the n-th <|video|> the n-th video row. prefill() throws on any other count. The
+//     text around them (image / frame markers, timestamps) is the frontend's.
+//   * The rows replace the placeholders' embeddings before the model's first (weightless) RMS norm.
+//   * The tower runs on the NPU (vision_mm_acc16.xclbin + vision_attn.xclbin, set up on the first image) or on the
+//     host (MUSE_VISION_NPU=0, MUSE_HOST=1, or the xclbins missing). MUSE_VISION=0 leaves the tower out.
+
+/// \brief one image
+struct muse_glimmer_image_t {
+    const uint8_t* rgb = nullptr;   ///< height x width x 3
+    int height = 0;
+    int width = 0;
+    int max_tokens = 0;             ///< cap on the cells (0: 1024; at most 4096)
+    int grid_h = 0, grid_w = 0;     ///< > 0: this grid of 28-pixel cells instead (grid_h * grid_w <= 4096)
+};
+
+/// \brief one video
+struct muse_glimmer_video_t {
+    const uint8_t* const* frames = nullptr;   ///< num_frames pointers to height x width x 3
+    int num_frames = 0;
+    int height = 0;
+    int width = 0;
+    int grid_h = 0, grid_w = 0;               ///< > 0: this grid of 56-pixel cells per pair instead (<= 256 cells)
+};
+
+/// \brief the optional payload of prefill()
+struct muse_glimmer_payload_t {
+    const muse_glimmer_image_t* images = nullptr;
+    int num_images = 0;
+    const muse_glimmer_video_t* videos = nullptr;
+    int num_videos = 0;
+};
 
 class muse_glimmer_npu : public causal_lm{
 public:
@@ -72,6 +120,26 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    // ---- vision (see the contract above) -------------------------------------
+    static constexpr int image_token_id = 200092;   ///< <|patch|>: one per image cell
+    static constexpr int video_token_id = 200091;   ///< <|video|>: one per video cell of a frame pair
+    static constexpr int image_cell_pixels = 28;
+    static constexpr int video_cell_pixels = 56;
+    static constexpr int max_image_tokens = 4096;
+    static constexpr int default_image_tokens = 1024;
+    static constexpr int max_video_pair_tokens = 256;
+
+    /// \brief vision_weight.q4nx is in the model folder and the tower is on (MUSE_VISION=0 turns it off)
+    bool has_vision_tower() const;
+    /// \brief the cells of an image (grid_h x grid_w); max_tokens 0: 1024
+    static void image_grid_for(int height, int width, int max_tokens, int& grid_h, int& grid_w);
+    /// \brief the <|patch|> tokens of an image
+    static int image_tokens_for(int height, int width, int max_tokens = 0);
+    /// \brief the cells of one frame pair of a video (grid_h x grid_w)
+    static void video_grid_for(int height, int width, int& grid_h, int& grid_w);
+    /// \brief the <|video|> tokens of a video: (num_frames + 1) / 2 pairs of video_grid_for cells
+    static int video_tokens_for(int height, int width, int num_frames);
 
 private:
     struct Impl;

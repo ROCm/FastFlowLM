@@ -13,11 +13,12 @@
 #include <cstdint>
 #include <vector>
 
-/// \brief one image or audio clip of a prompt: the tokens it was expanded into
+/// \brief one image, audio clip or video of a prompt: the tokens it was expanded into
 struct prompt_media_t {
     static constexpr int kImage = 0;
     static constexpr int kAudio = 1;
-    static constexpr int kKinds = 2;
+    static constexpr int kVideo = 2;
+    static constexpr int kKinds = 3;
     int kind = kImage;     ///< which payload list it sits in; each list is dropped from the front
     size_t begin = 0;      ///< its first token in the prompt
     size_t end = 0;        ///< one past its last token

@@ -199,6 +199,77 @@ void test_hashes() {
     plan = plan_prompt_reuse(turn1, turn2b, media_b, &red);
     CHECK(plan.reason == prompt_reuse_t::kPrefix && plan.skipped_media[prompt_media_t::kImage] == 1);
 }
+
+constexpr int VID = 904;   // video frame-pair placeholder
+constexpr int SEP = 905;   // text between a video's pairs (separator and timestamp)
+
+/// \brief Muse Glimmer's layout: an image's rows, then a video of `pairs` pairs of `cells` rows with text between them
+std::vector<int> image_and_video(size_t image, size_t pairs, size_t cells, std::vector<int> tail) {
+    std::vector<int> t = {1};
+    t.insert(t.end(), image, IMG);
+    t.push_back(2);
+    for (size_t g = 0; g < pairs; g++) {
+        t.push_back(SEP);
+        t.insert(t.end(), cells, VID);
+    }
+    t.push_back(3);
+    t.insert(t.end(), tail.begin(), tail.end());
+    return t;
+}
+
+std::vector<prompt_media_t> image_and_video_media(const std::vector<int>& tokens, size_t image, size_t video,
+                                                  uint64_t image_hash, uint64_t video_hash) {
+    auto media = images(tokens, {image});
+    media[0].hash = image_hash;
+    prompt_media_from_counts(tokens, VID, {video}, prompt_media_t::kVideo, media);
+    media[1].hash = video_hash;
+    return media;
+}
+
+void test_muse_same_tokens_other_media() {
+    std::printf("muse: the same token ids with another image or video do not reuse the rows\n");
+    // turn 1: an image and a 3-pair video, then a reply; turn 2 resends them and asks more
+    const std::vector<int> turn1 = image_and_video(4, 3, 2, {7});
+    const std::vector<int> turn2 = image_and_video(4, 3, 2, {7, 8, 9});
+    const auto read = image_and_video_media(turn1, 4, 6, 0xa, 0xb);
+    CHECK(read[1].kind == prompt_media_t::kVideo && read[1].begin == 7 && read[1].end == 15);   // all 3 pairs, text between
+
+    // the same picture and clip: both are in the skip, nothing goes to the tower again
+    auto plan = plan_prompt_reuse(turn1, turn2, image_and_video_media(turn2, 4, 6, 0xa, 0xb), &read);
+    CHECK(plan.reason == prompt_reuse_t::kPrefix && plan.skip == turn1.size());
+    CHECK(plan.skipped_media[prompt_media_t::kImage] == 1 && plan.skipped_media[prompt_media_t::kVideo] == 1);
+    CHECK(plan.media_end == 0);
+
+    // another picture of the same size, same tokens: the context is dropped and both items are read in again
+    plan = plan_prompt_reuse(turn1, turn2, image_and_video_media(turn2, 4, 6, 0xc, 0xb), &read);
+    CHECK(plan.reason == prompt_reuse_t::kMediaChanged && plan.clear && plan.skip == 0);
+    CHECK(plan.skipped_media[prompt_media_t::kImage] == 0 && plan.skipped_media[prompt_media_t::kVideo] == 0);
+    CHECK(plan.media_end == 15);
+
+    // another clip with the same frame count and size, same tokens
+    plan = plan_prompt_reuse(turn1, turn2, image_and_video_media(turn2, 4, 6, 0xa, 0xd), &read);
+    CHECK(plan.reason == prompt_reuse_t::kMediaChanged && plan.clear && plan.skip == 0);
+    CHECK(plan.skipped_media[prompt_media_t::kVideo] == 0);
+
+    // the very same request with another picture: whole prompt, read in again either way
+    plan = plan_prompt_reuse(turn2, turn2, image_and_video_media(turn2, 4, 6, 0xc, 0xb), &read);
+    CHECK(plan.clear && plan.skip == 0 && plan.skipped_media[prompt_media_t::kImage] == 0);
+
+    // a history that ends between two pairs of the video ends inside it
+    const std::vector<int> between(turn1.begin(), turn1.begin() + 11);
+    plan = plan_prompt_reuse(between, turn2, image_and_video_media(turn2, 4, 6, 0xa, 0xb), &read);
+    CHECK(plan.reason == prompt_reuse_t::kInsideMedia && plan.clear);
+
+    // the image cached, the video new after it: only the video goes in, its rows end in the first chunk
+    const std::vector<int> head(turn1.begin(), turn1.begin() + 6);   // 1, 4 image rows, 2
+    const std::vector<prompt_media_t> head_read = images(head, {4});
+    std::vector<prompt_media_t> head_hashed = head_read;
+    head_hashed[0].hash = 0xa;
+    plan = plan_prompt_reuse(head, turn2, image_and_video_media(turn2, 4, 6, 0xa, 0xb), &head_hashed);
+    CHECK(plan.reason == prompt_reuse_t::kPrefix && plan.skip == 6);
+    CHECK(plan.skipped_media[prompt_media_t::kImage] == 1 && plan.skipped_media[prompt_media_t::kVideo] == 0);
+    CHECK(plan.media_end == 15 - 6);
+}
 }  // namespace
 
 int main() {
@@ -210,6 +281,7 @@ int main() {
     test_counts();
     test_audio_brackets();
     test_hashes();
+    test_muse_same_tokens_other_media();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
