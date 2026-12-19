@@ -7,12 +7,12 @@ NPU2 is done. What is left needs either a kernel rework or a test on the NPU.
 ## Where things stand
 
 The "Dev-kit xclbins" CI run in `all` mode,
-[50435089926](https://github.com/ROCm/FastFlowLM/actions/runs/50435089926),
+[50441735729](https://github.com/ROCm/FastFlowLM/actions/runs/50441735729),
 tried all 293 builds and passed.
 
 - **281 builds are ported** (`upstream_ported.json`). They build on upstream
   mlir-aie with Peano main, and their RTPs were checked against the engines
-  with `tools/rtp/verify_rtp.py`.
+  with `tools/rtp/verify_rtp.py`: in that run, 0 moved and 0 unchecked.
 - **12 builds are not ported.** They are listed below.
 
 An **RTP** (run-time parameter) is a small buffer the host writes at a fixed
