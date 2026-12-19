@@ -691,6 +691,17 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         flm::catalog::is_rerank_model(supported_models.get_model_info(default_model_tag).second);
     reranking_enabled = rerank_only;
     if (rerank_only) ensure_rerank_model_loaded(default_model_tag);
+    const bool tts_only = supported_models.is_model_supported(default_model_tag) &&
+        flm::is_tts_family(supported_models.get_model_info(default_model_tag).second
+                               .value("details", json::object()).value("family", std::string()));
+    if (tts_only || !args.tts_tag.empty()) {
+        try {
+            ensure_tts_model_loaded(tts_only ? default_model_tag : args.tts_tag);
+        } catch (const std::exception& e) {
+            header_print("ERROR", "Failed to load the text-to-speech model: " << e.what());
+            exit(EXIT_FAILURE);
+        }
+    }
     // Initialize chat bot with default model
 #ifndef FLM_NO_AUDIO
     if (this->asr) {
@@ -715,7 +726,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
     }
 
-    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
+    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only && !tts_only) {
         if (!supported_models.is_model_supported(default_model_tag)) {
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
@@ -1010,6 +1021,11 @@ std::optional<json> RestHandler::generation_model_error(const std::string& model
                                {"type", "invalid_request_error"},
                                {"param", "model"}, {"code", 400}}}};
     }
+    if (flm::is_tts_family(supported_models.get_model_info(tag).second.value("details", json::object()).value("family", std::string()))) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a text-to-speech model, not a generation model; use POST /v1/audio/speech."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
     return std::nullopt;
 }
 
@@ -1096,7 +1112,7 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
     std::string ensure_tag = model_tag;
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
-    const bool sidecar_r2t2 = asr_family == "r2t2";
+    const bool sidecar_r2t2 = flm::is_qwen3_asr_family(asr_family);
     switch (downloader.is_model_downloaded(ensure_tag, false, /*fast_check=*/true)) {
         case ModelDownloader::ModelStatus::Ready:
             break;
@@ -4279,7 +4295,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             if (max_loaded_models == 2) asr_chunk = asr_sidecar_prefill_chunk;
         } else if (!model.empty() && supported_models.is_model_supported(supported_models.rectify_model_tag(model))) {
             auto [asr_tag, asr_info] = this->supported_models.get_model_info(model);
-            if (asr_info.contains("details") && asr_info["details"].value("family", "") == "r2t2") {
+            if (asr_info.contains("details") && flm::is_qwen3_asr_family(asr_info["details"].value("family", ""))) {
                 std::string refusal;
                 auto* chat = ensure_model_loaded(model, "", &refusal);
                 if (!chat) throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);

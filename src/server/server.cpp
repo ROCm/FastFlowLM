@@ -1017,7 +1017,19 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             staged.version(res_ptr->version());
             // A handler that owns its status (System One: 422 {"detail": ...}) wraps its reply as
             // {"__http_status": code, "__http_body": body}.
-            if (response_data.is_object() && response_data.contains("__http_status")) {
+            if (response_data.is_object() && response_data.contains("__http_body_bytes")) {
+                // A binary body (POST /v1/audio/speech): {"__http_body_bytes": bytes, "__content_type": type,
+                // "__http_headers": {name: value}}; the bytes are never dumped as JSON.
+                staged.result(http::status::ok);
+                staged.body() = response_data["__http_body_bytes"].get<std::string>();
+                staged.set(http::field::content_type, response_data.value("__content_type", std::string("application/octet-stream")));
+                if (response_data.contains("__http_headers")) {
+                    for (const auto& [name, value] : response_data["__http_headers"].items())
+                        staged.set(name, value.get<std::string>());
+                }
+                staged.prepare_payload();
+            }
+            else if (response_data.is_object() && response_data.contains("__http_status")) {
                 staged.result(static_cast<http::status>(response_data["__http_status"].get<int>()));
                 staged.body() = flm::error_model::dump_json(response_data["__http_body"]);
                 staged.set(http::field::content_type, "application/json");

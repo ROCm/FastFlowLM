@@ -1560,13 +1560,15 @@ ENGINES = {
     ("embedding_gemma2",):                   ("embed-gemma2",),
     ("d3",):                                 ("d3",),
     ("whisper",):                            ("whisper-v3", "whisper"),
-    # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
-    # its streaming frontend.
-    ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # r2t2 (Confucius4-R2T2) and qwen3-asr (Qwen3-ASR-1.7B) run on the qwen3_asr
+    # engine; qwen3_asr_stream is r2t2's streaming frontend.
+    ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2", "qwen3-asr"),
     # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
     ("cohere_asr",):                         ("cohere-transcribe2",),
     # Parakeet-TDT: its engine and its server frontend (src/common/parakeet_tdt).
     ("parakeet_tdt",):                       ("parakeet-tdt-v2", "parakeet-tdt-v3"),
+    # Qwen3-TTS: its engine and its server frontend (src/common/qwen3_tts).
+    ("qwen3_tts",):                          ("qwen3-tts",),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
@@ -1632,6 +1634,7 @@ SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("parakeet_tdt frontend", r"src/(common|include)/parakeet_tdt/", ("parakeet-tdt-v2", "parakeet-tdt-v3")),
+    ("qwen3_tts frontend", r"src/(common|include)/qwen3_tts/", ("qwen3-tts",)),
     # each embedding frontend serves its own family (first match wins: before the shared embedding code)
     ("embed-gemma frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_gemma_embedding\.", ("embed-gemma",)),
     ("embed-gemma2 frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_embedding_gemma2\.",
@@ -1653,6 +1656,8 @@ SUBSYSTEMS = (
     # /v1/rerank dispatches to Qwen3_Reranker alone; with no family it ran the
     # rerank suite on nothing (its pr list is empty).
     ("rerank endpoint", r"src/server/rerank_handler\.cpp$", ("qwen3-reranker",)),
+    # /v1/audio/speech dispatches to Qwen3TTS alone.
+    ("speech endpoint", r"src/server/speech_handler\.cpp$", ("qwen3-tts",)),
 )
 
 # The oga-hipep backend, in the Windows XRT package only, runs on the GPU the
@@ -1897,7 +1902,7 @@ ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b
 
 
 # The npu_test suites, in run order; "all" when a change is not scoped.
-SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "rerank", "decision", "asr", "shutdown")
+SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "rerank", "tts", "decision", "asr", "shutdown")
 
 # Test-side files that matter to one suite only. Anything else in npu_test
 # (the client, server, harness, plan) runs every suite.
@@ -1907,6 +1912,7 @@ TEST_SCOPES = (
     (r"\.github/script/npu_test/assets/d3_goldens[^/]*\.jsonl$", {"decision"}),
     (r"\.github/script/npu_test/assets/(vision/|test_image1\.jpg$)", {"chat"}),
     (r"src/test/openai_api_test/test_rerank\.py$", {"rerank"}),
+    (r"src/test/openai_api_test/test_tts\.py$", {"tts"}),
     (r"src/test/(openai_api_test|openai_usage)/", {"api"}),
     # The Gemma4-open bundle and its NPU tests run with chat (the model-
     # extension contracts are OUTSIDE_BUILD_AND_TEST: cpu-tests.yml).
@@ -1952,20 +1958,20 @@ def gpu_suite_test(path: str) -> bool:
 # family of such models needs no line here. npu_test/plan.py reads the same
 # labels from `flm list --json`.
 LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings", "embedding"),
-                ("transcription", "asr"))
+                ("transcription", "asr"), ("tts", "tts"))
 # The same for the known families of such models, for an entry with no label
 # or a family the given catalog does not list (a removed one, or no catalog at
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding", "embed-gemma2": "embedding",
-                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
+                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr", "qwen3-asr": "asr",
                           "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "parakeet-tdt-v3": "asr",
-                          "qwen3-reranker": "rerank"}
+                          "qwen3-reranker": "rerank", "qwen3-tts": "tts"}
 
 
 # Suites whose pr tier lists no fixed model (an 8B reranker is too big for every
 # pull request): a change scoped to one of them also picks these families, so the
 # pr tier loads a model of them (npu_test/plan.py: touched families).
-SUITE_FAMILIES = {"rerank": ("qwen3-reranker",)}
+SUITE_FAMILIES = {"rerank": ("qwen3-reranker",), "tts": ("qwen3-tts",)}
 
 
 def entry_suite(entry: dict) -> Optional[str]:

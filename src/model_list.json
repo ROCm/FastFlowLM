@@ -481,6 +481,125 @@
                 "footprint": 3.6
             }
         },
+        "qwen3-asr": {
+            "1.7b": {
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen3-ASR-1.7B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen3-ASR-1.7B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-ASR-1.7B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen3-ASR-1.7B-NPU2",
+                "modified_at": "2026-12-17T00:00:00Z",
+                "size": 3915438851,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 2048,
+                "max_prefill_len": 2048,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "audio_weight.q4nx",
+                    "npu_q41.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": true,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen3-asr",
+                    "think": false,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q8_0 / Q4_1"
+                },
+                "label": [
+                    "audio",
+                    "transcription"
+                ],
+                "footprint": 3.6
+            }
+        },
+        "qwen3-tts": {
+            "1.7b-customvoice": {
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2",
+                "xclbin_folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2",
+                "modified_at": "2026-12-17T00:00:00Z",
+                "size": 2712753112,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 4096,
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "npu_q41.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vocab.json",
+                    "merges.txt",
+                    "preprocessor_config.json",
+                    "speech_tokenizer/config.json",
+                    "speech_tokenizer/configuration.json",
+                    "speech_tokenizer/model.safetensors",
+                    "speech_tokenizer/preprocessor_config.json"
+                ],
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen3-tts",
+                    "think": false,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q8_0 / Q4_1"
+                },
+                "label": [
+                    "tts"
+                ],
+                "footprint": 3.5
+            },
+            "1.7b-base": {
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen3-TTS-12Hz-1.7B-Base-NPU2",
+                "xclbin_folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen3-TTS-12Hz-1.7B-Base-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-TTS-12Hz-1.7B-Base-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen3-TTS-12Hz-1.7B-Base-NPU2",
+                "modified_at": "2026-12-17T00:00:00Z",
+                "size": 2736764220,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 4096,
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "npu_q41.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vocab.json",
+                    "merges.txt",
+                    "preprocessor_config.json",
+                    "speech_tokenizer/config.json",
+                    "speech_tokenizer/configuration.json",
+                    "speech_tokenizer/model.safetensors",
+                    "speech_tokenizer/preprocessor_config.json"
+                ],
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen3-tts",
+                    "think": false,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q8_0 / Q4_1"
+                },
+                "label": [
+                    "tts"
+                ],
+                "footprint": 3.5
+            }
+        },
         "cohere-transcribe2": {
             "nano": {
                 "supported_platforms": ["aie2p"],

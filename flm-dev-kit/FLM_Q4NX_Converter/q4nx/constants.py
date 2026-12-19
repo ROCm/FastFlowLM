@@ -51,6 +51,7 @@ class ModelArch(IntEnum):
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
     FLINT = auto()
+    QWEN3_TTS = auto()
     SWEEP_NEXT_EDIT = auto()
 
 
@@ -58,6 +59,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     # Confucius4-R2T2 (Qwen3-ASR): Youdao's GGUF reports architecture qwen3vl and a meaningless general.name, so select it
     # with -f qwen3-asr. It must stay ahead of the "qwen3" entries: -f matching is by prefix.
     ModelArch.QWEN3_ASR: ["qwen3-asr", "qwen3asr", "confucius4-r2t2", "r2t2"],
+    # Qwen3-TTS: a GGUF made with load_safetensor_to_gguf.py (HF names); select it with -f qwen3-tts. Also ahead of "qwen3".
+    ModelArch.QWEN3_TTS: ["qwen3-tts", "qwen3tts", "qwen3_tts"],
     ModelArch.SWEEP_NEXT_EDIT: ["sweep-next-edit"],
     # Qwen3.8 reports general.architecture = "qwen35", so it is recognised by
     # general.basename ("Qwen3.8") instead -- keep it ahead of the "qwen3" entry,
@@ -176,4 +179,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
     ModelArch.FLINT: "flint.json",
+    ModelArch.QWEN3_TTS: "qwen3_tts.json",
 }

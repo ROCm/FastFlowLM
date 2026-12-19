@@ -15,7 +15,7 @@ a 24-layer audio encoder (0.32 B) and a Qwen3-1.7B text decoder. Public header: 
 | log-mel (128 bins, hop 160) | host, in FastFlowLM (the wrapper) | `FastFlowLM/src/common/AutoModel/modeling_qwen3_asr*.cpp` |
 | audio encoder (conv x3, 24 pre-LN layers, 104-token window attention, projector) | matrix products (conv2/3, conv_out, qkv, o, fc1, fc2, proj1/2; ~99 % of the FLOPs) on the NPU (`audio_gemm.xclbin`, `FLM_Xclbin/bfp16_gemm`); conv1, LayerNorm, window attention, residuals on the host (AVX-512), BF16 rounding points of the reference | `audio/` |
 | prompt prefill (system + audio tokens + text so far) | matrix products (q/k/v, o, up/gate, down) on the NPU (`prefill.xclbin`, `FLM_Xclbin/dequant_mm_mix_bfp16`), reading the mixed decode weights in place; attention on the NPU too for prompts of about 384 tokens or more (the shared prefill attention, in `prefill.xclbin`'s context through `r2t2.switches`; without that file `attn.xclbin` from about 1024 tokens); norms, RoPE, shorter attention, the KV cache and the LM head on the host (AVX-512) | `decoder/`, `prefill/` |
-| decode (28 layers + tied lm_head) | NPU, `generic_decoding_layer` model type `QWEN3_ASR_1_7B_MIX` (Q4_1 + Q8_0) | `qwen3_asr_npu*.{hpp,cpp}` |
+| decode (28 layers + tied lm_head) | NPU, model type `QWEN3_ASR_1_7B_MIX` (Q4_1 + Q8_0): from `generic_decoding_layer` for r2t2, from `qwen3_speech_decoding` (rounds to nearest even) for qwen3-asr | `qwen3_asr_npu*.{hpp,cpp}` |
 
 The prefill is the CPU decoder (`decoder/`) with its matrix products handed to `prefill/` (the `projections` interface): one
 32-core call per product and layer, in jobs of up to 512 rows; the host packs the activations as block float and unpacks the bf16

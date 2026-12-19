@@ -345,7 +345,7 @@ std::string Qwen3_ASR::_transcribe_samples(chat_meta_info_t& meta_info, const st
         }
 
         std::ostringstream answer;
-        {
+        if (this->streaming_trained_) {
             // the whole answer is kept (its header names the language); its text goes to `os` as it is decoded
             piece_text_buf text_buf(os, [&](const std::string& first) { return _needs_space(text, first); });
             std::ostream text_os(&text_buf);
@@ -355,9 +355,13 @@ std::string Qwen3_ASR::_transcribe_samples(chat_meta_info_t& meta_info, const st
             std::ostream raw_os(&raw);
             this->_shared_generate(meta_info, length_limit, raw_os, is_cancelled);
             raw_os.flush();
+        } else {
+            // the repetition fix needs the whole answer: the piece's text goes to `os` once it is fixed, below
+            this->_shared_generate(meta_info, length_limit, answer, is_cancelled);
         }
+        const std::string raw_answer = this->streaming_trained_ ? answer.str() : qwen3_asr_fix_repetitions(answer.str());
         std::string piece_language, piece_text;
-        qwen3_asr_split_answer(answer.str(), piece_language, piece_text);
+        qwen3_asr_split_answer(raw_answer, piece_language, piece_text, /*cut_at_bar=*/this->streaming_trained_);
         // languages: qwen_asr merge_languages (in order, consecutive duplicates and empty ones dropped)
         if (!piece_language.empty() && piece_language != last_language) {
             detected_language += (detected_language.empty() ? "" : ",") + piece_language;
@@ -365,7 +369,9 @@ std::string Qwen3_ASR::_transcribe_samples(chat_meta_info_t& meta_info, const st
         }
         if (piece_text.empty()) continue;
         // qwen_asr joins the pieces without a separator; a space keeps two Latin-script pieces from running together
-        text += (_needs_space(text, piece_text) ? " " : "") + piece_text;   // what piece_text_buf has streamed
+        const std::string joined = (_needs_space(text, piece_text) ? " " : "") + piece_text;   // what piece_text_buf has streamed
+        if (!this->streaming_trained_) os.write(joined.data(), (std::streamsize)joined.size());
+        text += joined;
         os.flush();
     }
     return text;

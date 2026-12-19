@@ -1,0 +1,158 @@
+{
+ "_comment": [
+  "Qwen3-TTS-12Hz-1.7B (CustomVoice / Base). Input: the HF model.safetensors copied into a GGUF with load_safetensor_to_gguf.py",
+  "(HF names, BF16 bytes unchanged); select it with -f qwen3-tts.",
+  "Talker = Qwen3-1.7B decode layer in the R2T2 mixed build: Q4_1 entries go to npu_q41.q4nx (-t npu_q41, q41_npu.py), the",
+  "rest of the talker and the whole code predictor are Q8_0 / BF16 in model.q4nx (-t language).",
+  "Not in this map, made by q4nx/models/qwen3_tts.py: model.text_embedding.weight (text_projection folded into the text table),",
+  "code_predictor.input_embedding.{g}.weight (small_to_mtp_projection folded into the code-g tables), speaker_encoder.* (Base, BF16, HF names)."
+ ],
+ "q4nx_config": {
+  "row_block_size": 32,
+  "col_block_size": 256,
+  "parallel_size": 32,
+  "keep_block_in_2D": true
+ },
+ "default_tensor_type": "Q8_0",
+ "name_map": {
+  "talker_q_proj": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.q_proj.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.q_proj.weight",
+   "default_tensor_type": "Q4_1"
+  },
+  "talker_k_proj": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.k_proj.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.k_proj.weight",
+   "default_tensor_type": "Q4_1"
+  },
+  "talker_o_proj": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.o_proj.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.o_proj.weight",
+   "default_tensor_type": "Q4_1"
+  },
+  "talker_v_proj": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.v_proj.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.v_proj.weight"
+  },
+  "talker_gate_proj": {
+   "gguf_name": "talker.model.layers.{bid}.mlp.gate_proj.weight",
+   "q4nx_name": "model.layers.{bid}.mlp.gate_proj.weight",
+   "default_tensor_type": "Q4_1"
+  },
+  "talker_up_proj": {
+   "gguf_name": "talker.model.layers.{bid}.mlp.up_proj.weight",
+   "q4nx_name": "model.layers.{bid}.mlp.up_proj.weight",
+   "default_tensor_type": "Q4_1"
+  },
+  "talker_down_proj": {
+   "gguf_name": "talker.model.layers.{bid}.mlp.down_proj.weight",
+   "q4nx_name": "model.layers.{bid}.mlp.down_proj.weight"
+  },
+  "talker_input_layernorm": {
+   "gguf_name": "talker.model.layers.{bid}.input_layernorm.weight",
+   "q4nx_name": "model.layers.{bid}.input_layernorm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "talker_post_attention_layernorm": {
+   "gguf_name": "talker.model.layers.{bid}.post_attention_layernorm.weight",
+   "q4nx_name": "model.layers.{bid}.post_attention_layernorm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "talker_q_norm": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.q_norm.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.q_norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "talker_k_norm": {
+   "gguf_name": "talker.model.layers.{bid}.self_attn.k_norm.weight",
+   "q4nx_name": "model.layers.{bid}.self_attn.k_norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "talker_final_norm": {
+   "gguf_name": "talker.model.norm.weight",
+   "q4nx_name": "model.norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "talker_head": {
+   "gguf_name": "talker.codec_head.weight",
+   "q4nx_name": "lm_head.weight"
+  },
+  "talker_codec_embedding": {
+   "gguf_name": "talker.model.codec_embedding.weight",
+   "q4nx_name": "model.codec_embedding.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_q_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.q_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.q_proj.weight"
+  },
+  "cp_k_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.k_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.k_proj.weight"
+  },
+  "cp_v_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.v_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.v_proj.weight"
+  },
+  "cp_o_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.o_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.o_proj.weight"
+  },
+  "cp_gate_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.mlp.gate_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.mlp.gate_proj.weight"
+  },
+  "cp_up_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.mlp.up_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.mlp.up_proj.weight"
+  },
+  "cp_down_proj": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.mlp.down_proj.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.mlp.down_proj.weight"
+  },
+  "cp_input_layernorm": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.input_layernorm.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.input_layernorm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_post_attention_layernorm": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.post_attention_layernorm.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.post_attention_layernorm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_q_norm": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.q_norm.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.q_norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_k_norm": {
+   "gguf_name": "talker.code_predictor.model.layers.{bid}.self_attn.k_norm.weight",
+   "q4nx_name": "code_predictor.model.layers.{bid}.self_attn.k_norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_final_norm": {
+   "gguf_name": "talker.code_predictor.model.norm.weight",
+   "q4nx_name": "code_predictor.model.norm.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_heads": {
+   "gguf_name": "talker.code_predictor.lm_head.{bid}.weight",
+   "q4nx_name": "code_predictor.lm_head.{bid}.weight"
+  },
+  "cp_codec_embeddings": {
+   "gguf_name": "talker.code_predictor.model.codec_embedding.{bid}.weight",
+   "q4nx_name": "code_predictor.model.codec_embedding.{bid}.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_input_projection_weight": {
+   "gguf_name": "talker.code_predictor.small_to_mtp_projection.weight",
+   "q4nx_name": "code_predictor.small_to_mtp_projection.weight",
+   "default_tensor_type": "BF16"
+  },
+  "cp_input_projection_bias": {
+   "gguf_name": "talker.code_predictor.small_to_mtp_projection.bias",
+   "q4nx_name": "code_predictor.small_to_mtp_projection.bias",
+   "default_tensor_type": "BF16"
+  }
+ }
+}
