@@ -238,7 +238,17 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
     With --part, names are this part's suites and selected every part's: a
     model only the other part's suites test is that job's; one none of them
     tests warns, in each part.
+
+    A --kernel-models model the package does not list warns: the changed
+    kernels chosen to run on it (no other model was chosen for them) are
+    not tested on it here, but a package can leave a model out for good
+    reason (one built without its backend or audio).
     """
+    for model in plan.unlisted_kernel_models:
+        ctx.record(Result("setup", "kernel model", WARN, model,
+                          "the change's kernels were chosen to run on this model (--kernel-models), but "
+                          "`flm list --json --filter all` does not list it on this machine, so this job "
+                          "does not test them on it"))
     planned = set(plan.planned(names))
     everywhere = set(plan.planned(selected)) if part and selected is not None else planned
     for model in plan.required:

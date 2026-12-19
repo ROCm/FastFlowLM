@@ -533,8 +533,11 @@ class Plan:
         # model that loads it, unless a model the run tests anyway does;
         # changes.py kernel_selection). Those the catalog lists count; a
         # draft family of theirs joins --families, as with
-        # --one-model-families.
+        # --one-model-families. One it does not list (a package built
+        # without its backend, say) has no stand-in, as no other model was
+        # chosen for its kernels: run.py check_required warns of it.
         kernel = [m for m in dict.fromkeys(kernel_models or ()) if m in catalog]
+        self.unlisted_kernel_models = [m for m in dict.fromkeys(kernel_models or ()) if m not in catalog]
         drafts = (one_model | {catalog[m].family for m in kernel}) & API_EVERY_TOUCHED_MODEL
         self.families = set(families) | drafts
         self.one_model_families = one_model - self.families
