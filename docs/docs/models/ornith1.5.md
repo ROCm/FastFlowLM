@@ -14,7 +14,7 @@ parent: Models
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [ornith-ai/Ornith-1.5-9B](https://huggingface.co/ornith-ai/Ornith-1.5-9B) (MIT)
 - **FLM package:** [FastFlowLM/Ornith-1.5-9B-NPU2](https://huggingface.co/FastFlowLM/Ornith-1.5-9B-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Ornith-1.5-9B-NPU2))
-- **Quantization:** Q4_K (importance matrix from [bartowski](https://huggingface.co/bartowski)), Q8_0 output head, BF16 embeddings
+- **Quantization:** Q4_K (importance matrix from [bartowski](https://huggingface.co/bartowski)), Q8_0 output head (re-packed to Q4_K when loaded on the NPU), BF16 embeddings
 - **Max Context Length:** 256k tokens
 - **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**

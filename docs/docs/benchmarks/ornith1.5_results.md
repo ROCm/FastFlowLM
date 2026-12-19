@@ -27,7 +27,7 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point) with 64 GB DRAM, Linux.
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Ornith-1.5-9B**  | XDNA2    | 9.2 | 9.1 | 8.9 | 8.4 | 7.8 | 6.8 |
+| **Ornith-1.5-9B**  | XDNA2    | 10.0 | 9.9 | 9.7 | 9.2 | 8.4 | 7.2 |
 
 ---
 
@@ -35,26 +35,26 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point) with 64 GB DRAM, Linux.
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Ornith-1.5-9B**  | XDNA2    | 397 | 425 | 441 | 445 | 451 | 419 |
+| **Ornith-1.5-9B**  | XDNA2    | 395 | 424 | 442 | 444 | 451 | 419 |
 
-An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 3.2 s.
+An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 3.3 s.
 
 ---
 
 ### 🎯 Accuracy
 
-Next-token distribution of `ornith1.5:9b` on the NPU against the BF16 model (teacher-forced, top-20 logprobs, 3,754 positions over 8 task families): mean KL divergence 0.0515 (lower is better), same top token at 94.2% of the positions.
+Next-token distribution of `ornith1.5:9b` on the NPU against the BF16 model (teacher-forced, top-20 logprobs, 3,751 positions over 8 task families): mean KL divergence 0.0540 (lower is better), same top token at 94.3% of the positions.
 
 | Task family | Positions | KL vs BF16 | Top-1 match |
 |---|---:|---:|---:|
-| sweep | 446 | 0.0857 | 85.4% |
-| chat | 177 | 0.0359 | 94.9% |
-| reason | 1,846 | 0.0232 | 97.2% |
-| code | 384 | 0.0370 | 95.1% |
-| tools | 191 | 0.2206 | 93.7% |
-| long | 192 | 0.0703 | 92.2% |
-| vision | 320 | 0.0597 | 94.1% |
-| multi | 198 | 0.0867 | 87.4% |
-| **all** | **3,754** | **0.0515** | **94.2%** |
+| sweep | 446 | 0.0855 | 86.5% |
+| chat | 177 | 0.0386 | 94.4% |
+| reason | 1,846 | 0.0247 | 96.9% |
+| code | 323 | 0.0368 | 94.4% |
+| tools | 191 | 0.2177 | 93.7% |
+| long | 192 | 0.0709 | 92.7% |
+| vision | 320 | 0.0757 | 94.7% |
+| multi | 256 | 0.0812 | 90.2% |
+| **all** | **3,751** | **0.0540** | **94.3%** |
 
-The quantized weights alone (Q4_K with the bartowski importance matrix, on the CPU) are at KL 0.0477 and top-1 94.7% against BF16; against that quantized model the NPU is at KL 0.0314 and top-1 95.0%.
+The quantized weights alone (Q4_K with the bartowski importance matrix, on the CPU) are at KL 0.0477 and top-1 94.7% against BF16; against that quantized model the NPU is at KL 0.0336 and top-1 94.6%.
