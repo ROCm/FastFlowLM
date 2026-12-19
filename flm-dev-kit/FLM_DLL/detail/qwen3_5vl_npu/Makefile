@@ -148,7 +148,7 @@ $(TARGET): $(OBJS) $(DEQUANT_OBJS)
 clean:
 	rm -rf $(BUILD_DIR)
 
-# tools/dflash2_run.cpp: the qwen3.5-dflash2:4b drafter (speculate/) alone, host or NPU (FLM_Xclbin/Qwen3_5/dflash2_layer)
+# tools/dflash2_run.cpp: the qwen3.5-dflash2 (4B / 9B) drafter (speculate/) alone, host or NPU (FLM_Xclbin/Qwen3_5/dflash2_layer)
 dflash2run: directories
 	$(CXX) $(CXX_FLAGS) -mavx512bf16 -I. -o $(BIN_DIR)/dflash2_run tools/dflash2_run.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp $(LDFLAGS)
 

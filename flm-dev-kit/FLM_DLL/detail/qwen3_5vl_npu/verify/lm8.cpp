@@ -14,12 +14,29 @@
 
 namespace q35v {
 namespace {
-constexpr int D = 2560, COLS = 8, M_PER_ROUND = 1024, ROWS = 248320, ROUNDS = (ROWS + 1023) / 1024;
-constexpr int KB = D / 256, BLK = 4736, X_PKT_ID = 0, W_PKT_ID = 1, NO_PKT = -1, LOOKAHEAD = 3, TOK = lm8::TOK;
-constexpr size_t COL_BYTES = (size_t)4 * KB * BLK, XT = (size_t)D / 8 * 72, XST = (size_t)KB * 72;
-constexpr size_t XBYTES = (2 * XT + 2 * XST + 63) / 64 * 64;
-constexpr size_t W_BYTES = (size_t)ROUNDS * COLS * COL_BYTES;
+constexpr int COLS = 8, M_PER_ROUND = 1024, ROWS = 248320, ROUNDS = (ROWS + 1023) / 1024;
+constexpr int BLK = 4736, X_PKT_ID = 0, X_LO_PKT_ID = 2, W_PKT_ID = 1, NO_PKT = -1, LOOKAHEAD = 3, TOK = lm8::TOK;
 constexpr npu_tiles IT[COLS] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+
+// the kernel's buffers at hidden size D: x = [hi tiles][lo tiles][sum hi tiles][sum lo tiles], padded to 64 B; at
+// D 4096 (8 tokens' x does not fit in one core) two halves of XH bytes, [hi tiles][sum hi tiles] then [lo tiles][sum
+// lo tiles], one per core of a vertical pair (FLM_Xclbin/Qwen3_5/lm_head8 LMH_XSPLIT)
+struct geom {
+    int D, KB;
+    bool split;
+    size_t COL_BYTES, XT, XST, XH, XBYTES, X_LO, XS_HI, XS_LO, W_BYTES;
+    explicit geom(int d) : D(d), KB(d / 256), split(d > 2560) {
+        COL_BYTES = (size_t)4 * KB * BLK;
+        XT = (size_t)D / 8 * 72;
+        XST = (size_t)KB * 72;
+        XH = (XT + XST + 63) / 64 * 64;
+        XBYTES = split ? 2 * XH : (2 * XT + 2 * XST + 63) / 64 * 64;
+        X_LO = split ? XH : XT;
+        XS_HI = split ? XT : 2 * XT;
+        XS_LO = split ? XH + XT : 2 * XT + XST;
+        W_BYTES = (size_t)ROUNDS * COLS * COL_BYTES;
+    }
+};
 
 float bf2f(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; std::memcpy(&f, &u, 4); return f; }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
@@ -102,21 +119,25 @@ size_t y_at(int row, int t) {
 }
 } // namespace
 
-bool lm8::fits(size_t weight_bytes) { return weight_bytes >= W_BYTES; }
+bool lm8::fits(size_t weight_bytes, int d) { return (d == 2560 || d == 4096) && weight_bytes >= geom(d).W_BYTES; }
 
-lm8::lm8(npu_app app, buffer<u8>& w) : app_(std::move(app)) {
+lm8::lm8(npu_app app, buffer<u8>& w, int d) : app_(std::move(app)), d_(d) {
+    const geom g(d);
     y_ = app_.create_bo_buffer<u16>((size_t)ROUNDS * 8192);
-    xb_ = app_.create_bo_buffer<u8>(XBYTES);
+    xb_ = app_.create_bo_buffer<u8>(g.XBYTES);
     std::memset(y_.data(), 0xFF, y_.size() * 2);
     std::memset(xb_.data(), 0, xb_.size());
     y_.sync_to_device();
     xb_.sync_to_device();
 
     constexpr int y_arg = 0, w_arg = 1, x_arg = 2;
-    const uint32_t W_PER_COL = COL_BYTES / 2, W_PER_ROUND = W_PER_COL * COLS, W_PER_STREAM = W_PER_COL / 2;
+    const uint32_t W_PER_COL = (uint32_t)(g.COL_BYTES / 2), W_PER_ROUND = W_PER_COL * COLS, W_PER_STREAM = W_PER_COL / 2;
     npu_sequence* seq = app_.seq();
     seq->clear_cmds();
-    seq->npu_dma_memcpy_nd(1, x_arg, MM2S, IT[0], npu_bd_id(0), it_channel_0, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)XBYTES}, {0, 0, 0, 1}, X_PKT_ID, 0, false, aggressive_cache);
+    const uint32_t x_len = (uint32_t)(g.split ? g.XH : g.XBYTES);
+    seq->npu_dma_memcpy_nd(1, x_arg, MM2S, IT[0], npu_bd_id(0), it_channel_0, {0, 0, 0, 0}, {1, 1, 1, x_len}, {0, 0, 0, 1}, X_PKT_ID, 0, false, aggressive_cache);
+    if (g.split)   // the lo half, to the lower core of each pair (bd 13: the rounds take 1-12)
+        seq->npu_dma_memcpy_nd(1, x_arg, MM2S, IT[0], npu_bd_id(13), it_channel_0, {0, 0, 0, (uint32_t)g.XH}, {1, 1, 1, x_len}, {0, 0, 0, 1}, X_LO_PKT_ID, 0, false, aggressive_cache);
     for (int r = 0; r < ROUNDS; r++) {
         const int bo = (r % (LOOKAHEAD + 1)) * 3;
         const npu_bd_id bd_y = npu_bd_id(1 + bo), bd_wa = npu_bd_id(2 + bo), bd_wb = npu_bd_id(3 + bo);
@@ -138,6 +159,9 @@ lm8::lm8(npu_app app, buffer<u8>& w) : app_(std::move(app)) {
 void lm8::pack(const bf16* h, int T, size_t ld, const bf16* norm_w) {
     const uint16_t* hs = reinterpret_cast<const uint16_t*>(h);
     const uint16_t* nw = reinterpret_cast<const uint16_t*>(norm_w);
+    const geom gm(d_);
+    const int D = gm.D, KB = gm.KB;
+    const size_t X_LO = gm.X_LO, XS_HI = gm.XS_HI, XS_LO = gm.XS_LO;
     static thread_local std::vector<double> x, xe;
     x.assign((size_t)TOK * D, 0.0);
     xe.assign((size_t)TOK * D, 0.0);
@@ -161,7 +185,7 @@ void lm8::pack(const bf16* h, int T, size_t ld, const bf16* norm_w) {
             const __m512i ql = bfp_enc16(f2bf16(_mm512_sub_ps(v, dh)), &ml);
             const __m512 dl = bfp_dec16(ql, ml);
             put9x2(xb + (size_t)kt * 72 + t * 9, qh, mh);
-            put9x2(xb + XT + (size_t)kt * 72 + t * 9, ql, ml);
+            put9x2(xb + X_LO + (size_t)kt * 72 + t * 9, ql, ml);
             double* e0 = xe.data() + (size_t)t * D + 8 * kt;
             _mm512_storeu_pd(e0, _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(dh)), _mm512_cvtps_pd(_mm512_castps512_ps256(dl))));
             _mm512_storeu_pd(e0 + D, _mm512_add_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(dh, 1)), _mm512_cvtps_pd(_mm512_extractf32x8_ps(dl, 1))));
@@ -173,7 +197,7 @@ void lm8::pack(const bf16* h, int T, size_t ld, const bf16* norm_w) {
                 s[g] = 0;
                 for (int k = 0; k < 32; k++) s[g] += xe[(size_t)t * D + b * 256 + g * 32 + k];
             }
-            bfp_pair8(xb + 2 * XT + (size_t)b * 72 + t * 9, xb + 2 * XT + XST + (size_t)b * 72 + t * 9, s, d);
+            bfp_pair8(xb + XS_HI + (size_t)b * 72 + t * 9, xb + XS_LO + (size_t)b * 72 + t * 9, s, d);
         }
     xb_.sync_to_device();
 }

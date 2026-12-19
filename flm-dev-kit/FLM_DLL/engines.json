@@ -384,6 +384,7 @@
         "qwen3.5:4b",
         "qwen3.5:9b",
         "qwen3.5-dflash2:4b",
+        "qwen3.5-dflash2:9b",
         "ornith1.5:9b"
       ],
       "uses": []

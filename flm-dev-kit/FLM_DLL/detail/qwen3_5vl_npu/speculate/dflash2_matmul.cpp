@@ -91,14 +91,21 @@ void enc8(const float* v, uint8_t* blk) {
     for (int i = 0; i < 8; i++) blk[1 + i] = (uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::nearbyint(v[i] * inv)));
 }
 
-// the attention caches (OP_ATTN, head dim 256): per layer 16 channels c, kv head g = c / 4, q heads 4 g + 2 ((c / 2) % 2)
-// + 0, 1, ring slots [1024 (c % 2), +1024). Per layer first every channel's A_HDRU header units (task header + Q), then
-// per kv head and ring half (kv = 2 g + c % 2; the two channels of the q head pairs stream the same units) A_KU units:
-// 64 K units of 16 slots (the max pass), then per block of 256 slots its 16 K units and 16 V^T units (16 dims each)
-constexpr int A_RING = 2048, A_HDRU = 2, A_KU = 64 + 4 * 32, A_LU = 16 * A_HDRU + 8 * A_KU, A_YU = 65;
-constexpr int A_HD = 256, A_KVH = 4, A_KVD = 1024, A_QD = 4096, A_H = 16;
-constexpr size_t a_kv_unit(int layer, int kv, int u) { return (size_t)layer * A_LU + 16 * A_HDRU + (size_t)kv * A_KU + u; }
-constexpr size_t a_hdr_unit(int layer, int c) { return (size_t)layer * A_LU + (size_t)c * A_HDRU; }
+// the attention caches (OP_ATTN; q width 4096, kv width 1024, 4 q heads per kv head): per layer 16 channels c, the q
+// heads AH c / 2 .. + AH - 1 (AH = 512 / head dim: 2 of 256, 4 of 128) of kv head g = AH (c / 2) / 4, ring slots
+// [1024 (c % 2), +1024). Per layer first every channel's A_HDRU header units (task header + Q), then per kv head and ring
+// half (kv = 2 g + c % 2; head dim 256: the two channels of a kv head's q head pairs stream the same units) ku units:
+// 4 AKU K units of ASU slots (the max pass), then per block of 256 slots its AKU K units and AQ V^T units (16 dims each)
+constexpr int A_RING = 2048, A_HDRU = 2, A_YU = 65, A_KVD = 1024, A_QD = 4096;
+struct attn_geom {
+    int HD = 0, H = 0, KVH = 0, AH = 0, AKT = 0, ASU = 0, AKU = 0, AJ = 0, AQ = 0, NKV = 0, ku = 0, lu = 0;
+    explicit attn_geom(int hd = 256)
+        : HD(hd), H(A_QD / hd), KVH(A_KVD / hd), AH(512 / hd), AKT(hd / 8), ASU(4096 / hd), AKU(256 / ASU), AJ(ASU / 16),
+          AQ(hd / 16), NKV(2 * KVH), ku(4 * AKU + 4 * (AKU + AQ)), lu(16 * A_HDRU + NKV * ku) {}
+    size_t kv_unit(int layer, int kv, int u) const { return (size_t)layer * lu + 16 * A_HDRU + (size_t)kv * ku + u; }
+    size_t hdr_unit(int layer, int c) const { return (size_t)layer * lu + (size_t)c * A_HDRU; }
+    int kv_head(int c) const { return AH * (c / 2) / 4; }
+};
 
 struct matrix {
     std::vector<npu_matmul::part> parts;
@@ -138,6 +145,7 @@ struct npu_matmul::impl {
     long long nruns = 0;
     // attention
     int a_layers = 0;
+    attn_geom ag;
     buffer<uint8_t> a_io, a_wt;
     std::vector<float> a_vm;                 // [layer][ring slot][KVD]: V rows, for re-encoding groups of 8 slots
     std::vector<uint8_t> a_dirty;            // [layer][kv head][ring half][unit] (the K/V units)
@@ -324,37 +332,41 @@ void npu_matmul::commit() {
     s.wt.sync_to_device();
     if (s.a_layers) {
         s.a_io = s.app.create_bo_buffer<uint8_t>((size_t)NCH * A_YU * YU * 4);
-        s.a_wt = s.app.create_bo_buffer<uint8_t>((size_t)s.a_layers * A_LU * UNIT);
+        s.a_wt = s.app.create_bo_buffer<uint8_t>((size_t)s.a_layers * s.ag.lu * UNIT);
         std::memset(s.a_wt.data(), 0, s.a_wt.size());
         s.a_wt.sync_to_device();
         s.a_vm.assign((size_t)s.a_layers * A_RING * A_KVD, 0.0f);
-        s.a_dirty.assign((size_t)s.a_layers * 8 * A_KU, 0);
+        s.a_dirty.assign((size_t)s.a_layers * s.ag.NKV * s.ag.ku, 0);
         s.a_gdirty.assign((size_t)s.a_layers * A_RING / 8, 0);
     }
     s.committed = true;
 }
 
-void npu_matmul::attn_init(int layers) {
+void npu_matmul::attn_init(int layers, int hd) {
     if (p_->committed) throw std::runtime_error("dflash2 npu: attn_init after commit");
+    if (hd != 128 && hd != 256) return;   // the overlay's head dims; others stay on the host
     p_->a_layers = layers;
+    p_->ag = attn_geom(hd);
 }
 bool npu_matmul::has_attention() const { return p_->a_layers > 0 && p_->committed; }
 
 void npu_matmul::attn_store(int layer, int pos, const float* k, const float* v) {
     impl& s = *p_;
+    const attn_geom& z = s.ag;
     const int slot = pos & (A_RING - 1), sl = slot / 1024, sp = slot % 1024;
     std::memcpy(&s.a_vm[((size_t)layer * A_RING + slot) * A_KVD], v, A_KVD * 4);
-    const int u1 = sp / 16, u2 = 64 + (sp / 256) * 32 + (sp % 256) / 16, ri = sp % 16;
-    for (int g = 0; g < A_KVH; g++) {
+    // the slot's K row in its max-pass unit and its block's unit: 16-slot half j, row ri
+    const int u1 = sp / z.ASU, u2 = 4 * z.AKU + (sp / 256) * (z.AKU + z.AQ) + (sp % 256) / z.ASU, j = (sp % z.ASU) / 16, ri = sp % 16;
+    for (int g = 0; g < z.KVH; g++) {
         const int kv = 2 * g + sl;
         uint8_t* w = s.a_wt.data();
-        for (int kt = 0; kt < 32; kt++) {
-            const size_t o = (size_t)kt * 144 + (ri / 8) * 72 + (ri % 8) * 9;
-            enc8(k + g * A_HD + kt * 8, w + a_kv_unit(layer, kv, u1) * UNIT + o);
-            enc8(k + g * A_HD + kt * 8, w + a_kv_unit(layer, kv, u2) * UNIT + o);
+        for (int kt = 0; kt < z.AKT; kt++) {
+            const size_t o = (size_t)(z.AKT * j + kt) * 144 + (ri / 8) * 72 + (ri % 8) * 9;
+            enc8(k + g * z.HD + kt * 8, w + z.kv_unit(layer, kv, u1) * UNIT + o);
+            enc8(k + g * z.HD + kt * 8, w + z.kv_unit(layer, kv, u2) * UNIT + o);
         }
-        s.a_dirty[((size_t)layer * 8 + kv) * A_KU + u1] = 1;
-        s.a_dirty[((size_t)layer * 8 + kv) * A_KU + u2] = 1;
+        s.a_dirty[((size_t)layer * z.NKV + kv) * z.ku + u1] = 1;
+        s.a_dirty[((size_t)layer * z.NKV + kv) * z.ku + u2] = 1;
     }
     s.a_gdirty[(size_t)layer * (A_RING / 8) + slot / 8] = 1;
 }
@@ -366,33 +378,34 @@ void npu_matmul::attn_reset() {
 
 void npu_matmul::attn_flush() {
     impl& s = *p_;
+    const attn_geom& z = s.ag;
     for (int layer = 0; layer < s.a_layers; layer++) {
         for (int grp = 0; grp < A_RING / 8; grp++) {
             uint8_t& gd = s.a_gdirty[(size_t)layer * (A_RING / 8) + grp];
             if (!gd) continue;
             gd = 0;
             const int slot0 = grp * 8, sl = slot0 / 1024, sp = slot0 % 1024, b = sp / 256, kt = (sp % 256) / 8;
-            for (int g = 0; g < A_KVH; g++) {
+            for (int g = 0; g < z.KVH; g++) {
                 const int kv = 2 * g + sl;
-                for (int q = 0; q < 16; q++) {
-                    const int ui = 64 + b * 32 + 16 + q;
-                    uint8_t* un = s.a_wt.data() + a_kv_unit(layer, kv, ui) * UNIT + (size_t)kt * 144;
+                for (int q = 0; q < z.AQ; q++) {
+                    const int ui = 4 * z.AKU + b * (z.AKU + z.AQ) + z.AKU + q;
+                    uint8_t* un = s.a_wt.data() + z.kv_unit(layer, kv, ui) * UNIT + (size_t)kt * 144;
                     for (int n = 0; n < 16; n++) {
                         float v8[8];
-                        for (int i = 0; i < 8; i++) v8[i] = s.a_vm[((size_t)layer * A_RING + slot0 + i) * A_KVD + g * A_HD + 16 * q + n];
+                        for (int i = 0; i < 8; i++) v8[i] = s.a_vm[((size_t)layer * A_RING + slot0 + i) * A_KVD + g * z.HD + 16 * q + n];
                         enc8(v8, un + (n / 8) * 72 + (n % 8) * 9);
                     }
-                    s.a_dirty[((size_t)layer * 8 + kv) * A_KU + ui] = 1;
+                    s.a_dirty[((size_t)layer * z.NKV + kv) * z.ku + ui] = 1;
                 }
             }
         }
-        for (int kv = 0; kv < 8; kv++) {
-            const size_t base = ((size_t)layer * 8 + kv) * A_KU;
-            for (int u = 0; u < A_KU;) {
+        for (int kv = 0; kv < z.NKV; kv++) {
+            const size_t base = ((size_t)layer * z.NKV + kv) * z.ku;
+            for (int u = 0; u < z.ku;) {
                 if (!s.a_dirty[base + u]) { u++; continue; }
                 int e = u;
-                while (e < A_KU && s.a_dirty[base + e]) s.a_dirty[base + e++] = 0;
-                s.a_wt.sync_range_to_device_exact(a_kv_unit(layer, kv, u) * UNIT, (size_t)(e - u) * UNIT);
+                while (e < z.ku && s.a_dirty[base + e]) s.a_dirty[base + e++] = 0;
+                s.a_wt.sync_range_to_device_exact(z.kv_unit(layer, kv, u) * UNIT, (size_t)(e - u) * UNIT);
                 u = e;
             }
         }
@@ -401,6 +414,7 @@ void npu_matmul::attn_flush() {
 
 void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a, int base, float* m, float* l, float* O) {
     impl& s = *p_;
+    const attn_geom& z = s.ag;
     const auto t0 = std::chrono::steady_clock::now();
     int L[8] = {0};
     for (int t = 0; t < T; t++) L[t] = std::max(0, std::min(a - base, A_RING - 1 - t));
@@ -419,22 +433,23 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
         for (int sl = 0; sl < 2; sl++)
             if (hi[sl] >= 0) { b0[sl] = lo[sl]; nbk[sl] = hi[sl] - lo[sl] + 1; }
     }
+    const int HK = z.HD / 64;   // x-chunks per q head
     for (int c = 0; c < NCH; c++) {
-        const int g = c / 4, pr = (c / 2) % 2, sl = c % 2;
-        uint8_t* ch = s.a_wt.data() + a_hdr_unit(layer, c) * UNIT;
+        const int qh0 = z.AH * (c / 2), sl = c % 2;
+        uint8_t* ch = s.a_wt.data() + z.hdr_unit(layer, c) * UNIT;
         int32_t* h = (int32_t*)ch;
         h[0] = OP_ATTN; h[1] = nbk[sl]; h[2] = sl * 1024 + 256 * b0[sl]; h[3] = (a - 1) & (A_RING - 1);
         for (int t = 0; t < 8; t++) h[4 + t] = L[t];
         uint16_t* xq = (uint16_t*)(ch + X_OFF);
-        for (int hl = 0; hl < 2; hl++)
-            for (int kk = 0; kk < 4; kk++)
+        for (int hl = 0; hl < z.AH; hl++)
+            for (int kk = 0; kk < HK; kk++)
                 for (int t = 0; t < 8; t++) {
-                    uint16_t* d = xq + ((size_t)(hl * 4 + kk) * 8 + t) * 64;
-                    if (t < T) f2bf64(Q + (size_t)t * A_QD + (4 * g + 2 * pr + hl) * A_HD + 64 * kk, d, qscale);
+                    uint16_t* d = xq + ((size_t)(hl * HK + kk) * 8 + t) * 64;
+                    if (t < T) f2bf64(Q + (size_t)t * A_QD + (qh0 + hl) * z.HD + 64 * kk, d, qscale);
                     else std::memset(d, 0, 128);
                 }
     }
-    s.a_wt.sync_range_to_device_exact(a_hdr_unit(layer, 0) * UNIT, (size_t)16 * A_HDRU * UNIT);
+    s.a_wt.sync_range_to_device_exact(z.hdr_unit(layer, 0) * UNIT, (size_t)16 * A_HDRU * UNIT);
     const size_t yc = (size_t)A_YU * YU;
     const std::array<int, 4> key = {b0[0], nbk[0], b0[1], nbk[1]};
     auto it = s.attn_app.find(key);
@@ -445,53 +460,53 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
         for (int c = 0; c < NCH; c++) {
             const int col = c % 8, r = c / 8;
             seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * yc)}, {1, 1, 1, (uint32_t)yc}, {0, 0, 0, 1});
-            const int sl = c % 2, kv = 2 * (c / 4) + sl, bb = b0[sl], nb = nbk[sl];
+            const int sl = c % 2, kv = 2 * z.kv_head(c) + sl, bb = b0[sl], nb = nbk[sl], bu = z.AKU + z.AQ;
             // header + Q, the first pass's K units of the blocks, then per block its K and V^T units (offsets from the layer)
-            const size_t hb = a_hdr_unit(0, c) * UNIT, kb = a_kv_unit(0, kv, 0) * UNIT;
+            const size_t hb = z.hdr_unit(0, c) * UNIT, kb = z.kv_unit(0, kv, 0) * UNIT;
             seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(8 + 3 * r), chn(r), {0, 0, 0, (uint32_t)hb}, {1, 1, 1, (uint32_t)(A_HDRU * UNIT)}, {0, 0, 0, 1});
-            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(9 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(kb + (size_t)16 * bb * UNIT)}, {1, 1, 1, (uint32_t)(16 * nb * UNIT)}, {0, 0, 0, 1});
-            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(10 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(kb + (size_t)(64 + 32 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(32 * nb * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(9 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(kb + (size_t)z.AKU * bb * UNIT)}, {1, 1, 1, (uint32_t)(z.AKU * nb * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(10 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(kb + (size_t)(4 * z.AKU + bu * bb) * UNIT)}, {1, 1, 1, (uint32_t)(bu * nb * UNIT)}, {0, 0, 0, 1});
         }
         for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
         seq->cmds2seq();
     }
-    xrt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * A_LU * UNIT);
+    xrt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * z.lu * UNIT);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) {
-        s.drop_run(it->second, (size_t)layer * A_LU * UNIT);
+        s.drop_run(it->second, (size_t)layer * z.lu * UNIT);
         throw std::runtime_error("dflash2 npu: attention run did not complete");
     }
     s.a_io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)NCH * yc * 4, 0);
     const float* y = (const float*)s.a_io.data();
-    // the two ring halves of a q head pair (channels c0, c0 + 1) merged
+    // the two ring halves of a channel pair's q heads (channels c0, c0 + 1) merged
     for (int c0 = 0; c0 < NCH; c0 += 2)
-        for (int hl = 0; hl < 2; hl++)
+        for (int hl = 0; hl < z.AH; hl++)
             for (int t = 0; t < T; t++) {
-                const int hh = 4 * (c0 / 4) + 2 * ((c0 / 2) % 2) + hl;
+                const int hh = z.AH * (c0 / 2) + hl;
                 const float* y0 = y + (size_t)c0 * yc;
                 const float* y1 = y + (size_t)(c0 + 1) * yc;
                 const float m0 = y0[64 * YU + hl * 8 + t], l0 = y0[64 * YU + 32 + hl * 8 + t];
                 const float m1 = y1[64 * YU + hl * 8 + t], l1 = y1[64 * YU + 32 + hl * 8 + t];
-                float* o = O + (size_t)t * A_QD + hh * A_HD;
+                float* o = O + (size_t)t * A_QD + hh * z.HD;
                 if (l0 <= 0 && l1 <= 0) {
-                    m[t * A_H + hh] = -1e30f;
-                    l[t * A_H + hh] = 0;
-                    std::fill(o, o + A_HD, 0.0f);
+                    m[t * z.H + hh] = -1e30f;
+                    l[t * z.H + hh] = 0;
+                    std::fill(o, o + z.HD, 0.0f);
                     continue;
                 }
                 const float M = std::max(l0 > 0 ? m0 : -1e30f, l1 > 0 ? m1 : -1e30f);
                 const float w0 = l0 > 0 ? std::exp2(m0 - M) : 0.0f, w1 = l1 > 0 ? std::exp2(m1 - M) : 0.0f;
-                m[t * A_H + hh] = M;
-                l[t * A_H + hh] = w0 * l0 + w1 * l1;
-                for (int n = 0; n < A_HD; n++) {
+                m[t * z.H + hh] = M;
+                l[t * z.H + hh] = w0 * l0 + w1 * l1;
+                for (int n = 0; n < z.HD; n++) {
                     const int q = n / 16, half = (n % 16) / 8, r = n % 8;
-                    const size_t u = ((size_t)(hl * 16 + q) * 2 + half) * YU + 8 * r + t;
+                    const size_t u = ((size_t)(hl * z.AQ + q) * 2 + half) * YU + 8 * r + t;
                     o[n] = w0 * y0[u] + w1 * y1[u];
                 }
             }
     if (s.counting) {
         s.n_attn++;
-        s.b_attn += (double)NCH * (A_HDRU + 48 * (nbk[0] + nbk[1]) / 2) * UNIT;   // header + Q, 16 K + 32 K / V^T units per block
+        s.b_attn += (double)NCH * (A_HDRU + (2 * z.AKU + z.AQ) * (nbk[0] + nbk[1]) / 2) * UNIT;   // header + Q, AKU K + AKU K / AQ V^T units per block
         s.t_attn += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 }
@@ -616,7 +631,7 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
     std::vector<size_t> key = {1, (size_t)id};
     auto it = s.shape_app.end();
     {
-        // the five layers' matrices of one kind share their shape: key on everything the sequence holds but the weight base
+        // the layers' matrices of one kind share their shape: key on everything the sequence holds but the weight base
         key.assign({1, (size_t)mx.K, mx.y_units});
         for (int c = 0; c < NCH; c++) { key.push_back(mx.woff[c]); key.push_back(mx.wlen[c]); key.push_back(mx.xoff[c]); key.push_back(mx.ng[c]); key.push_back(mx.hdru[mx.cs[c]]); }
         it = s.shape_app.find(key);
@@ -688,7 +703,7 @@ int npu_matmul::add(const std::vector<part>&, int) { return -1; }
 void npu_matmul::commit() {}
 void npu_matmul::run(int, const float*, int, float*, int) {}
 void npu_matmul::run_q4k(int, const float*, int, float*, int) {}
-void npu_matmul::attn_init(int) {}
+void npu_matmul::attn_init(int, int) {}
 bool npu_matmul::has_attention() const { return false; }
 void npu_matmul::attn_store(int, int, const float*, const float*) {}
 void npu_matmul::attn_flush() {}
