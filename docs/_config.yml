@@ -179,6 +179,8 @@ docs_nav:
         url: "/docs/models/bonsai/"
       - label: Flint
         url: "/docs/models/flint/"
+      - label: Muse Glimmer
+        url: "/docs/models/muse-glimmer/"
   - label: Benchmarks
     children:
       - label: Overview
