@@ -12,7 +12,7 @@
 // Qwen3.5-4B defaults to 1 (KLD-checked); Qwen3.8-27B keeps 0 until it is
 // checked too.
 #ifndef CONV_SILU_MODE
-#if MODEL_TYPE == QWEN3_5_4B
+#if MODEL_TYPE == QWEN3_5_4B || MODEL_TYPE == QWEN3_5_9B
 #define CONV_SILU_MODE 1
 #else
 #define CONV_SILU_MODE 0
@@ -22,7 +22,7 @@
 // q/k l2 norm: 1 = l2_norm_split (q scale folded in), 0 = l2_norm + scale_q.
 // Same per-model defaults as CONV_SILU_MODE.
 #ifndef CONV_L2_MODE
-#if MODEL_TYPE == QWEN3_5_4B
+#if MODEL_TYPE == QWEN3_5_4B || MODEL_TYPE == QWEN3_5_9B
 #define CONV_L2_MODE 1
 #else
 #define CONV_L2_MODE 0

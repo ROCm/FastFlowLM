@@ -67,7 +67,7 @@ T* determine_ping_pong_buffer(
 // token, and every o_t deferred until the u_t are known (two tokens per pass).
 // Qwen3.5-4B only for now; 0 restores the per-pair form.
 #ifndef DELTA_STEP3_V2
-#if MODEL_TYPE == QWEN3_5_4B
+#if MODEL_TYPE == QWEN3_5_4B || MODEL_TYPE == QWEN3_5_9B
 #define DELTA_STEP3_V2 1
 #else
 #define DELTA_STEP3_V2 0

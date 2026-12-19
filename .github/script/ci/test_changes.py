@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -56,17 +57,23 @@ def frontend_fams(name: str) -> set[str]:
 
 
 class FakeGit:
-    """Stands in for changes.Git: fixed file contents and changed lines."""
+    """Stands in for changes.Git: fixed file contents and changed lines, and
+    with blobs (path -> blob id) the head's blob ids (head_blobs: "" for a
+    path it lacks); without, git cannot tell them."""
 
-    def __init__(self, base=None, head=None, lines=""):
+    def __init__(self, base=None, head=None, lines="", blobs=None):
         self.contents = {"base": base or {}, "head": head or {}}
         self.lines = lines
+        self.blob_ids = blobs
 
     def show(self, side, path):
         return self.contents[side].get(path)
 
     def changed_lines(self, paths):
         return self.lines
+
+    def head_blobs(self, paths):
+        return None if self.blob_ids is None else {p: self.blob_ids.get(p, "") for p in paths}
 
 
 def listed_test_scripts(workflow: str) -> list[str]:
@@ -599,7 +606,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "test_models_list", "test_models", "test_models_hipep", "test_models_source", "test_models_bench", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -1543,50 +1550,131 @@ def qwen35_catalog() -> dict:
         "minicpm-v-4.7": {"1b": entry("MiniCPM-V-4.7-1B-NPU2", "minicpm-v-4.7", 2.2e9)}}}
 
 
+def kernel_catalog() -> dict:
+    """qwen35_catalog() and two MoE models of families of their own, which
+    ship the Qwen3.5-2B lm_head (kernel_assignment_data)."""
+    cat = qwen35_catalog()
+    for name, tag, folder, family, size in (("minicpm-v-4.7-moe", "35b-a3b", "MiniCPM-V-4.7-35B-A3B-NPU2",
+                                             "minicpm-v-4.7-moe", 22e9),
+                                            ("qwen3.6-moe", "35b-a3b", "Qwen3.6-35B-A3B-NPU2", "qwen3.6-moe", 35e9)):
+        cat["models"][name] = {tag: {"name": folder, "size": size, "supported_platforms": ["aie2p"],
+                                     "details": {"family": family}}}
+    return cat
+
+
+def kernel_assignment_data() -> dict:
+    """kernel_assignment.json data for kernel_catalog(), shaped as the real
+    one: each qwen3.5 size has an lm_head of its own, which other families
+    ship too (the 0.8B's minicpm-v-4.7:1b, the 2B's the two MoE models); one
+    attention kernel every qwen3.5 size and minicpm-v-4.7:1b ship; and the
+    4B's folder a verify.xclbin, which the draft package qwen3.5-dflash2:4b
+    (no entry of its own: it names the 4B's folder, an alias) loads with the
+    rest of the folder."""
+    def entry(folder: str, **slots: str) -> dict:
+        return {"folder": folder, "kernels": {f"{slot}.xclbin": f"xclbins-{art}" for slot, art in slots.items()}}
+    return {"models": {
+        "qwen3.5:0.8b": entry("Qwen3.5-0.8B-NPU2", attn="attn", lm_head="lm_head_0_8B"),
+        "qwen3.5:2b": entry("Qwen3.5-2B-NPU2", attn="attn", lm_head="lm_head_2B"),
+        "qwen3.5:4b": entry("Qwen3.5-4B-NPU2", attn="attn", lm_head="lm_head_4B", verify="verify"),
+        "qwen3.5:9b": entry("Qwen3.5-9B-NPU2", attn="attn", lm_head="lm_head_9B"),
+        "minicpm-v-4.7:1b": entry("MiniCPM-V-4.7-1B-NPU2", attn="attn", lm_head="lm_head_0_8B", vision="vision"),
+        "minicpm-v-4.7-moe:35b-a3b": entry("MiniCPM-V-4.7-35B-A3B-NPU2", lm_head="lm_head_2B"),
+        "qwen3.6-moe:35b-a3b": entry("Qwen3.6-35B-A3B-NPU2", lm_head="lm_head_2B"),
+        "gemma4-mtp:e4b": entry("Gemma4-E4B-MTP-NPU2", mtp="mtp", attn="attn"),
+        "gemma4e-mtp-flash:e4b": entry("Gemma4-E4B-MTP-NPU2", mtp="mtp")}}
+
+
 class KernelModels(unittest.TestCase):
     """kernel_models: a pull request or a merge queue entry that changes a
     kernel folder (src/xclbins/<folder>/) reaches the catalog entries that
     load it (xclbin_folder_models: their xclbin_folder, else their name),
-    not every model of their families; npu_test plan.py requires one of them
-    per family (PR_CHAT's pick when it is one of them, else the smallest).
-    A draft family of two kinds of drafter stays in full, and so does a
-    family the change also reaches through its catalog entries. Every other
-    event names their families in families."""
+    not every model of their families, and tests each changed kernel output
+    (the artifact kernel_assignment.json puts in the file's slot, else its
+    content) on the smallest model that loads it, unless a model the run
+    tests anyway does (a family in full, a new model); npu_test plan.py
+    requires those as they are. A draft family of two kinds of drafter stays
+    in full, and so does a family the change also reaches through its
+    catalog entries. Every other event names their families in families."""
 
     QWEN35 = ("qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b")
+    LM_HEAD_2B = ("src/xclbins/Qwen3.5-2B-NPU2/lm_head.xclbin", "src/xclbins/MiniCPM-V-4.7-35B-A3B-NPU2/lm_head.xclbin",
+                  "src/xclbins/Qwen3.6-35B-A3B-NPU2/lm_head.xclbin")
 
     def decide(self, *files: str, event: str = "pull_request", base: dict | None = None,
-               head: dict | None = None) -> changes.Decision:
-        """The decision for files on an event, with qwen35_catalog() (or head)
-        as the head catalog; with base, the catalog changed from it."""
-        text = json.dumps(head or qwen35_catalog())
-        git = FakeGit(base={changes.MODEL_LIST: json.dumps(base)}, head={changes.MODEL_LIST: text}) if base else None
-        d = changes.decide(list(files), git, text, pull_request=event == "pull_request")
+               head: dict | None = None, assignment: str | None = None, blobs: dict | None = None,
+               git: bool = True) -> changes.Decision:
+        """The decision for files on an event, with kernel_catalog() (or head)
+        as the head catalog and kernel_assignment_data() (or assignment, its
+        text) as the head's kernel_assignment.json; with base, the catalog
+        changed from it; blobs, the head's blob ids. git=False: no git (the
+        checkout's kernel_assignment.json, the files' content unknown)."""
+        text = json.dumps(head or kernel_catalog())
+        fake = FakeGit(base={changes.MODEL_LIST: json.dumps(base)} if base else {},
+                       head={changes.MODEL_LIST: text,
+                             changes.KERNEL_ASSIGNMENT: (json.dumps(kernel_assignment_data()) if assignment is None
+                                                         else assignment)},
+                       blobs=blobs)
+        d = changes.decide(list(files), fake if git else None, text, pull_request=event == "pull_request")
         d.pull_request, d.merge_group, d.push = event == "pull_request", event == "merge_group", event == "push"
         return d
 
     def kernels(self, out: dict) -> list:
         return [m for m in out["kernel_models"].split(",") if m]
 
-    def test_a_kernel_folder_reaches_the_models_that_load_it(self):
-        # The 9B's folder only qwen3.5:9b loads; the 4B's qwen3.5:4b and, through its
-        # xclbin_folder, the draft package qwen3.5-dflash2:4b; the kernels of every size, every
-        # size (plan.py picks qwen3.5:0.8b, PR_CHAT's, for the family).
-        for files, models in ((("src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin",), ["qwen3.5:9b"]),
-                              (("src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin",), ["qwen3.5-dflash2:4b", "qwen3.5:4b"]),
-                              (tuple(f"src/xclbins/Qwen3.5-{m.split(':')[1].upper()}-NPU2/a.xclbin"
-                                     for m in self.QWEN35), ["qwen3.5-dflash2:4b", *self.QWEN35])):
-            for event in ("pull_request", "merge_group"):
-                with self.subTest(files=files, event=event):
-                    d = self.decide(*files, event=event)
-                    out = d.outputs()
-                    self.assertEqual((families(out), one_model(out), self.kernels(out)), (set(), set(), models))
-                    # The suites its families' models run, and confined to them (a merge queue
-                    # entry selects as its pull request does: pr_selection).
-                    self.assertEqual((out["suites"], out["families_only"]), ("chat,prefix_cache,api", "true"))
-                    self.assertIn("one model per family of those whose kernels changed: " + ", ".join(models),
-                                  out["summary"])
-                    self.assertIn(f"{files[0]}: xclbins ", "\n".join(d.reasons))
+    def test_one_output_shipped_by_several_families_runs_once(self):
+        # #1551's case: the Qwen3.5-2B lm_head that qwen3.5:2b and the two MoE models ship
+        # reaches all three (one family each), and runs on the smallest, qwen3.5:2b, alone: one
+        # model per family ran the 22 and 35 GB MoE models for the same kernel.
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                d = self.decide(*self.LM_HEAD_2B, event=event)
+                out = d.outputs()
+                self.assertEqual(set(d.kernel_models), {"qwen3.5:2b", "minicpm-v-4.7-moe:35b-a3b",
+                                                        "qwen3.6-moe:35b-a3b"})
+                self.assertEqual((families(out), one_model(out), self.kernels(out)), (set(), set(), ["qwen3.5:2b"]))
+                # The suites its families' models run, and confined to them (a merge queue
+                # entry selects as its pull request does: pr_selection).
+                self.assertEqual((out["suites"], out["families_only"]), ("chat,prefix_cache,api", "true"))
+                self.assertIn("changed kernels tested on (the smallest that loads each one no model it tests "
+                              "anyway loads): qwen3.5:2b", out["summary"])
+                self.assertIn(f"{self.LM_HEAD_2B[0]}: xclbins Qwen3.5-2B-NPU2 -> qwen3.5:2b (kernel "
+                              "xclbins-lm_head_2B", "\n".join(d.reasons))
+                self.assertEqual(d.kernel_selection(), ({"qwen3.5:2b": ["xclbins-lm_head_2B"]}, {}))
+
+    def test_each_output_runs_on_the_smallest_model_that_loads_it(self):
+        lm_heads = tuple(f"src/xclbins/Qwen3.5-{m.split(':')[1].upper()}-NPU2/lm_head.xclbin" for m in self.QWEN35)
+        attn = tuple(f"src/xclbins/Qwen3.5-{m.split(':')[1].upper()}-NPU2/attn.xclbin" for m in self.QWEN35)
+        for files, models in (
+                # Each size's own lm_head: every size, however many of one family (the 0.8B's
+                # lm_head, which minicpm-v-4.7:1b ships too, on qwen3.5:0.8b; the 4B's on qwen3.5:4b,
+                # not on the draft package over it, whose download is the 4B's and its own).
+                (lm_heads, list(self.QWEN35)),
+                # One output every size and minicpm-v-4.7:1b ship: one model, of either family.
+                (attn, ["qwen3.5:0.8b"]),
+                # The 9B's folder alone, and in it a slot one other size ships: the 9B, as the
+                # model the change reaches is the one that loads the changed file.
+                (("src/xclbins/Qwen3.5-9B-NPU2/lm_head.xclbin",), ["qwen3.5:9b"]),
+                (("src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin",), ["qwen3.5:9b"]),
+                # minicpm-v-4.7:1b's own kernel: its model.
+                (("src/xclbins/MiniCPM-V-4.7-1B-NPU2/vision.xclbin",), ["minicpm-v-4.7:1b"])):
+            with self.subTest(files=files):
+                self.assertEqual(self.kernels(self.decide(*files).outputs()), models)
+
+    def test_a_draft_package_loads_its_base_folder(self):
+        # qwen3.5-dflash2:4b has no assignment entry and names Qwen3.5-4B-NPU2 (an alias):
+        # it loads every slot of that folder, verify.xclbin included, which its base's entry
+        # assigns. Smaller than its base, it still downloads the base: the 4B is the pick.
+        d = self.decide("src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin")
+        self.assertEqual(d.kernel_outputs, {"xclbins-verify": {"qwen3.5:4b": "qwen3.5",
+                                                               "qwen3.5-dflash2:4b": "qwen3.5-dflash2"}})
+        self.assertEqual(self.kernels(d.outputs()), ["qwen3.5:4b"])
+        # A new draft package over the 4B is tested anyway, and loads the 4B's kernels: no pick.
+        base = kernel_catalog()
+        del base["models"]["qwen3.5-dflash2"]
+        out = self.decide(changes.MODEL_LIST, "src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin",
+                          "src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin", base=base).outputs()
+        self.assertEqual((families(out), out["new_models"], out["kernel_models"]),
+                         ({"qwen3.5-dflash2"}, "qwen3.5-dflash2:4b", ""))
 
     def test_draft_families_of_two_kinds_of_drafter_stay_in_full(self):
         d = self.decide("src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin")
@@ -1594,34 +1682,87 @@ class KernelModels(unittest.TestCase):
         self.assertEqual((families(out), one_model(out), out["kernel_models"]),
                          (set(changes.TWO_DRAFTER_FAMILIES), set(), ""))
         self.assertIn("(two kinds of drafter: every model)", "\n".join(d.reasons))
+        # Their models, tested in full, run an output they share with another family's.
+        out = self.decide("src/xclbins/Gemma4-E4B-MTP-NPU2/attn.xclbin",
+                          "src/xclbins/Qwen3.5-0.8B-NPU2/attn.xclbin").outputs()
+        self.assertEqual((families(out), out["kernel_models"]), (set(changes.TWO_DRAFTER_FAMILIES), ""))
 
     def test_a_family_in_full_takes_no_kernel_model(self):
         # #1551's shape after its swap: a qwen3.5 catalog entry edited beside the kernels of the 9B
-        # and 4B folders: qwen3.5 in full, the draft family's model alone a kernel model.
-        base = qwen35_catalog()
-        head = qwen35_catalog()
+        # and 4B folders: qwen3.5 in full, whose 4B also loads what the draft package over it
+        # does, so no kernel model.
+        base = kernel_catalog()
+        head = kernel_catalog()
         head["models"]["qwen3.5"]["9b"]["default_context_length"] = 8192
-        files = (changes.MODEL_LIST, "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin", "src/xclbins/Qwen3.5-4B-NPU2/a.xclbin")
+        files = (changes.MODEL_LIST, "src/xclbins/Qwen3.5-9B-NPU2/lm_head.xclbin",
+                 "src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin", "src/xclbins/Qwen3.5-2B-NPU2/lm_head.xclbin")
         for event in ("pull_request", "merge_group"):
             with self.subTest(event=event):
-                out = self.decide(*files, event=event, base=base, head=head).outputs()
+                d = self.decide(*files, event=event, base=base, head=head)
+                out = d.outputs()
                 self.assertEqual((families(out), one_model(out), self.kernels(out), out["new_models"]),
-                                 ({"qwen3.5"}, set(), ["qwen3.5-dflash2:4b"], ""))
+                                 ({"qwen3.5"}, set(), [], ""))
+                self.assertEqual(d.kernel_selection(), ({}, {"xclbins-lm_head_2B": "qwen3.5:2b",
+                                                             "xclbins-lm_head_9B": "qwen3.5:9b",
+                                                             "xclbins-verify": "qwen3.5:4b"}))
         # A new model of the family: in full, the new model required.
-        head = qwen35_catalog()
+        head = kernel_catalog()
         head["models"]["qwen3.5"]["27b"] = dict(head["models"]["qwen3.5"]["9b"], name="Qwen3.5-27B-NPU2")
         out = self.decide(changes.MODEL_LIST, "src/xclbins/Qwen3.5-27B-NPU2/a.xclbin", base=base,
                           head=head).outputs()
         self.assertEqual((families(out), self.kernels(out), out["new_models"]), ({"qwen3.5"}, [], "qwen3.5:27b"))
 
+    def test_a_file_without_one_artifact_is_its_content(self):
+        # A file kernel_assignment.json assigns no artifact is its content at the head (git ls-tree):
+        # the same bytes in two folders are one output, which every model of either folder loads.
+        files = ("src/xclbins/Qwen3.5-2B-NPU2/new.xclbin", "src/xclbins/Qwen3.5-9B-NPU2/new.xclbin")
+        for blobs, outputs, models in (
+                ({files[0]: "a" * 40, files[1]: "a" * 40}, {f"blob {'a' * 40}"}, ["qwen3.5:2b"]),
+                ({files[0]: "a" * 40, files[1]: "b" * 40}, {f"blob {'a' * 40}", f"blob {'b' * 40}"},
+                 ["qwen3.5:2b", "qwen3.5:9b"]),
+                # Deleted at the head: each its own output, its folder's models.
+                ({}, {f"deleted {files[0]}", f"deleted {files[1]}"}, ["qwen3.5:2b", "qwen3.5:9b"])):
+            with self.subTest(blobs=blobs):
+                d = self.decide(*files, blobs=blobs)
+                self.assertEqual((set(d.kernel_outputs), self.kernels(d.outputs())), (outputs, models))
+
+    def test_an_output_that_cannot_be_mapped_falls_back(self):
+        # kernel_assignment.json unreadable at the head, or a file it assigns no artifact whose
+        # content git cannot give: one model per family of those the change reaches, the
+        # smallest of each (as plan.py picked before), and a reason line says why.
+        lm_head = self.LM_HEAD_2B + ("src/xclbins/Qwen3.5-9B-NPU2/lm_head.xclbin",)
+        for files, kwargs, why in ((lm_head, {"assignment": "{"}, f"{changes.KERNEL_ASSIGNMENT} cannot be read"),
+                                   (lm_head + ("src/xclbins/Qwen3.5-9B-NPU2/new.xclbin",), {},
+                                    "gives its slot no one artifact, and its content at the head cannot be read")):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    d = self.decide(*files, event=event, **kwargs)
+                    out = d.outputs()
+                    self.assertIsNone(d.kernel_outputs)
+                    self.assertEqual(self.kernels(out), ["minicpm-v-4.7-moe:35b-a3b", "qwen3.5:2b",
+                                                         "qwen3.6-moe:35b-a3b"])
+                    self.assertIn("changed kernels tested on (one per family of the models that load them)",
+                                  out["summary"])
+                    self.assertIn(why, "\n".join(d.reasons))
+                    self.assertIn("the changed kernels run on one model per family of the models that load them",
+                                  "\n".join(d.reasons))
+        # Without git a file kernel_assignment.json assigns is mapped; one it does not, whose content
+        # the checkout lacks (a deleted file or another tree's), is not.
+        self.assertEqual(self.kernels(self.decide("src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin", git=False).outputs()),
+                         ["qwen3.5:9b"])
+        d = self.decide("src/xclbins/Qwen3.5-9B-NPU2/no-such.xclbin", git=False)
+        self.assertEqual((d.kernel_outputs, self.kernels(d.outputs())), (None, ["qwen3.5:9b"]))
+
     def test_every_other_event_names_their_families(self):
         for event in ("push", "schedule", "workflow_dispatch", ""):
             with self.subTest(event=event):
-                out = self.decide("src/xclbins/Qwen3.5-4B-NPU2/a.xclbin", "src/xclbins/MiniCPM-V-4.7-1B-NPU2/a.xclbin",
-                                  event=event).outputs()
+                d = self.decide("src/xclbins/Qwen3.5-4B-NPU2/a.xclbin", "src/xclbins/MiniCPM-V-4.7-1B-NPU2/a.xclbin",
+                                event=event)
+                out = d.outputs()
                 self.assertEqual((families(out), one_model(out), out["kernel_models"]),
                                  ({"qwen3.5", "qwen3.5-dflash2", "minicpm-v-4.7"}, set(), ""))
-                self.assertNotIn("kernels changed", out["summary"])
+                self.assertNotIn("kernels tested on", out["summary"])
+                self.assertEqual(d.kernel_selection(), ({}, {}))
 
     def test_a_folder_no_entry_loads_is_shared_as_before(self):
         d = self.decide("src/xclbins/NoSuch-NPU2/a.xclbin")
@@ -1633,13 +1774,13 @@ class KernelModels(unittest.TestCase):
     def test_the_stand_in_and_families_only_count_them(self):
         # Kernel models touch their families as families did: confined alone, and beside code no
         # family owns the stand-in panel, not the server one.
-        kernel = "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin"
+        kernel = "src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"
         self.assertEqual(self.decide(kernel).outputs()["families_only"], "true")
         d = self.decide(kernel, "src/include/minja/minja.hpp")
         self.assertEqual((d.families_only(), d.panel(), d.touches_families()), (False, "model", True))
 
     def test_a_family_the_head_catalog_lacks_is_dropped(self):
-        d = self.decide("src/xclbins/Qwen3.5-9B-NPU2/a.xclbin")
+        d = self.decide("src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin")
         changes.drop_unlisted_families(d, changes.load_catalog(catalog(other__a=("Other", "other"))))
         self.assertEqual((d.kernel_models, d.outputs()["kernel_models"]), ({}, ""))
         self.assertIn("not in the head catalog, so not tested: qwen3.5", "\n".join(d.reasons))
@@ -1663,11 +1804,41 @@ class KernelModels(unittest.TestCase):
             "Qwen3.5-4B-NPU2"], {"qwen3.5:4b": "qwen3.5", "qwen3.5-dflash2:4b": "qwen3.5-dflash2"})
 
     def test_without_the_folders_models_every_model(self):
-        # add_family_hit given no folder_models: a kernel folder's families in full, as before.
+        # add_family_hit given no kernel index: a kernel folder's families in full, as before.
         d = changes.Decision(suites=set(), pull_request=True)
         changes.add_family_hit(d, "src/xclbins/Qwen3.5-9B-NPU2/a.xclbin", ("xclbins Qwen3.5-9B-NPU2", ("qwen3.5",)))
         self.assertEqual((d.families, d.kernel_models), ({"qwen3.5"}, {}))
         self.assertIn("(no model known to load these kernels: every model)", d.reasons[-1])
+
+    def test_the_checkouts_kernels(self):
+        """The checkout's catalog and kernel_assignment.json: the slots each
+        NPU model loads are those its entry assigns, an alias's (no entry,
+        an xclbin_folder some entry has: devkit_check.py catalog_aliases)
+        every slot of its folder; a draft package over a base with no entry
+        of its own loads exactly its base's. The Qwen3.5-2B lm_head runs on
+        qwen3.5:2b alone through changes.py, as #1551's staged one did."""
+        real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        assignment = changes.load_assignment((changes.REPO_ROOT / changes.KERNEL_ASSIGNMENT).read_text(
+            encoding="utf-8"))
+        npu = set(changes.split_downloads(real, real)[0])
+        loads = changes.kernel_loads(real, assignment)
+        by_model: dict = {}
+        for path, models in loads.items():
+            for m in models:
+                by_model.setdefault(m, set()).add(path)
+        for m, entry in assignment.items():
+            if m in npu:
+                with self.subTest(model=m):
+                    self.assertEqual(by_model.get(m),
+                                     {f"src/xclbins/{entry['folder']}/{slot}" for slot in entry["kernels"]})
+        drafts = [m for m in npu if real[m].get("base_model") and m not in assignment]
+        self.assertTrue(drafts)
+        for m in drafts:
+            with self.subTest(draft=m):
+                self.assertEqual(changes.xclbin_folder(real[m]), changes.xclbin_folder(real[real[m]["base_model"]]))
+                self.assertEqual(by_model.get(m), by_model.get(real[m]["base_model"]))
+        out = cli("--files", *self.LM_HEAD_2B, "--event", "pull_request")
+        self.assertEqual((out["families"], out["kernel_models"]), ("", "qwen3.5:2b"))
 
 
 BAT_TEXT = """name: Build and Test
@@ -3956,6 +4127,33 @@ class RealGit(unittest.TestCase):
         out = self.run_cli()
         self.assertEqual((out["run_tests"], out["families"], out["asr_full"]), ("true", "gemma3-text", "false"))
 
+    def test_kernel_files_by_their_content(self):
+        """A changed kernel file kernel_assignment.json gives no artifact is
+        its content at the head (Git.head_blobs: git ls-tree): the same bytes
+        in two families' folders run on the smaller model alone, other bytes
+        on a model each, and so does a file the head deletes."""
+        self.write(changes.KERNEL_ASSIGNMENT, json.dumps({"models": {}}))
+        self.write(changes.MODEL_LIST, json.dumps({"model_path": "m", "models": {
+            "qwen3": {"0.6b": {"name": "Qwen3-0.6B-NPU2", "size": 6e8, "details": {"family": "qwen3"}}},
+            "gemma3": {"1b": {"name": "Gemma3-1B-NPU2", "size": 1e9, "details": {"family": "gemma3-text"}}}}}))
+        for folder in ("Qwen3-0.6B-NPU2", "Gemma3-1B-NPU2"):
+            self.write(f"src/xclbins/{folder}/x.xclbin", "old")
+        self.base = self.commit()
+        for texts, models in ((("same", "same"), "qwen3:0.6b"), (("one", "other"), "gemma3:1b,qwen3:0.6b"),
+                              (("new", None), "gemma3:1b,qwen3:0.6b")):
+            with self.subTest(texts=texts):
+                for folder, text in zip(("Qwen3-0.6B-NPU2", "Gemma3-1B-NPU2"), texts):
+                    path = self.repo / f"src/xclbins/{folder}/x.xclbin"
+                    if text is None:
+                        path.unlink()
+                    else:
+                        self.write(f"src/xclbins/{folder}/x.xclbin", text)
+                out = cli("--repo", str(self.repo), "--base", self.base, "--head", self.commit(),
+                          "--event", "pull_request")
+                self.assertEqual((out["families"], out["kernel_models"]), ("", models))
+                # Mapped output by output, not the fallback's one model per family.
+                self.assertIn("(the smallest that loads each one no model it tests anyway loads)", out["summary"])
+
     def test_docs_only_and_audio_line(self):
         self.write("docs/index.md", "hi\n")
         self.assertEqual(self.run_cli()["run_tests"], "false")
@@ -4861,13 +5059,81 @@ jobs:
 """
 
 
+# A module (x, for script/ci's x.py) a command line runs (python3 -m x) or
+# inline Python imports (import x, y; from x import y), for code_names.
+RUNS_MODULE = re.compile(r"(?<![\w-])-m\s+([A-Za-z_]\w*)")
+IMPORTS_MODULES = re.compile(r"\bimport\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)")
+FROM_MODULE = re.compile(r"\bfrom\s+([A-Za-z_][\w.]*)\s+import\b")
+
+
+def code_names(path: Path, names: set) -> set:
+    """The file names among names that path names where it can run, read or
+    import them: in a Python script, in a string that is no docstring; in
+    any other file, in a line of changes.code_text (no comment, no YAML
+    description). A module names its file (x.py) where such a string or
+    line runs it (python3 -m x) or imports it (import x, y; from x import y:
+    inline Python), and where a Python script imports it (every module of
+    an import statement) or a list there runs it ([..., "-m", "x"]). A
+    build script that reads a sibling by its bare name (HERE / "x.json"),
+    runs one from that directory (python3 -m x), imports one after the
+    first module of an import line or imports one in inline Python names it
+    so, and the judged build closure's walk (changes.runs_closure, which
+    reads the first module of a .py file's import lines: PY_IMPORT) does
+    not follow that."""
+    if not names:
+        return set()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    modules: set = set()
+    if path.suffix == ".py":
+        tree = ast.parse(text)
+        kinds = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        docs = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, kinds) and n.body
+                and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+        texts = [n.value for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                modules.update(a.name for a in n.names)
+            elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+                modules.add(n.module)
+            elif isinstance(n, (ast.List, ast.Tuple)):
+                args = [e.value if isinstance(e, ast.Constant) else None for e in n.elts]
+                modules.update(m for flag, m in zip(args, args[1:]) if flag == "-m" and isinstance(m, str))
+    else:
+        texts = [changes.code_text(text, path.suffix in (".yml", ".yaml"))]
+    for t in texts:
+        modules.update(RUNS_MODULE.findall(t) + FROM_MODULE.findall(t))
+        modules.update(m.split()[0] for found in IMPORTS_MODULES.findall(t) for m in found.split(","))
+    named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+                       + r")(?!\w)")
+    return {m for t in texts for m in named.findall(t)} | ({m.split(".")[0] + ".py" for m in modules} & names)
+
+
+def judged_walk_misses(root: Path) -> list:
+    """A "path: name" line for each script/ci file a file of root's judged
+    build closure names where it can run, read or import it (code_names)
+    that the closure leaves out, bar the deciding code (changes.DECIDERS),
+    which is no judged build input wherever the closure stands
+    (builds_from)."""
+    judged = changes.build_closure(root, judged=True)
+    ci = root / ".github/script/ci"
+    names = {p.name for p in ci.iterdir() if p.is_file()}
+    files = [f for p in sorted(judged) for f in ((root / p).rglob("*") if p.endswith("/") else [root / p])
+             if f.is_file()]
+    return sorted(f"{f.relative_to(root).as_posix()}: {n}" for f in files for n in code_names(f, names)
+                  if f".github/script/ci/{n}" not in judged and not changes.DECIDERS.match(f".github/script/ci/{n}"))
+
+
 class BuildJudge(unittest.TestCase):
     """build as main's copy judges a pull request (--build-judge, Build and
     Test's "Judge the build from main's copy"): the code that decides the
-    reuse (DECIDERS) is no build input, and build-and-test.yml one only when
-    a job that builds a package changed (bat_build_change). The pull
-    request's own copy keeps the old rule, the answer while main has no
-    judge: both are build inputs whatever changed."""
+    reuse (DECIDERS) is no build input, nor the CI no build runs (the build
+    closure, judged, is what the build workflows run: changes.runs_closure),
+    and build-and-test.yml one only when a job that builds a package changed
+    (bat_build_change). The pull request's own copy keeps the old rule, the
+    answer while main has no judge: DECIDERS and build-and-test.yml are
+    build inputs whatever changed, and so is every CI file a build names,
+    comments included."""
 
     def judged(self, files, git=None, judged=True) -> dict:
         d = changes.decide(list(files), git, judged=judged)
@@ -4893,6 +5159,167 @@ class BuildJudge(unittest.TestCase):
         self.assertEqual(out["build"], "false")
         self.assertEqual(changes.binary_files([".github/script/ci/changes.py"], judged=True), [])
         self.assertEqual(changes.binary_files([".github/script/ci/changes.py"]), [".github/script/ci/changes.py"])
+
+    def test_ci_no_build_runs(self):
+        """Judged, the build closure is what the build workflows run, not
+        every file they or what they take in name: ci_select.py and
+        ci_alert.py, which only changes.py's comments and docstrings name
+        (the dev-kit build scripts import it), are no build input, alone or
+        beside a change that runs the NPU tests, nor are the other scripts
+        so named, package_plan.py (a comment in lin-build.yml) included. The
+        pull request's own copy counts them, as before."""
+        harness = ".github/script/npu_test/harness.py"
+        for path in (".github/script/ci/ci_select.py", ".github/script/ci/ci_alert.py"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.binary_files([path], judged=True), [])
+                self.assertEqual(changes.binary_files([path]), [path])
+                for files in ([path], [path, harness]):
+                    self.assertEqual(self.judged(files)["build"], "false")
+                    self.assertEqual(self.judged(files, judged=False)["build"], "true")
+        own, judged = changes.build_closure(), changes.build_closure(judged=True)
+        self.assertLess(judged, own)
+        self.assertLessEqual({f".github/script/ci/{n}" for n in (
+            "check_internal_refs.py", "ci_alert.py", "ci_select.py", "hipep_machines.py", "merge_reports.py",
+            "mq_sweep.py", "msi_smoke.py", "oga_hipep_tests.ps1", "package_plan.py", "platform_hunks.py")},
+            own - judged)
+        # What a build workflow or action runs, and what a script it runs
+        # imports, stays: devkit_stage.py (devkit_check.py imports it; the
+        # staging action's description alone names it), the seconds
+        # devkit_engine_shards.py reads (changes.py names them by their
+        # path), and what changes.py imports, the bench selection included.
+        for name in ("check_no_copyleft_libs.sh", "setup_windows_deps.ps1", "devkit_stage.py",
+                     "devkit_engine_shards.py", "devkit_engine_seconds.json", "devkit_xclbin_plan.py",
+                     "devkit_check.py", "devkit_swap.py", "devkit_overlay.py", "devkit_rtp_lock.py",
+                     "aie_image_hash.py", "devkit_bench_select.py"):
+            path = f".github/script/ci/{name}"
+            with self.subTest(stays=path):
+                self.assertIn(path, judged)
+                self.assertEqual(changes.binary_files([path], judged=True), [path])
+                self.assertEqual(self.judged([path, harness])["build"], "true")
+        self.assertIn(".github/script/ci/changes.py", judged)
+
+    def test_a_build_runs_what_it_names_in_code(self):
+        """Judged, a script/ci file is a build input when a build workflow or
+        action runs it by its path, or a script so taken in, the deciding
+        code included, imports it; not when only a comment or a description
+        names it, or a docstring by its bare name. A module a build script
+        imports that the checkout lacks (the pull request deletes it)
+        counts, and a build workflow gone makes every CI file one. The pull
+        request's own copy counts every file named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh, ci = repo / ".github", repo / ".github/script/ci"
+            for d in (gh / "workflows", gh / "actions/build", ci):
+                d.mkdir(parents=True)
+            for w in changes.BUILD_WORKFLOWS:
+                (gh / "workflows" / w).write_text("jobs: {}\n", encoding="utf-8")
+            (gh / "workflows/lin-build.yml").write_text(
+                "# picks commented.py\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/build\n"
+                "      - run: python3 .github/script/ci/runs.py\n", encoding="utf-8")
+            (gh / "actions/build/action.yml").write_text(
+                "description: after described.py\nruns:\n  steps:\n    - run: bash .github/script/ci/step.sh\n",
+                encoding="utf-8")
+            (ci / "runs.py").write_text('"""Names docstring.py."""\nimport changes\nimport imported\nimport deleted\n',
+                                        encoding="utf-8")
+            (ci / "changes.py").write_text('"""Names decider_doc.py."""\n# decider_comment.py\nimport bench\n',
+                                           encoding="utf-8")
+            for name in ("imported.py", "bench.py", "step.sh", "commented.py", "described.py", "docstring.py",
+                         "decider_doc.py", "decider_comment.py"):
+                (ci / name).write_text("x = 1\n", encoding="utf-8")
+            files = [f".github/script/ci/{n}" for n in (
+                "runs.py", "imported.py", "step.sh", "bench.py", "deleted.py", "commented.py", "described.py",
+                "docstring.py", "decider_doc.py", "decider_comment.py")]
+            changes.build_closure.cache_clear()
+            try:
+                self.assertEqual(changes.binary_files(files, repo, judged=True), files[:5])
+                self.assertEqual(changes.binary_files(files, repo), files)
+                self.assertIn(".github/script/ci/changes.py", changes.build_closure(repo, judged=True))
+                self.assertEqual(changes.binary_files([".github/script/ci/changes.py"], repo, judged=True), [])
+                (gh / "workflows/devkit-xclbins.yml").unlink()
+                changes.build_closure.cache_clear()
+                self.assertIsNone(changes.build_closure(repo, judged=True))
+                self.assertEqual(changes.binary_files(files[5:], repo, judged=True), files[5:])
+            finally:
+                changes.build_closure.cache_clear()
+
+    def test_no_build_reads_what_the_judged_walk_leaves_out(self):
+        """The judged walk follows the paths a line that can run something
+        names, and the first module of a .py file's import lines. A build
+        script that ran, read or imported a script/ci file otherwise (by its
+        bare name: HERE / "x.json", python3 x.py or python3 -m x in that
+        directory; import json, x; inline Python in a workflow) would use a
+        file the walk can leave out, and a change to that file would test
+        main's packages. So every script/ci file a file of the judged
+        closure names where it can run, read or import it (code_names: not
+        in a comment, a description or a docstring) is in that closure, bar
+        the deciding code, no judged build input wherever it stands
+        (judged_walk_misses): devkit_engine_shards.py reads
+        devkit_engine_seconds.json by its name, which changes.py names by
+        its path."""
+        root = changes.REPO_ROOT
+        judged = changes.build_closure(judged=True)
+        self.assertIsNotNone(judged)
+        ci = root / ".github/script/ci"
+        self.assertIn(".github/script/ci/devkit_engine_shards.py", judged)
+        self.assertIn("devkit_engine_seconds.json",
+                      code_names(ci / "devkit_engine_shards.py", {p.name for p in ci.iterdir() if p.is_file()}))
+        self.assertEqual(judged_walk_misses(root), [],
+                         "files of the judged build closure name these where they could run, read or import them, "
+                         "by a name the judged walk (changes.runs_closure) does not follow: if a build does use one, "
+                         "name it by its .github/script/ci/ path in a line of code, or in a .py file import it on a "
+                         "line of its own, so the walk takes it in; if only a message shows the name, put it in a "
+                         "comment or a docstring")
+        # What code_names counts, and what it does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            py, yml = Path(tmp) / "x.py", Path(tmp) / "x.yml"
+            py.write_text('"""Names a.py; import a."""\n# b.py\n# import b\nimport json, f\nfrom g import x\n'
+                          'SECONDS = HERE / "c.json"\n\n\n'
+                          'def f():\n    """d.py, python3 -m d"""\n    run([sys.executable, "-m", "h"])\n'
+                          '    run("python3 -m i", shell=True)\n    run(["python3", "-c", "import sys; import j"])\n'
+                          '    return run(["python3", f"{HERE}/e.py"])\n', encoding="utf-8")
+            yml.write_text("description: a.py, or python3 -m a\n# b.py\n# import b\nruns:\n  steps:\n"
+                           "    - name: c.json\n      working-directory: .github/script/ci\n"
+                           "      run: python3 e.py && python3 -m f\n"
+                           "    - run: |\n        python3 - <<'PY'\n        import sys, g\n        from h import x\n"
+                           "        PY\n", encoding="utf-8")
+            some = {"a.py", "b.py", "c.json", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py", "j.py"}
+            self.assertEqual(code_names(py, some), {"c.json", "e.py", "f.py", "g.py", "h.py", "i.py", "j.py"})
+            self.assertEqual(code_names(yml, some), {"c.json", "e.py", "f.py", "g.py", "h.py"})
+        # A checkout whose build runs a script that imports a module after
+        # the first of its import line, runs one with -m from script/ci and
+        # imports one in inline Python: each is in the judged closure or a
+        # miss; a script naming the reuse's code (DECIDERS) in a message is
+        # no miss.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh, ci = repo / ".github", repo / ".github/script/ci"
+            for d in (gh / "workflows", ci):
+                d.mkdir(parents=True)
+            for w in changes.BUILD_WORKFLOWS:
+                (gh / "workflows" / w).write_text("jobs: {}\n", encoding="utf-8")
+            (gh / "workflows/lin-build.yml").write_text(
+                "jobs:\n  build:\n    steps:\n      - run: python3 .github/script/ci/runs.py\n"
+                "      - run: python3 -m modrun\n        working-directory: .github/script/ci\n"
+                "      - run: |\n          python3 - <<'PY'\n"
+                "          import sys; sys.path.insert(0, '.github/script/ci')\n"
+                "          import inlined\n          PY\n", encoding="utf-8")
+            (ci / "runs.py").write_text('import json, helper\nHINT = "main\'s packages: reuse_main.py"\n',
+                                        encoding="utf-8")
+            for name in ("helper.py", "modrun.py", "inlined.py", "reuse_main.py"):
+                (ci / name).write_text("x = 1\n", encoding="utf-8")
+            changes.build_closure.cache_clear()
+            try:
+                closure, misses = changes.build_closure(repo, judged=True), judged_walk_misses(repo)
+                for where, name in ((".github/script/ci/runs.py", "helper.py"),
+                                    (".github/workflows/lin-build.yml", "modrun.py"),
+                                    (".github/workflows/lin-build.yml", "inlined.py")):
+                    with self.subTest(name=name):
+                        self.assertTrue(f".github/script/ci/{name}" in closure or f"{where}: {name}" in misses,
+                                        misses)
+                self.assertIn("reuse_main.py", code_names(ci / "runs.py", {"reuse_main.py"}))
+                self.assertNotIn(".github/script/ci/runs.py: reuse_main.py", misses)
+            finally:
+                changes.build_closure.cache_clear()
 
     def test_build_and_test_by_the_jobs_that_build(self):
         for old, new, build in (

@@ -22,6 +22,22 @@ inputs:
       commit itself, carries (devkit_swap.py verify --carry). Empty otherwise.
     required: false
     default: ""
+  pr-body-file:
+    description: >
+      A file holding the pull request's description as the GitHub API gave it
+      when the run started (Build and Test's "Read the pull request's
+      description"), on a pull request or its merge queue entry: its Test
+      models line, if any, names the models every test job tests (changes.py
+      apply_models_line; the test-models outputs). Empty: no line.
+    required: false
+    default: ""
+  test-models-report:
+    description: >
+      Where changes.py writes the Test models report when the description has
+      the line (changes.py --test-models-report), for the pull request's Test
+      models comment. Empty: nowhere.
+    required: false
+    default: ""
 
 outputs:
   run:
@@ -34,7 +50,7 @@ outputs:
       only those whose catalog entries they change (a new model's among
       them), those a changed test's suite needs and a draft family of two
       kinds of drafter; the families they reach through code alone are in
-      one-model-families, and the models whose kernels they change in
+      one-model-families, and the models their changed kernels run on in
       kernel-models.
     value: ${{ steps.changes.outputs.families }}
   one-model-families:
@@ -49,13 +65,15 @@ outputs:
     value: ${{ steps.changes.outputs.one_model_families }}
   kernel-models:
     description: >
-      Comma-separated NPU models whose kernels a pull request or a merge
-      queue entry changes (src/xclbins/<folder>/: the models that load the
-      folder; changes.py kernel_models), bar those of a family in families:
-      the pr tier requires one of them per family (npu_test plan.py:
-      PR_CHAT's pick when it is one of them, else the smallest), downloaded
-      whatever its size, and it stands for its family. Empty on every other
-      event, which names their families in families.
+      Comma-separated NPU models a pull request or a merge queue entry runs
+      its changed kernels on (changes.py kernel_models): for each changed
+      kernel output (src/xclbins/<folder>/<slot>: the dev-kit build
+      kernel_assignment.json puts there, else the file's content), the
+      smallest model that loads it, unless a model the run tests anyway
+      does (one of a family in families, a new model). The pr tier requires
+      each as it is (npu_test plan.py), downloaded whatever its size, and it
+      stands for its family. Empty on every other event, which names their
+      families in families.
     value: ${{ steps.changes.outputs.kernel_models }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
@@ -310,6 +328,39 @@ outputs:
       touches the oga-hipep backend's own code or the tests of the suites
       that job runs: then every case.
     value: ${{ steps.changes.outputs.hipep_core_only }}
+  test-models-list:
+    description: >
+      The models the pull request's Test models line names (changes.py
+      test_models_list: a line "Test models: a, b" in its description,
+      pr-body-file), comma-separated in its order. With one, every test job
+      tests exactly its models among them and those the change gives new
+      weights (the outputs below), in the suites the change reaches, and no
+      other selection output; its merge queue entry tests the same list.
+      Empty without a line, and on every event but a pull request and its
+      merge queue entry.
+    value: ${{ steps.changes.outputs.test_models_list }}
+  test-models:
+    description: >
+      With a Test models line, the NPU models the NPU test jobs (Linux and
+      Windows, XRT and HRX) test, as their models and required models: the
+      line's and those the change gives new weights (new-models). Empty
+      without a line, or when there are none: those jobs then test nothing.
+    value: ${{ steps.changes.outputs.test_models }}
+  test-models-hipep:
+    description: >
+      With a Test models line, the oga-hipep models Test Windows HIPEP tests:
+      the line's and those the change gives new weights (hipep-models).
+    value: ${{ steps.changes.outputs.test_models_hipep }}
+  test-models-source:
+    description: >
+      With a Test models line, those of the models-from-source jobs' models
+      (gemma4-it:e2b, gemma4-it:e4b) the line names; empty: they test none.
+    value: ${{ steps.changes.outputs.test_models_source }}
+  test-models-bench:
+    description: >
+      With a Test models line, a JSON list of the dev-kit benches' picks
+      (devkit-bench-models) the NPU test jobs test; empty: no bench.
+    value: ${{ steps.changes.outputs.test_models_bench }}
 
 runs:
   using: composite
@@ -332,9 +383,17 @@ runs:
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
         SWAP_CARRIED: ${{ inputs.swap-carried }}
         EVENT: ${{ github.event_name }}
+        PR_BODY_FILE: ${{ inputs.pr-body-file }}
+        TEST_MODELS_REPORT: ${{ inputs.test-models-report }}
       run: |
+        # The description's file and the report's path only when given (the
+        # description itself never reaches the command line).
+        extra=()
+        if [ -n "${PR_BODY_FILE}" ]; then extra+=(--pr-body-file "${PR_BODY_FILE}"); fi
+        if [ -n "${TEST_MODELS_REPORT}" ]; then extra+=(--test-models-report "${TEST_MODELS_REPORT}"); fi
         python3 .github/script/ci/changes.py --base "${BASE}" --head "${HEAD}" \
-          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}" --github-output
+          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}" --github-output \
+          "${extra[@]}"
 
     - name: Pick tier
       id: tier

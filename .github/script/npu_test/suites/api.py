@@ -56,6 +56,7 @@ AUTO_MODEL_EXCLUDED = frozenset({
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
     "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+    "sweep-next-edit:1.5b",
 })
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
@@ -575,7 +576,11 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     if case.status != PASS:
         return
 
-    common = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
+    def common() -> list[str]:
+        # Read at each use: a crash during run_all.py restarts flm serve on a
+        # new port before test_usage_contract.py runs.
+        return [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
+
     info = ctx.plan.model(model)
     always_thinks = ["--always-thinks"] if info.always_thinks else []
     if info.reasoning_budget:
@@ -618,7 +623,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
                               "their own sensitivities") as case:
         parser = RunAllParser(ctx, model, server)
         timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
-        out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
+        out = run_script(ctx, run_all, common() + always_thinks + selection.args(), model, timeout,
                          on_line=parser.feed, server_log=server.log_path,
                          extra_env=device_load_env(ctx, model))
         case.data.update(out.data())
@@ -643,7 +648,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     with ctx.case(NAME, "openai_usage", model, server, tier="core",
                   os_reviewed="runs test_usage_contract.py as a process; usage is host "
                               "logic") as case:
-        out = run_script(ctx, usage, common, model, USAGE_TIMEOUT)
+        out = run_script(ctx, usage, common(), model, USAGE_TIMEOUT)
         case.data.update(out.data())
         check_usage(ctx, model, out)
         expect(server.alive(), f"flm serve exited during test_usage_contract.py "

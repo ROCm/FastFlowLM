@@ -837,6 +837,12 @@ buffer<bf16> qwen3_5vl_npu::forward(int ids){
 }
 
 buffer<bf16> qwen3_5vl_npu::prefill(std::vector<int>& ids, void* payload){
+    // a few text tokens (the think preamble that starts a speculative reply) as one verify block: ~0.1 s where the
+    // prefill costs ~1 s at any length, and the block's taps continue the drafter's window
+    if (payload == nullptr && this->_impl->spec_force_fits((int)ids.size())) {
+        qwen3_5vl_array_lock array(true);
+        if (this->_impl->spec_force(ids)) return this->_impl->logits_valid;
+    }
     // warm switches need the array to themselves from the first layer to the last (qwen3_5vl_launch.hpp)
     qwen3_5vl_array_lock array(this->_impl->dll.ready || (this->_impl->pctx && this->_impl->pctx->ll.ready) ||
                                (this->_impl->qwen3_5vl_image_encoder && this->_impl->qwen3_5vl_image_encoder->vll.ready));

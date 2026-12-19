@@ -14,7 +14,9 @@ out) unless CI_PUSH_RETEST is "true"; whatever CI_MQ_LIVE says, it narrows
 only the cases of a pull request and its merge queue entry, which selects
 as the pull request does, so a bypass push and a dispatch test every
 variant; a merge queue entry (merge_group) is gated and judged by summary
-as a pull request is, and an entry's run never cancels another's.
+as a pull request is, and an entry's run never cancels another's. One main's
+copy judges CI or NPU test code only (CI_MQ_JUDGE; the judge step itself is
+test_npu_judge.py's) builds and tests nothing, and its summary passes.
 """
 
 from __future__ import annotations
@@ -544,6 +546,54 @@ class MergeGroupRun(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertFalse(truthy(evaluate(gate, context(event))))
 
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_an_entry_judged_to_need_no_npu_test_passes_with_nothing_run(self):
+        """An entry main's copy judges CI or NPU test code only (changes run
+        "false", ci-only "true": "Judge the NPU tests from main's copy" with
+        --queue-judge) builds no package, MSI or .deb and runs no NPU test
+        job, and summary passes it, as for documentation: every such job
+        skipped counts as passed, and the gate holds nothing (npu-gate trusts
+        the entry). Its summary passing is what makes the push to main
+        queue-tested (test_the_provenance_script)."""
+        outputs = {"run": "false", "ci-only": "true", "source": "false", "msi": "false", "deb": "none",
+                   "hipep": "true", "suites": "all"}
+        ctx = context("merge_group", outputs=outputs)
+        builds = ("build-lin-xrt-portable", "build-lin-hrx-portable", "build-lin-source-portable",
+                  "build-win-xrt", "build-win-hrx", "build-win-source", "build-lin-xrt-deb", "build-lin-hrx-deb",
+                  "build-lin-extension-xrt", "build-lin-extension-hrx", "build-win-extension-xrt",
+                  "build-win-extension-hrx")
+        for name in builds:
+            with self.subTest(job=name):
+                self.assertFalse(runs(self.wf, name, ctx))
+        for name in builds + ("msi-win-xrt",):
+            ctx["needs"][name] = {"result": "skipped", "outputs": {}}
+        for name in SELF_HOSTED + ("msi-win-xrt", "msi-smoke", "install-lin-xrt-deb", "install-lin-hrx-deb",
+                                   "install-win-msi", "npu-approve"):
+            with self.subTest(job=name):
+                self.assertFalse(runs(self.wf, name, ctx))
+        summary = job(self.wf, "summary")
+
+        def script(name: str) -> str:
+            block = step(summary, name).split("        run: |\n", 1)[1]
+            return "\n".join(line[10:] for line in block.splitlines() if line.startswith(" " * 10)
+                             or not line.strip())
+
+        skipped = " ".join(["skipped"] * 14)
+        with TempOutput() as out:
+            env = dict(os.environ, CI_CHECKS="success", XRT=skipped, HRX=skipped, GITHUB_OUTPUT=str(out))
+            res = subprocess.run([BASH, "-e", "-c", script("Verdict")], env=env, capture_output=True, text=True,
+                                 check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+            self.assertEqual((values["xrt"], values["hrx"]), ("true", "true"))
+        with TempOutput() as summary_file:
+            env = dict(os.environ, GATE="success", APPROVE="skipped", TRUSTED="true", XRT_OK="true", HRX_OK="true",
+                       RUN="false", STAGED="", NPU="true", GITHUB_STEP_SUMMARY=str(summary_file))
+            res = subprocess.run([BASH, "-e", "-c", script("Gate and verdict")], env=env, capture_output=True,
+                                 text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("::error", res.stdout)
+
     def test_an_entry_never_cancels_another(self):
         top = re.search(r"^concurrency:\n  group: (.*)\n  cancel-in-progress: (.*)$", self.wf, re.M)
         ctx = context("merge_group")
@@ -855,11 +905,15 @@ class PushToMain(unittest.TestCase):
         """The note, as a notice and in the job summary: the merge_group run
         and its link, what the push skipped (or re-ran under CI_PUSH_RETEST),
         and the HIPEP kinds it still ran, only when Test Windows HIPEP did
-        not skip; no build and no NPU test when its change selects none."""
+        not skip; no build and no NPU test when its change selects none.
+        That run may have tested nothing (main's copy judged its change CI
+        or NPU test code only), so the note sends the reader to its summary,
+        not to its reports alone."""
         block = step(job(self.wf, "summary"), "Queue-tested push")
         script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
         run = "merge_group run 11 (https://github.com/ROCm/FastFlowLM/actions/runs/11) has it as its head"
-        skipped = "This push ran its builds and none of its NPU test jobs (their reports are in that run)"
+        skipped = ("This push ran its builds and none of its NPU test jobs (that run's summary has their reports, "
+                   "or says why it needed none)")
         left_out = " Test Windows HIPEP on stx-halo, a kind of machine the queue left out"
         retest = 'CI_PUSH_RETEST "true" (a repository variable) re-tests such a push.'
         nothing = ('This push built no package and ran no NPU test job: its change selects none '
@@ -954,9 +1008,9 @@ class ReservedRunners(unittest.TestCase):
 
 
 class Registry(unittest.TestCase):
-    """The manifest says what CI_MQ_LIVE and CI_PUSH_RETEST do, and that
-    CI_MQ_RUNNER_LABEL is a setting, not a dual path (test_switches.py
-    checks the rest)."""
+    """The manifest says what CI_MQ_LIVE, CI_PUSH_RETEST and CI_MQ_JUDGE
+    do, and that CI_MQ_RUNNER_LABEL is a setting, not a dual path
+    (test_switches.py checks the rest)."""
 
     def test_entries(self):
         data = ci_select.Manifest.load(REPO / ci_select.MANIFEST).data
@@ -964,13 +1018,20 @@ class Registry(unittest.TestCase):
         self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
         for words in ("variant cases on the primary", "and so does its merge_group run",
                       "today's coverage", "Only a pull request and a merge_group run read it", "a bypass",
-                      "CI_PUSH_RETEST"):
+                      "CI_PUSH_RETEST", "CI_MQ_JUDGE"):
             self.assertIn(words, live["note"])
         # Unset skips a queue-tested push; "true", the old path, re-tests it.
         retest = data["switches"]["CI_PUSH_RETEST"]
         self.assertEqual((retest["default"], retest["legacy"]), ("false", "true"))
         for words in ("mq-tested", "runs no NPU test job", "bypass push"):
             self.assertIn(words, retest["note"])
+        # Unset or "on" judges a merge queue entry; "off", the old path,
+        # judges none (every entry runs its pull request's selection).
+        judge = data["switches"]["CI_MQ_JUDGE"]
+        self.assertEqual((judge["values"], judge["default"], judge["legacy"]), (["off", "on"], "on", "off"))
+        for words in ("--queue-judge", "NPU test code", "still queue-tested", "off: no merge_group run is judged"):
+            self.assertIn(words, judge["note"])
+        self.assertIn("CI_MQ_JUDGE", data["switches"]["CI_ONLY_NPU"]["note"])
         self.assertIn("CI_MQ_RUNNER_LABEL", data["variables"])
         self.assertNotIn("CI_MQ_RUNNER_LABEL", data["switches"])
 
@@ -1083,8 +1144,12 @@ class HipepSmokeWiring(unittest.TestCase):
                 self.assertIn(f"      {out}: ${{{{ steps.packaging.outputs.weekly != 'true' && "
                               f"steps.detect.outputs.{out} || '' }}}}\n", changes_job)
         hipep = job(self.wf, "test-win-hipep")
-        self.assertIn("          models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}\n", hipep)
-        self.assertIn("          core-only-models: ${{ needs.changes.outputs.hipep-core-only }}\n", hipep)
+        # A Test models line's oga-hipep models instead, and every case of
+        # theirs (test_models_line.py Workflow).
+        self.assertIn("          models: ${{ needs.changes.outputs.test-models-hipep || needs.changes.outputs.hipep-smoke "
+                      "|| inputs.models }}\n", hipep)
+        self.assertIn("          core-only-models: ${{ needs.changes.outputs.test-models-list == '' && "
+                      "needs.changes.outputs.hipep-core-only || '' }}\n", hipep)
         detect = read(REPO / ".github/actions/detect-changes/action.yml")
         self.assertIn("    value: ${{ steps.changes.outputs.hipep_core_only }}\n", detect)
         action = read(REPO / ".github/actions/npu-test/action.yml")
@@ -1125,10 +1190,12 @@ class TestJobParts(unittest.TestCase):
                 self.assertEqual(block.count("        if: env.PART_RUNS == 'true'\n"), 3)
 
     def test_the_panel(self):
-        # Every job runs changes.py's panel.
+        # Every job runs changes.py's panel, but with a Test models line,
+        # which leaves it out (test_models_line.py Workflow).
         for jid in self.JOBS:
             with self.subTest(job=jid):
-                self.assertIn("          panel: ${{ needs.changes.outputs.panel }}\n", job(self.wf, jid))
+                self.assertIn("          panel: ${{ needs.changes.outputs.test-models-list == '' && "
+                              "needs.changes.outputs.panel || '' }}\n", job(self.wf, jid))
         self.assertNotIn("hrx-panel", self.wf)
         # devkit-stage tops up no engine when the jobs run a panel.
         stage = job(self.wf, "devkit-stage")

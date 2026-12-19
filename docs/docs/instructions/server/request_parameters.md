@@ -107,7 +107,7 @@ The [log probabilities](https://fastflowlm.com/docs/instructions/server/openapi/
 
 > **`qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b`:** a sampled request (`temperature` above 0 and `top_k` not 1) samples every position, drafted or not, with the penalties, `temperature`, `top_k` and `top_p`, and every token enters the penalty window. A greedy request compares drafted tokens with the model's own most likely token: tokens from a speculative batch (drafted, or the model's own correction) skip the penalties and don't enter the penalty window.
 
-> **`inkling-2-dflash2:mini` and `qwen3.5-dflash2:4b`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
+> **`inkling-2-dflash2:mini`, `qwen3.5-dflash2:4b` and `qwen3.5-dflash2:9b`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
 
 ---
 

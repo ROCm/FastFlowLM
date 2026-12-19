@@ -21,31 +21,47 @@ from utils import mlir_context, tile_with_location, connect_dma, connect_port, l
 # lm_head_column for why column 0 is the odd one out.
 X_PKT_ID = 0
 W_PKT_ID = 1
+# With X_SPLIT, x goes out as two packets: its hi half (X_PKT_ID) to the upper core of each vertical pair, its lo half
+# (X_LO_PKT_ID) to the lower one.
+X_LO_PKT_ID = 2
 
 # Ping-pong depth of each weight group in the memtile. Two would be enough to keep
 # both of a group's output channels busy; four just buys slack against jitter and
 # costs 2 * 4 * W_BLOCK_SIZE * 2 B = 70 KB of the memtile's 512 KB.
 W_SLOTS = 4
 
-def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
+def lm_head_x(tile: tile_with_location, mctx: mlir_context):
+    """A core's x buffer and its producer / consumer locks.
+
+    Without X_SPLIT the buffer is all of x and the kernel takes the locks. With X_SPLIT it is one half and both cores of
+    the pair read it, so the DMA hands it over twice (lock value 2) and the core bodies take the locks.
+    """
+    ct = tile.tile
+    n = 2 if mctx.X_SPLIT else 1
+    x_buffer = aie.buffer(tile = ct, datatype = mctx.x_ty, name = f"x_{tile.row}_{tile.col}")
+    x_prod_lock = aie.lock(ct, lock_id = 0, init = n)
+    x_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
+    return x_buffer, x_prod_lock, x_cons_lock
+
+
+def lm_head_tile(tile: tile_with_location, mctx: mlir_context, x, x_pair = None):
+    """x: this core's (buffer, prod lock, cons lock) from lm_head_x; x_pair: the pair's (hi, lo) ones with X_SPLIT."""
 
     ct = tile.tile
     ct_row = tile.row
     ct_col = tile.col
 
     qmm8 = mctx.qmm8
-    x_ty = mctx.x_ty
     w_ty = mctx.w_ty
     y_ty = mctx.y_ty
 
-    x_buffer   = aie.buffer(tile = ct, datatype = x_ty, name = f"x_{ct_row}_{ct_col}")
+    x_buffer, x_prod_lock, x_cons_lock = x
+    n = 2 if mctx.X_SPLIT else 1
     w_buffer_0 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_0_{ct_row}_{ct_col}")
     w_buffer_1 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_1_{ct_row}_{ct_col}")
     y_buffer_0 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_0_{ct_row}_{ct_col}")
     y_buffer_1 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_1_{ct_row}_{ct_col}")
     
-    x_prod_lock = aie.lock(ct, lock_id = 0, init = 1)
-    x_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
     w_prod_lock = aie.lock(ct, lock_id = 2, init = 2)
     w_cons_lock = aie.lock(ct, lock_id = 3, init = 0)
     y_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
@@ -54,16 +70,24 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
     @aie.core(ct, stack_size = 1024 * 3)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            qmm8(y_buffer_0, y_buffer_1, w_buffer_0, w_buffer_1, x_buffer)
+            if x_pair is None:
+                qmm8(y_buffer_0, y_buffer_1, w_buffer_0, w_buffer_1, x_buffer)
+            else:
+                (xh, xh_prod, xh_cons), (xl, xl_prod, xl_cons) = x_pair
+                lock_acquire(xh_cons, 1)
+                lock_acquire(xl_cons, 1)
+                qmm8(y_buffer_0, y_buffer_1, w_buffer_0, w_buffer_1, xh, xl)
+                lock_release(xh_prod, 1)
+                lock_release(xl_prod, 1)
     
     @aie.mem(ct)
     def mem_body(block):
         s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
-            lock_acquire(x_prod_lock, 1)
+            lock_acquire(x_prod_lock, n)
             aie.dma_bd(x_buffer)
-            lock_release(x_cons_lock, 1)
+            lock_release(x_cons_lock, n)
             aie.next_bd(block[1])
 
         with block[3]:
@@ -229,10 +253,12 @@ def lm_head_column(CTs: List[tile_with_location], MT: tile_with_location, IT: ti
     connect_dma(IT, MT, 1, 1)
     connect_dma(IT, MT, 0, 0, pkt_id = w_pkt_id)
 
+    xs = [lm_head_x(proj_core, mctx) for proj_core in CTs]
     for i, proj_core in enumerate(CTs):
-        lm_head_tile(proj_core, mctx)
+        pair = (xs[i & ~1], xs[i | 1]) if mctx.X_SPLIT else None
+        lm_head_tile(proj_core, mctx, xs[i], pair)
         # x goes shim -> core directly now, not through the memtile.
-        connect_dma(XIT, proj_core, 0, 0, pkt_id = X_PKT_ID)
+        connect_dma(XIT, proj_core, 0, 0, pkt_id = X_LO_PKT_ID if mctx.X_SPLIT and i % 2 else X_PKT_ID)
         connect_dma(MT, proj_core, i + 1, 1)
 
         connect_dma(proj_core, MT, 0, i + 2)

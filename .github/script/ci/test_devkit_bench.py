@@ -1413,13 +1413,13 @@ class Resolve(unittest.TestCase):
         # Passed only to a base whose resolve.py knows the option.
         self.assertIn("grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py", bench)
         self.assertIn("PR_MODELS: ${{ inputs.pr-models }}", bench)
-        # TEMPORARY (2026-12-19, revert with build-and-test.yml): the pull-request
-        # bench is on again for this branch, with pr-models pinned to the models
-        # that load a ported kernel. Both lines below are the pinned forms; the
-        # commented line beside them is the one the workflow puts back.
-        self.assertIn("      #   pr-models: ${{ github.event_name == 'pull_request' "
-                      "&& needs.changes.outputs.devkit-bench-models || '' }}", build)
-        self.assertIn("pr-models: '[\"qwen3.5:4b\",\"gemma4-it:12b\",\"gemma4-it:26b-a4b\"]'", build)
+        # A Test models line's picks instead (changes test-models-bench), and
+        # no bench without one (test_models_line.py).
+        self.assertIn("pr-models: ${{ github.event_name == 'pull_request' "
+                      "&& (needs.changes.outputs.test-models-bench || needs.changes.outputs.devkit-bench-models) "
+                      "|| '' }}", build)
+        self.assertIn("&& (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-bench "
+                      "!= '')\n", build)
         self.assertIn("devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}", build)
         # A new catalog tag alone stages nothing and still benches.
         self.assertIn("&& (needs.devkit-stage.outputs.staged == 'true' "

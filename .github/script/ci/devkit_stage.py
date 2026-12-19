@@ -9,7 +9,8 @@
                     [--suites <changes suites>] [--product-families <csv>]
                     [--one-model-families <csv>] [--product-kernel-models <csv>]
                     [--new-models <csv>] [--require-all] [--full-refresh]
-                    [--runtimes xrt,hrx] [--panel <changes panel>] [--github-output]
+                    [--runtimes xrt,hrx] [--panel <changes panel>]
+                    [--test-models <csv> [--test-models-report <file>]] [--github-output]
 
 Build and Test's devkit-stage job runs this once, on a hosted runner, after
 the dev-kit builds (devkit-engines, devkit-xclbins) and before the product
@@ -76,29 +77,55 @@ product's (changes.py's suites, families, one_model_families, new_models
 and kernel_models: --suites, --product-families, --one-model-families,
 --new-models, --product-kernel-models) and the dev kit's
 (devkit_overlay.select_tests: the families of the staged engines, the
-staged kernels' models), split as changes.py splits a pull request's:
+staged kernels' picks), split as changes.py splits a pull request's:
 suites and hrx-suites (less api and serving, as .github/actions/
-detect-changes gives them), from the staged engines' and kernels' families
-too; families (every model: the product's, and a draft family of two kinds
-of drafter, changes.TWO_DRAFTER_FAMILIES, whose engine is staged);
-one-model-families (the product's and the staged engines' families, bar
-those in families: npu_test plan.py tests one model of each); kernel-models
-(the staged kernels' catalog models and the product's: plan.py requires one
-of them per family not in families, which stands for its family); required
-(the new models; when every engine is staged, also the smallest model of
-each engine the pr tier loads no model of, unpicked_engine_models) and
-hrx-required (the same for the HRX jobs: the unpicked models go to the jobs
-of the runtimes staged; none with --panel, when the jobs run a panel on
-this pull request (any of npu_test plan.py PANELS: server, http, or model,
-the stand-in beside the touched families) and load its models only; the
-merge queue, after the swap, selects as the pull request does: one model of
-each swapped engine's families, one per family of the swapped kernels'
-models). The dev-kit full refresh (--require-all,
+detect-changes gives them), from the staged engines' families and the
+staged kernels' picks too; families (every model: the product's, and a
+draft family of two kinds of drafter, changes.TWO_DRAFTER_FAMILIES, whose
+engine is staged or whose models load a staged kernel); one-model-families
+(the product's and the staged engines' families, bar those in families:
+npu_test plan.py tests one model of each); kernel-models (the product's,
+and the staged kernels' picks by changes.py's rule for a changed
+src/xclbins/ file: each output the staged slots hold, the artifact
+kernel_assignment.json puts in them, runs on the smallest NPU catalog model
+that loads a staged slot holding it (changes.kernel_loads,
+pick_kernel_models), unless a model the run tests anyway loads one (one of
+a family in families, a new model, one of the product's kernel models); the
+Qwen3.5-2B lm_head staged into qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's
+and qwen3.6-moe:35b-a3b's folders runs on qwen3.5:2b. plan.py requires each
+as it is, and it stands for its family. When a staged slot's output cannot
+be told, one model per family of the staged kernels' models instead,
+PR_CHAT's pick else the smallest, as before:
+changes.one_kernel_model_per_family); required (the new models;
+when every engine is staged, also the smallest model of each engine the pr
+tier loads no model of, unpicked_engine_models) and hrx-required (the same
+for the HRX jobs: the unpicked models go to the jobs of the runtimes
+staged; none with --panel, when the jobs run a panel on this pull request
+(any of npu_test plan.py PANELS: server, http, or model, the stand-in
+beside the touched families) and load its models only; the merge queue,
+after the swap, selects as the pull request does: one model of each
+swapped engine's families, and the swapped kernels' picks by the same
+rule, changes.py kernel_models). The dev-kit full refresh (--require-all,
 --full-refresh) splits nothing: families holds the staged engines' families
 too (none when every engine is staged), required every NPU catalog model,
 and one-model-families and kernel-models are empty. When something is
 staged, suites and hrx-suites are never empty: flm links every engine at
 start-up, so any chat run loads a staged engine.
+
+With the pull request's Test models line (--test-models: changes.py's
+test_models, the NPU models the product test jobs then test instead of the
+selection above, which the outputs still give), the summary names, and
+--test-models-report writes for the pull request's Test models comment
+(changes.py check_models_report's devkit-stage report), what of this
+selection no model of the line covers (models_line_items): the staged
+kernel outputs no listed model loads, each with the smallest model that
+does; with a panel (--panel), the panel's and the suites' own models of the
+suites the jobs run (the dev kit adds suites to the product's, and every
+engine staged runs the panel), and with every engine staged and no panel
+the whole pr tier and those suites' own models; the models required so
+that each staged engine loads once; and the listed models that load in
+none of the jobs' suites. Nothing else changes with it: what is staged,
+the manifests and the outputs are the same.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -182,6 +209,14 @@ class Plan:
     notes: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     outputs: dict = field(default_factory=dict)
+    # Every engine is staged (select's every), and then, when no panel runs,
+    # the models required so that each staged engine loads once
+    # (unpicked_engine_models).
+    every: bool = False
+    unpicked: list = field(default_factory=list)
+    # With a Test models line (--test-models), what of the selection above
+    # no model of the line covers (models_line_items); None without one.
+    test_items: Optional[list] = None
 
 
 def csv(value: str) -> list[str]:
@@ -359,9 +394,7 @@ def pr_tier_models(catalog: dict, pr_chat: Optional[dict] = None, suite_models: 
 
 
 def _size(catalog: dict, model_id: str) -> float:
-    entry = catalog.get(model_id)
-    value = entry.get("size") if isinstance(entry, dict) else None
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else float("inf")
+    return changes.catalog_size(catalog, model_id)
 
 
 def unpicked_engine_models(catalog: dict, engines: changes.DevkitEngines, units: list[str],
@@ -376,12 +409,6 @@ def unpicked_engine_models(catalog: dict, engines: changes.DevkitEngines, units:
     models (a draft package counting its base_model's size), so that each
     staged engine is loaded once."""
     loaded = pr_tier_models(catalog) if loaded is None else loaded
-
-    def total(model_id: str) -> float:
-        # A draft package (base_model) is pulled with its base: count both.
-        base = catalog[model_id].get("base_model")
-        return _size(catalog, model_id) + (_size(catalog, base) if isinstance(base, str) and base else 0)
-
     out = []
     for unit in units:
         entry = engines.engines.get(unit) or {}
@@ -390,20 +417,177 @@ def unpicked_engine_models(catalog: dict, engines: changes.DevkitEngines, units:
             fams = engines.families(unit)
             own = sorted(m for m, e in catalog.items() if changes.family_of(e) in fams)
         if own and not loaded & set(own):
-            out.append(min((total(m), m) for m in own)[1])
+            # A draft package (base_model) is pulled with its base: count both.
+            out.append(min((changes.download_size(catalog, m), m) for m in own)[1])
     return sorted(set(out))
 
 
+def staged_outputs(plan: Plan, assignment: Optional[dict], catalog: dict) -> Optional[dict]:
+    """The staged kernels by output: the artifact kernel_assignment.json
+    puts in a staged slot (changes.kernel_artifacts) -> {model id: family}
+    of the NPU catalog models that load a staged slot holding it
+    (changes.kernel_loads: a model's own slots of its folder, or an alias's,
+    such as a draft package naming its base's folder, every slot of the
+    folder). A model whose folder got no staged slot of an output loads the
+    shipped one, so it is not among them. None when a staged slot's output
+    cannot be told: no assignment, or entries of its folder that disagree."""
+    paths = sorted({s.repo_path for files in plan.files.values() for s in files
+                    if getattr(s, "kind", "") == "kernel"})
+    if not paths:
+        return {}
+    if assignment is None:
+        return None
+    loads, artifacts = changes.kernel_loads(catalog, assignment), changes.kernel_artifacts(assignment)
+    out: dict = {}
+    for path in paths:
+        if len(artifacts.get(path, ())) != 1:
+            return None
+        out.setdefault(next(iter(artifacts[path])), {}).update(loads.get(path, {}))
+    return out
+
+
+def kernel_picks(plan: Plan, catalog: dict, outputs: Optional[dict], served: list[str], families: set,
+                 tested: set) -> list[str]:
+    """The models the staged kernels run on, notes for them in plan:
+    for each output (staged_outputs) no model of tested loads (the models the
+    run tests anyway: a family in full, a new model, the product's kernel
+    models), the smallest that loads it (changes.pick_kernel_models, by
+    download size). With no outputs to tell (None), one model per family of
+    served (the models given kernels), bar a family in families: PR_CHAT's
+    pick when it is one of them, else the smallest, as npu_test plan.py
+    picked before kernels were picked output by output."""
+    if outputs is None:
+        reached = {m: changes.family_of(catalog[m]) for m in served if m in catalog}
+        reached = {m: family for m, family in reached.items() if family not in families}
+        picks = changes.one_kernel_model_per_family(reached, {m: _size(catalog, m) for m in reached}, PR_CHAT)
+        plan.notes.append("a staged kernel's output cannot be told (kernel_assignment.json gives its slot no one "
+                          "artifact): the staged kernels run on one model per family of the models they were staged "
+                          f"for, as before: {', '.join(picks) or 'none'}")
+        return picks
+    picks, covered = changes.pick_kernel_models(outputs, tested, {m: changes.download_size(catalog, m)
+                                                                  for m in catalog})
+    loaders = {m for models in outputs.values() for m in models}
+    lost = sorted(o for o, models in outputs.items() if not models)
+    if outputs:
+        plan.notes.append(f"staged kernels: {len(outputs)} build output(s) loaded by {len(loaders)} catalog "
+                          "model(s), each run on the smallest that loads it unless a model the run tests anyway "
+                          "does: " + ("; ".join(f"{m} for {', '.join(o)}" for m, o in sorted(picks.items()))
+                                      or "no pick")
+                          + (f"; {len(covered)} on models the run tests anyway "
+                             f"({', '.join(sorted(set(covered.values())))})" if covered else ""))
+    if lost:
+        plan.notes.append(f"no NPU catalog model loads these staged outputs from a staged slot: {', '.join(lost)}")
+    return sorted(picks)
+
+
+def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], served: list[str],
+                      listed: list[str], panel: str = "", product_suites: str = "") -> list[dict]:
+    """With a Test models line (--test-models: the models the product test
+    jobs test instead of their selection), as changes.py models_line_report's
+    items, what of this job's selection no model of the line covers, and the
+    listed models no product test job loads. A listed model loads in a suite
+    of its kind (changes.listed_suites) the jobs run: this job's suites when
+    something is staged, else the product's (product_suites, changes.py's),
+    which changes.py's report goes by when the dev kit does not stage.
+    Listed models that load in none are untested items. When something is
+    staged:
+      - for each staged output (staged_outputs), kind staged-kernel, the NPU
+        catalog models a runner runs that load it (via) and the smallest of
+        them (cover, by download size), the model the usual selection would
+        run it on; when an output cannot be told, each family of the models
+        the kernels were staged for (served) none of whose models the line
+        names (staged-kernel-family), with its smallest of them
+      - with a panel (changes.py panel), the panel's and the suites' own
+        models of the suites run (changes.suite_items): the dev kit adds
+        suites to the product's, and every engine staged runs the panel;
+        with every engine staged and no panel, the whole pr tier (changes.py
+        gives no panel for a reach not known file by file), its item and
+        the suites' own models
+      - each model required so that a staged engine loads once
+        (plan.unpicked), as its family's engine item."""
+    runs = set(changes.split_downloads(catalog, catalog)[0])
+    staged = plan.outputs.get("staged") == "true"
+    suites = changes.selected_suites(plan.outputs.get("suites", "") if staged else product_suites or "none")
+    tested = {m for m in listed if m in catalog and changes.listed_suites(m, catalog[m]) & suites}
+    items = [{"kind": "untested", "subject": m, "via": ["kind" if suites else "npu"], "cover": []}
+             for m in listed if m in catalog and m not in tested]
+    if not staged:
+        return items
+
+    def size(model: str) -> tuple:
+        return changes.download_size(catalog, model), model
+
+    if panel or plan.every:
+        items += changes.suite_items(suites, panel, False, tested, runs)
+        if not panel:
+            items.append({"kind": "tier", "subject": "pr", "via": [], "cover": []})
+    for model in plan.unpicked:
+        if model not in tested:
+            items.append({"kind": "engine", "subject": changes.family_of(catalog[model]), "via": [],
+                          "cover": [model]})
+    outputs = staged_outputs(plan, assignment, catalog)
+    if outputs is None:
+        reached: dict = {}
+        for model in served:
+            if model in catalog and model in runs:
+                reached.setdefault(changes.family_of(catalog[model]), []).append(model)
+        for family, models in sorted(reached.items()):
+            if family and not tested & set(models):
+                items.append({"kind": "staged-kernel-family", "subject": family, "via": [],
+                              "cover": [min(models, key=size)]})
+        return items
+    for output, loaders in sorted(outputs.items()):
+        models = sorted((m for m in loaders if m in runs), key=size)
+        if models and not tested & set(models):
+            items.append({"kind": "staged-kernel", "subject": output, "via": models, "cover": models[:1]})
+    return items
+
+
 def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: set, every: bool,
-           units: list[str], kernel_models: list[str], args) -> None:
+           units: list[str], kernel_models: list[str], args, assignment: Optional[dict] = None) -> None:
+    """plan.outputs, the selection of the product test jobs (see the
+    docstring). kernel_models: the catalog models given staged kernels
+    (plan_kernels); assignment: kernel_assignment.json's models, which tell
+    the staged kernels' outputs (staged_outputs)."""
     test_families = set(families) if every else families | {f for u in units for f in engines.families(u)}
     new_models = csv(args.new_models)
     if args.require_all:
         new_models = list(dict.fromkeys(new_models + sorted(catalog)))
-    sel, notes = devkit_overlay.select_tests(catalog, families, every, kernel_models, new_models,
-                                             test_families)
+    # The families of the staged engines a pull request touches (none when
+    # every engine is staged: the pr tier's one model per family), as
+    # select_tests names them.
+    touched = set() if every else set(families)
+    fams = set(csv(args.product_families))
+    product_kernels = csv(args.product_kernel_models)
+    full_refresh = args.require_all or args.full_refresh
+    if full_refresh:
+        # The dev-kit full refresh: every touched family in full, every
+        # catalog model required, the staged kernels' among them.
+        fams |= touched
+        one_model, kernels, picks = set(), [], kernel_models
+    else:
+        # As changes.py splits a pull request's: a staged engine's families
+        # get one model each (one_model_families), but a draft family of two
+        # kinds of drafter, which runs in full, as does one whose models load
+        # a staged kernel; each staged kernel output runs on the smallest
+        # model that loads it, unless a model the run tests anyway does
+        # (kernel_models: npu_test plan.py requires each as it is), so they
+        # are not required here.
+        outputs = staged_outputs(plan, assignment, catalog)
+        reached = (set(kernel_models) & set(catalog) if outputs is None
+                   else {m for models in outputs.values() for m in models})
+        drafts = (touched | {changes.family_of(catalog[m]) for m in reached}) & changes.TWO_DRAFTER_FAMILIES
+        fams |= drafts
+        test_families |= drafts
+        one_model = (set(csv(args.one_model_families)) | touched) - fams
+        tested = {m for m, e in catalog.items() if changes.family_of(e) in fams} | set(new_models) | set(
+            product_kernels)
+        picks = kernel_picks(plan, catalog, outputs, kernel_models, fams, tested)
+        kernels = sorted(set(picks) | set(product_kernels))
+    sel, notes = devkit_overlay.select_tests(catalog, families, every, picks, new_models, test_families)
     plan.notes += notes
-    # The new models, then the staged kernels' catalog models.
+    # The new models, then the staged kernels' picks (every catalog model on
+    # the full refresh).
     required = csv(sel["required"])
     unpicked = [m for m in unpicked_engine_models(catalog, engines, units) if m not in required] if every else []
     runtimes = set(csv(args.runtimes))
@@ -412,9 +596,9 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     # panel, model, its one model beside the touched families and the new
     # models), and get none of these either: the merge queue, which after the
     # swap selects as the pull request does (one model of each swapped
-    # engine's families and one per family of the swapped kernels' models:
-    # changes.py one_model_families, kernel_models), loads the staged
-    # engines before main has them.
+    # engine's families and the swapped kernels' picks: changes.py
+    # one_model_families, kernel_models), loads the staged engines before
+    # main has them.
     panel = getattr(args, "panel", "")
     if unpicked and panel:
         plan.notes.append(f"every engine is staged; the test jobs run the {panel} panel and load its models "
@@ -423,24 +607,8 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     if unpicked:
         plan.notes.append("every engine is staged; the pr tier loads no model of these engines, so each is "
                           f"required once ({', '.join(sorted(runtimes))} jobs): {', '.join(unpicked)}")
-    # The families of the staged engines a pull request touches (none when
-    # every engine is staged: the pr tier's one model per family).
-    fams = set(csv(args.product_families))
-    touched = set(csv(sel["families"]))
-    if args.require_all or args.full_refresh:
-        # The dev-kit full refresh: every touched family in full, every
-        # catalog model required, the staged kernels' among them.
-        fams |= touched
-        one_model, kernels = set(), []
-    else:
-        # As changes.py splits a pull request's: a staged engine's families
-        # get one model each (one_model_families), but a draft family of two
-        # kinds of drafter, which runs in full; the staged kernels' models
-        # one of them per family (kernel_models: npu_test plan.py picks and
-        # requires it), so they are not required here.
-        fams |= touched & changes.TWO_DRAFTER_FAMILIES
-        one_model = (set(csv(args.one_model_families)) | touched) - fams
-        kernels = sorted((set(kernel_models) & set(catalog)) | set(csv(args.product_kernel_models)))
+    plan.every, plan.unpicked = every, list(unpicked)
+    if not full_refresh:
         required = list(dict.fromkeys(new_models))
     # The XRT jobs (required) and the HRX jobs (hrx-required): an engine
     # staged for one runtime only (devkit_runtimes) is tested there only.
@@ -506,7 +674,12 @@ def make_plan(args) -> Plan:
                                "it, or drop the entry")
     if pending:
         plan.notes.append(f"{len(pending)} file(s) new to src/ (pending their swap), e.g. `{pending[0]}`")
-    select(plan, catalog, engines, families, every, units, served, args)
+    select(plan, catalog, engines, families, every, units, served, args,
+           assignment if isinstance(assignment, dict) else None)
+    if getattr(args, "test_models", None) is not None:
+        plan.test_items = models_line_items(plan, catalog, assignment if isinstance(assignment, dict) else None,
+                                            served, csv(args.test_models), getattr(args, "panel", ""),
+                                            args.suites)
     return plan
 
 
@@ -560,9 +733,14 @@ def summary(plan: Plan) -> str:
     if plan.outputs:
         o = plan.outputs
         lines.append(f"- Product tests: suites `{o['suites']}` (HRX `{o['hrx-suites'] or 'none'}`); families in full "
-                     f"`{o['families'] or 'none'}`; one model each of `{o['one-model-families'] or 'none'}`; one "
-                     f"model per family of `{o['kernel-models'] or 'none'}` (changed kernels); required "
+                     f"`{o['families'] or 'none'}`; one model each of `{o['one-model-families'] or 'none'}`; "
+                     f"changed kernels on `{o['kernel-models'] or 'none'}` (kernel models); required "
                      f"`{o['required'] or 'none'}` (HRX `{o['hrx-required'] or 'none'}`)")
+    if plan.test_items is not None:
+        lines += ["", "#### Test models", "",
+                  "The description's **Test models** line picks the models the product test jobs test, in the "
+                  "suites above, instead of the families and models above.", "",
+                  changes.render_models_report(None, {"items": plan.test_items}).rstrip("\n")]
     return "\n".join(lines) + "\n"
 
 
@@ -604,6 +782,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--panel", default="",
                         help="the panel the product test jobs run on this pull request (changes.py panel); "
                              "with one, no unpicked engine models are required")
+    parser.add_argument("--test-models", default=None,
+                        help="with the pull request's Test models line (changes' test_models, maybe empty): the "
+                             "NPU models the product test jobs test instead of the selection this gives them; "
+                             "the summary and --test-models-report then name the staged kernels none of them "
+                             "loads (models_line_items)")
+    parser.add_argument("--test-models-report", type=Path, default=None,
+                        help="with --test-models: write those as a report (changes.py check_models_report's "
+                             "devkit-stage report) to this file, for the pull request's Test models comment")
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
     args.libs = parse_libs(args.libs, parser)
@@ -624,6 +810,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     plan = make_plan(args)
     if not plan.errors:
         write(args, plan)
+    if plan.test_items is not None and args.test_models_report is not None:
+        changes.write_models_report(args.test_models_report,
+                                    {"version": 1, "source": "devkit-stage", "items": plan.test_items})
     text = summary(plan)
     print(text, end="")
     if os.environ.get("GITHUB_STEP_SUMMARY"):

@@ -190,7 +190,10 @@ class Standby(unittest.TestCase):
     def test_a_queue_tested_push_runs_only_what_the_queue_left_out(self):
         """--queue-tested: the kinds a push runs that its merge_group run
         (--merge-queue, same change) did not; that run tested the rest on
-        this exact tree."""
+        this exact tree, or main's copy judged there that the change needs
+        no NPU test (the push cannot tell the two apart, and need not: it
+        runs the same kinds either way). The lines name what the queue
+        chooses, which is true of both."""
         def left(**kw):
             chosen, _ = hipep_machines.pick(self.MACHINES, kw.get("only", ""))
             kept, note = hipep_machines.left_out_by_the_queue(
@@ -200,7 +203,7 @@ class Standby(unittest.TestCase):
         # A model too large for the shared runners: the queue left the Halo out.
         ids, note = left(families=["gpt-oss"])
         self.assertEqual(ids, ["stx-halo"])
-        self.assertIn("stx-halo only, which its merge_group run left out (it ran npu-runners)", note)
+        self.assertIn("stx-halo only, which the merge queue leaves out (it chooses npu-runners)", note)
         self.assertEqual(left(models=["qwen3.5-oga-hipep:122b-a10b"])[0], ["stx-halo"])
         # Everything else the queue ran: nothing left.
         for kw in ({}, {"families": ["gemma3", "qwen3.5"]}, {"changed": "gemma3-oga-hipep:4b"},
