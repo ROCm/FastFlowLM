@@ -44,6 +44,9 @@ In server mode, `reasoning_effort` sets the model's reasoning strength: `low`, `
 {"model": "muse-glimmer1.5:30b", "reasoning_effort": "low", "messages": [{"role": "user", "content": "Hi"}]}
 ```
 
+- **Long documents:** at `xhigh` the model often starts its reasoning by quoting the document back, which can take thousands of tokens before the answer. For questions about long texts, ask for `low` or `medium`.
+- **History:** as for every model in FastFlowLM, the reasoning of earlier assistant turns is not sent back to the model (see [Reasoning and Tools](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/)).
+
 ### 🖼️ Images
 
 Each image is resized, keeping its aspect ratio, to a grid of 28 × 28 pixel cells; every cell is one image token, up to 1,024 tokens per image (about 896 × 896 pixels; `FLM_MUSE_IMAGE_MAX_TOKENS` raises it up to 4,096). A 640 × 480 photo is 391 tokens; a 1,024-token image is encoded in about 1.6 s.
