@@ -8,6 +8,10 @@
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+#if defined(ATTN_QK_NATIVE_BF16)
+template <unsigned colQ, unsigned r, unsigned s, unsigned t>
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, float *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+#endif
 
 
 
@@ -55,6 +59,13 @@ void attn_qk(
     bf16 *q = is_ql_ping ? q_ping : q_pong;
     // aie::store_v(l_local, zero);
     aie::store_v(m, neg_inf);
+#if defined(ATTN_QK_NATIVE_BF16)
+    alignas(aie::vector_decl_align) static float m_f32[16];
+    aie::store_v(m_f32, aie::broadcast<float, 16>(-0x1.FEp127f));
+#define ATTN_QK_RUNNING_MAX m_f32
+#else
+#define ATTN_QK_RUNNING_MAX m
+#endif
     int rounds = (L[0] + 15) / 16;
     _lock_release(l_cons_lock);
     AIE_LOCK_LOOP_CTR i = L[0];
@@ -67,7 +78,7 @@ void attn_qk(
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         bool is_first = (i == L[0]);
         aie::mask<16> mask = aie::le(idx, (i < 16) ? i : 16);
-        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask, is_first);
+        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, ATTN_QK_RUNNING_MAX, c_local, mask, is_first);
         aie::vector<float, 8> c_vec = aie::load_v<8>(c_local);
         aie::store_v(c, c_vec);
 		_lock_release(k_prod_lock);
@@ -306,6 +317,60 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
     
 }
 
+
+#elif ATTN_IMPL == ATTN_IMPL_1x8x1 && defined(ATTN_QK_NATIVE_BF16)
+
+inline aie::vector<bf16, 16> exp_scaled(aie::vector<float, 16> d) {
+    aie::vector<bf16, 16> d_bf16 = aie::accum<accfloat, 16>(d).template to_vector<bf16>();
+    aie::vector<bf16, 16> scaled = aie::mul(d_bf16, (bf16)ATTN_SCALE).template to_vector<bf16>(0);
+    scaled = aie::clamp(scaled, aie::broadcast<bf16, 16>(-87.0f), aie::broadcast<bf16, 16>(88.0f));
+    aie::accum<accfloat, 16> e = getExpBf16(scaled);
+    return e.template to_vector<bf16>(0);
+}
+
+__attribute__((noinline)) aie::vector<bf16, 16> update_f32(float* m, float* c, aie::vector<float, 16> scores, aie::mask<16>& mask) {
+    aie::vector<float, 16> old_m = aie::broadcast<float, 16>(*m);
+    aie::vector<float, 16> masked = aie::select(aie::broadcast<float, 16>(-0x1.FEp127f), scores, mask);
+    float vmax = aie::reduce_max(aie::max(masked, old_m));
+    aie::vector<float, 16> new_m = aie::broadcast<float, 16>(vmax);
+    aie::vector<bf16, 16> p = aie::select((bf16)0, exp_scaled(aie::sub(scores, new_m)), mask);
+    aie::vector<bf16, 16> correct = exp_scaled(aie::sub(old_m, new_m));
+    *m = vmax;
+    *c = (float)correct.get(0);
+    return p;
+}
+
+template <unsigned colQ, unsigned r, unsigned s, unsigned t>
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, float *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
+    static_assert(Q_HEADS_PER_CU == 4, "S^T = K Q^T takes exactly the 4 heads of this CU as the mmul's N");
+    using MMUL = aie::mmul<8, 8, 4, bf16, bf16, accfloat>;
+    constexpr int TILE = 64;
+
+    bf16 *__restrict pQ1 = pQ;
+    bf16 *__restrict pK1 = pK;
+    bf16 *__restrict pK2 = pK + TILE;
+    MMUL S0(aie::zeros<accfloat, MMUL::size_C>());
+    MMUL S1(aie::zeros<accfloat, MMUL::size_C>());
+
+    AIE_PREPARE_FOR_PIPELINING AIE_LOOP_RANGE(8)
+    for (unsigned i = 0; i < colQ; ++i) {
+        aie::vector<bf16, MMUL::size_B> qT = aie::transpose(aie::load_v<MMUL::size_B>(pQ1), 4, 8);
+        pQ1 += TILE;
+        S0.mac(aie::load_v<MMUL::size_A>(pK1), qT);
+        pK1 += TILE * 2;
+        S1.mac(aie::load_v<MMUL::size_A>(pK2), qT);
+        pK2 += TILE * 2;
+    }
+
+    auto heads_02_13 = aie::interleave_unzip(S0.template to_vector<float>(), S1.template to_vector<float>(), 1);
+    auto heads_0_2 = aie::interleave_unzip(heads_02_13.first.template extract<16>(0), heads_02_13.first.template extract<16>(1), 1);
+    auto heads_1_3 = aie::interleave_unzip(heads_02_13.second.template extract<16>(0), heads_02_13.second.template extract<16>(1), 1);
+
+    aie::store_v(pY, update_f32(m + 0, c + 0, heads_0_2.first, mask));
+    aie::store_v(pY + 16, update_f32(m + 1, c + 1, heads_1_3.first, mask));
+    aie::store_v(pY + 32, update_f32(m + 2, c + 2, heads_0_2.second, mask));
+    aie::store_v(pY + 48, update_f32(m + 3, c + 3, heads_1_3.second, mask));
+}
 
 #elif ATTN_IMPL == ATTN_IMPL_1x8x1
 
