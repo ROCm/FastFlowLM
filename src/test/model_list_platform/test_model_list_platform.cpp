@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -701,6 +702,57 @@ void test_overlay_requires_download_metadata() {
     }
 }
 
+void test_catalog_context_limits() {
+    // max_context_length caps the length the loader uses and GET /v1/models reports, the same way.
+    const nlohmann::json capped = {{"default_context_length", 16384}, {"max_context_length", 8192}};
+    const nlohmann::json plain = {{"default_context_length", 16384}};
+    const nlohmann::json single = {{"default_context_length", 16384}, {"max_context_length", 8192},
+                                   {"label", nlohmann::json::array({"single-turn"})}};
+    for (const auto& [info, requested, expected] : std::vector<std::tuple<nlohmann::json, int, long long>>{
+             {capped, -1, 8192},      // no --ctx-len: the default, capped
+             {capped, 4096, 4096},    // below the cap
+             {capped, 32768, 8192},   // above the cap
+             {plain, -1, 16384},      // no cap
+             {plain, 32768, 32768},
+             {single, 4096, 8192}}) { // single-turn keeps its default, still capped
+        TEST_REQUIRE(flm::context_length_for(info, requested) == expected);
+        TEST_REQUIRE(model_list::capabilities_of(info, requested).context_length == expected);
+    }
+
+    // prefix_slots: --prefix-slots wins, then the catalog, else -1.
+    TEST_REQUIRE(flm::catalog::model_prefix_slots({{"prefix_slots", 0}}, -1) == 0);
+    TEST_REQUIRE(flm::catalog::model_prefix_slots({{"prefix_slots", 0}}, 3) == 3);
+    TEST_REQUIRE(flm::catalog::model_prefix_slots(nlohmann::json::object(), -1) == -1);
+
+    // Bad values fail when the catalog is read, not at model load.
+    const nlohmann::json complete = WithDownloadMetadata(
+        {{"name", "Limits model"},
+         {"backend", "flm"},
+         {"backend_provider", "external"},
+         {"default_context_length", 4096},
+         {"max_prefill_len", 512},
+         {"details", {{"family", "limits"}}}});
+    for (const auto& [field, invalid] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"max_context_length", "8192"},
+             {"max_context_length", 8192.5},
+             {"max_context_length", 0},
+             {"prefix_slots", -1},
+             {"prefix_slots", "0"}}) {
+        nlohmann::json entry = complete;
+        entry[field] = invalid;
+        const auto overlay = write_catalog(
+            "flm_overlay_with_bad_limits.json",
+            {{"schema_version", 1},
+             {"models", {{"limits-model", {{"1b", entry}}}}}});
+        RequireContains(
+            RequireThrows([&] {
+                (void)flm::catalog::load_model_catalog_overlay(overlay.string());
+            }),
+            field);
+        std::filesystem::remove(overlay);
+    }
+}
+
 void test_multimodal_overlay_allows_implicit_frontend_provider() {
     const auto overlay = write_catalog(
         "flm_multimodal_overlay_without_frontend.json",
@@ -1304,6 +1356,8 @@ int main() {
             "overlay keeps built-in bare tag after platform filter");
     RunTest(test_overlay_requires_download_metadata,
             "overlay requires download metadata");
+    RunTest(test_catalog_context_limits,
+            "catalog context and prefix limits");
     RunTest(test_multimodal_overlay_allows_implicit_frontend_provider,
             "multimodal overlay allows implicit frontend provider");
     RunTest(test_overlay_paths_stay_inside_the_model_folder,

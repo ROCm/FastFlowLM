@@ -25,15 +25,25 @@ bool is_single_turn(const Json& model_info) {
 ///        it was started without one
 /// \return the entry's default_context_length for a single-turn model or when
 ///         no --ctx-len was given, else ctx_length; 0 when the entry names no
-///         default and one is needed
+///         default and one is needed. Either way no more than the entry's
+///         optional max_context_length (a model whose weights leave no memory
+///         for a larger KV cache on the machines it targets).
 template <typename Json>
 long long context_length_for(const Json& model_info, int ctx_length) {
+    long long length = 0;
     if (ctx_length >= 0 && !is_single_turn(model_info)) {
-        return ctx_length;
+        length = ctx_length;
+    } else {
+        const auto fixed = model_info.find("default_context_length");
+        if (fixed != model_info.end() && fixed->is_number_integer()) {
+            length = fixed->template get<long long>();
+        }
     }
-    const auto fixed = model_info.find("default_context_length");
-    return fixed != model_info.end() && fixed->is_number_integer()
-        ? fixed->template get<long long>() : 0;
+    const auto cap = model_info.find("max_context_length");
+    if (cap != model_info.end() && cap->is_number_integer() && cap->template get<long long>() > 0) {
+        length = std::min(length, cap->template get<long long>());
+    }
+    return length;
 }
 
 }  // namespace flm
