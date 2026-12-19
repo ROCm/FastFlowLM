@@ -1,29 +1,147 @@
 """Tests for whether a pull request runs its product builds and NPU test
 jobs, as main's copy of changes.py judges it (--npu-judge: add_npu, the NPU
-view of build-and-test.yml, npu_runs_closure), and for Build and Test's
-"Judge the NPU tests from main's copy" step that asks it.
+view of build-and-test.yml, npu_runs_closure), and its merge queue entry
+(--queue-judge, with pr_npu_run reading the pull request's own runs from the
+GitHub API), and for Build and Test's "Judge the NPU tests from main's copy"
+step that asks it.
 
     python -m unittest test_npu_judge
 """
 from __future__ import annotations
 
+import http.server
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import carry_verdict  # noqa: E402
 import changes  # noqa: E402
 import test_merge_queue as mq  # noqa: E402  (the workflow's text and GitHub's expressions)
 from test_changes import FakeGit, cli  # noqa: E402
 
 WORKFLOW = HERE.parents[1] / "workflows" / "build-and-test.yml"
 STEP = "Judge the NPU tests from main's copy"
+
+# A merge queue entry's ref, its pull request and that pull request's head.
+QUEUE_REF = mq.QUEUE_REF
+# What a process given a bare environment needs on Windows to open a socket.
+WINDOWS_ENV = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+PR, PR_HEAD = 1432, "c" * 40
+# A run's jobs (filter=latest): one that ran an NPU test job that passed, a
+# draft's (npu-gate held every NPU job; summary passes), one whose summary
+# failed.
+TESTED = [{"name": "Linux XRT portable / build", "conclusion": "success"},
+          {"name": "Test Linux XRT portable", "conclusion": "success"},
+          {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+DRAFT = [{"name": "Linux XRT portable / build", "conclusion": "success"},
+         {"name": "Test Linux XRT portable", "conclusion": "skipped"},
+         {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+FAILED = [{"name": "Test Linux XRT portable", "conclusion": "failure"}, {"name": "summary", "conclusion": "failure"}]
+
+
+def pr_run(run_id: int, created: str, status: str = "completed", attempt: int = 1, head: str = PR_HEAD,
+           event: str = "pull_request") -> dict:
+    return {"id": run_id, "created_at": created, "status": status, "run_attempt": attempt, "head_sha": head,
+            "event": event}
+
+
+class FakeApi:
+    """GitHub's REST API as pr_npu_run reads it: the pull request, the runs
+    of Build and Test on a head and each run's jobs (filter=latest, a page
+    at a time). status: path -> an HTTP status to answer it with instead.
+    calls: each (path, params) asked."""
+
+    def __init__(self, runs=(), jobs=None, head: str = PR_HEAD, status=None):
+        self.runs, self.jobs, self.head = list(runs), dict(jobs or {}), head
+        self.status = dict(status or {})
+        self.calls: list = []
+
+    def answer(self, path: str, params: dict) -> tuple[int, object]:
+        self.calls.append((path, dict(params)))
+        if path in self.status:
+            return self.status[path], {"message": "no"}
+        if path == f"pulls/{PR}":
+            return 200, {"number": PR, "head": {"sha": self.head}}
+        if path == "actions/workflows/build-and-test.yml/runs":
+            return 200, {"workflow_runs": [r for r in self.runs if r["head_sha"] == params.get("head_sha")
+                                           and r["event"] == params.get("event", r["event"])]}
+        m = re.fullmatch(r"actions/runs/([0-9]+)/jobs", path)
+        if m and params.get("filter") == "latest":
+            page, per = int(params.get("page", 1)), int(params.get("per_page", 30))
+            return 200, {"jobs": self.jobs.get(int(m.group(1)), [])[(page - 1) * per:page * per]}
+        return 404, {"message": "Not Found"}
+
+    def get(self, path: str, params=None):
+        status, body = self.answer(path, dict(params or {}))
+        if status != 200:
+            raise changes.GitHubError(f"GitHub API {path}: HTTP {status}")
+        return body
+
+
+class ApiServer:
+    """A FakeApi on a local port, for changes.py run as a process
+    (GITHUB_API_URL). headers: the Authorization each request sent."""
+
+    def __init__(self, api: FakeApi, repository: str = "ROCm/FastFlowLM"):
+        self.api, self.headers = api, []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path)
+                outer.headers.append(self.headers.get("Authorization"))
+                prefix = f"/repos/{repository}/"
+                if url.path == "/moved":
+                    status, body = 200, {"moved": True}
+                    outer.api.calls.append(("moved", {}))
+                elif not url.path.startswith(prefix):
+                    status, body = 404, {"message": "Not Found"}
+                else:
+                    params = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
+                    status, body = outer.api.answer(url.path[len(prefix):], params)
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                if status in (301, 302):
+                    self.send_header("Location", "/moved")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def env(self, **more) -> dict:
+        """A process environment that reads this API, without any proxy."""
+        env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        env.update({"GITHUB_API_URL": self.url, "GH_TOKEN": "token", "GITHUB_REPOSITORY": "ROCm/FastFlowLM"})
+        env.update(more)
+        return env
+
+    def __enter__(self) -> "ApiServer":
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
 
 # build-and-test.yml in small: the changes job (with the steps that collect
 # the test scripts), the gates, a package build and an extension build (on
@@ -400,9 +518,11 @@ class AddNpu(unittest.TestCase):
 class QueueJudge(unittest.TestCase):
     """npu as main's copy judges a merge queue entry (--queue-judge, add_npu
     queue): CI no package build or NPU test job runs, as for a pull request,
-    and NPU test code its pull request's own run tested on the NPU build and
-    test nothing there; anything else keeps the pull request's selection.
-    A pull request keeps running its NPU tests for NPU test code."""
+    and NPU test code its pull request's own run tested on the NPU (as
+    pr_npu_run finds it: npu_run) build and test nothing there; anything
+    else keeps the pull request's selection, NPU test code no run of its
+    pull request is known to have tested among it. A pull request keeps
+    running its NPU tests for NPU test code."""
 
     # CI that decides and reports, as AddNpu's, and the CI #1541 changed.
     CI = ((".github/script/ci/changes.py",), (".github/script/ci/devkit_swap.py",),
@@ -423,33 +543,54 @@ class QueueJudge(unittest.TestCase):
                  (".github/script/npu_test/assets/d3_goldens.jsonl",), ("src/test/d3_video/fixtures/anim.gif",),
                  ("src/test/openai_api_test/test_errors.py", "src/test/openai_api_test/README.md"),
                  ("src/test/openai_usage/test_usage_contract.py",))
+    # What pr_npu_run answers for a pull request whose own run tested its
+    # head on the NPU, and for a draft's run.
+    TESTED_RUN = ("77", f"run 77 on pull request #{PR}'s head {PR_HEAD[:10]}")
+    DRAFT_RUN = (None, f"run 76, the newest completed one on pull request #{PR}'s head {PR_HEAD[:10]}, ran no NPU "
+                       "test job that passed (e.g. a draft's run without the run-npu label)")
 
-    def judge(self, files, event="merge_group", git=None) -> changes.Decision:
+    def judge(self, files, event="merge_group", git=None, found=TESTED_RUN, asked=None) -> changes.Decision:
+        """add_npu's answer; found is what its npu_run answers (None: no
+        npu_run), and asked, a list, gets one item per call of it."""
         d = changes.decide(None if files is None else list(files), git,
                            pull_request=event in ("pull_request", "merge_group"), judged=True)
         d.pull_request, d.merge_group = event == "pull_request", event == "merge_group"
-        changes.add_npu(d, None if files is None else list(files), git, queue=event != "pull_request")
+
+        def npu_run():
+            if asked is not None:
+                asked.append(1)
+            return found
+        changes.add_npu(d, None if files is None else list(files), git, queue=event != "pull_request",
+                        npu_run=None if found is None else npu_run)
         return d
 
     def test_ci_only_builds_and_tests_nothing(self):
         for files in self.CI:
             with self.subTest(files=files):
-                d = self.judge(files)
+                asked: list = []
+                d = self.judge(files, asked=asked)
                 self.assertTrue(d.run_tests)
                 self.assertIs(d.npu, False, d.reasons)
-                self.assertIn("neither the packages the NPU test jobs test nor how they test them", d.reasons[-1])
+                self.assertRegex(d.reasons[-1], r": [12] (is|are) no part of a package build or an NPU test job "
+                                                r"\(e\.g\. \.github/")
                 self.assertIn("-> the merge queue entry builds no package and runs no NPU test job (as main's copy "
-                              "judges it); the nightly tests main whole", d.reasons[-1])
+                              "judges it); they next run with this change on the next pull request or entry that "
+                              "runs them, and on the nightly", d.reasons[-1])
                 self.assertEqual(d.outputs()["npu"], "false")
+                # No NPU test code: its pull request's runs are not read.
+                self.assertEqual(asked, [])
+                self.assertIs(self.judge(files, found=None).npu, False)
 
-    def test_npu_test_code_runs_on_the_pull_request_only(self):
+    def test_npu_test_code_its_pull_request_tested_runs_on_the_pull_request_only(self):
         for files in self.TEST_CODE:
             with self.subTest(files=files):
-                entry = self.judge(files)
+                asked: list = []
+                entry = self.judge(files, asked=asked)
                 self.assertTrue(entry.run_tests)
                 self.assertIs(entry.npu, False, entry.reasons)
-                self.assertIn("NPU test code its pull request's run tested on the NPU (NPU_TEST_FILES, e.g. "
-                              f"{files[0]})", entry.reasons[-1])
+                self.assertEqual(asked, [1])
+                self.assertIn(f"NPU test code its pull request's own run tested on the NPU (run 77 on pull request "
+                              f"#{PR}'s head {PR_HEAD[:10]}; NPU_TEST_FILES, e.g. {files[0]})", entry.reasons[-1])
                 self.assertIn("the merge queue entry builds no package and runs no NPU test job", entry.reasons[-1])
                 pull = self.judge(files, event="pull_request")
                 self.assertIs(pull.npu, True, pull.reasons)
@@ -459,13 +600,38 @@ class QueueJudge(unittest.TestCase):
         d = self.judge((".github/script/ci/changes.py", ".github/script/npu_test/harness.py",
                         ".github/script/npu_test/run.py"))
         self.assertIs(d.npu, False)
-        self.assertIn("3 changed file(s): 1 alters neither the packages the NPU test jobs test nor how they test "
-                      "them (e.g. .github/script/ci/changes.py); 2 are NPU test code", d.reasons[-1])
+        self.assertIn("3 changed file(s): 1 is no part of a package build or an NPU test job (e.g. "
+                      ".github/script/ci/changes.py); 2 are NPU test code", d.reasons[-1])
+
+    def test_npu_test_code_no_run_of_its_pull_request_tested_runs_in_the_queue(self):
+        # A draft's run passes summary with every NPU job held, and the pull
+        # request can be queued on it before the run marking it ready has a
+        # summary: no run found, or none asked for, runs the entry's tests.
+        for found, why in ((self.DRAFT_RUN, self.DRAFT_RUN[1]),
+                           ((None, "GitHub API pulls/1432: HTTP 502"), "GitHub API pulls/1432: HTTP 502"),
+                           (None, "no merge queue ref names its pull request (--queue-ref)")):
+            for files in self.TEST_CODE[:3] + ((".github/script/ci/changes.py", ".github/script/npu_test/run.py"),):
+                with self.subTest(found=found, files=files):
+                    asked: list = []
+                    d = self.judge(files, found=found, asked=asked)
+                    self.assertIs(d.npu, True, d.reasons)
+                    self.assertEqual(asked, [] if found is None else [1])
+                    test_code = next(f for f in files if changes.NPU_TEST_FILES.match(f))
+                    self.assertIn(f"NPU tests: {test_code}: NPU test code (NPU_TEST_FILES) no run of its pull "
+                                  f"request is known to have tested on the NPU ({why}) -> the merge queue entry "
+                                  "runs its product builds and NPU test jobs", d.reasons[-1])
+                    self.assertEqual(d.outputs()["npu"], "true")
+        # Something else runs the entry's tests anyway: nothing is read.
+        asked = []
+        d = self.judge([".github/script/npu_test/harness.py", "src/server/server.cpp"], asked=asked)
+        self.assertIs(d.npu, True)
+        self.assertEqual(asked, [])
 
     def test_anything_else_keeps_the_pull_requests_selection(self):
         # Product code, the catalog, the prebuilt binaries, the dev kit, the
         # builds, the npu-test and install-package actions, an MSI or .deb
-        # input: beside NPU test code, the entry runs as its pull request did.
+        # input: beside NPU test code its pull request tested, the entry runs
+        # as its pull request did.
         for path, why in (("src/server/server.cpp", "a product package is built from it"),
                           ("src/model_list.json", "a product package is built from it"),
                           ("src/lib/xrt/qwen3_npu.dll", "a product package is built from it"),
@@ -514,48 +680,219 @@ class QueueJudge(unittest.TestCase):
 
     def test_every_other_output_is_the_pull_requests(self):
         # A judged entry keeps its pull request's selection in every output
-        # but npu and build (only a pull request may test main's packages).
-        for files in self.CI[:2] + self.TEST_CODE[:3] + ((".github/script/npu_test/harness.py",
-                                                         "src/server/server.cpp"),):
-            with self.subTest(files=files):
-                pull = cli("--files", *files, "--event", "pull_request", "--npu-judge")
-                entry = cli("--files", *files, "--event", "merge_group", "--queue-judge")
-                self.assertEqual({k for k in pull if pull[k] != entry[k]} - {"build"},
-                                 {"npu"} if pull["npu"] != entry["npu"] else set())
+        # but npu and build (only a pull request may test main's packages),
+        # whether its pull request's run tested its NPU test code or not.
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        with ApiServer(api) as server:
+            for files in self.CI[:2] + self.TEST_CODE[:3] + ((".github/script/npu_test/harness.py",
+                                                             "src/server/server.cpp"),):
+                for found in (True, False):
+                    with self.subTest(files=files, found=found):
+                        pull = cli("--files", *files, "--event", "pull_request", "--npu-judge", env=server.env())
+                        entry = cli("--files", *files, "--event", "merge_group", "--queue-judge",
+                                    *(("--queue-ref", QUEUE_REF) if found else ()), env=server.env())
+                        self.assertEqual({k for k in pull if pull[k] != entry[k]} - {"build"},
+                                         {"npu"} if pull["npu"] != entry["npu"] else set())
 
     def test_the_cli(self):
         harness = ("--files", ".github/script/npu_test/harness.py")
-        self.assertEqual(cli(*harness, "--event", "merge_group", "--queue-judge")["npu"], "false")
+        tested = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        # The draft's run, and the one marking it ready, still running.
+        draft = FakeApi([pr_run(76, "2026-12-18T19:00:00Z"), pr_run(78, "2026-12-18T21:00:00Z", "in_progress")],
+                        {76: DRAFT})
+        for api, want in ((tested, "false"), (draft, "true")):
+            with ApiServer(api) as server, self.subTest(want=want):
+                res = subprocess.run([sys.executable, str(HERE / "changes.py"), *harness, "--event", "merge_group",
+                                      "--queue-judge", "--queue-ref", QUEUE_REF], capture_output=True, text=True,
+                                     env=server.env(), check=True)
+                self.assertIn(f"npu={want}", res.stdout.splitlines())
+                self.assertEqual(set(server.headers), {"Bearer token"})
+                self.assertIn((f"pulls/{PR}", {}), api.calls)
+        self.assertIn("ran no NPU test job that passed", res.stdout)
+        # Without --queue-ref no run is known: the entry's tests run.
+        self.assertEqual(cli(*harness, "--event", "merge_group", "--queue-judge")["npu"], "true")
         self.assertEqual(cli(*harness, "--event", "pull_request", "--npu-judge")["npu"], "true")
         self.assertEqual(cli(*harness, "--event", "pull_request", "--queue-judge")["npu"], "true")
         self.assertEqual(cli(*harness, "--event", "merge_group", "--npu-judge")["npu"], "true")
         self.assertNotIn("npu", cli(*harness, "--event", "merge_group"))
-        res = subprocess.run([sys.executable, str(HERE / "changes.py"), *harness, "--event", "merge_group",
-                              "--npu-judge", "--queue-judge"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 2)
-        self.assertIn("give one", res.stderr)
+        for extra, words in ((("--npu-judge", "--queue-judge"), "give one"),
+                             (("--npu-judge", "--queue-ref", QUEUE_REF), "--queue-ref is for --queue-judge")):
+            with self.subTest(extra=extra):
+                res = subprocess.run([sys.executable, str(HERE / "changes.py"), *harness, "--event", "merge_group",
+                                      *extra], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn(words, res.stderr)
 
     def test_mains_copy_runs_on_its_own(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # As the changes job runs it: a copy of .github/script/ci with
+        # python3 -I, reading the pull request's runs from the API.
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        with tempfile.TemporaryDirectory() as tmp, ApiServer(api) as server:
             judge = Path(tmp) / ".github/script/ci"
             shutil.copytree(HERE, judge, ignore=shutil.ignore_patterns("test_*", "fixtures", "__pycache__"))
             res = subprocess.run([sys.executable, "-I", str(judge / "changes.py"), "--repo", str(changes.REPO_ROOT),
                                   "--files", ".github/script/npu_test/suites/chat.py", "--event", "merge_group",
-                                  "--queue-judge"],
-                                 cwd=tmp, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+                                  "--queue-judge", "--queue-ref", QUEUE_REF],
+                                 cwd=tmp, capture_output=True, text=True,
+                                 env={"PATH": os.environ["PATH"], **WINDOWS_ENV,
+                                      **{k: v for k, v in server.env().items() if k.startswith(("GITHUB_", "GH_"))}})
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("npu=false", res.stdout.splitlines())
+
+
+class PrNpuRun(unittest.TestCase):
+    """pr_npu_run: whether the pull request a merge queue entry's ref names
+    had its head tested on the NPU by its own run, as the GitHub API shows
+    it: the newest completed pull_request run on that head passed summary
+    and ran an NPU test job that passed."""
+
+    def ask(self, api, ref=QUEUE_REF):
+        return changes.pr_npu_run(api, ref)
+
+    def test_a_run_that_tested_it(self):
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        self.assertEqual(self.ask(api), ("77", f"run 77 on pull request #{PR}'s head {PR_HEAD[:10]}"))
+        self.assertEqual(api.calls[:2], [(f"pulls/{PR}", {}),
+                                         ("actions/workflows/build-and-test.yml/runs",
+                                          {"event": "pull_request", "head_sha": PR_HEAD, "per_page": 100})])
+        self.assertEqual(api.calls[2], ("actions/runs/77/jobs", {"filter": "latest", "per_page": 30, "page": 1}))
+        # The chat part of a product test job, Test Windows HIPEP and the
+        # install tests are NPU test jobs too; a build is not.
+        for name, want in (("Test Linux XRT portable (chat)", "77"), ("Test Windows HIPEP (stx-halo)", "77"),
+                           ("Install test Linux XRT .deb", "77"), ("Linux XRT portable / build", None)):
+            with self.subTest(name=name):
+                jobs = [{"name": name, "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
+                self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))[0], want)
+
+    def test_a_drafts_run_tested_nothing(self):
+        # Its summary passed with every NPU job held: marked ready, the pull
+        # request can be queued on it while the new run has no summary yet.
+        for runs in ([pr_run(76, "2026-12-18T19:00:00Z")],
+                     [pr_run(76, "2026-12-18T19:00:00Z"), pr_run(78, "2026-12-18T21:00:00Z", "in_progress")],
+                     [pr_run(76, "2026-12-18T19:00:00Z"), pr_run(78, "2026-12-18T21:00:00Z", "queued")]):
+            with self.subTest(runs=[r["id"] for r in runs]):
+                run, why = self.ask(FakeApi(runs, {76: DRAFT, 78: TESTED}))
+                self.assertIsNone(run)
+                self.assertEqual(why, f"run 76, the newest completed one on pull request #{PR}'s head "
+                                      f"{PR_HEAD[:10]}, ran no NPU test job that passed (e.g. a draft's run without "
+                                      "the run-npu label)")
+
+    def test_the_newest_completed_run_counts(self):
+        # An older run that tested the head does not stand for a newer one
+        # that did not; a newer run still at its first attempt is passed
+        # over; one being re-run is not, as its result is not known yet.
+        tested, draft = pr_run(75, "2026-12-18T18:00:00Z"), pr_run(76, "2026-12-18T19:00:00Z")
+        running = pr_run(78, "2026-12-18T21:00:00Z", "in_progress")
+        jobs = {75: TESTED, 76: DRAFT, 78: TESTED}
+        self.assertIsNone(self.ask(FakeApi([tested, draft], jobs))[0])
+        self.assertEqual(self.ask(FakeApi([draft, tested], {75: TESTED, 76: TESTED}))[0], "76")
+        self.assertEqual(self.ask(FakeApi([tested, running], jobs))[0], "75")
+        rerun = pr_run(78, "2026-12-18T21:00:00Z", "in_progress", attempt=2)
+        self.assertEqual(self.ask(FakeApi([tested, rerun], jobs)),
+                         (None, f"run 78 on pull request #{PR}'s head {PR_HEAD[:10]} is being re-run: its result "
+                                "is not known yet"))
+        # The same created_at: the higher run id is the newer.
+        self.assertEqual(self.ask(FakeApi([pr_run(75, "2026-12-18T18:00:00Z"), pr_run(79, "2026-12-18T18:00:00Z")],
+                                          {75: DRAFT, 79: TESTED}))[0], "79")
+        # Runs of another head or event, and a run with no id, are not the pull request's.
+        others = [pr_run(80, "2026-12-18T22:00:00Z", head="e" * 40), pr_run(81, "2026-12-18T22:00:00Z",
+                                                                             event="workflow_dispatch")]
+        self.assertEqual(self.ask(FakeApi([tested] + others, {75: TESTED, 80: DRAFT, 81: DRAFT}))[0], "75")
+
+    def test_a_summary_that_did_not_pass(self):
+        for jobs, words in ((FAILED, "did not pass its summary job (failure)"),
+                            ([{"name": "summary", "conclusion": "cancelled"}], "(cancelled)"),
+                            (TESTED[:-1], "did not pass its summary job (not listed)")):
+            with self.subTest(words=words):
+                run, why = self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))
+                self.assertIsNone(run)
+                self.assertIn(words, why)
+
+    def test_the_jobs_of_a_large_run(self):
+        # 30 a page, as GitHub lists a large run's without a 502.
+        jobs = [{"name": f"devkit {i}", "conclusion": "success"} for i in range(45)] + TESTED
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs})
+        self.assertEqual(self.ask(api)[0], "77")
+        self.assertEqual([c[1].get("page") for c in api.calls if c[0].endswith("/jobs")], [1, 2])
+
+    def test_what_it_cannot_read_finds_nothing(self):
+        self.assertEqual(self.ask(FakeApi(), "refs/heads/main"),
+                         (None, "the merge queue ref refs/heads/main names no pull request"))
+        self.assertEqual(self.ask(FakeApi(), ""), (None, "the merge queue ref (none) names no pull request"))
+        self.assertEqual(self.ask(FakeApi(head="")), (None, f"pull request #{PR} names no head commit"))
+        self.assertEqual(self.ask(FakeApi()),
+                         (None, f"no completed pull_request run of Build and Test on pull request #{PR}'s head "
+                                f"{PR_HEAD[:10]}"))
+        for path in (f"pulls/{PR}", "actions/workflows/build-and-test.yml/runs", "actions/runs/77/jobs"):
+            with self.subTest(path=path):
+                api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED}, status={path: 502})
+                self.assertEqual(self.ask(api), (None, f"GitHub API {path}: HTTP 502"))
+
+    def test_the_same_names_as_elsewhere(self):
+        # The NPU test jobs as the carried verdict names them; the queue ref
+        # as npu-gate reads it, and as GitHub names one.
+        self.assertEqual(changes.NPU_TEST_JOB.pattern, carry_verdict.NPU_TEST_JOB.pattern)
+        gate = mq.job(mq.read(WORKFLOW), "npu-gate")
+        self.assertIn(f'[[ "${{MQ_REF}}" =~ {changes.QUEUE_REF.pattern} ]]', gate)
+        m = changes.QUEUE_REF.match("refs/heads/gh-readonly-queue/main/pr-1563-4c2c417ebf10beb8f971ceb8979f315644afe6fd")
+        self.assertEqual(m.group(1), "1563")
+
+
+class GitHubClient(unittest.TestCase):
+    """changes.GitHub, the reads pr_npu_run makes: the token, a 5xx tried
+    again, no redirect followed."""
+
+    def test_reads(self):
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        with ApiServer(api) as server:
+            gh = changes.GitHub("ROCm/FastFlowLM", "token", server.url + "/")
+            self.assertEqual(gh.get(f"pulls/{PR}")["head"]["sha"], PR_HEAD)
+            runs = gh.get("actions/workflows/build-and-test.yml/runs", {"event": "pull_request", "head_sha": PR_HEAD})
+            self.assertEqual([r["id"] for r in runs["workflow_runs"]], [77])
+            self.assertEqual(server.headers, ["Bearer token", "Bearer token"])
+
+    def test_tries_a_5xx_again(self):
+        api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+        answer = api.answer
+        failures = [502]
+
+        def flaky(path, params):
+            if failures:
+                api.calls.append((path, dict(params)))
+                return failures.pop(), {"message": "busy"}
+            return answer(path, params)
+        api.answer = flaky
+        with ApiServer(api) as server, mock.patch.object(changes, "GITHUB_PAUSES", (0, 0)):
+            gh = changes.GitHub("ROCm/FastFlowLM", "token", server.url)
+            self.assertEqual(gh.get(f"pulls/{PR}")["number"], PR)
+            self.assertEqual(len(api.calls), 2)
+            # Every try failing: an error, after the pauses.
+            api.status[f"pulls/{PR}"] = 503
+            with self.assertRaisesRegex(changes.GitHubError, f"GitHub API pulls/{PR}: HTTP 503"):
+                gh.get(f"pulls/{PR}")
+            self.assertEqual(len(api.calls), 5)
+
+    def test_fails_at_once_on_a_4xx_or_a_redirect(self):
+        for status in (404, 301):
+            with self.subTest(status=status):
+                api = FakeApi(status={f"pulls/{PR}": status})
+                with ApiServer(api) as server, mock.patch.object(changes, "GITHUB_PAUSES", (0, 0)):
+                    with self.assertRaisesRegex(changes.GitHubError, f"HTTP {status}"):
+                        changes.GitHub("ROCm/FastFlowLM", "token", server.url).get(f"pulls/{PR}")
+                # Asked once, and a redirect is not followed (it would carry the token).
+                self.assertEqual(api.calls, [(f"pulls/{PR}", {})])
 
 
 class NpuJudgeStep(unittest.TestCase):
     """Build and Test's "Judge the NPU tests from main's copy": main's copy
     of changes.py judges, never the pull request's or the merge queue
     entry's; run is "false" for a pull request it judges CI only, and for an
-    entry it judges CI or NPU test code only, and "Find main's packages"
-    does not run for it; until main's changes.py has the judge (--npu-judge
-    for a pull request, --queue-judge for an entry), the tests run.
-    CI_ONLY_NPU "run" turns the pull request's judge off, CI_MQ_JUDGE "off"
-    the entry's."""
+    entry it judges CI, or NPU test code its pull request's own run tested
+    (read from the API through the queue ref), only, and "Find main's
+    packages" does not run for it; until main's changes.py has the judge
+    (--npu-judge for a pull request, --queue-judge for an entry), the tests
+    run. CI_ONLY_NPU "run" turns the pull request's judge off, CI_MQ_JUDGE
+    "off" the entry's."""
 
     @classmethod
     def setUpClass(cls):
@@ -572,11 +909,17 @@ class NpuJudgeStep(unittest.TestCase):
         call = self.step.split('python3 -I "${ci}/changes.py"', 1)[1].split(");", 1)[0]
         self.assertEqual(set(re.findall(r"(--[a-z-]+)", call)), {"--base", "--head", "--event", "--repo"})
         self.assertIn('--event "${EVENT}"', call)
-        self.assertTrue(call.rstrip().endswith('"${FLAG}"'), call)
+        self.assertTrue(call.rstrip().endswith('"${FLAG}" "${entry[@]}"'), call)
+        # The queue ref goes to an entry's judge alone: main's copy has
+        # --queue-ref only where it has --queue-judge, and a pull request's
+        # judge (#1553's main among them) takes neither.
+        self.assertIn('entry=()\n          if [ "${EVENT}" = merge_group ]; then entry=(--queue-ref "${QUEUE_REF}"); fi',
+                      self.step)
         self.assertIn('grep -q -- "${FLAG}" "${ci}/changes.py"', self.step)
         text = (HERE / "changes.py").read_text(encoding="utf-8")
         self.assertIn('"--npu-judge"', text)
         self.assertIn('"--queue-judge"', text)
+        self.assertIn('"--queue-ref"', text)
         # After the build judge, before the reuse it holds back.
         self.assertLess(self.changes.index("- name: Judge the build from main's copy"),
                         self.changes.index(f"- name: {STEP}"))
@@ -588,14 +931,22 @@ class NpuJudgeStep(unittest.TestCase):
         # entry's own change, merge_group.base_sha to its head.
         event, flag = mq.value(self.step, "EVENT", 10), mq.value(self.step, "FLAG", 10)
         base, head = mq.value(self.step, "BASE", 10), mq.value(self.step, "HEAD", 10)
-        for name, want_flag, want_base, want_head in (("pull_request", "--npu-judge", "b" * 40, "c" * 40),
-                                                      ("merge_group", "--queue-judge", "a" * 40, "d" * 40)):
+        queue_ref = mq.value(self.step, "QUEUE_REF", 10)
+        for name, want_flag, want_base, want_head, want_ref in (
+                ("pull_request", "--npu-judge", "b" * 40, "c" * 40, ""),
+                ("merge_group", "--queue-judge", "a" * 40, "d" * 40, QUEUE_REF)):
             with self.subTest(event=name):
                 ctx = mq.context(name)
                 self.assertEqual(mq.text(mq.render(event, ctx)), name)
                 self.assertEqual(mq.text(mq.render(flag, ctx)), want_flag)
                 self.assertEqual(mq.text(mq.render(base, ctx)), want_base)
                 self.assertEqual(mq.text(mq.render(head, ctx)), want_head)
+                self.assertEqual(mq.text(mq.render(queue_ref, ctx)), want_ref)
+        # The token reads the pull request and its runs: the changes job
+        # may read pull requests and actions, as release.yml grants.
+        self.assertEqual(mq.value(self.step, "GH_TOKEN", 10), "${{ github.token }}")
+        self.assertEqual(mq.permissions(self.changes, 4),
+                         {"contents": "read", "actions": "read", "pull-requests": "read"})
 
     def test_when_it_runs(self):
         # A pull request unless CI_ONLY_NPU is "run"; a merge queue entry
@@ -698,6 +1049,16 @@ class NpuJudgeStep(unittest.TestCase):
                 self.assertIn(want, res.stdout)
                 self.assertNotIn(unwanted, res.stdout)
                 self.assertIn(want, summary.read_text(encoding="utf-8"))
+        # An entry that tested: nothing about main's packages, which no entry
+        # tests (a pull request that built its own says so).
+        for event, want in (("merge_group", ""), ("pull_request", "Built this run's own packages (changes build: "
+                                                                  "true; CI_REUSE_MAIN_PACKAGES: unset)\n")):
+            with self.subTest(event=event, ci_only=False):
+                env = {"PATH": os.environ["PATH"], "EVENT": event, "CI_ONLY": "false", "BUILD": "true",
+                       "REUSE_RUN": "", "GITHUB_STEP_SUMMARY": str(tmp / "tested.md")}
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual((res.returncode, res.stdout), (0, want), res.stderr)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("git"),
                          "needs bash, tar and git")
@@ -705,9 +1066,11 @@ class NpuJudgeStep(unittest.TestCase):
         # Run as the runner runs it, in a checkout whose own changes.py would
         # fail: main's copy judges a change to changes.py CI only on a pull
         # request and in the merge queue, and one beside the npu_test harness
-        # CI and NPU test code only in the merge queue alone; a main without
-        # the event's judge (--npu-judge, --queue-judge), one whose copy fails
-        # or one that cannot be read runs the tests.
+        # CI and NPU test code only in the merge queue alone, once the API
+        # (a local fake, through the queue ref) shows the pull request's own
+        # run tested it on the NPU; a main without the event's judge
+        # (--npu-judge, --queue-judge), one whose copy fails or one that
+        # cannot be read runs the tests.
         script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -754,15 +1117,17 @@ class NpuJudgeStep(unittest.TestCase):
         git("commit", "-q", "-m", "main")
         main = git("rev-parse", "HEAD")
         old = commit_on(main, "print('npu=false')\n", "a main without either judge")
-        # The main #1553 left: a pull request's judge, no merge queue entry's.
-        pr_only = commit_on(main, "# --npu-judge\nprint('npu=false')\n", "a main without the queue's judge")
+        # The main #1553 left: a pull request's judge, no merge queue entry's
+        # (nor --queue-ref, which it would refuse).
+        pr_only = commit_on(main, "# --npu-judge\nimport sys\nif '--queue-ref' in sys.argv:\n    raise SystemExit(4)\n"
+                                  "print('npu=false')\n", "a main without the queue's judge")
         broken = commit_on(main, "# --npu-judge --queue-judge\nraise SystemExit(3)\n", "a main whose judge fails")
         # The pull request: it changes changes.py alone, and its copy must not
         # run; the second also changes the npu_test harness.
         head = commit_on(main, "raise SystemExit('the pull request copy ran')\n", "the pull request")
         tests = commit_on(main, "raise SystemExit('the pull request copy ran')\n", "and its tests", harness=True)
 
-        def run(origin_main, event="pull_request", change=head):
+        def run(origin_main, event="pull_request", change=head, api=None):
             if origin_main:
                 git("update-ref", "refs/remotes/origin/main", origin_main)
             else:
@@ -770,14 +1135,19 @@ class NpuJudgeStep(unittest.TestCase):
             runner = Path(tempfile.mkdtemp(dir=tmp))
             out = runner / "output"
             out.write_text("", encoding="utf-8")
-            # The step's EVENT and FLAG, as GitHub sets them on the event.
+            # The step's EVENT, FLAG and QUEUE_REF, as GitHub sets them on the
+            # event, and the API (api, a FakeApi) the runner's token reads.
             flag = mq.text(mq.render(mq.value(self.step, "FLAG", 10), mq.context(event)))
+            queue_ref = mq.text(mq.render(mq.value(self.step, "QUEUE_REF", 10), mq.context(event)))
+            server = ApiServer(api or FakeApi())
             env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": posix(runner),
                    "GITHUB_WORKSPACE": str(work), "GITHUB_OUTPUT": str(out), "BASE": main, "HEAD": change,
-                   "EVENT": event, "FLAG": flag}
-            res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
-                                  f'PATH="{posix(bin_dir)}:$PATH"\n{script}'], cwd=work,
-                                 env=env, capture_output=True, text=True)
+                   "EVENT": event, "FLAG": flag, "QUEUE_REF": queue_ref, "GH_TOKEN": "token",
+                   "GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "ROCm/FastFlowLM", **WINDOWS_ENV}
+            with server:
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                      f'PATH="{posix(bin_dir)}:$PATH"\n{script}'], cwd=work,
+                                     env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertNotIn("the pull request copy ran", res.stdout + res.stderr)
             return dict(l.split("=", 1) for l in out.read_text(encoding="utf-8").splitlines()), res.stdout
@@ -800,14 +1170,30 @@ class NpuJudgeStep(unittest.TestCase):
         self.assertEqual(values, {"npu": "true"}, log)
         self.assertIn(".github/script/npu_test/harness.py: the NPU test jobs run or read it", log)
 
-        # The merge queue entry: CI and NPU test code its pull request's run
-        # tested build and test nothing there.
+        # The merge queue entry: CI, and NPU test code its pull request's own
+        # run tested on the NPU, build and test nothing there. A CI-only
+        # entry reads nothing from the API.
         for change in (head, tests):
-            values, log = run(main, "merge_group", change)
+            api = FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: TESTED})
+            values, log = run(main, "merge_group", change, api)
             self.assertEqual(values, {"npu": "false"}, log)
             self.assertIn("NPU judge: main's copy says npu=false", log)
             self.assertIn("-> the merge queue entry builds no package and runs no NPU test job", log)
-        self.assertIn("1 is NPU test code its pull request's run tested on the NPU", log)
+            self.assertEqual(api.calls == [], change == head, api.calls)
+        self.assertIn(f"1 is NPU test code its pull request's own run tested on the NPU (run 77 on pull request "
+                      f"#{PR}'s head {PR_HEAD[:10]}", log)
+        # Its pull request's run did not test it (a draft's, the run marking
+        # it ready still going), or the API cannot say: the entry's tests run.
+        for api, words in ((FakeApi([pr_run(76, "2026-12-18T19:00:00Z"),
+                                     pr_run(78, "2026-12-18T21:00:00Z", "in_progress")], {76: DRAFT}),
+                            "run 76, the newest completed one on pull request #1432's head cccccccccc, ran no NPU "
+                            "test job that passed"),
+                           (FakeApi(status={f"pulls/{PR}": 404}), f"GitHub API pulls/{PR}: HTTP 404")):
+            with self.subTest(words=words):
+                values, log = run(main, "merge_group", tests, api)
+                self.assertEqual(values, {"npu": "true"}, log)
+                self.assertIn(".github/script/npu_test/harness.py: NPU test code (NPU_TEST_FILES) no run of its "
+                              f"pull request is known to have tested on the NPU ({words}", log)
         # The bootstrap: a main without --queue-judge (this change's own
         # entry: main's copy then has the pull request's judge alone), whose
         # copy fails or that cannot be read runs the tests, as before.
@@ -819,7 +1205,8 @@ class NpuJudgeStep(unittest.TestCase):
                 values, log = run(origin_main, "merge_group", tests)
                 self.assertEqual(values, {"npu": "true"}, log)
                 self.assertIn(words, log)
-        # The main #1553 left judges a pull request as before.
+        # The main #1553 left judges a pull request as before, given no
+        # queue ref.
         values, log = run(pr_only)
         self.assertEqual(values, {"npu": "false"}, log)
 

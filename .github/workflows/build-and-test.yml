@@ -187,15 +187,18 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # 14 days for that.
 #
 # CI only: a pull request whose change can alter neither the packages the
-# NPU test jobs test nor how they test them (changes.py npu: the CI that
-# decides and reports, such as changes.py, detect-changes and the changes,
-# summary and ci-checks jobs and the scripts only they run, and the dev-kit
-# CI, which stages nothing without dev-kit source) builds no package and
-# runs no NPU test job, as for documentation, and nor does its merge queue
-# entry (see "Merge queue" below); the nightly runs them on main. Main's
-# copy judges that too (changes' "Judge the NPU tests from main's copy",
-# which documents the rules and their switches, CI_ONLY_NPU and
-# CI_MQ_JUDGE), never the pull request's own.
+# NPU test jobs test nor the code that runs in them (changes.py npu: the CI
+# that decides and reports, such as changes.py, detect-changes and the
+# changes, summary and ci-checks jobs and the scripts only they run, and the
+# dev-kit CI, which stages nothing without dev-kit source) builds no package
+# and runs no NPU test job, as for documentation, and nor does its merge
+# queue entry (see "Merge queue" below); the nightly runs them on main. So,
+# while CI_MQ_JUDGE is on, no NPU job runs with a change to the CI that
+# steers them (the values of changes' outputs, the HIPEP matrix, the package
+# set) before it merges: a break there first fails the next pull request or
+# entry that runs NPU tests. Main's copy judges that too (changes' "Judge
+# the NPU tests from main's copy", which documents the rules and their
+# switches, CI_ONLY_NPU and CI_MQ_JUDGE), never the pull request's own.
 #
 # Carried verdict, in shadow: the carry-verdict job says whether a pull
 # request's run could carry the verdict of an earlier run of it that tested
@@ -222,16 +225,20 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # one whose every changed file that counts is CI no package build or NPU
 # test job runs (as for a CI-only pull request, above) or NPU test code no
 # package is built from (the npu_test harness and suites, the test assets,
-# the API test scripts), which its pull request's own run tested on the NPU
-# (an entry is queued only once summary passed on its head). Main's copy
-# judges that on the entry's own change, never the entry's copy (changes'
-# "Judge the NPU tests from main's copy", --queue-judge; CI_MQ_JUDGE "off"
-# runs them in the queue again). Anything else (src/, the dev kit, a
-# catalog record a download reads, the package builds, the NPU job wiring,
-# the npu-test and install-package actions, whatever the judge cannot
-# read) runs the pull request's selection as above; what the queue leaves
-# untested (that test code against main's newest product code, the CI that
-# steers the NPU jobs) the nightly tests. When it builds, it builds its own
+# the API test scripts) that its pull request's own run tested on the NPU,
+# as the GitHub API shows: a passing summary on its head does not, since a
+# draft's run passes with no NPU job. Main's copy judges that on the
+# entry's own change, never the entry's copy (changes' "Judge the NPU
+# tests from main's copy", --queue-judge; CI_MQ_JUDGE "off" runs them in
+# the queue again). Anything else (src/, the dev kit, a catalog record a
+# download reads, the package builds, the NPU job wiring, the npu-test and
+# install-package actions, NPU test code no run of its pull request is
+# known to have tested, whatever the judge cannot read) runs the pull
+# request's selection as above. What the queue then leaves untested: that
+# test code against main's newest product code, which the nightly tests,
+# and the CI that steers the NPU jobs, whose new values first reach an NPU
+# job on the next pull request or entry that runs NPU tests (the nightly
+# sets its own: every suite, no panel). When it builds, it builds its own
 # packages (never main's), no dev-kit engine or kernel (the swap commit's
 # binaries are in the tree and its tests test them) and runs no bench.
 # npu-gate trusts an entry whose pull request is from a branch of this
@@ -416,9 +423,13 @@ jobs:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
     # the Build and Test run a swap commit names (release.yml grants it).
+    # pull-requests: read: the NPU judge of a merge queue entry reads its
+    # pull request's head, to find that pull request's own runs (release.yml
+    # grants it too).
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       # changes.py run_tests: "false" builds no package and runs no NPU test
       # job; so does a pull request main's copy judges CI only, and a merge
@@ -793,32 +804,45 @@ jobs:
 
       # Whether a pull request runs its product builds and NPU test jobs
       # (changes.py npu), judged by main's copy as the build is above. One
-      # whose change can alter neither the packages they test nor how they
-      # test them builds no package and runs no NPU test job: the job's run
-      # output is "false", as for documentation, and "Find main's packages"
-      # does not run. Such a change is CI that decides and reports
+      # whose change can alter neither the packages they test nor the code
+      # that runs in them builds no package and runs no NPU test job: the
+      # job's run output is "false", as for documentation, and "Find main's
+      # packages" does not run. Such a change is CI that decides and reports
       # (changes.py, detect-changes, the changes, summary and ci-checks jobs,
       # the scripts only they run) or dev-kit CI, which stages nothing
       # without dev-kit source (its smoke build still runs). That includes
       # what steers the tests without running in them: the HIPEP machine
       # matrix (hipep-machines.json, hipep_machines.py), the package set
       # (package_plan.py) and the values of changes' outputs (suites, panel,
-      # hipep): the nightly runs them first (the merge queue too, while
-      # CI_MQ_JUDGE is "off").
+      # hipep). No NPU job runs with a change to those before it merges (its
+      # merge queue entry runs them only while CI_MQ_JUDGE is "off"), so one
+      # that breaks how the NPU jobs take them first fails the next pull
+      # request or entry that runs NPU tests. The nightly does not stand in
+      # for that: detect-changes sets every suite, source and hipep for it,
+      # and the values only a pull request's selection gives (panel,
+      # families-only, one-model-families, kernel-models, hipep-smoke,
+      # api-modules) it never has.
       #
       # Its merge queue entry (merge_group) is judged here too, by main's
       # changes.py --queue-judge on the entry's own change
       # (merge_group.base_sha to its head): one whose every changed file that
       # counts is such CI, or NPU test code no package is built from
       # (changes.py NPU_TEST_FILES: the npu_test harness and suites, the test
-      # assets, the API test scripts), builds no package and runs no NPU test
-      # job either. The pull request's own run ran that test code's suites on
-      # the NPU, and the queue takes an entry only once summary passed on its
-      # head; the nightly tests it against main's newer product code.
-      # Anything else runs the pull request's selection, as before (changes.py
-      # add_npu), and a pull request that changes NPU test code runs its NPU
-      # tests. summary passes such an entry, as for documentation, and the
-      # push to main it becomes is queue-tested ("Merge queue provenance").
+      # assets, the API test scripts) that its pull request's own run tested
+      # on the NPU, builds no package and runs no NPU test job either. That
+      # run is read from the GitHub API (changes.py pr_npu_run; --queue-ref,
+      # the queue ref, names the pull request): the newest completed run on
+      # its head must have passed summary and run an NPU test job that
+      # passed. A passing summary on the head is not enough: a draft's run
+      # passes with every NPU job held (npu-gate), and the run that
+      # marking it ready starts gets its summary check only once its other
+      # jobs are done, so until then the pull request can be queued on the
+      # draft's. The nightly tests that code against main's newer product
+      # code. Anything else runs the pull request's selection, as before
+      # (changes.py add_npu), and a pull request that changes NPU test code
+      # runs its NPU tests. summary passes such an entry, as for
+      # documentation, and the push to main it becomes is queue-tested
+      # ("Merge queue provenance").
       #
       # While main's changes.py lacks the judge (--npu-judge for a pull
       # request, --queue-judge for an entry: the pull request that brings it,
@@ -850,6 +874,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           # main's changes.py judges a pull request with --npu-judge, a merge queue entry with --queue-judge
           FLAG: ${{ github.event_name == 'merge_group' && '--queue-judge' || '--npu-judge' }}
+          # an entry's queue ref names its pull request, whose runs main's copy reads (--queue-ref)
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           judge="${RUNNER_TEMP}/npu-judge"
           ci="${judge}/.github/script/ci"
@@ -864,8 +891,11 @@ jobs:
             echo "npu=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # --queue-ref came with --queue-judge: a pull request's judge gets none.
+          entry=()
+          if [ "${EVENT}" = merge_group ]; then entry=(--queue-ref "${QUEUE_REF}"); fi
           if ! out=$(python3 -I "${ci}/changes.py" --base "${BASE}" --head "${HEAD}" --event "${EVENT}" \
-              --repo "${GITHUB_WORKSPACE}" "${FLAG}"); then
+              --repo "${GITHUB_WORKSPACE}" "${FLAG}" "${entry[@]}"); then
             echo "::warning::NPU judge: main's changes.py failed: the NPU tests run"
             echo "npu=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -983,10 +1013,11 @@ jobs:
       # "true") runs only the kinds it left out (--queue-tested): the Halo for
       # a model larger than the others hold, so a gpt-oss or step3.5 change
       # is still tested on main's tree before the nightly; usually none. The
-      # same when that run tested nothing (main's copy judged the entry CI
-      # or NPU test code only, "Judge the NPU tests from main's copy"): the
-      # kinds the queue's rule runs had nothing to test there that the pull
-      # request's run did not, and the push cannot tell such a run apart.
+      # same when that run tested nothing (main's copy judged the entry CI,
+      # or NPU test code its pull request's run tested on the NPU, only:
+      # "Judge the NPU tests from main's copy"): the kinds the queue's rule
+      # runs had nothing to test there that the pull request's run did not,
+      # and the push cannot tell such a run apart.
       - name: Pick HIPEP machines
         id: hipep
         env:
@@ -3686,7 +3717,8 @@ jobs:
       # request CI only, or a merge queue entry CI or NPU test code only
       # (changes ci-only, "Judge the NPU tests from main's copy"): that run
       # built no package and ran no NPU test job, and passes as for
-      # documentation. A merge queue entry never tests main's packages.
+      # documentation. A merge queue entry never tests main's packages, so
+      # it says nothing else for one.
       - name: Main's packages
         if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         env:
@@ -3714,11 +3746,13 @@ jobs:
             HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
         run: |
           if [ "${CI_ONLY}" = true ] && [ "${EVENT}" = merge_group ]; then
-            msg="Nothing for the merge queue to test, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): every changed file is CI no package build or NPU test job runs, or NPU test code the pull request's own run tested on the NPU, so this entry built no package and ran no NPU test job; the nightly tests main whole. CI_MQ_JUDGE \"off\" (a repository variable) runs them in the queue again."
+            msg="Nothing for the merge queue to test, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): every changed file is CI no package build or NPU test job runs, or NPU test code the pull request's own run tested on the NPU, so this entry built no package and ran no NPU test job; they next run with this change on the next pull request or entry that runs them, and on the nightly. CI_MQ_JUDGE \"off\" (a repository variable) runs them in the queue again."
             echo "::notice title=Merge queue: nothing to test::${msg}"
             { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          # Nothing else here concerns a merge queue entry: it never tests main's packages.
+          if [ "${EVENT}" = merge_group ]; then exit 0; fi
           if [ "${CI_ONLY}" = true ]; then
             queue="its merge queue entry will not either (CI_MQ_JUDGE), and the nightly runs them on main"
             if [ "${MQ_JUDGE}" = off ]; then queue="its merge queue entry runs them before it merges"; fi

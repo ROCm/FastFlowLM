@@ -555,10 +555,13 @@ switches:
   # only (npu false with --queue-judge: build-and-test.yml "Judge the NPU
   # tests from main's copy", on merge_group) builds no package and runs no
   # NPU test job, and its summary passes as for documentation; anything
-  # else runs its pull request's selection, as before. Its pull request's
-  # own run tested that NPU test code on the NPU, and the nightly tests
-  # main whole. The dates are this change's placeholders: activated,
-  # observe_until and delete_by move to the day it merges (+14, +28 days).
+  # else runs its pull request's selection, as before. NPU test code counts
+  # only once the GitHub API shows its pull request's own run tested it on
+  # the NPU (a draft's run tests none), and the nightly tests it against
+  # main's newer code; a change to the CI that steers the NPU jobs first
+  # reaches one on the next pull request or entry that runs NPU tests. The
+  # dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+14, +28 days).
   # Rollback: gh variable set CI_MQ_JUDGE -R ROCm/FastFlowLM --body off.
   CI_MQ_JUDGE:
     values: ["off", "on"]
@@ -567,7 +570,7 @@ switches:
     activated: "2026-12-19"
     observe_until: "2027-01-02"
     delete_by: "2027-01-16"
-    note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
+    note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts) that its pull request's own run tested on the NPU (read from the GitHub API), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

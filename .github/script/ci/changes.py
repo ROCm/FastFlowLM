@@ -447,8 +447,9 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              changed file that counts is CI no package build or NPU test job
              runs; an entry's may also be NPU test code (NPU_TEST_FILES: the
              npu_test harness and suites, the test assets, the API test
-             scripts), which its pull request's own run tested. "true"
-             otherwise, and for any other event
+             scripts) when the GitHub API shows its pull request's own run
+             tested its head on the NPU (pr_npu_run: --queue-ref, with
+             GH_TOKEN). "true" otherwise, and for any other event
   summary    one line for the job log
 
 A pull request (--event pull_request) reads two kinds of change by their
@@ -488,7 +489,8 @@ range git cannot diff (shallow clone, force-push), counts as "everything
 changed" (every dev-kit area too). It still names no families then: the pr tier already runs one model
 of every engine, and testing every model of every family is the nightly job.
 
-Standard library only; --files skips git for the file list, for tests.
+Standard library only; --files skips git for the file list, for tests. Its
+only GitHub API reads (pr_npu_run) are for --queue-judge with --queue-ref.
 """
 
 from __future__ import annotations
@@ -504,10 +506,15 @@ import posixpath
 import re
 import subprocess
 import sys
+import time
 import tokenize
+import urllib.error
+import urllib.parse
+import urllib.request
 import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
+from http.client import HTTPException
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -2343,11 +2350,11 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # tests from main's copy", as the build is judged, so a pull request does
 # not judge itself), and whether its merge queue entry does (--queue-judge,
 # below). A pull request whose change can alter neither the packages they
-# test nor how they test them runs none. That is when the change stages no
-# dev-kit file, runs no models-from-source job and changes no MSI or .deb
-# input (msi, deb: the hosted MSI smoke test and the .deb builds need run
-# "true" as well, msi_smoke.py included), and every changed file that
-# counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
+# test nor the code that runs in them runs none. That is when the change
+# stages no dev-kit file, runs no models-from-source job and changes no MSI
+# or .deb input (msi, deb: the hosted MSI smoke test and the .deb builds
+# need run "true" as well, msi_smoke.py included), and every changed file
+# that counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
 # build_and_test_closure, the bench CI or an inert model_info.json change)
 # is:
 #   - CI no product build or NPU test job runs (npu_runs_closure, which
@@ -2360,37 +2367,163 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # That leaves the CI that decides and reports (changes.py and the other
 # deciders; the changes, summary and ci-checks jobs and the scripts only
 # they run; hipep-machines.json) and the dev-kit CI, whose smoke build still
-# runs. Of it, what steers the NPU jobs without running in them (the values
-# of changes' outputs, the HIPEP matrix, the package set) first runs them
-# on the nightly, which runs every NPU test job on main whatever changed:
-# the merge queue skips it too (the rule below), but while CI_MQ_JUDGE is
-# "off".
+# runs. Of it, what steers the NPU jobs without running in them (changes.py
+# and detect-changes, the changes job and its outputs, the HIPEP matrix, the
+# package set) can change what they are asked to test, and no NPU job runs
+# with its new values before it merges: its merge queue entry skips them
+# too (the rule below), and runs them only while CI_MQ_JUDGE is "off". A
+# change that breaks how the NPU jobs take those values first fails on the
+# next pull request or merge queue entry that runs NPU tests, whose own
+# change then looks at fault, or on the nightly for the values it uses. The
+# values only a pull request's selection gives (panel, families-only,
+# one-model-families, kernel-models, hipep-smoke, api-modules) the nightly
+# never produces: detect-changes sets every suite, source and hipep for it.
 #
 # The merge queue entry (--queue-judge, on merge_group: the same step, with
 # the entry's own change, merge_group.base_sha to its head) builds no
 # package and runs no NPU test job by the same rule, where a changed file
 # may also be NPU test code no package is built from (NPU_TEST_FILES: the
 # npu_test harness and suites, the test assets, the API test scripts; the
-# CI unit tests are OUTSIDE_BUILD_AND_TEST, nothing for either judge). Its
-# pull request's own run ran that code's suites on the NPU (it runs them for
-# such a change, and an entry is queued only once summary passed on its
-# head), so the queue need not run them again: what that leaves untested,
-# the test code against the product changes main gained since, the nightly
+# CI unit tests are OUTSIDE_BUILD_AND_TEST, nothing for either judge), but
+# only once the GitHub API shows that its pull request's own run tested
+# that code on the NPU (pr_npu_run; --queue-ref names the pull request). A
+# passing summary on its head does not show it: a draft's run passes with
+# every NPU job held (npu-gate), and the run that marking it ready starts
+# gets its summary check only when its other jobs are done, so until then
+# the pull request can be queued on the draft's. With that run found, the
+# queue need not run those suites again: what that leaves untested, the
+# test code against the product changes main gained since, the nightly
 # tests. Anything else runs the pull request's selection there, as before:
 # product code, the dev kit, a catalog record a download reads, the package
 # builds, the NPU job wiring, the npu-test and install-package actions
-# (npu_runs_closure), and whatever the rules cannot read. A pull request
-# keeps running its NPU tests for NPU test code.
+# (npu_runs_closure), NPU test code no run of its pull request is known to
+# have tested, and whatever the rules cannot read. A pull request keeps
+# running its NPU tests for NPU test code.
+
+# A merge queue entry's ref (merge_group.head_ref), which names its pull
+# request, as npu-gate reads it: gh-readonly-queue/<base>/pr-<n>-<commit>.
+QUEUE_REF = re.compile(r"^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$")
+# The self-hosted test jobs of build-and-test.yml, which npu-gate holds for a
+# draft (the NPU product tests and their chat parts, Test Windows HIPEP, the
+# install tests): the carried verdict's NPU_TEST_JOB, which
+# test_npu_judge.py keeps this equal to.
+NPU_TEST_JOB = re.compile(r"^(Test|Install test) (Linux|Windows) ")
+# How long the API reads wait before trying again a 5xx answer or a network
+# error, and how many of a run's jobs a page lists (GitHub answers 502 to 100
+# of a large run's).
+GITHUB_PAUSES = (3, 10)
+JOBS_PER_PAGE = 30
+
+
+class GitHubError(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class GitHub:
+    """The GitHub REST reads pr_npu_run makes, with the job's token. The
+    tests replace it with a fake of the same method. No redirect is
+    followed: it would carry the token elsewhere."""
+
+    def __init__(self, repository: str, token: str, base: str = "https://api.github.com"):
+        self.repository, self.token, self.base = repository, token, base.rstrip("/")
+
+    def get(self, path: str, params: Optional[dict] = None):
+        url = f"{self.base}/repos/{self.repository}/{path}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "changes-queue-judge"})
+        opener = urllib.request.build_opener(_NoRedirect)
+        for pause in (*GITHUB_PAUSES, None):
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if pause is None or exc.code < 500:
+                    raise GitHubError(f"GitHub API {path}: HTTP {exc.code}") from None
+            except (urllib.error.URLError, OSError, HTTPException, ValueError) as exc:
+                if pause is None:
+                    raise GitHubError(f"GitHub API {path}: {exc!r}") from None
+            time.sleep(pause)
+        raise GitHubError(f"GitHub API {path}: no answer")
+
+
+def _record(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
+    """(the run, which it is) when the pull request a merge queue entry's ref
+    names (QUEUE_REF) had its head tested on the NPU: the newest completed
+    pull_request run of Build and Test on that head passed its summary job
+    and ran an NPU test job (NPU_TEST_JOB) that passed, in its latest
+    attempt (the jobs API's filter=latest). Newer runs still in progress at
+    their first attempt (the one marking a draft ready starts) are passed
+    over; a re-run in progress is not, as its result is not known yet.
+    (None, why not) otherwise, a GitHub API failure included."""
+    m = QUEUE_REF.match(queue_ref or "")
+    if not m:
+        return None, f"the merge queue ref {queue_ref or '(none)'} names no pull request"
+    number = int(m.group(1))
+    try:
+        head = str(_record(_record(api.get(f"pulls/{number}")).get("head")).get("sha") or "")
+        if not SHA.match(head):
+            return None, f"pull request #{number} names no head commit"
+        where = f"pull request #{number}'s head {head[:10]}"
+        listed = _record(api.get(f"actions/workflows/{Path(BUILD_AND_TEST).name}/runs",
+                                 {"event": "pull_request", "head_sha": head, "per_page": 100})).get("workflow_runs")
+        runs = [r for r in listed if isinstance(r, dict) and r.get("event") == "pull_request"
+                and r.get("head_sha") == head and str(r.get("id")).isdigit()] if isinstance(listed, list) else []
+        runs.sort(key=lambda r: (str(r.get("created_at")), int(r["id"])), reverse=True)
+        run = None
+        for r in runs:
+            if r.get("status") == "completed":
+                run = r
+                break
+            if str(r.get("run_attempt") or 1) != "1":
+                return None, f"run {r['id']} on {where} is being re-run: its result is not known yet"
+        if run is None:
+            return None, f"no completed pull_request run of Build and Test on {where}"
+        jobs: list = []
+        for page in range(1, 21):
+            items = _record(api.get(f"actions/runs/{run['id']}/jobs",
+                                    {"filter": "latest", "per_page": JOBS_PER_PAGE, "page": page})).get("jobs")
+            items = items if isinstance(items, list) else []
+            jobs += [j for j in items if isinstance(j, dict)]
+            if len(items) < JOBS_PER_PAGE:
+                break
+    except GitHubError as exc:
+        return None, str(exc)
+    name = f"run {run['id']}, the newest completed one on {where},"
+    summary = next((j for j in jobs if j.get("name") == "summary"), None)
+    if summary is None or summary.get("conclusion") != "success":
+        return None, (f"{name} did not pass its summary job "
+                      f"({summary.get('conclusion') if summary else 'not listed'})")
+    if not any(NPU_TEST_JOB.match(str(j.get("name"))) and j.get("conclusion") == "success" for j in jobs):
+        return None, f"{name} ran no NPU test job that passed (e.g. a draft's run without the run-npu label)"
+    return str(run["id"]), f"run {run['id']} on {where}"
+
+
 def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[Path] = None,
-            queue: bool = False) -> None:
+            queue: bool = False, npu_run=None) -> None:
     """d.npu and its reason, for main's copy judging a pull request, or with
     queue its merge queue entry (see above): False only for a pull request
     whose selected builds and NPU tests would test nothing its change can
     alter, or an entry whose change is that or NPU test code its pull
-    request's run tested."""
+    request's run tested on the NPU. npu_run (queue only) is called once,
+    when NPU test code is all that is left to judge: (the run, which it is)
+    or (None, why not), as pr_npu_run answers; without it, no run is
+    known."""
     who = "the merge queue entry" if queue else "the pull request"
     why = None
     tested: list = []
+    how = ""
     if queue and not d.merge_group:
         why = "not a merge queue entry"
     elif not queue and not d.pull_request:
@@ -2432,24 +2565,29 @@ def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[
                 break
         if why is None and not rest:
             why = "no changed file is one this judges"
+        if why is None and tested:
+            run, how = npu_run() if npu_run else (None, "no merge queue ref names its pull request (--queue-ref)")
+            if run is None:
+                why = (f"{tested[0]}: NPU test code (NPU_TEST_FILES) no run of its pull request is known to have "
+                       f"tested on the NPU ({how})")
     d.npu = why is not None
     if why:
         d.reasons.append(f"NPU tests: {why} -> {who} runs its product builds and NPU test jobs "
                          "(as main's copy judges it)")
     elif queue:
         ci = [f for f in rest if f not in tested]
-        parts = ([f"{len(ci)} alter{'s' if len(ci) == 1 else ''} neither the packages the NPU test jobs test "
-                  f"nor how they test them (e.g. {ci[0]})"] if ci else []) + \
-                ([f"{len(tested)} {'is' if len(tested) == 1 else 'are'} NPU test code its pull request's run "
-                  f"tested on the NPU (NPU_TEST_FILES, e.g. {tested[0]})"] if tested else [])
+        parts = ([f"{len(ci)} {'is' if len(ci) == 1 else 'are'} no part of a package build or an NPU test job "
+                  f"(e.g. {ci[0]})"] if ci else []) + \
+                ([f"{len(tested)} {'is' if len(tested) == 1 else 'are'} NPU test code its pull request's own run "
+                  f"tested on the NPU ({how}; NPU_TEST_FILES, e.g. {tested[0]})"] if tested else [])
         d.reasons.append(f"NPU tests: {len(rest)} changed file(s): {'; '.join(parts)} -> the merge queue entry "
-                         "builds no package and runs no NPU test job (as main's copy judges it); the nightly "
-                         "tests main whole")
+                         "builds no package and runs no NPU test job (as main's copy judges it); they next run with "
+                         "this change on the next pull request or entry that runs them, and on the nightly")
     else:
-        d.reasons.append(f"NPU tests: {len(rest)} changed file(s), e.g. {rest[0]}, alter neither the packages the "
-                         "NPU test jobs test nor how they test them -> the pull request builds no package and "
-                         "runs no NPU test job (as main's copy judges it); its merge queue entry runs them "
-                         "unless main's copy judges it so there too (--queue-judge)")
+        d.reasons.append(f"NPU tests: {len(rest)} changed file(s), e.g. {rest[0]}, are no part of a package build "
+                         "or an NPU test job -> the pull request builds no package and runs no NPU test job (as "
+                         "main's copy judges it); its merge queue entry runs them unless main's copy judges it so "
+                         "there too (--queue-judge)")
 
 
 def is_non_code(path: str) -> bool:
@@ -5725,13 +5863,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--queue-judge", action="store_true",
                         help="This copy is main's, judging whether a merge queue entry (--event merge_group) runs "
                              "its NPU test jobs (the same step, on merge_group): prints npu (add_npu), as "
-                             "--npu-judge does, where NPU test code its pull request's run tested "
-                             "(NPU_TEST_FILES) needs no run either.")
+                             "--npu-judge does, where NPU test code its pull request's own run tested on the NPU "
+                             "(NPU_TEST_FILES; pr_npu_run, through --queue-ref) needs no run either.")
+    parser.add_argument("--queue-ref", default="",
+                        help="With --queue-judge: the entry's merge_group.head_ref, which names its pull request. "
+                             "The pull request's runs are read from the GitHub API (pr_npu_run: $GITHUB_API_URL, "
+                             "--repository, $GH_TOKEN). Without it no run is known, and NPU test code runs.")
+    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY") or "ROCm/FastFlowLM",
+                        help="owner/name of this repository, for --queue-ref (default $GITHUB_REPOSITORY)")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
     if args.npu_judge and args.queue_judge:
         parser.error("--npu-judge judges a pull request and --queue-judge its merge queue entry: give one")
+    if args.queue_ref and not args.queue_judge:
+        parser.error("--queue-ref is for --queue-judge")
 
     known_base = bool(args.base.strip("0 "))
     git = Git(args.repo, args.base, args.head) if known_base else None
@@ -5769,7 +5915,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
     if args.npu_judge or args.queue_judge:
-        add_npu(decision, files, git, args.repo, queue=args.queue_judge)
+        npu_run = None
+        if args.queue_ref:
+            api = GitHub(args.repository, os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "",
+                         os.environ.get("GITHUB_API_URL") or "https://api.github.com")
+            npu_run = lambda: pr_npu_run(api, args.queue_ref)  # noqa: E731
+        add_npu(decision, files, git, args.repo, queue=args.queue_judge, npu_run=npu_run)
     if decision.pr_selection() and (decision.run_tests or decision.devkit_families):
         if decision.families_only():
             decision.reasons.append("every changed product file is confined to its model families: the pr tier "
