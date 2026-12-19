@@ -48,6 +48,10 @@ To check only what is left, run "Dev-kit xclbins" by hand with mode
 `unported`. It skips every listed build, since those are known good, and
 reports on the rest. `PORT_WORKLIST.md` is the current to-do list.
 
+**Update (CI run 50435089926):** 281 of the 293 builds are now ported. The
+12 left, and what each needs, are in `PORT_WORKLIST.md`. The breakdown
+below is from before that round.
+
 **112 units are not ported.** They split like this:
 
 | Category | Units |

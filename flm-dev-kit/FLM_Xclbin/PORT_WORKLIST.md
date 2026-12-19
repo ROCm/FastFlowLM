@@ -1,232 +1,153 @@
-# Port worklist: what CI says is left to do
+# Port worklist: what is left for the aie2p machine
 
-This is a to-do list for the agent that ports the remaining kernel builds to
-upstream mlir-aie (AIE2P / NPU2). It comes from the "Dev-kit xclbins" CI run
-in `all` mode: run
-[50422063974](https://github.com/ROCm/FastFlowLM/actions/runs/50422063974),
-on commit `80549a48f`. That run tried all 293 builds and passed. Its report
-job's summary and its `devkit-xclbins-report` artifact hold the same lists.
+This is the to-do list for finishing the port of the dev kit's kernel builds
+to upstream mlir-aie (AIE2P / NPU2). Everything that could be done without an
+NPU2 is done. What is left needs either a kernel rework or a test on the NPU.
 
-How to use it: pick a group below, fix the builds in it, and add each one
-that now builds to `upstream_ported.json` (see "When a build works" at the
-end). `UPSTREAM_PORT.md` is the full guide. This file only says where to
-start and which section to read.
+## Where things stand
 
-To see what is still left, run "Dev-kit xclbins" by hand (Actions tab, or
-`gh workflow run devkit-xclbins.yml --ref <branch> -f mode=unported`). Mode
-`unported` skips every build in `upstream_ported.json`, because those are
-known good, and builds only the 132 that are left. They are all report only,
-so nothing is uploaded or assembled.
+The "Dev-kit xclbins" CI run in `all` mode,
+[50435089926](https://github.com/ROCm/FastFlowLM/actions/runs/50435089926),
+tried all 293 builds and passed.
 
-## Fixed in this round
+- **281 builds are ported** (`upstream_ported.json`). They build on upstream
+  mlir-aie with Peano main, and their RTPs were checked against the engines
+  with `tools/rtp/verify_rtp.py`.
+- **12 builds are not ported.** They are listed below.
 
-- **`adf.h` is fixed in 106 units** (commit `77459ea3e`). Their
-  `makefiles/common.mk` now has the `UPSTREAM_PORT.md` Step 3 flags. The
-  report lists only each build's first error, so most of them now show the
-  next old-API error instead, usually Step 1.
-- **`Gemma4/fused_prefill` writes its RTP file again** (commit `2a358bd77`).
-  Its Makefile read `*.prj/input_with_addresses.mlir`, but upstream `aiecc`
-  writes that file beside the xclbin. The scrape came out empty, so the
-  assemble job's lock check failed. The addresses never moved.
-- **The report says why an RTP check could not run** (commit `80549a48f`).
-  `NO-ADDRESSES` now means "no `input_with_addresses.mlir` at all". Any other
-  reason shows as `TOOL-ERROR: <reason>`.
-- **The 12 unported builds that already worked are now ported**, and the new
-  mode `unported` skips everything ported (see above).
+An **RTP** (run-time parameter) is a small buffer the host writes at a fixed
+address on a core. The engines in `FLM_DLL` hard-code those addresses, so a
+kernel change that moves one breaks the model with no error. Check every
+build you touch with `verify_rtp.py`, and keep `rtp_addresses.lock.txt` in
+step.
 
-## The groups, in one table
+To see only what is left, run "Dev-kit xclbins" by hand with mode
+`unported`. It skips the 281 ported builds and builds these 12, as report
+only. Its report job sorts them into groups.
 
-| Group | Builds | Ported | Not ported | What it means |
-|---|---:|---:|---:|---|
-| RTPs OK | 147 | 135 | 12 (now listed) | Builds, and every RTP is where the engine writes it |
-| RTP moved | 0 | 0 | 0 | Builds, but an RTP moved and must be pinned |
-| RTPs unchecked | 14 | 14 | 0 | Builds, but nothing compared its RTPs |
-| Stack overflow | 5 | 0 | 5 | `aiecc`'s stack check fails: the kernel needs rework |
-| Other errors | 127 | 0 | 127 | Fails before that: an old-API error (not ported yet) |
+## 1. Stack overflow: 7 builds
 
-An **RTP** (run-time parameter) is a small buffer that the host writes at a
-fixed address on each core. The engines in `FLM_DLL` hard-code those
-addresses. So if a new build places an RTP buffer somewhere else, the model
-reads garbage, with no error. That is why each build is checked with
-`tools/rtp/verify_rtp.py`.
+`aiecc` measures each core's stack and stops the build when it is too small.
+Never use the old Peano to get round it. Read `UPSTREAM_PORT.md` §6.2 to §6.5
+first.
 
-Good news: **no build has a moved RTP**. Every build that compiles put its
-RTPs where the engines expect them, or has none.
+| Build | Declares | Needs | Notes |
+|---|---:|---:|---|
+| `dequant_mm_bfp16_acc16_512x1024_TEXT` | 2048 | 2112 | 2816 bytes free, but the pinned RTPs (5376, 5440) split them. Move the stack above them with `stack_address` (§6.4). |
+| `dequant_mm_bfp16_acc16_512x1024_SHARE` | 2048 | 2304 | The tile is full (buffers take 63488 bytes). Make `dq_half2` spill less, or free 256 bytes of buffer (§6.5). |
+| `LiquidAI_d1q_switches` | 2048 | 2112 | Same numbers as TEXT. Probably the same dequant kernel: fix that first. |
+| `Qwen3_5_prefill_switches_acc16` | 2048 | 2112 | Same as above. |
+| `Qwen3_5_prefill_switches_acc16s` | 2048 | 2304 | Same numbers as SHARE. |
+| `Gemma4_12B_QAT_attention_DH_256_prefill` | 3072 | 3712 | Its RTP pins are already in place. |
+| `Bonsai_prefill_overlay` | 4096 | 4416 | `aiecc` adds up the stacks of both ops on one core; the unit's own `check_stack.py` measures each op alone. The stack cannot simply grow, because `gen_layout` expects the matmul input at 4096. One idea: `--no-measure-stack-size`, and keep `check_stack.py`. |
 
-## 1. Twelve unported builds already work: added to the list
+Raising `stack_size` moves every buffer above the stack, RTPs included
+(UPSTREAM_PORT.md Step 15). Only do it if `verify_rtp.py` shows nothing moved.
 
-These were not in `upstream_ported.json`, but they built, and their RTPs
-check out. They are now in the list, so CI uploads them, counts their
-failures, and mode `unported` skips them.
+## 2. Tile memory runs out: 3 overlays
 
-| Build | Unit | verify_rtp said |
+`MiniCPM_V_Q80/prefill_overlay`, `vision_overlay` and `vision_overlay2`.
+
+An overlay packs two standalone designs' buffers into one shared area right
+after the stack, the way the old allocator laid them out. Upstream puts some
+of those buffers above the pinned RTPs instead, so the shared area grows:
+
+- `prefill_overlay`: it would end at 0x10040, past the 64 KB tile. `m` and
+  `o_0` now sit at 0xFB80 to 0x10000; the old area ended at 0xFB60.
+- `vision_overlay2`: it ends at 0xFA80 (the old dispatcher words were at
+  0xECC0), so the 4160-byte core data section has no room.
+- `vision_overlay`: the same, with a 4096-byte data section. The old area
+  ended near 0xCC28.
+
+The fix is to pin every core buffer in the standalone designs back to its
+old address: `bfp16_mm` (OVL), `gated_attention_prefill_chunked`,
+`vision_mm_p`, `vision_mm_p2` and `vision_attn_kv` (OVL, OVL48). The engine's
+tables are built on those addresses too. The Makefiles, imports and tools of
+these overlays are already ported; CI prints `aiecc`'s exact error.
+
+## 3. Program memory runs out: 1 overlay
+
+`Gemma4_26B_A4B/prefill_overlay`. The program is 336 bytes too big for the
+core's program memory, on 12 cores. Building with `-Os` makes it fit (RTP at
+64768 is right, stack 2880 of 3072), but `-Os` may be slower. Decide by
+measuring on the NPU. After it builds,
+`FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_overlay_configs.hpp` may need
+`make regs` (but see section 5 first).
+
+## 4. Needs an NPU run: 1 overlay
+
+`minicpm_ocr/vision_overlay` builds as far as `check_engine`, which compares
+the tables it generates with the engine's copy in `FLM_DLL`. The layout
+header matches exactly. The register tables do not, because the new router
+picks other routes:
+
+| Table | Matches the engine | Differs |
 |---|---|---|
-| `Gemma3_prefill_attention_DH256_GEMMA3_4B` | `Gemma3/prefill_attention_DH256` | NO-ENGINE |
-| `Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP` | `Gemma3/prefill_attention_DH256` | NO-ENGINE |
-| `Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP_RNE` | `Gemma3/prefill_attention_DH256` | NO-ENGINE |
-| `MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM` | `MM/host7_mt_variant_bias` | VERIFIED |
-| `MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM-HIGH` | `MM/host7_mt_variant_bias` | VERIFIED |
-| `Qwen3_5_dflash2_layer` | `Qwen3_5/dflash2_layer` | VERIFIED |
-| `Qwen3_5_lm_head8` | `Qwen3_5/lm_head8` | NO-RTPS-EXPECTED |
-| `VisionAttention_hostAttention_whoel_array_QWEN3_5_OMNI-VISION-ATTENTION` | `VisionAttention/hostAttention_whoel_array` | VERIFIED |
-| `VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW` | `VisionAttention/hostWindowAttention_while_array` | NO-RTPS-EXPECTED |
-| `generic_decoding_layer_HUNYUAN_DENSE_1_8B` | `generic_decoding_layer` | NO-ENGINE |
-| `generic_decoding_layer_QWEN3_ASR_1_7B` | `generic_decoding_layer` | NO-ENGINE |
-| `generic_prefill_attention_attention_DH_256_GQA_1_2` | `generic_prefill_attention/attention_DH_256_GQA_1_2` | VERIFIED |
+| Channel list, lock values, channel starts, core BDs | all | none |
+| Stream switch registers | mm 339 of 606, attn 244 of 648 | the rest |
+| Shim mux/demux writes | none | all (mm 20, attn 24) |
+| Memtile BDs | most | mm 28 changed and 8 gone of 336; attn 60 changed and 64 gone of 400 |
 
-- `VERIFIED`: an engine uses it, and every RTP address matches.
-- `NO-RTPS-EXPECTED`: it has no RTP buffer, and that is on record.
-- `NO-ENGINE`: it has RTPs, but no shipped model loads it, so nothing to
-  compare. It is safe to add, but nothing proves its RTPs yet.
+To finish it: run `make engine` (it rewrites the engine's tables), then test
+the model on the NPU. Section 5 has a warning about the memtile BDs.
 
-Building is not the same as being right. The `VERIFIED` ones serve shipped
-models, so run them on the NPU before relying on them (`UPSTREAM_PORT.md` §4).
+## 5. Checks only an NPU can do
 
-## 2. Fourteen ported builds whose RTPs nobody checked
+These builds are ported and pass CI, but a change in them can only be proven
+on hardware:
 
-All of these are already ported and ship. They build. But `verify_rtp.py`
-did not compare their RTPs, so a moved RTP here would go unseen.
+- **`Qwen3_8/MTP_decoding`: packet id 32 is now 24.** Packet ids only go up
+  to 31, and upstream refuses 32. The old build probably cut it to 0, the id
+  the code's comment says to avoid. Run the model and check its output.
+- **`MiniCPM_V_Q80/decoding_batch` B5 and B8: three bf16 buffers are now
+  moved as int32** (same bytes, half the count), to pass upstream's
+  255-element limit. The B=1 build is byte-identical, and every byte address
+  was checked. Still, run a batched decode once.
+- **Flint moe: the engine writes 1 at address 17408** on the 16 moe
+  projection cores (`flint_npu_sequence.hpp:80`, `.cpp:123`). That address is
+  inside `w_1`, as in the old layout, and `Flint/moe_decoding/iron` declares
+  no RTP there. Check this write does not corrupt the weights.
+- **Do not regenerate overlay register tables yet** (`make regs`, or
+  `make engine`). With this toolchain `--get-txn` output merges neighbouring
+  memtile BD writes, and some unit tools read each block as one BD, so BDs go
+  missing (Flint `check_memtile_bds` fails). `Qwen4/prefill_overlay` and
+  Bonsai have a fixed `extract_txn2.py`; `Hy_MT2_1.8B/prefill_overlay` and
+  Flint do not yet. The engines use their saved tables, so nothing is broken
+  at run time.
 
-| Build | Unit | Verdict | Why nothing was checked |
-|---|---|---|---|
-| `LiquidAI_d1_switches` | `LiquidAI/d1_switches` | UNKNOWN | K_div_k: this build has 32 buffer(s) in family 'K_div_k' |
-| `LiquidAI_d1o_switches` | `LiquidAI/d1o_switches` | UNKNOWN | rtp_config_buffer: this build has 32 buffer(s) in family 'rtp_config_buffer' |
-| `MiniCPM_V_BF16_vision_mm` | `MiniCPM_V_BF16/vision_mm` | TOOL-ERROR | two built files under this directory disagree about buffer 'rtp_2_0': 7936 and 24576 |
-| `Qwen3_5_decode_switches` | `Qwen3_5/decode_switches` | TOOL-ERROR | two built files under this directory disagree about buffer 'w_0_2_0': 32768 and 10240 |
-| `Qwen3_5_prefill_switches` | `Qwen3_5/prefill_switches` | TOOL-ERROR | two built files under this directory disagree about buffer 'L_begin_attn_core_2_0': 64256 and 61568 |
-| `Qwen3_5_verify_switches` | `Qwen3_5/verify_switches` | TOOL-ERROR | two built files under this directory disagree about buffer 'y_0_3_4': 63936 and 57344 |
-| `Qwen3_5_vision_switches` | `Qwen3_5/vision_switches` | TOOL-ERROR | two built files under this directory disagree about buffer '_anonymous0': 262144 and 15488 |
-| `Qwen3_5_vision_switches_acc16` | `Qwen3_5/vision_switches_acc16` | UNKNOWN | K_div_k: this build has 32 buffer(s) in family 'K_div_k' |
-| `Qwen3_8_vision_mm` | `Qwen3_8/vision_mm` | TOOL-ERROR | two built files under this directory disagree about buffer 'rtp_2_0': 7936 and 24576 |
-| `Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | `Sweep_Next_Edit/decoding` | UNKNOWN | (whole unit): unit 'Sweep_Next_Edit/decoding' is in no artifact of the map. |
-| `Sweep_Next_Edit_prefill_switches` | `Sweep_Next_Edit/prefill_switches` | UNKNOWN | (whole unit): unit 'Sweep_Next_Edit/prefill_switches' is in no artifact of the map. |
-| `d3_switches` | `d3_switches` | TOOL-ERROR | two built files under this directory disagree about buffer 'o_0_2_0': 18432 and 16064 |
-| `parakeet_tdt_dec_loop_g1` | `parakeet_tdt/dec_loop` | TOOL-ERROR | two built files under this directory disagree about buffer 'w0_0_2': 56192 and 54272 |
-| `r2t2_switches` | `r2t2_switches` | UNKNOWN | K_div_k: this build has 32 buffer(s) in family 'K_div_k' |
+## 6. Small leftovers (no hardware needed)
 
-There are three reasons:
+- `quick_route.py` in the Gemma4_26B_A4B, Flint and Hy_mem moe units imports
+  `aie.compiler.aiecc.main`, which upstream removed. The build does not use
+  it.
+- `Qwen3_6` and `Qwen3_8` `gate_delta_net_prefill` keep old `aiecc.py` calls
+  in their `.cmake` files. CI uses `make`, not these.
+- `cohere_asr/encoder_switches/README.md` still mentions `--aie-generate-txn`.
+- `engine_rtp_map.json` has hand-written entries, because its extractor is
+  not in this repo. A rebuilt map should also read the SmolVLA engine in
+  `FLM_Pybind/` (it reads only `FLM_DLL/` today).
+- The Inkling2 `decode_switches` and `verify_switches` have no stanza in
+  `rtp_addresses.lock.txt`; their RTPs are still checked from the MLIR.
 
-- **Several designs in one `build/` folder (8 builds, `TOOL-ERROR`).** For
-  example `VISION_MM_A` and `VISION_MM_B`, or the apps inside a `.switches`
-  file. The designs put the same buffer name at different addresses, so
-  `verify_rtp.py --build-dir` stops: "two built files under this directory
-  disagree".
-  - What to do: run `verify_rtp.py` once per design with
-    `--mlir <that design's input_with_addresses.mlir>`, plus `--model-type`
-    or `--variant` where the map needs one.
-- **The unit is not in the RTP map at all (2 builds, `UNKNOWN`).** The two
-  Sweep_Next_Edit builds were ported after `engine_rtp_map.json` was last
-  built, and `verify_rtp.py` warns that the map is older than the Sweep
-  engine source. Rebuild the map first. See
-  `notes/13-rtp-pinning-system.md` section 4.
-- **A buffer looks like an RTP, but the map says nothing about it (4 builds,
-  `UNKNOWN`).** These have 32 buffers named like RTPs elsewhere in the fleet
-  (`K_div_k`, `rtp_config_buffer`). Read the engine to see if it writes
-  them, then record the answer in the map or in `pins.override.json`.
+## Things learned in this round (for whoever ports next)
 
-For the `.switches` units, read `UPSTREAM_PORT.md` §7.5 first. The map only
-knows the engines that load an artifact as an `.xclbin` slot. An app that
-lives inside a switches file has to be checked against the engine by hand.
-
-The assemble job's lock check (`rtp_addresses.lock.txt`) still guards any of
-these that has a lock stanza. So this group is "not proven", not "broken".
-
-## 3. Five builds overflow the stack: rework the kernel
-
-`aiecc` now measures each core's stack. These builds need more than they
-declare. They all fail on main's Peano (the AIE compiler), and the plan is
-**not** to use the older Peano. Fix the kernel instead.
-
-| Build | Unit | Declared | Needs |
-|---|---|---|---|
-| `LiquidAI_d1q_switches` | `LiquidAI/d1q_switches` | 2048 | 2112 |
-| `Qwen3_5_prefill_switches_acc16` | `Qwen3_5/prefill_switches_acc16` | 2048 | 2112 |
-| `Qwen3_5_prefill_switches_acc16s` | `Qwen3_5/prefill_switches_acc16s` | 2048 | 2304 |
-| `dequant_mm_bfp16_acc16_512x1024_SHARE` | `dequant_mm_bfp16_acc16_512x1024` | 2048 | 2304 |
-| `dequant_mm_bfp16_acc16_512x1024_TEXT` | `dequant_mm_bfp16_acc16_512x1024` | 2048 | 2112 |
-
-Read `UPSTREAM_PORT.md` §6.2 to §6.5 first. In short:
-
-- **Raising `stack_size` is the first thing to try, and it is a trap.** It
-  moves every buffer above the stack, RTPs included (Step 15). Only do it if
-  `verify_rtp.py` says nothing moved afterwards.
-- **`dequant_mm_bfp16_acc16_512x1024_TEXT`** needs 2112 bytes. The tile has
-  2816 bytes free, but its two pinned RTPs (5376, 5440) split that space.
-  Move the stack above them with `stack_address` (§6.4).
-- **`dequant_mm_bfp16_acc16_512x1024_SHARE`** needs 2304. Its buffers fill
-  the tile to 63488 bytes, so there is exactly 2048 left. No address change
-  can fix it (§6.5). Either make the kernel spill less (the `dq_half2`
-  function spills 256 more bytes on main's Peano), or free 256 bytes of
-  buffer.
-- **`LiquidAI_d1q_switches`, `Qwen3_5_prefill_switches_acc16` and
-  `Qwen3_5_prefill_switches_acc16s`** are `.switches` builds. Their needs
-  (2112 and 2304) match the `TEXT` and `SHARE` numbers above. That suggests
-  they hit the same dequant kernel, so fix the dequant unit first, then
-  rebuild these.
-
-## 4. 127 builds fail on old-API errors: port them
-
-These fail before `aiecc` measures anything. The first error says which
-`UPSTREAM_PORT.md` step to apply. Each step has a sed-safe recipe or a
-script, and §2 is a table of errors and their fixes.
-
-### `dialects.ext`: 98 builds. Fix: Step 1 (import paths)
-
-`Bonsai/decoding`, `Dequant_Q4_1_w128x512_chunk_reorder`, `Dequant_Q8_0_w128x512_chunk_reorder`, `Dequant_mix_MM`, `Dequant_mix_MM_512`, `Dequant_mix_chunk_reorder`, `Flint/dense_decoding`, `Flint/lm_head_npu_bin`, `Flint/moe_decoding`, `Flint/prefill_overlay`, `GPTOSS/gpt_dequant_q4_1_npu_bin`, `GPTOSS/gpt_lm_head_npu_bin`, `GPTOSS/gpt_prefill_attn_v1_884_npu_bin`, `GPTOSS/gpt_prefill_attntion_npu_bin`, `Gemma3_small/gemma_text_prefill_attention`, `Gemma4/attention_decoding`, `Gemma4_12B_QAT/attention_DH_256_prefill`, `Gemma4_12B_QAT/attention_DH_512_prefill`, `Gemma4_12B_QAT/attention_global_image`, `Gemma4_12B_QAT/audio_image_mm`, `Gemma4_12B_QAT/causal_attention_decoding`, `Gemma4_12B_QAT/decoding`, `Gemma4_12B_QAT/dequant`, `Gemma4_12B_QAT/dequant_mm`, `Gemma4_12B_QAT/lm_head_npu_bin`, `Gemma4_12B_QAT/sliding_attention_decoding`, `Gemma4_26B_A4B/decode_switches`, `Gemma4_26B_A4B/lm_head_npu_bin`, `Gemma4_26B_A4B/moe_decoding`, `Gemma4_26B_A4B/prefill_overlay`, `Hy_MT2_1.8B/attention_prefill`, `Hy_mem_30BA3B/dense_decoding`, `Hy_mem_30BA3B/lm_head_npu_bin`, `Hy_mem_30BA3B/moe_decoding`, `Hy_mem_30BA3B/prefill_overlay`, `Inkling2/lm_head`, `Inkling2/lm_head8`, `Inkling2/prefill_attention`, `LiquidAI/lfm_attn_npu_bin`, `LiquidAI/lfm_lm_head_npu_bin`, `MiniCPM5/lm_head_npu_bin`, `MiniCPM5/moe_decoding`, `MiniCPM5/prefill_overlay`, `MiniCPM_V_BF16/vision_mm_c`, `MiniCPM_V_Q80/decoding`, `MiniCPM_V_Q80/decoding_batch`, `MiniCPM_V_Q80/vision_attn_kv`, `MiniCPM_V_Q80/vision_mm_p`, `MiniCPM_V_Q80/vision_mm_p2`, `Nanbeige/prefill_attention`, `Non_linear`, `Qwen3_6/MM_256_512`, `Qwen3_6/MM_512_1024`, `Qwen3_6/attention_decoding`, `Qwen3_8/MTP_decoding`, `Qwen3_8/dequant_mm`, `Qwen3_8/dequant_q4k`, `Qwen3_8/gated_attention_prefill`, `Qwen3_8/lm_head_8`, `Qwen3_8/lm_head_npu_bin`, `Qwen4/prefill_overlay`, `SMOLVLA/expert`, `SMOLVLA/expert_attn`, `SMOLVLA/expert_bf16`, `SMOLVLA/expert_mm`, `SMOLVLA/text`, `SMOLVLA/text_884`, `SMOLVLA/text_attn`, `SMOLVLA/text_mm`, `SMOLVLA/vision`, `SMOLVLA/vision_attn`, `SMOLVLA/vision_attn32`, `SMOLVLA/vision_mm8`, `SMOLVLA/vision_mm_884`, `SMOLVLA/vision_mm_888`, `SMOLVLA/vision_switches`, `Whisper/encoder_attention_884`, `cohere_asr/align`, `cohere_asr/attention`, `cohere_asr/bnorm`, `cohere_asr/dec_rows`, `cohere_asr/melfe`, `cohere_asr/rowops`, `cohere_asr/subsample`, `conv1d`, `dequant_mm_Q4_1_256x512x512`, `dequant_mm_Q4_1_512x512x512`, `dequant_mm_Q4_1_6col`, `minicpm_ocr/conv1d_prefill`, `minicpm_ocr/decoding`, `minicpm_ocr/dequant_mm`, `minicpm_ocr/dequant_mm_prefill`, `minicpm_ocr/gated_attention_prefill`, `minicpm_ocr/vision_attn`, `minicpm_ocr/vision_mm`
-
-### `channel_index`: 20 builds. Fix: Step 4 (`channel_index` → `channel`)
-
-`Bonsai/prefill_attn`, `Bonsai/prefill_mm`, `Embedding_Gemma2/attention_global_mqa`, `Embedding_Gemma2/attention_sliding_chunked`, `Embedding_Gemma2/attention_vision`, `Embedding_Gemma2/eg2_switches`, `Embedding_Gemma2/mm_eg2`, `Inkling2/decode_layer`, `Inkling2/decode_switches`, `Inkling2/prefill_moe`, `Inkling2/switches`, `Inkling2/verify_layer`, `Inkling2/verify_switches`, `MiniCPM_V_Q80/bfp16_mm`, `MiniCPM_V_Q80/gated_attention_prefill_chunked`, `MiniCPM_V_Q80/prefill_overlay`, `Qwen4/decode_layer`, `Qwen4/verify_layer`, `Qwen4/vision_attention`, `cohere_asr/gemm_bf16`
-
-### `adf.h`: 2 builds. Fix: Step 3 (`adf.h`)
-
-`MiniCPM_V_Q80/vision_overlay`, `MiniCPM_V_Q80/vision_overlay2`
-
-### `pyparsing`: 3 builds. Fix: Step 1c (dead imports)
-
-`Qwen3_6/gate_delta_net_prefill`, `Qwen3_8/gate_delta_net_prefill`, `minicpm_ocr/gate_delta_net_prefill`
-
-### No error line found: 4 builds. Fix: read the build log
-
-`Bonsai/prefill_overlay`, `Qwen4/vision_switches`, `cohere_asr/encoder_switches`, `minicpm_ocr/vision_overlay`
-
-Work in this order. It keeps each unit's errors one at a time:
-
-1. Steps 1, 1b, 1c, 1d, 3 and 4 are sed-safe. Apply them across a whole
-   group of units at once.
-2. Then Step 2 (the `AIECC_FLAGS` stanza), so the build writes
-   `input_with_addresses.mlir`. Without it, nobody can check the RTPs.
-3. Then the judgement steps (5 to 24) one unit at a time. §3 "The recipe for
-   the next unit" is the walk-through.
-4. Port a sibling by applying its twin's diff, not by scripting (Step 17).
-
-Two traps this run turned up:
-
-- **The 2 `adf.h` builds above are `_overlay` units with their own
-  `Makefile`** and no `makefiles/common.mk`, so commit `77459ea3e` did not
-  reach them. Add the Step 3 flags to that `Makefile`.
-- **Ten unported `_overlay` units read `*.prj/input_with_addresses.mlir`.**
-  Upstream `aiecc` does not write a `.prj` folder there, so their RTP scrape
-  would come out empty. `Gemma4/fused_prefill` had the same bug. Fix them the
-  way it was fixed: read `${@D}/input_with_addresses.mlir`, and add the
-  `[ -s ]` guard so an empty scrape fails the build. The units:
-  `Bonsai`, `Flint`, `Gemma4_26B_A4B`, `Hy_mem_30BA3B`, `MiniCPM5`,
-  `MiniCPM_V_Q80` and `Qwen4` (`prefill_overlay`), plus
-  `MiniCPM_V_Q80/vision_overlay`, `MiniCPM_V_Q80/vision_overlay2` and
-  `minicpm_ocr/vision_overlay`.
+- Upstream `aiecc` writes `input_with_addresses.mlir` beside the xclbin, not
+  in `<design>.mlir.prj/`. A scrape of the old path gives an empty file.
+- Buffers now start on 64-byte boundaries. Hand-made bank plans must round
+  padding up.
+- The new router can send a packet flow over a plain `aie.connect`. A
+  `check_routes.py` must follow those, or it reports "routed to []".
+- The 255-element BD limit is counted in elements, not 32-bit words. A bf16
+  transfer of 256 can be moved as 128 int32 with the same bytes.
+- `verify_rtp.py` cannot check a `build/` with several designs in one go. The
+  CI report now checks one design at a time.
 
 ## When a build works
 
-1. Check its RTPs:
-   `tools/rtp/verify_rtp.py --unit <unit> --build-dir <unit>/build`
-   (add `--model-type <MT>` for a build with one). `MISMATCH` means an RTP
-   moved: pin it (`UPSTREAM_PORT.md` §3 and Step 8).
-2. Add its artifact name (`xclbins-...`) to the `"artifacts"` list in
-   `upstream_ported.json`, in sorted order.
-3. If the build writes an `rtp_addresses.txt` that a shipped model uses, its
-   stanza must be in `rtp_addresses.lock.txt`. The assemble job prints the
-   command to regenerate it.
-4. Push. CI in `changed` mode builds exactly the newly added artifacts as
-   ported: uploaded, and a failure is a real failure.
-
-`UPSTREAM_STATUS.md` keeps the overall count. Update it when a batch lands.
+1. Check its RTPs: `tools/rtp/verify_rtp.py --unit <unit> --build-dir
+   <unit>/build [--model-type <MT>]`. `MISMATCH` means an RTP moved: pin it.
+2. Add its artifact name (`xclbins-...`) to `upstream_ported.json`, sorted.
+3. If it writes an `rtp_addresses.txt` a shipped model uses, its stanza
+   must be in `rtp_addresses.lock.txt`. The assemble job prints the command.
+4. Push. CI builds the newly listed artifacts as ported: a failure is a real
+   failure.

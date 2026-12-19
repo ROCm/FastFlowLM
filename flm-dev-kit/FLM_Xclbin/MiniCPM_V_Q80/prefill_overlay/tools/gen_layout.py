@@ -38,6 +38,11 @@ def core_buffers(path):
         col, row = int(col), int(row)
         if row not in ROWS:
             continue
+        # Upstream aiecc declares each core's .data / .bss as its own buffer,
+        # core_data_<col>_<row>. It is not an op buffer: check_arena.py checks
+        # the base design's program data separately.
+        if name == f"core_data_{col}_{row}":
+            continue
         suffix = f"_{row}_{col}"
         assert name.endswith(suffix), name
         role = name[: -len(suffix)]

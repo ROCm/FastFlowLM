@@ -81,7 +81,7 @@ build/base/overlay.xclbin: build/mlir/base.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
-		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1
+		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 	@# the host writes every core's RTP block at STACK + CT_ARENA_BYTES
 	@python3 -c "import re,sys; sys.path.insert(0,'iron'); import layout; \
 	want=str(layout.STACK + layout.CT_ARENA_BYTES); \
@@ -106,7 +106,7 @@ ${XCLBIN}: build/base/overlay.xclbin
 build/%/txn.mlir: build/mlir/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 
 ${REGS}: tools/extract_txn2.py tools/check_memtile_bds.py build/dq/txn.mlir build/attn/txn.mlir build/attn_g/txn.mlir \
 		${BASE_ADDR}

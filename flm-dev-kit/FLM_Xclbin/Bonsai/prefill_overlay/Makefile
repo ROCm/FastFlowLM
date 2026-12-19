@@ -92,7 +92,7 @@ build/base/prefill_overlay.xclbin: build/mlir/base.mlir ${KERNEL_OBJS}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
-		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1
+		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 	@# Upstream mlir-aie puts each core ELF one level deeper, in
 	@# <design>.mlir.prj/elfs_main_core_<col>_<row>/, beside a throw-away
 	@# probeElfs_* that it builds only to measure stack and static data size.
@@ -113,12 +113,12 @@ ${XCLBIN}: build/base/prefill_overlay.xclbin
 build/txn_mm/txn.mlir: build/mlir/base.mlir ${KERNEL_OBJS}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp build/mlir/base.mlir ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir base.mlir > aiecc.log 2>&1
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 build/txn_attn/txn.mlir: ${ATTN_ADDR}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp ${ATTN_BUILD}/mlir/attn.mlir ${ATTN_BUILD}/kernel/attn.o ${@D}
 	cd ${@D} && aiecc --no-progress --get-txn --txn-name=txn.mlir \
-		attn.mlir > aiecc.log 2>&1
+		attn.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 
 ${REGS}: tools/extract_txn2.py build/txn_mm/txn.mlir build/txn_attn/txn.mlir
 	python3 tools/extract_txn2.py --ns bonsai_pf_overlay --base ${BASE_ADDR} \

@@ -4,7 +4,7 @@
 """Check the base design's memory: every core's arena where the layout says, and the program's own
 data (.data / .bss / .rodata) outside it.
 
-    python3 tools/check_arena.py BASE_ADDRESSES LAYOUT_JSON
+    python3 tools/check_arena.py BASE_ADDRESSES LAYOUT_JSON BASE_PRJ
 """
 import glob
 import json
@@ -28,9 +28,11 @@ def main():
     assert not bad, f"arenas not at 0x{lo:04X}: {bad[:4]}"
 
     readelf = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "llvm-readelf")
-    prj = os.path.dirname(sys.argv[1])
+    # Upstream aiecc writes BASE_ADDRESSES beside the xclbin and each core ELF
+    # in <prj>/elfs_main_core_<col>_<row>/; the elfs_ prefix skips the probe ELFs.
+    prj = sys.argv[3]
     worst = 0
-    for elf in sorted(glob.glob(os.path.join(prj, "core_*.elf"))):
+    for elf in sorted(glob.glob(os.path.join(prj, "elfs_*", "elfs_*.elf"))):
         out = subprocess.run([readelf, "-S", "-W", elf], capture_output=True, text=True, check=True).stdout
         for name, addr, size in re.findall(r'\]\s+(\.\S+)\s+\S+\s+([0-9a-f]{8})\s+[0-9a-f]+\s+([0-9a-f]+)', out):
             a, n = int(addr, 16), int(size, 16)
