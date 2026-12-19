@@ -1,0 +1,377 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file muse_glimmer_npu.cpp
+/// \brief muse_glimmer_npu: Muse-Glimmer-1.5-30B (text)
+/// \note See muse_glimmer_npu_detail.hpp for what one token runs.
+#include <omp.h>
+#include <chrono>
+#include "muse_glimmer_npu_detail.hpp"
+
+namespace {
+// MUSE_TIME_HOST=1: print where each token's host time goes, in microseconds
+const bool time_host = std::getenv("MUSE_TIME_HOST") != nullptr;
+using host_clock = std::chrono::steady_clock;
+long us_between(host_clock::time_point a, host_clock::time_point b) {
+    return (long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+}
+}  // namespace
+
+muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
+    : config(config), npu(npu_instance) {
+    current_context_length = 0;
+    checkpoint_context_length = 0;
+    is_checkpoint_valid = false;
+    desc.build(config);
+    host_only = npu == nullptr || std::getenv("MUSE_HOST") != nullptr;
+    pctx = std::make_unique<muse_glimmer_prefill_context>(desc);
+    this->MAX_L = _normalize_max_length(MAX_L > 0 ? (uint32_t)MAX_L : 0);
+
+    // ---- per-layer buffers; sizes come from desc only ----
+    const uint32_t N = desc.num_hidden_layers;
+    const muse_glimmer_layer_def& W = desc.layer;
+    proj_weights.resize(N);
+    rms_weights.resize(N);
+    rope_rms_weights.resize(N);
+    kv_caches.resize(N);
+    const size_t kv_elems = desc.get_kv_cache_alloc_elems(this->MAX_L);
+    for (uint32_t l = 0; l < N; l++) {
+        proj_weights[l] = _alloc<u8>(W.proj_bytes);
+        rms_weights[l] = _alloc<bf16>(W.rms_bytes / sizeof(bf16));
+        rope_rms_weights[l] = _alloc<bf16>(desc.get_rope_rms_elems());
+        // Zeroed once here: the attentions read whole chunks, so rows past L are read
+        // (and masked) and only have to be finite. Rows a token has written stay
+        // finite, and set_context_length zeroes them again when the context shrinks.
+        kv_caches[l] = _alloc<bf16>(kv_elems);
+        kv_caches[l].memset((bf16)0.0f);
+        if (kv_caches[l].has_bo()) kv_caches[l].sync_to_device();
+    }
+    final_norm.resize(desc.D);
+    lm_head_weights = _alloc<u8>(desc.get_lm_head_w_size());
+    logits = _alloc<bf16>(desc.vocab_size_padded);
+    logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
+    embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+
+    LOG_VERBOSE(1, "muse_glimmer_npu: " << (host_only ? "host only, " : "") << "MAX_L " << this->MAX_L << ", KV cache "
+                << (kv_elems * sizeof(bf16) * N >> 20) << " MB, weights " << ((W.proj_bytes + W.rms_bytes) * N >> 20) << " MB");
+}
+
+template <class T>
+buffer<T> muse_glimmer_npu::Impl::_alloc(size_t n) {
+    if (host_only) return buffer<T>(n);
+    throw std::runtime_error("muse_glimmer_npu: the NPU decode is not built yet, run with MUSE_HOST=1");
+}
+
+uint32_t muse_glimmer_npu::Impl::_normalize_max_length(uint32_t requested) {
+    uint32_t L = std::max<uint32_t>(requested, 4096);
+    // a power of two is also a whole number of 16-token KV chunks
+    uint32_t pow2 = 1;
+    while (pow2 < L) pow2 <<= 1;
+    if (pow2 > muse_glimmer_desc::MAX_CONTEXT) {
+        header_print("WARNING", "muse_glimmer_npu: context " << requested << " capped at " << muse_glimmer_desc::MAX_CONTEXT);
+        pow2 = muse_glimmer_desc::MAX_CONTEXT;
+    }
+    return pow2;
+}
+
+void muse_glimmer_npu::Impl::load_weights(Q4NX& q4nx) {
+    const host_clock::time_point t0 = host_clock::now();
+    embedding->init_weights(&q4nx, "model.embed_tokens");
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        desc.load_layer(l, q4nx, proj_weights[l], rms_weights[l], rope_rms_weights[l]);
+        for (bytes* b : {(bytes*)&proj_weights[l], (bytes*)&rms_weights[l], (bytes*)&rope_rms_weights[l]}) {
+            if (b->has_bo()) b->sync_to_device();
+        }
+    }
+    desc.load_final_norm(q4nx, final_norm.data());
+    desc.load_lm_head(q4nx, lm_head_weights);
+    if (lm_head_weights.has_bo()) lm_head_weights.sync_to_device();
+
+    // the prefill's buffers and threads now, not in the first prompt's time to first token
+    pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
+    if (time_host) std::cout << "[muse time] load " << us_between(t0, host_clock::now()) / 1000 << " ms" << std::endl;
+    clear_context();
+}
+
+/// L = tokens already in the cache. Rows at or past the context are zero: the
+/// attentions read whole rounds past the last real key, so a shrinking context
+/// (a clear, a restore, a state written back) zeroes what was written above it.
+void muse_glimmer_npu::Impl::set_context_length(int L) {
+    current_context_length = L;
+    const size_t want = (size_t)std::max(L, 0);
+    if (want < dirty_rows) {
+        std::vector<muse_kv_ref> refs = kv_refs();
+        kv_rows_zero(refs, kv_layout(), want, dirty_rows);
+    }
+    dirty_rows = want;
+}
+
+std::vector<muse_glimmer_layer_buffers> muse_glimmer_npu::Impl::_layer_buffers() {
+    std::vector<muse_glimmer_layer_buffers> layers(desc.num_hidden_layers);
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        layers[l] = {&proj_weights[l], &rms_weights[l], &rope_rms_weights[l], &kv_caches[l]};
+    }
+    return layers;
+}
+
+void muse_glimmer_npu::Impl::_run_tokens(const int* ids, int n) {
+    const int D = desc.D;
+    hidden.resize((size_t)n * D);
+    // h0 = rms_norm(embedding), no weight
+    for (int i = 0; i < n; i++) {
+        muse_cpu::rms_norm_row(hidden.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[i] * D, nullptr, D,
+                               desc.rms_norm_eps);
+    }
+    std::vector<muse_glimmer_layer_buffers> layers = _layer_buffers();
+    pctx->forward(hidden.data(), n, current_context_length, layers, MAX_L);
+    current_context_length += n;
+}
+
+void muse_glimmer_npu::Impl::_lm_head(const bf16* h) {
+    const int D = desc.D;
+    std::vector<bf16> xn(D);
+    muse_cpu::rms_norm_row(xn.data(), h, final_norm.data(), D, desc.rms_norm_eps);
+    muse_cpu::q4k_matrix m;
+    m.base = lm_head_weights.data();
+    m.K = D;
+    m.N = desc.vocab_size_padded;
+    muse_cpu::dequant_mm(logits.data(), m, xn.data(), 1);
+    // logits = cap * tanh(z * output_multiplier / cap)
+    const float cap = desc.logit_softcap, mult = desc.output_multiplier;
+    bf16* z = logits.data();
+    for (uint32_t i = 0; i < desc.vocab_size; i++) {
+        const float v = (float)z[i] * mult;
+        z[i] = (bf16)(cap > 0.0f ? cap * std::tanh(v / cap) : v);
+    }
+}
+
+buffer<bf16> muse_glimmer_npu::Impl::forward(int id) {
+    if (current_context_length >= (int)MAX_L) {
+        throw std::runtime_error("muse_glimmer_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
+    }
+    const host_clock::time_point t0 = host_clock::now();
+    _run_tokens(&id, 1);
+    const host_clock::time_point t1 = host_clock::now();
+    _lm_head(hidden.data());
+    set_context_length(current_context_length);
+    if (time_host) {
+        std::cout << "[muse time] layers " << us_between(t0, t1) << " us, lm_head " << us_between(t1, host_clock::now())
+                  << " us" << std::endl;
+    }
+    return logits_valid;
+}
+
+/// Chunks of PREFILL_CHUNK tokens through all layers at once, writing the decode
+/// KV cache; a later chunk attends to the earlier ones through it, like a new turn.
+buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
+    (void)payload;
+    if (ids.empty()) {
+        throw std::runtime_error("muse_glimmer_npu: empty prefill");
+    }
+    if (current_context_length + ids.size() > MAX_L) {
+        throw std::runtime_error("muse_glimmer_npu: prompt of " + std::to_string(ids.size()) + " tokens does not fit the KV cache ("
+                                 + std::to_string(current_context_length) + " of " + std::to_string(MAX_L) + " used)");
+    }
+    const int total = (int)ids.size();
+    int last_rows = 0;
+    for (int c0 = 0, n = 0; c0 < total; c0 += n) {
+        n = std::min(PREFILL_CHUNK, total - c0);
+        _run_tokens(ids.data() + c0, n);
+        last_rows = n;
+    }
+    _lm_head(hidden.data() + (size_t)(last_rows - 1) * desc.D);
+    set_context_length(current_context_length);
+    return logits_valid;
+}
+
+buffer<bf16> muse_glimmer_npu::Impl::_gather_kv_row(int layer_idx, int kv, int idx) {
+    assert(idx >= 0 && idx < (int)MAX_L);
+    if (kv_caches[layer_idx].has_bo()) kv_caches[layer_idx].sync_from_device();
+    const size_t col_row = desc.kv_col_row();
+    buffer<bf16> row(muse_glimmer_desc::ATTN_COLS * col_row);
+    for (int col = 0; col < muse_glimmer_desc::ATTN_COLS; col++) {
+        const bf16* src = kv_caches[layer_idx].data() + desc.kv_block_offset(col, kv, MAX_L) + (size_t)idx * col_row;
+        memcpy(row.data() + col * col_row, src, col_row * sizeof(bf16));
+    }
+    return row;
+}
+
+buffer<bf16> muse_glimmer_npu::Impl::get_k_cache(int layer_idx, int idx) { return _gather_kv_row(layer_idx, 0, idx); }
+buffer<bf16> muse_glimmer_npu::Impl::get_v_cache(int layer_idx, int idx) { return _gather_kv_row(layer_idx, 1, idx); }
+
+/// Every layer is attention and a later token only writes rows at or past its own
+/// position, so a checkpoint is just the context length.
+int muse_glimmer_npu::Impl::checkpoint() {
+    checkpoint_context_length = current_context_length;
+    is_checkpoint_valid = true;
+    return current_context_length;
+}
+
+int muse_glimmer_npu::Impl::restore() {
+    if (!is_checkpoint_valid) {
+        header_print_r("FLM", "No valid checkpoint to restore");
+        return -1;
+    }
+    set_context_length(checkpoint_context_length);
+    return current_context_length;
+}
+
+/// The state is only K/V rows (kv_rows_state.hpp). "striped" there is four planes
+/// of one row each per position, stride DK/2: our [K c0][K c1][V c0][V c1], as
+/// ATTN_COLS is 2 and DK == DV.
+kv_row_layout muse_glimmer_npu::Impl::kv_layout() const {
+    kv_row_layout l;
+    l.DK = desc.DK;
+    l.DV = desc.DV;
+    l.striped = true;
+    l.k47 = desc.kv_block_offset(1, 0, MAX_L);   // K column 1
+    l.v03 = desc.kv_block_offset(0, 1, MAX_L);   // V column 0
+    l.v47 = desc.kv_block_offset(1, 1, MAX_L);   // V column 1
+    return l;
+}
+
+std::vector<muse_kv_ref> muse_glimmer_npu::Impl::kv_refs() {
+    std::vector<muse_kv_ref> refs;
+    for (buffer<bf16>& b : kv_caches) refs.push_back({&b});
+    return refs;
+}
+
+std::unique_ptr<hybrid_engine_state> muse_glimmer_npu::Impl::new_state() {
+    return kv_rows_new_state(desc.num_hidden_layers, kv_layout());
+}
+
+int muse_glimmer_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
+    header_print_r("FLM", "Reading state at context length " + std::to_string(current_context_length)
+                          + ", K/V rows from " + std::to_string(kv_from));
+    std::vector<muse_kv_ref> refs = kv_refs();
+    return kv_rows_read(state, refs, kv_layout(), current_context_length, kv_from);
+}
+
+int muse_glimmer_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
+    std::vector<muse_kv_ref> refs = kv_refs();
+    return kv_rows_write(state, refs, kv_layout(), MAX_L);
+}
+
+int muse_glimmer_npu::Impl::write_state(const hybrid_engine_state& state) {
+    std::vector<muse_kv_ref> refs = kv_refs();
+    const int length = kv_rows_write(state, refs, kv_layout(), MAX_L);
+    if (length < 0) {
+        header_print_r("FLM", "No valid state to write");
+        return -1;
+    }
+    header_print_r("FLM", "Writing state at context length " + std::to_string(length));
+    is_checkpoint_valid = false;
+    set_context_length(length);
+    return current_context_length;
+}
+
+void muse_glimmer_npu::Impl::clear_context() {
+    is_checkpoint_valid = false;
+    set_context_length(0);
+}
+
+/// The KV block offsets scale with MAX_L, so each column's K and V block moves
+/// to its new place (only the rows in use are copied).
+void muse_glimmer_npu::Impl::update_max_length(uint32_t new_max) {
+    new_max = _normalize_max_length(new_max);
+    if (new_max <= MAX_L) {
+        header_print("FLM", "New length is not longer than the current length, no need to update!");
+        return;
+    }
+    const size_t col_row = desc.kv_col_row();
+    const size_t rows = (size_t)current_context_length;
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        buffer<bf16>& old_cache = kv_caches[l];
+        if (old_cache.has_bo()) old_cache.sync_from_device();
+        buffer<bf16> new_cache = _alloc<bf16>(desc.get_kv_cache_alloc_elems(new_max));
+        new_cache.memset((bf16)0.0f);
+        for (int col = 0; col < muse_glimmer_desc::ATTN_COLS; col++) {
+            for (int kv = 0; kv < 2; kv++) {
+                memcpy(new_cache.data() + desc.kv_block_offset(col, kv, new_max),
+                       old_cache.data() + desc.kv_block_offset(col, kv, MAX_L),
+                       rows * col_row * sizeof(bf16));
+            }
+        }
+        if (new_cache.has_bo()) new_cache.sync_to_device();
+        kv_caches[l] = new_cache;
+    }
+    MAX_L = new_max;
+    set_context_length(current_context_length);
+}
+
+muse_glimmer_npu::Impl::~Impl() = default;
+
+// ===============================================
+// Externals for muse_glimmer_npu
+// ===============================================
+muse_glimmer_npu::muse_glimmer_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L) {
+    this->_impl = new Impl(config, npu_instance, MAX_L);
+}
+
+buffer<bf16> muse_glimmer_npu::forward(int ids) {
+    return this->_impl->forward(ids);
+}
+
+buffer<bf16> muse_glimmer_npu::prefill(std::vector<int>& ids, void* payload) {
+    return this->_impl->prefill(ids, payload);
+}
+
+void muse_glimmer_npu::set_context_length(int L) {
+    this->_impl->set_context_length(L);
+}
+
+void muse_glimmer_npu::load_weights(Q4NX& q4nx) {
+    this->_impl->load_weights(q4nx);
+}
+
+void muse_glimmer_npu::update_max_length(uint32_t MAX_L) {
+    this->_impl->update_max_length(MAX_L);
+}
+
+void muse_glimmer_npu::clear_context() {
+    this->_impl->clear_context();
+}
+
+buffer<bf16> muse_glimmer_npu::get_k_cache(int layer_idx, int idx) {
+    return this->_impl->get_k_cache(layer_idx, idx);
+}
+
+buffer<bf16> muse_glimmer_npu::get_v_cache(int layer_idx, int idx) {
+    return this->_impl->get_v_cache(layer_idx, idx);
+}
+
+int muse_glimmer_npu::get_current_context_length() {
+    return this->_impl->get_current_context_length();
+}
+
+int muse_glimmer_npu::checkpoint() {
+    return this->_impl->checkpoint();
+}
+
+int muse_glimmer_npu::restore() {
+    return this->_impl->restore();
+}
+
+std::unique_ptr<hybrid_engine_state> muse_glimmer_npu::new_state() {
+    return this->_impl->new_state();
+}
+
+int muse_glimmer_npu::read_state(hybrid_engine_state& state, int kv_from) {
+    return this->_impl->read_state(state, kv_from);
+}
+
+int muse_glimmer_npu::write_state(const hybrid_engine_state& state) {
+    return this->_impl->write_state(state);
+}
+
+int muse_glimmer_npu::write_state_kv(const hybrid_engine_state& state) {
+    return this->_impl->write_state_kv(state);
+}
+
+muse_glimmer_npu::~muse_glimmer_npu() {
+    delete this->_impl;
+}
+
+extern "C" const flm_state_api* muse_glimmer_npu_state_api(void* engine) {
+    return hybrid_state_api<muse_glimmer_npu>(engine);
+}

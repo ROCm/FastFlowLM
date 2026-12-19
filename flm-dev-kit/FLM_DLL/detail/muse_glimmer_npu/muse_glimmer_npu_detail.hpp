@@ -1,0 +1,86 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+#pragma once
+#include "models/muse_glimmer/muse_glimmer_npu.hpp"
+#include "muse_glimmer_model_def.hpp"
+#include "muse_glimmer_prefill.hpp"
+#include "utils/kv_rows_state.hpp"
+
+/// @brief a layer's KV cache as kv_rows_state.hpp sees it: a host-only buffer
+///        (MUSE_HOST=1) has no device side to sync
+struct muse_kv_ref {
+    buffer<bf16>* b;
+    void sync_from_device() { if (b->has_bo()) b->sync_from_device(); }
+    void sync_to_device() { if (b->has_bo()) b->sync_to_device(); }
+    bf16* data() { return b->data(); }
+};
+
+/// @brief everything the engine owns
+/// @note  MUSE_HOST=1 (or no NPU): every buffer is plain host memory and a token is
+///        muse_glimmer_prefill_context::forward of one row, then the lm_head on the
+///        host too.
+struct muse_glimmer_npu::Impl{
+    LM_Config config;
+    npu_xclbin_manager *npu;
+    muse_glimmer_desc desc;
+    bool host_only;
+    std::unique_ptr<muse_glimmer_prefill_context> pctx;   // the batched prefill
+    uint32_t MAX_L;
+    // tokens per batched prefill chunk: bounds the scratch (~420 KB a token, ~1.7 GB a chunk)
+    static constexpr int PREFILL_CHUNK = 4096;
+
+    // per layer
+    std::vector<buffer<u8>> proj_weights;
+    std::vector<buffer<bf16>> rms_weights;
+    std::vector<buffer<bf16>> rope_rms_weights;   // [cos | sin | q_norm | k_norm]
+    std::vector<buffer<bf16>> kv_caches;          // [K col 0][K col 1][V col 0][V col 1]
+
+    std::vector<bf16> final_norm;                 // model.norm.weight
+    buffer<u8> lm_head_weights;                   // Q4_K, vocab_size_padded rows, pairs order
+    buffer<bf16> logits;
+    buffer<bf16> logits_valid;                    // first vocab_size entries of logits
+    std::unique_ptr<Embedding> embedding;
+    std::vector<bf16> hidden;                     // the prefill's rows, then the last one's state
+
+    int current_context_length;
+    int checkpoint_context_length;
+    bool is_checkpoint_valid;
+    /// @brief highest context length reached since the rows were last known to be zero
+    size_t dirty_rows = 0;
+
+    Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L);
+    ~Impl();
+
+    buffer<bf16> forward(int ids);
+    buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
+    void set_context_length(int L);
+    void load_weights(Q4NX& q4nx);
+    void update_max_length(uint32_t MAX_L);
+    void clear_context();
+    buffer<bf16> get_k_cache(int layer_idx, int idx);
+    buffer<bf16> get_v_cache(int layer_idx, int idx);
+    int get_current_context_length() { return current_context_length; }
+    int checkpoint();
+    int restore();
+
+    kv_row_layout kv_layout() const;
+    std::vector<muse_kv_ref> kv_refs();
+    std::unique_ptr<hybrid_engine_state> new_state();
+    int read_state(hybrid_engine_state& state, int kv_from);
+    int write_state(const hybrid_engine_state& state);
+    int write_state_kv(const hybrid_engine_state& state);
+
+    /// @brief round a requested KV length up to a power of two in [4096, MAX_CONTEXT]
+    static uint32_t _normalize_max_length(uint32_t requested);
+    /// @brief a buffer of n elements: a BO on the NPU, plain memory host-only
+    template <class T> buffer<T> _alloc(size_t n);
+    /// @brief the decode buffers of every layer, as the prefill reads them
+    std::vector<muse_glimmer_layer_buffers> _layer_buffers();
+    /// @brief n tokens at the context length through every layer (the normed
+    ///        embeddings in `hidden`); `hidden` keeps the last row's output
+    void _run_tokens(const int* ids, int n);
+    /// @brief hidden's last row -> final norm -> lm_head -> soft cap -> logits
+    void _lm_head(const bf16* h);
+    buffer<bf16> _gather_kv_row(int layer_idx, int kv, int idx);
+};

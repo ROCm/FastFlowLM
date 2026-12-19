@@ -1,0 +1,66 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file muse_glimmer_prefill.hpp
+/// \brief Batched prefill of Muse-Glimmer-1.5-30B: a chunk of prompt tokens through
+///        all 52 layers at once, writing the decode KV cache as it goes
+/// \note Per layer:
+///         x -> rms_norm -> dequant_mm(k|v|q|gate) -> q/k norms -> rope (RoPE layers)
+///           -> store_kv -> attention (full, or a 2048-token window)
+///           -> * sigmoid(gate) -> dequant_mm(o) -> post rms_norm -> +x
+///           -> rms_norm -> up|gate -> silu glu -> down -> post rms_norm -> +x
+///       The heavy steps are dequant_mm and attention (muse_glimmer_prefill_ops.hpp).
+///       They run on the host here; the host-only engine (MUSE_HOST=1) also runs
+///       its decode through this, one token at a time.
+#pragma once
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include "muse_glimmer_model_def.hpp"
+#include "muse_glimmer_prefill_ops.hpp"
+#include "muse_glimmer_cpu_functions.hpp"
+
+/// \brief the decode buffers of one layer, which the prefill reads (weights) and
+///        writes (KV cache) in place
+struct muse_glimmer_layer_buffers {
+    buffer<u8>* proj;
+    buffer<bf16>* rms;
+    buffer<bf16>* rope_rms;
+    buffer<bf16>* kv_cache;
+};
+
+class muse_glimmer_prefill_context {
+public:
+    explicit muse_glimmer_prefill_context(muse_glimmer_desc& desc) : desc(desc) {}
+
+    /// \brief L tokens at positions pos0 .. pos0 + L - 1 through every layer
+    /// \param x in: the normed embeddings [L][D]; out: the last layer's output [L][D]
+    /// \param layers the decode buffers, one entry per layer
+    /// \param MAX_L the KV cache length the caches were allocated with
+    void forward(bf16* x, int L, int pos0, std::vector<muse_glimmer_layer_buffers>& layers, uint32_t MAX_L);
+
+    /// \brief at load: the scratch and the host pool's threads of a first forward()
+    void prewarm(int L);
+
+    // ---- where each weight is in a layer's proj buffer (see muse_glimmer_model_def.cpp) ----
+    muse_cpu::q4k_matrix kvqg(const buffer<u8>& proj) const;      // k | v | q | gate
+    muse_cpu::q4k_matrix o(const buffer<u8>& proj) const;
+    muse_cpu::q4k_matrix up_gate(const buffer<u8>& proj) const;   // [up 256 | gate 256] ...
+    muse_cpu::q4k_matrix down(const buffer<u8>& proj) const;
+
+private:
+    muse_glimmer_desc& desc;
+
+    // scratch, grown to the largest chunk seen
+    int capacity = 0;
+    std::vector<bf16> xn, kvqg_out, attn_out, proj_out, fused, hid;
+    muse_cpu::rope_table rope;   // this chunk's positions, every RoPE layer
+    void _reserve(int L);
+
+    void _attention_block(int layer, bf16* x, int L, int pos0, muse_glimmer_layer_buffers& buf, uint32_t MAX_L);
+    void _mlp(int layer, bf16* x, int L, muse_glimmer_layer_buffers& buf);
+
+    // MUSE_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
+    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_GLU_ADD, S_SYNC, S_COUNT };
+    double stage_us[S_COUNT] = {};
+};
