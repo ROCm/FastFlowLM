@@ -2,7 +2,7 @@
 /// \brief standalone harness for SweepNextEdit
 /// \note Turn 1: a raw prompt; the answer must equal the expected text and stop at <|file_sep|> or
 ///       <|endoftext|>. Without --prompt-file the prompt is the example of the model card's run_model.py and
-///       the expected text is the greedy answer of transformers (fp32) on the same weights.
+///       the expected text is the greedy answer of transformers (fp32) on the same weights (one per size).
 ///       Turn 2: turn 1's prompt + answer + a new file header as one user message; the prompt cache must reuse
 ///       turn 1's tokens. Turn 3: clear_context() and the same text again; the answer must equal turn 2's for
 ///       the card example. A long --prompt-file prompt may run turn 2's new tokens and turn 3's whole prompt
@@ -60,7 +60,7 @@ def greet(name):
 greet("Alice")
 <|file_sep|>updated/greet.py)SNE";
 
-static const char* kCardAnswer = R"SNE(
+static const char* kCardAnswer1_5b = R"SNE(
 from utils import get_time_of_day
 
 def greet(name):
@@ -69,6 +69,21 @@ def greet(name):
 
 greet("Alice")
 )SNE";
+
+static const char* kCardAnswer0_5b = R"SNE(
+from utils import get_time_of_day
+
+def greet(name):
+    print(f"Hello, {name}!")
+
+greet("Alice")
+)SNE";
+
+static std::string card_answer(const std::string& tag) {
+    if (tag == "sweep-next-edit:0.5b") return kCardAnswer0_5b;
+    if (tag == "sweep-next-edit:1.5b") return kCardAnswer1_5b;
+    throw std::runtime_error("No card answer for " + tag + "; pass --prompt-file and --expect-file");
+}
 
 static std::string read_file(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
@@ -104,8 +119,10 @@ int main(int argc, char* argv[]) {
     const std::string tag = vm["model"].as<std::string>();
     const int length = vm["Length"].as<int>();
     std::string prompt = kCardPrompt;
-    std::string expected = kCardAnswer;
-    if (!vm["prompt-file"].as<std::string>().empty()) {
+    std::string expected;
+    if (vm["prompt-file"].as<std::string>().empty()) {
+        expected = card_answer(tag);
+    } else {
         prompt = read_file(vm["prompt-file"].as<std::string>());
         expected = vm["expect-file"].as<std::string>().empty() ? "" : read_file(vm["expect-file"].as<std::string>());
     }

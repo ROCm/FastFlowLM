@@ -65,7 +65,9 @@ QuantBytesPerWeight: dict[QuantType, tuple[int, int]] = {
 
 class ModelArch(IntEnum):
     SWEEP_NEXT_EDIT_1_5B = auto()
+    SWEEP_NEXT_EDIT_0_5B = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.SWEEP_NEXT_EDIT_1_5B: "SWEEP_NEXT_EDIT_1_5B",
+    ModelArch.SWEEP_NEXT_EDIT_0_5B: "SWEEP_NEXT_EDIT_0_5B",
 }

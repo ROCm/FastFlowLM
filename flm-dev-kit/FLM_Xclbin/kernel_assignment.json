@@ -386,6 +386,15 @@
       },
       "vlm": true
     },
+    "sweep-next-edit:0.5b": {
+      "folder": "Sweep-Next-Edit-0.5B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B",
+        "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
+        "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b"
+      }
+    },
     "sweep-next-edit:1.5b": {
       "folder": "Sweep-Next-Edit-1.5B-NPU2",
       "kernels": {
