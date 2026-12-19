@@ -63,7 +63,7 @@ constexpr int pkt_id_rms_to_proj = 0;
 constexpr int pkt_id_rms_to_it   = 1;
 
 // PARALLEL_ROWS -- how many rows of a weight block one vector operand covers --
-// is the packing stride of the model's weights and comes from models/<model>.h.
+// is the packing stride of the model's weights and comes from models/<name>.h.
 // A block's rows then take this many passes. See the layout note in
 // ../models/all_models.h.
 constexpr int ROW_PASSES = Q4NX_ROW_BLOCK_SIZE / PARALLEL_ROWS;

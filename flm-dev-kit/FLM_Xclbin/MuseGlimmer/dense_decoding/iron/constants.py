@@ -44,7 +44,7 @@ class QuantType(IntEnum):
     Values match that header so the two can be compared by eye.  A model's IRON
     config and its kernel header must pick the same format -- a mismatch is a
     wrong DMA length, i.e. silently misread weights -- so ModelConfig reads
-    QUANT_TYPE back out of models/<model>.h and refuses to build on a
+    QUANT_TYPE back out of models/<name>.h and refuses to build on a
     disagreement.
     """
     Q4_1 = 0

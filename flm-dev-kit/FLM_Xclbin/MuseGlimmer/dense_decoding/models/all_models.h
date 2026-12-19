@@ -39,7 +39,7 @@
 // PARALLEL_ROWS is therefore both the packing stride and how many rows of a
 // block one vector operand covers, and the block's rows take
 // ROW_PASSES = Q4NX_ROW_BLOCK_SIZE / PARALLEL_ROWS passes.  It is a *per model*
-// constant, declared in models/<model>.h next to QUANT_TYPE, because it is a
+// constant, declared in models/<name>.h next to QUANT_TYPE, because it is a
 // property of how FLM_Q4NX_Converter packed that particular checkpoint:
 //
 //   16 -> the parallel-strided re-order: a 32-row block arrives as two 16-row

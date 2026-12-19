@@ -74,12 +74,12 @@ constexpr int VOCAB_SIZE_PADDED = (VOCAB_SIZE + MODEL_DIM - 1) / MODEL_DIM * MOD
 #define RMS_EPS 1e-6f
 #endif
 
-// Opt-in, from models/<model>.h: the cores sequence the token themselves --
+// Opt-in, from models/<name>.h: the cores sequence the token themselves --
 // NUM_HIDDEN_LAYERS decoder layers then the LM head, per core-loop iteration --
 // instead of reading the mode out of an RTP buffer.  See all_models.h.
 #ifdef SELF_SEQUENCED_LM_HEAD
 static_assert(NUM_HIDDEN_LAYERS > 0,
-              "SELF_SEQUENCED_LM_HEAD needs NUM_HIDDEN_LAYERS from models/<model>.h");
+              "SELF_SEQUENCED_LM_HEAD needs NUM_HIDDEN_LAYERS from models/<name>.h");
 #endif
 
 ///@brief Q4_0 block: symmetric int4, one bf16 scale per group, no min.
