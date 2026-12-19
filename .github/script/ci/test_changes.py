@@ -606,7 +606,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "test_models_list", "test_models", "test_models_hipep", "test_models_source", "test_models_bench", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {

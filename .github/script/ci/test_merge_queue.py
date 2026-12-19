@@ -1144,8 +1144,12 @@ class HipepSmokeWiring(unittest.TestCase):
                 self.assertIn(f"      {out}: ${{{{ steps.packaging.outputs.weekly != 'true' && "
                               f"steps.detect.outputs.{out} || '' }}}}\n", changes_job)
         hipep = job(self.wf, "test-win-hipep")
-        self.assertIn("          models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}\n", hipep)
-        self.assertIn("          core-only-models: ${{ needs.changes.outputs.hipep-core-only }}\n", hipep)
+        # A Test models line's oga-hipep models instead, and every case of
+        # theirs (test_models_line.py Workflow).
+        self.assertIn("          models: ${{ needs.changes.outputs.test-models-hipep || needs.changes.outputs.hipep-smoke "
+                      "|| inputs.models }}\n", hipep)
+        self.assertIn("          core-only-models: ${{ needs.changes.outputs.test-models-list == '' && "
+                      "needs.changes.outputs.hipep-core-only || '' }}\n", hipep)
         detect = read(REPO / ".github/actions/detect-changes/action.yml")
         self.assertIn("    value: ${{ steps.changes.outputs.hipep_core_only }}\n", detect)
         action = read(REPO / ".github/actions/npu-test/action.yml")
@@ -1186,10 +1190,12 @@ class TestJobParts(unittest.TestCase):
                 self.assertEqual(block.count("        if: env.PART_RUNS == 'true'\n"), 3)
 
     def test_the_panel(self):
-        # Every job runs changes.py's panel.
+        # Every job runs changes.py's panel, but with a Test models line,
+        # which leaves it out (test_models_line.py Workflow).
         for jid in self.JOBS:
             with self.subTest(job=jid):
-                self.assertIn("          panel: ${{ needs.changes.outputs.panel }}\n", job(self.wf, jid))
+                self.assertIn("          panel: ${{ needs.changes.outputs.test-models-list == '' && "
+                              "needs.changes.outputs.panel || '' }}\n", job(self.wf, jid))
         self.assertNotIn("hrx-panel", self.wf)
         # devkit-stage tops up no engine when the jobs run a panel.
         stage = job(self.wf, "devkit-stage")

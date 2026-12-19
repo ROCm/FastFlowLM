@@ -1,0 +1,242 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Test models comment
+
+# Posts a pull request's Test models comment: what its Build and Test run
+# tested for the Test models line of its description, and what of the usual
+# selection no model of the line covers (.github/script/ci/changes.py, "The
+# Test models line"), from the reports that run's changes and devkit-stage
+# jobs uploaded (the test-models and test-models-devkit artifacts). One
+# comment per pull request, found by its first line (changes.py
+# TEST_MODELS_MARKER) and updated by each run. It also records the list the
+# run tested, which the pull request's merge queue entry checks its own list
+# against (changes.py models_line_guard: an edit of the description starts
+# no run). Build and Test runs the pull request's code with a read-only
+# token; this workflow holds the write token, so it runs from the default
+# branch only (workflow_run), runs the default branch's changes.py (checked
+# out from there, never the pull request's), executes nothing from the
+# artifacts and treats them as untrusted data: a fork's pull request writes
+# them.
+#
+#   - fires for exactly .github/workflows/build-and-test.yml of this
+#     repository, a pull_request run that succeeded or failed (workflow_run
+#     matches by name, so a fork could add another workflow of the same
+#     name: the path and repository conditions keep it out). The name in
+#     workflows: must stay build-and-test.yml's
+#   - the artifacts: only test-models and test-models-devkit, each one
+#     uploaded by the latest run of the job that uploads it (changes,
+#     devkit-stage), as the jobs API lists the run's latest attempt: created
+#     no earlier than that job started. Re-run failed jobs reuses a job that
+#     passed and its artifact, so that one counts; one a job re-run since
+#     did not upload again would record a list the run no longer tested. At
+#     most 64 KB as listed, a zip of exactly report.json, at most 60000
+#     bytes read. changes.py --test-models-comment takes nothing from them
+#     but model ids, names, item kinds and job names it knows
+#     (check_models_report: whole strings, re.fullmatch) and writes every
+#     word of the comment itself, so the comment holds no link, HTML,
+#     mention or text of the pull request's
+#   - a run with no test-models artifact read no line: the pull request's
+#     comment, if it has one, then says so and records no list; a pull
+#     request that never had a line gets no comment. Its record names the
+#     run and the attempt that completed, which the merge queue's check
+#     waits for. A verified dev-kit swap's run, which tests nothing,
+#     records the list the comment it replaces holds (--previous-comment)
+#   - the API reads are tried three times. When the comments of a run with
+#     no report cannot be listed, it warns and passes: the record stays an
+#     earlier run's, which the merge queue's check does not take for this
+#     run's
+#   - the pull request comes from the event (pull_requests[0], empty for a
+#     fork's), else from the API by the head owner and branch, and is used
+#     only if exactly one open pull request of this repository has that head
+#     commit and head repository; never from the artifacts
+#   - the comment to update is the newest by github-actions[bot] starting
+#     with the marker; otherwise a new one. Runs of one branch post one at a
+#     time (concurrency)
+#   - every event field reaches the scripts through env:
+# zizmor's dangerous-triggers flags every workflow_run; the conditions above
+# are its documented mitigations.
+on:  # zizmor: ignore[dangerous-triggers] default branch's script, artifacts read as data, run pinned by path and repository
+  workflow_run:
+    workflows: ["Build and Test"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    permissions:
+      actions: read  # the run's artifacts and jobs
+      contents: read  # the sparse checkout of the default branch's scripts
+      pull-requests: write  # the comment
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/build-and-test.yml'
+      && github.event.workflow_run.repository.full_name == github.repository
+      && github.event.workflow_run.event == 'pull_request'
+      && contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: test-models-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      EVENT_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+      MARKER: '<!-- flm-test-models -->'
+    steps:
+      # The default branch's scripts (a workflow_run run is on its newest
+      # commit), which render the comment: never the pull request's.
+      - name: Checkout the comment's script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: Fetch the reports
+        id: reports
+        run: |
+          set -euo pipefail
+          # A GitHub API read, tried three times (a 502, a reset).
+          api() {
+            local out try
+            for try in 1 2 3; do
+              if out=$(gh api "$@"); then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              sleep $((try * 10))
+            done
+            return 1
+          }
+          dir="${RUNNER_TEMP}/reports"
+          mkdir -p "${dir}"
+          for spec in changes=test-models=changes devkit=test-models-devkit=devkit-stage; do
+            sub="${spec%%=*}"
+            rest="${spec#*=}"
+            export NAME="${rest%%=*}" JOB="${rest#*=}"
+            # By name: a Build and Test run can upload more than a page of artifacts.
+            art=$(api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?name=${NAME}&per_page=100" \
+                    --jq '[.artifacts[] | select(.name == env.NAME and .expired == false)] | max_by(.id) // empty')
+            if [ -z "${art}" ]; then
+              echo "The run uploaded no ${NAME}."
+              continue
+            fi
+            # The latest run of the job that uploads it (filter=latest, 30 a
+            # page: GitHub answers 502 to 100 of a large run's jobs).
+            started=$(api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=30" \
+                        --jq '.jobs[] | select(.name == env.JOB) | .started_at // empty')
+            export STARTED="${started%%$'\n'*}"
+            if [ -z "${STARTED}" ] || [ "$(jq -r '.created_at < env.STARTED' <<<"${art}")" != false ]; then
+              echo "${NAME} ($(jq -r '.created_at' <<<"${art}")) predates the latest run of ${JOB} (${STARTED:-not listed}): an earlier attempt's."
+              continue
+            fi
+            size=$(jq -r '.size_in_bytes' <<<"${art}")
+            if [ "${size}" -gt 65536 ]; then
+              echo "::error::${NAME} is ${size} bytes, over 64 KB: not commenting"
+              exit 1
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/$(jq -r '.id' <<<"${art}")/zip" > "${dir}/${sub}.zip"
+            entries=$(unzip -Z1 "${dir}/${sub}.zip")
+            listing=$(unzip -Z -l "${dir}/${sub}.zip")
+            if [ "${entries}" != "report.json" ] || grep -q '^l' <<<"${listing}"; then
+              echo "::error::${NAME} must hold exactly report.json: not commenting"
+              exit 1
+            fi
+            mkdir -p "${dir}/${sub}"
+            unzip -p "${dir}/${sub}.zip" report.json | head -c 60001 > "${dir}/${sub}/report.json"
+          done
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Find the pull request
+        id: pr
+        run: |
+          set -euo pipefail
+          api() {
+            local out try
+            for try in 1 2 3; do
+              if out=$(gh api "$@"); then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              sleep $((try * 10))
+            done
+            return 1
+          }
+          match='[.[] | select(.head.sha == env.HEAD_SHA and .head.repo.full_name == env.HEAD_REPO
+                               and .base.repo.full_name == env.GITHUB_REPOSITORY and .state == "open") | .number]'
+          if [ -n "${EVENT_PR}" ]; then
+            numbers=$(api "repos/${GITHUB_REPOSITORY}/pulls/${EVENT_PR}" | jq -c "[.] | ${match}")
+          else
+            numbers=$(api -X GET "repos/${GITHUB_REPOSITORY}/pulls" -f state=open \
+                        -f head="${HEAD_OWNER}:${HEAD_BRANCH}" -f per_page=100 | jq -c "${match}")
+          fi
+          if [ "$(jq length <<<"${numbers}")" != 1 ]; then
+            echo "No single open pull request has head ${HEAD_SHA} from ${HEAD_REPO}: not commenting." \
+              >> "$GITHUB_STEP_SUMMARY"
+            echo "number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "number=$(jq -r '.[0]' <<<"${numbers}")" >> "$GITHUB_OUTPUT"
+
+      # A run that read no line (no test-models report) updates the comment
+      # of a pull request that has one, to record that it tested no list,
+      # and comments nowhere else. The comment it replaces goes to
+      # changes.py, whose record a verified dev-kit swap's run carries.
+      - name: Post or update the comment
+        if: steps.pr.outputs.number != ''
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          REPORTS: ${{ steps.reports.outputs.dir }}
+        run: |
+          set -euo pipefail
+          api() {
+            local out try
+            for try in 1 2 3; do
+              if out=$(gh api "$@"); then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              sleep $((try * 10))
+            done
+            return 1
+          }
+          report=false
+          if [ -f "${REPORTS}/changes/report.json" ]; then report=true; fi
+          # One array per page: the bot's comments that start with the marker.
+          if ! api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" \
+                 --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | {id, body}]' \
+                 > "${RUNNER_TEMP}/comments.json"; then
+            if [ "${report}" = false ]; then
+              echo "::warning::cannot list the comments of #${PR}: a Test models comment it may have still records an earlier run, which the merge queue's check does not take for this one"
+              exit 0
+            fi
+            echo "::error::cannot list the comments of #${PR}: not commenting"
+            exit 1
+          fi
+          existing=$(jq -rs 'add | last | .id // empty' "${RUNNER_TEMP}/comments.json")
+          if [ "${report}" = false ] && [ -z "${existing}" ]; then
+            echo "The run read no Test models line, and #${PR} has no Test models comment: not commenting." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          previous=()
+          if [ -n "${existing}" ]; then
+            jq -rs 'add | last | .body' "${RUNNER_TEMP}/comments.json" > "${RUNNER_TEMP}/previous.md"
+            previous=(--previous-comment "${RUNNER_TEMP}/previous.md")
+          fi
+          python3 -I .github/script/ci/changes.py --test-models-comment "${REPORTS}" --run-id "${RUN_ID}" \
+            --run-attempt "${RUN_ATTEMPT}" --head-sha "${HEAD_SHA}" --repository "${GITHUB_REPOSITORY}" \
+            "${previous[@]}" > "${RUNNER_TEMP}/body.json"
+          if [ -n "${existing}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --input "${RUNNER_TEMP}/body.json" > /dev/null
+            echo "Updated comment ${existing} on #${PR}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --input "${RUNNER_TEMP}/body.json" > /dev/null
+            echo "Commented on #${PR}." >> "$GITHUB_STEP_SUMMARY"
+          fi
