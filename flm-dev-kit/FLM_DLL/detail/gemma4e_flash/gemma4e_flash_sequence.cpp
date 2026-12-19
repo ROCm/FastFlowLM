@@ -190,6 +190,12 @@ void gemma4e_flash_sequence::gen_layer_seq(npu_sequence* seq, const uint32_t L, 
         MM2S,
         it_channel_1
     );
+    // Wait for per-layer input weights issued by _gen_pli_path_seq.
+    seq->npu_dma_wait(
+        IT4,
+        MM2S,
+        it_channel_1
+    );
     // wait for receiving y
     seq->npu_dma_wait(
         xr_tile,
@@ -726,12 +732,7 @@ void gemma4e_flash_sequence::_gen_pli_path_seq(npu_sequence* seq, gemma4e_layer_
         {0, 0, 0, 1},
         -1, 0, true, aggressive_cache
     );
-
-    seq->npu_dma_wait(
-        IT4,
-        MM2S,
-        it_channel_1
-    );
+    // Do not wait here; gen_layer_seq waits at the end of the layer so subsequent transfers overlap.
 }
 
 /// \brief Build the sequence that dequantizes one weight into a bf16 buffer.

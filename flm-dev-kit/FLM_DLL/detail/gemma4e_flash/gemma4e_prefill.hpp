@@ -80,6 +80,7 @@ struct gemma4e_common_buffers {
 
     tensor_2d<bf16> tensor_residual;
     tensor_2d<bf16> tensor_pli_embed;
+    int allocated_rows = 0;
 
     gemma4e_common_buffers() {}
 
@@ -100,6 +101,7 @@ struct gemma4e_common_buffers {
         // it makes the invariant explicit, so that a future pre-armed run holding one
         // of these bos cannot silently reintroduce a full doubling the way it did on
         // the qwen3vl prefill path.
+        allocated_rows = 0;
         tensor_residual.clear();
         tensor_pli_embed.clear();
         residual_buffer     = buffer<bf16>();
@@ -132,14 +134,16 @@ struct gemma4e_common_buffers {
         // fills just the L_effective real-token rows, so clear the padding once
         pli_hid_buffer      = npu->create_bo_buffer<bf16>((size_t)s.L_padded * desc->PLI_D);
         pli_hid_buffer.memset((bf16)0);
+        allocated_rows      = s.L_padded;
     }
 
     /// @brief Clears the padding rows and re-points the row views at this batch.
     void reset(gemma4e_desc* desc, const gemma4e_prefill_shape& s) {
         // rows outside [L_offset, L_offset + L_in) are padding; they still take
         // part in every gemm, so leave no stale values in them.
-        memset(residual_buffer.data(), 0, residual_buffer.size() * sizeof(bf16));
-        memset(pli_embed_buffer.data(), 0, pli_embed_buffer.size() * sizeof(bf16));
+        memset(residual_buffer.data(), 0, (size_t)s.L_padded * desc->D * sizeof(bf16));
+        memset(pli_embed_buffer.data(), 0, (size_t)s.L_padded * desc->PLI_D * desc->num_hidden_layers * sizeof(bf16));
+        memset(pli_hid_buffer.data(), 0, (size_t)s.L_padded * desc->PLI_D * sizeof(bf16));
         tensor_residual.assign(residual_buffer, desc->D, s.L_offset);
         tensor_pli_embed.assign(pli_embed_buffer, desc->PLI_D * desc->num_hidden_layers, s.L_offset);
     }
@@ -269,6 +273,7 @@ struct gemma4e_attn_block_prefill_context {
         int L_offset,
         int L_begin,
         int L_effective,
+        int L_end_chunked,
         int DK, int DV
     );
 
@@ -427,8 +432,6 @@ struct gemma4e_prefill_context {
     ///        columns step 4 * lq, which is 64 at most.  128 satisfies both.
     static constexpr int L_MIN = 128;
 
-    int L_padded_old = -1;
-
     gemma4e_prefill_context(
         npu_xclbin_manager* npu,
         gemma4e_desc* desc,
@@ -473,9 +476,8 @@ struct gemma4e_prefill_context {
         s.sliding_l_begin = (s.L_begin_chunked - (int)desc->SLIDING_LENGTH) > 0
                           ? (s.L_begin_chunked - (int)desc->SLIDING_LENGTH) : 0;
 
-        if (L_padded_old != s.L_padded) {
+        if (s.L_padded > bufs.allocated_rows) {
             bufs.allocate(npu, desc, s);
-            L_padded_old = s.L_padded;
         }
         bufs.reset(desc, s);
 
