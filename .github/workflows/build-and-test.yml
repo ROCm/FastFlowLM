@@ -133,8 +133,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # devkit-stage for the kernels it stages; test-models-comment.yml posts both
 # as one comment on the pull request, which records the list the run
 # tested. A merge queue entry with a line fails unless its pull request's
-# run on its head tested the same list ("Check the Test models line against
-# the pull request's run"): an edit of the description starts no run.
+# last run on its head tested the same list ("Check the Test models line
+# against the pull request's run"): an edit of the description starts no
+# run.
 # Without a line, nothing here changes.
 #
 # Prebuilt binaries (flm-dev-kit/AGENTS.md, "Prebuilt binaries"): the engine
@@ -1007,14 +1008,15 @@ jobs:
 
       # A merge queue entry with a Test models line tests the list its
       # description names now. An edit of the description starts no run and
-      # keeps the approvals, so the entry checks that its pull request's run
-      # on its head tested the same list, as that pull request's Test models
-      # comment records it (test-models-comment.yml posts it when the run
-      # completes; changes.py models_line_guard waits up to ten minutes for
-      # it), and fails otherwise: "the test list changed after the last PR
-      # run; re-run the PR". The changes job failing, nothing else runs. Not
-      # for an entry that tests nothing (run "false", or main's copy judges
-      # it so above): its list would select nothing.
+      # keeps the approvals, so the entry checks that its pull request's last
+      # run on its head (the attempt of it that completed last) tested the
+      # same list, as that pull request's Test models comment records it
+      # (test-models-comment.yml posts it when the run completes; changes.py
+      # models_line_guard waits up to ten minutes for it), and fails
+      # otherwise: "the test list changed after the last PR run; re-run the
+      # PR". The changes job failing, nothing else runs. Not for an entry
+      # that tests nothing (run "false", or main's copy judges it so above):
+      # its list would select nothing.
       - name: Check the Test models line against the pull request's run
         if: >-
           github.event_name == 'merge_group' && steps.detect.outputs.test-models-list != ''

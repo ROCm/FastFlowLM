@@ -530,12 +530,13 @@ of the usual selection no listed model covers, which the job summary shows
 and test-models-comment.yml posts on the pull request (--test-models-comment
 renders that comment, with the default branch's copy of this file). A merge
 queue entry with a line runs --test-models-guard, which fails it when its
-pull request's run on its head tested another list ("The Test models line").
+pull request's last run on its head tested another list ("The Test models
+line").
 
 Standard library only; --files skips git for the file list, for tests. Its
 only GitHub API reads are for --queue-judge with --queue-ref (pr_npu_run)
-and for --test-models-guard (models_line_guard: the pull request's head and
-its comments).
+and for --test-models-guard (models_line_guard: the pull request's head, its
+runs on it and its comments).
 """
 
 from __future__ import annotations
@@ -5989,10 +5990,12 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # runs, and an edit of the description starts no run and keeps the
 # approvals, so a list edited after the pull request's run would first be
 # tested in the queue. The Test models comment therefore records the list
-# each pull request run tested (TEST_MODELS_RECORD), and an entry with a
-# list waits for the record of its pull request's run on its head and fails
-# when there is none or the lists differ (--test-models-guard,
-# models_line_guard).
+# each pull request run tested (TEST_MODELS_RECORD: the run, and its attempt
+# that completed), and an entry with a list waits for the record of its
+# pull request's last run on its head and fails when there is none or the
+# lists differ (--test-models-guard, models_line_guard). A verified dev-kit
+# swap's run tests nothing and records the list of the run whose verdict it
+# carries.
 #
 # The line: quote markers, a list bullet, then decoration (bold, italics,
 # code, strike-through) and white space around the key and its colon. A run
@@ -6033,21 +6036,28 @@ PANEL_MODELS = {"server": ("qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it
                 "http": ("qwen3:0.6b",), "model": ("qwen3:0.6b",)}
 # The Test models comment (test-models-comment.yml): its first line, by which
 # it is found, the account that writes it, and the record of the list the
-# pull request run it reports tested (its line models= is empty for a run
-# with no line), on a line of its own.
+# pull request run it reports tested, on a line of its own: the run and
+# the attempt of it that completed (a re-run of failed jobs is the same
+# run's next attempt, and keeps the changes job that read the line), and
+# the models, none for a run with no line. A run that tested nothing for a
+# verified dev-kit swap (swap_verified) records the list of the run whose
+# verdict it carries, the previous record's (models_line_comment).
 TEST_MODELS_MARKER = "<!-- flm-test-models -->"
 TEST_MODELS_BOT = "github-actions[bot]"
 TEST_MODELS_RECORD = re.compile(r"^<!-- flm-test-models-record head=([0-9a-f]{40}) run=([0-9]+) "
-                                r"models=([A-Za-z0-9._:,-]*) -->$", re.MULTILINE)
-# How long a merge queue entry waits for that record of its pull request's
-# run on its head (posted when that run completes), and how often it looks.
+                                r"attempt=([0-9]+) models=([A-Za-z0-9._:,-]*) -->$", re.MULTILINE)
+# How long a merge queue entry waits for the record of its pull request's
+# last run on its head (posted when that run completes), and how often it
+# looks.
 TEST_MODELS_WAIT = 600
 TEST_MODELS_PAUSE = 20
 # What a report may hold (check_models_report: it is a pull request
 # run's artifact, anyone's): model ids, and the names of families, kernel
 # outputs (one space at most: "blob <id>"), engines, files and panels.
-MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}:[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-REPORT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}(?: [A-Za-z0-9._:/+-]{1,199})?$")
+# Whole strings only (re.fullmatch: a $ would let a final newline through,
+# and with it a table row or a link of the artifact's own).
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}:[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+REPORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}(?: [A-Za-z0-9._:/+-]{1,199})?")
 TEST_MODELS_JOBS = ("npu", "hipep", "source", "bench")
 # What a list can leave untested (models_line_report's items): what the
 # reach is, and what the usual selection runs for it ({via}: render_item).
@@ -6257,7 +6267,7 @@ def first_path(text: Optional[str]) -> Optional[str]:
     """The repository path a reason starts with ("src/x.cpp belongs to ..."),
     for a report: None when it starts with none."""
     m = re.match(r"([\w.+-]+(?:/[\w.+-]+)+)", text or "")
-    return m.group(1) if m and REPORT_NAME.match(m.group(1)) else None
+    return m.group(1) if m and REPORT_NAME.fullmatch(m.group(1)) else None
 
 
 def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[DevkitEngines]) -> dict:
@@ -6335,13 +6345,17 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
             add("untested", model, [], ["hipep"])
         elif model not in d.test_gpu and not (product or d.devkit_stage()):
             add("untested", model, [], ["npu"])
+    # A verified dev-kit swap (skip_for_swap) builds and tests nothing: its
+    # verdict is the run's that tested the commit the swap was made on, and
+    # so is the list the comment records for it (carried).
     return {"version": 1, "source": "changes", "list": list(d.test_models or ()), "added": d.models_added(),
             "jobs": {"npu": d.models_npu(), "hipep": d.models_hipep(), "source": d.models_source(),
                      "bench": d.models_bench()},
             "runs": {"npu": bool(product or d.devkit_stage()), "hipep": d.runs_hipep(),
                      "source": bool(d.run_tests and d.source_build), "bench": d.bench()},
             "bench_picks": list(d.bench_models() or ()) if d.bench() else [],
-            "items": items}
+            "carried": d.swap_verified,
+            "items": [] if d.swap_verified else items}
 
 
 def models_line_error_report(exc: ModelsLineError) -> dict:
@@ -6360,7 +6374,7 @@ def write_models_report(path: Path, report: dict) -> None:
 
 def _ids(value, limit: int, pattern: re.Pattern = MODEL_ID) -> list:
     if not isinstance(value, list) or len(value) > limit or not all(
-            isinstance(v, str) and pattern.match(v) for v in value):
+            isinstance(v, str) and pattern.fullmatch(v) for v in value):
         raise ValueError(f"not a list of at most {limit} names: {str(value)[:80]!r}")
     return list(value)
 
@@ -6391,6 +6405,10 @@ def check_models_report(data, source: str) -> dict:
             raise ValueError("malformed jobs or runs")
         out["jobs"] = {k: _ids(jobs[k], 200) for k in TEST_MODELS_JOBS}
         out["runs"] = dict(runs)
+        carried = data.get("carried", False)
+        if not isinstance(carried, bool):
+            raise ValueError("carried is not true or false")
+        out["carried"] = carried
     items = data.get("items")
     if not isinstance(items, list) or len(items) > 500:
         raise ValueError("no list of at most 500 items")
@@ -6398,7 +6416,7 @@ def check_models_report(data, source: str) -> dict:
     for item in items:
         if not isinstance(item, dict) or set(item) != {"kind", "subject", "via", "cover"} \
                 or item["kind"] not in TEST_MODELS_KINDS or not isinstance(item["subject"], str) \
-                or not REPORT_NAME.match(item["subject"]):
+                or not REPORT_NAME.fullmatch(item["subject"]):
             raise ValueError(f"a malformed item: {str(item)[:80]!r}")
         if item["kind"] == "untested" and not (len(item["via"]) == 1 and item["via"][0] in TEST_MODELS_UNTESTED):
             raise ValueError("an untested item without a known reason")
@@ -6446,6 +6464,11 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
         close = f" Close matches: {_code(error['suggestions'])}." if error["suggestions"] else ""
         return (f"The description's **Test models** line cannot be used: {TEST_MODELS_ERRORS[error['kind']]} "
                 f"(the changes job's log names it).{close} Fix or delete the line, then re-run the checks.\n")
+    if report is not None and report.get("carried"):
+        return ("The head is a verified dev-kit swap commit, or carries the verdict of one: this run builds and "
+                f"tests nothing, so the line ({_code(report['list'])}) picks nothing here. The pull request's Test "
+                "models comment records the list of the run whose verdict it carries, which the merge queue "
+                "checks its own against.\n")
     if report is not None:
         def job(key: str, what: str) -> str:
             models = report["jobs"][key]
@@ -6489,32 +6512,61 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
     return "\n".join(out) + "\n"
 
 
+def comment_record(text: Optional[str]) -> Optional[dict]:
+    """The record (TEST_MODELS_RECORD) a Test models comment's text holds:
+    {head, run, attempt, models}; None when it holds none."""
+    m = TEST_MODELS_RECORD.search(text or "")
+    if not m:
+        return None
+    return {"head": m.group(1), "run": m.group(2), "attempt": m.group(3),
+            "models": [x for x in m.group(4).split(",") if x]}
+
+
 def models_line_comment(changes_report: Optional[dict], devkit_report: Optional[dict], run_id: str,
-                        head_sha: str, repository: str) -> str:
+                        head_sha: str, repository: str, run_attempt: str = "1",
+                        previous: Optional[str] = None) -> str:
     """The pull request's Test models comment for one Build and Test run of
     it (test-models-comment.yml): TEST_MODELS_MARKER, the record of the list
     the run tested (TEST_MODELS_RECORD; none without a line, or when the
-    line could not be used), and render_models_report' text. The reports must
-    be check_models_report's; run_id and head_sha come from the
-    workflow_run event."""
+    line could not be used; for a verified dev-kit swap's run, carried, the
+    one previous, the text of the comment it replaces, records), and
+    render_models_report's text. The reports must be check_models_report's;
+    run_id, run_attempt and head_sha come from the workflow_run event."""
     run = re.sub(r"\D", "", run_id)
+    attempt = re.sub(r"\D", "", run_attempt) or "1"
     head = re.sub(r"[^0-9a-f]", "", head_sha.lower())
     if not run or not SHA.match(head):
         raise ValueError("no run id or head commit")
     listed = changes_report.get("list", []) if changes_report else []
+    carried = bool(changes_report and changes_report.get("carried"))
+    if carried:
+        listed = (comment_record(previous) or {}).get("models", [])
     url = f"https://github.com/{repository}/actions/runs/{run}"
-    lines = [TEST_MODELS_MARKER, f"<!-- flm-test-models-record head={head} run={run} models={','.join(listed)} -->",
+    lines = [TEST_MODELS_MARKER,
+             f"<!-- flm-test-models-record head={head} run={run} attempt={attempt} models={','.join(listed)} -->",
              "### Test models", ""]
+    name = f"[Build and Test run {run}]({url})" + (f" (attempt {attempt})" if attempt != "1" else "")
     if changes_report is None:
-        lines += [f"[Build and Test run {run}]({url}) for `{head[:10]}` tested no Test models list: the "
-                  "description has no **Test models** line, or the run did not get as far as reading it."]
+        lines += [f"{name} for `{head[:10]}` tested no Test models list: the description has no **Test models** "
+                  "line, or the run did not get as far as reading it."]
         return "\n".join(lines) + "\n"
     if "error" in changes_report:
-        lines += [f"[Build and Test run {run}]({url}) for `{head[:10]}`:", "", render_models_report(changes_report)]
+        lines += [f"{name} for `{head[:10]}`:", "", render_models_report(changes_report)]
         return "\n".join(lines)
-    lines += [f"[Build and Test run {run}]({url}) for `{head[:10]}` tested the models the description's **Test "
-              "models** line names, and those the change gives new weights, in the suites the change reaches, "
-              "instead of the usual selection:", "", render_models_report(changes_report, devkit_report),
+    if carried:
+        tested = f"tested {_code(listed)}" if listed else "tested no Test models list"
+        lines += [f"{name} for `{head[:10]}` built and tested nothing: its head is a verified dev-kit swap "
+                  "commit, or carries the verdict of one, which is the verdict of the run that tested the commit "
+                  f"the swap was made on. So this records the list of the run recorded here before it: that run "
+                  f"{tested}."]
+        if sorted(changes_report["list"]) != sorted(listed):
+            lines += ["", f"The description now names {_code(changes_report['list'])}, which no run of this "
+                          "pull request tested on these binaries: the merge queue fails an entry with that list. "
+                          "Set the line back, or push a commit whose run tests the new list."]
+        return "\n".join(lines) + "\n"
+    lines += [f"{name} for `{head[:10]}` tested the models the description's **Test models** line names, and "
+              "those the change gives new weights, in the suites the change reaches, instead of the usual "
+              "selection:", "", render_models_report(changes_report, devkit_report),
               "The merge queue tests the list the description names then, and fails when it differs from the one "
               "this run tested: after editing the line, re-run this pull request's checks (Re-run all jobs, or a "
               "push) before queueing it."]
@@ -6533,9 +6585,9 @@ def read_models_report(path: Path, source: str, limit: int = 60000) -> Optional[
 
 
 def models_line_record(api, number: int) -> Optional[dict]:
-    """The record (TEST_MODELS_RECORD) of pull request number's Test models
-    comment, the one TEST_MODELS_BOT updated last: {head, run, models};
-    None when it has none."""
+    """The record (comment_record) of pull request number's Test models
+    comment, the one TEST_MODELS_BOT updated last: {head, run, attempt,
+    models}; None when it has none."""
     newest = None
     for page in range(1, 51):
         items = api.get(f"issues/{number}/comments", {"per_page": 100, "page": page})
@@ -6547,10 +6599,32 @@ def models_line_record(api, number: int) -> Optional[dict]:
                 newest = c
         if len(items) < 100:
             break
-    m = TEST_MODELS_RECORD.search(str(newest.get("body"))) if newest else None
-    if not m:
-        return None
-    return {"head": m.group(1), "run": m.group(2), "models": [x for x in m.group(3).split(",") if x]}
+    return comment_record(str(newest.get("body"))) if newest else None
+
+
+def pr_last_run(api, head: str) -> tuple[Optional[dict], str]:
+    """({id, attempt}, "") of the pull request run of Build and Test whose
+    Test models record a merge queue entry checks: the newest completed
+    pull_request run on head that succeeded or failed (the runs
+    test-models-comment.yml comments for), and its latest attempt. As
+    pr_npu_run does, it passes over newer runs still at their first
+    attempt (the one marking a draft ready starts), but not a run being
+    re-run, whose record is still to come. (None, why) otherwise; GitHubError
+    for an API failure."""
+    listed = _record(api.get(f"actions/workflows/{Path(BUILD_AND_TEST).name}/runs",
+                             {"event": "pull_request", "head_sha": head, "per_page": 100})).get("workflow_runs")
+    runs = [r for r in listed if isinstance(r, dict) and r.get("event") == "pull_request"
+            and r.get("head_sha") == head and str(r.get("id")).isdigit()] if isinstance(listed, list) else []
+    runs.sort(key=lambda r: (str(r.get("created_at")), int(r["id"])), reverse=True)
+    for r in runs:
+        attempt = str(r.get("run_attempt") or 1)
+        if r.get("status") != "completed":
+            if attempt != "1":
+                return None, f"run {r['id']} on {head[:10]} is being re-run (attempt {attempt})"
+            continue
+        if r.get("conclusion") in ("success", "failure"):
+            return {"id": str(r["id"]), "attempt": attempt}, ""
+    return None, f"no pull_request run of Build and Test on {head[:10]} has passed or failed"
 
 
 def models_line_guard(api, queue_ref: str, models: list, wait: float = TEST_MODELS_WAIT,
@@ -6559,35 +6633,46 @@ def models_line_guard(api, queue_ref: str, models: list, wait: float = TEST_MODE
     test them, or None when it can: the pull request its queue ref names
     (QUEUE_REF; its head from the API, as the ref holds the entry's base)
     must have a Test models comment whose record (models_line_record) is of
-    a run on that head and holds the same models, in any order. The comment
-    is posted when that run completes, so an entry queued at once waits up
-    to wait seconds for it, looking every pause seconds."""
+    its last run on that head (pr_last_run: that run, and the attempt of it
+    that completed last) and holds the same models, in any order. The
+    comment is updated when that run completes, so an entry queued at once
+    waits up to wait seconds for it, looking every pause seconds; an older
+    record (an earlier run's, or the same run's before a re-run) is not
+    that run's list."""
     lead = "the test list changed after the last PR run; re-run the PR"
     m = QUEUE_REF.match(queue_ref or "")
     if not m:
         return f"{lead} (the merge queue ref {queue_ref or '(none)'} names no pull request)"
     number = int(m.group(1))
     deadline = clock() + wait
-    head, record, error = "", None, ""
+    head, last, record, error = "", None, None, ""
     while True:
         try:
             head = head or str(_record(_record(api.get(f"pulls/{number}")).get("head")).get("sha") or "")
-            record, error = models_line_record(api, number), ""
+            last, error = pr_last_run(api, head) if SHA.match(head) else (None, "")
+            record = models_line_record(api, number)
         except GitHubError as exc:
-            record, error = None, str(exc)
-        if record and record["head"] == head:
+            last, record, error = None, None, str(exc)
+        if last and record and (record["head"], record["run"], record["attempt"]) == (head, last["id"],
+                                                                                      last["attempt"]):
             break
         if clock() >= deadline:
             break
         sleep(pause)
     if not SHA.match(head):
         return f"{lead}: pull request #{number}'s head cannot be read ({error or 'no head commit'})"
+    if last is None:
+        return (f"{lead}: pull request #{number} has no run on its head {head[:10]} whose Test models record "
+                f"counts ({error or 'none'}); re-run its checks, then queue it again")
     if record is None:
-        return (f"{lead}: pull request #{number} has no Test models comment recording the list a run of it tested"
-                + (f" ({error})" if error else "") + "; re-run its checks so that one does, then queue it again")
-    if record["head"] != head:
-        return (f"{lead}: pull request #{number}'s Test models comment records run {record['run']} on "
-                f"{record['head'][:10]}, not a run on its head {head[:10]}; re-run its checks, then queue it again")
+        return (f"{lead}: pull request #{number} has no Test models comment recording the list a run of it "
+                f"tested; re-run its checks so that one does (or the Test models comment run of run {last['id']}, "
+                "if that failed), then queue it again")
+    if (record["head"], record["run"], record["attempt"]) != (head, last["id"], last["attempt"]):
+        return (f"{lead}: pull request #{number}'s Test models comment records run {record['run']} (attempt "
+                f"{record['attempt']}) on {record['head'][:10]}, not its last run on its head {head[:10]}, run "
+                f"{last['id']} (attempt {last['attempt']}); re-run the Test models comment run of that run if it "
+                "failed, or re-run its checks, then queue it again")
     if sorted(record["models"]) != sorted(models):
         return (f"{lead}: run {record['run']} of pull request #{number} tested "
                 + (", ".join(record["models"]) if record["models"] else "with no Test models line")
@@ -6599,13 +6684,18 @@ def models_line_guard(api, queue_ref: str, models: list, wait: float = TEST_MODE
 def models_line_comment_main(args) -> int:
     """--test-models-comment: prints {"body": ...}, the comment for the
     reports in args.test_models_comment (changes/report.json and
-    devkit/report.json), to stdout; 1 for a report that is not as this file
-    and devkit_stage.py write them."""
+    devkit/report.json), to stdout, with the text of the comment it
+    replaces (--previous-comment, for a verified swap's run); 1 for a report
+    that is not as this file and devkit_stage.py write them."""
     root = args.test_models_comment
     try:
         changes_report = read_models_report(root / "changes" / "report.json", "changes")
         devkit_report = read_models_report(root / "devkit" / "report.json", "devkit-stage") if changes_report else None
-        body = models_line_comment(changes_report, devkit_report, args.run_id, args.head_sha, args.repository)
+        previous = None
+        if args.previous_comment is not None and args.previous_comment.is_file():
+            previous = args.previous_comment.read_text(encoding="utf-8", errors="replace")
+        body = models_line_comment(changes_report, devkit_report, args.run_id, args.head_sha, args.repository,
+                                   args.run_attempt, previous)
     except (OSError, ValueError) as exc:
         print(f"::error title=Test models::the Test models report cannot be used: {exc}", file=sys.stderr)
         return 1
@@ -6674,6 +6764,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "did not write as it is.")
     parser.add_argument("--run-id", default="", help="With --test-models-comment: the Build and Test run.")
     parser.add_argument("--head-sha", default="", help="With --test-models-comment: the commit that run tested.")
+    parser.add_argument("--run-attempt", default="1",
+                        help="With --test-models-comment: the attempt of that run that completed.")
+    parser.add_argument("--previous-comment", type=Path, default=None,
+                        help="With --test-models-comment: a file holding the text of the comment the new one "
+                             "replaces, whose record a verified dev-kit swap's run carries.")
     args = parser.parse_args(argv)
     if args.test_models_comment is not None:
         return models_line_comment_main(args)

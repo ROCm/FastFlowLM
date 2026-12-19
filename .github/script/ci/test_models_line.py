@@ -377,6 +377,12 @@ class CheckReport(unittest.TestCase):
             "a mention": lambda r: r["added"].append("@someone:1"),
             "a link in a subject": lambda r: r["items"][0].update(subject="[x](https://e.example)"),
             "a newline": lambda r: r["items"][0].update(subject="a\n| forged | row |"),
+            # A final newline too: Python's $ matches before one, fullmatch not.
+            "a final newline in a subject": lambda r: r["items"][0].update(subject="evil\n"),
+            "a final newline in a model": lambda r: r["list"].append("qwen3:0.6b\n"),
+            "a final newline in a via": lambda r: r["items"][0]["via"].append("https://evil.example/x\n"),
+            "a final newline in a cover": lambda r: r["items"][0]["cover"].append("qwen3:0.6b\n"),
+            "carried not a bool": lambda r: r.update(carried="yes"),
             "a pipe": lambda r: r["items"][0]["via"].append("a|b"),
             "a kind": lambda r: r["items"][0].update(kind="script"),
             "a field": lambda r: r["items"][0].update(note="hi"),
@@ -394,8 +400,9 @@ class CheckReport(unittest.TestCase):
 class Comment(unittest.TestCase):
     """The comment: the marker, the record of the list, and this file's text."""
 
-    def body(self, changes_report, devkit_report=None) -> str:
-        return changes.models_line_comment(changes_report, devkit_report, "123", HEAD, "ROCm/FastFlowLM")
+    def body(self, changes_report, devkit_report=None, attempt="1", previous=None) -> str:
+        return changes.models_line_comment(changes_report, devkit_report, "123", HEAD, "ROCm/FastFlowLM", attempt,
+                                           previous)
 
     def test_a_run_with_the_line(self):
         d = decision(families={"d3"}, new_models=["qwen3.5:9b"])
@@ -410,7 +417,13 @@ class Comment(unittest.TestCase):
         lines = body.splitlines()
         self.assertEqual(lines[0], changes.TEST_MODELS_MARKER)
         record = changes.TEST_MODELS_RECORD.search(body)
-        self.assertEqual(record.groups(), (HEAD, "123", "qwen3:0.6b,qwen3.5:2b"))
+        self.assertEqual(record.groups(), (HEAD, "123", "1", "qwen3:0.6b,qwen3.5:2b"))
+        # The attempt of the run that completed: a re-run of failed jobs
+        # keeps the changes job that read the line.
+        self.assertEqual(changes.comment_record(self.body(report, staged, attempt="2")),
+                         {"head": HEAD, "run": "123", "attempt": "2", "models": ["qwen3:0.6b", "qwen3.5:2b"]})
+        self.assertIn("run 123](https://github.com/ROCm/FastFlowLM/actions/runs/123) (attempt 2) for",
+                      self.body(report, staged, attempt="2"))
         self.assertIn("| Added for their new weights | `qwen3.5:9b` |", body)
         self.assertIn("| family `d3` |", body)
         self.assertIn("| staged kernel `xclbins-k` |", body)
@@ -422,15 +435,40 @@ class Comment(unittest.TestCase):
 
     def test_no_line_and_a_line_that_cannot_be_used(self):
         body = self.body(None)
-        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(3), "")
+        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(4), "")
         self.assertIn("tested no Test models list: the description has no **Test models** line, or the run did "
                       "not get as far as reading it", body)
         error = changes.check_models_report(changes.models_line_error_report(
             changes.ModelsLineError("Test models: `x`", "unknown", ["qwen3:0.6b"])), "changes")
         body = self.body(error)
-        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(3), "")
+        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(4), "")
         self.assertIn("a tag of it is no model of src/model_list.json", body)
         self.assertIn("Close matches: `qwen3:0.6b`", body)
+
+    def test_a_verified_swap_records_the_list_it_carries(self):
+        # The run of a verified dev-kit swap tests nothing: its record is the
+        # list of the run before it, whose verdict it carries, whatever the
+        # description names now.
+        d = decision(families={"d3"})
+        with_line(d, "Test models: qwen3:0.6b")
+        d.skip_for_swap()
+        report = changes.check_models_report(
+            json.loads(json.dumps(changes.models_line_report(d, changes.load_catalog(CATALOG), None))), "changes")
+        self.assertEqual((report["carried"], report["items"]), (True, []))
+        previous = self.body(changes.check_models_report(json.loads(json.dumps(changes.models_line_report(
+            with_line(decision(), "Test models: d3:edge"), changes.load_catalog(CATALOG), None))), "changes"))
+        body = self.body(report, previous=previous)
+        self.assertEqual(changes.comment_record(body)["models"], ["d3:edge"])
+        self.assertIn("built and tested nothing", body)
+        self.assertIn("that run tested `d3:edge`", body)
+        self.assertIn("The description now names `qwen3:0.6b`, which no run of this pull request tested", body)
+        self.assertNotIn("The description now names", self.body(report, previous=previous.replace("d3:edge",
+                                                                                                  "qwen3:0.6b")))
+        # With no record before it, none.
+        body = self.body(report)
+        self.assertEqual(changes.comment_record(body)["models"], [])
+        self.assertIn("that run tested no Test models list", body)
+        self.assertIn("builds and tests nothing", changes.render_models_report(report))
 
     def test_the_cli_reads_the_downloaded_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -441,7 +479,15 @@ class Comment(unittest.TestCase):
             out = cli("--test-models-comment", str(root), "--run-id", "77", "--head-sha", HEAD)
             body = json.loads(out.stdout)["body"]
             self.assertTrue(body.startswith(changes.TEST_MODELS_MARKER + "\n"))
-            self.assertIn("models=qwen3:0.6b -->", body)
+            self.assertIn(" run=77 attempt=1 models=qwen3:0.6b -->", body)
+            # A verified swap's run, with the comment it replaces.
+            d.skip_for_swap()
+            changes.write_models_report(root / "changes" / "report.json",
+                                        changes.models_line_report(d, changes.load_catalog(CATALOG), None))
+            (root / "previous.md").write_text(body.replace("qwen3:0.6b", "d3:edge"), encoding="utf-8")
+            out = cli("--test-models-comment", str(root), "--run-id", "78", "--run-attempt", "2", "--head-sha", HEAD,
+                      "--previous-comment", str(root / "previous.md"))
+            self.assertIn(" run=78 attempt=2 models=d3:edge -->", json.loads(out.stdout)["body"])
             # A report this file did not write as it is: no comment.
             (root / "changes" / "report.json").write_text('{"version": 1, "source": "changes", "list": "x"}')
             res = cli("--test-models-comment", str(root), "--run-id", "77", "--head-sha", HEAD, check=False)
@@ -451,30 +497,44 @@ class Comment(unittest.TestCase):
 
 class FakeApi:
     """The GitHub reads models_line_guard makes: the pull request's head,
-    and its comments, one answer per call (the last repeats)."""
+    its runs of Build and Test on it (runs: one answer per look, the last
+    repeats) and its comments (comments: one answer per page read, the last
+    repeats)."""
 
-    def __init__(self, head: str, comments: list):
+    def __init__(self, head: str, comments: list, runs: list | None = None):
         self.head = head
         self.answers = comments
+        self.runs = runs if runs is not None else [[run_of(head)]]
         self.calls = 0
+        self.run_calls = 0
 
     def get(self, path, params=None):
         if path.startswith("pulls/"):
             return {"head": {"sha": self.head}}
+        if path.startswith("actions/workflows/"):
+            assert params["event"] == "pull_request" and params["head_sha"] == self.head, params
+            self.run_calls += 1
+            return {"workflow_runs": self.runs[min(self.run_calls, len(self.runs)) - 1]}
         self.calls += 1
         return self.answers[min(self.calls, len(self.answers)) - 1]
 
 
+def run_of(head: str, run: str = "9", attempt: int = 1, status: str = "completed", conclusion: str = "success",
+           created: str = "2026-12-18T09:00:00Z") -> dict:
+    return {"id": int(run), "event": "pull_request", "head_sha": head, "run_attempt": attempt, "status": status,
+            "conclusion": conclusion if status == "completed" else None, "created_at": created}
+
+
 def comment(head: str, models: str, run: str = "9", login: str = changes.TEST_MODELS_BOT,
-            updated: str = "2026-12-18T10:00:00Z") -> dict:
-    body = (f"{changes.TEST_MODELS_MARKER}\n<!-- flm-test-models-record head={head} run={run} models={models} -->\n"
-            "### Test models\n")
+            updated: str = "2026-12-18T10:00:00Z", attempt: str = "1") -> dict:
+    body = (f"{changes.TEST_MODELS_MARKER}\n<!-- flm-test-models-record head={head} run={run} attempt={attempt} "
+            f"models={models} -->\n### Test models\n")
     return {"user": {"login": login}, "body": body, "updated_at": updated}
 
 
 class Guard(unittest.TestCase):
-    """A merge queue entry tests its list only when its pull request's run
-    on its head tested the same one."""
+    """A merge queue entry tests its list only when its pull request's last
+    run on its head tested the same one."""
 
     REF = "refs/heads/gh-readonly-queue/main/pr-1551-" + "b" * 40
     LEAD = "the test list changed after the last PR run; re-run the PR"
@@ -501,15 +561,49 @@ class Guard(unittest.TestCase):
 
     def test_it_waits_for_the_record_of_the_run_on_its_head(self):
         # The comment of the run on the head comes once that run completes.
-        old = comment("c" * 40, "qwen3.5:2b", updated="2026-12-18T09:00:00Z")
+        old = comment("c" * 40, "qwen3.5:2b", run="8", updated="2026-12-18T09:00:00Z")
         api = FakeApi(HEAD, [[old], [old], [old, comment(HEAD, "d3:edge", updated="2026-12-18T11:00:00Z")]])
         self.assertEqual(self.guard(api, ["d3:edge"]), (None, [20, 20]))
         # Never: it fails after the wait.
         why, sleeps = self.guard(FakeApi(HEAD, [[old]]), ["qwen3.5:2b"])
-        self.assertIn("not a run on its head", why)
+        self.assertIn("records run 8 (attempt 1) on cccccccccc, not its last run on its head ffffffffff, run 9 "
+                      "(attempt 1)", why)
         self.assertEqual(sleeps, [20, 20])
         why, _ = self.guard(FakeApi(HEAD, [[]]), ["qwen3.5:2b"])
         self.assertIn("has no Test models comment", why)
+
+    def test_only_the_record_of_the_last_run_and_attempt_counts(self):
+        # The line edited, then Re-run all jobs: attempt 2 tested d3:edge;
+        # until its comment comes, the record is attempt 1's.
+        first = comment(HEAD, "qwen3.5:2b", updated="2026-12-18T09:00:00Z")
+        second = comment(HEAD, "d3:edge", attempt="2", updated="2026-12-18T11:00:00Z")
+        runs = [[run_of(HEAD, attempt=2)]]
+        self.assertEqual(self.guard(FakeApi(HEAD, [[first], [second]], runs), ["d3:edge"]), (None, [20]))
+        why, _ = self.guard(FakeApi(HEAD, [[first]], runs), ["qwen3.5:2b"])
+        self.assertIn("records run 9 (attempt 1) on ffffffffff, not its last run on its head ffffffffff, run 9 "
+                      "(attempt 2)", why)
+        # A newer run's: the older run's record is not its list.
+        runs = [[run_of(HEAD, "10", created="2026-12-18T10:00:00Z"), run_of(HEAD)]]
+        why, _ = self.guard(FakeApi(HEAD, [[first]], runs), ["qwen3.5:2b"])
+        self.assertIn("not its last run on its head ffffffffff, run 10 (attempt 1)", why)
+
+    def test_which_run_is_the_last(self):
+        record = [[comment(HEAD, "d3:edge")]]
+        # A newer run at its first attempt (a draft marked ready) is passed
+        # over, and so is one that ended otherwise than passing or failing.
+        for newer in (run_of(HEAD, "10", status="in_progress", created="2026-12-18T10:00:00Z"),
+                      run_of(HEAD, "10", conclusion="cancelled", created="2026-12-18T10:00:00Z")):
+            with self.subTest(newer=newer):
+                self.assertEqual(self.guard(FakeApi(HEAD, record, [[newer, run_of(HEAD)]]), ["d3:edge"]), (None, []))
+        # A run being re-run: its record is still to come.
+        rerun = [[run_of(HEAD, attempt=2, status="in_progress")], [run_of(HEAD, attempt=2)]]
+        api = FakeApi(HEAD, [[comment(HEAD, "d3:edge", attempt="2")]], rerun)
+        self.assertEqual(self.guard(api, ["d3:edge"]), (None, [20]))
+        why, _ = self.guard(FakeApi(HEAD, record, [[run_of(HEAD, attempt=2, status="in_progress")]]), ["d3:edge"])
+        self.assertIn("has no run on its head ffffffffff whose Test models record counts (run 9 on ffffffffff is "
+                      "being re-run (attempt 2))", why)
+        why, _ = self.guard(FakeApi(HEAD, record, [[run_of("c" * 40)]]), ["d3:edge"])
+        self.assertIn("no pull_request run of Build and Test on ffffffffff has passed or failed", why)
 
     def test_only_the_bots_comment_counts(self):
         forged = comment(HEAD, "d3:edge", login="someone", updated="2026-12-18T12:00:00Z")
@@ -908,9 +1002,147 @@ class Workflow(unittest.TestCase):
         self.assertIn("python3 -I .github/script/ci/changes.py --test-models-comment", text)
         self.assertIn("persist-credentials: false", text)
         self.assertNotIn("ref:", text)
-        for artifact, sub in (("test-models", "changes"), ("test-models-devkit", "devkit")):
-            self.assertIn(f"{sub}={artifact}", text)
         self.assertIn('[ "${entries}" != "report.json" ]', text)
+        # Write access on the job alone, each grant said what for.
+        self.assertIn("\npermissions: {}\n", text)
+        block = tmq.job(text, "comment")
+        for grant in ("actions: read  # ", "contents: read  # ", "pull-requests: write  # "):
+            self.assertIn(f"      {grant}", block)
+        # Each artifact, by the job that uploads it, which has no display
+        # name: the jobs API lists it by its id.
+        wf = tmq.read(WORKFLOW)
+        for sub, artifact, jid in (("changes", "test-models", "changes"),
+                                   ("devkit", "test-models-devkit", "devkit-stage")):
+            self.assertIn(f"{sub}={artifact}={jid}", text)
+            self.assertIn(f"          name: {artifact}\n", job(jid))
+            self.assertNotRegex(tmq.job(wf, jid), r"^    name:", jid)
+        self.assertIn("--run-attempt \"${RUN_ATTEMPT}\"", text)
+        self.assertIn("      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}\n", text)
+        self.assertNotIn("run_started_at", text)
+
+    def comment_step(self, name: str, gh: dict, env: dict) -> tuple[subprocess.CompletedProcess, Path]:
+        """A step of the comment workflow, run as the runner runs it, in
+        this checkout, with a fake gh: gh maps a path pattern (bash case) to
+        the JSON the API answers, which --jq filters with jq, or None for a
+        call that fails. Returns the result and RUNNER_TEMP."""
+        tmp = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        bindir, data = tmp / "bin", tmp / "data"
+        bindir.mkdir()
+        data.mkdir()
+        lines = ["#!/usr/bin/env bash", 'jqf=""; path=""', "while [ $# -gt 0 ]; do", '  case "$1" in',
+                 "    api|--paginate) shift ;;", '    --jq) jqf="$2"; shift 2 ;;',
+                 "    -X|-f|--input) shift 2 ;;", '    *) path="$1"; shift ;;', "  esac", "done", 'case "$path" in']
+        for i, (pattern, answer) in enumerate(gh.items()):
+            if answer is None:
+                lines.append(f"  {pattern}) exit 1 ;;")
+                continue
+            target = data / str(i)
+            target.write_bytes(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+            lines.append(f'  {pattern}) file="{target}" ;;')
+        lines += ["  *) echo \"unexpected gh api $path\" >&2; exit 2 ;;", "esac",
+                  'if [ -n "$jqf" ]; then jq -rc "$jqf" < "$file"; else cat "$file"; fi', ""]
+        (bindir / "gh").write_text("\n".join(lines), encoding="utf-8")
+        (bindir / "gh").chmod(0o755)
+        # No pause between tries.
+        (bindir / "sleep").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (bindir / "sleep").chmod(0o755)
+        block = tmq.step(tmq.job(tmq.read(COMMENT), "comment"), name)
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        (tmp / "output").write_text("")
+        full = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
+                "GITHUB_OUTPUT": str(tmp / "output"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                "GITHUB_REPOSITORY": "ROCm/FastFlowLM", "RUN_ID": "77", "RUN_ATTEMPT": "2", "HEAD_SHA": HEAD,
+                "MARKER": changes.TEST_MODELS_MARKER, **env}
+        return subprocess.run([tmq.BASH, "-c", script], env=full, capture_output=True, text=True, cwd=REPO), tmp
+
+    @unittest.skipUnless(tmq.BASH and __import__("shutil").which("jq") and __import__("shutil").which("unzip"),
+                         "needs bash, jq and unzip")
+    def test_the_reports_of_the_latest_runs_of_their_jobs(self):
+        report = json.dumps(changes.models_line_report(with_line(decision(), "Test models: qwen3:0.6b"),
+                                                       changes.load_catalog(CATALOG), None)).encode()
+        zipped = io.BytesIO()
+        with __import__("zipfile").ZipFile(zipped, "w") as z:
+            z.writestr("report.json", report)
+
+        def art(name, created):
+            return {"artifacts": [{"id": 5, "name": name, "expired": False, "created_at": created,
+                                   "size_in_bytes": len(zipped.getvalue())}]}
+
+        def jobs(started):
+            return {"jobs": [{"name": "devkit-stage", "started_at": "2026-12-18T09:05:00Z"},
+                             {"name": "changes", "started_at": started}]}
+
+        for case, created, started, kept in (
+                # The run's own changes job made it.
+                ("first attempt", "2026-12-18T09:01:00Z", "2026-12-18T09:00:00Z", True),
+                # Re-run failed jobs: attempt 2 reuses the changes job of
+                # attempt 1 that passed, and its artifact counts.
+                ("re-run failed jobs", "2026-12-18T09:01:00Z", "2026-12-18T09:00:00Z", True),
+                # Re-run all jobs: the changes job ran again and uploaded
+                # nothing (no line now): attempt 1's report is not this run's.
+                ("re-run all jobs", "2026-12-18T09:01:00Z", "2026-12-18T11:00:00Z", False)):
+            with self.subTest(case=case):
+                res, tmp = self.comment_step("Fetch the reports", {
+                    '*"/artifacts?name=test-models&"*': art("test-models", created),
+                    '*"/artifacts?name=test-models-devkit&"*': {"artifacts": []},
+                    '*"/jobs?filter=latest&per_page=30"': jobs(started),
+                    '*"/actions/artifacts/5/zip"': zipped.getvalue()}, {})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                got = tmp / "reports" / "changes" / "report.json"
+                self.assertEqual(got.is_file(), kept, res.stdout)
+                if kept:
+                    self.assertEqual(got.read_bytes(), report)
+                else:
+                    self.assertIn("predates the latest run of changes (2026-12-18T11:00:00Z): an earlier attempt's",
+                                  res.stdout)
+                self.assertIn("The run uploaded no test-models-devkit.", res.stdout)
+        # The API failing three times fails the step: whether the run read a
+        # line cannot be told.
+        res, _ = self.comment_step("Fetch the reports", {'*"/artifacts?name=test-models&"*': None}, {})
+        self.assertNotEqual(res.returncode, 0)
+
+    @unittest.skipUnless(tmq.BASH and __import__("shutil").which("jq"), "needs bash and jq")
+    def test_the_comment_of_a_run(self):
+        mine = {"id": 31, "user": {"login": changes.TEST_MODELS_BOT},
+                "body": changes.models_line_comment(None, None, "70", HEAD, "ROCm/FastFlowLM")}
+        listing = '*"/issues/12/comments?per_page=100"'
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as reports:
+            env = {"PR": "12", "REPORTS": reports}
+            # No report: comments listed once nothing failed; none, none made.
+            res, tmp = self.comment_step("Post or update the comment", {listing: []}, env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("has no Test models comment: not commenting", (tmp / "summary").read_text())
+            # An earlier one: updated to record that this run tested no list.
+            res, tmp = self.comment_step("Post or update the comment", {
+                listing: [{"id": 30, "user": {"login": "someone"}, "body": changes.TEST_MODELS_MARKER}, mine],
+                '*"/issues/comments/31"': {}}, env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            body = json.loads((tmp / "body.json").read_text())["body"]
+            self.assertEqual(changes.comment_record(body), {"head": HEAD, "run": "77", "attempt": "2", "models": []})
+            self.assertIn("Updated comment 31 on #12.", (tmp / "summary").read_text())
+            # The comments cannot be listed: a run with no report warns and
+            # passes (the record stays an earlier run's, which the merge
+            # queue's check does not take for this one); one with fails.
+            res, _ = self.comment_step("Post or update the comment", {listing: None}, env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("::warning::cannot list the comments of #12", res.stdout)
+            (Path(reports) / "changes").mkdir()
+            changes.write_models_report(Path(reports) / "changes" / "report.json", changes.models_line_report(
+                with_line(decision(), "Test models: qwen3:0.6b"), changes.load_catalog(CATALOG), None))
+            res, _ = self.comment_step("Post or update the comment", {listing: None}, env)
+            self.assertEqual(res.returncode, 1)
+            # A verified swap's run carries the record of the comment it replaces.
+            d = with_line(decision(), "Test models: qwen3:0.6b")
+            d.skip_for_swap()
+            changes.write_models_report(Path(reports) / "changes" / "report.json",
+                                        changes.models_line_report(d, changes.load_catalog(CATALOG), None))
+            before = {**mine, "body": mine["body"].replace("models= -->", "models=d3:edge -->")}
+            res, tmp = self.comment_step("Post or update the comment", {listing: [before],
+                                                                       '*"/issues/comments/31"': {}}, env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(changes.comment_record(json.loads((tmp / "body.json").read_text())["body"])["models"],
+                             ["d3:edge"])
 
     def test_the_panels_are_npu_tests(self):
         self.assertEqual({k: list(v) for k, v in changes.PANEL_MODELS.items()}, PANELS)
