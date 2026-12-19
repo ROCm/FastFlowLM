@@ -16,6 +16,8 @@ S^T = K Q^T on the native bf16 8x8x4 mmul (Q transposed once per query chunk, in
 until a max is subtracted: each 32-key step stores bf16(s - its row max) and the fp32 max; the softmax adds
 (step max - block max) in fp32. P.V is unchanged. The Q.K runs 4 queries x 32 keys at a time (four 8x4 fp32
 accumulators): with eight live accumulators Peano spills them to the stack, which made the prefill ~1.4x slower.
+The 8x8x4 shape stays native under the unit's `-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`: that define only swaps the
+4x8x8 and 8x8x8 bf16 shapes for bfp16 (`aie_api/detail/aie2p/mmul_bf16_bf16.hpp`).
 
 `make bitstream` runs `../prefill_switches/build.sh build/xclbins Sweep_Next_Edit/prefill_attention_d64` and makes the same files:
 `mm_bfp16.xclbin`, `attn.xclbin`, `sne_prefill.switches` and `rtp_addresses.txt` (GEMM RTPs, all at 58112).

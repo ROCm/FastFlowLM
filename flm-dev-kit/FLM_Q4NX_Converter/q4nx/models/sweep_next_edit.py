@@ -27,8 +27,7 @@ class SweepNextEdit(__Q4NX_Converter, model_arch=ModelArch.SWEEP_NEXT_EDIT):
     FFN_MULTIPLE = 512
     HIDDEN_MULTIPLE = 512
     Q8_GROUP = 32
-    HIDDEN_INPUT = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "ffn_up.weight", "ffn_gate.weight",
-                    "output.weight")
+    HIDDEN_INPUT = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "ffn_up.weight", "ffn_gate.weight")
 
     def __init__(self, gguf_reader: GGUFReader):
         print("[INFO] Using SweepNextEdit converter")
@@ -95,6 +94,7 @@ class SweepNextEdit(__Q4NX_Converter, model_arch=ModelArch.SWEEP_NEXT_EDIT):
                 parts = [self._scaled_norm(p) for p in parts]
             elif name == "output.weight":
                 parts = [self._pad_rows(p, self.row_block_size) for p in parts]
+                parts = self._pad_columns(parts, self.hidden_padded)
             if name.endswith(self.HIDDEN_INPUT):
                 parts = self._pad_columns(parts, self.hidden_padded)
             self.q4nx_tensors[self.forward_name_map[name]] = self._pack(*parts, tensor_type=target)
