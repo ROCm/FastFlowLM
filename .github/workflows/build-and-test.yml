@@ -3311,12 +3311,19 @@ jobs:
       - devkit-stage
     # DISABLED (2026-12-16): no dev-kit bench runs from Build and Test, on
     # pull requests or nightly (devkit-bench-nightly), while when and how to
-    # bench is redesigned. Remove the `&& false` at the end of the condition
-    # (and of devkit-bench-nightly's) to turn them back on, and bound how
-    # many benches run at once again (devkit-bench.yml has no max-parallel:
-    # every model would take a sweep runner as soon as one is free).
-    # devkit-bench.yml can still be dispatched on its own. summary counts the
-    # skipped benches as passed.
+    # bench is redesigned. Put the `&& false` back at the end of the condition
+    # to turn this one off again (devkit-bench-nightly's is still there), and
+    # bound how many benches run at once again (devkit-bench.yml has no
+    # max-parallel: every model would take a sweep runner as soon as one is
+    # free). devkit-bench.yml can still be dispatched on its own. summary
+    # counts the skipped benches as passed.
+    #
+    # TEMPORARY (2026-12-19, this pull request only, revert before merge):
+    # the pull-request bench is on again, to test the kernels ported to
+    # upstream mlir-aie on real hardware. Two edits, both marked TEMPORARY:
+    # the `&& false` is gone from the condition below, and pr-models is
+    # pinned (see there). select_models.py caps a pull request at PR_CAP = 4
+    # models, so at most four sweep runners are taken.
     if: >-
       ${{ github.event_name != 'schedule' && !cancelled() && !inputs.release
       && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
@@ -3326,8 +3333,7 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
-              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true')))
-      && false }}
+              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true'))) }}
     permissions:
       contents: read
       actions: read
@@ -3345,7 +3351,15 @@ jobs:
       # The models to bench (changes devkit-bench is true only when it
       # picked some). families, xclbin-models and bench-models select only
       # for a caller from before it (select_models.py).
-      pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
+      # TEMPORARY (2026-12-19, revert with the condition above): pinned to
+      # the models that load a kernel this branch changed. Against main the
+      # whole kernel tree reads as changed, so changes.py names 34 models
+      # smallest first and the PR_CAP = 4 cut would take four tiny ones that
+      # touch none of the ported kernels. d1:3b is the fourth user (the
+      # LiquidAI d1q switches) but the benches cannot measure a decision
+      # model, so it is left out. The line to put back is:
+      #   pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
+      pr-models: '["qwen3.5:4b","gemma4-it:12b","gemma4-it:26b-a4b"]'
       xclbins: >-
         ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.touched-models != ''
         && needs.devkit-xclbins.outputs.touched-models != '[]' && 'devkit-xclbins' || '' }}
