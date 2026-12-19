@@ -6,6 +6,7 @@
 #include "muse_glimmer_model_def.hpp"
 #include "muse_glimmer_npu_sequence.hpp"
 #include "muse_glimmer_prefill.hpp"
+#include "muse_glimmer_vision.hpp"
 #include "utils/kv_rows_state.hpp"
 
 /// @brief a layer's KV cache as kv_rows_state.hpp sees it: a host-only buffer
@@ -67,6 +68,13 @@ struct muse_glimmer_npu::Impl{
     std::unique_ptr<Embedding> embedding;
     std::vector<bf16> hidden;                     // the prefill's rows, then the last one's state
 
+    // ---- vision (muse_glimmer_vision.hpp) ----
+    std::unique_ptr<muse_vision::tower> vision;   // null: no vision_weight.q4nx (or MUSE_VISION=0)
+    bool vision_npu_tried = false;                // the NPU accel is set up on the first image
+    // the current prompt's tower rows (bf16 [n][D]) and how many of each its earlier chunks used
+    std::vector<uint16_t> image_rows, video_rows;
+    size_t image_next = 0, video_next = 0;
+
     int current_context_length;
     int checkpoint_context_length;
     bool is_checkpoint_valid;
@@ -104,6 +112,10 @@ struct muse_glimmer_npu::Impl{
     /// @brief n tokens at the context length through every layer (the normed
     ///        embeddings in `hidden`); `hidden` keeps the last row's output
     void _run_tokens(const int* ids, int n);
+    /// @brief the tower rows of a payload into image_rows / video_rows (checked against the prompt's placeholders)
+    void _encode_vision(const muse_glimmer_payload_t& payload, const std::vector<int>& ids);
+    /// @brief set up the tower's NPU half (once; the host path when that fails or is turned off)
+    void _vision_accel();
     /// @brief hidden's last row -> final norm -> lm_head -> soft cap -> logits, in two
     ///        halves: starts the final norm + lm_head on h (on the NPU it runs while the host
     ///        prepares the next token; on the host it is done on return)

@@ -758,12 +758,23 @@ their own hardware context; the embedding and the logit soft cap run on the host
 SwiGLU and down projections run on it, reading the decode Q4_K weights in place, and the overlay keeps the
 attention; `MUSE_NO_ACC16=1` turns it off.
 
+Images and video go through the engine's own vision tower (50 ViT layers, 1,536 wide, head dim 96), set up
+on the first image. Its linears (patch embedding, q|k|v, o, fc1 + GELU, fc2, the 6,144 -> 4,096 -> 4,096
+adapter with GELU and the 6,656-wide output) run on `vision_mm_acc16.xclbin` (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` VISION build: bf16 weights packed into bfp16 once, its own hardware
+context). The attention, 32 x 32-patch windows on most layers and the whole image on every fourth and
+the last, runs on `vision_attn.xclbin` (`VisionAttention/hostAttention_whoel_array` built for head
+dim 96, one batch per window). The host runs the layer norms, residuals, position embeddings and the
+2D RoPE. Without the two files (or with `MUSE_VISION_NPU=0`) the tower runs on the host.
+
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION` | Peano |
+| `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
 
 ### Qwen4
 

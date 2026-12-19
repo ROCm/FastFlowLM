@@ -6,8 +6,11 @@
 /// \note See muse_glimmer_npu_detail.hpp for what one token runs.
 #include <omp.h>
 #include <chrono>
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include "muse_glimmer_npu_detail.hpp"
+#include "muse_glimmer_vision_npu.hpp"
 #include "npu_utils/runtime_wait.hpp"
 
 namespace {
@@ -144,6 +147,17 @@ void muse_glimmer_npu::Impl::load_weights(Q4NX& q4nx) {
         lm_x.sync_to_device();
     }
 
+    // the vision tower: vision_weight.q4nx beside model.q4nx (MUSE_VISION=0 leaves it out); its NPU half is set up
+    // on the first image
+    vision.reset();
+    vision_npu_tried = false;
+    const char* vis = std::getenv("MUSE_VISION");
+    const std::string vq = utils::path_join(config.model_path, "vision_weight.q4nx");
+    if ((!vis || std::strcmp(vis, "0") != 0) && std::filesystem::exists(vq)) {
+        vision = std::make_unique<muse_vision::tower>();
+        vision->load(vq);
+    }
+
     // the prefill's buffers and threads now, not in the first prompt's time to first token
     pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
     if (time_host) std::cout << "[muse time] load " << us_between(t0, host_clock::now()) / 1000 << " ms" << std::endl;
@@ -216,10 +230,16 @@ std::vector<muse_glimmer_layer_buffers> muse_glimmer_npu::Impl::_layer_buffers()
 void muse_glimmer_npu::Impl::_run_tokens(const int* ids, int n) {
     const int D = desc.D;
     hidden.resize((size_t)n * D);
-    // h0 = rms_norm(embedding), no weight
+    // h0 = rms_norm(embedding), no weight; a placeholder takes the prompt's next tower row instead of its embedding
+    const size_t n_image = image_rows.size() / D, n_video = video_rows.size() / D;
     for (int i = 0; i < n; i++) {
-        muse_cpu::rms_norm_row(hidden.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[i] * D, nullptr, D,
-                               desc.rms_norm_eps);
+        const bf16* src = embedding->w.data() + (size_t)ids[i] * D;
+        if (ids[i] == muse_vision::IMAGE_TOKEN_ID && image_next < n_image) {
+            src = reinterpret_cast<const bf16*>(image_rows.data() + image_next++ * D);
+        } else if (ids[i] == muse_vision::VIDEO_TOKEN_ID && video_next < n_video) {
+            src = reinterpret_cast<const bf16*>(video_rows.data() + video_next++ * D);
+        }
+        muse_cpu::rms_norm_row(hidden.data() + (size_t)i * D, src, nullptr, D, desc.rms_norm_eps);
     }
     std::vector<muse_glimmer_layer_buffers> layers = _layer_buffers();
     pctx->forward(hidden.data(), n, current_context_length, layers, MAX_L);
@@ -301,7 +321,6 @@ void muse_glimmer_npu::Impl::_run_layers_npu(int id) {
 /// Chunks of PREFILL_CHUNK tokens through all layers at once, writing the decode
 /// KV cache; a later chunk attends to the earlier ones through it, like a new turn.
 buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
-    (void)payload;
     if (ids.empty()) {
         throw std::runtime_error("muse_glimmer_npu: empty prefill");
     }
@@ -309,6 +328,11 @@ buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payloa
         throw std::runtime_error("muse_glimmer_npu: prompt of " + std::to_string(ids.size()) + " tokens does not fit the KV cache ("
                                  + std::to_string(current_context_length) + " of " + std::to_string(MAX_L) + " used)");
     }
+    // the tower rows of the payload's images / videos, used by _run_tokens across the chunks
+    image_rows.clear();
+    video_rows.clear();
+    image_next = video_next = 0;
+    if (payload) _encode_vision(*static_cast<const muse_glimmer_payload_t*>(payload), ids);
     const int total = (int)ids.size();
     int last_rows = 0;
     for (int c0 = 0, n = 0; c0 < total; c0 += n) {
@@ -316,6 +340,9 @@ buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payloa
         _run_tokens(ids.data() + c0, n);
         last_rows = n;
     }
+    image_rows = {};
+    video_rows = {};
+    image_next = video_next = 0;
     _lm_head_start(hidden.data() + (size_t)(last_rows - 1) * desc.D);
     set_context_length(current_context_length);
     _lm_head_finish();
@@ -438,6 +465,136 @@ void muse_glimmer_npu::Impl::update_max_length(uint32_t new_max) {
     set_context_length(current_context_length);   // (NPU) new sequences, runs bound to the new caches
 }
 
+namespace {
+muse_vision::grid image_grid_of(const muse_glimmer_image_t& im) {
+    if (!im.rgb || im.height <= 0 || im.width <= 0) throw std::runtime_error("muse_glimmer_npu: empty image");
+    if (im.grid_h > 0 && im.grid_w > 0) {
+        if (im.grid_h * im.grid_w > muse_vision::MAX_IMAGE_TOKENS) {
+            throw std::runtime_error("muse_glimmer_npu: an image grid of " + std::to_string(im.grid_h) + " x " +
+                                     std::to_string(im.grid_w) + " cells is over the model's " +
+                                     std::to_string(muse_vision::MAX_IMAGE_TOKENS));
+        }
+        muse_vision::grid g;
+        g.gh = im.grid_h;
+        g.gw = im.grid_w;
+        return g;
+    }
+    return muse_vision::image_grid(im.height, im.width, im.max_tokens > 0 ? im.max_tokens : muse_vision::DEFAULT_IMAGE_TOKENS);
+}
+
+muse_vision::grid video_grid_of(const muse_glimmer_video_t& v) {
+    if (!v.frames || v.num_frames <= 0 || v.height <= 0 || v.width <= 0) throw std::runtime_error("muse_glimmer_npu: empty video");
+    for (int f = 0; f < v.num_frames; f++)
+        if (!v.frames[f]) throw std::runtime_error("muse_glimmer_npu: a video frame is missing");
+    if (v.grid_h > 0 && v.grid_w > 0) {
+        if (v.grid_h * v.grid_w > muse_vision::VIDEO_PAIR_TOKENS) {
+            throw std::runtime_error("muse_glimmer_npu: a video grid of " + std::to_string(v.grid_h) + " x " +
+                                     std::to_string(v.grid_w) + " cells is over the model's " +
+                                     std::to_string(muse_vision::VIDEO_PAIR_TOKENS) + " per frame pair");
+        }
+        muse_vision::grid g;
+        g.gh = v.grid_h;
+        g.gw = v.grid_w;
+        g.video = true;
+        return g;
+    }
+    return muse_vision::video_grid(v.height, v.width);
+}
+}  // namespace
+
+void muse_glimmer_npu::Impl::_vision_accel() {
+    if (vision_npu_tried) return;
+    vision_npu_tried = true;
+    const char* off = std::getenv("MUSE_VISION_NPU");
+    const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+    const std::string mm = utils::path_join(dir, "vision_mm_acc16.xclbin");
+    const std::string at = utils::path_join(dir, "vision_attn.xclbin");
+    if (host_only) {
+        header_print("FLM", "Muse-Glimmer vision tower on the host");
+    } else if (off && std::strcmp(off, "0") == 0) {
+        header_print("FLM", "Muse-Glimmer vision tower on the host (MUSE_VISION_NPU=0)");
+    } else if (!std::filesystem::exists(mm) || !std::filesystem::exists(at)) {
+        header_print("WARNING", "Muse-Glimmer vision tower on the host: vision_mm_acc16.xclbin / vision_attn.xclbin not found");
+    } else {
+        try {
+            muse_vision::npu_options opt;
+            opt.host_gelu = std::getenv("MUSE_VISION_GELU_HOST") != nullptr;
+            opt.profile = std::getenv("MUSE_VISION_PROF") != nullptr;
+            vision->set_accel(muse_vision::make_npu_accel(npu, mm, at, opt));
+        } catch (const std::exception& e) {
+            header_print("WARNING", std::string("Muse-Glimmer vision tower on the host: ") + e.what());
+            vision->set_accel(nullptr);
+        }
+    }
+}
+
+void muse_glimmer_npu::Impl::_encode_vision(const muse_glimmer_payload_t& p, const std::vector<int>& ids) {
+    const int num_images = std::max(p.num_images, 0), num_videos = std::max(p.num_videos, 0);
+    if ((num_images && !p.images) || (num_videos && !p.videos)) throw std::runtime_error("muse_glimmer_npu: bad payload");
+    if (num_images + num_videos == 0) return;
+    if (!vision) throw std::runtime_error("muse_glimmer_npu: this model folder has no vision tower (vision_weight.q4nx)");
+    const int D = desc.D;
+    if (D != muse_vision::OUT_DIM) throw std::runtime_error("muse_glimmer_npu: the vision tower's rows are not the model's width");
+
+    // the grids, and the placeholders they need, before any work
+    std::vector<muse_vision::grid> ig(num_images), vg(num_videos);
+    size_t image_tokens = 0, video_tokens = 0;
+    for (int i = 0; i < num_images; i++) {
+        ig[i] = image_grid_of(p.images[i]);
+        image_tokens += ig[i].tokens();
+    }
+    for (int i = 0; i < num_videos; i++) {
+        vg[i] = video_grid_of(p.videos[i]);
+        video_tokens += (size_t)vg[i].tokens() * ((p.videos[i].num_frames + 1) / 2);
+    }
+    const size_t image_marks = std::count(ids.begin(), ids.end(), muse_vision::IMAGE_TOKEN_ID);
+    const size_t video_marks = std::count(ids.begin(), ids.end(), muse_vision::VIDEO_TOKEN_ID);
+    if (image_marks != image_tokens || video_marks != video_tokens) {
+        throw std::runtime_error("muse_glimmer_npu: the prompt has " + std::to_string(image_marks) + " image and " +
+                                 std::to_string(video_marks) + " video placeholders, the payload needs " +
+                                 std::to_string(image_tokens) + " and " + std::to_string(video_tokens));
+    }
+
+    _vision_accel();
+    const host_clock::time_point t0 = host_clock::now();
+    image_rows.resize(image_tokens * D);
+    video_rows.resize(video_tokens * D);
+    std::vector<uint8_t> f0, f1;
+    std::vector<float> pixels;
+    size_t at = 0;
+    for (int i = 0; i < num_images; i++) {
+        const muse_glimmer_image_t& im = p.images[i];
+        const muse_vision::grid& g = ig[i];
+        f0.resize((size_t)g.height_px() * g.width_px() * 3);
+        muse_vision::resize_lanczos(im.rgb, im.height, im.width, f0.data(), g.height_px(), g.width_px());
+        pixels.resize((size_t)g.patches() * muse_vision::PATCH_K);
+        muse_vision::patchify(f0.data(), nullptr, g, pixels.data());
+        vision->encode(pixels.data(), g, image_rows.data() + at * D);
+        at += g.tokens();
+    }
+    at = 0;
+    for (int i = 0; i < num_videos; i++) {
+        const muse_glimmer_video_t& v = p.videos[i];
+        const muse_vision::grid& g = vg[i];
+        f0.resize((size_t)g.height_px() * g.width_px() * 3);
+        f1.resize(f0.size());
+        pixels.resize((size_t)g.patches() * muse_vision::PATCH_K);
+        for (int f = 0; f < v.num_frames; f += 2) {
+            muse_vision::resize_lanczos(v.frames[f], v.height, v.width, f0.data(), g.height_px(), g.width_px());
+            muse_vision::resize_lanczos(v.frames[std::min(f + 1, v.num_frames - 1)], v.height, v.width, f1.data(),
+                                        g.height_px(), g.width_px());
+            muse_vision::patchify(f0.data(), f1.data(), g, pixels.data());
+            vision->encode(pixels.data(), g, video_rows.data() + at * D);
+            at += g.tokens();
+        }
+    }
+    if (time_host) {
+        std::cout << "[muse time] vision " << image_tokens << " image + " << video_tokens << " video tokens "
+                  << us_between(t0, host_clock::now()) / 1000 << " ms (" << (vision->has_accel() ? "npu" : "host") << ")"
+                  << std::endl;
+    }
+}
+
 muse_glimmer_npu::Impl::~Impl() = default;
 
 // ===============================================
@@ -453,6 +610,39 @@ buffer<bf16> muse_glimmer_npu::forward(int ids) {
 
 buffer<bf16> muse_glimmer_npu::prefill(std::vector<int>& ids, void* payload) {
     return this->_impl->prefill(ids, payload);
+}
+
+bool muse_glimmer_npu::has_vision_tower() const { return this->_impl->vision != nullptr; }
+
+void muse_glimmer_npu::image_grid_for(int height, int width, int max_tokens, int& grid_h, int& grid_w) {
+    muse_glimmer_image_t im;
+    static const uint8_t dummy = 0;
+    im.rgb = &dummy;
+    im.height = height;
+    im.width = width;
+    im.max_tokens = max_tokens;
+    const muse_vision::grid g = image_grid_of(im);
+    grid_h = g.gh;
+    grid_w = g.gw;
+}
+
+int muse_glimmer_npu::image_tokens_for(int height, int width, int max_tokens) {
+    int gh = 0, gw = 0;
+    image_grid_for(height, width, max_tokens, gh, gw);
+    return gh * gw;
+}
+
+void muse_glimmer_npu::video_grid_for(int height, int width, int& grid_h, int& grid_w) {
+    if (height <= 0 || width <= 0) throw std::runtime_error("muse_glimmer_npu: empty video");
+    const muse_vision::grid g = muse_vision::video_grid(height, width);
+    grid_h = g.gh;
+    grid_w = g.gw;
+}
+
+int muse_glimmer_npu::video_tokens_for(int height, int width, int num_frames) {
+    int gh = 0, gw = 0;
+    video_grid_for(height, width, gh, gw);
+    return gh * gw * ((std::max(num_frames, 0) + 1) / 2);
 }
 
 void muse_glimmer_npu::set_context_length(int L) {

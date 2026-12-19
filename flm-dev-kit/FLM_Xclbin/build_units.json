@@ -1245,7 +1245,8 @@
         "QWEN3_6_35B-VISION-ATTENTION",
         "GEMMA3_4B-VISION-ATTENTION",
         "GEMMA4_E2B-VISION-ATTENTION",
-        "GEMMA4_E4B-VISION-ATTENTION"
+        "GEMMA4_E4B-VISION-ATTENTION",
+        "MUSE_GLIMMER-VISION-ATTENTION"
       ],
       "artifacts": [
         "xclbins-VisionAttention_hostAttention_whoel_array_QWEN_2_5-VISION-ATTENTION",
@@ -1258,7 +1259,8 @@
         "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION",
         "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION",
         "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E2B-VISION-ATTENTION",
-        "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION"
+        "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION",
+        "xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION"
       ]
     },
     "VisionAttention/hostWindowAttention_while_array": {
