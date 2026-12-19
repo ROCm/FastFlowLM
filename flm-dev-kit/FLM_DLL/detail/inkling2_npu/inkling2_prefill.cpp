@@ -4,6 +4,8 @@
 /// \file inkling2_prefill.cpp
 /// \brief inkling2_prefill: the prompt matmuls on the NPU
 #include "inkling2_prefill.hpp"
+#include "inkling2_iq2_tables.hpp"
+#include <cstring>
 
 #include <immintrin.h>
 
@@ -212,6 +214,305 @@ npu_app& inkling2_prefill::att_app(int Lb, int Le, int window, int kv) {
     return it->second;
 }
 
+
+// ---- 2-bit experts for the decode overlay. Same stream order as group_copy, two
+// tiles per 4736-byte unit, each tile transcoded into the layout of FLM_Xclbin/Inkling2/decode_layer/kernel/tiles2.cpp:
+//   IQ2_XXS (2240 B): bf16 d/8 [32] | u32 sc[32] (8 4-bit sub-block scales per row) | grid indices [32 rows][32] |
+//     u64 masks [32 rows][4] (mask k bit 32 h + 8 s + n = the sign of value 4 n + k of sub-block 4 h + s)
+//   Q2_0 (2304 B): bf16 d[32 rows][4] | qs[32 rows][4][16]
+namespace {
+constexpr size_t DEC_UNIT = 4736, TB_IQ2 = 2240, TB_Q20 = 2304;
+int fmt_code(qfmt f) { return f == qfmt::iq2xxs ? 1 : f == qfmt::q20 ? 2 : 0; }
+u16 f16_to_bf16(u16 h, int e2) {   // fp16 times 2^-e2 as bf16, round to nearest even
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    int e = (h >> 10) & 0x1f;
+    uint32_t m = h & 0x3ffu;
+    if (e == 0 && m == 0) return (u16)(s >> 16);
+    if (e == 0) { e = 1; while (!(m & 0x400u)) { m <<= 1; e--; } m &= 0x3ffu; }   // subnormal fp16
+    const uint32_t f = s | ((uint32_t)(e + 112 - e2) << 23) | (m << 13);
+    return (u16)((f + 0x7fffu + ((f >> 16) & 1u)) >> 16);
+}
+void tile_iq2_dec(u8* dst, const u8* raw) {
+    u16* d = reinterpret_cast<u16*>(dst);
+    uint32_t* sc = reinterpret_cast<uint32_t*>(dst + 64);
+    u8* idx = dst + 192;
+    uint64_t* mk = reinterpret_cast<uint64_t*>(dst + 1216);
+    for (int r = 0; r < QROWS; r++) {
+        const u8* b = raw + r * 66;
+        d[r] = f16_to_bf16((u16)(b[0] | (b[1] << 8)), 3);
+        uint32_t s32 = 0, a1[8];
+        for (int ib = 0; ib < 8; ib++) {
+            std::memcpy(idx + 32 * r + 4 * ib, b + 2 + 8 * ib, 4);
+            std::memcpy(&a1[ib], b + 6 + 8 * ib, 4);
+            s32 |= (a1[ib] >> 28) << (4 * ib);
+        }
+        sc[r] = s32;
+        auto sign = [&](int sb, int v) {   // value v of sub-block sb negative?
+            const u8* m = reinterpret_cast<const u8*>(inkling2_iq2::iq2_smask[(a1[sb] >> (7 * (v / 8))) & 127]);
+            return m[v % 8] != 0;
+        };
+        for (int k = 0; k < 4; k++) {
+            uint64_t m = 0;
+            for (int h = 0; h < 2; h++)
+                for (int s = 0; s < 4; s++)
+                    for (int n = 0; n < 8; n++)
+                        if (sign(4 * h + s, 4 * n + k)) m |= 1ull << (32 * h + 8 * s + n);
+            mk[4 * r + k] = m;
+        }
+    }
+}
+void tile_q20_dec(u8* dst, const u8* raw) {
+    u16* d = reinterpret_cast<u16*>(dst);
+    for (int i = 0; i < QROWS * 4; i++) {
+        d[i] = f16_to_bf16((u16)(raw[18 * i] | (raw[18 * i + 1] << 8)), 0);
+        std::memcpy(dst + 256 + 16 * i, raw + 18 * i + 2, 16);
+    }
+}
+/// \brief w (IQ2_XXS / Q2_0 tiles) in group_copy's stream order, two tiles per unit; returns the bytes written
+size_t pack2_copy(u8* dst, const qmat& w, int glu = 0) {
+    const int nc = w.col_blocks(), rb = w.row_blocks();
+    const int groups = (rb + NPU_GROUP - 1) / NPU_GROUP;
+    const size_t tb = w.fmt == qfmt::iq2xxs ? TB_IQ2 : TB_Q20;
+    auto logical = [glu](int rb) {
+        if (!glu) return rb;
+        const int e = rb / (2 * glu), j = rb % (2 * glu);
+        return e * 2 * glu + (j % 2 ? glu : 0) + j / 2;
+    };
+    const size_t tiles = (size_t)groups * nc * NPU_GROUP, bytes = (tiles + 1) / 2 * DEC_UNIT;
+    std::memset(dst, 0, bytes);
+    #pragma omp parallel for schedule(static)
+    for (int p = 0; p < groups; p++)
+        for (int cb = 0; cb < nc; cb++)
+            for (int i = 0; i < NPU_GROUP; i++) {
+                const size_t t = ((size_t)p * nc + cb) * NPU_GROUP + i;
+                u8* d = dst + t / 2 * DEC_UNIT + t % 2 * tb;
+                const int r = NPU_GROUP * p + i;
+                if (r >= rb) continue;
+                if (w.fmt == qfmt::iq2xxs) tile_iq2_dec(d, w.block(logical(r), cb));
+                else tile_q20_dec(d, w.block(logical(r), cb));
+            }
+    return bytes;
+}
+size_t pack2_bytes(const qmat& w) {
+    const size_t tiles = (size_t)(w.row_blocks() + NPU_GROUP - 1) / NPU_GROUP * w.col_blocks() * NPU_GROUP;
+    return (tiles + 1) / 2 * DEC_UNIT;
+}
+
+// ---- the prompt's experts on the NPU from the 2-bit device copy. The prefill kernel reads Q4_K only,
+// so each group's experts are transcoded tile by tile (same stream order, Q4K_BYTES per tile) into a staging buffer
+// just before their dispatch. Q2_0 maps exactly (up to the 8-bit scales); IQ2_XXS's {±8, ±25, ±43} grid lands on
+// 16 affine levels within ~3% of the largest value of its 32.
+inline float bf16f(u16 b) { const uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
+inline u16 f32bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+
+/// \brief a decode-layout 2-bit tile (fmt 1 IQ2_XXS, 2 Q2_0) as floats v[row][256]
+void tile2_floats(float* v, const u8* t, int fmt) {
+    if (fmt == 2) {
+        const u16* d = reinterpret_cast<const u16*>(t);
+        for (int r = 0; r < QROWS; r++)
+            for (int b = 0; b < 4; b++) {
+                const float dd = bf16f(d[4 * r + b]);
+                const u8* q = t + 256 + 16 * (4 * r + b);
+                for (int j = 0; j < 16; j++)
+                    for (int k = 0; k < 4; k++) v[r * 256 + 64 * b + 4 * j + k] = dd * (float)(((q[j] >> (2 * k)) & 3) - 1);
+            }
+        return;
+    }
+    const u16* d = reinterpret_cast<const u16*>(t);
+    const uint32_t* sc = reinterpret_cast<const uint32_t*>(t + 64);
+    const u8* idx = t + 192;
+    const uint64_t* mk = reinterpret_cast<const uint64_t*>(t + 1216);
+    for (int r = 0; r < QROWS; r++) {
+        const float d8 = bf16f(d[r]);
+        for (int sb = 0; sb < 8; sb++) {
+            const float db = d8 * (float)(2 * ((sc[r] >> (4 * sb)) & 15) + 1);
+            const int h = sb >> 2, s = sb & 3;
+            for (int j = 0; j < 4; j++) {
+                const u8* g = reinterpret_cast<const u8*>(inkling2_iq2::iq2xxs_grid[idx[32 * r + 4 * sb + j]]);
+                for (int k = 0; k < 8; k++) {
+                    const int vi = 8 * j + k;   // value of the sub-block
+                    const bool neg = (mk[4 * r + vi % 4] >> (32 * h + 8 * s + vi / 4)) & 1;
+                    v[r * 256 + 32 * sb + vi] = (neg ? -db : db) * (float)g[k];
+                }
+            }
+        }
+    }
+}
+
+/// \brief floats v[row][256] as one Q4_K block in the NPU kernel's order (q4k_to_npu of the q4nx layout: s8 [8 g][32 r],
+///        m8 likewise, qs [256 c][16] (row 2 i low nibble), S bf16 [32], M bf16 [32] negated: w = S s8 q + M m8)
+void floats_q4k_npu(u8* dst, const float* v) {
+    alignas(64) u8 b[Q4K_BYTES];
+    std::memset(b + 512, 0, 4096);
+    u16* S = reinterpret_cast<u16*>(b + 4608);
+    u16* M = reinterpret_cast<u16*>(b + 4672);
+    for (int r = 0; r < QROWS; r++) {
+        const float* x = v + r * 256;
+        float a[8], lo[8], amax = 0, lmax = 0;
+        for (int g = 0; g < 8; g++) {
+            float mn = 0, mx = 0;   // the range always holds 0: the min term is <= 0, as M m8 needs
+            for (int c = 0; c < 32; c++) mn = std::min(mn, x[32 * g + c]), mx = std::max(mx, x[32 * g + c]);
+            a[g] = (mx - mn) / 15.0f;
+            lo[g] = mn;
+            amax = std::max(amax, a[g]);
+            lmax = std::max(lmax, -mn);
+        }
+        S[r] = f32bf(amax / 255.0f);
+        M[r] = f32bf(-lmax / 255.0f);
+        const float Sf = bf16f(S[r]), Mf = bf16f(M[r]);
+        for (int g = 0; g < 8; g++) {
+            const int s8 = Sf > 0 ? std::clamp((int)std::lround(a[g] / Sf), 0, 255) : 0;
+            const int m8 = Mf < 0 ? std::clamp((int)std::lround(lo[g] / Mf), 0, 255) : 0;
+            b[g * 32 + r] = (u8)s8;
+            b[256 + g * 32 + r] = (u8)m8;
+            const float sa = Sf * (float)s8, sb = Mf * (float)m8;
+            const float inv = sa > 0 ? 1.0f / sa : 0.0f;
+            for (int c = 0; c < 32; c++) {
+                const int col = 32 * g + c;
+                const int q = std::clamp((int)std::lround((x[col] - sb) * inv), 0, 15);
+                b[512 + col * 16 + r / 2] |= (u8)(r % 2 ? q << 4 : q);
+            }
+        }
+    }
+    q4k_to_npu(dst, b);
+}
+
+/// \brief an NPU-order Q4_K tile back to floats v[row][256] (INKLING2_STAGE_CHECK)
+void q4k_npu_floats(float* v, const u8* npu) {
+    alignas(64) u8 b[Q4K_BYTES];
+    q4k_from_npu(b, npu);
+    const u16* S = reinterpret_cast<const u16*>(b + 4608);
+    const u16* M = reinterpret_cast<const u16*>(b + 4672);
+    for (int r = 0; r < QROWS; r++)
+        for (int col = 0; col < 256; col++) {
+            const int g = col / 32, q = (b[512 + col * 16 + r / 2] >> (r % 2 ? 4 : 0)) & 15;
+            v[r * 256 + col] = bf16f(S[r]) * (float)b[g * 32 + r] * (float)q + bf16f(M[r]) * (float)b[256 + g * 32 + r];
+        }
+}
+
+/// \brief the fast transcode: Q4_K levels straight from the 2-bit codes, written in the NPU order (q4k_to_npu's), no
+///        floats. Per 32 values (one Q4_K group): Q2_0 d (q - 1) = a q4 + lo with a = |d| / 5, q4 = 5 q (d >= 0, lo = -d)
+///        or 15 - 5 q (d < 0, lo = -2 |d|): exact. IQ2_XXS ±{8, 25, 43} db: a = 5.65 db, lo = -42.375 db, q4 = 9 / 12 / 15
+///        (positive) or 6 / 3 / 0: ±8.5, ±25.4, ±42.4 (least squares over the grid's 1127 / 556 / 365 magnitudes).
+///        Per row: S = max a / 255, M = -max |lo| / 255 (bf16), s8 = a / S, m8 = lo / M (u8).
+struct q4k_lut {
+    uint32_t q20p[256], q20n[256];   // a Q2_0 byte's 4 codes as Q4_K levels, d >= 0 / d < 0
+    q4k_lut() {
+        for (int b = 0; b < 256; b++) {
+            uint32_t p = 0, n = 0;
+            for (int k = 0; k < 4; k++) {
+                const uint32_t q = (b >> (2 * k)) & 3;
+                p |= (5 * q) << (8 * k);
+                n |= (15 - 5 * q) << (8 * k);
+            }
+            q20p[b] = p;
+            q20n[b] = n;
+        }
+    }
+};
+const q4k_lut LUT4;
+
+__attribute__((target("bmi2,avx512f,avx512bw,avx512vl")))
+void tile_q4k_fast(u8* dst, const u8* t, int fmt) {
+    alignas(64) u8 codes[QROWS][QCOLS];
+    alignas(64) uint32_t P[QROWS][32];   // per row: byte 4 kt + i = cols 8 kt + 2 i (low nibble), + 1 (high)
+    float a[QROWS][8], lo[QROWS][8];
+    if (fmt == 2) {
+        const u16* d = reinterpret_cast<const u16*>(t);
+        for (int r = 0; r < QROWS; r++)
+            for (int b = 0; b < 4; b++) {
+                const float dd = bf16f(d[4 * r + b]);
+                const u8* q = t + 256 + 16 * (4 * r + b);
+                const uint32_t* L = dd >= 0 ? LUT4.q20p : LUT4.q20n;
+                uint32_t* c = reinterpret_cast<uint32_t*>(&codes[r][64 * b]);
+                for (int j = 0; j < 16; j++) c[j] = L[q[j]];
+                a[r][2 * b] = a[r][2 * b + 1] = std::fabs(dd) / 5.0f;
+                lo[r][2 * b] = lo[r][2 * b + 1] = dd >= 0 ? -dd : 2.0f * dd;
+            }
+    } else {
+        const u16* d = reinterpret_cast<const u16*>(t);
+        const uint32_t* sc = reinterpret_cast<const uint32_t*>(t + 64);
+        const u8* idx = t + 192;
+        const uint64_t* mk = reinterpret_cast<const uint64_t*>(t + 1216);
+        const __m512i v8 = _mm512_set1_epi8(8), v25 = _mm512_set1_epi8(25), nine = _mm512_set1_epi8(9),
+                      three = _mm512_set1_epi8(3), fifteen = _mm512_set1_epi8(15);
+        for (int r = 0; r < QROWS; r++) {
+            const float d8 = bf16f(d[r]);
+            for (int sb = 0; sb < 8; sb++) {
+                const float db = d8 * (float)(2 * ((sc[r] >> (4 * sb)) & 15) + 1);
+                a[r][sb] = db * 5.65f;   // levels (q4 - 7.5) 5.65 db: least squares over the grid's magnitudes
+                lo[r][sb] = -42.375f * db;
+            }
+            // natural sign bit 4 p + k = mask k bit p
+            uint64_t sg[4];
+            for (int w = 0; w < 4; w++) {
+                uint64_t o = 0;
+                for (int k = 0; k < 4; k++) o |= _pdep_u64((mk[4 * r + k] >> (16 * w)) & 0xFFFF, 0x1111111111111111ull << k);
+                sg[w] = o;
+            }
+            const u8* ix = idx + 32 * r;
+            for (int w = 0; w < 4; w++) {   // 64 values = 8 grid entries
+                alignas(64) uint64_t gv[8];
+                for (int i = 0; i < 8; i++) std::memcpy(&gv[i], inkling2_iq2::iq2xxs_grid[ix[8 * w + i]], 8);
+                const __m512i gi = _mm512_load_si512(gv);
+                // level 0 / 1 / 2 for 8 / 25 / 43: positive 9 + 3 l, negative 15 - that
+                __m512i c = _mm512_mask_add_epi8(nine, _mm512_cmpgt_epu8_mask(gi, v8), nine, three);
+                c = _mm512_mask_add_epi8(c, _mm512_cmpgt_epu8_mask(gi, v25), c, three);
+                c = _mm512_mask_sub_epi8(c, (__mmask64)sg[w], fifteen, c);
+                _mm512_store_si512(&codes[r][64 * w], c);
+            }
+        }
+    }
+    // pairs of columns into bytes: c[2 i] + 16 c[2 i + 1]
+    const __m512i pairw = _mm512_set1_epi16(0x1001);
+    for (int r = 0; r < QROWS; r++)
+        for (int h = 0; h < 2; h++) {
+            const __m512i x0 = _mm512_maddubs_epi16(_mm512_load_si512(&codes[r][128 * h]), pairw);
+            const __m512i x1 = _mm512_maddubs_epi16(_mm512_load_si512(&codes[r][128 * h + 64]), pairw);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(reinterpret_cast<u8*>(P[r]) + 64 * h), _mm512_cvtepi16_epi8(x0));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(reinterpret_cast<u8*>(P[r]) + 64 * h + 32), _mm512_cvtepi16_epi8(x1));
+        }
+    // NPU order (q4k_to_npu): rows 16 H + 2 r + par
+    u16* S = reinterpret_cast<u16*>(dst + 4608);
+    u16* M = reinterpret_cast<u16*>(dst + 4672);
+    for (int H = 0; H < 2; H++)
+        for (int par = 0; par < 2; par++) {
+            const int hp = 2 * H + par;
+            uint32_t* q32 = reinterpret_cast<uint32_t*>(dst + 512 + 2048 * H + 1024 * par);
+            for (int r = 0; r < 8; r++) {
+                const int row = 16 * H + 2 * r + par;
+                float amax = 0, lmax = 0;
+                for (int g = 0; g < 8; g++) amax = std::max(amax, a[row][g]), lmax = std::max(lmax, -lo[row][g]);
+                const u16 Sb = f32bf(amax / 255.0f), Mb = f32bf(-lmax / 255.0f);
+                const float Sf = bf16f(Sb), Mf = bf16f(Mb);
+                S[hp * 8 + r] = Sb;
+                M[hp * 8 + r] = Mb;
+                for (int g = 0; g < 8; g++) {
+                    dst[hp * 64 + g * 8 + r] = (u8)(Sf > 0 ? std::clamp((int)std::lround(a[row][g] / Sf), 0, 255) : 0);
+                    dst[256 + hp * 64 + g * 8 + r] = (u8)(Mf < 0 ? std::clamp((int)std::lround(lo[row][g] / Mf), 0, 255) : 0);
+                }
+                for (int kt = 0; kt < 32; kt++) q32[8 * kt + r] = P[row][kt];
+            }
+        }
+}
+
+/// \brief tiles [t0, t1) of a decode-layout 2-bit stream at src (fmt 1 / 2) as Q4_K tiles at dst (tile t at
+///        dst + (t - t0) Q4K_BYTES). INKLING2_STAGE_SLOW=1: the reference path (floats, per-group min / max)
+void stage_tiles(u8* dst, const u8* src, int fmt, size_t t0, size_t t1) {
+    static const bool slow = std::getenv("INKLING2_STAGE_SLOW") != nullptr;
+    const size_t tb = fmt == 1 ? TB_IQ2 : TB_Q20;
+    if (!slow) {
+        for (size_t t = t0; t < t1; t++) tile_q4k_fast(dst + (t - t0) * Q4K_BYTES, src + t / 2 * DEC_UNIT + t % 2 * tb, fmt);
+        return;
+    }
+    alignas(64) float v[QROWS * QCOLS];
+    for (size_t t = t0; t < t1; t++) {
+        tile2_floats(v, src + t / 2 * DEC_UNIT + t % 2 * tb, fmt);
+        floats_q4k_npu(dst + (t - t0) * Q4K_BYTES, v);
+    }
+}
+}  // namespace
+
 void inkling2_prefill::load(weights& w) {
     // INKLING2_SHARED=0: decode keeps reading the host copy (more memory)
     const char* sh = std::getenv("INKLING2_SHARED");
@@ -219,14 +520,19 @@ void inkling2_prefill::load(weights& w) {
     this->layers.resize(NL);
     for (int il = 0; il < NL; il++) {
         layer_weights& L = w.layer[il];
-        for (const qmat* m : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.rel, &L.gate_up, &L.down})
+        for (const qmat* m : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.rel})
             if (m->fmt != qfmt::q4k || m->grouped) throw std::runtime_error("inkling2: NPU prefill needs Q4_K projections");
         layer_buf& B = this->layers[il];
+        // 2-bit experts (IQ2_XXS / Q2_0) run here too, transcoded to Q4_K per group (stage_tiles)
+        B.exp_npu = !L.gate_up.grouped && !L.down.grouped;
         const size_t att = mm::q4k_bytes((size_t)ATT_N * D);
         B.o = att;
         B.gate_up = B.o + mm::q4k_bytes((size_t)D * QD);
-        B.down = B.gate_up + mm::q4k_bytes((size_t)NE * 2 * FF * D);
-        const size_t end = B.down + mm::q4k_bytes((size_t)NE * D * FF_PAD);
+        // decode's device copy of the experts: Q4_K grouped as before, 2-bit packed
+        B.gu_fmt = fmt_code(L.gate_up.fmt);
+        B.dn_fmt = fmt_code(L.down.fmt);
+        B.down = B.gate_up + (B.gu_fmt ? pack2_bytes(L.gate_up) : mm::q4k_bytes((size_t)NE * 2 * FF * D));
+        const size_t end = B.down + (B.dn_fmt ? pack2_bytes(L.down) : mm::q4k_bytes((size_t)NE * D * FF_PAD));
         B.w = this->npu->create_bo_buffer<u8>(end + mm::tail_bytes(D, NPAD_D, DIN_DOWN, FF_PAD));
         u8* base = B.w.data();
         memset(base + end, 0, B.w.size() - end);
@@ -243,14 +549,29 @@ void inkling2_prefill::load(weights& w) {
         assert(at == att);
         group_copy(base + B.o, L.o);
         // gate block j beside up block j: a core's pair is the gate and up rows of 32 channels, activated in place
-        group_copy(base + B.gate_up, L.gate_up, GLU_BLOCKS);
-        group_copy(base + B.down, L.down);
+        if (B.gu_fmt) pack2_copy(base + B.gate_up, L.gate_up, GLU_BLOCKS);
+        else group_copy(base + B.gate_up, L.gate_up, GLU_BLOCKS);
+        if (B.dn_fmt) pack2_copy(base + B.down, L.down);
+        else group_copy(base + B.down, L.down);
+        if (const char* dp = std::getenv("INKLING2_PACK_DUMP")) {   // local debug: expert 0 of each expert tensor, layers 0 and 3
+            if (il == 0 || il == 3) {
+                auto dump = [&](const char* what, size_t off, size_t n) {
+                    FILE* f = std::fopen((std::string(dp) + "/l" + std::to_string(il) + "_" + what + ".bin").c_str(), "wb");
+                    if (f) { std::fwrite(base + off, 1, n, f); std::fclose(f); }
+                };
+                dump("down", B.down, B.dn_fmt ? 180 * DEC_UNIT : 0);
+                dump("gate_up", B.gate_up, B.gu_fmt ? 324 * DEC_UNIT : 0);
+            }
+        }
         if (shared) {
             L.o.data = base + B.o;
-            L.gate_up.data = base + B.gate_up;
-            L.down.data = base + B.down;
-            L.o.grouped = L.gate_up.grouped = L.down.grouped = true;
-            L.gate_up.glu = GLU_BLOCKS;
+            L.o.grouped = true;
+            if (B.exp_npu) {
+                L.gate_up.data = base + B.gate_up;
+                L.down.data = base + B.down;
+                L.gate_up.grouped = L.down.grouped = true;
+                L.gate_up.glu = GLU_BLOCKS;
+            }
         }
         B.w.sync_to_device();
     }
@@ -403,6 +724,7 @@ int inkling2_prefill::rebind_weights() {
 bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_of, const int* count, const int* start,
                                 const int* slot_of, const float* wsel, float* out) {
     if (T < this->min_T) return false;
+    if (!this->layers[il].exp_npu) return false;   // host experts
     clk::time_point t0 = clk::now();
     this->calls++;
     layer_buf& B = this->layers[il];
@@ -474,6 +796,62 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
             live[g] |= count[ord[i]] > 0;
             group_of[ord[i]] = g;
         }
+    // local: 2-bit experts go through stage_gu / stage_dn: expert e at slot sidx[e] of its group's buffer, buffers
+    // alternating between consecutive live groups (a group's dispatches are done before the one after next starts)
+    std::vector<int> sidx(NE, 0), lslot(G, 0);
+    int maxn = 0;
+    for (int g = 0, nl = 0; g < G; g++) {
+        int n = 0;
+        for (int i = e0[g]; i < e0[g + 1]; i++)
+            if (count[ord[i]]) sidx[ord[i]] = n++;
+        maxn = std::max(maxn, n);
+        lslot[g] = nl % 2;
+        nl += live[g];
+    }
+    const size_t gu_tiles = (size_t)2 * FF * D / (QROWS * QCOLS), dn_tiles = (size_t)D * FF_PAD / (QROWS * QCOLS);
+    auto reserve8 = [&](buffer<uint8_t>& b, size_t n) {
+        if (b.size() >= n) return;
+        std::lock_guard<std::mutex> lock(this->alloc_mu);
+        b = buffer<uint8_t>();   // the old one goes first: the two are not needed at once
+        b = this->npu->create_bo_buffer<uint8_t>(n);
+    };
+    for (int s2 = 0; s2 < 2; s2++) {
+        if (B.gu_fmt) reserve8(this->stage_gu[s2], (size_t)maxn * gu_bytes);
+        if (B.dn_fmt) reserve8(this->stage_dn[s2], (size_t)maxn * dn_bytes);
+    }
+    // the group's experts transcoded into its staging buffer and synced (on the OpenMP team, tiles in chunks)
+    auto stage = [&](int g, bool down) {
+        const int fmt = down ? B.dn_fmt : B.gu_fmt;
+        const size_t nt = down ? dn_tiles : gu_tiles, eb = down ? dn_bytes : gu_bytes;
+        buffer<uint8_t>& sb = down ? this->stage_dn[lslot[g]] : this->stage_gu[lslot[g]];
+        const u8* src = B.w.data() + (down ? B.down : B.gate_up);
+        std::vector<int> es;
+        for (int i = e0[g]; i < e0[g + 1]; i++)
+            if (count[ord[i]]) es.push_back(ord[i]);
+        constexpr size_t CHUNK = 24;
+        const int64_t per = (int64_t)((nt + CHUNK - 1) / CHUNK);
+        #pragma omp parallel for schedule(dynamic, 2)
+        for (int64_t w = 0; w < (int64_t)es.size() * per; w++) {
+            const int e = es[w / per];
+            const size_t t0 = (size_t)(w % per) * CHUNK, t1 = std::min(nt, t0 + CHUNK);
+            stage_tiles(sb.data() + sidx[e] * eb + t0 * Q4K_BYTES, src + (size_t)e * (nt / 2) * DEC_UNIT, fmt, t0, t1);
+        }
+        sb.sync_range_to_device_exact(0, es.size() * eb);
+        static const bool check = std::getenv("INKLING2_STAGE_CHECK") != nullptr;
+        if (check && !es.empty()) {   // the first expert's tiles: relative RMS error of the transcode
+            std::vector<float> a((size_t)QROWS * QCOLS), b((size_t)QROWS * QCOLS);
+            double e2 = 0, r2 = 0;
+            const size_t tb = fmt == 1 ? TB_IQ2 : TB_Q20;
+            const u8* s0 = src + (size_t)es[0] * (nt / 2) * DEC_UNIT;
+            for (size_t t = 0; t < nt; t += 7) {
+                tile2_floats(a.data(), s0 + t / 2 * DEC_UNIT + t % 2 * tb, fmt);
+                q4k_npu_floats(b.data(), sb.data() + sidx[es[0]] * eb + t * Q4K_BYTES);
+                for (size_t i = 0; i < a.size(); i++) e2 += (double)(a[i] - b[i]) * (a[i] - b[i]), r2 += (double)a[i] * a[i];
+            }
+            std::fprintf(stderr, "[stage] layer %d %s fmt %d expert %d: rel rms %.4f\n", il, down ? "down" : "gate_up", fmt,
+                         es[0], std::sqrt(e2 / (r2 + 1e-30)));
+        }
+    };
     // every dispatch's sequence, ELF and kernel depend only on the counts: built on worker threads while the host
     // packs (about 1 ms each, most of it the ELF and the kernel object). The first gate_up's alone, so the NPU
     // starts as soon as its x is packed; the others once it runs (they would compete with it for the cores)
@@ -487,7 +865,8 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
                 if (const int e = ord[i]; count[e])
                     jobs.push_back({(uint32_t)count[e], (uint32_t)bfp::bytes(row0[e], down ? DIN_DOWN : DIN),
                                     !down && chain ? (uint32_t)bfp::bytes(row0[e], DIN_DOWN) : row0[e] * NPAD_D,
-                                    (down ? B.down + e * dn_bytes : B.gate_up + e * gu_bytes)});
+                                    (down ? (B.dn_fmt ? sidx[e] * dn_bytes : B.down + e * dn_bytes)
+                                          : (B.gu_fmt ? sidx[e] * gu_bytes : B.gate_up + e * gu_bytes))});
             npu_app& a = down ? this->app_dn[g] : this->app_gu[g];
             mm::gen_batch(a.seq(), down ? DIN_DOWN : DIN, down ? FF_PAD : D, NPAD_D, jobs);
             a.update_ctrl_seq();
@@ -528,11 +907,12 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
             pack_unit(bytes_of(this->ex), DIN, e, r, src, D);
         }
         this->ex.sync_range_to_device_exact(bfp::bytes(r0, DIN), bfp::bytes(r1 - r0, DIN));
+        if (B.gu_fmt) stage(g, false);
         this->t[2] += since(t);
         mark("packed gu" + std::to_string(g));
         built_gu[g].get();
         clk::time_point tsub = clk::now();
-        gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.w);
+        gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.gu_fmt ? this->stage_gu[lslot[g]] : B.w);
         gu[g].start();
         this->npu_s[5] += since(tsub);
         this->npu_sn[5]++;
@@ -549,7 +929,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
             // the down reads what the gate_up run writes: queued behind it, no host step
             t = clk::now();
             built_dn[g].get();
-            dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
+            dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.dn_fmt ? this->stage_dn[lslot[g]] : B.w);
             dn[g].start();
             this->runs++;
             this->t[4] += since(t);
@@ -557,9 +937,10 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     };
     auto prep_dn = [&](int g) {
         clk::time_point t = clk::now();
+        if (B.dn_fmt) stage(g, true);   // while gate_up g runs
         built_dn[g].get();
         clk::time_point tsub = clk::now();
-        dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
+        dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.dn_fmt ? this->stage_dn[lslot[g]] : B.w);
         this->npu_s[6] += since(tsub);
         this->t[8] += since(t);
     };

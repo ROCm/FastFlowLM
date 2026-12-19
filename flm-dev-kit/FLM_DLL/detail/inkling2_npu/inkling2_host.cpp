@@ -4,6 +4,7 @@
 /// \file inkling2_host.cpp
 /// \brief Inkling-2 on the host (see inkling2_host.hpp)
 #include "inkling2_host.hpp"
+#include "inkling2_iq2_tables.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -294,6 +295,18 @@ void prof_lap_half(std::chrono::steady_clock::time_point& t, prof_part part, int
 // read once per 8 tokens.
 namespace {
 
+/// \brief IEEE fp16 -> fp32 (no F16C in the build flags)
+inline float half_to_f32(uint16_t h) {
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ffu;
+    uint32_t f;
+    if (e == 0) {
+        if (!m) f = s;
+        else { int k = 0; uint32_t mm = m; while (!(mm & 0x400)) { mm <<= 1; k++; } f = s | ((uint32_t)(113 - k) << 23) | ((mm & 0x3ffu) << 13); }
+    } else if (e == 31) f = s | 0x7f800000u | (m << 13);
+    else f = s | ((e + 112) << 23) | (m << 13);
+    float r; std::memcpy(&r, &f, 4); return r;
+}
+
 /// \brief one q4nx block (32 rows x 256 columns) into tile[(col0 + c) * 32 + r]
 void decode_block(float* tile, const u8* blk, qfmt fmt) {
     __m512 sc[2], mn[2];
@@ -344,6 +357,33 @@ void decode_block(float* tile, const u8* blk, qfmt fmt) {
                 _mm512_storeu_ps(tile + c * 32 + 16, _mm512_fmadd_ps(q1, sc[1], mn[1]));
             }
         }
+    } else if (fmt == qfmt::iq2xxs) {
+        // 32 rows x one IQ2_XXS block (fp16 d, 8 x (u32 4 grid indices, u32 4 x 7-bit signs | scale << 28))
+        for (int r = 0; r < QROWS; r++) {
+            const u8* b = blk + r * 66;
+            const float d = half_to_f32((uint16_t)(b[0] | (b[1] << 8)));
+            for (int ib = 0; ib < 8; ib++) {
+                const u8* p = b + 2 + 8 * ib;
+                uint32_t a1; std::memcpy(&a1, p + 4, 4);
+                const float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+                for (int j = 0; j < 4; j++) {
+                    const u8* g = reinterpret_cast<const u8*>(inkling2_iq2::iq2xxs_grid[p[j]]);
+                    const u8* m = reinterpret_cast<const u8*>(inkling2_iq2::iq2_smask[(a1 >> (7 * j)) & 127]);
+                    for (int k = 0; k < 8; k++)
+                        tile[(ib * 32 + j * 8 + k) * 32 + r] = (m[k] ? -db : db) * (float)g[k];
+                }
+            }
+        }
+    } else if (fmt == qfmt::q20) {
+        // 32 rows x four Q2_0 blocks (fp16 d, 16 bytes; value 4 j + k = ((q[j] >> 2 k) & 3) - 1)
+        for (int r = 0; r < QROWS; r++)
+            for (int t = 0; t < 4; t++) {
+                const u8* b = blk + (r * 4 + t) * 18;
+                const float d = half_to_f32((uint16_t)(b[0] | (b[1] << 8)));
+                for (int j = 0; j < 16; j++)
+                    for (int k = 0; k < 4; k++)
+                        tile[(t * 64 + 4 * j + k) * 32 + r] = d * (float)(((b[2 + j] >> (2 * k)) & 3) - 1);
+            }
     } else {
         // bf16 d[8][32], int8 q[256][32]
         const u16* d = reinterpret_cast<const u16*>(blk);
@@ -1612,16 +1652,79 @@ void expert_rows(const layer_weights& L, int n, const int* expert, const int* co
     });
 }
 
+// the lm_head from the source GGUF's IQ4_XS rows (lm_head_iq4xs.bin, VOCAB_PAD rows of D / 256
+// blocks of 136 B: fp16 d, u16 scales_h, u8 scales_l[4], qs[128]), half the bytes of the Q8_0 copy. x is quantized
+// to int8 per 256 block (as llama.cpp's Q8_K) and the dot runs on vpdpbusd with the weights biased to unsigned
+// (value + 128; the bias is the accumulator's start, -16 sum(xq) per lane of a sub-block).
+constexpr int IQ4_BLOCK = 136, IQ4_ROW = D / 256 * IQ4_BLOCK;
+struct iq4_x {
+    alignas(64) int8_t q[D];                // per pair of sub-blocks a, b: a 0..15, b 0..15, a 16..31, b 16..31
+    alignas(64) int32_t bias[D / 64][16];   // the pair's start: lanes 0-3, 8-11 a, 4-7, 12-15 b
+    float dx[D / 256];
+};
+void iq4_quant_x(iq4_x& o, const float* x) {
+    for (int b = 0; b < D / 256; b++) {
+        float m = 0;
+        for (int i = 0; i < 256; i++) m = std::max(m, std::fabs(x[256 * b + i]));
+        const float id = m > 0 ? 127.0f / m : 0.0f;
+        o.dx[b] = m / 127.0f;
+        for (int p = 0; p < 4; p++) {
+            int s[2] = {0, 0};
+            for (int h = 0; h < 2; h++)
+                for (int j = 0; j < 32; j++) {
+                    const int v = (int)std::nearbyint(x[256 * b + 64 * p + 32 * h + j] * id);
+                    o.q[256 * b + 64 * p + 32 * (j >> 4) + 16 * h + (j & 15)] = (int8_t)v;
+                    s[h] += v;
+                }
+            for (int l = 0; l < 16; l++) o.bias[4 * b + p][l] = -16 * s[(l >> 2) & 1];
+        }
+    }
+}
+__attribute__((target("avx512vnni"))) float iq4_row_dot(const u8* r, const iq4_x& x) {
+    // kvalues_iq4nl + 128
+    const __m512i tbl = _mm512_broadcast_i32x4(_mm_setr_epi8(1, 24, 45, 63, 79, 93, 106, 118, (char)129, (char)141, (char)153,
+                                                              (char)166, (char)181, (char)197, (char)217, (char)241));
+    const __m512i m4 = _mm512_set1_epi8(15);
+    __m512 acc = _mm512_setzero_ps();
+    for (int b = 0; b < D / 256; b++, r += IQ4_BLOCK) {
+        uint16_t dh, sh;
+        std::memcpy(&dh, r, 2);
+        std::memcpy(&sh, r + 2, 2);
+        __m512i isum = _mm512_setzero_si512();
+        for (int p = 0; p < 4; p++) {
+            const int la = ((r[4 + p] & 15) | (((sh >> (4 * p)) & 3) << 4)) - 32;
+            const int lb = ((r[4 + p] >> 4) | (((sh >> (4 * p + 2)) & 3) << 4)) - 32;
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r + 8 + 32 * p));
+            const __m512i n = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(q), _mm256_srli_epi16(q, 4), 1), m4);
+            const __m512i dot = _mm512_dpbusd_epi32(_mm512_load_si512(x.bias[4 * b + p]), _mm512_shuffle_epi8(tbl, n),
+                                                    _mm512_load_si512(x.q + 256 * b + 64 * p));
+            isum = _mm512_add_epi32(isum, _mm512_mullo_epi32(dot, _mm512_mask_blend_epi32(0xF0F0, _mm512_set1_epi32(la), _mm512_set1_epi32(lb))));
+        }
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum), _mm512_set1_ps(half_to_f32(dh) * x.dx[b]), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+/// \brief out[0 .. VOCAB_PAD) = the IQ4_XS lm_head . x (raw)
+void lm_head_iq4(const u8* w, const float* x, float* out) {
+    static iq4_x xq;   // the callers are serial
+    iq4_quant_x(xq, x);
+    #pragma omp parallel for schedule(static, 512)
+    for (int i = 0; i < VOCAB_PAD; i++) out[i] = iq4_row_dot(w + (size_t)i * IQ4_ROW, xq);
+}
+
 void lm_head(const weights& w, const float* x, float* logits) {
     std::vector<float> full(VOCAB_PAD);
-    qmm({{w.lm_head, x, D, 1, full.data(), VOCAB_PAD}});
+    if (w.lm_head_iq4) lm_head_iq4(w.lm_head_iq4, x, full.data());
+    else qmm({{w.lm_head, x, D, 1, full.data(), VOCAB_PAD}});
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < VOCAB; i++) logits[i] = SOFTCAP * std::tanh(full[i] / SOFTCAP);
 }
 
 void lm_head_raw(const weights& w, const float* x, int T, float* logits) {
     std::vector<float> full((size_t)T * VOCAB_PAD);
-    qmm({{w.lm_head, x, D, T, full.data(), VOCAB_PAD}});
+    if (w.lm_head_iq4)
+        for (int t = 0; t < T; t++) lm_head_iq4(w.lm_head_iq4, x + (size_t)t * D, full.data() + (size_t)t * VOCAB_PAD);
+    else qmm({{w.lm_head, x, D, T, full.data(), VOCAB_PAD}});
     for (int t = 0; t < T; t++) std::memcpy(logits + (size_t)t * VOCAB, full.data() + (size_t)t * VOCAB_PAD, VOCAB * sizeof(float));
 }
 
@@ -1665,6 +1768,22 @@ void model::load(const std::string& path) {
     w.final_query = f.f32("model.final_input.query", {D});
     w.norm = f.f32("model.norm.weight", {D});
     w.lm_head = f.q("lm_head.weight", qfmt::q80, VOCAB_PAD, D);
+    {   // local: the source's IQ4_XS lm_head next to the model (INKLING2_LMH_IQ4=0: the Q8_0 copy)
+        // A copy in anonymous huge pages, not a file mapping: with the NPU's pinned buffers the page cache is small and
+        // a mapping's pages were evicted between tokens (15 ms per token instead of 7).
+        // shortcut: one buffer per process (one model), make it a model member if two models ever load
+        static std::vector<u8, act_alloc<u8>> lmh_buf;
+        const std::string side = (std::filesystem::path(path).parent_path() / "lm_head_iq4xs.bin").string();
+        const char* e = std::getenv("INKLING2_LMH_IQ4");
+        const size_t bytes = (size_t)VOCAB_PAD * IQ4_ROW;
+        w.lm_head_iq4 = nullptr;
+        if (!(e && std::strcmp(e, "0") == 0) && std::filesystem::exists(side) && std::filesystem::file_size(side) == bytes) {
+            lmh_buf.resize(bytes);
+            std::ifstream in(side, std::ios::binary);
+            if (in.read(reinterpret_cast<char*>(lmh_buf.data()), (std::streamsize)bytes)) w.lm_head_iq4 = lmh_buf.data();
+            else std::vector<u8, act_alloc<u8>>().swap(lmh_buf);
+        }
+    }
     for (int il = 0; il < NL; il++) {
         layer_weights& L = w.layer[il];
         const std::string p = "model.layer." + std::to_string(il) + ".";

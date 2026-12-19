@@ -136,31 +136,44 @@ static inline __attribute__((always_inline)) aie::vector<float, N> to_f32(aie::v
 static inline __attribute__((always_inline)) void mem_barrier() { __builtin_aie2p_sched_barrier(); }
 
 using v16 = aie::vector<float, 16>;
-static inline __attribute__((always_inline)) v16 fmul(v16 a, v16 b) { return aie::mul(a, b).to_vector<float>(); }
-static inline __attribute__((always_inline)) v16 fmul(v16 a, float b) { return aie::mul(a, b).to_vector<float>(); }
+// fmul out of line (fp32 multiplies are emulated: inlined, tanh / situ took 4.3 KB of the 16 KB)
+static __attribute__((noinline)) v16 fmul(v16 a, v16 b) { return aie::mul(a, b).to_vector<float>(); }
+static inline v16 fmul(v16 a, float b) { return fmul(a, aie::broadcast<float, 16>(b)); }   // one out-of-line fmul for program memory
 
 // tanh in fp32: [7/6] Pade of x clamped to +-4.97 (abs error < 1e-4 everywhere, ~1e-7 for |x| < 2; the bf16 tanh
 // of the AIE API is ~2 % off on small arguments, which situ hits through tanh(u / 25)); 1 / den is the API inverse
 // with two Newton steps
-static __attribute__((noinline)) v16 tanh_f32(v16 x) {
+static __attribute__((noinline, minsize)) v16 tanh_f32(v16 x) {   // minsize, loops: local, for program memory
+    alignas(16) static const float cn[3] = {378.0f, 17325.0f, 135135.0f}, cd[3] = {3150.0f, 62370.0f, 135135.0f};
     x = aie::max(aie::min(x, 4.97f), -4.97f);
     const v16 x2 = fmul(x, x);
-    const v16 num = fmul(x, aie::add(fmul(x2, aie::add(fmul(x2, aie::add(x2, 378.0f)), 17325.0f)), 135135.0f));
-    const v16 den = aie::add(fmul(x2, aie::add(fmul(x2, aie::add(fmul(x2, 28.0f), 3150.0f)), 62370.0f)), 135135.0f);
+    v16 num = x2, den = fmul(x2, 28.0f);
+    AIE_LOOP_NO_UNROLL
+    for (int i = 0;; i++) {   // Horner: num = x2^3 + 378 x2^2 + ..., den = 28 x2^3 + ...
+        num = aie::add(num, cn[i]);
+        den = aie::add(den, cd[i]);
+        if (i == 2) break;
+        num = fmul(num, x2);
+        den = fmul(den, x2);
+    }
     v16 r = aie::inv(den);
-    r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
-    r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
-    return fmul(num, r);
+    AIE_LOOP_NO_UNROLL
+    for (int i = 0; i < 2; i++) r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
+    return fmul(fmul(num, x), r);
 }
 
 // h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 16; fp32, h rounded to bf16
-static void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
+static __attribute__((minsize)) void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
+    alignas(16) static const float sc3[3] = {0.25f, 0.5f, 0.04f};
     AIE_LOOP_NO_UNROLL
     for (int k = 0; k < n; k += 16) {
-        const v16 gv = aie::load_v<16>(g + k), uv = aie::load_v<16>(u + k);
-        const v16 t1 = tanh_f32(fmul(gv, 0.25f)), t2 = tanh_f32(fmul(gv, 0.5f)), t3 = tanh_f32(fmul(uv, 0.04f));
-        const v16 s = fmul(fmul(t1, t3), aie::add(t2, 1.0f));
-        aie::store_v(h + k, aie::mul(s, 50.0f).to_vector<bf16>());
+        v16 s = aie::broadcast<float, 16>(50.0f);
+        AIE_LOOP_NO_UNROLL
+        for (int i = 0; i < 3; i++) {   // 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25)
+            const v16 t = tanh_f32(fmul(aie::load_v<16>((i == 2 ? u : g) + k), sc3[i]));
+            s = fmul(s, i == 1 ? aie::add(t, 1.0f) : t);
+        }
+        aie::store_v(h + k, aie::accum<accfloat, 16>(s).to_vector<bf16>());
     }
 }
 
@@ -172,6 +185,20 @@ static inline void group_rows(float* __restrict out, const float* __restrict acc
             out[32 * b + 16 * H + 2 * r + par] = aie::reduce_add(aie::load_v<8>(acc + 64 * s + 8 * r));
     }
 }
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2-bit experts. A unit then holds two 32-row x 256-column tiles:
+//   IQ2_XXS (fmt 1, 2240 B, transcoded at load): fp16 d[32] | u32 sc[32] (8 4-bit sub-block scales) | per row:
+//     u32 a0[8] (grid indices), u32 mk[8] (sign masks in lane order)
+//   Q2_0 (fmt 2, 2304 B): fp16 d[32 rows][4 blocks] | qs[32 rows][4 blocks][16 B]
+// x is permuted per column block into xr. Row sums go into acc's layout (lane 8 r of hp = row 16 H + 2 r + par).
+// No scalar float arithmetic: the scalar unit has no FPU.
+static constexpr int FMT_Q4K = 0, FMT_IQ2 = 1, FMT_Q20 = 2, TB_IQ2 = 2240, TB_Q20 = 2304;
+// 2-bit expert tiles: kernel/tiles2.cpp (-O2, merged into decode_core.o)
+extern "C" void t2_perm(bf16* __restrict xp, const bf16* __restrict xc, int fmt);
+extern "C" void t2_iq2(float* __restrict acc, const uint8* __restrict t, const bf16* __restrict xp);
+extern "C" void t2_q20(float* __restrict acc, const uint8* __restrict t, const bf16* __restrict xp);
 
 extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0, float* y1, bf16* x, float* acc,
                             float* xnr, bf16* xs, bf16* xr, bf16* ss, float* gu, bf16* hb, int32_t* tk, int32_t row,
@@ -203,17 +230,33 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
     };
     // y = W x for groups of 96 rows (nc column blocks); each group's rows as a y unit, or (to_gu) into gu as
     // gate / up rows of the expert half (glu order: row block 2 j = gate j, 2 j + 1 = up j)
-    auto gemv = [&](int groups, int nc, bool to_gu, const bf16* xv) {
+    // fmt: FMT_IQ2 / FMT_Q20 experts, two tiles per unit, x permuted per column block into xr
+    auto gemv = [&](int groups, int nc, bool to_gu, const bf16* xv, int fmt = FMT_Q4K) {
+        int tc = 0;
+        const uint8* u = nullptr;
         for (int g = 0; g < groups; g++) {
             for (int i = 0; i < 12 * 64; i += 64) aie::store_v(acc + i, aie::zeros<float, 64>());
             for (int cb = 0; cb < nc; cb++) {
-                prep_x(xr, xnr, xs, xv + 256 * cb);
-                for (int b = 0; b < 3; b++) {
-                    gemv_block(acc + 256 * b, take(), xnr, xs, xr, ss);
-                    give();
+                if (fmt == FMT_Q4K) {
+                    prep_x(xr, xnr, xs, xv + 256 * cb);
+                    for (int b = 0; b < 3; b++) {
+                        gemv_block(acc + 256 * b, take(), xnr, xs, xr, ss);
+                        give();
+                    }
+                    continue;
+                }
+                t2_perm(xr, xv + 256 * cb, fmt);
+                for (int b = 0; b < 3; b++, tc++) {
+                    if (!(tc & 1)) u = take();
+                    if (fmt == FMT_IQ2) t2_iq2(acc + 256 * b, u + (tc & 1) * TB_IQ2, xr);
+                    else t2_q20(acc + 256 * b, u + (tc & 1) * TB_Q20, xr);
+                    if (tc & 1) give();
                 }
             }
-            if (!to_gu) { float* y = y_get(); group_rows(y, acc); y_put(); continue; }
+            if (!to_gu) {
+                float* y = y_get(); group_rows(y, acc);
+                y_put(); continue;
+            }
             for (int b = 0; b < 3; b++) {
                 const int pb = 3 * g + b;
                 float* dst = gu + (pb & 1) * 576 + 32 * (pb >> 1);
@@ -241,7 +284,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             // tile), then down groups 12 row .. 12 row + 11 over the whole h (1280, zero padded): 12 y units
             read((uint8*)x, 2304 * 2);
             give();
-            gemv(12, 9, true, x);
+            gemv(12, 9, true, x, a1);   // a1 / a2: gate_up / down format (local)
             if (row == 0) {
                 _lock_acquire(HB_C3);
                 mem_barrier();
@@ -266,7 +309,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 mem_barrier();
                 _down_lock_release(HB_C3);
             }
-            gemv(12, 5, false, x);
+            gemv(12, 5, false, x, a2);
         } else if (op == OP_PROJ) {
             const int t = h[2 + ch], g0 = t & 0xFFFF, ng = t >> 16;
             int end[5], xi[5], slot[4] = {-1, -1, -1, -1}, ns = 0;
@@ -296,7 +339,9 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 }
                 y_put();
             }
-        } else if (op == OP_UP) {
+        }
+#ifndef NO_DEV_CTRL   // -DNO_DEV_CTRL drops the device loop controllers (host computes them)
+        else if (op == OP_UP) {
             const int nk = h[1];
             read((uint8*)gu, 512 * nk);
             for (int i = 0; i < 64 * nk; i += 16) {
@@ -320,7 +365,9 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 aie::store_v(y + 32 * j + 16, tanh_f32(v.extract<16>(1)));
                 if (++j == 3) { y_put(); j = 0; }
             }
-        } else if (op == OP_ROUTER) {
+        }
+#endif
+        else if (op == OP_ROUTER) {
             // 8 rows of the fp32 router as bf16 hi + lo: x hi (2304) then x lo (2304, into gu) after the header,
             // then 16 units, row r in units 2 r and 2 r + 1: 18 granule pairs (hi, lo: 64 bf16 each) of column
             // chunks kc = 18 h + k, then 128 bytes padding. logit = Whi xhi + Whi xlo + Wlo xhi, fp32 accumulation
@@ -331,7 +378,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             give();
             alignas(aie::vector_decl_align) float lg[8];
             for (int r = 0; r < 8; r++) {
-                aie::accum<accfloat, 64> c0 = aie::zeros<accfloat, 64>(), c1 = c0, c2 = c0;
+                aie::accum<accfloat, 64> c0 = aie::zeros<accfloat, 64>();   // one accumulator (program memory)
                 for (int h = 0; h < 2; h++) {
                     const uint8* u = take();
                     const bf16* xh = x + 1152 * h;
@@ -339,13 +386,11 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     for (int k = 0; k < 18; k++) {
                         const aie::vector<bf16, 64> wh = aie::load_v<64>((const bf16*)(u + 256 * k)), wl = aie::load_v<64>((const bf16*)(u + 256 * k + 128));
                         const aie::vector<bf16, 64> a = aie::load_v<64>(xh + 64 * k), b = aie::load_v<64>(xl + 64 * k);
-                        c0 = aie::mac(c0, wh, a);
-                        c1 = aie::mac(c1, wh, b);
-                        c2 = aie::mac(c2, wl, a);
+                        c0 = aie::mac(aie::mac(aie::mac(c0, wh, a), wh, b), wl, a);
                     }
                     give();
                 }
-                lg[r] = aie::reduce_add(aie::add(aie::add(c0.to_vector<float>(), c1.to_vector<float>()), c2.to_vector<float>()));
+                lg[r] = aie::reduce_add(c0.to_vector<float>());
             }
             float* y = y_get();
             for (int i = 0; i < 8; i++) y[i] = lg[i];

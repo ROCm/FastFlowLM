@@ -6,7 +6,7 @@
 // of every shim at the stream it chooses and pushes it.
 //
 // Probe call (args): [0] bytes per channel task, [1] channel stride in bytes, [2] extra offset in bytes, [3] debug: 1 push only, 2 read + push, [4] trace on, [5] channels, [6] rounds (timing), [7] absolute base in [8] lo, [9] hi.
-// MoE call (args[15] = 1): [11] [12] device address (lo, hi) of the layer's gate_up experts, [13] [14] of its down
+// MoE call (args[15] = 1): [0] [1] bytes per gate_up / down expert half (0: Q4_K), [11] [12] device address (lo, hi) of the layer's gate_up experts, [13] [14] of its down
 // experts. Waits for the router logits from core (0, 3) (tk), routes (fp32 sigmoid, top 8 on p + bias,
 // w = p / sum * 8), gives the ids and weights back, then points shim BDs GU_BD + ch / DN_BD + ch of column e at
 // expert e's half ch (gate_up groups 12 ch .. 12 ch + 11, then the same down groups) and pushes them; the header
@@ -43,14 +43,16 @@ static void moe(uint32_t* out, const int32_t* args, float* tk) {
     __builtin_aie2p_sched_barrier();
     _lock_release(TK_DONE);
     const uint32_t gu_lo = (uint32_t)args[11], gu_hi = (uint32_t)args[12], dn_lo = (uint32_t)args[13], dn_hi = (uint32_t)args[14];
+    // [0] [1] bytes of a gate_up / down expert half when the layer's experts are 2-bit (0: Q4_K)
+    const uint32_t GU_H = args[0] ? (uint32_t)args[0] : GU_HALF, DN_H = args[1] ? (uint32_t)args[1] : DN_HALF;
     for (uint32_t c = 0; c < 16; c++) {
         const uint32_t e = c & 7, ch = c >> 3;
-        hub_ctrl::shim_bd(out, CTRL_ID[e], GU_BD + ch, gu_lo, gu_hi, (uint32_t)idx[e] * (2 * GU_HALF) + ch * GU_HALF, GU_HALF / 4);
+        hub_ctrl::shim_bd(out, CTRL_ID[e], GU_BD + ch, gu_lo, gu_hi, (uint32_t)idx[e] * (2 * GU_H) + ch * GU_H, GU_H / 4);
         hub_ctrl::shim_push(out, CTRL_ID[e], ch, GU_BD + ch);
     }
     for (uint32_t c = 0; c < 16; c++) {
         const uint32_t e = c & 7, ch = c >> 3;
-        hub_ctrl::shim_bd(out, CTRL_ID[e], DN_BD + ch, dn_lo, dn_hi, (uint32_t)idx[e] * (2 * DN_HALF) + ch * DN_HALF, DN_HALF / 4);
+        hub_ctrl::shim_bd(out, CTRL_ID[e], DN_BD + ch, dn_lo, dn_hi, (uint32_t)idx[e] * (2 * DN_H) + ch * DN_H, DN_H / 4);
         hub_ctrl::shim_push(out, CTRL_ID[e], ch, DN_BD + ch);
     }
 }
