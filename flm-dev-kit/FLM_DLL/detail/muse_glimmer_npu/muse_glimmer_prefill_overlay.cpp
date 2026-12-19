@@ -577,6 +577,15 @@ void muse_glimmer_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
     stopwatch sw;
     muse_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
+    attention_in_place(kv_cache, layer, sliding);
+    sw.reset();
+    muse_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
+    sw.lap(copy_us);
+}
+
+void muse_glimmer_prefill_overlay::attention_in_place(buffer<bf16>& kv_cache, int layer, bool sliding) {
+    const size_t DQ = desc.DQ;
+    stopwatch sw;
     q_buf.sync_to_device((size_t)attn_L_pad * DQ);   // the buffer holds MAX_ROWS, this chunk is smaller
     sw.lap(sync_us);
 
@@ -613,8 +622,6 @@ void muse_glimmer_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
     sw.lap(sync_us);
-    muse_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
-    sw.lap(copy_us);
 }
 
 void muse_glimmer_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_elems) {

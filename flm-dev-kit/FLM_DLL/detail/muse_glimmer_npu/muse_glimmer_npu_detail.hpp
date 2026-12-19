@@ -21,7 +21,9 @@ struct muse_kv_ref {
 /// @note  One token on the NPU: the normed embedding into x, then one runlist of 52
 ///        layer runs on layer.xclbin, all reading and writing the same x buffer (two
 ///        sequences: sliding-window layers and full-attention ones), then the final
-///        norm + lm_head on the host. The prompt runs through the host prefill
+///        norm + lm_head on lm_head.xclbin (its own hw context and BOs: the last
+///        hidden row is copied into lm_x; on the host when that xclbin is missing),
+///        and the soft cap on the host. The prompt runs through the host prefill
 ///        (muse_glimmer_prefill_context), which writes the decode KV caches in place.
 ///        MUSE_HOST=1 (or no NPU): every buffer is plain host memory and a token is
 ///        muse_glimmer_prefill_context::forward of one row, then the lm_head on the
@@ -43,6 +45,13 @@ struct muse_glimmer_npu::Impl{
     npu_app layer_full;                             // full-attention layers
     buffer<bf16> x;                                 // the hidden state, every layer's in and out
     flm_rt::runlist layer_runlist;                  // the 52 layer runs of the next token
+    // lm_head.xclbin: final norm + lm_head on the NPU when the file is there (and
+    // MUSE_LMHEAD_HOST is not set); lm_x, lm_head_weights and logits are then its BOs
+    bool npu_lm_head = false;
+    npu_app_manager* lm_head_app_manager = nullptr;
+    npu_app lm_head_app;
+    buffer<bf16> lm_x;                              // [hidden | final_norm], 2 D
+    flm_rt::run lm_head_run;
 
     // per layer
     std::vector<buffer<u8>> proj_weights;
@@ -51,7 +60,8 @@ struct muse_glimmer_npu::Impl{
     std::vector<buffer<bf16>> kv_caches;          // [K col 0][K col 1][V col 0][V col 1]
 
     std::vector<bf16> final_norm;                 // model.norm.weight
-    buffer<u8> lm_head_weights;                   // Q4_K, vocab_size_padded rows, pairs order
+    buffer<u8> lm_head_weights;                   // Q4_K, vocab_size_padded rows: pairs order
+                                                  // (host) or lm_head_npu_layout (npu_lm_head)
     buffer<bf16> logits;
     buffer<bf16> logits_valid;                    // first vocab_size entries of logits
     std::unique_ptr<Embedding> embedding;
@@ -94,8 +104,12 @@ struct muse_glimmer_npu::Impl{
     /// @brief n tokens at the context length through every layer (the normed
     ///        embeddings in `hidden`); `hidden` keeps the last row's output
     void _run_tokens(const int* ids, int n);
-    /// @brief hidden's last row -> final norm -> lm_head -> soft cap -> logits
-    void _lm_head(const bf16* h);
+    /// @brief hidden's last row -> final norm -> lm_head -> soft cap -> logits, in two
+    ///        halves: starts the final norm + lm_head on h (on the NPU it runs while the host
+    ///        prepares the next token; on the host it is done on return)
+    void _lm_head_start(const bf16* h);
+    /// @brief waits for _lm_head_start, then the soft cap into logits
+    void _lm_head_finish();
     /// @brief the app layer `l` runs on
     npu_app& _layer_app(uint32_t l) { return desc.is_sliding(l) ? layer_swa : layer_full; }
     /// @brief sequences + runs for the token at position current_context_length

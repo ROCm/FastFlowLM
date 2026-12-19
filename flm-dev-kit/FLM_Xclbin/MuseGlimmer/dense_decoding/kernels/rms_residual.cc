@@ -144,6 +144,8 @@ void rms_residual(
     bf16 *restrict x_buf,
     int* IS_ATTN
 ){
+    // round to nearest even on fp32 -> bf16 (the core default truncates)
+    aie::set_rounding(aie::rounding_mode::conv_even);
     (void)IS_ATTN;
     rms_decoder_layer(y, x, w, x_buf);
 }

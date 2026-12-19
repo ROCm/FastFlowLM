@@ -6,6 +6,7 @@
 /// \note See muse_glimmer_npu_sequence.hpp. The DMA order is the one the kernel's
 ///       host test was checked with; do not reorder it casually.
 #include <algorithm>
+#include <iterator>
 #include "muse_glimmer_npu_sequence.hpp"
 
 muse_glimmer_npu_sequence::muse_glimmer_npu_sequence(muse_glimmer_desc& desc, uint32_t MAX_L)
@@ -131,4 +132,62 @@ void muse_glimmer_npu_sequence::_wait_proj_weights(npu_sequence* seq) {
         seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_0);
         seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_1);
     }
+}
+
+/// lm_head.xclbin, ported from qwen3_5vl_npu_sequence::gen_lm_head_seq (Q4_K):
+/// x (with the final norm weight behind it) once, then per round of 1024 vocab rows
+/// and per column the column's 128 logits out and its weights in two halves, one
+/// per shim MM2S channel. Packet ids X_PKT_ID / W_PKT_ID must match
+/// FLM_Xclbin/MuseGlimmer/lm_head_npu_bin/iron/q4k_mm.py.
+void muse_glimmer_npu_sequence::gen_lm_head_seq(npu_sequence* seq) {
+    static constexpr int y_arg_id = 0;
+    static constexpr int w_arg_id = 1;
+    static constexpr int x_arg_id = 2;
+    static constexpr int M_PER_ROUND = 32 * 32;
+    static constexpr int M_PER_COL = 32 * 4;
+    static constexpr npu_tiles ITs[] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr int X_PKT_ID = 0;
+    static constexpr int W_PKT_ID = 1;
+    static constexpr int NO_PKT = -1;
+    // rounds of shim BD sets in flight ahead of the y waits
+    static constexpr int LOOKAHEAD = 3;
+    const uint32_t D = desc.D;
+    assert(desc.vocab_size_padded % M_PER_ROUND == 0);
+    const int rounds = (int)(desc.vocab_size_padded / M_PER_ROUND);
+    // one column's four 32-row block rows, in bf16 units
+    const size_t W_PER_COL = (size_t)(M_PER_COL / 32) * (D / 256) * muse_glimmer_desc::Q4K_BLOCK_BYTES / sizeof(bf16);
+    const size_t W_PER_ROUND = W_PER_COL * std::size(ITs);
+    const size_t W_PER_STREAM = W_PER_COL / 2;   // lm_head_npu_layout put the two halves back to back
+    assert(W_PER_ROUND * rounds < (1ull << 32));
+
+    seq->clear_cmds();
+    seq->npu_dma_memcpy_nd(sizeof(bf16), x_arg_id, MM2S, ITs[0], npu_bd_id(bd_0), it_channel_0,
+        {0, 0, 0, 0}, {1, 1, 1, 2 * D}, {0, 0, 0, 1}, X_PKT_ID, 0, false, aggressive_cache);
+
+    for (int r = 0; r < rounds; r++) {
+        const int bd_offset = (r % (LOOKAHEAD + 1)) * 3;
+        const npu_bd_id bd_y = npu_bd_id(bd_1 + bd_offset);
+        const npu_bd_id bd_wa = npu_bd_id(bd_2 + bd_offset);
+        const npu_bd_id bd_wb = npu_bd_id(bd_3 + bd_offset);
+        for (size_t col = 0; col < std::size(ITs); col++) {
+            const size_t w_col_offset = r * W_PER_ROUND + col * W_PER_COL;
+            const uint32_t y_offset = r * M_PER_ROUND + col * M_PER_COL;
+            seq->npu_dma_memcpy_nd(sizeof(bf16), y_arg_id, S2MM, ITs[col], bd_y, it_channel_0,
+                {0, 0, 0, y_offset}, {1, 1, 1, (uint32_t)M_PER_COL}, {0, 0, 0, 1},
+                NO_PKT, 0, true, aggressive_cache);
+            // cores 0 and 1
+            seq->npu_dma_memcpy_nd(sizeof(bf16), w_arg_id, MM2S, ITs[col], bd_wa, it_channel_1,
+                {0, 0, 0, (uint32_t)w_col_offset}, {1, 1, 1, (uint32_t)W_PER_STREAM}, {0, 0, 0, 1},
+                NO_PKT, 0, false, aggressive_cache);
+            // cores 2 and 3; on column 0 this port also carries x, so both flows are packet switched
+            seq->npu_dma_memcpy_nd(sizeof(bf16), w_arg_id, MM2S, ITs[col], bd_wb, it_channel_0,
+                {0, 0, 0, (uint32_t)(w_col_offset + W_PER_STREAM)}, {1, 1, 1, (uint32_t)W_PER_STREAM}, {0, 0, 0, 1},
+                col == 0 ? W_PKT_ID : NO_PKT, 0, false, aggressive_cache);
+            if (r > LOOKAHEAD - 1) seq->npu_dma_wait(ITs[col], S2MM, it_channel_0);
+        }
+    }
+    for (size_t col = 0; col < std::size(ITs); col++) {
+        for (int i = 0; i < LOOKAHEAD; i++) seq->npu_dma_wait(ITs[col], S2MM, it_channel_0);
+    }
+    seq->cmds2seq();
 }

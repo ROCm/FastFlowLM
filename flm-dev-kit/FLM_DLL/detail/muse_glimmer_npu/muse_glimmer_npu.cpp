@@ -6,6 +6,7 @@
 /// \note See muse_glimmer_npu_detail.hpp for what one token runs.
 #include <omp.h>
 #include <chrono>
+#include <filesystem>
 #include "muse_glimmer_npu_detail.hpp"
 #include "npu_utils/runtime_wait.hpp"
 
@@ -37,6 +38,29 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         layer_full = layer_app_manager->create_app();
         layer_runlist = layer_app_manager->create_runlist();
         sequence = std::make_unique<muse_glimmer_npu_sequence>(desc, this->MAX_L);
+        // final norm + lm_head on the NPU (lm_head.xclbin, its own hw context);
+        // without it, or with MUSE_LMHEAD_HOST set, the lm_head runs on the host
+        const std::string lm_head_xclbin = utils::path_join(xclbin_dir, "lm_head.xclbin");
+        if (std::filesystem::exists(lm_head_xclbin) && std::getenv("MUSE_LMHEAD_HOST") == nullptr) {
+            lm_head_app_manager = npu->register_xclbin(lm_head_xclbin);
+            lm_head_app = lm_head_app_manager->create_app();
+            npu_lm_head = true;
+        } else {
+            header_print("WARNING", "muse_glimmer_npu: lm_head on the host");
+        }
+        // the prefill's dequant_mm / attention on the NPU (one xclbin, see
+        // muse_glimmer_prefill_overlay.hpp); without it the prefill runs on the host
+        const std::string overlay_xclbin = utils::path_join(xclbin_dir, "prefill_overlay.xclbin");
+        if (std::filesystem::exists(overlay_xclbin)) {
+            pctx->set_overlay(std::make_unique<muse_glimmer_prefill_overlay>(npu, overlay_xclbin, desc));
+            // the prefill matmuls on the acc16 unit, its own context (muse_glimmer_acc16.hpp)
+            const std::string acc16_xclbin = utils::path_join(xclbin_dir, "mm_acc16.xclbin");
+            if (std::filesystem::exists(acc16_xclbin) && std::getenv("MUSE_NO_ACC16") == nullptr) {
+                pctx->set_acc16(std::make_unique<muse_glimmer_acc16>(npu, acc16_xclbin, desc));
+            }
+        } else {
+            header_print("WARNING", "muse_glimmer_npu: no " << overlay_xclbin << ", prefill on the host");
+        }
     }
 
     // ---- per-layer buffers; sizes come from desc only ----
@@ -63,8 +87,20 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         x.memset((bf16)0.0f);
     }
     final_norm.resize(desc.D);
-    lm_head_weights = _alloc<u8>(desc.get_lm_head_w_size());
-    logits = _alloc<bf16>(desc.vocab_size_padded);
+    if (npu_lm_head) {
+        // the lm_head's buffers live in its own hw context (as flint_npu does): the two
+        // contexts share none, the hidden state is copied into lm_x
+        lm_x = lm_head_app.create_bo_buffer<bf16>(2 * desc.D);
+        lm_x.memset((bf16)0.0f);
+        lm_head_weights = lm_head_app.create_bo_buffer<u8>(desc.get_lm_head_w_size());
+        logits = lm_head_app.create_bo_buffer<bf16>(desc.vocab_size_padded);
+        // lm_head's arguments never change: one sequence and one run for every token
+        sequence->gen_lm_head_seq(lm_head_app.seq());
+        lm_head_run = lm_head_app.create_run(logits, lm_head_weights, lm_x);
+    } else {
+        lm_head_weights = _alloc<u8>(desc.get_lm_head_w_size());
+        logits = _alloc<bf16>(desc.vocab_size_padded);
+    }
     logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
     embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
 
@@ -101,8 +137,12 @@ void muse_glimmer_npu::Impl::load_weights(Q4NX& q4nx) {
         }
     }
     desc.load_final_norm(q4nx, final_norm.data());
-    desc.load_lm_head(q4nx, lm_head_weights);
+    desc.load_lm_head(q4nx, lm_head_weights, npu_lm_head);
     if (lm_head_weights.has_bo()) lm_head_weights.sync_to_device();
+    if (npu_lm_head) {
+        memcpy(lm_x.data() + desc.D, final_norm.data(), desc.D * sizeof(bf16));
+        lm_x.sync_to_device();
+    }
 
     // the prefill's buffers and threads now, not in the first prompt's time to first token
     pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
@@ -186,15 +226,29 @@ void muse_glimmer_npu::Impl::_run_tokens(const int* ids, int n) {
     current_context_length += n;
 }
 
-void muse_glimmer_npu::Impl::_lm_head(const bf16* h) {
+void muse_glimmer_npu::Impl::_lm_head_start(const bf16* h) {
     const int D = desc.D;
-    std::vector<bf16> xn(D);
-    muse_cpu::rms_norm_row(xn.data(), h, final_norm.data(), D, desc.rms_norm_eps);
-    muse_cpu::q4k_matrix m;
-    m.base = lm_head_weights.data();
-    m.K = D;
-    m.N = desc.vocab_size_padded;
-    muse_cpu::dequant_mm(logits.data(), m, xn.data(), 1);
+    if (npu_lm_head) {
+        // lm_x = [h | final norm (since load_weights)]
+        memcpy(lm_x.data(), h, D * sizeof(bf16));
+        lm_x.sync_to_device();
+        lm_head_run.start();
+    } else {
+        std::vector<bf16> xn(D);
+        muse_cpu::rms_norm_row(xn.data(), h, final_norm.data(), D, desc.rms_norm_eps);
+        muse_cpu::q4k_matrix m;
+        m.base = lm_head_weights.data();
+        m.K = D;
+        m.N = desc.vocab_size_padded;
+        muse_cpu::dequant_mm(logits.data(), m, xn.data(), 1);
+    }
+}
+
+void muse_glimmer_npu::Impl::_lm_head_finish() {
+    if (npu_lm_head) {
+        flm::npu::wait_for_completion(lm_head_run, "muse_glimmer lm_head");
+        logits.sync_from_device();
+    }
     // logits = cap * tanh(z * output_multiplier / cap)
     const float cap = desc.logit_softcap, mult = desc.output_multiplier;
     bf16* z = logits.data();
@@ -219,12 +273,16 @@ buffer<bf16> muse_glimmer_npu::Impl::forward(int id) {
         h = x.data();
     }
     const host_clock::time_point t1 = host_clock::now();
-    _lm_head(h);
+    _lm_head_start(h);
     const host_clock::time_point t2 = host_clock::now();
-    set_context_length(current_context_length);   // (NPU) the next token's sequences and runs
+    // (NPU) the next token's sequences and runs, while the lm_head runs
+    set_context_length(current_context_length);
+    const host_clock::time_point t3 = host_clock::now();
+    _lm_head_finish();
     if (time_host) {
-        std::cout << "[muse time] layers " << us_between(t0, t1) << " us, lm_head " << us_between(t1, t2)
-                  << " us, next token prep " << us_between(t2, host_clock::now()) << " us" << std::endl;
+        std::cout << "[muse time] layers " << us_between(t0, t1) << " us, lm_head start " << us_between(t1, t2)
+                  << " us, next token prep " << us_between(t2, t3) << " us, lm_head wait + cap "
+                  << us_between(t3, host_clock::now()) << " us" << std::endl;
     }
     return logits_valid;
 }
@@ -258,8 +316,9 @@ buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payloa
         _run_tokens(ids.data() + c0, n);
         last_rows = n;
     }
-    _lm_head(hidden.data() + (size_t)(last_rows - 1) * desc.D);
+    _lm_head_start(hidden.data() + (size_t)(last_rows - 1) * desc.D);
     set_context_length(current_context_length);
+    _lm_head_finish();
     return logits_valid;
 }
 

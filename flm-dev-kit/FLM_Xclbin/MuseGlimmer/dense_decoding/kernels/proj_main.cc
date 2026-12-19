@@ -195,6 +195,8 @@ void proj_main(
     int send_x_output
 )
 {
+    // round to nearest even on fp32 -> bf16 (the core default truncates)
+    aie::set_rounding(aie::rounding_mode::conv_even);
     float*    y_acc            = y_acc_buf;
     bfloat16* b_col_reduce_add = b_col_reduce_add_buf;
 

@@ -56,6 +56,10 @@ constexpr int   Q4NX_GROUP_SIZE     = 32;
 // FLM_Q4NX_Converter configs/muse_glimmer.json: QAT Q4_K, 4736-byte 32x256
 // blocks, plain column major.
 #define QUANT_TYPE __Q4_K__
+// Two-limb group sums and min-path column sums (kernels/qmm_core.h): at 0 the
+// bf16-rounded group sum and the high-limb-only sum x put a ~0.5-1% common
+// error on every projection, which 52 layers pile up past 2K tokens.
+#define QMM_LIMB_PRECISION 1
 constexpr int   PARALLEL_ROWS       = 32;
 #endif
 

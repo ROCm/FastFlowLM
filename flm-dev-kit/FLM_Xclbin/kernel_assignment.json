@@ -375,6 +375,8 @@
       "folder": "Muse-Glimmer-1.5-30B-NPU2",
       "kernels": {
         "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
+        "lm_head.xclbin": "xclbins-MuseGlimmer_lm_head_npu_bin",
+        "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
         "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay"
       }
     },

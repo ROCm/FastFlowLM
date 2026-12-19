@@ -751,11 +751,18 @@ prefilled by the prefill overlay into the decode KV caches: one xclbin that swit
 Q4_K dequant + bfp16 matmul (runtime row count, fused SwiGLU on the up|gate projection) and a
 causal flash attention (sliding window or full, 4 query heads per round); the host runs the norms,
 RoPE and the output gate in between. Without `prefill_overlay.xclbin` the prompt is prefilled on the
-host. The embedding, the final norm and the Q4_K lm_head (soft-capped) run on the host.
+host. The final norm and the Q4_K lm_head (202,752 padded rows) run on `lm_head.xclbin`, 32 cores, in
+their own hardware context; the embedding and the logit soft cap run on the host (without
+`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16.xclbin` in the folder (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` build, its own hardware context) the prompt's k|v|q|gate, o, up|gate +
+SwiGLU and down projections run on it, reading the decode Q4_K weights in place, and the overlay keeps the
+attention; `MUSE_NO_ACC16=1` turns it off.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
+| `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
 
 ### Qwen4

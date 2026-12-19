@@ -14,9 +14,15 @@
 ///       on the host (muse_glimmer_prefill_ops.hpp); the host-only engine
 ///       (MUSE_HOST=1) also runs its decode through this, one token at a time.
 ///
+///       With mm_acc16.xclbin as well (set_acc16) the four matmuls run on the acc16
+///       unit instead (muse_glimmer_acc16.hpp) and only the attention on the overlay;
+///       the norms, the attention gate and the residuals are then fused with the
+///       packs of the next matmul's bfp16 x (_acc16_layer).
+///
 ///       Environment (overlay only): MUSE_MM_HOST=1 keeps the dequant_mm on the host,
 ///       MUSE_ATTN_HOST=1 the attention; MUSE_MM_CHECK=1 runs every NPU dequant_mm
-///       on the host too and prints the cosine of the two (slow).
+///       on the host too and prints the cosine of the two (slow). MUSE_NO_ACC16=1
+///       keeps the matmuls on the overlay; MUSE_ACC16_MIN_L=n only from n tokens.
 #pragma once
 #include <cstdlib>
 #include <memory>
@@ -26,6 +32,7 @@
 #include "muse_glimmer_prefill_ops.hpp"
 #include "muse_glimmer_cpu_functions.hpp"
 #include "muse_glimmer_prefill_overlay.hpp"
+#include "muse_glimmer_acc16.hpp"
 
 /// \brief the decode buffers of one layer, which the prefill reads (weights) and
 ///        writes (KV cache) in place
@@ -53,6 +60,9 @@ public:
     void set_overlay(std::unique_ptr<muse_glimmer_prefill_overlay> o) { overlay = std::move(o); }
     bool has_overlay() const { return overlay != nullptr; }
 
+    /// \brief run the matmuls on the acc16 unit (with the overlay's attention)
+    void set_acc16(std::unique_ptr<muse_glimmer_acc16> a) { acc16 = std::move(a); }
+
     // ---- where each weight is in a layer's proj buffer (see muse_glimmer_model_def.cpp) ----
     muse_cpu::q4k_matrix kvqg(const buffer<u8>& proj) const;      // k | v | q | gate
     muse_cpu::q4k_matrix o(const buffer<u8>& proj) const;
@@ -62,7 +72,8 @@ public:
 private:
     muse_glimmer_desc& desc;
     std::unique_ptr<muse_glimmer_prefill_overlay> overlay;
-    bool npu_mm = false, npu_attn = false;   // this forward()'s choice
+    std::unique_ptr<muse_glimmer_acc16> acc16;
+    bool npu_mm = false, npu_attn = false, use_acc16 = false;   // this forward()'s choice
 
     /// \brief y = x W^T on the NPU (npu_mm) or the host; glu_piece: y = silu(gate) * up
     ///        of W's [up piece | gate piece] rows, [L][N / 2], else [L][N]
@@ -76,6 +87,10 @@ private:
 
     void _attention_block(int layer, bf16* x, int L, int pos0, muse_glimmer_layer_buffers& buf, uint32_t MAX_L);
     void _mlp(int layer, bf16* x, int L, muse_glimmer_layer_buffers& buf);
+    /// \brief one layer on acc16 + the overlay's attention: x_d holds the layer's packed input
+    ///        norm on entry, and the next layer's on exit (next_in_norm, nullptr for the last)
+    void _acc16_layer(int layer, bf16* x, int L, int pos0, muse_glimmer_layer_buffers& buf,
+                      const bf16* next_in_norm, uint32_t MAX_L);
 
     // MUSE_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
     enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_GLU_ADD, S_SYNC, S_COUNT };

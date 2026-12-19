@@ -835,6 +835,12 @@
         "xclbins-MuseGlimmer_dense_decoding"
       ]
     },
+    "MuseGlimmer/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_lm_head_npu_bin"
+      ]
+    },
     "MuseGlimmer/prefill_overlay": {
       "model_types": [],
       "artifacts": [

@@ -170,6 +170,8 @@ void rope(
     bf16* restrict rope_w
 )
 {
+    // round to nearest even on fp32 -> bf16 (the core default truncates)
+    aie::set_rounding(aie::rounding_mode::conv_even);
     constexpr int qkv_prod_lock = 0;
     constexpr int qkv_cons_lock = 1;
     constexpr int q_prod_lock = 2;

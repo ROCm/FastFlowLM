@@ -37,6 +37,12 @@ public:
     /// \param window keys the new token sees (sliding_window, or MAX_L for full attention)
     void gen_layer_seq(npu_sequence* seq, int L, uint32_t window);
 
+    /// \brief lm_head.xclbin (FLM_Xclbin/MuseGlimmer/lm_head_npu_bin): [x | final
+    ///        norm] in, final norm + Q4_K GEMV on 8 columns x 4 cores, bf16 logits
+    ///        (vocab_size_padded) out. Kernel arguments (logits, weights, x); the
+    ///        weights in lm_head_npu_layout order. Independent of L: built once.
+    void gen_lm_head_seq(npu_sequence* seq);
+
 private:
     muse_glimmer_desc& desc;
     uint32_t MAX_L;

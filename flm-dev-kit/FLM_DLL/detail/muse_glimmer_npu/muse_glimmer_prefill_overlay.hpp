@@ -70,6 +70,12 @@ public:
     /// \note No learned sinks: every head gets -max (adds nothing to the softmax).
     void attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache, int layer, bool sliding);
 
+    /// \brief the same with the q rows already in q_rows() (rows 0 .. L - 1, row stride DQ); the output
+    ///        is left in o_rows() (rows 0 .. L - 1, row stride DQ, synced to the host)
+    void attention_in_place(buffer<bf16>& kv_cache, int layer, bool sliding);
+    bf16* q_rows() { return q_buf.data(); }
+    const bf16* o_rows() const { return o_buf.data(); }
+
     /// \brief where a Q4_K matrix is in the weight buffer: row blocks in pairs
     ///        (muse_cpu::q4k_matrix), the 64-row chunks back to back
     struct dq_weight {

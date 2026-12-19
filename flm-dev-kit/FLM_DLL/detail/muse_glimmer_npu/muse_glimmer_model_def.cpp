@@ -49,6 +49,29 @@ size_t q4k_row_bytes(size_t rows, size_t in_dim) {
     return rows / QXNX_ROW_BLOCK_SIZE * (in_dim / QXNX_COL_BLOCK_SIZE) * Q4K_BLOCK;
 }
 
+/// lm_head.xclbin (FLM_Xclbin/MuseGlimmer/lm_head_npu_bin) order: bands of four
+/// 32-row block rows, one band per column and round; each half of a band (cores
+/// 0-1, cores 2-3) has its own shim channel, so a half's blocks sit back to back,
+/// its two rows interleaved block by block.
+void lm_head_npu_layout(u8* dst, const u8* src, size_t src_bytes, int col) {
+    constexpr int BAND = 4, PAIR = BAND / 2;
+    const int blocks_per_row = col / QXNX_COL_BLOCK_SIZE;
+    const int rows = (int)(src_bytes / Q4K_BLOCK / blocks_per_row);
+    assert(rows % BAND == 0);
+    u8* d = dst;
+    for (int r = 0; r < rows; r += BAND) {
+        for (int half = 0; half < 2; half++) {
+            for (int c = 0; c < blocks_per_row; c++) {
+                for (int i = 0; i < PAIR; i++) {
+                    const int row = r + half * PAIR + i;
+                    memcpy(d, src + ((size_t)row * blocks_per_row + c) * Q4K_BLOCK, Q4K_BLOCK);
+                    d += Q4K_BLOCK;
+                }
+            }
+        }
+    }
+}
+
 /// [up rows 0..n | gate rows 0..n | up rows n..2n | gate rows n..2n | ...], n = rows_per_piece,
 /// so every proj round holds matching up and gate rows for the GLU
 void interleave_up_gate(u8* out, const u8* up, const u8* gate, size_t rows, size_t rows_per_piece, size_t in_dim) {
@@ -156,13 +179,14 @@ void muse_glimmer_desc::load_layer(int layer_idx, Q4NX& q4nx, buffer<u8>& proj, 
 
 /// lm_head.weight, Q4_K, in the proj order (row blocks in pairs); the padding rows
 /// repeat real ones and are never read back (logits_valid stops at vocab_size)
-void muse_glimmer_desc::load_lm_head(Q4NX& q4nx, buffer<u8>& dst) {
+void muse_glimmer_desc::load_lm_head(Q4NX& q4nx, buffer<u8>& dst, bool npu_layout) {
     assert(dst.size() >= get_lm_head_w_size());
     buffer<u8> src = load_checked(q4nx, "lm_head.weight", q4k_row_bytes(vocab_size, D));
     buffer<u8> padded(get_lm_head_w_size());
     memcpy(padded.data(), src.data(), src.size());
     memset(padded.data() + src.size(), 0, padded.size() - src.size());
-    reorder_cpy(dst.data(), padded.data(), padded.size(), D, Q4K_BLOCK);
+    if (npu_layout) lm_head_npu_layout(dst.data(), padded.data(), padded.size(), D);
+    else reorder_cpy(dst.data(), padded.data(), padded.size(), D, Q4K_BLOCK);
 }
 
 void muse_glimmer_desc::load_final_norm(Q4NX& q4nx, bf16* dst) {

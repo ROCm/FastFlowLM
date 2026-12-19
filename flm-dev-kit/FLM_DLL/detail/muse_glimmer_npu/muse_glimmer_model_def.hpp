@@ -202,7 +202,9 @@ struct muse_glimmer_desc {
     void load_layer(int layer_idx, Q4NX& q4nx, buffer<u8>& proj, buffer<bf16>& rms, buffer<bf16>& rope_rms);
 
     /// @brief lm_head.weight (Q4_K), rows padded to vocab_size_padded
-    void load_lm_head(Q4NX& q4nx, buffer<u8>& dst);
+    /// @param npu_layout false: the proj order (row blocks in pairs) the host
+    ///        dequant_mm reads; true: lm_head.xclbin's order (lm_head_npu_layout)
+    void load_lm_head(Q4NX& q4nx, buffer<u8>& dst, bool npu_layout = false);
 
     /// @brief model.norm.weight as bf16 (D values)
     void load_final_norm(Q4NX& q4nx, bf16* dst);
