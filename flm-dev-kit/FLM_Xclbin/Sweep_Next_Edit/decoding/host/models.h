@@ -11,17 +11,20 @@
 namespace model_list {
     enum model_t {
         SWEEP_NEXT_EDIT_1_5B,
+        SWEEP_NEXT_EDIT_0_5B,
         UNKNOWN_MODEL
     };
 
     inline model_t get_model_type(const std::string& model_name) {
         if (model_name == "SWEEP_NEXT_EDIT_1_5B") return SWEEP_NEXT_EDIT_1_5B;
+        if (model_name == "SWEEP_NEXT_EDIT_0_5B") return SWEEP_NEXT_EDIT_0_5B;
         return UNKNOWN_MODEL;
     }
 
     inline std::string get_model_path(model_t model) {
         switch (model) {
             case SWEEP_NEXT_EDIT_1_5B: return "q4nx_files/Sweep-Next-Edit-1.5B-NPU2";
+            case SWEEP_NEXT_EDIT_0_5B: return "q4nx_files/Sweep-Next-Edit-0.5B-NPU2";
             default: return "UNKNOWN_MODEL";
         }
     }
@@ -29,6 +32,7 @@ namespace model_list {
     inline std::string get_reference_path(model_t model) {
         switch (model) {
             case SWEEP_NEXT_EDIT_1_5B: return "references/SWEEP_NEXT_EDIT_1_5B_ref.safetensors";
+            case SWEEP_NEXT_EDIT_0_5B: return "references/SWEEP_NEXT_EDIT_0_5B_ref.safetensors";
             default: return "UNKNOWN_MODEL";
         }
     }
@@ -36,6 +40,7 @@ namespace model_list {
     inline std::string get_layer_xclbin_path(model_t model) {
         switch (model) {
             case SWEEP_NEXT_EDIT_1_5B: return "build/SWEEP_NEXT_EDIT_1_5B/xclbins/layer.xclbin";
+            case SWEEP_NEXT_EDIT_0_5B: return "build/SWEEP_NEXT_EDIT_0_5B/xclbins/layer.xclbin";
             default: return "UNKNOWN_MODEL";
         }
     }
@@ -45,7 +50,7 @@ namespace model_list {
     }
 
     inline bool has_qkv_bias(model_t model) {
-        return model == SWEEP_NEXT_EDIT_1_5B;
+        return model == SWEEP_NEXT_EDIT_1_5B || model == SWEEP_NEXT_EDIT_0_5B;
     }
 
     inline std::vector<float> get_model_rotary_frequencies(model_t model, float theta, int head_dim) {
@@ -72,6 +77,7 @@ namespace model_list {
     inline rtp_addresses_t get_rtp_addresses(model_t model) {
         switch (model) {
             case SWEEP_NEXT_EDIT_1_5B: return {52224, 49664, 5120, 33536};
+            case SWEEP_NEXT_EDIT_0_5B: return {51200, 49664, 3072, 33280};
             default: return {0, 0, 0, 0};
         }
     }

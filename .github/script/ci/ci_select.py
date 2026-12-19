@@ -781,7 +781,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     xclbin_families = changes.xclbin_folders(head_catalog)
     # changes.kernel_index: the changed kernel files' outputs and the models
     # that load them, read as changes.py reads them (kernel_models).
-    kernels = changes.kernel_index(code, git, head_catalog, root)
+    kernels = changes.kernel_index(code, git, head_catalog, root, devkit_engines)
     tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
     # changes.py's reading of a pull request's model wiring (changes.model_wiring):
     # the registries' and the link list's lines reach their families alone.

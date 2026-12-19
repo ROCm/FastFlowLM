@@ -73,8 +73,13 @@ struct sweep_next_edit_desc {
     uint32_t vocab_size = 0;
     uint32_t vocab_size_padded = 0;
 
-    /// @brief prefill attention kernel: head_dim 128, 3 q heads per kv head
+    /// @brief prefill attention kernel: mha_d128_q3 (1.5B) or mha_d64_q4 (0.5B)
     mha_type_t mha_type = mha_d128_q3;
+    /// @brief RTP addresses of the decode layer.xclbin of this size (its rtp_addresses.txt)
+    uint32_t rtp_rms_addr = 0;
+    uint32_t rtp_proj_addr = 0;
+    uint32_t rtp_qk_addr = 0;
+    uint32_t rtp_kv_addr = 0;
     /// @brief smallest context this model is willing to run with.
     uint32_t min_max_length = 4096;
     /// @brief rope buffer length in bf16: cos/sin, k_shift, bq, bv
@@ -125,11 +130,22 @@ struct sweep_next_edit_desc {
         rms_eps = config.get<f32>("rms_norm_eps", 1e-6f);
         const f32 rope_theta = config.get<f32>("rope_theta", 1000000.0f);
 
-        // the one layer.xclbin built so far (FLM_Xclbin/Sweep_Next_Edit/decoding, SWEEP_NEXT_EDIT_1_5B)
-        if (D != 1536 || DH != 128 || num_heads != 12 || num_kv_heads != 4 || intermediate_size != 9216) {
+        // the layer.xclbin builds of FLM_Xclbin/Sweep_Next_Edit/decoding, one MODEL_TYPE per size
+        if (D == 1536 && DH == 128 && num_heads == 12 && num_kv_heads == 4 && intermediate_size == 9216) {
+            mha_type = mha_d128_q3;
+            rtp_rms_addr = 52224;
+            rtp_proj_addr = 49664;
+            rtp_qk_addr = 5120;
+            rtp_kv_addr = 33536;
+        } else if (D == 1024 && DH == 64 && num_heads == 16 && num_kv_heads == 4 && intermediate_size == 5120) {
+            mha_type = mha_d64_q4;
+            rtp_rms_addr = 51200;
+            rtp_proj_addr = 49664;
+            rtp_qk_addr = 3072;
+            rtp_kv_addr = 33280;
+        } else {
             throw std::runtime_error("sweep_next_edit_npu: no kernels for this shape (hidden_size " + std::to_string(D) + ")");
         }
-        mha_type = mha_d128_q3;
 
         inv_freq.resize(DH / 2);
         for (uint32_t i = 0; i < DH / 2; i++) {

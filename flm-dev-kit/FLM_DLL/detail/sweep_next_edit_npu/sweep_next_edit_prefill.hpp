@@ -29,9 +29,11 @@
 #define PREFILL_PROF_TICK(name) do {} while (0)
 #endif
 
-/// The prefill attention sequence for attn.xclbin (FLM_Xclbin generic_prefill_attention, DH 128, 3 q heads per kv head).
-/// A copy of detail/mha MHA::Impl::_gen_mha_seq_d128_q3, which is written for 24 q / 8 kv heads: there the fourth
-/// compute unit starts at q head 18 and kv head 6. Here those are 3 * Heads / 4 and Heads / 4.
+/// The prefill attention sequences for attn.xclbin (FLM_Xclbin generic_prefill_attention).
+/// 1.5B, DH 128, 3 q heads per kv head: a copy of detail/mha MHA::Impl::_gen_mha_seq_d128_q3, which is written for
+/// 24 q / 8 kv heads: there the fourth compute unit starts at q head 18 and kv head 6. Here those are 3 * Heads / 4
+/// and Heads / 4.
+/// 0.5B, DH 64, 4 q heads per kv head: a copy of detail/mha MHA::Impl::_gen_mha_seq_d64_q4.
 namespace sne_mha {
 
 static constexpr uint32_t L_BEGIN_ADDR = 15360;
@@ -231,6 +233,142 @@ inline void gen_mha_seq_d128_q3(npu_sequence* seq, const int num_kv_heads, const
     seq->cmds2seq();
 }
 
+static constexpr uint32_t D64_L_BEGIN_ADDR = 59392;
+static constexpr uint32_t D64_L_END_ADDR = 12416;
+static constexpr uint32_t D64_WINDOW_SIZE_ADDR = 45184;
+static constexpr int D64_CT_CHUNK = 32;
+static constexpr int D64_CHUNK = D64_CT_CHUNK * 8;
+static constexpr int D64_HEAD_DIM = 64;
+
+inline void gen_mha_seq_d64_q4(npu_sequence* seq, const int num_kv_heads, const uint32_t L_begin, const uint32_t L_end, const uint32_t MAX_L, const bool is_sliding_window, const int WINDOW_SIZE){
+    static constexpr npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+    static constexpr int num_cu = 4;
+    const int lc = D64_CT_CHUNK;
+    const int Heads = num_kv_heads * 4;
+    const int DH = D64_HEAD_DIM;
+    const int Num_of_d_in_KV_cache = num_kv_heads / 2;
+    const uint32_t KV_CACHE_SIZE = MAX_L * DH * num_kv_heads * 2;
+    if (L_begin >= L_end || L_begin % D64_CHUNK != 0 || L_end % D64_CHUNK != 0 || is_sliding_window){
+        throw std::runtime_error("sweep_next_edit_npu: mha parameter check failed");
+    }
+    seq->clear_cmds();
+
+    int using_window_size = is_sliding_window ? WINDOW_SIZE : (L_end);
+    for (int row = 2; row < 6; row++){
+        for (int col = 0; col < 8; col++){
+            npu_tiles tile = get_tile(row, col);
+            seq->rtp_write(tile, D64_L_BEGIN_ADDR, L_begin);
+            seq->rtp_write(tile, D64_L_END_ADDR, L_end);
+            seq->rtp_write(tile, D64_WINDOW_SIZE_ADDR, using_window_size);
+        }
+    }
+    int all_data_size = L_end - L_begin;
+    const int data_per_round = D64_CHUNK;
+    const int down_rounds = (all_data_size + data_per_round - 1) / data_per_round;
+
+    for (int head = 0; head < Heads / num_cu; head++){
+        for (int round = 0; round < down_rounds; round++){
+            int Lq_current = L_begin + round * data_per_round;
+            int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
+            int kv_length = Lq_current - kv_begin + data_per_round;
+            int bd_offset = (round % 2) * 8;
+
+            for (int cu = 0; cu < num_cu; cu++){
+                int head_offset = head * num_cu + cu;
+                for (int col = 0; col < 2; col++){
+                    // receive y
+                    size_t y_offset = head_offset * DH + (round * data_per_round + col * lc * 4) * DH * Heads;
+                    seq->npu_dma_memcpy_nd(
+                        2, 0,
+                        S2MM, IT[cu][col],
+                        (npu_bd_id)(bd_offset + 0), it_channel_0,
+                        {0, 0, 0, (uint32_t)y_offset},
+                        {1, 1, (uint32_t)4 * lc, (uint32_t)(DH)},
+                        {0, 0, (uint32_t)DH * Heads, 1},
+                        -1, 0, true
+                    );
+                }
+                // send q
+                size_t q_offset = head_offset * DH + round * data_per_round * DH * Heads;
+                seq->npu_dma_memcpy_nd(
+                    2, 1,
+                    MM2S, IT[cu][0],
+                    (npu_bd_id)(bd_offset + 1), it_channel_0,
+                    {0, 0, 0, (uint32_t)q_offset},
+                    {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                    {0, 0, (uint32_t)DH * Heads, 1},
+                    -1, 0, false
+                );
+                seq->npu_dma_memcpy_nd(
+                    2, 1,
+                    MM2S, IT[cu][0],
+                    (npu_bd_id)(bd_offset + 2), it_channel_1,
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
+                    {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                    {0, 0, (uint32_t)DH * Heads, 1},
+                    -1, 0, false
+                );
+            } // cu
+
+            int kv_head_offset = head;
+            int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
+            int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
+            size_t k_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[1][1],
+                (npu_bd_id)(bd_offset + 3), it_channel_0,
+                {0, 0, 0, (uint32_t)k_offset},
+                {1, (uint32_t)kv_length / 256, (uint32_t)256, (uint32_t)(DH)},
+                {0, (uint32_t)256 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            size_t v_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache + KV_CACHE_SIZE / 2;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[1][1],
+                (npu_bd_id)(bd_offset + 4), it_channel_1,
+                {0, 0, 0, (uint32_t)v_offset},
+                {1, (uint32_t)kv_length / 256, (uint32_t)256, (uint32_t)(DH)},
+                {0, (uint32_t)256 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            if (round > 0){
+                for (int cu = 0; cu < num_cu; cu++){
+                    for (int col = 0; col < 2; col++){
+                        seq->npu_dma_wait(
+                            IT[cu][col],
+                            S2MM,
+                            it_channel_0
+                        );
+                    } // col
+                } // cu
+            }// round > 0
+        }// round
+        for (int cu = 0; cu < num_cu; cu++){
+            for (int col = 0; col < 2; col++){
+                seq->npu_dma_wait(
+                    IT[cu][col],
+                    S2MM,
+                    it_channel_0
+                );
+            } // col
+        } // cu
+    } // head
+    seq->cmds2seq();
+}
+
+/// @brief chunk of the attention kernel: L_begin / L_end of a call are multiples of it
+inline int chunk_of(mha_type_t t) { return t == mha_d64_q4 ? D64_CHUNK : CHUNK; }
+
+inline void gen_mha_seq(mha_type_t t, npu_sequence* seq, const int num_kv_heads, const uint32_t L_begin, const uint32_t L_end, const uint32_t MAX_L){
+    if (t == mha_d64_q4) {
+        gen_mha_seq_d64_q4(seq, num_kv_heads, L_begin, L_end, MAX_L, false, -1);
+    } else {
+        gen_mha_seq_d128_q3(seq, num_kv_heads, L_begin, L_end, MAX_L, false, -1);
+    }
+}
+
 }  // namespace sne_mha
 
 inline bf16 sne_bf16_rne(f32 f) {
@@ -343,8 +481,10 @@ struct sweep_next_edit_prefill_context {
         }
         this->mm.init(npu, this->mm_app_manager, desc->D, desc->DQ, desc->DK, desc->DV, desc->intermediate_size);
         this->mha_engine = this->mha_app_manager->create_app();
-        if (desc->DH != (uint32_t)sne_mha::HEAD_DIM || desc->num_heads != 3 * desc->num_kv_heads) {
-            throw std::runtime_error("sweep_next_edit_npu: the prefill attention kernel needs DH 128 and 3 q heads per kv head");
+        const bool d128_q3 = desc->mha_type == mha_d128_q3 && desc->DH == (uint32_t)sne_mha::HEAD_DIM && desc->num_heads == 3 * desc->num_kv_heads;
+        const bool d64_q4 = desc->mha_type == mha_d64_q4 && desc->DH == (uint32_t)sne_mha::D64_HEAD_DIM && desc->num_heads == 4 * desc->num_kv_heads;
+        if (!d128_q3 && !d64_q4) {
+            throw std::runtime_error("sweep_next_edit_npu: no prefill attention kernel for this head_dim / q heads per kv head");
         }
         this->w.resize(desc->num_hidden_layers);
         this->bq.resize(desc->num_hidden_layers);
@@ -355,7 +495,7 @@ struct sweep_next_edit_prefill_context {
 #endif
     }
 
-    uint32_t get_chunk_size() { return sne_mha::CHUNK; }
+    uint32_t get_chunk_size() { return sne_mha::chunk_of(desc->mha_type); }
 
     void set_max_length(uint32_t MAX_L) {
         this->MAX_L = MAX_L;
@@ -401,7 +541,7 @@ struct sweep_next_edit_prefill_context {
         sweep_next_edit_prefill_shape s;
         s.L_in = L_in;
         s.L_begin = L_begin;
-        const int chunk = sne_mha::CHUNK;
+        const int chunk = sne_mha::chunk_of(desc->mha_type);
         s.L_begin_chunked = (L_begin / chunk) * chunk;
         s.L_offset = L_begin - s.L_begin_chunked;
         s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + L_MIN - 1) / L_MIN * L_MIN;
@@ -430,8 +570,8 @@ struct sweep_next_edit_prefill_context {
         this->q.sync_to_device();
 
         if (this->L_begin_chunked_old != s.L_begin_chunked || this->L_end_chunked_old != s.L_end_chunked) {
-            sne_mha::gen_mha_seq_d128_q3(this->mha_engine.seq(), (int)desc->num_kv_heads,
-                s.L_begin_chunked, s.L_end_chunked, this->MAX_L, false, -1);
+            sne_mha::gen_mha_seq(desc->mha_type, this->mha_engine.seq(), (int)desc->num_kv_heads,
+                s.L_begin_chunked, s.L_end_chunked, this->MAX_L);
             this->L_begin_chunked_old = s.L_begin_chunked;
             this->L_end_chunked_old = s.L_end_chunked;
             this->_drop_attn_runlists();
@@ -616,15 +756,21 @@ struct sweep_next_edit_prefill_context {
     }
 
     /// @brief attention on the host for small batches: skips the two xclbin switches of the NPU attention.
-    ///        fp32, causal, 3 q heads per kv head; output rows as the NPU kernel writes them.
+    ///        fp32, causal, G q heads per kv head (G <= 4, DH <= 128, DH % 16 == 0); output rows as the NPU kernel
+    ///        writes them.
     void _attn_cpu(const sweep_next_edit_prefill_shape& s, buffer<bf16>& kv_cache) {
         const int DH = (int)desc->DH;
         const int DQ = (int)desc->DQ;
         const int DK = (int)desc->DK;
         const int n_kv = (int)desc->num_kv_heads;
+        const int G = (int)(desc->num_heads / desc->num_kv_heads);
+        const int NI = DH / 16;
         const int per_plane = n_kv / 2;
         const int L_total = s.L_begin + s.L_in;
         const f32 scale = 1.0f / std::sqrt((f32)DH);
+        if (G > 4 || NI > 8 || DH % 16 != 0) {
+            throw std::runtime_error("sweep_next_edit_npu: host attention takes at most 4 q heads per kv head and DH <= 128");
+        }
         if (s.L_begin > 0) {
             const size_t n = (size_t)s.L_begin * (DK / 2);
             sne_npu::sync_from_device_range(kv_cache, this->K03_offset, n);
@@ -654,35 +800,30 @@ struct sweep_next_edit_prefill_context {
         const int items = n_kv * s.L_in;
         #pragma omp parallel num_threads(sne_host_threads())
         {
-            std::vector<f32> sc((size_t)3 * L_total);
+            std::vector<f32> sc((size_t)G * L_total);
             #pragma omp for schedule(dynamic, 4)
             for (int idx = items - 1; idx >= 0; idx--) {
                 const int kh = idx % n_kv;
                 const int t = idx / n_kv;
                 const int P = s.L_begin + t + 1;
-                const bf16* qrow = this->q.data() + (size_t)(s.L_offset + t) * DQ + (size_t)3 * kh * DH;
+                const bf16* qrow = this->q.data() + (size_t)(s.L_offset + t) * DQ + (size_t)G * kh * DH;
                 const f32* kbase = kf + (size_t)kh * L_total * DH;
                 const f32* vbase = vf + (size_t)kh * L_total * DH;
-                __m512 qv[3][8];
-                for (int h = 0; h < 3; h++) {
-                    for (int i = 0; i < 8; i++) qv[h][i] = sne_load_bf16x16(qrow + h * DH + 16 * i);
+                __m512 qv[4][8];
+                for (int h = 0; h < G; h++) {
+                    for (int i = 0; i < NI; i++) qv[h][i] = sne_load_bf16x16(qrow + h * DH + 16 * i);
                 }
                 for (int j = 0; j < P; j++) {
                     const f32* kr = kbase + (size_t)j * DH;
-                    __m512 a0 = _mm512_setzero_ps();
-                    __m512 a1 = _mm512_setzero_ps();
-                    __m512 a2 = _mm512_setzero_ps();
-                    for (int i = 0; i < 8; i++) {
+                    __m512 a[4];
+                    for (int h = 0; h < G; h++) a[h] = _mm512_setzero_ps();
+                    for (int i = 0; i < NI; i++) {
                         const __m512 kv = _mm512_loadu_ps(kr + 16 * i);
-                        a0 = _mm512_fmadd_ps(qv[0][i], kv, a0);
-                        a1 = _mm512_fmadd_ps(qv[1][i], kv, a1);
-                        a2 = _mm512_fmadd_ps(qv[2][i], kv, a2);
+                        for (int h = 0; h < G; h++) a[h] = _mm512_fmadd_ps(qv[h][i], kv, a[h]);
                     }
-                    sc[j] = _mm512_reduce_add_ps(a0) * scale;
-                    sc[(size_t)L_total + j] = _mm512_reduce_add_ps(a1) * scale;
-                    sc[(size_t)2 * L_total + j] = _mm512_reduce_add_ps(a2) * scale;
+                    for (int h = 0; h < G; h++) sc[(size_t)h * L_total + j] = _mm512_reduce_add_ps(a[h]) * scale;
                 }
-                for (int h = 0; h < 3; h++) {
+                for (int h = 0; h < G; h++) {
                     f32* sh = sc.data() + (size_t)h * L_total;
                     f32 mx = sh[0];
                     for (int j = 1; j < P; j++) mx = std::max(mx, sh[j]);
@@ -696,16 +837,16 @@ struct sweep_next_edit_prefill_context {
                     }
                     const f32 inv = 1.0f / _mm512_reduce_add_ps(sumv);
                     __m512 o[8];
-                    for (int i = 0; i < 8; i++) o[i] = _mm512_setzero_ps();
+                    for (int i = 0; i < NI; i++) o[i] = _mm512_setzero_ps();
                     for (int j = 0; j < P; j++) {
                         const __m512 pj = _mm512_set1_ps(sh[j]);
                         const f32* vr = vbase + (size_t)j * DH;
-                        for (int i = 0; i < 8; i++) o[i] = _mm512_fmadd_ps(pj, _mm512_loadu_ps(vr + 16 * i), o[i]);
+                        for (int i = 0; i < NI; i++) o[i] = _mm512_fmadd_ps(pj, _mm512_loadu_ps(vr + 16 * i), o[i]);
                     }
-                    bf16* out = this->attn_out.data() + (size_t)(s.L_offset + t) * DQ + (size_t)(3 * kh + h) * DH;
+                    bf16* out = this->attn_out.data() + (size_t)(s.L_offset + t) * DQ + (size_t)(G * kh + h) * DH;
                     const __m512 invv = _mm512_set1_ps(inv);
                     alignas(64) uint16_t tmp[16];
-                    for (int i = 0; i < 8; i++) {
+                    for (int i = 0; i < NI; i++) {
                         sne_store_bf16x16_rne(tmp, _mm512_mul_ps(o[i], invv));
                         std::memcpy(static_cast<void*>(out + 16 * i), tmp, sizeof(tmp));
                     }

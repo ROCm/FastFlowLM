@@ -47,9 +47,9 @@ struct sweep_next_edit_npu_sequence::Impl{
     ///        it holds carry the byte offsets the weight DMAs index by.
     const sweep_next_edit_desc* desc = nullptr;
 
-    // RTP addresses of the Sweep_Next_Edit/decoding build, see the ctor
-    static constexpr uint32_t l_qk_address = 5120;
-    static constexpr uint32_t proj_addr = 49664;
+    // RTP addresses of the Sweep_Next_Edit/decoding build of this size, from sweep_next_edit_desc
+    uint32_t l_qk_address;
+    uint32_t proj_addr;
     uint32_t l_kv_address;
     uint32_t l_begin_mha_address;
     uint32_t l_end_mha_address;

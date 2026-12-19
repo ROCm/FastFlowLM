@@ -473,6 +473,7 @@
         "sweep-next-edit"
       ],
       "models": [
+        "sweep-next-edit:0.5b",
         "sweep-next-edit:1.5b"
       ],
       "uses": []

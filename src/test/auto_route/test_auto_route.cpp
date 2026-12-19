@@ -1170,7 +1170,7 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(sig, {t3_b, t3_a}, {}, settings));
     }
 
-    // Complete 89-tag disposition snapshot (8/23/14/30/14) + non-scoped backend isolation.
+    // Complete 90-tag disposition snapshot (8/23/14/31/14) + non-scoped backend isolation.
     {
         const std::vector<std::string_view> t0 = {
             "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
@@ -1200,7 +1200,7 @@ void test_wp71_capability_routing() {
             "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
             "llama3.2:1b", "llama3.2:3b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3-tk:4b",
             "qwen3-it:4b", "qwen2.5-it:3b", "qwen2.5vl-it:3b", "gemma3-oga-hipep:4b",
-            "minicpm-v-4.7-oga-hipep:1b",
+            "minicpm-v-4.7-oga-hipep:1b", "sweep-next-edit:0.5b",
         };
         const std::vector<std::string_view> excl = {
             "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
@@ -1209,7 +1209,7 @@ void test_wp71_capability_routing() {
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
             "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 8 && t1.size() == 23 && t2.size() == 14 && t3.size() == 30 && excl.size() == 14);
+        CHECK(t0.size() == 8 && t1.size() == 23 && t2.size() == 14 && t3.size() == 31 && excl.size() == 14);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };
