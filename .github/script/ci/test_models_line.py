@@ -1,0 +1,866 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""A pull request's Test models line (changes.py "The Test models line"):
+how changes.py reads it from the description, what it outputs with and
+without it (nothing changes without one), its report of what the usual
+selection would test that no listed model covers, the comment
+test-models-comment.yml renders from that report (main's code, the report
+anyone's), the merge queue's check against the pull request's run, the
+shadow selector's agreement, what npu_test runs for the listed models, the
+staged kernels devkit_stage.py reports, and the wiring in build-and-test.yml,
+detect-changes and the comment workflow, evaluated as GitHub would.
+
+    python3 .github/script/ci/test_models_line.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import changes  # noqa: E402
+import ci_select  # noqa: E402
+import devkit_stage  # noqa: E402
+import test_devkit_stage as tds  # noqa: E402
+import test_merge_queue as tmq  # noqa: E402
+from npu_test.plan import PANELS, Model, Plan  # noqa: E402
+
+SCRIPT = HERE / "changes.py"
+REPO = changes.REPO_ROOT
+WORKFLOW = REPO / ".github/workflows/build-and-test.yml"
+COMMENT = REPO / ".github/workflows/test-models-comment.yml"
+DETECT = REPO / ".github/actions/detect-changes/action.yml"
+HEAD = "f" * 40
+
+
+def model_list(**entries) -> str:
+    """model_list.json text: id (name__tag) -> (family, size GB, extra fields)."""
+    models: dict = {}
+    for mid, (family, size, *extra) in entries.items():
+        base, tag = mid.split("__")
+        entry = {"name": f"{base}-{tag}", "size": size * 1e9, "details": {"family": family}}
+        for more in extra:
+            entry.update(more)
+        models.setdefault(base, {})[tag] = entry
+    return json.dumps({"model_path": "models", "models": models})
+
+
+CATALOG = model_list(
+    **{"qwen3__0.6b": ("qwen3", 0.6), "qwen3__4b": ("qwen3", 4),
+       "qwen3.5__0.8b": ("qwen3.5", 0.8), "qwen3.5__2b": ("qwen3.5", 2), "qwen3.5__4b": ("qwen3.5", 4),
+       "qwen3.5-dflash2__9b": ("qwen3.5-dflash2", 1, {"base_model": "qwen3.5:9b"}),
+       "qwen3.5__9b": ("qwen3.5", 9),
+       "d3__edge": ("d3", 0.6, {"label": ["decision"]}), "d3__lite": ("d3", 0.8, {"label": ["decision"]}),
+       "whisper-v3__turbo": ("whisper-v3", 0.6, {"label": ["transcription"], "asr": True}),
+       "gemma4-it__e2b": ("gemma4e", 3, {"asr": True}), "gemma4-it__e4b": ("gemma4e", 5, {"asr": True}),
+       "lfm3__1.7b": ("lfm3", 1.7),
+       "qwen3.5-oga-hipep__9b": ("qwen3.5", 7.5),
+       "minicpm-v-4.7-oga-hipep__1b": ("minicpm-v-4.7", 1),
+       "qwen3-core__0.6b": ("qwen3", 0.6, {"supported_platforms": ["dev04"]})})
+
+
+def decision(**fields) -> changes.Decision:
+    """A pull request's decision with these fields (suites: every one)."""
+    d = changes.Decision(suites=None, pull_request=True)
+    for key, value in fields.items():
+        setattr(d, key, value)
+    return d
+
+
+def with_line(d: changes.Decision, body: str, catalog: str = CATALOG) -> changes.Decision:
+    changes.apply_models_line(d, body, catalog)
+    return d
+
+
+def cli(*args: str, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=check,
+                          env={**os.environ, **(env or {})})
+
+
+def outputs_of(text: str) -> dict:
+    return dict(l.split("=", 1) for l in text.splitlines() if "=" in l and ":" not in l.split("=")[0])
+
+
+class Line(unittest.TestCase):
+    """What counts as the line, and which models it names."""
+
+    def tags(self, body: str):
+        return changes.models_line_tags(body)
+
+    def test_markdown_decoration_and_case(self):
+        for line in ("Test models: qwen3:0.6b, d3:edge",
+                     "test MODELS:qwen3:0.6b d3:edge",
+                     "- Test models: `qwen3:0.6b`, `d3:edge`",
+                     "* **Test models:** qwen3:0.6b,d3:edge.",
+                     "1. **Test models**: _qwen3:0.6b_ d3:edge",
+                     "> `Test models:` (qwen3:0.6b), [d3:edge]",
+                     "   __Test models__:   qwen3:0.6b ,, d3:edge;"):
+            with self.subTest(line=line):
+                got = self.tags(f"Intro\n\n{line}\r\nOutro")
+                self.assertEqual(got[:2], ["qwen3:0.6b", "d3:edge"])
+        # Punctuation around a tag goes, inside it stays.
+        self.assertEqual(self.tags("Test models: qwen3.6-moe:35b-a3b."), ["qwen3.6-moe:35b-a3b"])
+
+    def test_every_line_counts_in_order_without_repeats(self):
+        body = "Test models: b:1, a:1\nsome text\n- test models: a:1, c:1\n"
+        self.assertEqual(self.tags(body), ["b:1", "a:1", "c:1"])
+
+    def test_what_does_not_show_does_not_count(self):
+        for body in ("<!-- Test models: qwen3:0.6b -->",
+                     "<!--\nTest models: qwen3:0.6b\n-->",
+                     "<!-- never closed\nTest models: qwen3:0.6b",
+                     "```\nTest models: qwen3:0.6b\n```",
+                     "~~~~md\nTest models: qwen3:0.6b\n~~~~",
+                     "Run with Test models: qwen3:0.6b in a sentence",
+                     "## Test models: qwen3:0.6b",
+                     "Test-models: qwen3:0.6b", "Test models qwen3:0.6b", ""):
+            with self.subTest(body=body):
+                self.assertIsNone(self.tags(body))
+        # Text after a closed comment or fence counts again.
+        self.assertEqual(self.tags("<!-- x -->\n```\ncode\n```\nTest models: a:1"), ["a:1"])
+        # A shorter fence of the same kind does not close a longer one.
+        self.assertIsNone(self.tags("````\n```\nTest models: a:1\n````"))
+
+    def test_a_line_without_models_is_an_error(self):
+        for body in ("Test models:", "Test models: `` , ;", "Test models: a:1\n**Test models:**"):
+            with self.subTest(body=body):
+                with self.assertRaises(changes.ModelsLineError) as cm:
+                    self.tags(body)
+                self.assertEqual(cm.exception.kind, "empty")
+
+    def test_catalog_models_only_with_the_closest_named(self):
+        cat = changes.load_catalog(CATALOG)
+        self.assertEqual(changes.check_line_models(["QWEN3:0.6B", "d3:edge", "qwen3:0.6b"], cat),
+                         ["qwen3:0.6b", "d3:edge"])
+        with self.assertRaises(changes.ModelsLineError) as cm:
+            changes.check_line_models(["qwen3:0.6", "d3:edge", "nope<b>:1"], cat)
+        message = str(cm.exception)
+        self.assertEqual(cm.exception.kind, "unknown")
+        self.assertIn("`qwen3:0.6` (closest: qwen3:0.6b", message)
+        # Anyone's text: shown only in a safe spelling.
+        self.assertIn("`nope?b?:1`", message)
+        self.assertIn("qwen3:0.6b", cm.exception.suggestions)
+        # An NPU entry no test runner's platform runs.
+        with self.assertRaises(changes.ModelsLineError) as cm:
+            changes.check_line_models(["qwen3-core:0.6b"], cat)
+        self.assertEqual(cm.exception.kind, "unrunnable")
+        self.assertIn("dev04", str(cm.exception))
+
+    def test_only_a_pull_request_and_its_merge_queue_entry_read_it(self):
+        body = "Test models: qwen3:0.6b, qwen3.5-oga-hipep:9b"
+        for event, want in (("pull_request", ["qwen3:0.6b", "qwen3.5-oga-hipep:9b"]),
+                            ("merge_group", ["qwen3:0.6b", "qwen3.5-oga-hipep:9b"]),
+                            ("push", None), ("schedule", None), ("", None)):
+            with self.subTest(event=event):
+                d = changes.Decision(suites=None, pull_request=event == "pull_request",
+                                     merge_group=event == "merge_group", push=event == "push")
+                with_line(d, body)
+                self.assertEqual(d.test_models, want)
+        d = with_line(decision(), body)
+        self.assertEqual(d.test_gpu, ["qwen3.5-oga-hipep:9b"])
+        # No description read, or none with the line: nothing.
+        self.assertIsNone(with_line(decision(), "No line here").test_models)
+        d = decision()
+        changes.apply_models_line(d, None, CATALOG)
+        self.assertIsNone(d.test_models)
+
+
+class Outputs(unittest.TestCase):
+    """The outputs: the usual ones as they are, and the list's for the jobs."""
+
+    def test_without_a_line_every_output_is_as_before(self):
+        cat = changes.load_catalog(CATALOG)
+        for files in (["src/server/server.cpp"], ["docs/x.md"], ["src/model_list.json"], None, []):
+            for body in (None, "no line", "<!-- Test models: qwen3:0.6b -->"):
+                with self.subTest(files=files, body=body):
+                    plain = changes.decide(files, None, CATALOG, pull_request=True)
+                    plain.pull_request = True
+                    d = changes.decide(files, None, CATALOG, pull_request=True)
+                    d.pull_request = True
+                    changes.apply_models_line(d, body, CATALOG)
+                    out = d.outputs()
+                    self.assertEqual(out, plain.outputs())
+                    self.assertEqual({k: v for k, v in out.items() if k.startswith("test_models")},
+                                     dict.fromkeys(("test_models_list", "test_models", "test_models_hipep",
+                                                    "test_models_source", "test_models_bench"), ""))
+        self.assertTrue(cat)
+
+    def test_with_a_line(self):
+        d = decision(new_models=["qwen3.5-dflash2:9b"], gpu_models={"minicpm-v-4.7-oga-hipep:1b"})
+        with_line(d, "Test models: gemma4-it:e4b, qwen3.5-oga-hipep:9b, qwen3:0.6b, qwen3.5-dflash2:9b")
+        out = d.outputs()
+        self.assertEqual(out["test_models_list"], "gemma4-it:e4b,qwen3.5-oga-hipep:9b,qwen3:0.6b,qwen3.5-dflash2:9b")
+        # The line's NPU models, then those the change adds it does not name.
+        self.assertEqual(out["test_models"], "gemma4-it:e4b,qwen3:0.6b,qwen3.5-dflash2:9b")
+        self.assertEqual(out["test_models_hipep"], "qwen3.5-oga-hipep:9b,minicpm-v-4.7-oga-hipep:1b")
+        self.assertEqual(out["test_models_source"], "gemma4-it:e4b")
+        self.assertEqual(d.models_added(), ["minicpm-v-4.7-oga-hipep:1b"])
+        self.assertIn("Test models line: 4 model(s) listed, 1 added for their new weights", out["summary"])
+        # The usual selection's outputs stay as they were: the jobs leave them out.
+        plain = decision(new_models=["qwen3.5-dflash2:9b"], gpu_models={"minicpm-v-4.7-oga-hipep:1b"})
+        for key, value in plain.outputs().items():
+            if key != "summary" and not key.startswith("test_models"):
+                self.assertEqual(out[key], value, key)
+
+    def test_the_benches_bench_the_listed_picks(self):
+        class Sel:
+            known, bench, shared, reasons = True, ["qwen3.5:4b", "qwen3:0.6b"], [], []
+        d = with_line(decision(bench_selection=Sel()), "Test models: qwen3:0.6b")
+        self.assertEqual(d.outputs()["test_models_bench"], '["qwen3:0.6b"]')
+        d = with_line(decision(bench_selection=Sel()), "Test models: d3:edge")
+        self.assertEqual(d.outputs()["test_models_bench"], "")
+
+    def test_a_new_model_never_goes_untested(self):
+        d = with_line(decision(new_models=["qwen3.5:9b"]), "Test models: d3:edge")
+        self.assertEqual(d.models_npu(), ["d3:edge", "qwen3.5:9b"])
+
+
+class Report(unittest.TestCase):
+    """What the usual selection tests that no listed model covers."""
+
+    def report(self, d: changes.Decision, body: str, engines=None) -> dict:
+        with_line(d, body)
+        return changes.models_line_report(d, changes.load_catalog(CATALOG), engines)
+
+    def items(self, report: dict) -> dict:
+        return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in report["items"]}
+
+    def test_families_kernels_and_the_panel(self):
+        d = decision(families={"qwen3.5-dflash2", "d3"}, code_families={"lfm3", "qwen3"},
+                     kernel_models={"qwen3.5:0.8b": "qwen3.5", "qwen3.5:4b": "qwen3.5"},
+                     kernel_outputs={"xclbins-a": {"qwen3.5:0.8b": "qwen3.5"},
+                                     "xclbins-b": {"qwen3.5:4b": "qwen3.5", "qwen3.5:2b": "qwen3.5"}},
+                     kernel_sizes={"qwen3.5:0.8b": (0.8e9, 0.8e9, True), "qwen3.5:4b": (4e9, 4e9, True)},
+                     unconfined="src/common/x.cpp belongs to no model family", unconfined_kinds={"shared"},
+                     panel_kinds={"server"})
+        report = self.report(d, "Test models: qwen3.5:2b, qwen3:4b")
+        self.assertEqual(self.items(report), {
+            # Every model of a family in full: any of it covers it; the
+            # smallest would.
+            ("family", "d3"): (["d3:edge"], []),
+            ("family", "qwen3.5-dflash2"): (["qwen3.5-dflash2:9b"], []),
+            # A family reached through code: one model; qwen3:4b covers qwen3.
+            ("one-model", "lfm3"): (["lfm3:1.7b"], []),
+            # A kernel output: any model that loads it covers it.
+            ("kernel", "xclbins-a"): (["qwen3.5:0.8b"], ["qwen3.5:0.8b"]),
+            # A panel: only all of its models.
+            ("panel", "model"): (["qwen3:0.6b"], ["src/common/x.cpp"])})
+        self.assertEqual(report["list"], ["qwen3.5:2b", "qwen3:4b"])
+        self.assertEqual(report["jobs"]["npu"], ["qwen3.5:2b", "qwen3:4b"])
+
+    def test_engines_hipep_source_and_untested_models(self):
+        engines = changes.DevkitEngines({"d3_npu": {"families": ["d3"], "models": [], "uses": ["qwen3_5vl_npu"]},
+                                         "qwen3_5vl_npu": {"families": ["qwen3.5"], "models": [], "uses": []}},
+                                        frozenset())
+        d = decision(devkit_families={"d3", "qwen3.5"}, devkit_build={"d3_npu", "qwen3_5vl_npu"},
+                     devkit_areas={"dll"}, hipep=True, source_build=True, gpu_smallest={})
+        items = self.items(self.report(d, "Test models: qwen3.5:2b", engines))
+        self.assertEqual(items[("engine", "d3")], (["d3:edge"], ["d3_npu", "qwen3_5vl_npu"]))
+        self.assertNotIn(("engine", "qwen3.5"), items)
+        self.assertEqual(items[("hipep", "oga-hipep")], ([changes.HIPEP_SMOKE_MODEL], []))
+        self.assertEqual(items[("source", "models-from-source")], (list(changes.SOURCE_TEST_MODELS), []))
+        self.assertEqual(items[("extension", changes.EXTENSION_TEST_MODEL)], ([], []))
+        # An oga-hipep model with no HIPEP job, an NPU one with no NPU suite.
+        d = decision(suites=set(), run_tests=True, hipep=False)
+        d.build_only = ["debian/control"]
+        items = self.items(self.report(d, "Test models: qwen3.5-oga-hipep:9b, qwen3:0.6b"))
+        self.assertEqual(items, {("untested", "qwen3.5-oga-hipep:9b"): ([], ["hipep"]),
+                                 ("untested", "qwen3:0.6b"): ([], ["npu"])})
+
+    def test_the_whole_tier_and_unmapped_kernels(self):
+        d = decision(tier_block="src/model_list.json", kernel_outputs=None,
+                     kernel_models={"qwen3.5:0.8b": "qwen3.5", "qwen3.5:4b": "qwen3.5"})
+        items = self.items(self.report(d, "Test models: d3:edge"))
+        self.assertEqual(items, {("tier", "pr"): ([], ["src/model_list.json"]),
+                                 ("kernel-family", "qwen3.5"): (["qwen3.5:0.8b"], [])})
+        # Everything covered: no item.
+        self.assertEqual(self.report(decision(families={"d3"}, suites={"decision"}), "Test models: d3:lite")["items"],
+                         [])
+
+
+class CheckReport(unittest.TestCase):
+    """The comment renders a pull request run's artifact: anyone's."""
+
+    def good(self) -> dict:
+        d = decision(families={"d3"}, unconfined="src/x.cpp", unconfined_kinds={"shared"}, panel_kinds={"server"})
+        with_line(d, "Test models: qwen3:0.6b")
+        return json.loads(json.dumps(changes.models_line_report(d, changes.load_catalog(CATALOG), None)))
+
+    def test_its_own_reports_pass(self):
+        report = self.good()
+        self.assertEqual(changes.check_models_report(report, "changes")["list"], ["qwen3:0.6b"])
+        error = changes.models_line_error_report(changes.ModelsLineError("x", "unknown", ["qwen3:0.6b"]))
+        self.assertEqual(changes.check_models_report(error, "changes"),
+                         {"error": {"kind": "unknown", "suggestions": ["qwen3:0.6b"]}})
+        staged = {"version": 1, "source": "devkit-stage",
+                  "items": [{"kind": "staged-kernel", "subject": "blob " + "a" * 40, "via": ["qwen3:0.6b"],
+                             "cover": ["qwen3:0.6b"]}]}
+        self.assertEqual(len(changes.check_models_report(staged, "devkit-stage")["items"]), 1)
+
+    def test_anything_else_fails(self):
+        def bad(change):
+            report = self.good()
+            change(report)
+            with self.assertRaises(ValueError):
+                changes.check_models_report(report, "changes")
+
+        for name, change in {
+            "version": lambda r: r.update(version=2),
+            "source": lambda r: r.update(source="devkit-stage"),
+            "html in a model": lambda r: r["list"].append("<img src=x>:1"),
+            "a mention": lambda r: r["added"].append("@someone:1"),
+            "a link in a subject": lambda r: r["items"][0].update(subject="[x](https://e.example)"),
+            "a newline": lambda r: r["items"][0].update(subject="a\n| forged | row |"),
+            "a pipe": lambda r: r["items"][0]["via"].append("a|b"),
+            "a kind": lambda r: r["items"][0].update(kind="script"),
+            "a field": lambda r: r["items"][0].update(note="hi"),
+            "a job": lambda r: r["jobs"].update(evil=[]),
+            "not a bool": lambda r: r["runs"].update(npu="yes"),
+            "too many": lambda r: r.update(list=["a:1"] * 101),
+            "an untested reason": lambda r: r["items"].append(
+                {"kind": "untested", "subject": "qwen3:0.6b", "via": ["text"], "cover": []}),
+            "an error kind": lambda r: r.update(error={"kind": "boom", "suggestions": []}),
+        }.items():
+            with self.subTest(case=name):
+                bad(change)
+
+
+class Comment(unittest.TestCase):
+    """The comment: the marker, the record of the list, and this file's text."""
+
+    def body(self, changes_report, devkit_report=None) -> str:
+        return changes.models_line_comment(changes_report, devkit_report, "123", HEAD, "ROCm/FastFlowLM")
+
+    def test_a_run_with_the_line(self):
+        d = decision(families={"d3"}, new_models=["qwen3.5:9b"])
+        with_line(d, "Test models: qwen3:0.6b, qwen3.5:2b")
+        report = changes.check_models_report(
+            json.loads(json.dumps(changes.models_line_report(d, changes.load_catalog(CATALOG), None))), "changes")
+        staged = changes.check_models_report(
+            {"version": 1, "source": "devkit-stage", "items": [
+                {"kind": "staged-kernel", "subject": "xclbins-k", "via": ["qwen3.5:0.8b"], "cover": ["qwen3.5:0.8b"]},
+                {"kind": "family", "subject": "d3", "via": [], "cover": ["d3:edge"]}]}, "devkit-stage")
+        body = self.body(report, staged)
+        lines = body.splitlines()
+        self.assertEqual(lines[0], changes.TEST_MODELS_MARKER)
+        record = changes.TEST_MODELS_RECORD.search(body)
+        self.assertEqual(record.groups(), (HEAD, "123", "qwen3:0.6b,qwen3.5:2b"))
+        self.assertIn("| Added for their new weights | `qwen3.5:9b` |", body)
+        self.assertIn("| family `d3` |", body)
+        self.assertIn("| staged kernel `xclbins-k` |", body)
+        # The same item from both reports is one row.
+        self.assertEqual(body.count("| family `d3` |"), 1)
+        # No HTML but the two comment lines; links only to the run.
+        self.assertEqual([l for l in lines if "<" in l], lines[:2])
+        self.assertEqual(re.findall(r"\]\((\S+)\)", body), ["https://github.com/ROCm/FastFlowLM/actions/runs/123"])
+
+    def test_no_line_and_a_line_that_cannot_be_used(self):
+        body = self.body(None)
+        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(3), "")
+        self.assertIn("tested no Test models list: the description has no **Test models** line, or the run did "
+                      "not get as far as reading it", body)
+        error = changes.check_models_report(changes.models_line_error_report(
+            changes.ModelsLineError("Test models: `x`", "unknown", ["qwen3:0.6b"])), "changes")
+        body = self.body(error)
+        self.assertEqual(changes.TEST_MODELS_RECORD.search(body).group(3), "")
+        self.assertIn("a tag of it is no model of src/model_list.json", body)
+        self.assertIn("Close matches: `qwen3:0.6b`", body)
+
+    def test_the_cli_reads_the_downloaded_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = with_line(decision(families={"d3"}), "Test models: qwen3:0.6b")
+            changes.write_models_report(root / "changes" / "report.json",
+                                        changes.models_line_report(d, changes.load_catalog(CATALOG), None))
+            out = cli("--test-models-comment", str(root), "--run-id", "77", "--head-sha", HEAD)
+            body = json.loads(out.stdout)["body"]
+            self.assertTrue(body.startswith(changes.TEST_MODELS_MARKER + "\n"))
+            self.assertIn("models=qwen3:0.6b -->", body)
+            # A report this file did not write as it is: no comment.
+            (root / "changes" / "report.json").write_text('{"version": 1, "source": "changes", "list": "x"}')
+            res = cli("--test-models-comment", str(root), "--run-id", "77", "--head-sha", HEAD, check=False)
+            self.assertEqual((res.returncode, res.stdout), (1, ""))
+            self.assertIn("cannot be used", res.stderr)
+
+
+class FakeApi:
+    """The GitHub reads models_line_guard makes: the pull request's head,
+    and its comments, one answer per call (the last repeats)."""
+
+    def __init__(self, head: str, comments: list):
+        self.head = head
+        self.answers = comments
+        self.calls = 0
+
+    def get(self, path, params=None):
+        if path.startswith("pulls/"):
+            return {"head": {"sha": self.head}}
+        self.calls += 1
+        return self.answers[min(self.calls, len(self.answers)) - 1]
+
+
+def comment(head: str, models: str, run: str = "9", login: str = changes.TEST_MODELS_BOT,
+            updated: str = "2026-12-18T10:00:00Z") -> dict:
+    body = (f"{changes.TEST_MODELS_MARKER}\n<!-- flm-test-models-record head={head} run={run} models={models} -->\n"
+            "### Test models\n")
+    return {"user": {"login": login}, "body": body, "updated_at": updated}
+
+
+class Guard(unittest.TestCase):
+    """A merge queue entry tests its list only when its pull request's run
+    on its head tested the same one."""
+
+    REF = "refs/heads/gh-readonly-queue/main/pr-1551-" + "b" * 40
+    LEAD = "the test list changed after the last PR run; re-run the PR"
+
+    def guard(self, api, models, wait=60):
+        sleeps = []
+        clock = iter(range(0, 10000, 20))
+        why = changes.models_line_guard(api, self.REF, models, wait=wait, pause=20,
+                                        sleep=sleeps.append, clock=lambda: next(clock))
+        return why, sleeps
+
+    def test_the_same_list_in_any_order(self):
+        api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b,qwen3.5-dflash2:9b")]])
+        self.assertEqual(self.guard(api, ["qwen3.5-dflash2:9b", "qwen3.5:2b"]), (None, []))
+
+    def test_another_list(self):
+        api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b")]])
+        why, _ = self.guard(api, ["qwen3.5:2b", "d3:edge"])
+        self.assertTrue(why.startswith(self.LEAD))
+        self.assertIn("tested qwen3.5:2b, and its description now names qwen3.5:2b, d3:edge", why)
+        # A run with no line recorded none.
+        why, _ = self.guard(FakeApi(HEAD, [[comment(HEAD, "")]]), ["d3:edge"])
+        self.assertIn("tested with no Test models line", why)
+
+    def test_it_waits_for_the_record_of_the_run_on_its_head(self):
+        # The comment of the run on the head comes once that run completes.
+        old = comment("c" * 40, "qwen3.5:2b", updated="2026-12-18T09:00:00Z")
+        api = FakeApi(HEAD, [[old], [old], [old, comment(HEAD, "d3:edge", updated="2026-12-18T11:00:00Z")]])
+        self.assertEqual(self.guard(api, ["d3:edge"]), (None, [20, 20]))
+        # Never: it fails after the wait.
+        why, sleeps = self.guard(FakeApi(HEAD, [[old]]), ["qwen3.5:2b"])
+        self.assertIn("not a run on its head", why)
+        self.assertEqual(sleeps, [20, 20])
+        why, _ = self.guard(FakeApi(HEAD, [[]]), ["qwen3.5:2b"])
+        self.assertIn("has no Test models comment", why)
+
+    def test_only_the_bots_comment_counts(self):
+        forged = comment(HEAD, "d3:edge", login="someone", updated="2026-12-18T12:00:00Z")
+        api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b"), forged]])
+        why, _ = self.guard(api, ["d3:edge"])
+        self.assertIn("tested qwen3.5:2b", why)
+
+    def test_pages_and_a_bad_ref(self):
+        page = [comment(HEAD, "x:1", updated="2026-12-18T00:00:00Z")] + [{"user": {"login": "a"}, "body": "hi"}] * 99
+        api = FakeApi(HEAD, [page, [comment(HEAD, "d3:edge")]])
+        self.assertEqual(self.guard(api, ["d3:edge"])[0], None)
+        self.assertIn("names no pull request", changes.models_line_guard(FakeApi(HEAD, [[]]), "refs/heads/x", ["a:1"]))
+
+    def test_the_cli(self):
+        res = cli("--test-models-guard", "d3:edge", check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("--test-models-guard needs --queue-ref", res.stderr)
+        res = cli("--queue-ref", self.REF, "--files", "x", check=False)
+        self.assertIn("--queue-ref is for --queue-judge or --test-models-guard", res.stderr)
+
+
+class Cli(unittest.TestCase):
+    """changes.py with --pr-body-file, as the changes job runs it."""
+
+    def run_cli(self, body: str, *args: str, check: bool = True):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "body.md"
+            path.write_text(body, encoding="utf-8")
+            report = Path(tmp) / "out" / "report.json"
+            res = cli("--files", "src/server/server.cpp", "--pr-body-file", str(path),
+                      "--test-models-report", str(report), *args, check=check)
+            return res, (json.loads(report.read_text()) if report.is_file() else None)
+
+    def test_a_line(self):
+        res, report = self.run_cli("Test models: qwen3:0.6b", "--event", "pull_request")
+        out = outputs_of(res.stdout)
+        self.assertEqual((out["test_models_list"], out["test_models"]), ("qwen3:0.6b", "qwen3:0.6b"))
+        self.assertEqual(report["list"], ["qwen3:0.6b"])
+        self.assertIn("changes: Test models: not covered: | panel `server`", res.stdout)
+
+    def test_off_a_pull_request_the_line_is_not_read(self):
+        res, report = self.run_cli("Test models: qwen3:0.6b", "--event", "push")
+        self.assertEqual(outputs_of(res.stdout)["test_models_list"], "")
+        self.assertIsNone(report)
+
+    def test_a_line_that_cannot_be_used_fails(self):
+        res, report = self.run_cli("Test models: qwen3:0.66b", "--event", "merge_group", check=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("::error title=Test models::Test models: no model of src/model_list.json is `qwen3:0.66b`",
+                      res.stdout)
+        self.assertEqual(report["error"]["kind"], "unknown")
+        self.assertIn("qwen3:0.6b", report["error"]["suggestions"])
+
+    def test_the_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, output = Path(tmp) / "summary.md", Path(tmp) / "out.txt"
+            body = Path(tmp) / "body.md"
+            body.write_text("Test models: qwen3:0.6b")
+            cli("--files", "src/server/server.cpp", "--event", "pull_request", "--pr-body-file", str(body),
+                "--github-output", env={"GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)})
+            text = summary.read_text()
+            self.assertIn("### Test models", text)
+            self.assertIn("| Listed | `qwen3:0.6b` |", text)
+            self.assertIn("test_models_list=qwen3:0.6b\n", output.read_text())
+
+
+class Selectors(unittest.TestCase):
+    """ci_select.py applies the line as changes.py does: the same outputs."""
+
+    def test_both_selectors_agree(self):
+        for files, body in ((["src/server/server.cpp"], "Test models: qwen3:0.6b, d3:edge"),
+                            (["src/model_list.json"], "Test models: qwen3.5-oga-hipep:9b"),
+                            (["docs/a.md"], "Test models: qwen3:0.6b"),
+                            (["src/server/server.cpp"], "no line")):
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(files=files, body=body, event=event):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "b.md"
+                        path.write_text(body)
+                        args = ci_select.argparse.Namespace(
+                            base="", head="HEAD", files=files, repo=REPO, swap_verified="", swap_carried="",
+                            event=event, pr_body_file=str(path))
+                        inp = ci_select.gather(args)
+                        inp.head_catalog = CATALOG
+                        manifest = ci_select.Manifest.load(REPO / ci_select.MANIFEST)
+                        ours = ci_select.select_outputs(inp, manifest)[0]
+                        legacy = ci_select.legacy_outputs(inp)
+                        self.assertEqual({k: v for k, v in legacy.items() if k != "summary"},
+                                         {k: v for k, v in ours.items() if k not in ("summary", "windows")})
+                        listed = event != "push" and "Test models" in body
+                        self.assertEqual(bool(legacy["test_models_list"]), listed)
+
+
+def runner_plan(listed: list, host: str, part_suites=None) -> Plan:
+    cat = {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9), Model(id="llama3.2:1b", family="llama3", size=1e9),
+        Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
+        Model(id="d3:edge", family="d3", size=0.6e9, labels=["decision"]),
+        Model(id="d3:lite", family="d3", size=0.8e9, labels=["decision"]),
+        Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
+        Model(id="embed-gemma:300m", family="embed-gemma", size=0.3e9, labels=["embeddings"]),
+        Model(id="qwen3.5:2b", family="qwen3.5", size=2e9),
+        Model(id="qwen3.5-oga-hipep:9b", family="qwen3.5", size=7.5e9, backend="oga-hipep"))}
+    return Plan(cat, "pr", [], only_models=list(listed), required=list(listed), host_os=host)
+
+
+class NpuTestPlan(unittest.TestCase):
+    """What npu_test runs for a list (the jobs pass it as --models and as
+    --required-models, and no family, panel or kernel pick): each listed
+    model in every suite of its kind, and nothing else."""
+
+    def test_each_model_in_every_suite_of_its_kind(self):
+        listed = ["qwen3.5:2b", "gemma4-it:e2b", "d3:edge", "whisper-v3:turbo", "qwen3.5-oga-hipep:9b"]
+        for host in ("linux", "windows"):
+            p = runner_plan(listed, host)
+            with self.subTest(host=host):
+                self.assertEqual(p.chat(), ["qwen3.5:2b", "gemma4-it:e2b"])
+                self.assertEqual(set(p.suite("api")), {"qwen3.5:2b", "gemma4-it:e2b"})
+                self.assertEqual(set(p.suite("prefix_cache")), {"qwen3.5:2b", "gemma4-it:e2b"})
+                self.assertEqual(p.suite("asr_chat"), ["gemma4-it:e2b"])
+                self.assertEqual(p.suite("whisper"), ["whisper-v3:turbo"])
+                self.assertEqual(p.suite("decision"), ["d3:edge"])
+                for name in ("serving", "embedding", "rerank", "tts"):
+                    self.assertEqual(p.suite(name), [], name)
+                # Nothing but the listed NPU models loads, the oga-hipep one
+                # being Test Windows HIPEP's.
+                self.assertEqual(set(p.planned(["chat", "serving", "prefix_cache", "api", "embedding", "rerank",
+                                                "decision", "asr"])), set(listed) - {"qwen3.5-oga-hipep:9b"})
+        # A fixed list's model runs its suite when listed.
+        self.assertEqual(runner_plan(["qwen3:0.6b"], "linux").suite("serving"), ["qwen3:0.6b"])
+        self.assertEqual(runner_plan(["d3:lite"], "linux").chat(), [])
+
+
+class Staging(tds.StageCase):
+    """devkit_stage.py --test-models: the staged kernels no listed model loads."""
+
+    def setUp(self):
+        super().setUp()
+        assignment, catalog = json.loads(json.dumps(tds.ASSIGNMENT)), json.loads(json.dumps(tds.CATALOG))
+        assignment["models"]["big:8b"] = {"folder": "Big-8B-NPU2",
+                                          "kernels": {"attn.xclbin": "xclbins-a", "layer.xclbin": "xclbins-b"}}
+        catalog["models"]["qwen3"]["0.6b"]["size"] = 6e8
+        catalog["models"]["big"] = {"8b": {"name": "Big-8B-NPU2", "size": 8e9, "details": {"family": "big"}}}
+        self.write_json("flm-dev-kit/FLM_Xclbin/kernel_assignment.json", assignment)
+        self.write_json("src/model_list.json", catalog)
+        for rel, text in (("Big-8B-NPU2/attn.xclbin", "attn"), ("Big-8B-NPU2/layer.xclbin", "layer")):
+            self.write(f"src/xclbins/{rel}", f"old {text}")
+            p = self.xclbins / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"new {text}", encoding="utf-8")
+
+    def items(self, listed: str, report: Path) -> tuple[dict, str, dict]:
+        code, text, out = self.stage("--test-models", listed, "--test-models-report", str(report),
+                                     families="", kernels=["qwen3:0.6b", "big:8b"])
+        self.assertEqual(code, 0, text)
+        data = json.loads(report.read_text())
+        changes.check_models_report(data, "devkit-stage")
+        return {i["subject"]: (i["kind"], i["cover"], i["via"]) for i in data["items"]}, text, out
+
+    def test_the_staged_kernels_no_listed_model_loads(self):
+        report = self.tmp / "report" / "report.json"
+        # xclbins-a, staged into both folders, is loaded by qwen3:0.6b and
+        # big:8b; xclbins-b by big:8b alone.
+        items, text, out = self.items("qwen3:0.6b", report)
+        self.assertEqual(items, {"xclbins-b": ("staged-kernel", ["big:8b"], ["big:8b"])})
+        self.assertIn("#### Test models", text)
+        self.assertIn("| staged kernel `xclbins-b` |", text)
+        items, _, _ = self.items("d3:lite", report)
+        self.assertEqual(items, {"xclbins-a": ("staged-kernel", ["qwen3:0.6b"], ["qwen3:0.6b", "big:8b"]),
+                                 "xclbins-b": ("staged-kernel", ["big:8b"], ["big:8b"])})
+        # An empty list (no NPU model of the line): every staged kernel.
+        items, _, _ = self.items("", report)
+        self.assertEqual(set(items), {"xclbins-a", "xclbins-b"})
+        self.assertEqual(self.items("big:8b", report)[0], {})
+        # The usual selection stays in the outputs (the jobs leave it out),
+        # and without a line nothing is reported.
+        report.unlink()
+        code, text, plain = self.stage(families="", kernels=["qwen3:0.6b", "big:8b"])
+        self.assertEqual(out, plain)
+        self.assertNotIn("Test models", text)
+        self.assertFalse(report.exists())
+
+
+def job(name: str) -> str:
+    return tmq.job(tmq.read(WORKFLOW), name)
+
+
+def step_with(block: str, key: str) -> str:
+    """The expression of a `key: ${{ ... }}` line of a job (the first)."""
+    m = re.search(rf"^ +{re.escape(key)}: (\$\{{\{{.*\}}\}})$", block, re.M)
+    return m.group(1)
+
+
+def ctx(outputs: dict, staged: dict | None = None, part: str = "chat", event: str = "pull_request") -> dict:
+    c = tmq.context(event, outputs=outputs)
+    if staged is not None:
+        c["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true", **staged}}
+    c["matrix"] = {"part": part}
+    return c
+
+
+PORTABLE = ("test-lin-xrt-portable", "test-win-xrt", "test-lin-hrx-portable", "test-win-hrx")
+# The test step's inputs before the Test models line, which a run without
+# one must still evaluate to.
+BEFORE = {
+    "required-models": "${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.{req} "
+                       "|| needs.changes.outputs.new-models }}",
+    "families": "${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families "
+                "|| needs.changes.outputs.families }}",
+    "one-model-families": "${{ needs.devkit-stage.outputs.staged == 'true' && "
+                          "needs.devkit-stage.outputs.one-model-families "
+                          "|| needs.changes.outputs.one-model-families }}",
+    "kernel-models": "${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models "
+                     "|| needs.changes.outputs.kernel-models }}",
+    "families-only": "${{ needs.changes.outputs.families-only }}",
+    "panel": "${{ needs.changes.outputs.panel }}",
+    "models": "${{ inputs.models }}",
+}
+SELECTION = {"new-models": "qwen3.5-dflash2:9b", "families": "qwen3.5-dflash2", "one-model-families": "d3",
+             "kernel-models": "qwen3.5:0.8b", "families-only": "false", "panel": "model"}
+STAGED = {"required": "qwen3.5-dflash2:9b", "hrx-required": "qwen3.5-dflash2:9b", "families": "qwen3.5-dflash2",
+          "one-model-families": "d3,qwen3.5", "kernel-models": "qwen3.5:0.8b,qwen3.8-mtp:27b",
+          "suites": "all", "hrx-suites": "chat"}
+LIST = {"test-models-list": "qwen3.5-dflash2:9b,qwen3.5:2b", "test-models": "qwen3.5-dflash2:9b,qwen3.5:2b"}
+
+
+class Workflow(unittest.TestCase):
+    """build-and-test.yml with and without a line, as GitHub evaluates it."""
+
+    def test_without_a_line_the_test_inputs_are_as_before(self):
+        for jid in PORTABLE:
+            block = job(jid)
+            req = "hrx-required" if "hrx" in jid else "required"
+            for staged in (None, STAGED):
+                for outputs in ({}, SELECTION, {**SELECTION, "test-models-list": ""}):
+                    for key, before in BEFORE.items():
+                        with self.subTest(job=jid, staged=bool(staged), outputs=outputs, key=key):
+                            c = ctx(outputs, staged)
+                            self.assertEqual(tmq.text(tmq.evaluate(step_with(block, key), c)),
+                                             tmq.text(tmq.evaluate(before.replace("{req}", req), c)))
+
+    def test_with_a_line_the_list_and_nothing_else(self):
+        for jid in PORTABLE:
+            block = job(jid)
+            for staged in (None, STAGED):
+                with self.subTest(job=jid, staged=bool(staged)):
+                    c = ctx({**SELECTION, **LIST}, staged)
+                    got = {key: tmq.text(tmq.evaluate(step_with(block, key), c)) for key in BEFORE}
+                    self.assertEqual(got, {"required-models": LIST["test-models"], "models": LIST["test-models"],
+                                           "families": "", "one-model-families": "", "kernel-models": "",
+                                           "families-only": "", "panel": ""})
+                    # The listed models are required: downloaded whatever their size.
+                    minutes = tmq.value(block, "timeout-minutes", 4)
+                    self.assertEqual(tmq.text(tmq.evaluate(minutes, ctx(LIST))), "600")
+                    self.assertEqual(tmq.text(tmq.evaluate(minutes, ctx({}))), "120")
+
+    def part_runs(self, jid: str) -> str:
+        source = job(jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+        return " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+
+    def test_a_part_runs_with_a_listed_model_and_without_the_panels_split(self):
+        from npu_test.run import part_suites
+        for jid in PORTABLE:
+            output = "hrx-suites" if "hrx" in jid else "suites"
+            expr = self.part_runs(jid)
+            for part in ("chat", "rest"):
+                # A line with no NPU model, and the change adds none: nothing.
+                with self.subTest(job=jid, part=part):
+                    c = ctx({output: "all", "test-models-list": "qwen3.5-oga-hipep:9b", "test-models": ""}, part=part)
+                    self.assertEqual(tmq.text(tmq.evaluate(expr, c)), "false")
+                # With one, the split run.py makes without a panel (the
+                # test step passes none).
+                for suites in ("api,asr", "chat", "decision", "all"):
+                    with self.subTest(job=jid, part=part, suites=suites):
+                        c = ctx({output: suites, "panel": "server", **LIST}, part=part)
+                        names = list(changes.SUITES) if suites == "all" else suites.split(",")
+                        self.assertEqual(tmq.text(tmq.evaluate(expr, c)), str(bool(part_suites(names, part))).lower())
+
+    def test_the_models_from_source_and_extension_jobs(self):
+        wf = tmq.read(WORKFLOW)
+        for jid in ("test-lin-source-portable", "test-win-source"):
+            block = job(jid)
+            with self.subTest(job=jid):
+                self.assertTrue(tmq.runs(wf, jid, tmq.context("pull_request")))
+                self.assertFalse(tmq.runs(wf, jid, tmq.context("pull_request", outputs=LIST)))
+                listed = {**LIST, "test-models-source": "gemma4-it:e4b"}
+                self.assertTrue(tmq.runs(wf, jid, tmq.context("pull_request", outputs=listed)))
+                self.assertEqual(tmq.evaluate(step_with(block, "models"), ctx(listed)), "gemma4-it:e4b")
+                self.assertEqual(tmq.evaluate(step_with(block, "models"), ctx({})), "gemma4-it:e2b,gemma4-it:e4b")
+                # The literal is changes.py's SOURCE_TEST_MODELS.
+                self.assertIn(f"|| '{','.join(changes.SOURCE_TEST_MODELS)}' }}}}", step_with(block, "models"))
+        for jid in ("test-lin-extension-xrt", "test-lin-extension-hrx", "test-win-extension-xrt",
+                    "test-win-extension-hrx"):
+            with self.subTest(job=jid):
+                self.assertIn(f"          models: {changes.EXTENSION_TEST_MODEL}\n", job(jid))
+                self.assertTrue(tmq.runs(wf, jid, tmq.context("pull_request")))
+                self.assertFalse(tmq.runs(wf, jid, tmq.context("pull_request", outputs=LIST)))
+
+    def test_test_windows_hipep(self):
+        block = job("test-win-hipep")
+        plain = {"hipep-families": "qwen3.5", "hipep-smoke": changes.HIPEP_SMOKE_MODEL,
+                 "hipep-core-only": changes.HIPEP_SMOKE_MODEL}
+        listed = {**plain, **LIST, "test-models-hipep": "qwen3.5-oga-hipep:9b"}
+        for key, without, with_list in (("families", "qwen3.5", ""),
+                                        ("models", changes.HIPEP_SMOKE_MODEL, "qwen3.5-oga-hipep:9b"),
+                                        ("core-only-models", changes.HIPEP_SMOKE_MODEL, "")):
+            with self.subTest(key=key):
+                self.assertEqual(tmq.text(tmq.evaluate(step_with(block, key), ctx(plain))), without)
+                self.assertEqual(tmq.text(tmq.evaluate(step_with(block, key), ctx(listed))), with_list)
+
+    def test_pick_hipep_machines(self):
+        step = tmq.step(job("changes"), "Pick HIPEP machines")
+        run = step.split("        run: |\n", 1)[1]
+        script = "\n".join(l[10:] for l in run.splitlines())
+        script = script.replace("python3 .github/script/ci/hipep_machines.py", "echo hipep_machines")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            for listed, models, want_out, want_args in (
+                    ("false", "", "", "--models " + changes.HIPEP_SMOKE_MODEL),
+                    ("true", "", "machines=[]", None),
+                    ("true", "qwen3.5-oga-hipep:9b", "", "--models qwen3.5-oga-hipep:9b")):
+                with self.subTest(listed=listed, models=models):
+                    out.write_text("")
+                    env = {**os.environ, "GITHUB_OUTPUT": str(out), "LISTED": listed, "LISTED_MODELS": models,
+                           "MODELS": changes.HIPEP_SMOKE_MODEL, "FAMILIES": "qwen3.5", "TIER": "pr",
+                           "CHANGED": "", "ONLY": "", "MERGE_QUEUE": "false", "QUEUE_TESTED": "false"}
+                    res = subprocess.run([tmq.BASH, "-c", script], env=env, capture_output=True, text=True,
+                                         check=True)
+                    self.assertEqual(out.read_text().strip(), want_out)
+                    if want_args:
+                        # The list leaves the touched families out.
+                        families = "--families qwen3.5 " if listed == "false" else "--families  "
+                        self.assertIn(families + want_args, res.stdout)
+
+    def test_the_changes_job(self):
+        block = job("changes")
+        body = tmq.step(block, "Read the pull request's description")
+        # The description goes from the API to a file, never into a command
+        # or an expression.
+        self.assertIn("gh api \"repos/${GITHUB_REPOSITORY}/pulls/${pr}\" --jq '.body // \"\"' > \"${file}\"", body)
+        self.assertNotIn("pull_request.body", tmq.read(WORKFLOW))
+        self.assertNotIn("steps.pr-body.outputs.body", tmq.read(WORKFLOW))
+        detect = tmq.step(block, "Detect changes")
+        self.assertIn("          pr-body-file: ${{ steps.pr-body.outputs.file }}\n", detect)
+        self.assertIn("--pr-body-file \"${PR_BODY_FILE}\"", tmq.step(block, "Manifest selector (shadow)"))
+        action = tmq.read(DETECT)
+        self.assertIn('extra+=(--pr-body-file "${PR_BODY_FILE}")', action)
+        self.assertIn("PR_BODY_FILE: ${{ inputs.pr-body-file }}", action)
+        # The guard runs on a merge queue entry with a line that tests
+        # something: not one main's copy judges to need no NPU test, nor one
+        # that runs nothing (and after that judge).
+        guard = tmq.step(block, "Check the Test models line against the pull request's run")
+        steps = [l.strip()[len("- name: "):] for l in block.splitlines() if l.startswith("      - name: ")]
+        self.assertGreater(steps.index("Check the Test models line against the pull request's run"),
+                           steps.index("Judge the NPU tests from main's copy"))
+        cond = tmq.value(guard, "if", 8)
+        line = {"test-models-list": "a:1", "run": "true"}
+        for event, found, npu, want in (("merge_group", line, None, True), ("merge_group", line, "true", True),
+                                        ("merge_group", line, "false", False),
+                                        ("merge_group", {**line, "run": "false"}, None, False),
+                                        ("merge_group", {"run": "true"}, None, False),
+                                        ("pull_request", line, None, False)):
+            c = tmq.context(event)
+            c["steps"] = {"detect": {"outputs": found}, "npu-judge": {"outputs": {"npu": npu} if npu else {}}}
+            self.assertEqual(tmq.truthy(tmq.evaluate(cond, c)), want, (event, found, npu))
+        self.assertIn('--test-models-guard "${MODELS}" --queue-ref "${QUEUE_REF}"', guard)
+        # The report is uploaded where the comment workflow looks for it.
+        upload = tmq.step(block, "Upload the Test models report")
+        self.assertIn("name: test-models\n", upload)
+        self.assertIn("test-models/changes/report.json", upload)
+        self.assertIn("test-models-report: ${{ runner.temp }}/test-models/changes/report.json", detect)
+        stage = job("devkit-stage")
+        self.assertIn("name: test-models-devkit\n", stage)
+        self.assertIn('--test-models-report "${RUNNER_TEMP}/test-models/devkit/report.json"', stage)
+
+    def test_the_comment_workflow(self):
+        text = tmq.read(COMMENT)
+        cond = tmq.value(tmq.job(text, "comment"), "if", 4)
+        for path, repo, event, conclusion, want in (
+                (".github/workflows/build-and-test.yml", "ROCm/FastFlowLM", "pull_request", "success", True),
+                (".github/workflows/build-and-test.yml", "ROCm/FastFlowLM", "pull_request", "failure", True),
+                (".github/workflows/build-and-test.yml", "ROCm/FastFlowLM", "pull_request", "cancelled", False),
+                (".github/workflows/build-and-test.yml", "ROCm/FastFlowLM", "merge_group", "success", False),
+                (".github/workflows/build-and-test.yml", "fork/FastFlowLM", "pull_request", "success", False),
+                (".github/workflows/other.yml", "ROCm/FastFlowLM", "pull_request", "success", False)):
+            c = {"github": {"repository": "ROCm/FastFlowLM", "event": {"workflow_run": {
+                "path": path, "repository": {"full_name": repo}, "event": event, "conclusion": conclusion}}}}
+            self.assertEqual(tmq.truthy(tmq.evaluate(cond, c)), want, (path, repo, event, conclusion))
+        name = re.search(r"^name: (.+)$", tmq.read(WORKFLOW), re.M).group(1)
+        self.assertIn(f'    workflows: ["{name}"]\n', text)
+        self.assertIn(f"      MARKER: '{changes.TEST_MODELS_MARKER}'\n", text)
+        self.assertIn('select(.user.login == "github-actions[bot]"', text)
+        self.assertEqual(changes.TEST_MODELS_BOT, "github-actions[bot]")
+        # The default branch's script renders it, isolated; the artifacts
+        # are read as data, never run.
+        self.assertIn("python3 -I .github/script/ci/changes.py --test-models-comment", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertNotIn("ref:", text)
+        for artifact, sub in (("test-models", "changes"), ("test-models-devkit", "devkit")):
+            self.assertIn(f"{sub}={artifact}", text)
+        self.assertIn('[ "${entries}" != "report.json" ]', text)
+
+    def test_the_panels_are_npu_tests(self):
+        self.assertEqual({k: list(v) for k, v in changes.PANEL_MODELS.items()}, PANELS)
+
+
+if __name__ == "__main__":
+    unittest.main()
