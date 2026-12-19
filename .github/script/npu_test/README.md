@@ -53,7 +53,8 @@ The models a change adds or republishes (`--required-models`, from
 the oga-hipep entries with weights no runner has yet) are pulled first and outside
 that budget, with 7 hours for all of them (`--required-pull-budget MINUTES`),
 so a new model is tested however large it is; one left undownloaded is a
-failure. The kernel picks (`--kernel-models`) are required models too. Build
+failure. The kernel picks (`--kernel-models`) are required models too (one
+the package does not list is a `setup`/`kernel model` warning). Build
 and Test gives its test jobs 600 minutes when a change adds one, or has
 kernel models. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
 not a failure: a HIPEP machine without that limit tests it. A model whose
@@ -156,10 +157,13 @@ models the change's kernels need instead, as required models
 smallest model that loads it, unless a model the run tests anyway does; the
 Qwen3.5-2B `lm_head` that `qwen3.5:2b`, `minicpm-v-4.7-moe:35b-a3b` and
 `qwen3.6-moe:35b-a3b` ship runs on `qwen3.5:2b`, a change to
-`Qwen3.5-9B-NPU2` alone on `qwen3.5:9b`). The other models that load a changed
-kernel are the nightly's. A family the change touches in full (its catalog
-entries, say) and a draft family (`plan.py` `API_EVERY_TOUCHED_MODEL`) still
-run every model.
+`Qwen3.5-4B-NPU2`'s `lm_head` on `qwen3.5:4b`, and one to its verify kernel,
+which only a draft package loads, on that package, `qwen3.5-dflash2:4b`:
+`changes.py` `kernel_loads`; a build that fills slots of several names, one
+design each, is an output per design: `slot_outputs`). The other models that
+load a changed kernel are the nightly's. A family the change touches in full
+(its catalog entries, say) and a draft family (`plan.py`
+`API_EVERY_TOUCHED_MODEL`) still run every model.
 A broad change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
 touched families, keeps the whole `api` contract on the picks among the OS
 pick, the server panel and the models
