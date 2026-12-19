@@ -829,6 +829,12 @@
         "xclbins-MiniCPM_V_Q80_vision_overlay2"
       ]
     },
+    "MuseGlimmer/dense_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_dense_decoding"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [

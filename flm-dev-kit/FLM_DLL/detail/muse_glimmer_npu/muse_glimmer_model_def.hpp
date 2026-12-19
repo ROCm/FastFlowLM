@@ -5,7 +5,7 @@
 /// \brief weight-shape definition for Muse-Glimmer-1.5-30B (text)
 /// \author FastFlowLM Team
 /// \date 2026-12-18
-/// \note 52 dense layers, one layout for all of them (dense_layer.xclbin):
+/// \note 52 dense layers, one layout for all of them (layer.xclbin):
 ///         x -> rms * input_norm -> k|v|q|gate projection
 ///           -> per-head q/k RMS norms (q_norm = qk_scale_factor, k_norm = 1)
 ///           -> RoPE (NEOX, theta 5e5) on sliding layers, none (NoPE) on full layers

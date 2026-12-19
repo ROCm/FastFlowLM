@@ -371,6 +371,12 @@
         "prefill_overlay.xclbin": "xclbins-Flint_prefill_overlay"
       }
     },
+    "muse-glimmer1.5:30b": {
+      "folder": "Muse-Glimmer-1.5-30B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding"
+      }
+    },
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {

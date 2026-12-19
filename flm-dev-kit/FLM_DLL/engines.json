@@ -263,6 +263,15 @@
       ],
       "uses": []
     },
+    "muse_glimmer_npu": {
+      "families": [
+        "muse-glimmer1.5"
+      ],
+      "models": [
+        "muse-glimmer1.5:30b"
+      ],
+      "uses": []
+    },
     "qwen4_moe_npu": {
       "families": [
         "qwen4",

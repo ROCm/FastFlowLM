@@ -4,6 +4,7 @@
 #pragma once
 #include "models/muse_glimmer/muse_glimmer_npu.hpp"
 #include "muse_glimmer_model_def.hpp"
+#include "muse_glimmer_npu_sequence.hpp"
 #include "muse_glimmer_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
 
@@ -17,7 +18,12 @@ struct muse_kv_ref {
 };
 
 /// @brief everything the engine owns
-/// @note  MUSE_HOST=1 (or no NPU): every buffer is plain host memory and a token is
+/// @note  One token on the NPU: the normed embedding into x, then one runlist of 52
+///        layer runs on layer.xclbin, all reading and writing the same x buffer (two
+///        sequences: sliding-window layers and full-attention ones), then the final
+///        norm + lm_head on the host. The prompt runs through the host prefill
+///        (muse_glimmer_prefill_context), which writes the decode KV caches in place.
+///        MUSE_HOST=1 (or no NPU): every buffer is plain host memory and a token is
 ///        muse_glimmer_prefill_context::forward of one row, then the lm_head on the
 ///        host too.
 struct muse_glimmer_npu::Impl{
@@ -26,9 +32,17 @@ struct muse_glimmer_npu::Impl{
     muse_glimmer_desc desc;
     bool host_only;
     std::unique_ptr<muse_glimmer_prefill_context> pctx;   // the batched prefill
+    std::unique_ptr<muse_glimmer_npu_sequence> sequence;  // the decode overlay's (NPU only)
     uint32_t MAX_L;
     // tokens per batched prefill chunk: bounds the scratch (~420 KB a token, ~1.7 GB a chunk)
     static constexpr int PREFILL_CHUNK = 4096;
+
+    // ---- NPU decode (not used host-only) ----
+    npu_app_manager* layer_app_manager = nullptr;   // layer.xclbin
+    npu_app layer_swa;                              // sliding-window layers
+    npu_app layer_full;                             // full-attention layers
+    buffer<bf16> x;                                 // the hidden state, every layer's in and out
+    flm_rt::runlist layer_runlist;                  // the 52 layer runs of the next token
 
     // per layer
     std::vector<buffer<u8>> proj_weights;
@@ -82,5 +96,14 @@ struct muse_glimmer_npu::Impl{
     void _run_tokens(const int* ids, int n);
     /// @brief hidden's last row -> final norm -> lm_head -> soft cap -> logits
     void _lm_head(const bf16* h);
+    /// @brief the app layer `l` runs on
+    npu_app& _layer_app(uint32_t l) { return desc.is_sliding(l) ? layer_swa : layer_full; }
+    /// @brief sequences + runs for the token at position current_context_length
+    void _prepare_decode();
+    /// @brief cos / sin of position `pos` into every RoPE layer's rope buffer
+    void _set_rope(int pos);
+    /// @brief normed embedding of `id` into x, then all layers on the NPU; x holds
+    ///        the last layer's output
+    void _run_layers_npu(int id);
     buffer<bf16> _gather_kv_row(int layer_idx, int kv, int idx);
 };

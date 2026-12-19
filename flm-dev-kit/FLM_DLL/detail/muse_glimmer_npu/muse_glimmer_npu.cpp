@@ -7,6 +7,7 @@
 #include <omp.h>
 #include <chrono>
 #include "muse_glimmer_npu_detail.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 namespace {
 // MUSE_TIME_HOST=1: print where each token's host time goes, in microseconds
@@ -27,6 +28,17 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     pctx = std::make_unique<muse_glimmer_prefill_context>(desc);
     this->MAX_L = _normalize_max_length(MAX_L > 0 ? (uint32_t)MAX_L : 0);
 
+    if (!host_only) {
+        // one decode bitstream: every layer runs layer.xclbin, the sliding-window
+        // layers and the full-attention ones through two apps (two sequences)
+        const std::string xclbin_dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+        layer_app_manager = npu->register_xclbin(utils::path_join(xclbin_dir, "layer.xclbin"));
+        layer_swa = layer_app_manager->create_app();
+        layer_full = layer_app_manager->create_app();
+        layer_runlist = layer_app_manager->create_runlist();
+        sequence = std::make_unique<muse_glimmer_npu_sequence>(desc, this->MAX_L);
+    }
+
     // ---- per-layer buffers; sizes come from desc only ----
     const uint32_t N = desc.num_hidden_layers;
     const muse_glimmer_layer_def& W = desc.layer;
@@ -46,6 +58,10 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         kv_caches[l].memset((bf16)0.0f);
         if (kv_caches[l].has_bo()) kv_caches[l].sync_to_device();
     }
+    if (!host_only) {
+        x = _alloc<bf16>(desc.D);
+        x.memset((bf16)0.0f);
+    }
     final_norm.resize(desc.D);
     lm_head_weights = _alloc<u8>(desc.get_lm_head_w_size());
     logits = _alloc<bf16>(desc.vocab_size_padded);
@@ -59,7 +75,8 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
 template <class T>
 buffer<T> muse_glimmer_npu::Impl::_alloc(size_t n) {
     if (host_only) return buffer<T>(n);
-    throw std::runtime_error("muse_glimmer_npu: the NPU decode is not built yet, run with MUSE_HOST=1");
+    // every BO of the engine lives in layer.xclbin's hw context
+    return layer_swa.create_bo_buffer<T>(n);
 }
 
 uint32_t muse_glimmer_npu::Impl::_normalize_max_length(uint32_t requested) {
@@ -104,6 +121,48 @@ void muse_glimmer_npu::Impl::set_context_length(int L) {
         kv_rows_zero(refs, kv_layout(), want, dirty_rows);
     }
     dirty_rows = want;
+    if (!host_only) _prepare_decode();
+}
+
+/// The sequences depend on L, and a run holds its sequence's kernel object, so both
+/// are rebuilt for every token (the first create_run after a sequence change also
+/// assembles its ELF). A full cache has no next call to prepare: that call would
+/// write row L, past the cache; forward() / prefill() refuse to run then.
+void muse_glimmer_npu::Impl::_prepare_decode() {
+    const int L = current_context_length;
+    if (L >= (int)MAX_L) return;
+    const host_clock::time_point t0 = host_clock::now();
+    sequence->gen_layer_seq(layer_swa.seq(), L + 1, desc.sliding_window);
+    sequence->gen_layer_seq(layer_full.seq(), L + 1, MAX_L);
+    const host_clock::time_point t1 = host_clock::now();
+    layer_runlist.reset();
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        layer_runlist.add(_layer_app(l).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[l], kv_caches[l]));
+    }
+    const host_clock::time_point t2 = host_clock::now();
+    _set_rope(L);
+    if (time_host) {
+        std::cout << "[muse time] L " << L << ": sequences " << us_between(t0, t1) << " us, runs (+ ELF) "
+                  << us_between(t1, t2) << " us, rope " << us_between(t2, host_clock::now()) << " us" << std::endl;
+    }
+}
+
+/// NEOX cos / sin of the token at `pos`, from a double angle. Every RoPE layer has
+/// its own buffer (a run binds its own BOs and q_norm / k_norm differ per layer); a
+/// NoPE layer keeps the cos 1, sin 0 that load_layer wrote.
+void muse_glimmer_npu::Impl::_set_rope(int pos) {
+    const uint32_t half = desc.RoPE_DIM / 2;
+    std::vector<bf16> cos_sin(desc.RoPE_DIM);
+    for (uint32_t i = 0; i < half; i++) {
+        const double angle = (double)desc.inv_freq[i] * (double)pos;
+        cos_sin[i] = (bf16)(float)std::cos(angle);
+        cos_sin[i + half] = (bf16)(float)std::sin(angle);
+    }
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        if (!desc.has_rope(l)) continue;
+        memcpy(rope_rms_weights[l].data(), cos_sin.data(), desc.RoPE_DIM * sizeof(bf16));
+        rope_rms_weights[l].sync_to_device();
+    }
 }
 
 std::vector<muse_glimmer_layer_buffers> muse_glimmer_npu::Impl::_layer_buffers() {
@@ -150,15 +209,35 @@ buffer<bf16> muse_glimmer_npu::Impl::forward(int id) {
         throw std::runtime_error("muse_glimmer_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
     }
     const host_clock::time_point t0 = host_clock::now();
-    _run_tokens(&id, 1);
+    const bf16* h;
+    if (host_only) {
+        _run_tokens(&id, 1);
+        h = hidden.data();
+    }
+    else {
+        _run_layers_npu(id);
+        h = x.data();
+    }
     const host_clock::time_point t1 = host_clock::now();
-    _lm_head(hidden.data());
-    set_context_length(current_context_length);
+    _lm_head(h);
+    const host_clock::time_point t2 = host_clock::now();
+    set_context_length(current_context_length);   // (NPU) the next token's sequences and runs
     if (time_host) {
-        std::cout << "[muse time] layers " << us_between(t0, t1) << " us, lm_head " << us_between(t1, host_clock::now())
-                  << " us" << std::endl;
+        std::cout << "[muse time] layers " << us_between(t0, t1) << " us, lm_head " << us_between(t1, t2)
+                  << " us, next token prep " << us_between(t2, host_clock::now()) << " us" << std::endl;
     }
     return logits_valid;
+}
+
+void muse_glimmer_npu::Impl::_run_layers_npu(int id) {
+    const int D = desc.D;
+    // h0 = rms_norm(embedding), no weight
+    muse_cpu::rms_norm_row(x.data(), embedding->w.data() + (size_t)id * D, nullptr, D, desc.rms_norm_eps);
+    x.sync_to_device();
+    layer_runlist.execute();
+    flm::npu::wait_for_completion(layer_runlist, "muse_glimmer layer runlist");
+    x.sync_from_device();
+    current_context_length += 1;
 }
 
 /// Chunks of PREFILL_CHUNK tokens through all layers at once, writing the decode
@@ -296,7 +375,8 @@ void muse_glimmer_npu::Impl::update_max_length(uint32_t new_max) {
         kv_caches[l] = new_cache;
     }
     MAX_L = new_max;
-    set_context_length(current_context_length);
+    if (sequence) sequence->set_max_length(MAX_L);
+    set_context_length(current_context_length);   // (NPU) new sequences, runs bound to the new caches
 }
 
 muse_glimmer_npu::Impl::~Impl() = default;
