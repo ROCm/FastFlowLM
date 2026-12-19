@@ -45,6 +45,7 @@
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
+#include "AutoModel/modeling_muse_glimmer.hpp"
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
@@ -2075,7 +2076,7 @@ std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& r
 
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error);
+                                          std::string& error, bool is_muse = false);
 
 namespace {
 struct ChatPreflight {
@@ -2255,9 +2256,10 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const bool is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
     const bool is_gpt_oss = (family == "gpt-oss");
     const bool is_hy_memory = (family == "hy-memory");
+    const bool is_muse = (family == "muse-glimmer1.5");
     std::optional<std::string> resolved_effort;
     if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                       error_message)) {
+                                       error_message, is_muse)) {
         error_param = effort_param;
         return false;
     }
@@ -2374,9 +2376,11 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         const bool is_inkling = dynamic_cast<Inkling2*>(&renderer) != nullptr;
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(&renderer) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(&renderer) != nullptr;
+        const bool is_muse = dynamic_cast<MuseGlimmer*>(&renderer) != nullptr;
         std::optional<std::string> resolved_effort;
         std::string err_msg;
-        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg)) {
+        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg,
+                                           is_muse)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
             return fit;
         }
@@ -2999,12 +3003,13 @@ void RestHandler::handle_openai_chat_completion(json request,
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
 /// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
+///       Muse Glimmer gets the seven levels verbatim (its frontend maps them onto low..xhigh);
 ///       gpt-oss cannot turn reasoning off, so "none" gets its lowest level, "low";
 ///       Hy-Memory also takes its own "no_think"; every other model receives the four
 ///       canonical FLM levels.
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error) {
+                                          std::string& error, bool is_muse) {
     resolved_effort.reset();
     std::optional<std::string> canonical;
     if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
@@ -3018,7 +3023,7 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
     if (!canonical.has_value()) {
         return true;
     }
-    if (is_inkling) {
+    if (is_inkling || is_muse) {
         resolved_effort = request.at("reasoning_effort").get<std::string>();
         return true;
     }
@@ -3231,12 +3236,14 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         bool pre_is_inkling = false;
         bool pre_is_gpt_oss = false;
         bool pre_is_hy_memory = false;
+        bool pre_is_muse = false;
         bool pre_reads_template_think = false;
         if (model == "model-faker") {
             auto* current = chat_models[last_chat] ? chat_models[last_chat]->engine.get() : nullptr;
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
+            pre_is_muse = dynamic_cast<MuseGlimmer*>(current) != nullptr;
             pre_reads_template_think = model_reads_template_think(current);
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
@@ -3245,6 +3252,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
+            pre_is_muse = (family == "muse-glimmer1.5");
             pre_reads_template_think = family_reads_template_think(family);
             if (thinking_budget > 0) {
                 bool supported = false;
@@ -3262,7 +3270,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::optional<std::string> resolved_effort;
         std::string effort_error;
         if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
-                                           effort_error)) {
+                                           effort_error, pre_is_muse)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -3390,8 +3398,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         const bool is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
+        const bool is_muse = dynamic_cast<MuseGlimmer*>(auto_chat_engine.get()) != nullptr;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                           effort_error)) {
+                                           effort_error, is_muse)) {
             bad_request(effort_error, effort_param);
             return;
         }

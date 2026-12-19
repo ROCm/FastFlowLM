@@ -214,6 +214,9 @@
       <Component Id="Comp_flint_npu.dll" Guid="*">
         <File Id="File_flint_npu.dll" Source="$(SourceDir)\flint_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_muse_glimmer_npu.dll" Guid="*">
+        <File Id="File_muse_glimmer_npu.dll" Source="$(SourceDir)\muse_glimmer_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
         <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />
       </Component>
