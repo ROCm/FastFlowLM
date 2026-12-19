@@ -847,6 +847,12 @@
         "xclbins-MuseGlimmer_prefill_overlay"
       ]
     },
+    "MuseGlimmer/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_vision_switches"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <vector>
 #ifdef _OPENMP
@@ -19,6 +20,8 @@
 #endif
 
 #include "muse_glimmer_vision_acc16.hpp"
+#include "muse_glimmer_vision_launch.hpp"
+#include "utils/debug_utils.hpp"
 #include "npu_sequences/image_attention_sequence.hpp"
 
 namespace muse_vision {
@@ -209,8 +212,19 @@ struct mm_kind {
 class npu_accel final : public accel {
 public:
     npu_accel(npu_xclbin_manager* npu, const std::string& mm_xclbin, const std::string& attn_xclbin, const npu_options& o)
-        : opt(o), mm(npu->register_xclbin(mm_xclbin)), at(npu->register_xclbin(attn_xclbin)) {
-        if (!mm || !at) throw std::runtime_error("muse vision: cannot register the vision xclbins");
+        : opt(o), mm(npu->register_xclbin(mm_xclbin)) {
+        if (!mm) throw std::runtime_error("muse vision: cannot register " + mm_xclbin);
+        // the attention runs in vision_mm_acc16's context when the folder has muse_vision.switches (built against
+        // the two xclbins, FLM_Xclbin/MuseGlimmer/vision_switches, see muse_glimmer_vision_launch.hpp); runlists
+        // need preemption off. Else vision_attn.xclbin gets its own context (a context switch, ~2.7 ms, each way).
+        const std::string sw = (std::filesystem::path(attn_xclbin).parent_path() / "muse_vision.switches").string();
+        if (!npu->is_preemption_enabled() && ll.ensure(mm, sw)) {
+            header_print("muse vision", "vision attention shares the vision mm hardware context (control-packet switches)");
+            at = mm;
+        } else {
+            at = npu->register_xclbin(attn_xclbin);
+            if (!at) throw std::runtime_error("muse vision: cannot register " + attn_xclbin);
+        }
         const int g = opt.host_gelu ? 0 : 2;   // act 2: the kernel's tanh GELU
         kind(k_patch, PATCH_KP, DIM, 0);
         kind(k_qkv, DIM, QKV, 0);
@@ -316,11 +330,30 @@ private:
         npu_app& app = full ? attn_full : attn_win;
         std::vector<int>& key = full ? seg_full : seg_win;
         t0 = clk::now();
+        auto& rl = full ? rl_full : rl_win;
         if (key != seg) {
             gen_attention(app.seq(), Mp + ATTN_PAD, seg);
             key = seg;
+            rl.reset();
         }
-        app(b_ao, b_qkv);
+#if !defined(FLM_USE_HRX)
+        if (ll.ready) {
+            // one submission: cold_mm, mm -> attention, the attention, attention -> mm; built once per layout and
+            // buffers, executed again. The array lock keeps another process's context off the array meanwhile.
+            if (!rl) {
+                std::vector<muse_vision_launch::hop> hops(1);
+                hops[0].to = "mm_then_attn";
+                hops[0].runs.push_back(app.create_run(b_ao, b_qkv));
+                rl = std::make_unique<xrt::runlist>(ll.build(mm, hops, "attn_then_mm"));
+            }
+            muse_vision_array_lock array(true);
+            rl->execute();
+            rl->wait();
+        } else
+#endif
+        {
+            app(b_ao, b_qkv);
+        }
         t_attn += ms_since(t0);
         if (full) t_attn_full += ms_since(t0);
         run(k_proj, Mp, L, b_ao, w_layers[layer].proj, b_y, t_proj, false);
@@ -439,6 +472,8 @@ private:
         mk(b_m, (size_t)Mp * ADAPT);
         mk(b_y, (size_t)Mp * OUT_DIM);
         staged = Mp;
+        rl_win.reset();   // the runlists hold the old buffers
+        rl_full.reset();
     }
 
     /// \brief y = act(x W^T + bias) over Mp rows; x's first L rows flushed first (when x_from_host), y's first L read back
@@ -460,9 +495,15 @@ private:
 
     npu_options opt;
     npu_app_manager* mm;
-    npu_app_manager* at;
+    npu_app_manager* at = nullptr;   // mm itself when the attention runs on the switches
+    muse_vision_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "MUSE_VISION"};
     mm_kind k_patch, k_qkv, k_proj, k_fc1, k_fc2, k_ad1, k_ad2, k_out;
     npu_app attn_win, attn_full;
+#if !defined(FLM_USE_HRX)
+    std::unique_ptr<xrt::runlist> rl_win, rl_full;   // the attention windows on the switches (ll.ready)
+#else
+    std::unique_ptr<int> rl_win, rl_full;
+#endif
     std::vector<int> seg_win, seg_full;
     buffer<bf16> w_patch, w_ad1, w_ad2, w_out;
     std::vector<layer_w> w_layers;

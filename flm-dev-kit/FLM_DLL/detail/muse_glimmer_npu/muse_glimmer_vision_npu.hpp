@@ -12,6 +12,9 @@
 ///     one batch per window (or one for the whole frame on the full layers), each padded to 512 and masked to its
 ///     real length; q / k / v side by side in the qkv product's [rows][4608] buffer, output [rows][1536].
 ///   The rotary position (rotate-half, 2D) is applied on the host between the two, on the bf16 qkv rows.
+///   With muse_vision.switches beside vision_attn.xclbin (FLM_Xclbin/MuseGlimmer/vision_switches) and preemption
+///     off, the attention runs inside vision_mm_acc16's hardware context (control-packet switches, see
+///     muse_glimmer_vision_launch.hpp) and vision_attn.xclbin gets no context of its own.
 #pragma once
 
 #include <memory>

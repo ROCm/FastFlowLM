@@ -766,12 +766,17 @@ context). The attention, 32 x 32-patch windows on most layers and the whole imag
 the last, runs on `vision_attn.xclbin` (`VisionAttention/hostAttention_whoel_array` built for head
 dim 96, one batch per window). The host runs the layer norms, residuals, position embeddings and the
 2D RoPE. Without the two files (or with `MUSE_VISION_NPU=0`) the tower runs on the host.
+`muse_vision.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that run the
+attention inside the hardware context of `vision_mm_acc16.xclbin` (about 0.1 ms per switch instead of about
+2.7 ms for a second context, two per layer; see `MuseGlimmer/vision_switches/README.md`). The engine uses it
+when it is in the folder and preemption is off; `MUSE_VISION_NO_SWITCH=1` turns it off.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `muse_vision.switches` | `xclbins-MuseGlimmer_vision_switches` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION` | Peano |
 | `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
