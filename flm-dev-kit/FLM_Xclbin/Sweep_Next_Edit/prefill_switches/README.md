@@ -17,7 +17,9 @@ context.
 `make bitstream` runs `build.sh build/xclbins`, which builds:
 - `mm_bfp16.xclbin`: `MiniCPM_V_BF16/bfp16_mm`. Its RTPs must all sit at 58112, the address
   `sweep_next_edit_mm_bfp16.hpp` writes; the build checks this and writes them to `rtp_addresses.txt`.
-- `attn.xclbin`: `generic_prefill_attention/attention_DH_128_GQA_1_3`.
+- `attn.xclbin`: `generic_prefill_attention/attention_DH_128_GQA_1_3`. Its L_begin / L_end / window_size RTPs must sit
+  at 15360 / 25088 / 36992 (59392 / 12416 / 45184 for the 0.5B's d64 attention), the addresses
+  `sweep_next_edit_prefill.hpp` (`sne_mha`) writes; the build stops if they moved.
 - `sne_prefill.switches`: `cold_mm`, `mm_then_attn` and `attn_then_mm` of those two builds, packed by
   `LiquidAI/d1o_switches/switch_files.cpp`.
 

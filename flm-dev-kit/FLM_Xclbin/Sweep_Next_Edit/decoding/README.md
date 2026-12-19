@@ -47,7 +47,9 @@ the DDR layout are the generic ones (see that folder's README), with these chang
    S^T = K Q^T on the native bf16 8x8x4 mmul (exact products, fp32 sums; the 4 heads of a CU are the
    mmul's N, so no padded head rows), keeps the scores and the running max in fp32 until the max is
    subtracted, then continues in bf16 as before (0.9998 / 0.9997 in the same model). `update_f32` is
-   `noinline` so the attn_qk core stays inside its 1 KB stack.
+   `noinline` so the attn_qk core stays inside its 1 KB stack. The build keeps
+   `-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`: that define only swaps the 4x8x8 and 8x8x8 bf16 shapes for bfp16
+   (`aie_api/detail/aie2p/mmul_bf16_bf16.hpp`); 8x8x4 always maps to the native `mac_8x8_8x4_bf16`.
 
 RTP addresses (`build/<MODEL_TYPE>/xclbins/rtp_addresses.txt`):
 

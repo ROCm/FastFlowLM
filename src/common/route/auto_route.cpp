@@ -107,7 +107,7 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 }
 
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
-// 90 current aie2p + HiPEP tag aliases (8/23/14/31/14); the CPU catalog drift check enforces coverage.
+// 90 current aie2p + HiPEP tag aliases (8/23/14/30/15); the CPU catalog drift check enforces coverage.
 constexpr std::array<std::string_view, 8> kTier0Tags = {
     "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
     "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
@@ -132,22 +132,22 @@ constexpr std::array<std::string_view, 14> kTier2Tags = {
     "gpt-oss-oga-hipep:120b", "bonsai:8b",
 };
 
-constexpr std::array<std::string_view, 31> kTier3Tags = {
+constexpr std::array<std::string_view, 30> kTier3Tags = {
     "nanbeige4.1:3b", "qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
     "qwen3.5:4b", "qwen3.5-dflash2:4b", "minicpm-v-4.7:1b", "minicpm-v-4.7-bf16:1b",
     "minicpm-v-4.7-q80:1b", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm3:1.7b",
     "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
     "llama3.2:1b", "llama3.2:3b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3-tk:4b",
     "qwen3-it:4b", "qwen2.5-it:3b", "qwen2.5vl-it:3b", "gemma3-oga-hipep:4b",
-    "minicpm-v-4.7-oga-hipep:1b", "sweep-next-edit:0.5b",
+    "minicpm-v-4.7-oga-hipep:1b",
 };
 
-constexpr std::array<std::string_view, 14> kExcludedTags = {
+constexpr std::array<std::string_view, 15> kExcludedTags = {
     "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
     "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
-    "sweep-next-edit:1.5b",
+    "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
 };
 
 template <size_t N>
