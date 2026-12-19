@@ -138,6 +138,19 @@ def rtp_address(path, sym):
     return int(m.group(1))
 
 
+# A buffer descriptor is 8 words, and consecutive BDs sit 0x20 bytes apart.
+BD_WORDS = 8
+BD_BYTES = 0x20
+
+
+def block_shared(col, row, offset, words, shared_bds):
+    """True when any BD this block covers is also written by another op."""
+    for bd in range(max(1, len(words) // BD_WORDS)):
+        if (col, row, offset + BD_BYTES * bd) in shared_bds:
+            return True
+    return False
+
+
 def emit(cfg, name, shared_bds):
     L = [f"inline const op_config {name} = {{",
          "    // stream switch registers: (col, row, offset, value)",
@@ -149,7 +162,7 @@ def emit(cfg, name, shared_bds):
         L.append(f"        {{{c}, {r}, 0x{o:05X}, 0x{mask:08X}, 0x{v:08X}}},")
     L += ["    },", "    // BD registers: (col, row, offset, shared, words)", "    {"]
     for c, r, o, words in cfg["bds"]:
-        sh = "true" if (c, r, o) in shared_bds else "false"
+        sh = "true" if block_shared(c, r, o, words, shared_bds) else "false"
         L.append(f"        {{{c}, {r}, 0x{o:05X}, {sh}, {{{', '.join(f'0x{w:08X}' for w in words)}}}}},")
     L += ["    },", "    // lock values: (col, row, offset, value)", "    {"]
     for (c, r, o), v in sorted(cfg["locks"].items()):
@@ -206,11 +219,17 @@ def main():
     for c, r, o in ctrls:
         L.append(f"    {{{c}, {r}, 0x{o:05X}, 0}},")
     L += ["};", ""]
-    # BD registers more than one op writes
+    # BD registers more than one op writes. One block can cover several BDs:
+    # upstream merges adjacent BD writes into a single blockwrite. Count every
+    # BD a block covers, not just the block's own offset, or a BD inside a
+    # merged block looks unwritten, gets marked "not shared", and the engine
+    # never refreshes it when switching ops.
     seen = {}
     for _, cfg in ops:
-        for c, r, o, _w in cfg["bds"]:
-            seen[(c, r, o)] = seen.get((c, r, o), 0) + 1
+        for c, r, o, words in cfg["bds"]:
+            for bd in range(max(1, len(words) // BD_WORDS)):
+                key = (c, r, o + BD_BYTES * bd)
+                seen[key] = seen.get(key, 0) + 1
     shared_bds = {key for key, n in seen.items() if n > 1}
     for name, cfg in ops:
         L += emit(cfg, f"op_{name}", shared_bds)
