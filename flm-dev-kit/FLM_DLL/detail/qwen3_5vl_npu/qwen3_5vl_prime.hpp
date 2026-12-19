@@ -4,9 +4,9 @@
 #pragma once
 /// \file qwen3_5vl_prime.hpp
 /// \brief qwen3.5-dflash2: the drafter's prime of a prompt on the prefill's mm_acc16 context. A prompt's taps go
-///        through fc ([D][NTAP D]) and the 5 layers' k / v projections ([KV_ROW][D]) as two prompt-sized matmuls
+///        through fc ([D][NTAP D]) and the layers' k / v projections ([KV_ROW][D]) as two prompt-sized matmuls
 ///        (512-row rounds), right after the prefill's last layer while the array still holds the mm overlay, instead of
-///        8 rows at a time on the drafter's verify overlay (which streams the ~34 MB of weights once per 8 rows).
+///        8 rows at a time on the drafter's verify overlay (which streams the weights, ~34 MB on the 4B, once per 8 rows).
 ///        The host does the hidden norm between the two; the k / v rows wait in ykv for the first cycle's
 ///        drafter::extend_kv. QWEN35_PRIME_8ROW=1 keeps the 8-row prime.
 #include <algorithm>
@@ -24,8 +24,8 @@
 #include "typedef.hpp"
 
 struct qwen3_5vl_prime {
-    static constexpr int D = qwen35_dflash2::D, KIN = qwen35_dflash2::NTAP * qwen35_dflash2::D, KVN = qwen35_dflash2::KV_ROW;
     static constexpr size_t QB = 4736;   // one Q4_K block: 32 rows x 256 k
+    int D = 0, NTAP = 0, KIN = 0, KVN = 0;   // the drafter's hidden size, taps, fc's k (NTAP D) and the k / v rows (KV_ROW)
 
     npu_app fc_app, kv_app;
     buffer<u8> w;            // fc, then the k / v projections: pairs of 32-row blocks interleaved per k slice
@@ -41,6 +41,10 @@ struct qwen3_5vl_prime {
         namespace a = qwen3_5vl_acc16;
         const uint8_t* fc = nullptr;
         std::vector<const uint8_t*> kv;
+        D = df.dims().D;
+        NTAP = df.dims().NTAP;
+        KIN = NTAP * D;
+        KVN = df.dims().KV_ROW();
         if (!df.prime_weights(&fc, &kv) || !a::supports(a::ROUND_M, KIN, D, 0) || !a::supports(a::ROUND_M, D, KVN, 0)) return false;
         const int parts = (int)kv.size(), part_n = KVN / parts;
         fc_bytes = (size_t)(D / 32) * (KIN / 256) * QB;
@@ -72,7 +76,7 @@ struct qwen3_5vl_prime {
         const int n = p1 - p0, groups = (n + 7) / 8;
         prepare(n);
         tick("setup");
-        if (packed_mask == (1u << qwen35_dflash2::NTAP) - 1 && packed_p0 == p0 && packed_p1 == p1) {
+        if (packed_mask == (1u << NTAP) - 1 && packed_p0 == p0 && packed_p1 == p1) {
             // pack_tap() packed and flushed them under the last layers
         } else {
             // the taps' 8-row groups packed while in cache (the rows past n stay as the last run left them: a
@@ -174,7 +178,7 @@ struct qwen3_5vl_prime {
             }
         }
         packed_mask |= 1u << k;
-        if (packed_mask == (1u << qwen35_dflash2::NTAP) - 1) xq.sync_range_to_device_exact(0, a::x_bytes((size_t)groups * 8, KIN));
+        if (packed_mask == (1u << NTAP) - 1) xq.sync_range_to_device_exact(0, a::x_bytes((size_t)groups * 8, KIN));
     }
 
     const uint16_t* row(int pos) const { return reinterpret_cast<const uint16_t*>(ykv.data()) + (size_t)(pos - lo) * KVN; }

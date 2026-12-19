@@ -57,7 +57,8 @@ failure. The kernel picks (`--kernel-models`) are required models too. Build
 and Test gives its test jobs 600 minutes when a change adds one, or has
 kernel models. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
 not a failure: a HIPEP machine without that limit tests it. A model whose
-reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`)
+reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`,
+`muse-glimmer1.5`)
 gets 120 minutes for its `run_all.py` rather than 30, and a Test Windows HIPEP
 job that tests one two hours more (`hipep_machines.py`'s `minutes`).
 
@@ -186,6 +187,41 @@ A manual run of Build and Test can name the models to test, for example
 every package then runs only those, and one whose catalog lacks them runs
 nothing. Add `-f fresh-hip-ep=true` to have Test Windows HIPEP install hip-ep
 from scratch, instead of reusing the runner's copy.
+
+A pull request can name the models its tests run, with a line in its
+description:
+
+    Test models: qwen3.5-dflash2:9b, qwen3.5:2b
+
+Its runs, and its merge queue entry's, then test exactly those models of
+`src/model_list.json` and the ones the change adds or gives new weights, in
+the suites the change reaches: each test job passes them as `--models` and
+`--required-models`, so a chat model runs `chat`, `prefix_cache` and `api`
+(not on HRX), an audio model `asr` too, a decision model `decision`, an
+oga-hipep model Test Windows HIPEP's suites, and nothing else loads: no
+family, panel, kernel pick, smoke model or job's own model. A job none of
+whose models the list names tests nothing and passes (the model-extension
+jobs always do: their model is the extension's own, in no catalog). The
+builds, the dev-kit staging and the swap are as without the line, so the
+listed models run on the staged binaries. `.github/script/ci/changes.py`
+("The Test models line") still works out the usual selection, and the
+changes job's summary and a comment on the pull request
+(`test-models-comment.yml`, with devkit-stage's staged kernels, suites and
+engines) list what of it no listed model covers (a family, an edited
+catalog entry, a changed or staged kernel output, a dev-kit engine, a panel,
+a selected suite's own models, Test Windows HIPEP, the models-from-source
+jobs) with the smallest model that would, and the listed models no job
+loads (no suite of their kind runs). The line counts in any markdown
+decoration (a bullet, a quote, bold, code), and not in an HTML comment or a
+code block (fenced, or indented four spaces after a blank line, as above:
+in a list too, so start the line within three spaces of the bullet's
+text); a model the catalog lacks fails the run, naming the closest ones.
+The description is read when a run starts and an edit of it starts none, so
+after editing the line re-run the pull request's checks with Re-run all
+jobs (Re-run failed jobs keeps the changes job, and the list it read): the
+merge queue fails an entry whose list differs from the one its pull
+request's last run tested ("the test list changed after the last PR run;
+re-run the PR").
 
 ## HIPEP bench
 

@@ -49,7 +49,7 @@ constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 /// \note Linux packages carry no file version, so no minimum EP version is set. The version below
 ///       names the install folder (flm-0.5.6), so an installed flm-0.5.5 stays in use as it is.
-///       The Windows installer pins the same hip-ep release.
+///       The Windows installer pins its own release and is not changed here.
 const HipEpRuntimeRelease& BuiltInRelease() {
     static const HipEpRuntimeRelease release{
         "0.5.6",
@@ -62,6 +62,7 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         // glibc of ubuntu-latest (Ubuntu 26.04), the host that builds the pinned archive.
         // Lower this in the same change that pins a zip built on an older distribution.
         "2.43",
+        {},
     };
     return release;
 }

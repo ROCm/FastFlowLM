@@ -32,6 +32,13 @@
 #ifndef LMH_VOCAB
 #define LMH_VOCAB 248320
 #endif
+// LMH_XSPLIT 1 (LMH_D 4096: x, 76 KB, does not fit in one core's 64 KB): x arrives as two halves, xa = [hi tiles][sum hi
+// tiles] in the upper core of a vertical pair, xb = [lo tiles][sum lo tiles] in the lower one. Both cores read both (a
+// core reaches its north and south neighbours' memory) and the core body (iron/q4k_mm.py) takes and returns the two x
+// locks; the arithmetic is the same.
+#ifndef LMH_XSPLIT
+#define LMH_XSPLIT 0
+#endif
 
 constexpr int M_PER_ROUND = 32 * 32;
 constexpr int VOCAB_PADDED = (LMH_VOCAB + M_PER_ROUND - 1) / M_PER_ROUND * M_PER_ROUND;
@@ -84,7 +91,19 @@ constexpr int y_prod_lock = 4;
 constexpr int y_cons_lock = 5;
 
 extern "C" {
+#if LMH_XSPLIT
+void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t* xa, uint8_t* xb) {
+    uint8_t* const x_hi = xa;
+    uint8_t* const x_lo = xb;
+    uint8_t* const xs_hi = xa + X_TILES_BYTES;
+    uint8_t* const xs_lo = xb + X_TILES_BYTES;
+#else
 void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t* x) {
+    uint8_t* const x_hi = x;
+    uint8_t* const x_lo = x + X_TILES_BYTES;
+    uint8_t* const xs_hi = x + 2 * X_TILES_BYTES;
+    uint8_t* const xs_lo = x + 2 * X_TILES_BYTES + XS_TILES_BYTES;
+#endif
     // Peano's CDO loader does not zero .bss; keep the ping/pong selectors in .data.
 #if !defined(__chess__)
     __attribute__((section(".data")))
@@ -98,7 +117,9 @@ void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t*
     alignas(aie::vector_decl_align) float y_acc[256];
     alignas(aie::vector_decl_align) bf16 scb[256];   // s' of the current block as bf16, [g 8][row 32]
 
+#if !LMH_XSPLIT
     _lock_acquire(x_cons_lock);
+#endif
     for (int r = 0; r < ROUNDS; r++) {
         for (int i = 0; i < 256; i += 64) aie::store_v(y_acc + i, aie::zeros<float, 64>());
         for (int k = 0; k < K_BLOCKS; k++) {
@@ -108,8 +129,8 @@ void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t*
             uint8_t* qs = w + W_QS;
             const bf16* S = (const bf16*)(w + W_S);
             const bf16* M = (const bf16*)(w + W_M);
-            const uint8_t* xh = x + 32 * 72 * k;
-            const uint8_t* xl = x + X_TILES_BYTES + 32 * 72 * k;
+            const uint8_t* xh = x_hi + 32 * 72 * k;
+            const uint8_t* xl = x_lo + 32 * 72 * k;
 
             regroup_qs(qs);
             for (int i = 0; i < 256; i += 64) {
@@ -125,8 +146,8 @@ void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t*
             const auto [mt1, mt3] = aie::interleave_unzip(mo.extract<16>(0), mo.extract<16>(1), 2);
             const aie::vector<uint32, 16> mrt[4] = {mt0, mt1, mt2, mt3};
 
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ssh((const bfp16ebs8*)(x + 2 * X_TILES_BYTES + 72 * k));
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ssl((const bfp16ebs8*)(x + 2 * X_TILES_BYTES + XS_TILES_BYTES + 72 * k));
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ssh((const bfp16ebs8*)(xs_hi + 72 * k));
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ssl((const bfp16ebs8*)(xs_lo + 72 * k));
             const bfp_vec xsh = ssh.pop();
             const bfp_vec xsl = ssl.pop();
 
@@ -176,6 +197,8 @@ void qmm8(bf16* y_ping, bf16* y_pong, uint8_t* w_ping, uint8_t* w_pong, uint8_t*
         }
         _lock_release(y_cons_lock);
     }
+#if !LMH_XSPLIT
     _lock_release(x_prod_lock);
+#endif
 }
 }

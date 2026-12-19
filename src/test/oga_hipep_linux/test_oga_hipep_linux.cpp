@@ -69,7 +69,7 @@ struct Fixture {
     std::vector<std::string> log;
     flm::oga::HipEpRuntimeRelease release{
         "9.9.9", "hipep-test.zip", "https://example.invalid/hipep-test.zip", 16, 64, "test-sha256", std::nullopt,
-        std::nullopt};
+        std::nullopt, {}};
 
     Fixture() {
         char pattern[] = "/tmp/flm-hipep-linux-XXXXXX";
