@@ -216,7 +216,10 @@
         "GateDeltaNet_prefill.xclbin": "xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill",
         "layer.xclbin": "xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_9B",
         "lm_head.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B",
+        "lm_head_q4k.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
+        "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches_9b",
+        "verify.xclbin": "xclbins-Qwen3_5_verify_switches_9b",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_5_9B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_9B-VISION-ATTENTION"
       },

@@ -181,6 +181,8 @@ docs_nav:
         url: "/docs/models/flint/"
       - label: Muse Glimmer
         url: "/docs/models/muse-glimmer/"
+      - label: Ornith
+        url: "/docs/models/ornith1.5/"
   - label: Benchmarks
     children:
       - label: Overview
@@ -255,3 +257,5 @@ docs_nav:
         url: "/docs/benchmarks/bonsai_results/"
       - label: Flint
         url: "/docs/benchmarks/flint_results/"
+      - label: Ornith
+        url: "/docs/benchmarks/ornith1.5_results/"

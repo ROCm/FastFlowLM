@@ -53,6 +53,7 @@ class ModelArch(IntEnum):
     FLINT = auto()
     MUSE_GLIMMER = auto()
     SWEEP_NEXT_EDIT = auto()
+    QWEN35_DFLASH2 = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -133,6 +134,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     # Meta Muse Glimmer 1.5 reports general.architecture = "muse-glimmer"; its mmproj (arch "clip")
     # resolves through general.basename "Muse-Glimmer-1.5".
     ModelArch.MUSE_GLIMMER: ["muse-glimmer", "muse_glimmer"],
+    # Read from the HF safetensors by convert_qwen35_dflash2.py, never detected from a GGUF.
+    ModelArch.QWEN35_DFLASH2: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -181,4 +184,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.BONSAI_8B: "bonsai_8b.json",
     ModelArch.FLINT: "flint.json",
     ModelArch.MUSE_GLIMMER: "muse_glimmer.json",
+    ModelArch.QWEN35_DFLASH2: "qwen3.5_dflash2.json",
 }

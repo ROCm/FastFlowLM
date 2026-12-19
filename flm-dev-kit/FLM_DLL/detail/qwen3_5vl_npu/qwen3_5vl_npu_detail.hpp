@@ -156,7 +156,12 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     /// waits for the commit job and brings the decode sequence up to the context length:
     /// call before anything reads or writes the cache BOs or runs the decode layers
     void spec_settle(bool sequence = true);
-    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    /// forced: no draft, the block is these tokens (1 .. R), all committed
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out, const std::vector<int>* forced = nullptr);
+    /// a prefill of n text tokens can run as one verify block (spec_force)
+    bool spec_force_fits(int n) const;
+    /// ids as one verify block, their last row's logits into logits_valid; false: the state is untouched, prefill them
+    bool spec_force(std::vector<int>& ids);
     std::string spec_stats_line() const;
     std::string spec_timing_block() const;
 };

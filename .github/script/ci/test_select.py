@@ -737,7 +737,8 @@ class Rules(unittest.TestCase):
                  (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), (),
                   ""),
                  (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, (), ""),
-                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",), "qwen3.5:9b"),
+                 # The smallest package that loads it: Ornith-1.5-9B runs on the Qwen3.5-9B kernels.
+                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",), "ornith1.5:9b"),
                  # Two outputs, each on the smallest model that loads it (not the draft package over the
                  # 4B, which downloads the 4B too).
                  (["src/xclbins/Qwen3.5-4B-NPU2/attn.xclbin", "src/xclbins/D3-Edge-NPU2/attn.xclbin"], set(),
