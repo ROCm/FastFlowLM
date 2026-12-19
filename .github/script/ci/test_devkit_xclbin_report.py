@@ -159,6 +159,36 @@ class VerifyRtp(unittest.TestCase):
         self.assertEqual(xr.group_of(written), "stack")
 
 
+class RealVerifyRtp(unittest.TestCase):
+    """The real verify_rtp.py and map, on a hand-made .switches build of cohere_asr/encoder_switches.
+
+    The lock file names that unit's RTPs per app ("dec.rtp"). Each app must be checked against its own
+    rows only: the others are not "gone" from it, and its own still fail when they move.
+    """
+
+    def build(self, folder, dec_rtp_address):
+        # w_0 sits at a different address in each app, which is what makes --build-dir give up.
+        line = 'aie.buffer(%%tile_0_2) {address = %d : i32, sym_name = "%s"} : memref<4xi32>\n'
+        apps = {"dec": [("rtp_2_0", dec_rtp_address), ("rtp_dec_rows_2_4", 21504), ("w_0", 0)],
+                "align": [("w_0", 4096)]}
+        for app, buffers in apps.items():
+            path = Path(folder) / "work" / app / "input_with_addresses.mlir"
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(line % (address, name) for name, address in buffers), encoding="utf-8")
+
+    def test_each_app_against_its_own_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.build(folder, 64000)
+            self.assertEqual(xr.check_rtp("cohere_asr/encoder_switches", "", folder), ("VERIFIED", []))
+
+    def test_a_moved_rtp_in_its_own_app_still_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.build(folder, 63936)
+            outcome, problems = xr.check_rtp("cohere_asr/encoder_switches", "", folder)
+            self.assertEqual(outcome, "MISMATCH")
+            self.assertTrue(problems and all(line.startswith("dec: rtp_2_0 is at 63936") for line in problems))
+
+
 class DesignName(unittest.TestCase):
     def test_design_folders(self):
         build = Path("/b/build")

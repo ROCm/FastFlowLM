@@ -239,6 +239,19 @@ def consumers_of(entry, only_model):
     return models
 
 
+def in_other_design(name, row, variant):
+    """Does this map row belong to a design other than `variant`?
+
+    Two ways a row names its design: a "<design>.<family>" name, as the lock
+    file records the apps of a .switches build ("dec.rtp"), or by_variant in
+    pins.override.json. A row that names no design belongs to every one.
+    """
+    if "." in name:
+        return name.split(".", 1)[0] != variant
+    by_variant = row.get("by_variant")
+    return bool(by_variant) and variant not in by_variant
+
+
 def check(entry, built, known_names=(), no_rtps_record=None, report_unbound=False,
           only_model=None, variant=None, model_to_engines=None, rtp_map=None,
           one_design=False):
@@ -249,9 +262,9 @@ def check(entry, built, known_names=(), no_rtps_record=None, report_unbound=Fals
     count of what it really compared, so "nothing" can never print as "fine".
 
     one_design: the build is one design out of several in one build/ (an app
-    of a .switches file, say), and `variant` names it. A row whose by_variant
-    does not list that design belongs to another design, so it is skipped
-    instead of being reported as gone.
+    of a .switches file, say), and `variant` names it. A row that belongs to
+    another design (see in_other_design) is skipped instead of being reported
+    as gone.
     """
     result = Result()
     models = consumers_of(entry, only_model)
@@ -269,9 +282,12 @@ def check(entry, built, known_names=(), no_rtps_record=None, report_unbound=Fals
     rtp_families = set()   # families that are an RTP at all, whatever the grade
 
     for name, row in sorted((entry.get("rtps") or {}).items()):
-        if one_design and row.get("by_variant") and variant not in row["by_variant"]:
+        if one_design and in_other_design(name, row, variant):
             result.other_designs += 1
             continue
+        if one_design:
+            # This design's own buffers carry no "<design>." prefix.
+            name = name.split(".", 1)[-1]
         status = row["status"]
         instances = by_family.get(name)
         rtp_families.add(name)
@@ -611,6 +627,23 @@ def self_test():
     expect("28 without one_design, a missing by_variant row is still MISMATCH",
            check(apps, conv_app, known, variant="conv"), MISMATCH)
 
+    # The lock file names the apps of a .switches build "<app>.<buffer>".
+    lock_apps = {"unit": "fake/switches", "models": ["cohere-transcribe2:nano"],
+                 "rtps": {"dec.rtp": {"status": "LOAD_BEARING", "address": 64000,
+                                      "evidence": ["gemm_seq.hpp:120"]},
+                          "gemm.rtp": {"status": "LOAD_BEARING", "address": 64000,
+                                       "evidence": ["gemm_seq.hpp:120"]}},
+                 "source_rtp_buffers": [], "engine_addresses_not_bound_to_a_buffer": []}
+    expect("29 an '<app>.' row of another app is skipped, not reported as gone",
+           check(lock_apps, {"L_attn_core_2_0": 60672}, {"rtp"}, variant="align",
+                 one_design=True), NO_RTPS_IN_DESIGN, 0)
+    expect("30 the app's own '<app>.' row is checked against its address",
+           check(lock_apps, {"rtp_2_0": 64000}, {"rtp"}, variant="dec", one_design=True),
+           VERIFIED, 1)
+    expect("31 the app's own '<app>.' row still fails on a moved buffer",
+           check(lock_apps, {"rtp_2_0": 63936}, {"rtp"}, variant="dec", one_design=True),
+           MISMATCH)
+
     # The library must refuse to read a file it cannot parse.
     import tempfile
     with tempfile.TemporaryDirectory() as folder:
@@ -656,7 +689,7 @@ def self_test():
     if failures:
         print("SELF-TEST FAILED: %s" % ", ".join(failures))
         return 1
-    print("self-test: all 28 checks pass.")
+    print("self-test: all 31 checks pass.")
     return 0
 
 

@@ -36720,6 +36720,28 @@
       "unit_rtp_scrape": null,
       "alloc_scheme_basic_sequential": false,
       "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
+    "xclbins-Gemma4_26B_A4B_decode_switches": {
+      "unit": "Gemma4_26B_A4B/decode_switches",
+      "model_type": null,
+      "slots": [
+        "gemma4_moe_decode.switches"
+      ],
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "engines": [
+        "gemma4_moe_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json (gemma4-it:26b-a4b) and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
     }
   },
   "_name_match_quality": {

@@ -1315,12 +1315,36 @@
     "hub_args": {
       "address": 33280,
       "why": "hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    },
+    "hub_out": {
+      "address": 32768,
+      "why": "Not an RTP: the engine never writes it. hub_out is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_OUT), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_in": {
+      "address": 33024,
+      "why": "Not an RTP: the engine never writes it. hub_in is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_IN), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "why": "Not an RTP: the engine never writes it. hub_tr is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_TR), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
     }
   },
   "xclbins-Inkling2_verify_layer": {
     "hub_args": {
       "address": 33280,
       "why": "hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    },
+    "hub_out": {
+      "address": 32768,
+      "why": "Not an RTP: the engine never writes it. hub_out is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_OUT), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_in": {
+      "address": 33024,
+      "why": "Not an RTP: the engine never writes it. hub_in is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_IN), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "why": "Not an RTP: the engine never writes it. hub_tr is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_TR), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
     }
   },
   "xclbins-Inkling2_decode_switches": {
@@ -1332,6 +1356,33 @@
         ]
       },
       "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App dec (decode_layer, or verify_layer with VERIFY=1). hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    },
+    "hub_out": {
+      "address": 32768,
+      "by_variant": {
+        "dec": [
+          32768
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_out is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_OUT), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_in": {
+      "address": 33024,
+      "by_variant": {
+        "dec": [
+          33024
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_in is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_IN), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "by_variant": {
+        "dec": [
+          33536
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_tr is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_TR), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
     }
   },
   "xclbins-Inkling2_verify_switches": {
@@ -1343,6 +1394,33 @@
         ]
       },
       "why": "One build/ holds several apps (build/work/<app>); by_variant names the app that holds this buffer. App dec (decode_layer, or verify_layer with VERIFY=1). hub_args is pinned at HUB_ARGS = 0x8200 in iron (decode_aie.py:99,112 / verify_aie.py:96,109). Engine: FLM_DLL/detail/inkling2_npu/inkling2_fused.cpp:33 and inkling2_verify8.cpp:33 HUB_ARGS = 0x8200, written as rtp_write(HUB, HUB_ARGS + 4*k) at inkling2_fused.cpp:1031- and inkling2_verify8.cpp:674-. Read 2026-12-18."
+    },
+    "hub_out": {
+      "address": 32768,
+      "by_variant": {
+        "dec": [
+          32768
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_out is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_OUT), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_in": {
+      "address": 33024,
+      "by_variant": {
+        "dec": [
+          33024
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_in is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_IN), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
+    },
+    "hub_tr": {
+      "address": 33536,
+      "by_variant": {
+        "dec": [
+          33536
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App dec. Not an RTP: the engine never writes it. hub_tr is a DMA buffer of the hub core (iron decode_aie.py:99 / verify_aie.py:96, address=HUB_TR), fed through its own lock pair; the kernel resizes its BD keeping the address bits (kernel/hub_ctrl.hpp:50-52), and no file under FLM_DLL/detail/inkling2_npu names 0x8000/0x8100/0x8300. Only hub_args (0x8200) is written by the engine. Recorded so the check accounts for the name; it guards the IRON pin, nothing more. Read 2026-12-18."
     }
   },
   "xclbins-Inkling2_switches": {
@@ -1823,6 +1901,157 @@
     "rtp": {
       "address": 64768,
       "why": "FLM_DLL/detail/minicpm5_moe_npu/minicpm5_moe_prefill_overlay.cpp:39 RTP_ADDR = 64768 (every core's RTP block), written word by word through write_reg (:61-62, called at :146-148). Pinned in iron/overlay_aie.py:80 (rtp_<r>_<c>, address=RTP_ADDR). Read 2026-12-18."
+    }
+  },
+  "xclbins-Embedding_Gemma2_eg2_switches": {
+    "K_div_k": {
+      "address": 5376,
+      "by_variant": {
+        "mm": [
+          5376
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App mm (dequant_mm_bfp16_acc16_512x1024 TEXT_W16_GEGLU). FLM_DLL/detail/embedding_gemma2_npu/eg2_acc16.hpp:30-31 (K_DIV_K_ADDR 5376, ACT_ADDR 5440), written at :232-233. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "address": 5440,
+      "by_variant": {
+        "mm": [
+          5440
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App mm. FLM_DLL/detail/embedding_gemma2_npu/eg2_acc16.hpp:30-31 (K_DIV_K_ADDR 5376, ACT_ADDR 5440), written at :232-233. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "addresses": [
+        62464,
+        63744
+      ],
+      "by_variant": {
+        "attn": [
+          63744
+        ],
+        "gattn": [
+          62464
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App attn (attention_sliding_chunked): FLM_DLL/detail/embedding_gemma2_npu/eg2_swa.hpp:33 (L_VALID_ADDR 63744, Q_CHUNKS_ADDR 63776, WINDOW_ADDR 63808), written at :124-126. App gattn (attention_global_mqa): FLM_DLL/detail/embedding_gemma2_npu/eg2_global.hpp:32 (L_VALID_ADDR 62464, ROUNDS_ADDR 62496), written at :88-89. Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "addresses": [
+        62496,
+        63776
+      ],
+      "by_variant": {
+        "attn": [
+          63776
+        ],
+        "gattn": [
+          62496
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App attn: FLM_DLL/detail/embedding_gemma2_npu/eg2_swa.hpp:33 (L_VALID_ADDR 63744, Q_CHUNKS_ADDR 63776, WINDOW_ADDR 63808), written at :124-126. App gattn: FLM_DLL/detail/embedding_gemma2_npu/eg2_global.hpp:32 (L_VALID_ADDR 62464, ROUNDS_ADDR 62496), written at :88-89. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "address": 63808,
+      "by_variant": {
+        "attn": [
+          63808
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App attn only (gattn has no window). FLM_DLL/detail/embedding_gemma2_npu/eg2_swa.hpp:33 (L_VALID_ADDR 63744, Q_CHUNKS_ADDR 63776, WINDOW_ADDR 63808), written at :124-126. Read 2026-12-18."
+    },
+    "rtp_attn_core": {
+      "address": 59392,
+      "by_variant": {
+        "vattn": [
+          59392
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App vattn (attention_vision). FLM_DLL/detail/embedding_gemma2_npu/eg2_vattn.hpp:26 rtp_address = 59392, words +0/+4/+8 written at :119-121. Read 2026-12-18."
+    }
+  },
+  "xclbins-Gemma4_26B_A4B_decode_switches": {
+    "RTP_L_attn_qk_core": {
+      "address": 57344,
+      "by_variant": {
+        "layer": [
+          57344
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:20 L_attn_qk_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:44. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_L_attn_kv_core": {
+      "address": 14976,
+      "by_variant": {
+        "layer": [
+          14976
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:21 L_attn_kv_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:45. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_L_swa_attn_qk_core": {
+      "address": 9216,
+      "by_variant": {
+        "layer": [
+          9216
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:22 L_swa_attn_qk_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:44. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_L_swa_attn_kv_core": {
+      "address": 40960,
+      "by_variant": {
+        "layer": [
+          40960
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:23 L_swa_attn_kv_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:45. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_PROJ_IS_SWA_BUFFER": {
+      "address": 25856,
+      "by_variant": {
+        "layer": [
+          25856
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:24 proj_swa_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:36. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_RMS_IS_SWA_BUFFER": {
+      "address": 38912,
+      "by_variant": {
+        "layer": [
+          38912
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:25 rms_swa_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:14 and :47. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_router_expert_scale": {
+      "address": 54784,
+      "by_variant": {
+        "layer": [
+          54784
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:26 router_scale_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:20. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "RTP_router_layer": {
+      "address": 55296,
+      "by_variant": {
+        "layer": [
+          55296
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App layer (Gemma4_26B_A4B/moe_decoding). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:27 router_layer_address, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:18. Same as the moe_decoding record. Read 2026-12-18."
+    },
+    "rtp": {
+      "address": 49280,
+      "by_variant": {
+        "lm": [
+          49280
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>); by_variant names the app. App lm (Gemma4_26B_A4B/lm_head_npu_bin). FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.hpp:29 lm_head_softcap_address = 49280, written at FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_sequence.cpp:344. Read 2026-12-18."
     }
   }
 }

@@ -81,7 +81,7 @@ Per model, or per build variant, when one artifact serves several:
 ... --variant <variant label from pins.override.json>
 ```
 
-Prove the checker itself still works (28 checks, including that it really does
+Prove the checker itself still works (31 checks, including that it really does
 fail on a bad pin):
 
 ```bash
