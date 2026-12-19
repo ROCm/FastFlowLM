@@ -16,7 +16,7 @@ from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
 from utils import dma_port, connect_port
-from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd
+from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd, CT_L_OFFSET
 
 def flow_arch(variant=""):
     dev = aie.AIEDevice.npu2
@@ -73,8 +73,12 @@ def flow_arch(variant=""):
             L_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    # The engine hard-codes this RTP address: 57344 (L_pad)
-                    # and 57348 (L_valid). See FLM_DLL/detail/minicpm_v_4_7_npu/
+                    # The RTP sits at the top of the core's buffers, so its
+                    # address follows the stack: 57344 in the stand-alone
+                    # variant (8 KB stack), 52224 in the two overlay variants
+                    # (3 KB stack).
+                    # 57344 (L_pad) and 57348 (L_valid) are what the engine
+                    # hard-codes. See FLM_DLL/detail/minicpm_v_4_7_npu/
                     # image/npu/vision_attn_sequence.hpp:97 (its doc comment at
                     # :98 names this unit by path) and .cpp:63-64, which write
                     # rtp.l and rtp.l + 4 to all 32 cores. minicpm_v_4_7_npu.cpp
@@ -82,9 +86,13 @@ def flow_arch(variant=""):
                     # kv_once = true for this slot (:274), so l stays 57344.
                     # kernel_assignment.json ties this artifact to
                     # minicpm-v-4.7:1b only, i.e. to that one engine.
+                    # 52224 is what the vision overlays' engine copies record:
+                    # ATTN_RTP_ADDR in FLM_DLL/detail/minicpm_v_4_7_q80_npu/
+                    # image/npu/vision_overlay_layout.hpp and
+                    # vision_overlay2_layout.hpp.
                     # The old build kept it in place with
                     # --alloc-scheme=basic-sequential, which upstream removed.
-                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = 57344))
+                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = mctx.stack_size + CT_L_OFFSET))
 
             for j in range(total_cols):
                 for i in range(total_rows):

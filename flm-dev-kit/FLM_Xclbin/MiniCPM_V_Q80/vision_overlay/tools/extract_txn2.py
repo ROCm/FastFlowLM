@@ -82,6 +82,14 @@ def parse_txn(path):
             words = glob[ssa[m.group(1)]]
             r = RANGES[kind_of(row)]
             if in_range(off, r.get("bd")):
+                # Upstream mlir-aie merges the writes of neighbouring BDs into
+                # one blockwrite (a mem tile BD is 8 words, 0x20 bytes apart).
+                # Split it back into one entry per BD.
+                if len(words) > 8:
+                    assert len(words) % 8 == 0, (path, hex(off), len(words))
+                    for i in range(0, len(words), 8):
+                        cfg["bds"].append((col, row, off + 4 * i, words[i:i + 8]))
+                    continue
                 cfg["bds"].append((col, row, off, words))
             elif in_range(off, r.get("sw")):
                 for i, w in enumerate(words):

@@ -47,7 +47,11 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     o_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     o_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
 
-    @aie.core(ct, stack_size = 1024*3)
+    # Upstream aiecc measures each core's stack itself. All 32 cores need
+    # 3712 bytes, so the shipped 3072 is 640 bytes short. 3712 is already a
+    # multiple of 64, which aie2p requires. The tile has room: its buffers
+    # add up to 54112 bytes, leaving 11424 for the stack.
+    @aie.core(ct, stack_size = 3712)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, ct_row - 2, ct_col & 0x1)

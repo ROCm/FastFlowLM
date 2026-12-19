@@ -136,6 +136,28 @@
     }
   },
   "_no_rtps_doc": "Units positively established to have NO RTP buffer at all. Only add one after reading the engine: follow kernel_assignment.json from the unit's slot to every serving engine, find the function that builds that slot's sequence, and confirm it issues no rtp_write with an address below 65536. verify_rtp.py reports NO-RTPS-EXPECTED for a unit listed here and UNKNOWN for one that is not, so an empty map entry can never again read as a pass. A key is an artifact name or a build unit path.",
+  "xclbins-Bonsai_prefill_overlay": {
+    "K_div_k": {
+      "addresses": [
+        49408,
+        57344
+      ],
+      "mode": "all",
+      "why": "same matmul sequence as prefill_mm: FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:19-22 (even row / odd row), written at :189-190. Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        49472,
+        57408
+      ],
+      "mode": "all",
+      "why": "same matmul sequence as prefill_mm: FLM_DLL/detail/bonsai_npu/bonsai_prefill_seq.hpp:19-22 (even row / odd row), written at :189-190. Read 2026-12-18."
+    },
+    "ovl_words": {
+      "address": 58752,
+      "why": "FLM_DLL/detail/bonsai_npu/bonsai_pf_overlay_layout.hpp:6 WORDS_ADDR = 0xE580, written by gen_go at bonsai_pf_overlay.hpp:103-104. Read 2026-12-18."
+    }
+  },
   "xclbins-Dequant_Q8_0_w128x512": {
     "RTP_L_attn_qk_core": {
       "address": 54272,
@@ -182,6 +204,12 @@
     "CT_K_div_k": {
       "address": 4096,
       "why": "FLM_DLL/detail/gpt_oss_npu/gpt_oss_gemm.hpp:18 static constexpr uint32_t CT_rtp_address = 4096, written at gpt_oss_gemm.cpp:65-75 to rows 2-5 x cols 0-7 (32 cores). One GPT_OSS_Gemm class serves both slots: gpt_oss_npu.cpp:59 registers mm.xclbin and :60 short_seq_mm.xclbin, and gpt_oss_npu.cpp:36-39 builds the short-seq instance from the same class, so CT_rtp_address is 4096 for both MODEL_TYPEs. The design pins it already: iron/mm_CT_setup.py:57 passes address=stack_size with stack_size = 4096 (iron/mm_bf16_accf32_aie.py:101), so the pin is only right while stack_size stays 4096. The engine writes six consecutive words, 4096 to 4116, which all land inside the one 32-word int32 buffer."
+    }
+  },
+  "xclbins-Gemma4_26B_A4B_prefill_overlay": {
+    "rtp": {
+      "address": 64768,
+      "why": "FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_prefill_overlay.cpp:47 RTP_ADDR = 64768 (every core's RTP block), written word by word through write_reg (:206-209, :336). Pinned in the unit's iron/overlay_aie.py:84 (rtp_<r>_<c>, address = STACK + CT_ARENA_BYTES = 64768), and the unit's own Makefile re-checks it. Read 2026-12-18."
     }
   },
   "xclbins-Gemma4_attention_DH_256_prefill": {
@@ -264,6 +292,59 @@
     "L": {
       "address": 16512,
       "why": "FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:57 l_conv_address = 16512, written at lfm2_npu_sequence.cpp:508 by gen_conv1d_engine_seq over rows 2-5, cols 0-7. That app is conv_1d, whose xclbin is conv.xclbin (lfm2_prefill.hpp:602), and kernel_assignment.json maps conv.xclbin to this artifact. The unit's own host/seq_gen.hpp:125 agrees."
+    }
+  },
+  "xclbins-LiquidAI_d1q_switches": {
+    "K_div_k": {
+      "address": 5376,
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps mmq (dequant_mm_bfp16_acc16_512x1024 MODEL_TYPE TEXT) and mm16 (the same unit, TEXT_W16); both place it at 5376, so one address serves either app's build/work/<app>. FLM_DLL/detail/lfm3_npu/d1_acc16q.hpp:24 K_DIV_K_ADDR = 5376 written at :85 (mmq) and d1_acc16.hpp:26 K_DIV_K_ADDR = 5376 written at :139 (mm16); both reached from d1_lfm2.cpp. Read 2026-12-18.",
+      "by_variant": {
+        "mmq": [
+          5376
+        ],
+        "mm16": [
+          5376
+        ]
+      }
+    },
+    "rtp_act": {
+      "address": 5440,
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps mmq and mm16. FLM_DLL/detail/lfm3_npu/d1_acc16q.hpp:25 ACT_ADDR = 5440 written at :86 (mmq) and d1_acc16.hpp:27 ACT_ADDR = 5440 written at :140 (mm16). Read 2026-12-18.",
+      "by_variant": {
+        "mmq": [
+          5440
+        ],
+        "mm16": [
+          5440
+        ]
+      }
+    },
+    "L_begin_attn_core": {
+      "address": 59776,
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn (LiquidAI/d1_set_attention). FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0xE980), written at :65-73. Read 2026-12-18.",
+      "by_variant": {
+        "attn": [
+          59776
+        ]
+      }
+    },
+    "L_end_attn_core": {
+      "address": 6528,
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn. FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0x1980), written at :65-73. Read 2026-12-18.",
+      "by_variant": {
+        "attn": [
+          6528
+        ]
+      }
+    },
+    "window_size_attn_core": {
+      "address": 59808,
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn. FLM_DLL/detail/lfm3_npu/d1_attn_seq.hpp:30 (0xE9A0), written at :65-73. Read 2026-12-18.",
+      "by_variant": {
+        "attn": [
+          59808
+        ]
+      }
     }
   },
   "xclbins-LiquidAI_lfm_npu_bin_mixed": {
@@ -443,6 +524,218 @@
     "window_size_attn_core": {
       "address": 64320,
       "why": "FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:75 mha_bfp16_window_size = 64320; this unit is the `attnc` app of Qwen3_5/prefill_switches (and of prefill_switches_acc16 / _acc16s)"
+    }
+  },
+  "xclbins-Qwen3_5_prefill_switches_acc16": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "by_variant": {
+        "mm": [
+          5376,
+          5380
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE TEXT). mode \"base\": the buffer starts at the FIRST address; the rest are fields the engine writes inside it. K_div_k 5376 and rtp_act 5440 are pinned by the leaf unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23, repeated in its host/seq_gen.hpp:21-22, and its build-time check check_rtp.py:15 demands exactly (5376, 5440). The switches build runs that same check (prefill_switches/build.sh). Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452
+      ],
+      "mode": "base",
+      "by_variant": {
+        "mm": [
+          5440,
+          5444,
+          5448,
+          5452
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE TEXT). mode \"base\": the buffer starts at the FIRST address; the rest are fields the engine writes inside it. K_div_k 5376 and rtp_act 5440 are pinned by the leaf unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23, repeated in its host/seq_gen.hpp:21-22, and its build-time check check_rtp.py:15 demands exactly (5376, 5440). The switches build runs that same check (prefill_switches/build.sh). Read 2026-12-18."
+    },
+    "L_buffer": {
+      "addresses": [
+        49152,
+        49664
+      ],
+      "by_variant": {
+        "conv": [
+          49664
+        ],
+        "convb": [
+          49152
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps conv (CONV_T=1) 49664 and convb (CONV_T=16) 49152. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:56, written at :96. Read 2026-12-18."
+    },
+    "rtp_config": {
+      "address": 48128,
+      "by_variant": {
+        "gdn": [
+          48128
+        ],
+        "gdn0": [
+          48128
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps gdn and gdn0 (Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill). FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169, words +0/+4 written at :222-223. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "addresses": [
+        61568,
+        64256
+      ],
+      "by_variant": {
+        "attn": [
+          61568
+        ],
+        "attnc": [
+          64256
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc (gated_attention_prefill_chunked): qwen3_5vl_npu_sequence.hpp:73 (64256), written at qwen3_5vl_npu_sequence.cpp:513 (UPSTREAM_PORT.md 7.5). Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "addresses": [
+        11904,
+        64288
+      ],
+      "by_variant": {
+        "attn": [
+          11904
+        ],
+        "attnc": [
+          64288
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:74 (64288), written at .cpp:514. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "addresses": [
+        61600,
+        64320
+      ],
+      "by_variant": {
+        "attn": [
+          61600
+        ],
+        "attnc": [
+          64320
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:75 (64320), written at .cpp:515. Read 2026-12-18."
+    }
+  },
+  "xclbins-Qwen3_5_prefill_switches_acc16s": {
+    "K_div_k": {
+      "addresses": [
+        5376,
+        5380
+      ],
+      "mode": "base",
+      "by_variant": {
+        "mm": [
+          5376,
+          5380
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE SHARE). mode \"base\": the buffer starts at the FIRST address; the rest are fields the engine writes inside it. K_div_k 5376 and rtp_act 5440 are pinned by the leaf unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23, repeated in its host/seq_gen.hpp:21-22, and its build-time check check_rtp.py:15 demands exactly (5376, 5440). The switches build runs that same check (prefill_switches/build.sh). Read 2026-12-18."
+    },
+    "rtp_act": {
+      "addresses": [
+        5440,
+        5444,
+        5448,
+        5452
+      ],
+      "mode": "base",
+      "by_variant": {
+        "mm": [
+          5440,
+          5444,
+          5448,
+          5452
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App mm (dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE SHARE). mode \"base\": the buffer starts at the FIRST address; the rest are fields the engine writes inside it. K_div_k 5376 and rtp_act 5440 are pinned by the leaf unit itself at FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024/iron/dequant_mm_tile.py:22-23, repeated in its host/seq_gen.hpp:21-22, and its build-time check check_rtp.py:15 demands exactly (5376, 5440). The switches build runs that same check (prefill_switches/build.sh). Read 2026-12-18."
+    },
+    "L_buffer": {
+      "addresses": [
+        49152,
+        49664
+      ],
+      "by_variant": {
+        "conv": [
+          49664
+        ],
+        "convb": [
+          49152
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps conv (CONV_T=1) 49664 and convb (CONV_T=16) 49152. FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.cpp:56, written at :96. Read 2026-12-18."
+    },
+    "rtp_config": {
+      "address": 48128,
+      "by_variant": {
+        "gdn": [
+          48128
+        ],
+        "gdn0": [
+          48128
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. Apps gdn and gdn0 (Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill). FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp:169, words +0/+4 written at :222-223. Read 2026-12-18."
+    },
+    "L_begin_attn_core": {
+      "addresses": [
+        61568,
+        64256
+      ],
+      "by_variant": {
+        "attn": [
+          61568
+        ],
+        "attnc": [
+          64256
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc (gated_attention_prefill_chunked): qwen3_5vl_npu_sequence.hpp:73 (64256), written at qwen3_5vl_npu_sequence.cpp:513 (UPSTREAM_PORT.md 7.5). Read 2026-12-18."
+    },
+    "L_chunks_attn_core": {
+      "addresses": [
+        11904,
+        64288
+      ],
+      "by_variant": {
+        "attn": [
+          11904
+        ],
+        "attnc": [
+          64288
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:74 (64288), written at .cpp:514. Read 2026-12-18."
+    },
+    "window_size_attn_core": {
+      "addresses": [
+        61600,
+        64320
+      ],
+      "by_variant": {
+        "attn": [
+          61600
+        ],
+        "attnc": [
+          64320
+        ]
+      },
+      "why": "One build/ holds several apps (build/work/<app>), so check per app; by_variant names the app(s) that hold this buffer. App attn FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_npu_sequence.hpp:69-71 (61568, 11904, 61600), written at qwen3_5vl_npu_sequence.cpp:383-385. App attnc: qwen3_5vl_npu_sequence.hpp:75 (64320), written at .cpp:515. Read 2026-12-18."
     }
   },
   "xclbins-Qwen3_6_gated_attention_prefill": {

@@ -28,12 +28,6 @@
 #      app pins its three in iron/attn_aie.py.
 #   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
 #      and make_package.py now looks for that name itself.
-#
-# Peano: MODEL_TYPE=TEXT does NOT build with the Peano upstream main pins - its cores
-# measure 2112 bytes of stack against the design's 2048, and the tile's free space sits
-# above the two pinned RTPs (notes/12-peano-migration.md sections 3.3 and 3.6). Build this
-# file with FastFlowLM's pinned Peano (FLM_PEANO=1). TEXT_W16 and the attention build with
-# either.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)

@@ -3803,6 +3803,28 @@
     }
   },
   "artifacts": {
+    "xclbins-Bonsai_prefill_overlay": {
+      "unit": "Bonsai/prefill_overlay",
+      "model_type": null,
+      "slots": [
+        "prefill_overlay.xclbin"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "engines": [
+        "bonsai_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
+    },
     "xclbins-Dequant_Q4_0_w128x512": {
       "unit": "Dequant_Q4_0_w128x512",
       "model_type": null,
@@ -10089,6 +10111,28 @@
         "makefile": "makefiles/bitstream.mk"
       },
       "alloc_scheme_basic_sequential": false
+    },
+    "xclbins-Gemma4_26B_A4B_prefill_overlay": {
+      "unit": "Gemma4_26B_A4B/prefill_overlay",
+      "model_type": null,
+      "slots": [
+        "prefill_overlay.xclbin"
+      ],
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "engines": [
+        "gemma4_moe_npu"
+      ],
+      "in_lock_file": false,
+      "rtps": {},
+      "engine_addresses_not_bound_to_a_buffer": [],
+      "engine_address_count": 0,
+      "source_rtp_buffers": [],
+      "unit_build_time_check": null,
+      "unit_rtp_scrape": null,
+      "alloc_scheme_basic_sequential": false,
+      "_added_by_hand": "Not in the map snapshot (the extractor is not in this repository). Written by hand from kernel_assignment.json and the engine; the RTP rows are in pins.override.json. Read 2026-12-18."
     },
     "xclbins-Gemma4_attention_DH_256_prefill": {
       "unit": "Gemma4/attention_DH_256_prefill",

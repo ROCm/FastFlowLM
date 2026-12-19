@@ -14,6 +14,24 @@ from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEv
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
+# Core memory map: the addresses the removed --alloc-scheme=basic-sequential
+# gave these buffers. ../vision_overlay2 packs this design's buffers and the
+# vision attention's into one arena right after the 3 KB stack, and the
+# engine's register tables are built on them, so pin them back. Read out of the
+# engine's own copy of those tables, in FLM_DLL/detail/minicpm_v_4_7_q80_npu/
+# image/npu/vision_overlay2_configs.hpp, where each core DMA BD word 0 carries
+# its buffer's base address. y_acc and b have no BD of their own; they fill the
+# gaps. The last buffer is the RTP at 60544 (pinned in iron/mm_aie.py), which
+# ends the arena at 60608.
+CT_Y_ACC_ADDR = 3072       # right after the 3 KB stack
+CT_W_ADDR = (27648, 41472)
+CT_X_ADDR = (55296, 57600)
+CT_B_ADDR = 59904
+CT_Y_ADDR = (60288, 60416)
+# The memtile buffers are left alone: upstream places them where the old
+# allocator did (y 0 and 65536, w 131072 and 196608, x 262144 and 327680).
+
+
 def mm_cttile(tile: tile_with_location, mctx: mlir_context):
 
     ct = tile.tile
@@ -31,14 +49,14 @@ def mm_cttile(tile: tile_with_location, mctx: mlir_context):
     k_slice = mctx.k_slice
     n_slice = mctx.n_slice
 
-    x_buffer_0 = aie.buffer(tile = ct, datatype = x_ty, name = f"x_0_{ct_row}_{ct_col}")
-    x_buffer_1 = aie.buffer(tile = ct, datatype = x_ty, name = f"x_1_{ct_row}_{ct_col}")
-    w_buffer_0 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_0_{ct_row}_{ct_col}")
-    w_buffer_1 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_1_{ct_row}_{ct_col}")
-    y_buffer_0 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_0_{ct_row}_{ct_col}")
-    y_buffer_1 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_1_{ct_row}_{ct_col}")
-    y_acc_buffer = aie.buffer(tile = ct, datatype = y_acc_ty, name = f"y_acc_{ct_row}_{ct_col}")
-    b_buffer = aie.buffer(tile = ct, datatype = b_ty, name = f"b_{ct_row}_{ct_col}")
+    x_buffer_0 = aie.buffer(tile = ct, datatype = x_ty, name = f"x_0_{ct_row}_{ct_col}", address = CT_X_ADDR[0])
+    x_buffer_1 = aie.buffer(tile = ct, datatype = x_ty, name = f"x_1_{ct_row}_{ct_col}", address = CT_X_ADDR[1])
+    w_buffer_0 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_0_{ct_row}_{ct_col}", address = CT_W_ADDR[0])
+    w_buffer_1 = aie.buffer(tile = ct, datatype = w_ty, name = f"w_1_{ct_row}_{ct_col}", address = CT_W_ADDR[1])
+    y_buffer_0 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_0_{ct_row}_{ct_col}", address = CT_Y_ADDR[0])
+    y_buffer_1 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_1_{ct_row}_{ct_col}", address = CT_Y_ADDR[1])
+    y_acc_buffer = aie.buffer(tile = ct, datatype = y_acc_ty, name = f"y_acc_{ct_row}_{ct_col}", address = CT_Y_ACC_ADDR)
+    b_buffer = aie.buffer(tile = ct, datatype = b_ty, name = f"b_{ct_row}_{ct_col}", address = CT_B_ADDR)
     rtp_buffer = mctx.buffers[f"rtp_{ct_row}_{ct_col}"]
 
     x_prod_lock = aie.lock(ct, lock_id = 0, init = 2)

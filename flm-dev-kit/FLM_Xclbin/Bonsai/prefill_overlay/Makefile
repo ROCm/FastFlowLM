@@ -29,6 +29,17 @@ PEANOWRAP2P_FLAGS = -O2 -std=c++20 --target=aie2p-none-unknown-elf -Wno-parenthe
 # --get-input-with-addresses is needed: the file is no longer written by
 # default, and tools/gen_layout.py, check_arena.py and extract_txn2.py read it.
 AIECC_FLAGS := --no-progress --get-input-with-addresses
+# The base design puts two ops on one core (kernel/fused.cc), and they never
+# run at the same time: the dispatcher takes one branch per go lock, and both
+# ops use all 32 cores. So the core has two stack budgets, and one `stack_size`
+# cannot say that. It holds the matmul's 4096 B, which also anchors the
+# matmul's x_0 at 0x1000; the attention is allowed to run up to 6144 B, into
+# the part of x_0 no attention run uses (see README.md).
+# aiecc measures the deepest path over the whole core program. That is the
+# attention's 4416 B, so it stops the build. tools/check_stack.py does the
+# right check instead, on every build: each op's deepest call chain against
+# its own budget. Do not copy this flag to a unit with one op per core.
+BASE_AIECC_FLAGS := ${AIECC_FLAGS} --no-measure-stack-size
 # the matmul build flags (../prefill_mm, same defaults): its IRON script reads Q1_SPLIT from the environment
 ifeq ($(Q1_SPLIT),0)
 Q1_W7 ?= 0
@@ -91,7 +102,7 @@ build/mlir/base.mlir: iron/overlay_aie.py ${LAYOUT} $(wildcard ${MM_DIR}/iron/*.
 build/base/prefill_overlay.xclbin: build/mlir/base.mlir ${KERNEL_OBJS}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
+	cd ${@D} && aiecc ${BASE_AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 	@# Upstream mlir-aie puts each core ELF one level deeper, in
 	@# <design>.mlir.prj/elfs_main_core_<col>_<row>/, beside a throw-away
@@ -113,7 +124,7 @@ ${XCLBIN}: build/base/prefill_overlay.xclbin
 build/txn_mm/txn.mlir: build/mlir/base.mlir ${KERNEL_OBJS}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp build/mlir/base.mlir ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
+	cd ${@D} && aiecc ${BASE_AIECC_FLAGS} --get-txn --txn-name=txn.mlir base.mlir > aiecc.log 2>&1 || { cat aiecc.log; exit 1; }
 build/txn_attn/txn.mlir: ${ATTN_ADDR}
 	rm -rf ${@D} && mkdir -p ${@D}
 	cp ${ATTN_BUILD}/mlir/attn.mlir ${ATTN_BUILD}/kernel/attn.o ${@D}

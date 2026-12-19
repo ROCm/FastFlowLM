@@ -15,6 +15,30 @@ except ImportError:
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release, dma_bd_compat, core_link_kwargs
 
+# Core and memtile addresses the removed --alloc-scheme=basic-sequential gave
+# these buffers. ../prefill_overlay packs this design's buffers and the matmul's
+# into one arena right after the 3 KB stack, and the engine's register tables
+# are built on these addresses, so upstream must put every buffer back.
+# Read out of the engine's own copy of those tables, in
+# FLM_DLL/detail/minicpm_v_4_7_q80_npu/minicpm_v_q80_pf_overlay_configs.hpp:
+# each core and memtile DMA BD word 0 / word 1 carries its buffer's base
+# address. s, m and y have no BD of their own; they fill the gaps between the
+# buffers that do. The last buffer ends at 0xFB60, the DISPATCH_ADDR that
+# minicpm_v_q80_pf_overlay_layout.hpp records.
+CT_Y_ADDR = 3072          # right after the 3 KB stack
+CT_Q_ADDR = 35840
+CT_S_ADDR = 45056
+CT_IN_ADDR = (53248, 57856)
+CT_M_ADDR = 62464
+CT_JUNK_ADDR = 63488
+CT_O_ADDR = (64000, 64128)
+# The three RTPs follow at 64256, 64288 and 64320; iron/attn_aie.py pins those.
+
+MT_Q_ADDR = (0, 73728)     # even memtile
+MT_IN_ADDR = (0, 73728)    # odd memtile
+MT_O_ADDR = (147456, 212992)   # both; upstream starts these on bank boundaries instead
+
+
 def attn_cttile(tile: tile_with_location, mctx: mlir_context):
 
     ct = tile.tile
@@ -32,15 +56,15 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     L_chunks_buffer = mctx.buffers[f"L_chunks_attn_core_{ct_row}_{ct_col}"]
     window_size_buffer = mctx.buffers[f"window_size_attn_core_{ct_row}_{ct_col}"]
 
-    q_buffer = aie.buffer(tile = ct, datatype = q_ty, name = f"q_{ct_row}_{ct_col}")
-    in_buffer_0 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_0_{ct_row}_{ct_col}")
-    in_buffer_1 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_1_{ct_row}_{ct_col}")
-    o_buffer_0 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_0_{ct_row}_{ct_col}")
-    o_buffer_1 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_1_{ct_row}_{ct_col}")
-    s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}")
-    m_buffer = aie.buffer(tile = ct, datatype = m_ty, name = f"m_{ct_row}_{ct_col}")
-    y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}")
-    junk_buffer = aie.buffer(tile = ct, datatype = mctx.junk_ty, name = f"junk_{ct_row}_{ct_col}")
+    q_buffer = aie.buffer(tile = ct, datatype = q_ty, name = f"q_{ct_row}_{ct_col}", address = CT_Q_ADDR)
+    in_buffer_0 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_0_{ct_row}_{ct_col}", address = CT_IN_ADDR[0])
+    in_buffer_1 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_1_{ct_row}_{ct_col}", address = CT_IN_ADDR[1])
+    o_buffer_0 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_0_{ct_row}_{ct_col}", address = CT_O_ADDR[0])
+    o_buffer_1 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_1_{ct_row}_{ct_col}", address = CT_O_ADDR[1])
+    s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}", address = CT_S_ADDR)
+    m_buffer = aie.buffer(tile = ct, datatype = m_ty, name = f"m_{ct_row}_{ct_col}", address = CT_M_ADDR)
+    y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}", address = CT_Y_ADDR)
+    junk_buffer = aie.buffer(tile = ct, datatype = mctx.junk_ty, name = f"junk_{ct_row}_{ct_col}", address = CT_JUNK_ADDR)
     row_bfp = mctx.row_bfp
     lq_ct = mctx.lq_ct
     
@@ -127,10 +151,10 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
     d = mctx.d
     row_bfp = mctx.row_bfp
 
-    q_buffer_0 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_0_{mt_row}_{mt_col}")
-    q_buffer_1 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_1_{mt_row}_{mt_col}")
-    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
-    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
+    q_buffer_0 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_0_{mt_row}_{mt_col}", address = MT_Q_ADDR[0])
+    q_buffer_1 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_1_{mt_row}_{mt_col}", address = MT_Q_ADDR[1])
+    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}", address = MT_O_ADDR[0])
+    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}", address = MT_O_ADDR[1])
 
     q_prod_lock_0 = aie.lock(mt, lock_id = 0, init = 2)
     q_cons_lock_0 = aie.lock(mt, lock_id = 1, init = 0)
@@ -327,10 +351,10 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     d = mctx.d
     row_bfp = mctx.row_bfp
 
-    in_buffer_0 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_0_{mt_row}_{mt_col}")
-    in_buffer_1 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_1_{mt_row}_{mt_col}")
-    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
-    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
+    in_buffer_0 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_0_{mt_row}_{mt_col}", address = MT_IN_ADDR[0])
+    in_buffer_1 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_1_{mt_row}_{mt_col}", address = MT_IN_ADDR[1])
+    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}", address = MT_O_ADDR[0])
+    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}", address = MT_O_ADDR[1])
 
     in_prod_lock = aie.lock(mt, lock_id = 0, init = 4)
     in_cons_lock = aie.lock(mt, lock_id = 1, init = 0)

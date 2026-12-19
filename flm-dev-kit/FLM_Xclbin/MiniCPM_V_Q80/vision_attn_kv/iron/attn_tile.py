@@ -14,6 +14,33 @@ from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEv
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
+# Core memory map, as offsets from the top of the stack. These are the addresses
+# the removed --alloc-scheme=basic-sequential gave the buffers, and the two
+# vision overlays (../vision_overlay, ../vision_overlay2) pack this design's
+# buffers and the matmul's into one arena built on them, so pin them back.
+# Read out of the engine's own copy of the overlay register tables, in
+# FLM_DLL/detail/minicpm_v_4_7_q80_npu/image/npu/vision_overlay_configs.hpp:
+# each core DMA BD word 0 holds its buffer's base address. q, s and y have no
+# BD of their own; they fill the gap below the buffers that do. The variants
+# differ only in their stack (8 KB on its own, 3 KB inside an overlay), so one
+# table of offsets serves all of them.
+CT_Y_OFFSET = 0
+CT_S_OFFSET = 18432
+CT_Q_OFFSET = 34816
+CT_IN_OFFSET = (44032, 46336)
+CT_Q_SLICE_OFFSET = (48640, 48768)
+CT_O_OFFSET = (48896, 49024)
+CT_L_OFFSET = 49152      # the RTP; iron/attn_aie.py pins it
+
+# Memtile addresses, from the same tables. Only the 64-row even memtile moves:
+# its q buffers are bigger than one 64 KB bank, so the old allocator packed the
+# o buffers in right behind them while upstream starts them on a bank boundary.
+MT_Q_ADDR = {64: (0, 73728), 48: (0, 65536)}
+MT_IN_ADDR = (0, 65536)
+MT_EVEN_O_ADDR = {64: (147456, 184320), 48: (131072, 196608)}
+MT_ODD_O_ADDR = (131072, 196608)
+
+
 def attn_cttile(tile: tile_with_location, mctx: mlir_context):
 
     ct = tile.tile
@@ -29,16 +56,17 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     y_ty = mctx.y_ty
     L_buffer = mctx.buffers[f"L_attn_core_{ct_row}_{ct_col}"]
 
-    q_buffer_0 = aie.buffer(tile = ct, datatype = q_slice_ty, name = f"q_0_{ct_row}_{ct_col}")
-    q_buffer_1 = aie.buffer(tile = ct, datatype = q_slice_ty, name = f"q_1_{ct_row}_{ct_col}")
-    q_buffer = aie.buffer(tile = ct, datatype = q_ty, name = f"q_{ct_row}_{ct_col}")
+    stack = mctx.stack_size
+    q_buffer_0 = aie.buffer(tile = ct, datatype = q_slice_ty, name = f"q_0_{ct_row}_{ct_col}", address = stack + CT_Q_SLICE_OFFSET[0])
+    q_buffer_1 = aie.buffer(tile = ct, datatype = q_slice_ty, name = f"q_1_{ct_row}_{ct_col}", address = stack + CT_Q_SLICE_OFFSET[1])
+    q_buffer = aie.buffer(tile = ct, datatype = q_ty, name = f"q_{ct_row}_{ct_col}", address = stack + CT_Q_OFFSET)
 
-    in_buffer_0 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_0_{ct_row}_{ct_col}")
-    in_buffer_1 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_1_{ct_row}_{ct_col}")
-    o_buffer_0 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_0_{ct_row}_{ct_col}")
-    o_buffer_1 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_1_{ct_row}_{ct_col}")
-    s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}")
-    y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}")
+    in_buffer_0 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_0_{ct_row}_{ct_col}", address = stack + CT_IN_OFFSET[0])
+    in_buffer_1 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_1_{ct_row}_{ct_col}", address = stack + CT_IN_OFFSET[1])
+    o_buffer_0 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_0_{ct_row}_{ct_col}", address = stack + CT_O_OFFSET[0])
+    o_buffer_1 = aie.buffer(tile = ct, datatype = o_ty, name = f"o_1_{ct_row}_{ct_col}", address = stack + CT_O_OFFSET[1])
+    s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}", address = stack + CT_S_OFFSET)
+    y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}", address = stack + CT_Y_OFFSET)
     
     q_prod_lock = aie.lock(ct, lock_id = 0, init = 2)
     q_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
@@ -115,10 +143,12 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
     lq = mctx.lq
     d = mctx.d
 
-    q_buffer_0 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_0_{mt_row}_{mt_col}")
-    q_buffer_1 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_1_{mt_row}_{mt_col}")
-    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
-    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
+    q_address = MT_Q_ADDR[lq]
+    o_address = MT_EVEN_O_ADDR[lq]
+    q_buffer_0 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_0_{mt_row}_{mt_col}", address = q_address[0])
+    q_buffer_1 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_1_{mt_row}_{mt_col}", address = q_address[1])
+    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}", address = o_address[0])
+    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}", address = o_address[1])
 
     q_prod_lock_0 = aie.lock(mt, lock_id = 0, init = 2)
     q_cons_lock_0 = aie.lock(mt, lock_id = 1, init = 0)
@@ -313,10 +343,10 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     lq = mctx.lq
     d = mctx.d
 
-    in_buffer_0 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_0_{mt_row}_{mt_col}")
-    in_buffer_1 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_1_{mt_row}_{mt_col}")
-    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
-    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
+    in_buffer_0 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_0_{mt_row}_{mt_col}", address = MT_IN_ADDR[0])
+    in_buffer_1 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_1_{mt_row}_{mt_col}", address = MT_IN_ADDR[1])
+    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}", address = MT_ODD_O_ADDR[0])
+    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}", address = MT_ODD_O_ADDR[1])
 
     k_prod_lock = aie.lock(mt, lock_id = 0, init = 2)
     k_cons_lock = aie.lock(mt, lock_id = 1, init = 0)
