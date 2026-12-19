@@ -104,7 +104,8 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         lm_head_weights = _alloc<u8>(desc.get_lm_head_w_size());
         logits = _alloc<bf16>(desc.vocab_size_padded);
     }
-    logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
+    // the soft capped logits: host memory of their own, never the lm_head's output BO
+    logits_valid = buffer<bf16>(desc.vocab_size);
     embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
 
     LOG_VERBOSE(1, "muse_glimmer_npu: " << (host_only ? "host only, " : "") << "MAX_L " << this->MAX_L << ", KV cache "
@@ -269,12 +270,15 @@ void muse_glimmer_npu::Impl::_lm_head_finish() {
         flm::npu::wait_for_completion(lm_head_run, "muse_glimmer lm_head");
         logits.sync_from_device();
     }
-    // logits = cap * tanh(z * output_multiplier / cap)
+    // logits_valid = cap * tanh(z * output_multiplier / cap). Not in place: logits is the
+    // lm_head's output BO, and a line the host dirtied there can be written back over
+    // the NPU's next logits (the previous token wins the argmax again, at random)
     const float cap = desc.logit_softcap, mult = desc.output_multiplier;
-    bf16* z = logits.data();
+    const bf16* z = logits.data();
+    bf16* out = logits_valid.data();
     for (uint32_t i = 0; i < desc.vocab_size; i++) {
         const float v = (float)z[i] * mult;
-        z[i] = (bf16)(cap > 0.0f ? cap * std::tanh(v / cap) : v);
+        out[i] = (bf16)(cap > 0.0f ? cap * std::tanh(v / cap) : v);
     }
 }
 

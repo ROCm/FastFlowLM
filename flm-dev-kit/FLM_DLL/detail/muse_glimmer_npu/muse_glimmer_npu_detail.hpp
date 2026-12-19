@@ -64,7 +64,7 @@ struct muse_glimmer_npu::Impl{
     buffer<u8> lm_head_weights;                   // Q4_K, vocab_size_padded rows: pairs order
                                                   // (host) or lm_head_npu_layout (npu_lm_head)
     buffer<bf16> logits;
-    buffer<bf16> logits_valid;                    // first vocab_size entries of logits
+    buffer<bf16> logits_valid;                    // vocab_size soft capped logits (host)
     std::unique_ptr<Embedding> embedding;
     std::vector<bf16> hidden;                     // the prefill's rows, then the last one's state
 
@@ -120,7 +120,7 @@ struct muse_glimmer_npu::Impl{
     ///        halves: starts the final norm + lm_head on h (on the NPU it runs while the host
     ///        prepares the next token; on the host it is done on return)
     void _lm_head_start(const bf16* h);
-    /// @brief waits for _lm_head_start, then the soft cap into logits
+    /// @brief waits for _lm_head_start, then the soft cap from logits into logits_valid
     void _lm_head_finish();
     /// @brief the app layer `l` runs on
     npu_app& _layer_app(uint32_t l) { return desc.is_sliding(l) ? layer_swa : layer_full; }
