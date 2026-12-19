@@ -6590,5 +6590,61 @@
             "size": 4063,
             "path": "chat_template.jinja"
         }
+    ],
+    "ornith1.5:9b": [
+        {
+            "type": "file",
+            "oid": "f8cbff56ca4ff72471230af0dc9b286922be082f",
+            "size": 7593,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "a98cc58f3497108a057f9b3b8e2a7adc3357c393",
+            "size": 3365,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "69fd4d34dba598e0650e557d83c9b14ab93670bf",
+            "size": 7132498128,
+            "lfs": {
+                "oid": "44b70d6d24f6277cf13aa34da416711099fc963f056affe74f7e58cec33d3903",
+                "size": 7132498128,
+                "pointerSize": 135
+            },
+            "xetHash": "a7fd3ff9b0413579e545adf35bfa8d2f284b473e30a4ccfae6e4c72aa7299944",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "a73a846725794819aa6e1c9e97d8dc9671c2006d",
+            "size": 12807982,
+            "lfs": {
+                "oid": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+                "size": 12807982,
+                "pointerSize": 133
+            },
+            "xetHash": "655d3f6803c619aa34c31a027ce74a315eaa200aad3fca5b968dcdf6485bfba2",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "152d7d92184876e34755f94b680afb690a026585",
+            "size": 16791,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "3e67f932086e4b75db7c00d00a07dc0a152cb488",
+            "size": 1027737360,
+            "lfs": {
+                "oid": "07979ede48dd92aea3f1bb1cc8f6245151cb446c0edef1516f5edb41c6f1d646",
+                "size": 1027737360,
+                "pointerSize": 135
+            },
+            "xetHash": "b7cbafceaa573a2941b9a5f4a7cb8404c010951a4028181869abbdf721b81bcd",
+            "path": "vision_weight.q4nx"
+        }
     ]
 }
