@@ -121,7 +121,7 @@ def flow_arch(model_type: str = "MUSE_GLIMMER_30B"):
             # Connect all DMAs, the order of connection matters.
             # Long connection has higher priority in routing.
             connect_port(IT[2].MM2S[0], rms_core.X_in, pkt_id = it1_pkt_id.to_rms, keep_pkt_header = False)
-            connect_port(IT[2].MM2S[1], rms_core.W_in, pkt_id = it1_pkt_id.to_rms, keep_pkt_header = False)
+            connect_port(IT[2].MM2S[1], rms_core.W_in, pkt_id = it1_pkt_id.w_to_rms, keep_pkt_header = False)
             connect_port(IT[2].MM2S[0], rope_core.ROPE_in, pkt_id = it1_pkt_id.to_rope, keep_pkt_header = False)
 
             connect_port(rms_core.Y_out, proj_engine.X_in, pkt_id = rms_pkt_id.to_proj, keep_pkt_header = False)

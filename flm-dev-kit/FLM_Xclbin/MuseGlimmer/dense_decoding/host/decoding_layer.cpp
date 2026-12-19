@@ -194,8 +194,9 @@ void decoding_layer::_gen_sequence(npu_sequence* seq, int L) {
         {0, 0, 0, 0}, {1, 1, 1, (uint32_t)D}, {0, 0, 0, 1}, 0, 0, false, aggressive_cache);
     // [input | post_attention | pre_feedforward | post_feedforward] norms; the rms
     // tile takes one D at a time, the last one after the MLP: not waited on here
+    // (packet 1, it1_pkt_id.w_to_rms in iron/constants.py)
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, xyr_tile, bd_1, it_channel_1,
-        {0, 0, 0, 0}, {1, 1, 1, (uint32_t)(4 * D)}, {0, 0, 0, 1}, 0, 0, false, aggressive_cache);
+        {0, 0, 0, 0}, {1, 1, 1, (uint32_t)(4 * D)}, {0, 0, 0, 1}, 1, 0, false, aggressive_cache);
     // cos | sin | q_norm | k_norm (packet 1: RoPE tile)
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_arg_idx, MM2S, xyr_tile, bd_2, it_channel_0,
         {0, 0, 0, 0}, {1, 1, 1, (uint32_t)(ROPE_DIM + 2 * DH)}, {0, 0, 0, 1}, 1, 0, true, no_cache);

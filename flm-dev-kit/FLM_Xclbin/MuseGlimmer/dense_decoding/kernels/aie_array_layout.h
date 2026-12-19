@@ -59,8 +59,9 @@ constexpr int pkt_id_to_rms_norm = 4;
 constexpr int pkt_id_to_glu      = 8;
 constexpr int pkt_id_to_gate     = 12;
 
-constexpr int pkt_id_rms_to_proj = 0;
-constexpr int pkt_id_rms_to_it   = 1;
+// rms_pkt_id in iron/constants.py; see the note there before changing them
+constexpr int pkt_id_rms_to_proj = 3;
+constexpr int pkt_id_rms_to_it   = 2;
 
 // PARALLEL_ROWS -- how many rows of a weight block one vector operand covers --
 // is the packing stride of the model's weights and comes from models/<name>.h.

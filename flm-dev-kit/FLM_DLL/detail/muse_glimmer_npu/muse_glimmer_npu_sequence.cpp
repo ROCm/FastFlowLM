@@ -36,8 +36,9 @@ void muse_glimmer_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, uint32_t
         {0, 0, 0, 0}, {1, 1, 1, D}, {0, 0, 0, 1}, 0, 0, false, aggressive_cache);
     // [input | post_attention | pre_feedforward | post_feedforward] norms; the rms
     // tile takes one D at a time, the last one after the MLP: not waited on here
+    // (packet 1, it1_pkt_id.w_to_rms in FLM_Xclbin/MuseGlimmer/dense_decoding/iron/constants.py)
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, xyr_tile, bd_1, it_channel_1,
-        {0, 0, 0, 0}, {1, 1, 1, 4 * D}, {0, 0, 0, 1}, 0, 0, false, aggressive_cache);
+        {0, 0, 0, 0}, {1, 1, 1, 4 * D}, {0, 0, 0, 1}, 1, 0, false, aggressive_cache);
     // cos | sin | q_norm | k_norm (packet 1: RoPE tile)
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_rms_arg_idx, MM2S, xyr_tile, bd_2, it_channel_0,
         {0, 0, 0, 0}, {1, 1, 1, (uint32_t)desc.get_rope_rms_elems()}, {0, 0, 0, 1}, 1, 0, true, no_cache);

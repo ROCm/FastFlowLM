@@ -22,13 +22,26 @@ class proj_pkt_id(IntEnum):
     # sigmoid output-gate rows -> gate tile
     to_gate = 12
 
+# The rms tile's switchbox has more packet-switched outputs than arbiters, so
+# aiecc pairs three of them with another flow's arbiter, and the pairing follows
+# the order it allocates in: by packet id plus the wire bundles, the channel
+# number ignored.  Equal keys are broken by pointer order, i.e. differently
+# from build to build, and some pairings deadlock the layer.  These ids keep
+# the keys there distinct and in the order of the validated pairing:
+# x (0) < w (1) < rms -> shim (2) < rms -> proj (3).  The rms ids are written
+# by the kernel (kernels/aie_array_layout.h) and the shim ids by the host
+# sequence (FLM_DLL muse_glimmer_npu_sequence.cpp, host/decoding_layer.cpp);
+# change them together, and makefiles/check_packet_arbiters.py checks the
+# result.
 class rms_pkt_id(IntEnum):
-    to_proj = 0
-    to_st = 1
+    to_proj = 3
+    to_st = 2
 
 class it1_pkt_id(IntEnum):
     to_rms  = 0
     to_rope = 1
+    # the norm weights, on the shim's other MM2S channel
+    w_to_rms = 1
 
 class kv_out_pkt_id(IntEnum):
     to_it0 = 14

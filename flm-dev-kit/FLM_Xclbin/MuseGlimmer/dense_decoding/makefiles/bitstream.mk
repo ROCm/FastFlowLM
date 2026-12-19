@@ -33,6 +33,16 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
+	@# aiecc may pair packet flows on shared arbiters differently from build to
+	@# build, and some pairings deadlock the layer: insist on the validated one,
+	@# and drop the xclbin otherwise so a rerun cannot take it as up to date.
+	@# See makefiles/check_packet_arbiters.py.
+	@if [ ! -f ${HOME_DIR}/makefiles/packet_arbiters_$(MODEL_TYPE).txt ]; then \
+	  echo "error: no makefiles/packet_arbiters_$(MODEL_TYPE).txt; validate the layer and write one with check_packet_arbiters.py --write"; \
+	  rm -f $@; exit 1; \
+	fi
+	@python3 ${HOME_DIR}/makefiles/check_packet_arbiters.py ${@D}/$(notdir $<).prj/input_physical.mlir \
+	  ${HOME_DIR}/makefiles/packet_arbiters_$(MODEL_TYPE).txt || { rm -f $@; exit 1; }
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/layer.xclbin
 	cat ${@D}/*/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
