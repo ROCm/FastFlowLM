@@ -172,6 +172,7 @@ void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::
                 }
             }
         }
+        if (this->dec) this->rebuilds_left = -1;   // the pass completed on the NPU: the rebuilds are all back
     });
 }
 
@@ -482,6 +483,7 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         throw;
     }
     const auto t3 = clk::now();
+    this->rebuilds_left = -1;   // the block completed on the NPU: the rebuilds are all back
     // row j's token (argmax, or the chooser's) against draft j + 1: the agreeing prefix plus the first differing token
     // Q4M_ARGMAX_PAR=0: each row's argmax on this thread, when its turn comes
     static const bool am_par = !std::getenv("Q4M_ARGMAX_PAR") || std::atoi(std::getenv("Q4M_ARGMAX_PAR")) != 0;

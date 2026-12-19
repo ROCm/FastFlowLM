@@ -108,7 +108,7 @@ struct qwen4_moe_npu::Impl {
     // the verify of a speculative block (8 rows) on verify.xclbin: built with the drafter, on the decode's buffers
     std::unique_ptr<q4m::npu_verify8> ver;
     // the times the backends may still be made again after an NPU run that did not complete (Q4M_NPU_REBUILDS,
-    // default 2, per load; -1: not read yet)
+    // default 2, in a row: a pass that completes on the NPU gives them all back; -1: not read yet)
     int rebuilds_left = -1;
     // the vision tower (null: a text-only package); the image rows of the whole sequence, for a host replay
     std::unique_ptr<Qwen4_MOEVLImageEncoder> vision;

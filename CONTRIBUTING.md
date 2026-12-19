@@ -34,6 +34,14 @@ Doxygen headers). Don't edit vendored code: `src/include/nlohmann/`, `src/includ
 CI must pass: Windows portable + MSI + HRX, Linux portable + HRX, and a four-distro `.deb`
 matrix.
 
+To choose the models the NPU tests run, put a line in the PR description such as
+`Test models: qwen3.5:2b, d3:edge`. CI then tests exactly those models, and any model the PR
+adds, in the suites your change reaches, instead of its own pick; a comment on the PR lists what
+of that pick the line leaves untested, with the model that would cover it. A model that is not in
+`src/model_list.json` fails the run. The merge queue tests the same list, so after editing the
+line, re-run the PR's checks with **Re-run all jobs** (re-running failed jobs keeps the list the
+run read) before queueing it. Details: the NPU test [README](.github/script/npu_test/README.md).
+
 ## Gotchas
 
 **Never edit `src/lib/xrt/`, `src/lib/hrx/` or `src/xclbins/` by hand.** The engine libraries
