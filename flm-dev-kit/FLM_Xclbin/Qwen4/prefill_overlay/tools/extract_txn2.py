@@ -238,7 +238,7 @@ def main():
     shared_bds = {key for key, n in seen.items() if n > 1}
     for name, cfg in ops:
         L += emit(cfg, f"op_{name}", shared_bds)
-        n_sh = sum(1 for c, r, o, _w in cfg["bds"] if (c, r, o) in shared_bds)
+        n_sh = sum(1 for c, r, o, w in cfg["bds"] if block_shared(c, r, o, w, shared_bds))
         print(f"op {name}: {len(cfg['sw'])} switch regs, {len(cfg['mux'])} mux writes, {len(cfg['bds'])} BDs ({n_sh} shared) "
               f"({sum(len(b[3]) for b in cfg['bds'])} words), {len(cfg['locks'])} locks, {len(cfg['starts'])} channels")
     open(args.o, "w").write("\n".join(L))

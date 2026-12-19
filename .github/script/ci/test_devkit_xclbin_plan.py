@@ -383,7 +383,9 @@ class BlockedBuilds(unittest.TestCase):
         blocked = xp.load_blocked(xp.read(xp.REPO_ROOT, xp.BLOCKED))
         units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
         known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
-        self.assertTrue(blocked, "upstream_blocked.json should not be empty while work is left")
+        # Empty is the goal, and is where the file is today: every build is
+        # ported. What must hold either way is that a name it does list is a
+        # real build, and is not also claimed as ported.
         self.assertEqual(sorted(set(blocked) - known), [])
         ported = xp.load_ported(xp.read(xp.REPO_ROOT, xp.PORTED)) or set()
         self.assertEqual(sorted(set(blocked) & ported), [],

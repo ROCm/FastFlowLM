@@ -3,15 +3,17 @@
 This is the to-do list for finishing the port of the dev kit's kernel builds
 to upstream mlir-aie (AIE2P / NPU2).
 
-**Everything that can be done on a build machine is done.** What is left is
-five overlays, all stuck on the same thing, and all of it needs an NPU.
+**Everything that can be done on a build machine is done.** All 293 builds
+build. What is left needs an NPU: section 2.
 
 ## Where things stand
 
-- **288 builds are ported** (`upstream_ported.json`). They build on upstream
-  mlir-aie with Peano main, and all pass `tools/rtp/verify_rtp.py`.
-- **5 builds are blocked** (`upstream_blocked.json`), all on one cause:
-  section 1.
+- **293 builds are ported** (`upstream_ported.json`) — every build unit.
+  They build on upstream mlir-aie with Peano main, and all pass
+  `tools/rtp/verify_rtp.py`.
+- **0 builds are blocked.** `upstream_blocked.json` is empty; keep the file,
+  it is how a build that needs hardware is told apart from one nobody has
+  looked at yet.
 - **0 builds are left to port.** Running "Dev-kit xclbins" by hand with mode
   `unported` now plans nothing at all, which is the point of that mode.
 
@@ -26,44 +28,52 @@ step.
 | File | What it means |
 |---|---|
 | `upstream_ported.json` | builds and keeps its RTPs. CI **requires** it to build; a failure is a real failure. |
-| `upstream_blocked.json` | does not build, we know why, and the reason needs hardware. Report only. Mode `unported` skips these, so that mode lists only what somebody can act on today. Every other mode still builds them, so a change that breaks one is still seen. |
+| `upstream_blocked.json` | does not build, we know why, and the reason needs hardware. Report only. Mode `unported` skips these, so that mode lists only what somebody can act on today. Every other mode still builds them, so a change that breaks one is still seen. Empty today. |
 
 An artifact must never be in both; the plan says so out loud if it is. When a
 blocked build starts building again, the report stops hiding it under
 `blocked` and reports its RTPs like any other build.
 
-## 1. The only thing left: the router moved, so the engines' tables are stale
+## 1. The five overlays: done on the build machine, not on hardware
 
-Five overlays build their xclbin, place every buffer where the engine expects
-it, and then fail the same check, `check_engine`:
+The five overlay builds used to fail `check_engine`, a `cmp` of the tables a
+build generates against the engine's committed copies in `FLM_DLL`. Upstream's
+router picks different routes, so the stream switch and shim mux tables
+differed. `make engine` has now been run on all five, from clean builds, and
+they are green.
 
-| Build | What matches | What differs |
-|---|---|---|
-| `Bonsai/prefill_overlay` | BDs, lock values, channels, both layout headers | stream switch regs, shim mux/demux |
-| `MiniCPM_V_Q80/prefill_overlay` | BDs, locks, channels, layout header | stream switch regs, shim mux/demux |
-| `MiniCPM_V_Q80/vision_overlay` | the same | the same |
-| `MiniCPM_V_Q80/vision_overlay2` | the same | the same |
-| `minicpm_ocr/vision_overlay` | channels, locks, channel starts, core BDs, layout header | stream switch regs, shim mux/demux, some memtile BDs |
+Two things had to be fixed first, because it was **not** only routing that
+moved. The earlier note in this file said nothing address-bearing had moved.
+That was wrong, and worth knowing why it looked right: the layout headers
+really are byte-identical, but they hold only core-tile addresses. The
+mem-tile buffer addresses live in the BD tables, and those did move.
 
-One cause: **upstream's router picks different routes through the stream
-switches.** Nothing that carries an address has moved. The engines replay
-these register writes to switch configurations, so a rebuilt xclbin and the
-engine's saved tables genuinely disagree, and `check_engine` is right to stop
-the build. Do not switch it off.
+**`extract_txn2.py` marked the wrong BDs shared.** `shared` means another op
+writes that BD register too, so the engine must rewrite it when it switches
+ops. The count keyed on each block's own offset, which was right while every
+block held exactly one BD. Upstream merges adjacent BD writes into one
+blockwrite — up to 3 BDs on Bonsai, 15 on `minicpm_ocr` — and a BD inside a
+merged block then sits at no block offset at all, so it looked unwritten and
+came out `shared=false`. The engine would have loaded it once and never
+refreshed it: 12 such BDs on Bonsai, 32 on `minicpm_ocr`. Fixed in all ten
+copies of the tool that share this code. No committed table has a merged
+block, so the fix changes nothing for the other designs.
 
-Finishing it is one decision, not five:
+**`vision_overlay2.hpp` reverted a hardware fix every time.** It is generated
+from `MiniCPM_V_Q80/vision_overlay2/host/vision_overlay.hpp` by `make
+engine`, but 56bfbe927 ("no 1-2 word blockwrites (HRX)") patched only the
+generated copy. The fix now lives in the source. `check_engine` does not
+`cmp` this file, so nothing would have caught the drift.
 
-1. Run `make engine` in each unit. It rewrites the engine's tables from the
-   new build.
-2. Run each model on an NPU and check its output.
+**Mem-tile buffer addresses moved** on two of the five: 112 BDs on Bonsai
+(`op_mm`, +0x3000 and +0x6B80) and 60 on `minicpm_ocr` (`op_attn`, +0xC00,
++0x2000 and +0x3C00). Upstream's allocator placed those buffers differently.
+The table and the xclbin come from the same build and agree with each other.
 
-**Read this before step 1.** With this toolchain `--get-txn` merges
-neighbouring memtile BD writes, and a unit tool that reads each block as one
-BD loses BDs. `Qwen4/prefill_overlay`, `Bonsai` and the three
-`MiniCPM_V_Q80` overlays now have the fixed `extract_txn2.py` (an 8-line
-split, identical in all five). `Hy_MT2_1.8B/prefill_overlay` and `Flint` do
-**not** yet; fix them the same way before regenerating anything there. The
-engines use their saved tables, so nothing is broken at run time today.
+**What is left is hardware.** `check_engine` was the only automated signal
+that upstream routes these overlays differently, and regenerating the tables
+consumes it: from here the build passes whether the routes are right or
+wrong. Bench `bonsai:8b`, `minicpm-v-4.7-q80:1b` and `minicpm-ocr:1.0`.
 
 ## 2. Checks only an NPU can do
 

@@ -1,10 +1,4 @@
 {
   "_doc": "Builds (artifact names, as in build_units.json) that cannot be finished on a build machine alone, with the reason for each. These are NOT ported: they are absent from upstream_ported.json and CI still treats them as report only. What this file adds is the difference between 'nobody has looked at this yet' and 'this is understood and is waiting for hardware', which the report would otherwise show the same way. Mode unported skips them, so that run lists only what someone can act on today; mode all still builds them, so a change that breaks one is still seen. Remove an entry the moment its build passes, and add its artifact to upstream_ported.json instead. See PORT_WORKLIST.md for the full story of each.",
-  "artifacts": {
-    "xclbins-Bonsai_prefill_overlay": "check_engine: the upstream router picks different routes, so the generated stream switch and shim mux tables differ from the engine's saved copies in FLM_DLL. Everything address bearing (BDs, locks, channels) matches. Needs make engine and an NPU accuracy run.",
-    "xclbins-MiniCPM_V_Q80_prefill_overlay": "check_engine: the upstream router picks different routes, so the generated stream switch and shim mux tables differ from the engine's saved copies in FLM_DLL. BDs, locks, channels and the layout header all match. Needs make engine and an NPU accuracy run.",
-    "xclbins-MiniCPM_V_Q80_vision_overlay": "check_engine: the upstream router picks different routes, so the generated stream switch and shim mux tables differ from the engine's saved copies in FLM_DLL. BDs, locks, channels and the layout header all match. Needs make engine and an NPU accuracy run.",
-    "xclbins-MiniCPM_V_Q80_vision_overlay2": "check_engine: the upstream router picks different routes, so the generated stream switch and shim mux tables differ from the engine's saved copies in FLM_DLL. BDs, locks, channels and the layout header all match. Needs make engine and an NPU accuracy run.",
-    "xclbins-minicpm_ocr_vision_overlay": "check_engine: the upstream router picks different routes, so the generated stream switch and shim mux tables differ from the engine's saved copies in FLM_DLL. The layout header matches exactly. Needs make engine and an NPU accuracy run."
-  }
+  "artifacts": {}
 }
