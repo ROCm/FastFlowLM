@@ -835,6 +835,12 @@
         "xclbins-MuseGlimmer_dense_decoding"
       ]
     },
+    "MuseGlimmer/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_prefill_overlay"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [

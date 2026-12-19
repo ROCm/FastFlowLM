@@ -4638,13 +4638,13 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_*, MiniCPM5, Flint, Qwen4 and Gemma4_26B_A4B prefill_overlay regs and run.exe targets (no
-        # bitstream prerequisite), and vision_overlay / vision_overlay2, which XCLBIN_NO_BITSTREAM
-        # leaves out.
+        # Hy_*, MiniCPM5, Flint, Qwen4, Gemma4_26B_A4B and MuseGlimmer prefill_overlay regs and run.exe
+        # targets (no bitstream prerequisite), and vision_overlay / vision_overlay2, which
+        # XCLBIN_NO_BITSTREAM leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
                  "Flint/prefill_overlay", "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay",
                  "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay", "Gemma4_26B_A4B/prefill_overlay",
-                 "Bonsai/prefill_overlay"}
+                 "Bonsai/prefill_overlay", "MuseGlimmer/prefill_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")

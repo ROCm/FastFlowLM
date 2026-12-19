@@ -9,16 +9,23 @@
 ///           -> store_kv -> attention (full, or a 2048-token window)
 ///           -> * sigmoid(gate) -> dequant_mm(o) -> post rms_norm -> +x
 ///           -> rms_norm -> up|gate -> silu glu -> down -> post rms_norm -> +x
-///       The heavy steps are dequant_mm and attention (muse_glimmer_prefill_ops.hpp).
-///       They run on the host here; the host-only engine (MUSE_HOST=1) also runs
-///       its decode through this, one token at a time.
+///       The heavy steps are dequant_mm and attention. With a prefill overlay
+///       (set_overlay) they run on the NPU (muse_glimmer_prefill_overlay.hpp), else
+///       on the host (muse_glimmer_prefill_ops.hpp); the host-only engine
+///       (MUSE_HOST=1) also runs its decode through this, one token at a time.
+///
+///       Environment (overlay only): MUSE_MM_HOST=1 keeps the dequant_mm on the host,
+///       MUSE_ATTN_HOST=1 the attention; MUSE_MM_CHECK=1 runs every NPU dequant_mm
+///       on the host too and prints the cosine of the two (slow).
 #pragma once
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 #include "muse_glimmer_model_def.hpp"
 #include "muse_glimmer_prefill_ops.hpp"
 #include "muse_glimmer_cpu_functions.hpp"
+#include "muse_glimmer_prefill_overlay.hpp"
 
 /// \brief the decode buffers of one layer, which the prefill reads (weights) and
 ///        writes (KV cache) in place
@@ -42,6 +49,10 @@ public:
     /// \brief at load: the scratch and the host pool's threads of a first forward()
     void prewarm(int L);
 
+    /// \brief run dequant_mm and attention on the NPU through this overlay
+    void set_overlay(std::unique_ptr<muse_glimmer_prefill_overlay> o) { overlay = std::move(o); }
+    bool has_overlay() const { return overlay != nullptr; }
+
     // ---- where each weight is in a layer's proj buffer (see muse_glimmer_model_def.cpp) ----
     muse_cpu::q4k_matrix kvqg(const buffer<u8>& proj) const;      // k | v | q | gate
     muse_cpu::q4k_matrix o(const buffer<u8>& proj) const;
@@ -50,6 +61,12 @@ public:
 
 private:
     muse_glimmer_desc& desc;
+    std::unique_ptr<muse_glimmer_prefill_overlay> overlay;
+    bool npu_mm = false, npu_attn = false;   // this forward()'s choice
+
+    /// \brief y = x W^T on the NPU (npu_mm) or the host; glu_piece: y = silu(gate) * up
+    ///        of W's [up piece | gate piece] rows, [L][N / 2], else [L][N]
+    void _mm(bf16* y, const muse_cpu::q4k_matrix& w, buffer<u8>& proj, const bf16* x, int L, int glu_piece = 0);
 
     // scratch, grown to the largest chunk seen
     int capacity = 0;

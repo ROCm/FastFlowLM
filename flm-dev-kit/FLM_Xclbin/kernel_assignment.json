@@ -374,7 +374,8 @@
     "muse-glimmer1.5:30b": {
       "folder": "Muse-Glimmer-1.5-30B-NPU2",
       "kernels": {
-        "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding"
+        "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
+        "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay"
       }
     },
     "qwen4:35b-a3b": {

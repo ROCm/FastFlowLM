@@ -747,12 +747,16 @@ Muse-Glimmer-1.5-30B (dense, 52 layers, 6,656 wide, 19,968 SwiGLU FFN). One deco
 layer: Q4_K projections (the two KV heads loaded twice, one per attention core), per-head QK norms, a
 sigmoid output gate, sandwich norms, NEOX RoPE with a 2,048-token sliding window on three layers in
 four and full attention without RoPE on the fourth; the host runs one sequence per kind. The prompt is
-prefilled on the host into the decode KV caches; the embedding, the final norm and the Q4_K lm_head
-(soft-capped) also run on the host.
+prefilled by the prefill overlay into the decode KV caches: one xclbin that switches between a 32-core
+Q4_K dequant + bfp16 matmul (runtime row count, fused SwiGLU on the up|gate projection) and a
+causal flash attention (sliding window or full, 4 query heads per round); the host runs the norms,
+RoPE and the output gate in between. Without `prefill_overlay.xclbin` the prompt is prefilled on the
+host. The embedding, the final norm and the Q4_K lm_head (soft-capped) run on the host.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
 
 ### Qwen4
 
