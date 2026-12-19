@@ -970,12 +970,12 @@ class StagedSelection(unittest.TestCase):
     product test job loads (models_line_items)."""
 
     def items(self, outputs: dict, listed: list, panel: str = "", product: str = "none",
-              unpicked: tuple = ()) -> dict:
+              unpicked: tuple = (), every: bool = False) -> dict:
         catalog = changes.load_catalog(WIDE)
         catalog["r2t2:1.7b"] = {"name": "R2T2-1.7B-NPU2", "size": 1.7e9, "details": {"family": "r2t2"}}
         plan = devkit_stage.Plan()
         plan.outputs = outputs
-        plan.unpicked = list(unpicked)
+        plan.every, plan.unpicked = every, list(unpicked)
         got = devkit_stage.models_line_items(plan, catalog, {}, [], listed, panel, product)
         return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in got}
 
@@ -991,10 +991,22 @@ class StagedSelection(unittest.TestCase):
         listed = ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b", "d3:lite", "d1-omni:600m",
                   "whisper-v3:turbo", "embed-gemma:300m"]
         self.assertEqual(self.items(staged, listed, "server"), {("untested", "embed-gemma:300m"): ([], ["kind"])})
-        # No panel (the whole tier): the engines the tier loads no model of.
-        self.assertEqual(self.items(staged, ["qwen3:0.6b"], unpicked=("r2t2:1.7b",)),
-                         {("engine", "r2t2"): (["r2t2:1.7b"], [])})
-        self.assertEqual(self.items(staged, ["qwen3:0.6b", "r2t2:1.7b"], unpicked=("r2t2:1.7b",)), {})
+        # No panel (the whole tier): its item, the suites' own models, and
+        # the engines the tier loads no model of.
+        tier = {("tier", "pr"): ([], []), ("suite", "serving"): (["qwen3:0.6b", "llama3.2:1b"], []),
+                ("suite", "prefix_cache"): (["qwen3:0.6b", "gemma4-it:e2b"], []),
+                ("suite", "api"): (["gemma4-it:e2b", "qwen3:0.6b"], []),
+                ("suite", "decision"): (["d3:lite", "d1-omni:600m"], []),
+                ("suite", "asr"): (["whisper-v3:turbo", "gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"], [])}
+        listed = ["qwen3:0.6b", "llama3.2:1b", "gemma4-it:e2b", "d3:lite", "d1-omni:600m", "whisper-v3:turbo",
+                  "gemma4-it:e4b", "gemma4-it:12b"]
+        self.assertEqual(self.items({**staged, "suites": "all"}, ["d3:edge"], unpicked=("r2t2:1.7b",), every=True),
+                         {**tier, ("suite", "embedding"): (["embed-gemma:300m"], []),
+                          ("engine", "r2t2"): (["r2t2:1.7b"], [])})
+        self.assertEqual(self.items(staged, listed + ["r2t2:1.7b"], unpicked=("r2t2:1.7b",), every=True),
+                         {("tier", "pr"): ([], [])})
+        # Some engines staged, no panel: those are changes.py's engine items.
+        self.assertEqual(self.items(staged, ["qwen3:0.6b"]), {})
 
     def test_nothing_staged(self):
         # The jobs run the product's suites, which changes.py reports: only

@@ -121,10 +121,11 @@ selection no model of the line covers (models_line_items): the staged
 kernel outputs no listed model loads, each with the smallest model that
 does; with a panel (--panel), the panel's and the suites' own models of the
 suites the jobs run (the dev kit adds suites to the product's, and every
-engine staged runs the panel); the models required so that each staged
-engine loads once; and the listed models that load in none of the jobs'
-suites. Nothing else changes with it: what is staged, the manifests and the
-outputs are the same.
+engine staged runs the panel), and with every engine staged and no panel
+the whole pr tier and those suites' own models; the models required so
+that each staged engine loads once; and the listed models that load in
+none of the jobs' suites. Nothing else changes with it: what is staged,
+the manifests and the outputs are the same.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -208,8 +209,10 @@ class Plan:
     notes: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     outputs: dict = field(default_factory=dict)
-    # When every engine is staged and no panel runs, the models required so
-    # that each staged engine loads once (unpicked_engine_models; select).
+    # Every engine is staged (select's every), and then, when no panel runs,
+    # the models required so that each staged engine loads once
+    # (unpicked_engine_models).
+    every: bool = False
     unpicked: list = field(default_factory=list)
     # With a Test models line (--test-models), what of the selection above
     # no model of the line covers (models_line_items); None without one.
@@ -496,7 +499,10 @@ def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], ser
         names (staged-kernel-family), with its smallest of them
       - with a panel (changes.py panel), the panel's and the suites' own
         models of the suites run (changes.suite_items): the dev kit adds
-        suites to the product's, and every engine staged runs the panel
+        suites to the product's, and every engine staged runs the panel;
+        with every engine staged and no panel, the whole pr tier (changes.py
+        gives no panel for a reach not known file by file), its item and
+        the suites' own models
       - each model required so that a staged engine loads once
         (plan.unpicked), as its family's engine item."""
     runs = set(changes.split_downloads(catalog, catalog)[0])
@@ -511,8 +517,10 @@ def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], ser
     def size(model: str) -> tuple:
         return changes.download_size(catalog, model), model
 
-    if panel:
+    if panel or plan.every:
         items += changes.suite_items(suites, panel, False, tested, runs)
+        if not panel:
+            items.append({"kind": "tier", "subject": "pr", "via": [], "cover": []})
     for model in plan.unpicked:
         if model not in tested:
             items.append({"kind": "engine", "subject": changes.family_of(catalog[model]), "via": [],
@@ -599,7 +607,7 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     if unpicked:
         plan.notes.append("every engine is staged; the pr tier loads no model of these engines, so each is "
                           f"required once ({', '.join(sorted(runtimes))} jobs): {', '.join(unpicked)}")
-    plan.unpicked = list(unpicked)
+    plan.every, plan.unpicked = every, list(unpicked)
     if not full_refresh:
         required = list(dict.fromkeys(new_models))
     # The XRT jobs (required) and the HRX jobs (hrx-required): an engine
