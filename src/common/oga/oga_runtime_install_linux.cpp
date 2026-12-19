@@ -62,6 +62,7 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         // glibc of ubuntu-latest (Ubuntu 26.04), the host that builds the pinned archive.
         // Lower this in the same change that pins a zip built on an older distribution.
         "2.43",
+        {},
     };
     return release;
 }
