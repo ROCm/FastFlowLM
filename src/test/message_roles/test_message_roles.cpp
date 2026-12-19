@@ -63,6 +63,7 @@ json flatten(const json& messages) {
 /// \brief What AutoModel renders: the template with the extra context every model gets
 struct model_template {
     minja::chat_template tmpl;
+    minja::chat_template_options options;
     explicit model_template(const std::string& source) : tmpl(source, "", "<|im_end|>") {}
 
     std::string render(const json& messages, bool add_generation_prompt = true) const {
@@ -70,7 +71,7 @@ struct model_template {
         inputs.messages = messages;
         inputs.extra_context = {{"user_system_prompt", ""}};
         inputs.add_generation_prompt = add_generation_prompt;
-        return tmpl.apply(inputs);
+        return tmpl.apply(inputs, options);
     }
     message_role_support probe() const {
         return flm::chat::probe_message_roles([this](const json& messages) { return render(messages); });
@@ -348,6 +349,32 @@ void test_active_tool_reasoning() {
     CHECK(!invalid.contains("reasoning_content") && !invalid.contains("thinking") && !invalid.contains("reasoning"));
 }
 
+void test_active_tool_reasoning_gemma4() {
+    // Gemma4-E2B-IT-NPU2 @ flm_1.0.16: the template renders reasoning on the messages after the last user message.
+    // Like Gemma4e::apply_chat_template, without minja's tool polyfills: the template renders tool calls itself.
+    model_template gemma4(read_template("gemma4.jinja"));
+    gemma4.options.polyfill_tools = false;
+    gemma4.options.polyfill_tool_calls = false;
+    gemma4.options.polyfill_tool_responses = false;
+    gemma4.options.polyfill_object_arguments = false;
+    const auto roles = gemma4.probe();
+    const auto prompt = [&](const json& history) {
+        std::vector<std::size_t> indices;
+        auto messages = flatten(flm::chat::normalize_messages(history, roles, &indices));
+        flm::chat::apply_active_tool_reasoning(messages, history, indices);
+        return gemma4.render(messages);
+    };
+    auto call = msg("assistant", "");
+    call["tool_calls"] = json::array({{{"type", "function"}, {"id", "a"},
+        {"function", {{"name", "read"}, {"arguments", json::object()}}}}});
+    call["reasoning_content"] = "synthetic note";
+    auto history = json::array({msg("user", "Q"), call, msg("tool", "42")});
+    CHECK(prompt(history).find("synthetic note") != std::string::npos);
+    history.push_back(msg("assistant", "A"));
+    history.push_back(msg("user", "New question"));
+    CHECK(prompt(history).find("synthetic note") == std::string::npos);
+}
+
 void test_models() {
     std::printf("models\n");
     const model_template qwen3(read_template("qwen3.jinja"));
@@ -437,6 +464,7 @@ int main() {
         test_probe();
         test_normalize();
         test_active_tool_reasoning();
+        test_active_tool_reasoning_gemma4();
         test_models();
     } catch (const std::exception& e) {
         std::printf("  FAIL: exception %s\n", e.what());
