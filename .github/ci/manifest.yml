@@ -519,7 +519,7 @@ switches:
     # pull request and merge queue coverage. What "true" changes is in
     # build-and-test.yml ("Merge queue" at the top); test_merge_queue.py
     # holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does; false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
@@ -539,7 +539,8 @@ switches:
     owner: zaneni6
   # A pull request main's copy of changes.py judges CI only (npu false:
   # build-and-test.yml "Judge the NPU tests from main's copy") builds no
-  # package and runs no NPU test job; its merge queue entry runs them.
+  # package and runs no NPU test job; nor does its merge queue entry, which
+  # main's copy judges there too (CI_MQ_JUDGE, below).
   # Rollback: gh variable set CI_ONLY_NPU -R ROCm/FastFlowLM --body run.
   CI_ONLY_NPU:
     values: ["skip", "run"]
@@ -548,7 +549,28 @@ switches:
     activated: "2026-12-18"
     observe_until: "2027-01-01"
     delete_by: "2027-01-15"
-    note: "skip or unset: a pull request whose change can alter neither the packages the NPU test jobs test nor how they test them, as main's copy of changes.py judges it (npu false), builds no package and runs no NPU test job; its merge queue entry and every other event run them as before. run: such a pull request runs them too, as before"
+    note: "skip or unset: a pull request whose change can alter neither the packages the NPU test jobs test nor how they test them, as main's copy of changes.py judges it (npu false), builds no package and runs no NPU test job; its merge queue entry runs them only while CI_MQ_JUDGE is off, and every other event as before. run: such a pull request runs them too, as before"
+    owner: zaneni6
+  # A merge queue entry main's copy of changes.py judges CI or NPU test code
+  # only (npu false with --queue-judge: build-and-test.yml "Judge the NPU
+  # tests from main's copy", on merge_group) builds no package and runs no
+  # NPU test job, and its summary passes as for documentation; anything
+  # else runs its pull request's selection, as before. NPU test code counts
+  # only once the GitHub API shows its pull request's own run tested it on
+  # the NPU (a draft's run tests none), and the nightly tests it against
+  # main's newer code; a change to the CI that steers the NPU jobs first
+  # reaches one on the next pull request or entry that runs NPU tests. The
+  # dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_MQ_JUDGE -R ROCm/FastFlowLM --body off.
+  CI_MQ_JUDGE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-19"
+    observe_until: "2027-01-02"
+    delete_by: "2027-01-16"
+    note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts) that its pull request's own run tested on the NPU (read from the GitHub API), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
