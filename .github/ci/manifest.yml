@@ -125,6 +125,8 @@ rules:
              ".github/workflows/{mq-sweep,test-models-comment}.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
+  - {paths: ["skills/**", ".github/script/skill-{test,package}/**", ".gitattributes",
+             ".github/workflows/{amd-skills-evals,package-skills}.yml"], impact: outside}
   # The oga-hipep bench: Test Windows HIPEP runs it on the full tier only
   # (its "Bench" step), so no job of a pull request does, and it is no part
   # of the harness the suites run on; ci/test_hipep_bench.py tests it. Not
@@ -582,3 +584,4 @@ variables:
   AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
   CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"
+  SKILLGAUGE_ANTHROPIC_MODEL: "selects the model used for SkillGauge behavioral evaluations"

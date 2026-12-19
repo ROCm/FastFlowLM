@@ -1,0 +1,21 @@
+{
+  "version": "1.0.0",
+  "author": "AlexGuangyuanYang",
+  "skills": {
+    "local-ocr": {
+      "display_name": "\u672c\u5730\u56fe\u7247\u6587\u5b57\u8bc6\u522b",
+      "display_name_en": "Local Image OCR",
+      "description_zh": "\u5728 Windows 11 \u4e0a\u4f7f\u7528 AMD XDNA2 NPU \u8bc6\u522b\u622a\u56fe\u3001\u626b\u63cf\u4ef6\u548c\u7167\u7247\u4e2d\u7684\u6587\u5b57\uff0c\u4fdd\u5b58\u4e3a\u6587\u672c\u3001Markdown \u548c JSON\u3002"
+    },
+    "local-translate": {
+      "display_name": "\u672c\u5730\u6587\u672c\u7ffb\u8bd1",
+      "display_name_en": "Local Translation",
+      "description_zh": "\u4f7f\u7528 AMD XDNA2 NPU \u7ffb\u8bd1\u6587\u672c\u6216\u6587\u672c\u6587\u4ef6\uff0c\u53ef\u6307\u5b9a\u6e90\u8bed\u8a00\u548c\u76ee\u6807\u8bed\u8a00\uff0c\u9ed8\u8ba4\u82f1\u8bd1\u4e2d\u3002"
+    },
+    "local-meeting": {
+      "display_name": "\u672c\u5730\u4f1a\u8bae\u7eaa\u8981",
+      "display_name_en": "Local Meeting Minutes",
+      "description_zh": "\u4f7f\u7528 AMD XDNA2 NPU \u5c06\u5f55\u97f3\u8f6c\u4e3a\u539f\u6587\uff0c\u5e76\u6309\u4f1a\u8bae\u8bed\u8a00\u751f\u6210\u7eaa\u8981\u3002"
+    }
+  }
+}
