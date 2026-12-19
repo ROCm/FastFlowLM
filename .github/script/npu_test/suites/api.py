@@ -48,7 +48,7 @@ AUTO_MODEL_CASE = "routed_chat_json_sse_headers_and_named_isolation"
 # candidate and load nothing; the others need d3, two devices, an empty or
 # split pool, or r2t2, and are manual.
 AUTO_MODEL_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview",
-                    AUTO_MODEL_CASE)
+                    AUTO_MODEL_CASE, "wp75_protocol_parity_and_novice_warnings")
 AUTO_MODEL_EMPTY_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview")
 # Dedicated / single-turn catalog packages excluded from the conversational Auto pool (WP-71).
 AUTO_MODEL_EXCLUDED = frozenset({

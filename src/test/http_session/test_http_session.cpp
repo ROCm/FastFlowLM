@@ -853,14 +853,17 @@ void route_header_isolation() {
         const std::string mode = body.value("mode", "named");
         if (mode == "routed_json") {
             session->set_route_header(body.at("rule").get<std::string>());
+            if (body.contains("warning")) session->set_warning_header(body.at("warning").get<std::string>());
             if (body.value("sync", false)) both_in.arrive_and_wait();
             reply(json{{"model", body.at("model")}});
         } else if (mode == "routed_sse") {
             session->set_route_header(body.at("rule").get<std::string>());
+            if (body.contains("warning")) session->set_warning_header(body.at("warning").get<std::string>());
             stream(json("data: {\"ok\":true}\n\n"), false);
             stream(json("data: [DONE]\n\n"), true);
         } else if (mode == "routed_err") {
             session->set_route_header("should-not-emit");
+            session->set_warning_header("should-not-emit-warning");
             reply(flm::error_model::make_error(400, "bad request", "messages"));
         } else {
             reply(json{{"model", body.value("model", "named")}});
@@ -899,13 +902,40 @@ void route_header_isolation() {
                 "allowed origin did not expose x-flm-route on SSE");
     }
 
-    // Error and named requests must never emit x-flm-route.
+    // Error and named requests must never emit x-flm-route or x-flm-warning.
     {
         auto peer = post_chat({{"model", "npu"}, {"mode", "routed_err"}}, "http://localhost:3000");
         auto reply = response(peer, 400);
         require(reply.count("x-flm-route") == 0, "error emitted x-flm-route");
+        require(reply.count("x-flm-warning") == 0, "error emitted x-flm-warning");
         require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") == std::string::npos,
                 "error exposed x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-warning") == std::string::npos,
+                "error exposed x-flm-warning");
+    }
+    // WP-75: x-flm-warning sanitizes CR/LF, exposes via CORS on 200, and clears on keep-alive reuse.
+    {
+        auto peer = connect(io, server);
+        const std::string body1 = json{{"model", "npu"}, {"mode", "routed_json"}, {"rule", "single-candidate"},
+                                       {"warning", "thinking_budget_ignored: ok\r\nInjected: bad"}}.dump();
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+                   "Content-Type: application/json\r\nContent-Length: " + std::to_string(body1.size()) + "\r\n\r\n" + body1);
+        beast::flat_buffer buf;
+        auto rep1 = kept(peer, buf, 200);
+        require(rep1["x-flm-warning"] == "thinking_budget_ignored: okInjected: bad",
+                "x-flm-warning did not sanitize CR/LF cleanly");
+        require(rep1.count("Injected") == 0, "x-flm-warning injected header");
+        require(std::string(rep1[http::field::access_control_expose_headers]).find("x-flm-warning") != std::string::npos,
+                "allowed origin did not expose x-flm-warning");
+
+        const std::string body2 = json{{"model", "npu"}, {"mode", "named"}}.dump();
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+                   "Content-Type: application/json\r\nContent-Length: " + std::to_string(body2.size()) + "\r\n\r\n" + body2);
+        auto rep2 = kept(peer, buf, 200);
+        require(rep2.count("x-flm-route") == 0 && rep2.count("x-flm-warning") == 0,
+                "keep-alive follow-up leaked x-flm-route or x-flm-warning");
+        require(std::string(rep2[http::field::access_control_expose_headers]).find("x-flm-warning") == std::string::npos,
+                "keep-alive follow-up exposed x-flm-warning");
     }
     {
         auto peer = post_chat({{"model", "npu"}, {"mode", "named"}}, "http://localhost:3000");
@@ -1039,11 +1069,76 @@ void body_parsed_once() {
     server.stop();
 }
 
+// WP-75: POST /v1/messages and POST /v1/responses are Auto-routable via prepare_chat_ (and emit
+// x-flm-route / x-flm-warning on 200 with CORS exposure, reset on keep-alive reuse), while
+// keeping is_chat restricted to /v1/chat/completions.
+void messages_and_responses_auto_route_headers() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_chat_prepare([](WebServer::ChatRequestState& state, const std::shared_ptr<CancellationToken>&,
+                               std::function<void(std::optional<json>, bool)> done) {
+        if (state.body.is_object() && state.body.value("model", std::string()) == "auto") {
+            state.auto_routed = true;
+            state.routed_rule = "rules-only";
+            if (state.route_path == "/v1/messages") {
+                state.warning_header = "thinking_budget_ignored: test\r\nInjected: nope";
+            }
+            state.body["model"] = "qwen3.5:4b";
+        }
+        done(std::nullopt, false);
+        return false;
+    });
+    auto echo_route = [](const auto& req, auto reply, auto, auto session, auto) {
+        if (session->chat_request.auto_routed) {
+            session->set_route_header(session->chat_request.routed_rule);
+            if (!session->chat_request.warning_header.empty()) {
+                session->set_warning_header(session->chat_request.warning_header);
+            }
+        }
+        const json body = take_request_body(req, session);
+        reply(json{{"model", body.value("model", std::string())},
+                   {"route_path", session->chat_request.route_path}});
+    };
+    server.register_handler("POST", "/v1/messages", echo_route);
+    server.register_handler("POST", "/v1/responses", echo_route);
+    server.start();
+
+    net::io_context io;
+    auto peer = connect(io, server);
+    beast::flat_buffer buffer;
+
+    const std::string m_auto = json{{"model", "auto"}}.dump();
+    send(peer, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+               "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(m_auto.size()) + "\r\n\r\n" + m_auto);
+    const auto m_reply = kept(peer, buffer, 200);
+    require(m_reply["x-flm-route"] == "rules-only", "/v1/messages missing x-flm-route");
+    require(m_reply["x-flm-warning"] == "thinking_budget_ignored: testInjected: nope",
+            "/v1/messages x-flm-warning was not sanitized");
+    require(std::string(m_reply["Access-Control-Expose-Headers"]).find("x-flm-warning") != std::string::npos,
+            "/v1/messages missing x-flm-warning in CORS expose");
+    require(json::parse(m_reply.body()).at("model") == "qwen3.5:4b", "/v1/messages did not rewrite model");
+
+    // Reuse the same socket for /v1/responses with model="auto" (no warning) -> must not leak warning!
+    const std::string r_auto = json{{"model", "auto"}}.dump();
+    send(peer, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+               "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(r_auto.size()) + "\r\n\r\n" + r_auto);
+    const auto r_reply = kept(peer, buffer, 200);
+    require(r_reply["x-flm-route"] == "rules-only", "/v1/responses missing x-flm-route");
+    require(r_reply.count("x-flm-warning") == 0, "/v1/responses inherited stale x-flm-warning");
+    require(std::string(r_reply["Access-Control-Expose-Headers"]).find("x-flm-warning") == std::string::npos,
+            "/v1/responses leaked x-flm-warning in CORS expose");
+    require(json::parse(r_reply.body()).at("model") == "qwen3.5:4b", "/v1/responses did not rewrite model");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
+             {"messages_and_responses_auto_route_headers", messages_and_responses_auto_route_headers},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},

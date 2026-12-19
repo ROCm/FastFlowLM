@@ -1320,6 +1320,142 @@ void test_wp71_capability_routing() {
     }
 }
 
+void test_wp75_novice_auto_routing() {
+    std::printf("WP-75 novice auto routing, 3-tier policy, and CJK estimation\n");
+    const RouteSettings settings;
+    const DeviceState dev;
+
+    // 1. CJK-aware cold token estimate: ASCII unchanged, non-ASCII ~2 bytes/token (3-byte CJK -> 1.5 tok/char).
+    {
+        std::string zh;
+        for (int i = 0; i < 3000; ++i) zh += "\xE4\xB8\xAD";  // 3000 CJK chars = 9000 UTF-8 bytes
+        ojson req_zh = {{"messages", ojson::array({{{"role", "user"}, {"content", zh}}})}};
+        const auto sig_zh = extract_request_signals(req_zh, false);
+        CHECK(sig_zh.estimated_prompt_tokens == 4504);      // 9000/2 + 4 framing
+        CHECK(sig_zh.estimated_prompt_tokens_min == 2254);  // 9000/4 + 4 framing
+
+        std::string ascii(400, 'a');
+        ojson req_en = {{"messages", ojson::array({{{"role", "user"}, {"content", ascii}}})}};
+        const auto sig_en = extract_request_signals(req_en, false);
+        CHECK(sig_en.estimated_prompt_tokens == 104);
+        CHECK(sig_en.estimated_prompt_tokens_min == 104);
+    }
+
+    // 2. Tier-1A: borderline cold CJK prompt steers to 32K peer when available (0 warnings);
+    //    on a sole cold 4K model whose byte/4 floor still fits, passes through with context_estimate_uncertain warning;
+    //    when even byte/4 floor overflows OR warm Exact overflows, returns hard 400.
+    {
+        std::string zh;
+        for (int i = 0; i < 3000; ++i) zh += "\xE4\xB8\xAD";  // est=4504, min=2254
+        ojson req_zh = {{"messages", ojson::array({{{"role", "user"}, {"content", zh}}})}};
+        const auto sig_zh = extract_request_signals(req_zh, false);
+
+        auto cold_4k = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 4096);
+        auto cold_32k = make_candidate("qwen3.5:9b", "npu", "9B", true, false, true, true, 32768);
+        const auto r_multi = select_route(sig_zh, std::nullopt, {cold_4k, cold_32k}, dev, settings);
+        CHECK(r_multi.ok && r_multi.model == "qwen3.5:9b" && r_multi.warnings.empty());
+
+        const auto r_sole_cold = select_route(sig_zh, std::nullopt, {cold_4k}, dev, settings);
+        CHECK(r_sole_cold.ok && r_sole_cold.model == "qwen3.5:4b");
+        CHECK(r_sole_cold.warnings.size() == 1 &&
+              r_sole_cold.warnings[0].find("context_estimate_uncertain:") == 0);
+
+        // Named preview (warnings_out == nullptr) keeps strict rejection without Tier-1A passthrough.
+        {
+            std::vector<Candidate> named_elig;
+            std::vector<CandidateEvaluation> named_evals;
+            std::string named_err;
+            CHECK(!filter_candidates(sig_zh, {cold_4k}, named_elig, named_evals, named_err));
+        }
+
+        // Warm Exact overflow remains a hard 400 rejection naming rendered prompt vs window (never passed through).
+        auto warm_4k_over = cold_4k;
+        warm_4k_over.warm = true;
+        warm_4k_over.context_fit = CandidateContextFit{ContextCheckSource::Exact, 4096, 0, ""};
+        const auto r_warm_over = select_route(sig_zh, std::nullopt, {warm_4k_over}, dev, settings);
+        CHECK(!r_warm_over.ok && r_warm_over.error_status == 400 &&
+              r_warm_over.error_message.find("rendered 4096 tokens vs window 4096") != std::string::npos);
+
+        // Huge CJK prompt where even byte/4 floor (7504) exceeds 4096 -> hard 400 immediately.
+        std::string huge_zh;
+        for (int i = 0; i < 10000; ++i) huge_zh += "\xE4\xB8\xAD";  // 30000 bytes -> min=7504 > 4096
+        ojson req_huge = {{"messages", ojson::array({{{"role", "user"}, {"content", huge_zh}}})}};
+        const auto sig_huge = extract_request_signals(req_huge, false);
+        const auto r_huge = select_route(sig_huge, std::nullopt, {cold_4k}, dev, settings);
+        CHECK(!r_huge.ok && r_huge.error_status == 400);
+    }
+
+    // 3. Tier-1B: Anthropic thinking.budget_tokens prefers Qwen3 NPU when installed (0 warnings),
+    //    else keeps working with HTTP 200 + thinking_budget_ignored warning (preferring thinking-capable models).
+    {
+        ojson req = {{"messages", ojson::array({{{"role", "user"}, {"content", "Think carefully."}}})}};
+        const auto sig = extract_request_signals(req, false, /*needs_manual_thinking_budget=*/true);
+        CHECK(sig.needs_manual_thinking_budget);
+
+        auto qwen3_npu = make_candidate("qwen3:8b", "npu", "8B", false, false, true, true, 32768);
+        qwen3_npu.supports_manual_thinking_budget = true;
+        auto qwen35 = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 32768);
+        auto llama_no_think = make_candidate("llama3.2:3b", "npu", "3B", false, false, true, false, 32768);
+
+        const auto r_with_q3 = select_route(sig, std::nullopt, {qwen35, qwen3_npu}, dev, settings);
+        CHECK(r_with_q3.ok && r_with_q3.model == "qwen3:8b" && r_with_q3.warnings.empty() && !r_with_q3.thinking_budget_degraded);
+
+        const auto r_degrade_think = select_route(sig, std::nullopt, {llama_no_think, qwen35}, dev, settings);
+        CHECK(r_degrade_think.ok && r_degrade_think.model == "qwen3.5:4b" && r_degrade_think.thinking_budget_degraded);
+        CHECK(r_degrade_think.warnings.size() == 1 &&
+              r_degrade_think.warnings[0].find("thinking_budget_ignored:") == 0 &&
+              r_degrade_think.warnings[0].find("standard reasoning") != std::string::npos);
+        CHECK(r_degrade_think.evaluations.size() == 2 &&
+              !r_degrade_think.evaluations[0].eligible &&
+              r_degrade_think.evaluations[0].rejected_reason == "missing:thinking" &&
+              r_degrade_think.evaluations[1].eligible);
+
+        const auto r_degrade_plain = select_route(sig, std::nullopt, {llama_no_think}, dev, settings);
+        CHECK(r_degrade_plain.ok && r_degrade_plain.model == "llama3.2:3b" && r_degrade_plain.thinking_budget_degraded);
+        CHECK(r_degrade_plain.warnings.size() == 1 &&
+              r_degrade_plain.warnings[0].find("does not support thinking") != std::string::npos);
+    }
+
+    // 4. Pre-load continue_final_message & logprobs filtering + Tier-2 (400) vs Tier-3 (404 + excluded tags).
+    {
+        auto gpt_oss = make_candidate("gpt-oss:20b", "npu", "20B", false, false, true, true, 32768);
+        gpt_oss.supports_continue_final = false;
+        auto qwen35 = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 32768);
+        qwen35.supports_logprobs = false;
+
+        ojson cont_req = {
+            {"continue_final_message", true},
+            {"messages", ojson::array({{{"role", "user"}, {"content", "Hi"}}, {{"role", "assistant"}, {"content", "Sure"}}})}
+        };
+        const auto sig_cont = extract_request_signals(cont_req, false);
+        CHECK(sig_cont.needs_continue_final && sig_cont.requires_multi_turn);
+        const auto r_cont_multi = select_route(sig_cont, std::nullopt, {gpt_oss, qwen35}, dev, settings);
+        CHECK(r_cont_multi.ok && r_cont_multi.model == "qwen3.5:4b");
+        const auto r_cont_sole = select_route(sig_cont, std::nullopt, {gpt_oss}, dev, settings);
+        CHECK(!r_cont_sole.ok && r_cont_sole.error_status == 400 &&
+              r_cont_sole.error_message.find("continue_final_message") != std::string::npos &&
+              r_cont_sole.error_message.find("gpt-oss:20b") != std::string::npos);
+
+        ojson lp_req = {{"logprobs", true}, {"messages", ojson::array({{{"role", "user"}, {"content", "Hi"}}})}};
+        const auto sig_lp = extract_request_signals(lp_req, false);
+        CHECK(sig_lp.needs_logprobs);
+        const auto r_lp_multi = select_route(sig_lp, std::nullopt, {gpt_oss, qwen35}, dev, settings);
+        CHECK(r_lp_multi.ok && r_lp_multi.model == "gpt-oss:20b");
+        const auto r_lp_sole = select_route(sig_lp, std::nullopt, {qwen35}, dev, settings);
+        CHECK(!r_lp_sole.ok && r_lp_sole.error_status == 400 &&
+              r_lp_sole.error_message.find("logprobs") != std::string::npos);
+
+        // Tier-3: 0 usable chat models -> 404 naming any excluded specialized/single-turn installed models.
+        const auto r_empty_excl = select_route(
+            extract_request_signals(ojson{{"messages", ojson::array({{{"role", "user"}, {"content", "Hi"}}})}}, false),
+            std::nullopt, {}, dev, settings, {}, {"translategemma:4b", "qwen3vl-flash:4b"});
+        CHECK(!r_empty_excl.ok && r_empty_excl.error_status == 404 &&
+              r_empty_excl.error_message.find("qwen3vl-flash:4b") != std::string::npos &&
+              r_empty_excl.error_message.find("translategemma:4b") != std::string::npos &&
+              r_empty_excl.error_message.find("flm pull") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1345,6 +1481,19 @@ int main() {
         req["messages"][0]["role"] = "user";
         CHECK(extract_request_signals(req, true).tool_images == Layout::none);
     }
+    // WP-75 failing-first CJK cold estimate check
+    {
+        std::string zh;
+        for (int i = 0; i < 3000; ++i) zh += "\xE4\xB8\xAD";  // 3000 CJK chars = 9000 non-ASCII UTF-8 bytes
+        ojson req_zh = {{"messages", ojson::array({{{"role", "user"}, {"content", zh}}})}};
+        const auto sig_zh = extract_request_signals(req_zh, false);
+        CHECK(sig_zh.estimated_prompt_tokens >= 4500);
+
+        std::string ascii(400, 'a');
+        ojson req_en = {{"messages", ojson::array({{{"role", "user"}, {"content", ascii}}})}};
+        const auto sig_en = extract_request_signals(req_en, false);
+        CHECK(sig_en.estimated_prompt_tokens == 104);  // 400/4 + 4 overhead
+    }
     test_parameter_size_parsing();
     test_auto_models_list_parsing();
     test_signal_extraction();
@@ -1355,6 +1504,7 @@ int main() {
     test_single_turn_filtering();
     test_wp57_per_candidate_context_fit();
     test_wp71_capability_routing();
+    test_wp75_novice_auto_routing();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

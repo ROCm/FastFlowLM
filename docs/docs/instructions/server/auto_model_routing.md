@@ -9,39 +9,44 @@ parent: Local Server (Server Mode)
 
 > **Experimental, opt-in feature.** Automatic model routing is disabled by default. When `--auto-model` is not passed, `model: "auto"` is rejected as an unknown model (`404`), `POST /v1/route` is not registered (`404`), and `GET /v1/models` does not expose an `auto` row.
 
-Automatic model routing lets `flm serve` choose among locally installed conversational chat models when a client sends `model: "auto"` to `POST /v1/chat/completions`, or inspect what the router would choose without generating or loading models via `POST /v1/route`. For multi-turn conversations, cooperating clients should send `model: "auto"` on the first turn and reuse the returned canonical `model` tag on subsequent turns so the conversation keeps the same model throughout.
+Automatic model routing lets `flm serve` choose among locally installed conversational chat models when a client sends `model: "auto"` to `POST /v1/chat/completions`, `POST /v1/messages` (Anthropic Messages), or `POST /v1/responses` (OpenAI Responses), or inspect what the router would choose without generating or loading models via `POST /v1/route`. For multi-turn conversations, cooperating clients should send `model: "auto"` on the first turn and reuse the returned canonical `model` tag on subsequent turns so the conversation keeps the same model throughout.
 
 ## Enabling Automatic Routing
 
-Start `flm serve` with `--auto-model`. For best results on dual-accelerator hosts, combine it with `--max-loaded-models 2` (so an NPU model and a GPU model can stay warm together) and `--decision d3:mini` (optional System One classifier for semantic difficulty and background-task routing):
+Start `flm serve` with `flm serve auto` (shorthand for `flm serve --auto-model`) or `--auto-model`. For best results on dual-accelerator hosts, combine it with `--max-loaded-models 2` (so an NPU model and a GPU model can stay warm together) and `--decision d3:mini` (optional System One classifier for semantic difficulty and background-task routing):
 
 ```shell
+flm serve auto
 flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model
 ```
 
 To restrict routing to an explicit subset of chat models, add `--auto-models` with a comma-separated list of catalog tags:
 
 ```shell
-flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini \
-  --auto-model --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b,gemma3-oga-hipep:4b"
+flm serve auto --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b,gemma3-oga-hipep:4b"
 ```
 
-### Rules for `--auto-model` and `--auto-models`
+### Rules for `flm serve auto`, `--auto-model`, and `--auto-models`
 
+- `flm serve auto` is shorthand for `flm serve --auto-model` (and composes with `--auto-models` and `--decision`). Plain `flm serve` keeps automatic routing off by default.
 - `--auto-model` is serve-only (`flm serve`).
-- `--auto-models` requires `--auto-model`. Passing `--auto-models` alone exits with an error.
+- `--auto-models` requires `--auto-model` (or `flm serve auto`). Passing `--auto-models` alone exits with an error.
 - Every tag in `--auto-models` must be a supported chat-completion model in the catalog (unknown tags, empty items, `"auto"`, and non-chat models such as embeddings, ASR, or `d3` fail startup).
-- Routing only considers models that are already **locally installed** (`Ready`). Neither `POST /v1/route` nor `model: "auto"` on `/v1/chat/completions` ever downloads models from the network.
-- If `--decision` is not passed, routing runs in **rules-only** mode (hard compatibility filtering, capability-tier ranking, and equal-tier load/warm tie-breaking).
+- Routing only considers models that are already **locally installed** (`Ready`). Neither `POST /v1/route` nor `model: "auto"` on `/v1/chat/completions`, `/v1/messages`, or `/v1/responses` ever downloads models from the network.
+- On startup with automatic routing enabled, `flm serve` prints an `INFO` Auto pool summary showing the eligible installed models (and any installed specialized/single-turn excluded models). If `--decision` is not passed, routing runs in fast **rules-only** mode (hard compatibility filtering, capability-tier ranking, and equal-tier load/warm tie-breaking).
 
 ## How Routing Works
 
-1. **Conversational pool & hard compatibility filtering.** The router starts from locally installed chat-completion models (filtered by `--auto-models` if provided), excludes single-turn and dedicated-only packages (such as `*-flash`, translation, OCR, medical, and memory-only packages) from the conversational `auto` pool and virtual `auto` capabilities even on turn one (explicit named access to those models is preserved), and rejects candidates that cannot satisfy the request's required features:
+1. **Conversational pool, pre-load capability filtering, and 3-tier error/warning policy.** The router starts from locally installed chat-completion models (filtered by `--auto-models` if provided), excludes single-turn and dedicated-only packages (such as `*-flash`, translation, OCR, medical, and memory-only packages) from the conversational `auto` pool and virtual `auto` capabilities even on turn one (explicit named access to those models is preserved), and filters candidates deterministically before loading:
    - Images (`vision`, plus `image_raw` raw RGB8 frames requiring MiniCPM-V and ordered tool-result image layouts) or audio (`audio`) input parts
    - Effective tool definitions (`tools`, disabled when `tool_choice: "none"`)
-   - Per-candidate prompt and output-budget fit against effective context length (exact rendered counts on warm diagnostic residents; conservative heuristic estimate on cold candidates; `signals.estimated_prompt_tokens` stays `prompt_tokens_exact: false`)
+   - Protocol/model traits: `continue_final_message` (pre-filtered against models that cannot continue the final message such as built-in `gpt-oss`, `hunyuan`, or single-turn models; for unloaded extension providers such as `core` / `oga-hipep`, cold routing uses `!single_turn` as a heuristic until the engine is warm, and post-load validation still returns a clean `400` if unsupported), `logprobs` (checked against warm engines; cold candidates default to supported until loaded), and Anthropic `thinking.budget_tokens` (when any compatible Qwen3 native NPU candidate is in the pool, narrows selection to Qwen3 NPU candidates even if a larger non-Qwen3 model is installed)
+   - Per-candidate prompt and output-budget fit against effective context length (exact rendered counts on warm diagnostic residents; UTF-8/CJK-aware heuristic estimate on cold candidates: `(ascii_bytes + 3)/4 + (non_ascii_bytes + 1)/2`, keeping pure ASCII identical to `(bytes + 3)/4` while avoiding undersized cold windows on CJK prompts)
    - Request reasoning / backend constraints (`backend` request field -> `--backend` -> `FLM_BACKEND` -> catalog default)
-   - A single eligible model must satisfy every required feature of the request. If none does (or if `--auto-models` lists only excluded packages), the server returns HTTP `404` without loading or pulling any model. Request-validation errors (such as invalid `reasoning_effort` or media ordering) return HTTP `400` ahead of the empty-pool `404`.
+   - **3-tier novice feedback policy:**
+     - **Keep working (`HTTP 200` + `x-flm-warning` + `POST /v1/route` `warnings[]`):** soft or uncertain cases keep working rather than failing a 1-model install. When Anthropic `thinking.budget_tokens` is requested, FLM pins selection to Qwen3 NPU whenever one is eligible in the pool; only when no Qwen3 NPU candidate is eligible does FLM degrade cleanly to the best available thinking-capable model (or sole chat model) with standard reasoning and emit `x-flm-warning: thinking_budget_ignored: ...`. When all otherwise-capable cold candidates miss *only* on a rough non-ASCII cold estimate whose optimistic `bytes/4` floor still fits, FLM passes the largest-window candidate through to exact tokenization with `x-flm-warning: context_estimate_uncertain: ...` (warm `exact` overflows still reject immediately).
+     - **Hard incompatibility (`HTTP 400 invalid_request_error`):** when at least one usable chat model is installed but no single model satisfies every required hard capability (`vision`, `tools`, `audio`, `continue_final_message`, `logprobs`, or exact context capacity), FLM returns `400` naming the installed model(s) considered and the exact missing requirement(s) without loading or pulling any model.
+     - **Unavailable pool (`HTTP 404`):** reserved strictly for 0 usable chat models in the active pool (explicitly naming any excluded specialized/single-turn installed models and hinting `flm pull`) or `--auto-model` disabled (hinting `flm serve auto` / `flm serve --auto-model`). Request-validation errors return `400` ahead of routing.
 
 2. **Request classification & optional `d3` classifier.** Request class is determined independently of the candidate pool:
    - **Agent** (`agent`): validated required/forced `tool_choice` (`"required"` or a named function) or supplied tool-call/result history (`role: "tool"`, `role: "function"`, or assistant `tool_calls`). Optional `tools` schemas alone are a hard capability filter, not proof of autonomous work.
@@ -91,6 +96,7 @@ Example response fields:
   - `rules-only` whenever `d3` is skipped or falls back on a multi-candidate pool (including no `--decision` model, fixed winner, busy device, budget exceeded, or `d3` error)
   - `explicit` for a concrete named model tag, or `default` when `model` is omitted, `null`, or `"model-faker"`
 - `reasons`: list of stable policy reasons (never containing prompt text or session identifiers), including `class:<agent|demanding|reliable|fast>`, `selected_tier:<tier0|tier1|tier2|tier3|unranked>`, `selected_by:<sub_rule>`, optional `agent_signal:<forced_tool_choice|tool_history>`, `fallback:agent_below_target`, any `d3_skipped:<reason>`, `d3_difficulty:<level>` / `d3_background:<bool>`, or `explicit_model` / `default_model`
+- `warnings`: list of non-fatal routing warnings (empty `[]` normally; populated for Tier-1 soft degradations such as `context_estimate_uncertain: ...`)
 - `signals`: extracted request signals (`has_image`, `has_audio`, `has_tools`, `stream`, `has_system`, `estimated_prompt_tokens`, `prompt_tokens_exact`, `decision_fallback_reason`)
 - `decision`: `d3` output (`model`, `difficulty`, `difficulty_confidence`, `background`, `background_score`, `elapsed_ms`) or `null` when skipped/unavailable
 - `candidates`: evaluated candidate list with `id`, `device`, `backend`, `parameter_size`, `context_length`, `warm`, `eligible`, and optional `rejected_reason`
@@ -100,13 +106,13 @@ Only exact `model: "auto"` invokes automatic routing (matching `POST /v1/chat/co
 
 [R2T2 audio](/docs/models/r2t2/) works in Chat Completions when R2T2 is named or is already the default, with routing enabled or disabled. When enabled, `/v1/route` can preview both forms. R2T2 stays out of the automatic routing pool.
 
-## Chat Completions Response Contract (`model: "auto"`)
+## Chat, Messages, and Responses Contract (`model: "auto"`)
 
-When a `POST /v1/chat/completions` request with `model: "auto"` succeeds (`HTTP 200`):
+When a `POST /v1/chat/completions`, `POST /v1/messages`, or `POST /v1/responses` request with `model: "auto"` succeeds (`HTTP 200`):
 
-- The JSON `model` field (and every model-bearing SSE chunk, including a final usage-only chunk with `choices: []`) reports the **actual executing canonical model tag** (e.g. `"qwen3.5:4b"` or `"qwen3.5-oga-hipep:9b"`), never `"auto"`.
-- The HTTP response includes a request-local `x-flm-route` header naming the rule that selected the model (e.g. `x-flm-route: rules-only`, `x-flm-route: single-candidate`, `x-flm-route: capability-fast`, or `x-flm-route: agent-below-target`). For allowed CORS origins, `Access-Control-Expose-Headers` includes `x-flm-route` on routed `HTTP 200` responses.
-- Named-model requests, omitted-model requests, error responses, and CORS preflight replies do not emit `x-flm-route`.
+- The JSON `model` field (and every model-bearing SSE chunk/event, including `message_start`, `response.created`, and final usage-only chunks) reports the **actual executing canonical model tag** (e.g. `"qwen3.5:4b"` or `"qwen3.5-oga-hipep:9b"`), never `"auto"`.
+- The HTTP response includes a request-local `x-flm-route` header naming the rule that selected the model (e.g. `x-flm-route: rules-only`, `x-flm-route: single-candidate`, `x-flm-route: capability-fast`, or `x-flm-route: agent-below-target`), and `x-flm-warning` when a Tier-1 soft degradation occurred (e.g. `thinking_budget_ignored: ...`). For allowed CORS origins, `Access-Control-Expose-Headers` includes `x-flm-route` and (when present) `x-flm-warning` on routed `HTTP 200` responses.
+- Named-model requests, omitted-model requests, error responses, and CORS preflight replies do not emit `x-flm-route` or `x-flm-warning`.
 
 ## Routing and Latency
 

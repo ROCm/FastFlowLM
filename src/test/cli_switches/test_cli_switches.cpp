@@ -9,6 +9,7 @@
 #include "../../runner/input_file.hpp"
 
 #include <initializer_list>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -126,6 +127,59 @@ void test_auto_model_flags() {
     for (const char* bad : {"", "   ", ",qwen3.5:4b", "qwen3.5:4b,", "qwen3.5:4b,,llama3.2:1b", "auto", "qwen3.5:4b,auto"}) {
         program_args_t args;
         TEST_REQUIRE(!parse({"flm", "serve", "--auto-model", "--auto-models", bad}, args));
+    }
+    // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (and composes with --auto-models / --decision),
+    // while plain 'flm serve' remains default-off and non-serve commands do not rewrite positional 'auto'.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve"}, args));
+        TEST_REQUIRE(!args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto", "--auto-models", "qwen3.5:4b", "--decision", "d3:mini"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+        TEST_REQUIRE(args.auto_models == "qwen3.5:4b");
+        TEST_REQUIRE(args.decision == "d3:mini");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "auto", "--model-dir", "./pkg", "--family", "qwen3.5"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "model-faker");
+        TEST_REQUIRE(args.model_dir == "./pkg" && args.family == "qwen3.5");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "run", "auto"}, args));
+        TEST_REQUIRE(!args.auto_model);
+        TEST_REQUIRE(args.model_tag == "auto");
+    }
+    // Positional 'auto' cannot be paired with a second positional model tag (use '--auto-model <tag>' instead).
+    for (const auto& words : std::initializer_list<std::initializer_list<const char*>>{
+             {"flm", "serve", "auto", "qwen3:0.6b"},
+             {"flm", "serve", "qwen3:0.6b", "auto"}}) {
+        std::ostringstream err_buf;
+        auto* old_cerr = std::cerr.rdbuf(err_buf.rdbuf());
+        program_args_t args;
+        const bool ok = parse(words, args);
+        std::cerr.rdbuf(old_cerr);
+        TEST_REQUIRE(!ok);
+        TEST_REQUIRE(err_buf.str().find("flm serve --auto-model <tag>") != std::string::npos);
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--auto-model", "qwen3:0.6b"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "qwen3:0.6b");
     }
 }
 

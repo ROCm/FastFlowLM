@@ -9,6 +9,7 @@
 #include <boost/program_options.hpp>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
@@ -277,6 +278,15 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             return false;
         }
 
+        // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (normalized before
+        // --auto-models and --model-dir validation so it behaves identically to --auto-model).
+        const bool positional_auto =
+            parsed_args.command == "serve" && !vm.count("version") && parsed_args.model_tag == "auto";
+        if (positional_auto) {
+            parsed_args.auto_model = true;
+            parsed_args.model_tag = "model-faker";
+        }
+
         if (parsed_args.auto_model && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --auto-model is only supported with serve\n";
             return false;
@@ -396,7 +406,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         }
 
         // Handle all options
-        if (vm.count("model_tag")) {
+        if (vm.count("model_tag") && !positional_auto) {
             parsed_args.model_tag = vm["model_tag"].as<std::string>();
         }
 
@@ -411,7 +421,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                              "flm " << parsed_args.command << " --model-dir <folder> --family <family>" << std::endl;
                 return false;
             }
-            if (vm.count("model_tag")) {
+            if (vm.count("model_tag") && !positional_auto) {
                 std::cerr << "Error: --model-dir replaces the model tag; give one or the other, not both" << std::endl;
                 return false;
             }
@@ -475,6 +485,21 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         return true;
 
+    } catch (const po::too_many_positional_options_error &ex) {
+        std::cerr << "Error parsing arguments: " << ex.what() << std::endl;
+        bool has_serve = false;
+        bool has_auto = false;
+        for (int i = 1; i < argc; ++i) {
+            if (!argv[i]) continue;
+            const std::string_view arg(argv[i]);
+            if (arg == "serve") has_serve = true;
+            else if (arg == "auto") has_auto = true;
+        }
+        if (has_serve && has_auto) {
+            std::cerr << "Hint: 'flm serve auto' cannot be combined with a positional model tag; "
+                         "use 'flm serve --auto-model <tag>' instead." << std::endl;
+        }
+        return false;
     } catch (const std::exception &ex) {
         std::cerr << "Error parsing arguments: " << ex.what() << std::endl;
         return false;
