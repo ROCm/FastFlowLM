@@ -23,10 +23,12 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -1296,7 +1298,7 @@ class Workflow(unittest.TestCase):
         the JSON the API answers, which --jq filters with jq, or None for a
         call that fails. Returns the result and RUNNER_TEMP."""
         tmp = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
-        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        self.addCleanup(shutil.rmtree, tmp, True)
         bindir, data = tmp / "bin", tmp / "data"
         bindir.mkdir()
         data.mkdir()
@@ -1326,13 +1328,13 @@ class Workflow(unittest.TestCase):
                 "MARKER": changes.TEST_MODELS_MARKER, **env}
         return subprocess.run([tmq.BASH, "-c", script], env=full, capture_output=True, text=True, cwd=REPO), tmp
 
-    @unittest.skipUnless(tmq.BASH and __import__("shutil").which("jq") and __import__("shutil").which("unzip"),
+    @unittest.skipUnless(tmq.BASH and shutil.which("jq") and shutil.which("unzip"),
                          "needs bash, jq and unzip")
     def test_the_reports_of_the_latest_runs_of_their_jobs(self):
         report = json.dumps(changes.models_line_report(with_line(decision(), "Test models: qwen3:0.6b"),
                                                        changes.load_catalog(CATALOG), None)).encode()
         zipped = io.BytesIO()
-        with __import__("zipfile").ZipFile(zipped, "w") as z:
+        with zipfile.ZipFile(zipped, "w") as z:
             z.writestr("report.json", report)
 
         def art(name, created):
@@ -1372,7 +1374,7 @@ class Workflow(unittest.TestCase):
         res, _ = self.comment_step("Fetch the reports", {'*"/artifacts?name=test-models&"*': None}, {})
         self.assertNotEqual(res.returncode, 0)
 
-    @unittest.skipUnless(tmq.BASH and __import__("shutil").which("jq"), "needs bash and jq")
+    @unittest.skipUnless(tmq.BASH and shutil.which("jq"), "needs bash and jq")
     def test_the_comment_of_a_run(self):
         mine = {"id": 31, "user": {"login": changes.TEST_MODELS_BOT},
                 "body": changes.models_line_comment(None, None, "70", HEAD, "ROCm/FastFlowLM")}
