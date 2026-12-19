@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
@@ -64,12 +64,12 @@ class RoPE(AIE_CT_IP):
 
         self.SKIP_KV = ctx.buffer(f"RTP_RoPE_SKIP_KV_{self.ct_row}_{self.ct_col}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True)
 
-        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.qkv_ty, self.rope_ty, ctx.data_tys["RTP_ty"]]) # sometimes rope_phi4.o
+        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.qkv_ty, self.rope_ty, ctx.data_tys["RTP_ty"]], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.rope(self.q_buffer, self.k_buffer, self.v_buffer, self.qkv_buffer_0, self.qkv_buffer_1, self.rope_buffer, self.SKIP_KV)
@@ -96,7 +96,7 @@ class RoPE(AIE_CT_IP):
 
             with block[3]:
                 lock_acquire(self.q_cons_lock, 1)
-                aie.dma_bd(self.q_buffer, offset=0, len=self.DQ)
+                aie.dma_bd(self.q_buffer, offset=0, transfer_len=self.DQ)
                 lock_release(self.q_prod_lock, 1)
                 aie.next_bd(block[3])
 
@@ -193,12 +193,12 @@ class SWA_RoPE(AIE_CT_IP):
 
         self.SKIP_KV = ctx.buffer(f"RTP_SWA_RoPE_SKIP_KV_{self.ct_row}_{self.ct_col}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True)
 
-        self.swa_rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.qkv_ty, self.rope_ty, ctx.data_tys["RTP_ty"]]) # sometimes rope_phi4.o
+        self.swa_rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.qkv_ty, self.rope_ty, ctx.data_tys["RTP_ty"]], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.swa_rope(self.q_buffer, self.k_buffer, self.v_buffer, self.qkv_buffer_0, self.qkv_buffer_1, self.rope_buffer, self.SKIP_KV)
@@ -225,7 +225,7 @@ class SWA_RoPE(AIE_CT_IP):
 
             with block[3]:
                 lock_acquire(self.q_cons_lock, 1)
-                aie.dma_bd(self.q_buffer, offset=0, len=self.DQ)
+                aie.dma_bd(self.q_buffer, offset=0, transfer_len=self.DQ)
                 lock_release(self.q_prod_lock, 1)
                 aie.next_bd(block[3])
 

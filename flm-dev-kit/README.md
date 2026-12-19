@@ -10,7 +10,7 @@ The sources behind FastFlowLM's NPU support, for building and changing the parts
 | Folder | What it builds |
 |---|---|
 | [`FLM_DLL/`](FLM_DLL/README.md) | the **engine libraries**, C++20, one shared library per model family |
-| [`FLM_Xclbin/`](FLM_Xclbin/README.md) | the **NPU kernels** (`.xclbin`): IRON Python → MLIR → Peano → `aiecc.py` |
+| [`FLM_Xclbin/`](FLM_Xclbin/README.md) | the **NPU kernels** (`.xclbin`): IRON Python → MLIR → Peano → `aiecc` |
 | [`FLM_Q4NX_Converter/`](FLM_Q4NX_Converter/README.md) | the **weight converter**: GGUF (or safetensors) → `model.q4nx` |
 | `FLM_Pybind/SmolVLA/` | a Python module for the SmolVLA robot policy |
 | `aie2p-launchlib/` | an experimental library for switching apps inside one NPU context |
@@ -65,6 +65,16 @@ export PEANO_INSTALL_DIR=$HOME/flm-toolchain/peano/llvm-aie
 source flm-dev-kit/FLM_Xclbin/setup.sh
 cd flm-dev-kit/FLM_Xclbin/Dequant_Q4_0_w128x512 && make bitstream   # -> build/xclbins/dequant.xclbin
 ```
+
+Or skip the setup and use the container image CI builds with:
+
+```bash
+docker run --rm -v "$PWD/flm-dev-kit/FLM_Xclbin:/src" -w /src/Dequant_Q4_0_w128x512 \
+    ghcr.io/rocm/fastflowlm/aie-build make bitstream
+```
+
+The kernel toolchain is **upstream** `Xilinx/mlir-aie`. Moving to it is **not finished**:
+[`FLM_Xclbin/UPSTREAM_STATUS.md`](FLM_Xclbin/UPSTREAM_STATUS.md) says what is done and what is not.
 
 [`FLM_Xclbin/kernel_assignment.md`](FLM_Xclbin/kernel_assignment.md) lists which kernel folders (and
 `MODEL_TYPE`s) each model uses.

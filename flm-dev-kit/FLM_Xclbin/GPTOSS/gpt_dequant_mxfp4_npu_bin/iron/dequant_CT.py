@@ -8,9 +8,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -24,15 +23,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 
@@ -83,10 +82,14 @@ def setup_dequant_CT(
     rtp_buffer_name: str = f"CT_{row}_{col}_rtp"
     # first one is num_of data block [Q4nx_Row x Q4nx_Column] to dequant
     # second one is the dequant mode
-    rtp_buffer = buffer(tile=CT_x, datatype=rtp_ty, use_write_rtp=True, name=rtp_buffer_name)   
+    # FLM_DLL/detail/gpt_oss_npu/gpt_dequant_mxfp4.hpp:529 writes this buffer
+    # at a fixed address while the kernel runs. The old build kept it there by
+    # luck of --alloc-scheme=basic-sequential, which upstream mlir-aie removed,
+    # so pin it. Unpinned, upstream puts it at 51712.
+    rtp_buffer = buffer(tile=CT_x, datatype=rtp_ty, use_write_rtp=True, name=rtp_buffer_name, address=35328)   
     
     
-    @core(CT_x, link_o_name,  stack_size=stack_size )     
+    @core(CT_x, stack_size=stack_size )     
     def core_body():
 
         # assume we compute the result in a row base order

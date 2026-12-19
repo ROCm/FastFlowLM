@@ -8,9 +8,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -24,15 +23,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 import utils
@@ -73,13 +72,15 @@ def MXFP4_dequant(arch="npu2", trace_size:int=64*1024 ):
         ping_pong_buf_ty=np.ndarray[(16,), np.dtype[np.int32]]
         
         link_o_name = "dequant_MXFP4.o"
+        # Upstream mlir-aie names the object file on external_func, not on the
+        # core. Both kernels live in dequant_MXFP4.o.
         dequant_mxfp4_block_func = external_func(
             f"dequant_Q4NX_block_32_128_16", inputs=[
                 quant_data_ty, dequant_out_ty,rtp_ty
-            ]   
+            ], link_with = link_o_name
         )
         zero_int32_func = external_func(
-            name="zero_int32_1", inputs=[ping_pong_buf_ty]
+            name="zero_int32_1", inputs=[ping_pong_buf_ty], link_with = link_o_name
         ) 
 
         #times 4 because of 4 row per column

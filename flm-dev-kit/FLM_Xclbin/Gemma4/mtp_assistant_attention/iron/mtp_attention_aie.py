@@ -6,7 +6,9 @@ Columns 0..3 execute heads 0..3 in parallel (one compute tile per head at row 2)
   - Shim ch 0 -> MemTile ch 0 -> Compute ch 0: query head vector (512 BF16)
   - Shim ch 1 -> MemTile ch 1 -> Compute ch 1: streamed K tiles then V tiles (256 x 32 BF16)
   - Compute ch 0 -> MemTile ch 2 -> Shim ch 0: attention output vector (512 BF16)
-  - RTP buffer assigned at compute-tile address 4128 (`use_address=4096`, `RTP_mtp_attention_2_{0..3}`).
+  - RTP buffer pinned at compute-tile address 4128 (`RTP_mtp_attention_2_{0..3}`).
+    The old mlir-aie fork added 32 to a requested `use_address`, so its 4096 landed at 4128.
+    Upstream honours an explicit address exactly, so 4128 is written here.
 """
 
 import numpy as np
@@ -51,6 +53,8 @@ def build_module():
                     accumulator_ty,
                     rtp_ty,
                 ],
+                # Upstream mlir-aie names the kernel object here, not on aie.core().
+                link_with="mtp_attention.o",
             )
             # Keep public shim symbols in the xclbin metadata. The runtime binds
             # BOs through the normal instruction argument table.
@@ -68,7 +72,10 @@ def build_module():
                     compute,
                     rtp_ty,
                     use_write_rtp=True,
-                    use_address=4096,
+                    # 4128, not 4096: the engine writes here
+                    # (FLM_DLL/detail/gemma4e_dflash/mtp_draft.cpp:38 kDefaultRtpAddr)
+                    # and rtp_addresses.lock.txt records 4128.
+                    use_address=4128,
                 )
 
                 attention_compute_tile(compute, mctx, rtp, suffix)

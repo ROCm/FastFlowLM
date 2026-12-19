@@ -11,7 +11,7 @@ import numpy as np
 
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import connect_dma, generate_tile_map, lock_acquire, lock_release
 
@@ -28,7 +28,7 @@ def flow_arch():
             ct = CT[0][0].tile
             elem_ty = np.ndarray[(EW,), np.dtype[np.int32]]
             scratch_ty = np.ndarray[(SCRATCH,), np.dtype[np.int32]]
-            align = aie.external_func("align", [elem_ty, elem_ty, elem_ty, elem_ty, scratch_ty])
+            align = aie.external_func("align", [elem_ty, elem_ty, elem_ty, elem_ty, scratch_ty], link_with = "align.o")
 
             in_bufs = [aie.buffer(tile = ct, datatype = elem_ty, name = f"in_{k}") for k in range(2)]
             out_bufs = [aie.buffer(tile = ct, datatype = elem_ty, name = f"out_{k}") for k in range(2)]
@@ -39,14 +39,14 @@ def flow_arch():
             out_prod = aie.lock(ct, lock_id = 2, init = 2)
             out_cons = aie.lock(ct, lock_id = 3, init = 0)
 
-            @aie.core(ct, link_with = "align.o", stack_size = 1024 * 4)
+            @aie.core(ct, stack_size = 1024 * 4)
             def core_body():
                 for _ in range_(0xFFFFFFFF):
                     align(in_bufs[0], in_bufs[1], out_bufs[0], out_bufs[1], scratch)
 
             @aie.mem(ct)
             def mem_body(block):
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
                 for k in range(2):
                     with block[1 + k]:
                         lock_acquire(in_prod, 1)
@@ -54,7 +54,7 @@ def flow_arch():
                         lock_release(in_cons, 1)
                         aie.next_bd(block[2 - k])
                 with block[3]:
-                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
                 for k in range(2):
                     with block[4 + k]:
                         lock_acquire(out_cons, 1)

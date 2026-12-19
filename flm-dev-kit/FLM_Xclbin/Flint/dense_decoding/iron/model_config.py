@@ -53,6 +53,24 @@ def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
                 explicit[guard] = _QUANT_TYPE_MACROS[match.group(1)]
     return explicit, declared
 
+# FLM_DLL writes these four run-time parameter buffers at addresses it
+# hard-codes while the kernel runs. The old build kept them in place with
+# aiecc's --alloc-scheme=basic-sequential, which upstream mlir-aie removed with
+# no replacement, so pin them explicitly instead.
+#
+# This unit builds exactly one shipped artifact, xclbins-Flint_dense_decoding
+# (flint1.1:40b-a2.5b's dense_layer.xclbin), from MODEL_TYPE=FLINT_40B_A2_5B_DENSE. Two sources give the same
+# four numbers:
+#   FLM_Xclbin/rtp_addresses.lock.txt  [xclbins-Flint_dense_decoding]
+#   FLM_DLL/detail/flint_npu/flint_npu_sequence.hpp:92-95 l_attn_qk_address, l_attn_kv_address, dense_proj_is_attn_address, dense_rms_is_attn_address
+#
+# Other MODEL_TYPEs are not loaded by any engine, so the allocator may place
+# their RTPs anywhere.
+_RTP_ADDRESSES: Dict[str, Dict[str, int]] = {
+    "FLINT_40B_A2_5B_DENSE": {"qk": 5120, "kv": 34816, "proj": 33280, "rms": 53248},
+}
+
+
 class ModelConfig(metaclass=ABCMeta):
     """
     Model configuration for the model.
@@ -219,6 +237,11 @@ class ModelConfig(metaclass=ABCMeta):
                 f"size and must agree; fix whichever is stale."
             )
     
+    def rtp_address(self, which: str) -> Optional[int]:
+        """Address FLM_DLL writes this RTP at, or None to let aiecc place it."""
+        model_type = getattr(type(self), "model_type", None)
+        return _RTP_ADDRESSES.get(model_type, {}).get(which)
+
     def __str__(self):
         return f"ModelConfig(name={self.name}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, intermediate_size={self.intermediate_size}, hidden_size={self.hidden_size}, vocab_size={self.vocab_size}, head_dim={self.head_dim}, q4nx_row_block_size={self.q4nx_row_block_size}, q4nx_col_block_size={self.q4nx_col_block_size}, q4nx_group_size={self.q4nx_group_size}, quant_type={self.quant_type.name}, W_BLOCK_SIZE={self.W_BLOCK_SIZE})"
 

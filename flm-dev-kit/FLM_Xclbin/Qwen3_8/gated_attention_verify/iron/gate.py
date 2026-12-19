@@ -12,10 +12,10 @@ from constants import *
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
-from aie.extras.dialects.ext.arith import constant
+from aie.extras.dialects.arith import constant
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
 from typing import List
 from utils import dma_port, mlir_context, tile_with_location, connect_dma, lock_acquire, lock_release
@@ -144,12 +144,12 @@ class gate_tile(AIE_CT_IP):
         # ctx.func, not aie.external_func: the declaration is module-scope, so
         # the second tile would be a redefinition error at parse time.
         self.gate = ctx.func("gate", [self.row_ty, self.gate_ty, self.gate_ty,
-                                      np.int32, np.int32])
+                                      np.int32, np.int32], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 # `half` is where this core writes into the shared row;
@@ -162,7 +162,7 @@ class gate_tile(AIE_CT_IP):
         @aie.mem(self.ct)
         def mem_body(block):
             # ---- S2MM ch0: z, this tile's half, from the staging memtile -----
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
             with block[1]:
                 lock_acquire(self.gate_prod_lock, 1)
                 aie.dma_bd(self.gate_buffer)
@@ -171,7 +171,7 @@ class gate_tile(AIE_CT_IP):
 
             # ---- S2MM ch1: the attention half, from this column's memtile ----
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1,
                               dest = block[3], chain = block[4])
 
             with block[3]:
@@ -197,7 +197,7 @@ class gate_tile(AIE_CT_IP):
             # a packet destination for the rms tile's rows, and a switchbox will
             # not drive one DMA channel from both a circuit and a packet flow.
             with block[4]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0,
                               dest = block[5], chain = block[6])
 
             with block[5]:

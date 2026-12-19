@@ -15,12 +15,16 @@ IRON_BOTH_INSTS_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_DI
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -31,14 +35,14 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/lm_head8.xclbin
 
 ${BITSTREAM_O_DIR}/from_iron/%.txt: ${MLIR_O_DIR}/%.mlir
 	mkdir -p ${@D}
-	cd ${@D} && aiecc.py -n ${AIECC_FLAGS} --aie-generate-npu-insts \
+	cd ${@D} && aiecc -n ${AIECC_FLAGS} --get-npu-insts \
 		--npu-insts-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/insts
 	cp ${@} build/$(MODEL_TYPE)/insts/

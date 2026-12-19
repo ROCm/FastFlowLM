@@ -27,6 +27,14 @@ def read_flows(logical_mlir):
 
 def read_switchboxes(physical_mlir):
     text = open(physical_mlir).read()
+    # Upstream mlir-aie writes a SECOND device region into input_physical.mlir,
+    # "aie.device(npu2) @ctrl_pkt_overlay", holding only the control-packet
+    # routes. It reuses the shim switchbox names, so reading it would overwrite
+    # the real design's rules and every trace through a shim tile would stop.
+    # Keep the first (unnamed) device region only.
+    overlay = re.search(r"\n\s*aie\.device\([^)]*\)\s*@", text)
+    if overlay:
+        text = text[:overlay.start()]
     boxes = {}
     pattern = r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}"
     for col, row, body in re.findall(pattern, text, re.S):

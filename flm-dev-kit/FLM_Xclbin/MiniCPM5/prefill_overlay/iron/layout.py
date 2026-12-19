@@ -34,6 +34,7 @@ MT_ARENA_BYTES = 402688
 
 # ---- per-core RTP block (int32 indices), right after the arena ------------------
 RTP_WORDS = 32
+RTP_ADDR = STACK + CT_ARENA_BYTES   # the engine writes every core's RTP block here
 RTP = dict(op=0, calls=1, switched=2,      # dispatcher
            dq_k_div_k=4, dq_m=5, dq_act=6, # dequant_mm (the kernel reads m at k_div_k + 1)
            at_l_begin=8, at_l_chunks=9, at_window=10)   # attention

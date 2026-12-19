@@ -2,7 +2,7 @@
 # Portions of this file consist of AI-generated content.
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release
 
 CH = 64                    # channels per core
@@ -37,14 +37,14 @@ def subsample_cu(tile: tile_with_location, mctx: mlir_context):
     o_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
     aie.lock(ct, lock_id = 6, init = 0)   # rtp sync: the host sets it to 1 once the call's RTPs are written
 
-    @aie.core(ct, link_with = "subsample.o", stack_size = 1024*8)
+    @aie.core(ct, stack_size = 1024*8)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             subsample(o_buffers[0], o_buffers[1], x_buffers[0], x_buffers[1], b_buffer, ring_buffer, params_buffer, mel_buffer, rtp, ct_row - 2)
 
     @aie.mem(ct)
     def mem_body(block):
-        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         for k in range(2):
             with block[1 + k]:
                 lock_acquire(x_prod_lock, 1)
@@ -53,7 +53,7 @@ def subsample_cu(tile: tile_with_location, mctx: mlir_context):
                 aie.next_bd(block[2 - k])
 
         with block[3]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[5])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[5])
         with block[4]:
             lock_acquire(b_prod_lock, 1)
             aie.dma_bd(b_buffer)
@@ -61,7 +61,7 @@ def subsample_cu(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
 
         with block[5]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[6], chain=block[8])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[6], chain=block[8])
         for k in range(2):
             with block[6 + k]:
                 lock_acquire(o_cons_lock, 1)
@@ -98,7 +98,7 @@ def subsample_memtile(tile: tile_with_location, mctx: mlir_context):
         def start(direction, ch, n_bds):
             # this channel's BDs are block[b + 1 .. b + n_bds]; the next dma_start sits in block[b + n_bds + 1]
             nonlocal b
-            aie.dma_start(channel_dir = direction, channel_index = ch, dest = block[b + 1], chain = block[b + n_bds + 1])
+            aie.dma_start(channel_dir = direction, channel = ch, dest = block[b + 1], chain = block[b + n_bds + 1])
             first = b + 1
             b += n_bds + 1
             return first
@@ -119,7 +119,7 @@ def subsample_memtile(tile: tile_with_location, mctx: mlir_context):
             for k in range(2):
                 with block[f + k]:
                     lock_acquire(x_cons[i], 1)
-                    aie.dma_bd(x_buffers[k], offset = i * CH, len = X_PX * CH, dimensions = [(X_PX, 4 * CH), (CH, 1)])
+                    aie.dma_bd(x_buffers[k], offset = i * CH, transfer_len = X_PX * CH, sizes = [dim[0] for dim in [(X_PX, 4 * CH), (CH, 1)]], strides = [dim[1] for dim in [(X_PX, 4 * CH), (CH, 1)]])
                     lock_release(x_cons[i + 1] if i < 3 else x_prod_lock, 1)
                     aie.next_bd(block[f + 1 - k])
 
@@ -145,7 +145,7 @@ def subsample_memtile(tile: tile_with_location, mctx: mlir_context):
             for k in range(2):
                 with block[f + k]:
                     lock_acquire(o_prod[i], 1)
-                    aie.dma_bd(o_buffers[k], offset = i * CH, len = O_PX * CH, dimensions = [(O_PX, 4 * CH), (CH, 1)])
+                    aie.dma_bd(o_buffers[k], offset = i * CH, transfer_len = O_PX * CH, sizes = [dim[0] for dim in [(O_PX, 4 * CH), (CH, 1)]], strides = [dim[1] for dim in [(O_PX, 4 * CH), (CH, 1)]])
                     lock_release(o_prod[i + 1] if i < 3 else o_cons_lock, 1)
                     aie.next_bd(block[f + 1 - k])
 
@@ -154,7 +154,7 @@ def subsample_memtile(tile: tile_with_location, mctx: mlir_context):
         for k in range(2):
             with block[f + k]:
                 lock_acquire(o_cons_lock, 1)
-                aie.dma_bd(o_buffers[k], offset = 0, len = O_PX * 4 * CH)
+                aie.dma_bd(o_buffers[k], offset = 0, transfer_len = O_PX * 4 * CH)
                 lock_release(o_prod[0], 1)
                 aie.next_bd(block[f + 1 - k])
 

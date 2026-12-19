@@ -2,7 +2,8 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""L1/L2 occupancy of a built design from build/<root>/bitstream/from_iron/<design>.mlir.prj/input_with_addresses.mlir.
+"""L1/L2 occupancy of a built design from build/<root>/bitstream/from_iron/input_with_addresses.mlir.
+Upstream mlir-aie writes that file beside the xclbin, not inside <design>.mlir.prj/, and only when aiecc is given --get-input-with-addresses (makefiles/bitstream.mk passes it).
 usage: occupancy.py <input_with_addresses.mlir>   prints one row per tile: stack, static buffers, highest buffer end (L1 64 KiB, memtile 512 KiB)"""
 import re, sys, collections
 txt = open(sys.argv[1]).read()

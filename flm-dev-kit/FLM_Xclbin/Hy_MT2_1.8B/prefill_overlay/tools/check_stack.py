@@ -8,6 +8,7 @@ the same time, so their frames are never on the stack together. See README.md.
 
     python3 check_stack.py <llvm-objdump> <stack bytes> core_*.elf
 """
+import os
 import re
 import subprocess
 import sys
@@ -52,8 +53,14 @@ def deepest(fn, starts, frames, calls, seen=()):
 
 def main():
     objdump, stack = sys.argv[1], int(sys.argv[2])
+    # A glob that matched nothing used to leave this loop with nothing to do and
+    # still print "stack OK". A check that checks nothing must fail instead.
+    elfs = [e for e in sys.argv[3:] if not os.path.basename(e).startswith("probeElfs")]
+    if not elfs:
+        print("error: check_stack.py: no core ELF given (did the glob match nothing?)")
+        sys.exit(1)
     worst = 0
-    for elf in sys.argv[3:]:
+    for elf in elfs:
         starts, frames, calls, indirect = parse(objdump, elf)
         need = sum(frames.values()) if indirect else max(deepest(f, starts, frames, calls) for f in frames)
         worst = max(worst, need)

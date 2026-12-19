@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -75,8 +75,8 @@ def flow_arch():
             mctx.parameter("k_dequant", k_dequant)
             mctx.parameter("w_block_size", w_block_size)
 
-            mctx.func("mv_dequant", [mctx.y_dequant_ty, mctx.y_dequant_ty, mctx.w_dequant_ty, mctx.w_dequant_ty, mctx.x_dequant_ty, mctx.x_dequant_ty, mctx.y_acc_dequant_ty, mctx.M_div_m_dequant_ty, mctx.K_div_k_dequant_ty])
-            mctx.func("mv", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty, mctx.x_ty, mctx.x_ty, mctx.y_acc_ty, mctx.M_div_m_ty, mctx.K_div_k_ty])
+            mctx.func("mv_dequant", [mctx.y_dequant_ty, mctx.y_dequant_ty, mctx.w_dequant_ty, mctx.w_dequant_ty, mctx.x_dequant_ty, mctx.x_dequant_ty, mctx.y_acc_dequant_ty, mctx.M_div_m_dequant_ty, mctx.K_div_k_dequant_ty], link_with = "mv_dequant.o")
+            mctx.func("mv", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty, mctx.x_ty, mctx.x_ty, mctx.y_acc_ty, mctx.M_div_m_ty, mctx.K_div_k_ty], link_with = "mv.o")
             
             for j in range(total_cols):
                 memref.global_(f"w_in_{j}", T.memref(m * k, T.bf16()), sym_visibility = "public")

@@ -13,6 +13,7 @@ enclosing function).
     python3 check_stack.py <llvm-objdump> LAYOUT_JSON core_*.elf
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -61,7 +62,12 @@ def main():
     layout = json.load(open(sys.argv[2]))
     limits = dict(mm=layout["mm_stack"], attn=layout["attn_stack"])
     worst = dict(mm=0, attn=0)
-    for elf in sys.argv[3:]:
+    # A glob that matched nothing must fail, not print "stack OK".
+    elfs = [e for e in sys.argv[3:] if os.path.isfile(e) and not os.path.basename(e).startswith("probeElfs")]
+    if not elfs:
+        print("error: check_stack.py: no core ELF given (did the glob match nothing?)")
+        sys.exit(1)
+    for elf in elfs:
         starts, frames, calls = parse(objdump, elf)
         found = set(frames)
         assert found & MM_KERNELS and found & ATTN_KERNELS, f"{elf}: both kernels must be linked"

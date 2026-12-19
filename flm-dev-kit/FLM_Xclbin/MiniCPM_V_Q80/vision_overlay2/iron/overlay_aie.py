@@ -15,7 +15,7 @@ import numpy as np
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 COLS = 8
 ROWS = 4
@@ -26,17 +26,20 @@ def flow_arch(variant, layout):
         @aie.device(aie.AIEDevice.npu2)
         def device_body():
             arena_ty = np.ndarray[(layout["arena_bytes"],), np.dtype[np.int8]]
-            fused = aie.external_func("fused", [arena_ty, T.i32()])
+            # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+            fused = aie.external_func("fused", [arena_ty, T.i32()], link_with="fused.o")
             for col in range(COLS):
                 aie.tile(col, 0)
                 aie.tile(col, 1)
 
             def make_core(col, row):
                 tile = aie.tile(col, row)
-                arena = aie.buffer(tile, arena_ty, name=f"arena_{row}_{col}")
+                # Pinned: the old allocator put it right after the stack; upstream also
+                # places its own core_data block, so the address must be asked for.
+                arena = aie.buffer(tile, arena_ty, name=f"arena_{row}_{col}", address=layout["arena_base"])
                 aie.lock(tile, lock_id=layout["op_lock"], init=0)
 
-                @aie.core(tile, link_with="fused.o", stack_size=layout["stack"])
+                @aie.core(tile, stack_size=layout["stack"])
                 def core_body():
                     for _ in range_(0xFFFFFFFF):
                         fused(arena, col & 1)

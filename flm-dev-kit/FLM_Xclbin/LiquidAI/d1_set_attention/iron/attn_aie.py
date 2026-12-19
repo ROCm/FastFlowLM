@@ -9,10 +9,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -61,7 +61,7 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()], link_with = "attn.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_mt * 2 * d, T.bf16()), sym_visibility = "public")
@@ -72,11 +72,20 @@ def flow_arch():
             L_begin_buffers = []
             L_end_buffers = []
             window_size_buffers = []
+            # FLM_DLL writes these three RTPs at fixed addresses while the kernel
+            # runs: detail/lfm3_npu/d1_attn_seq.hpp:30
+            #   L_BEGIN_ADDR = 0xE980, L_END_ADDR = 0x1980, WINDOW_ADDR = 0xE9A0
+            # and host/seq_gen.hpp:105 carries the same three numbers.
+            # L_end sits just above the stack, so raising stack_size to 3328
+            # pushed it from 6528 to 6784 with no error. Pin all three.
+            l_begin_address = 0xE980      # 59776
+            l_end_address = 0x1980        #  6528
+            window_size_address = 0xE9A0  # 59808
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    L_end_buffers.append(mctx.buffer(f"L_end_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_begin_address))
+                    L_end_buffers.append(mctx.buffer(f"L_end_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_end_address))
+                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = window_size_address))
 
             for j in range(total_cols):
                 for i in range(total_rows):

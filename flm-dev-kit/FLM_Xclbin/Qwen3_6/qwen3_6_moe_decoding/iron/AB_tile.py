@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from constants import kv_out_pkt_id
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
@@ -99,12 +99,12 @@ class AB_tile(AIE_CT_IP):
         self.ab_proj = ctx.func("ab_proj", [self.y_ty, self.w_block_ty, self.w_block_ty, self.x_ty, self.alpha_beta_w_ty, 
                                             self.hidden_state_in_ty,
                                             self.router_weight_ty, self.router_weight_ty,
-                                            self.top_k_expert_score_ty, self.router_weight_ping_pong_ty]) # sometimes rope_phi4.o
+                                            self.top_k_expert_score_ty, self.router_weight_ping_pong_ty], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.ab_proj(self.y_buffer, self.w_buffer_0, self.w_buffer_1, self.x_buffer, self.alpha_beta_w_buffer, 

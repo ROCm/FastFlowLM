@@ -148,14 +148,14 @@ def flow_arch(model_type: str, attn_tap: bool = False, debug_tap: str = ""):
                     packetflow(
                         val,
                         router.ct, WireBundle.DMA, CT_to_shimtile_control_bd_port,
-                        IT[idx].st, WireBundle.TileControl, 0
+                        [{"dest": IT[idx].st, "port": WireBundle.TileControl, "channel": 0}]
                     )
             for idx, val in enumerate(IT_CONTRO_response_list):
                 if val != -1:
                     packetflow(
                         val,
                         IT[idx].st, WireBundle.TileControl, 0,
-                        router.ct, WireBundle.DMA, CT_from_shimtile_control_bd_port
+                        [{"dest": router.ct, "port": WireBundle.DMA, "channel": CT_from_shimtile_control_bd_port}]
                     )
             proj_engine.route()
 

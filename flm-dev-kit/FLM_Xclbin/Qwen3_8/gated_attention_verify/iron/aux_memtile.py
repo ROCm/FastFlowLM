@@ -12,10 +12,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -96,11 +96,11 @@ class aux_memtile(AIE_MT_IP):
         def memtile_dma_body(block):
             # ---- S2MM ch1: z, row-block permuted, de-permuted on the way in --
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[1], chain = block[2])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[1], chain = block[2])
 
             with block[1]:
                 lock_acquire(self.z_free_lock, self.L)
-                aie.dma_bd(self.z_buffer, offset = 0, len = self.stage_size, dimensions = z_dims)
+                aie.dma_bd(self.z_buffer, offset = 0, transfer_len = self.stage_size, sizes = [dim[0] for dim in z_dims], strides = [dim[1] for dim in z_dims])
                 lock_release(self.z_ready_lock, self.L)
                 aie.next_bd(block[1])
 
@@ -108,12 +108,12 @@ class aux_memtile(AIE_MT_IP):
             # One self-chained BD cannot walk the offset, so this is L chained
             # BDs that differ only in where they start.
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[30], chain = block[40])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[30], chain = block[40])
 
             for t in range(self.L):
                 with block[30 + t]:
                     lock_acquire(self.z_ready_lock, 1)
-                    aie.dma_bd(self.z_buffer, offset = t * self.DQ, len = self.DQ)
+                    aie.dma_bd(self.z_buffer, offset = t * self.DQ, transfer_len = self.DQ)
                     lock_release(self.z_free_lock, 1)
                     aie.next_bd(block[30 + (t + 1) % self.L])
 

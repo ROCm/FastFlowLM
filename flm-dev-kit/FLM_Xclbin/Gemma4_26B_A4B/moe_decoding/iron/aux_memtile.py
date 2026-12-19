@@ -13,10 +13,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -56,7 +56,7 @@ class aux_memtile(AIE_MT_IP):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[1], chain=block[3])
 
             with block[1]:
                 lock_acquire(self.glu_slice_prod_lock, 1)
@@ -71,7 +71,7 @@ class aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[4], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest = block[4], chain = block[6])
 
             with block[4]:
                 lock_acquire(self.glu_slice_cons_lock, 1)

@@ -8,9 +8,8 @@ from aie.extras.context import mlir_mod_ctx
 
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -24,15 +23,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 import numpy.typing as npt
@@ -60,7 +59,12 @@ def setup_CT(
     CT_core = tile(col_idx, row_idx)
             
     rtp_config_buffer_str = f"rtp_config_{row_idx}_{col_idx}"
-    rtp_config_buffer = buffer(CT_core, datatype=rtp_config_ty, name=rtp_config_buffer_str, use_write_rtp=True)  
+    # The host writes this RTP at a fixed address
+    # (FLM_DLL/include/npu_sequences/GateDeltaNetPrefillRuntimeSequence.hpp,
+    # CT_rtp_address = 48128). The old build left it there by luck of
+    # allocation order; upstream mlir-aie moved it, so pin it.
+    CT_RTP_ADDRESS = 48128
+    rtp_config_buffer = buffer(CT_core, datatype=rtp_config_ty, name=rtp_config_buffer_str, use_write_rtp=True, address=CT_RTP_ADDRESS)  
     rtp_sync_lock = lock(CT_core, lock_id=12, init=0)
     
     
@@ -119,7 +123,9 @@ def setup_CT(
     
     
     
-    @core(CT_core, link_o_name, stack_size=stack_size)
+    # Upstream mlir-aie moved link_with off the core: the object file is now named
+    # on each external_func declaration (see GateDeltaNet_prefill_aie.py).
+    @core(CT_core, stack_size=stack_size)
     def core_body():
         zero_int_func(ping_pong_buf[0], constant(ping_pong_rtp_len))
         for _ in range_(0xFFFFFFFF):
@@ -164,32 +170,32 @@ def setup_CT(
             s1 = dma_start(DMAChannelDir.S2MM, 1, dest=block[4], chain=block[10])
         with block[4]:
             use_lock(CT_K_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_K_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_K_buffer[0], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_K_con_lock, LockAction.Release, value=1)
             next_bd(block[5])
         with block[5]:
             use_lock(CT_V_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_V_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_V_buffer[0], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_V_con_lock, LockAction.Release, value=1)
             next_bd(block[6])
         with block[6]:
             use_lock(CT_Q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_Q_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_Q_buffer[0], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_Q_con_lock, LockAction.Release, value=1)
             next_bd(block[7])
         with block[7]:
             use_lock(CT_K_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_K_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_K_buffer[1], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_K_con_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[8]:
             use_lock(CT_V_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_V_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_V_buffer[1], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_V_con_lock, LockAction.Release, value=1)
             next_bd(block[9])
         with block[9]:
             use_lock(CT_Q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_Q_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_Q_buffer[1], offset=0, transfer_len=CT_L_size*actual_valid_qkv_data_size_per_L,sizes=[dim[0] for dim in MT_to_CT_QKV_reorder], strides=[dim[1] for dim in MT_to_CT_QKV_reorder])
             use_lock(CT_Q_con_lock, LockAction.Release, value=1)
             next_bd(block[4])
         with block[10]:

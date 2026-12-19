@@ -7,12 +7,10 @@ import sys
 from ml_dtypes import bfloat16
 
 from aie.extras.context import mlir_mod_ctx
-from pyparsing import col
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -26,15 +24,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 from attention_SHM import get_shimtile_port_str, setup_SHM_configuration
 from attention_CT import setup_CT_configure
@@ -139,9 +137,10 @@ def matmul(
             link_o_name = f"attention_{LQ_per_CT}_{LK_per_CT}_{lq_internal}_{lk_lv_internal}_mm_{r}_{s}_{t}_DH_{DH}_LOW_PRECISION.o"
             
         
+        # Upstream mlir-aie names the kernel object on external_func, not on the core.
         zero_int_array_func = external_func("zero_int32_array", inputs=[
             ping_pong_ty, np.int32
-        ])
+        ], link_with = link_o_name)
         attention_bf16_func = external_func("attention_bf16",inputs=[
             CT_lq_ty, 
             CT_lk_lv_ty,CT_lk_lv_ty,
@@ -149,7 +148,7 @@ def matmul(
             CT_O_ty,
             rtp_config_ty,
             ping_pong_ty
-        ])
+        ], link_with = link_o_name)
         
 
 
@@ -244,15 +243,19 @@ def matmul(
 
             cur_shim_Q_str, cur_shim_KV_str, cur_shim_O_str, cur_shim_S_str = get_shimtile_port_str(i)
             # shimtile, configure it for now
-            memref.global_(cur_shim_Q_str, T.memref(SHIM_L_SEQ*DH, T.bf16()), sym_visibility="public")
-            memref.global_(cur_shim_KV_str, T.memref(SHIM_S_SEQ_PADDED*DH*2, T.bf16()), sym_visibility="public")
-            memref.global_(cur_shim_O_str, T.memref(SHIM_S_SEQ_PADDED*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
-            memref.global_(cur_shim_S_str, T.memref(SHIM_S_SEQ_PADDED*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
+            # Upstream mlir-aie rejects two symbols with one name, and
+            # aie.shim_dma_allocation is a symbol too. These globals only declare a
+            # shape and nothing refers to them, so they take the suffix.
+            memref.global_(cur_shim_Q_str + "_decl", T.memref(SHIM_L_SEQ*DH, T.bf16()), sym_visibility="public")
+            memref.global_(cur_shim_KV_str + "_decl", T.memref(SHIM_S_SEQ_PADDED*DH*2, T.bf16()), sym_visibility="public")
+            memref.global_(cur_shim_O_str + "_decl", T.memref(SHIM_S_SEQ_PADDED*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
+            memref.global_(cur_shim_S_str + "_decl", T.memref(SHIM_S_SEQ_PADDED*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
             
-            shim_dma_allocation(cur_shim_Q_str, DMAChannelDir.MM2S, 0,i)
-            shim_dma_allocation(cur_shim_KV_str, DMAChannelDir.MM2S, 1, i)
-            shim_dma_allocation(cur_shim_O_str, DMAChannelDir.S2MM, 0, i)
-            shim_dma_allocation(cur_shim_S_str, DMAChannelDir.S2MM, 1, i)
+            # shim_dma_allocation now takes the shim tile, not its column number.
+            shim_dma_allocation(cur_shim_Q_str, SHIM_lists[i], DMAChannelDir.MM2S, 0)
+            shim_dma_allocation(cur_shim_KV_str, SHIM_lists[i], DMAChannelDir.MM2S, 1)
+            shim_dma_allocation(cur_shim_O_str, SHIM_lists[i], DMAChannelDir.S2MM, 0)
+            shim_dma_allocation(cur_shim_S_str, SHIM_lists[i], DMAChannelDir.S2MM, 1)
             
   
             

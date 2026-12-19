@@ -17,8 +17,21 @@
 #   ONLY=a,b              rebuild only these apps; the others come from the last build's work dir
 #
 # Every app is built as its unit builds it (the unit's `make kernel`, its IRON design, aiecc with the unit's flags) plus
-# --aie-generate-txn. Outside the aie-build image, the script runs itself in it (AIE_IMAGE, default aie-build:flm) with
+# --get-txn. Outside the aie-build image, the script runs itself in it (AIE_IMAGE, default aie-build:flm) with
 # flm-dev-kit mounted, since the package tools live in ../../../aie2p-launchlib.
+#
+# Ported to upstream Xilinx/mlir-aie. Six toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/. make_package.py reads it from there.
+#   5. --alloc-scheme=basic-sequential is gone with no replacement (apps.txt no longer passes
+#      it). Every RTP the engine writes is pinned in its unit's IRON design instead.
+#   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 U=$(cd "$HERE/.." && pwd)                  # cohere_asr
@@ -27,7 +40,7 @@ LL=$KIT/aie2p-launchlib/launchlib
 mkdir -p "${1:-$HERE/build/xclbins}"
 OUT=$(cd "${1:-$HERE/build/xclbins}" && pwd)
 
-if ! command -v aiecc.py > /dev/null; then
+if ! command -v aiecc > /dev/null; then
     [[ "$OUT" == "$KIT"/* ]] || { echo "build.sh: the out dir must be under $KIT" >&2; exit 2; }
     exec docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$KIT:/kit" -w "/kit/${HERE#"$KIT"/}" \
         -e APPS="${APPS:+/kit/${APPS#"$KIT"/}}" -e ONLY="${ONLY:-}" "${AIE_IMAGE:-aie-build:flm}" bash build.sh "/kit/${OUT#"$KIT"/}"
@@ -36,7 +49,7 @@ TABLE=${APPS:-$HERE/apps.txt}
 [[ -f "$TABLE" ]] || { echo "build.sh: no app table $TABLE" >&2; exit 2; }
 
 WORK=$HERE/build/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 
 # build_one APP UNIT IRON_SCRIPT [EXTRA_AIECC_FLAGS] [OBJ_UNITS]
 build_one() {
@@ -49,10 +62,8 @@ build_one() {
         cp "$U/$o"/build/kernel/*.o "$out/"
     done
     python3 "$unit/iron/$script" > "$out/design.mlir"
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 # the table's apps, in order; with ONLY, the others as the last build left them
@@ -74,7 +85,7 @@ while read -r app unit script rest; do
     if [[ -z "${ONLY:-}" || ",$ONLY," == *",$app,"* ]]; then
         rm -rf "${WORK:?}/$app"
         build_one "$app" "$unit" "$script" "$extra" "$objs"
-        # gemm_bf16 pins its buffers (iron/gemm_tile.py): basic-sequential allocation keeps them, as its bitstream.mk; the
+        # gemm_bf16 pins its buffers (iron/gemm_tile.py), and upstream aiecc honours the pins, as its bitstream.mk; the
         # host programs its memtile weight path, which the design must leave free on its columns
         if [[ -n "$bds" ]]; then
             if python3 "$U/gemm_bf16/check_memtile_bds.py" "$WORK/$app" | grep -E "memtile col [${bds}][ :]"; then exit 1; fi
@@ -82,7 +93,7 @@ while read -r app unit script rest; do
             python3 "$U/gemm_bf16/check_memtile_bds.py" "$WORK/$app"
         fi
     else
-        [[ -d "$WORK/$app/design.mlir.prj" ]] || { echo "build.sh: ONLY=$ONLY, but $app has no earlier build" >&2; exit 2; }
+        [[ -f "$WORK/$app/$app.xclbin" ]] || { echo "build.sh: ONLY=$ONLY, but $app has no earlier build" >&2; exit 2; }
     fi
 done < "$TABLE"
 APPS_CSV=$(IFS=,; echo "${NAMES[*]}")

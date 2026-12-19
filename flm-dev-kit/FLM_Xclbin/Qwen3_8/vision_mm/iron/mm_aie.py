@@ -32,16 +32,28 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
 from utils import dma_port, connect_port
 from mm_tile import mm_cttile, mm_memtile
 from mm_config import mm_config
+
+
+# The engines hard-code one RTP address per design: word 0 M/tile_M, word 1
+# K/k, word 2 rtp_act. See FLM_DLL/detail/qwen3_8mtp_npu/image/npu/
+# vision_mm_sequence.hpp:116-119 (struct vision_mm_rtp_addresses) and
+# .cpp:76-78; the other serving engines carry the same two constants.
+# The old build kept these in place with --alloc-scheme=basic-sequential,
+# which upstream mlir-aie removed, so pin them explicitly.
+RTP_ADDRESSES = {
+    "VISION_MM_A": 24576,
+    "VISION_MM_B": 7936,
+}
 
 
 def flow_arch(design: str):
@@ -90,13 +102,13 @@ def flow_arch(design: str):
             mctx.parameter('total_rows', total_rows)
             mctx.parameter('total_cols', total_cols)
 
-            mctx.func("mm", [mctx.x_ty, mctx.x_ty, mctx.w_ty, mctx.w_ty, mctx.y_ty, mctx.y_ty, mctx.y_acc_ty, mctx.b_ty, mctx.K_div_k_ty])
+            mctx.func("mm", [mctx.x_ty, mctx.x_ty, mctx.w_ty, mctx.w_ty, mctx.y_ty, mctx.y_ty, mctx.y_acc_ty, mctx.b_ty, mctx.K_div_k_ty], link_with = "mm.o")
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             rtp_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    rtp_buffers.append(mctx.buffer(f"rtp_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    rtp_buffers.append(mctx.buffer(f"rtp_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = RTP_ADDRESSES[design]))
 
             for j in range(total_cols):
                 for i in range(total_rows):

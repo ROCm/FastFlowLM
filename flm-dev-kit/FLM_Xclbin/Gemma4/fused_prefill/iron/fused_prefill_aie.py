@@ -8,7 +8,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
 
 from utils import connect_dma, generate_tile_map, mlir_context
@@ -132,8 +132,8 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_e.o")
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_o.o")
 
             # ---- attention types -------------------------------------------
             # One shared module, two attention variants, and mlir_context rejects
@@ -158,9 +158,13 @@ def flow_arch():
                 in_mem_ty = mctx.data_ty(f'{p}_in_mem_ty', (lk_mt * 2, d), q_dtype)
                 o_mem_ty = mctx.data_ty(f'{p}_o_mem_ty', (lq * total_rows, d), o_dtype)
 
+                # Upstream mlir-aie names the object file on the
+                # external_func, not on the core. Each attention group has its
+                # own kernel object, so each declaration carries its own.
                 fn = mctx.func(g['func'], [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty,
                                            m_ty, ay_ty, L_ty, L_ty, L_ty,
-                                           T.i32(), T.i32()])
+                                           T.i32(), T.i32()],
+                               link_with = g['obj'])
 
                 cfgs[p] = attn_cfg(
                     name=p, kernel_obj=g['obj'], func=fn,
@@ -177,20 +181,40 @@ def flow_arch():
             mm_core = [[CT[i][MM_COLS[j]] for j in range(mm_cols)] for i in range(total_rows)]
 
             ##################### dequant_mm #####################
+            # The engine writes these RTPs at fixed addresses while the kernel
+            # runs, so they must land exactly there. Even and odd core rows use
+            # different addresses, as they did in dequant_mm_512x512x512.
+            # Source: rtp_addresses.lock.txt stanza
+            # [xclbins-Gemma4_fused_prefill/rtp_addresses.txt], and
+            # FLM_DLL/detail/gemma4e_dflash_flash/gemma4e_dflash_flash_sequence.cpp
+            # :1331-1333 (fused_CT_rtp_address_*, fused_act_rtp_address_*,
+            # fused_qtype_rtp_address_*). The old build kept them in place with
+            # --alloc-scheme=basic-sequential, which upstream mlir-aie removed.
+            k_div_k_even_row_address = 53248
+            k_div_k_odd_row_address = 8192
+            rtp_act_even_row_address = 21632
+            rtp_act_odd_row_address = 41088
+            q_type_even_row_address = 38016
+            q_type_odd_row_address = 53376
+
             K_div_k_buffers = []
             rtp_activate_buffers = []
             q_type_buffers = []
 
             for i in range(total_rows):
                 for j in range(mm_cols):
-                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True))
-                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True))
+                    odd_row = mm_core[i][j].row % 2
+                    k_div_k_address = k_div_k_odd_row_address if odd_row else k_div_k_even_row_address
+                    rtp_act_address = rtp_act_odd_row_address if odd_row else rtp_act_even_row_address
+                    q_type_address = q_type_odd_row_address if odd_row else q_type_even_row_address
+                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True, address=k_div_k_address))
+                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True, address=rtp_act_address))
                     # 0 = q4_1, otherwise the weights arrive already bf16 and the
                     # core copies them into w_buffer instead of unpacking nibbles.
                     # Lets the per-layer-input projections, which are not quantised,
                     # run on this overlay rather than forcing a context switch to
                     # the image encoder's mm overlay twice per layer.
-                    q_type_buffers.append(mctx.buffer(f"q_type_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True))
+                    q_type_buffers.append(mctx.buffer(f"q_type_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp=True, address=q_type_address))
 
             for j in range(mm_cols):
                 for i in range(total_rows // 2):
@@ -229,12 +253,25 @@ def flow_arch():
                 connect_dma(MT[MM_COLS[j]], IT[MM_COLS[j]], 1, 0)
 
             ##################### attention #####################
+            # Same three addresses on all four rows of a group, different
+            # between the two groups. Source: the lock-file stanza above and
+            # gemma4e_dflash_flash_sequence.cpp:1475-1477 (c.l_begin_addr,
+            # c.l_end_addr, c.window_addr).
+            # L_end in particular sits just above the core stack, so raising
+            # stack_size for main's Peano (attn_tile.py) pushed it up 64 bytes
+            # with no error at all. Pinning is what keeps it where the host
+            # writes.
+            attention_rtp_addresses = {
+                'full': dict(l_begin=57472, l_end=11392, window_size=42112),
+                'swa': dict(l_begin=57856, l_end=11392, window_size=45184),
+            }
             for (p, col), q_col in zip((('full', ATTN_FULL_COL), ('swa', ATTN_SWA_COL)), Q_COLS):
                 cores = [CT[i][col] for i in range(total_rows)]
+                addresses = attention_rtp_addresses[p]
                 for c in cores:
-                    mctx.buffer(f"L_begin_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True)
-                    mctx.buffer(f"L_end_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True)
-                    mctx.buffer(f"window_size_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True)
+                    mctx.buffer(f"L_begin_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True, address=addresses['l_begin'])
+                    mctx.buffer(f"L_end_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True, address=addresses['l_end'])
+                    mctx.buffer(f"window_size_attn_{p}_core_{c.row}_{c.col}", c, L_ty, use_write_rtp=True, address=addresses['window_size'])
                 attn_column(IT[col], MT[col], cores, cfgs[p], mctx,
                             q_shim=IT[q_col], q_memtile=MT[q_col])
 

@@ -21,12 +21,17 @@ IRON_BOTH_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_D
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo
+# all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by
+# default, and the RTP check below reads it.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -37,11 +42,11 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p $(XCLBIN_DIR)
 	cp ${@} $(XCLBIN_DIR)/$(DESIGN).xclbin
-	cat ${@D}/$(DESIGN).mlir.prj/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee $(XCLBIN_DIR)/$(RTP_FILE)
+	cat ${@D}/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee $(XCLBIN_DIR)/$(RTP_FILE)
 	@if [ -n "$(RTP_EXPECTED)" ]; then \
 	  if diff -u $(RTP_EXPECTED) $(XCLBIN_DIR)/$(RTP_FILE); then echo "RTP addresses match $(notdir $(RTP_EXPECTED))"; \
 	  else echo "ERROR: RTP addresses moved: the gemma4e_dflash engine compiles in $(RTP_EXPECTED); update both together"; rm -f $@ $(XCLBIN_DIR)/$(DESIGN).xclbin; exit 1; fi; \

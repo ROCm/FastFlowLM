@@ -69,7 +69,7 @@ def _core_dma(ct: tile_with_location, acc, x, w, locks):
 
     @aie.mem(ct.tile)
     def mem_body(block):
-        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=0, dest=block[1], chain=block[3])
+        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=0, dest=block[1], chain=block[3])
         for i in range(2):
             with block[1 + i]:
                 lock_acquire(x_prod, 1)
@@ -78,7 +78,7 @@ def _core_dma(ct: tile_with_location, acc, x, w, locks):
                 aie.next_bd(block[2 - i])
 
         with block[3]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=1, dest=block[4], chain=block[6])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=1, dest=block[4], chain=block[6])
         for i in range(2):
             with block[4 + i]:
                 lock_acquire(w_prod[i], 2)
@@ -89,7 +89,7 @@ def _core_dma(ct: tile_with_location, acc, x, w, locks):
         # y: one 16-row strip per descriptor, the kernel leaves it as eight 16 x 16 bf16 blocks at
         # 512 B steps from the strip start; sent as 16 rows of 128 columns
         with block[6]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[7], chain=block[11])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[7], chain=block[11])
         for s in range(4):
             with block[7 + s]:
                 lock_acquire(y_cons, 1)
@@ -136,10 +136,10 @@ def gemm_memtile(tile: tile_with_location, mctx: mlir_context, host_y_out: bool 
         # each channel's dma_start sits in the chain block of the previous one
         def start(chain_from, direction, ch, first):
             if chain_from is None:
-                aie.dma_start(channel_dir=direction, channel_index=ch, dest=block[first], chain=block[first + 4])
+                aie.dma_start(channel_dir=direction, channel=ch, dest=block[first], chain=block[first + 4])
             else:
                 with block[chain_from]:
-                    aie.dma_start(channel_dir=direction, channel_index=ch, dest=block[first], chain=block[first + 4])
+                    aie.dma_start(channel_dir=direction, channel=ch, dest=block[first], chain=block[first + 4])
             return first + 4
 
         # y in: core row r on S2MM 1 + r, one 4 KB strip per descriptor into its 16 KB row block

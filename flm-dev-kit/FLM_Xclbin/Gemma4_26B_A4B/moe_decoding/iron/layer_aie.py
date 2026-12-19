@@ -159,17 +159,20 @@ def flow_arch(model_type: str):
             # control packets: router -> shim tile control ports, and the read-back
             for idx, val in enumerate(IT_CONTROL_packet_list):
                 if val != -1:
+                    # Upstream mlir-aie's aie.packetflow takes one `dests` list
+                    # of dicts in place of the old dest / dest_port /
+                    # dest_channel positional arguments.
                     packetflow(
                         val,
                         router.ct, WireBundle.DMA, CT_to_shimtile_control_bd_port,
-                        IT[idx].st, WireBundle.TileControl, 0
+                        [{"dest": IT[idx].st, "port": WireBundle.TileControl, "channel": 0}]
                     )
             for idx, val in enumerate(IT_CONTROL_response_list):
                 if val != -1:
                     packetflow(
                         val,
                         IT[idx].st, WireBundle.TileControl, 0,
-                        router.ct, WireBundle.DMA, CT_from_shimtile_control_bd_port
+                        [{"dest": router.ct, "port": WireBundle.DMA, "channel": CT_from_shimtile_control_bd_port}]
                     )
 
             proj_engine.route()

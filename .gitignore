@@ -1,5 +1,9 @@
 build
 build_*/
+# tools/rtp/build_one.sh keeps one finished copy per MODEL_TYPE here,
+# out of reach of the `rm -rf build` that starts the next build.
+flm-dev-kit/FLM_Xclbin/*/artifacts/
+flm-dev-kit/FLM_Xclbin/*/*/artifacts/
 .worktrees/
 .vscode
 __pycache__

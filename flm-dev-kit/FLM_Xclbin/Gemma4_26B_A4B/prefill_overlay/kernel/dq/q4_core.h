@@ -67,6 +67,13 @@ static inline __attribute__((always_inline)) aie::vector<bf16, N> _q4_biased_bf1
 #define DQ_RT 1
 #endif
 static constexpr int Q4_META_BYTES = 8 * 4 * 64 * 2;
+// Kept out of line. Inlined, its spilled vectors land on dequant_mm's own frame
+// and the deepest call chain of the overlay (dequant_mm -> glu_out, the GELU
+// epilogue) needs 3392 B. Only 3072 B of the 4 KB stack are usable, because the
+// first XB x buffer takes the top 1 KB (XB_X_BELOW). Out of line the frame is
+// its own, that chain needs 2880 B, and this function's own code is unchanged.
+// One call per weight tile, which is hundreds of cycles of work.
+__attribute__((noinline))
 void _Q4_K_bfp16_relaid(
     bfp16ebs8* __restrict w_region,
     uint8* __restrict qw_buffer,

@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -55,8 +55,8 @@ def flow_arch():
             mctx.parameter('lc', lc)
             mctx.parameter('DH', DH)
             mctx.parameter('Q_HEADS_PER_ROUND', Q_HEADS_PER_ROUND)
-            mctx.func("attn_qk", [q_ty, q_ty, k_ty, k_ty, s_ty, s_ty, L_ty])
-            mctx.func("attn_kv", [s_ty, s_ty, v_ty, v_ty, y_ty, o_ty, L_ty])
+            mctx.func("attn_qk", [q_ty, q_ty, k_ty, k_ty, s_ty, s_ty, L_ty], link_with = "attn_qk.o")
+            mctx.func("attn_kv", [s_ty, s_ty, v_ty, v_ty, y_ty, o_ty, L_ty], link_with = "attn_kv.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_{j}", T.memref(16 * DH, T.bf16()), sym_visibility = "public")
@@ -66,11 +66,16 @@ def flow_arch():
             attn_qk = [CT[0][0], CT[2][0]]
             attn_kv = [CT[1][0], CT[3][0]]
 
+            # No shipped engine loads this artifact. The unit's own test,
+            # host/seq_gen.hpp:27-28, writes these two RTPs at fixed
+            # addresses, so pin them there (upstream mlir-aie moved them).
+            l_qk_address = 36864
+            l_kv_address = 14336
             L_qk_buffers = []
             L_kv_buffers = []
             for i in range(2):
-                L_qk_buffers.append(mctx.buffer(f"RTP_L_qk_{attn_qk[i].row}_{attn_qk[i].col}", attn_qk[i], L_ty, use_write_rtp = True))
-                L_kv_buffers.append(mctx.buffer(f"RTP_L_kv_{attn_kv[i].row}_{attn_kv[i].col}", attn_kv[i], L_ty, use_write_rtp = True))
+                L_qk_buffers.append(mctx.buffer(f"RTP_L_qk_{attn_qk[i].row}_{attn_qk[i].col}", attn_qk[i], L_ty, use_write_rtp = True, address = l_qk_address))
+                L_kv_buffers.append(mctx.buffer(f"RTP_L_kv_{attn_kv[i].row}_{attn_kv[i].col}", attn_kv[i], L_ty, use_write_rtp = True, address = l_kv_address))
                     
             for i in range(2):
                 attn_cu(attn_qk[i], attn_kv[i], mctx)

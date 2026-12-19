@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
@@ -84,14 +84,14 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
     y_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     y_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
 
-    @aie.core(ct, link_with = "qmm.o", stack_size = 1024 * 8)
+    @aie.core(ct, stack_size = 1024 * 8)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             qmm(y_buffer_0, y_buffer_1, w_buffer_0, w_buffer_1, x_buffer_0, x_buffer_1)
 
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -106,7 +106,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(w_prod_lock, 1)
@@ -121,7 +121,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
             
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
 
         with block[7]:
             lock_acquire(y_cons_lock, 1)
@@ -175,7 +175,7 @@ def _build_dma_chains(block, chains):
         def emit_start():
             aie.dma_start(
                 channel_dir = direction,
-                channel_index = channel,
+                channel = channel,
                 dest = block[bd_ids[ci][0]],
                 chain = nxt,
             )
@@ -202,7 +202,7 @@ def _build_dma_chains(block, chains):
                 if length is None:
                     aie.dma_bd(buf)
                 else:
-                    aie.dma_bd(buf, offset = offset, len = length)
+                    aie.dma_bd(buf, offset = offset, transfer_len = length)
                 lock_release(rel_lock, rel_n)
                 # The ring wraps onto n_prologue, not 0, so any prologue bds run
                 # once and are then stepped over forever.

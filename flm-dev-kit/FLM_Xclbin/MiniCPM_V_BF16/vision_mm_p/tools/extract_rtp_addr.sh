@@ -40,8 +40,11 @@ while read -r sym other_addr; do
         echo "error: ${sym} is at ${other_addr}, but rtp_2_0 is at ${ADDR}" >&2
         BAD=1
     fi
-done < <(grep -o 'address = [0-9]* : i32, sym_name = "rtp_[0-9_]*"' "${MLIR}" \
-         | sed 's/address = \([0-9]*\) : i32, sym_name = "\(rtp_[0-9_]*\)"/\2 \1/' | sort -u)
+# Upstream mlir-aie prints a mem_bank attribute between address and sym_name,
+# so the pattern has to allow any attributes in between. Without this the grep
+# matches nothing and the loop below checks nothing - silently.
+done < <(grep -oE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "rtp_[0-9_]*"' "${MLIR}" \
+         | sed -E 's/address = ([0-9]+) : i32.*sym_name = "(rtp_[0-9_]*)"/\2 \1/' | sort -u)
 [[ "${BAD}" == "0" ]] || exit 1
 
 mkdir -p "build/${DESIGN}"

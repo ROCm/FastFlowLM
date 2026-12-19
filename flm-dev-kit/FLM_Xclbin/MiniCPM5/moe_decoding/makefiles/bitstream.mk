@@ -15,12 +15,18 @@ IRON_BOTH_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_D
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default,
+# and input_physical.mlir (which check_routes.py reads) needs the generic form
+# --get=input_physical.mlir. Both land beside the xclbin, not in <design>.mlir.prj/.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 # ENABLE_CHESSCC is set by the top-level Makefile.
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -31,7 +37,7 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ifeq ($(CHECK_ROUTES),0)
 CHECK_ROUTES_CMD = echo "check_routes: SKIPPED (CHECK_ROUTES=0; experiments only)"
 else
-CHECK_ROUTES_CMD = python3 ${HOME_DIR}/check_routes.py $(notdir $<).prj/input_physical.mlir ../../mlir/$(notdir $<)
+CHECK_ROUTES_CMD = python3 ${HOME_DIR}/check_routes.py input_physical.mlir ../../mlir/$(notdir $<)
 endif
 # aiecc's router gives a different routing from run to run (its choices depend on
 # memory addresses, which Linux randomizes), so a failed check is retried with a
@@ -44,7 +50,7 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && for try in $$(seq 1 $(ROUTE_TRIES)); do \
-		aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+		aiecc ${AIECC_FLAGS} --get-xclbin --get=input_physical.mlir \
 			--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%) || exit 1; \
 		if $(CHECK_ROUTES_CMD); then break; fi; \
 		rm -f ${@F}; \
@@ -53,9 +59,12 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	done
 	mkdir -p $(BUILD_DIR)/xclbins
 	cp ${@} $(BUILD_DIR)/xclbins/layer.xclbin
-	cat ${@D}/*/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee $(BUILD_DIR)/xclbins/rtp_addresses.txt
+	cat ${@D}/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee $(BUILD_DIR)/xclbins/rtp_addresses.txt
 ifneq ($(ENABLE_CHESSCC),1)
-	@${HOME_DIR}/makefiles/check_peano_stack.sh ${@D}/*/*.elf
+	@# Upstream mlir-aie puts each core ELF one level deeper, in
+	@# <design>.mlir.prj/elfs_main_core_<col>_<row>/, beside a throw-away
+	@# probeElfs_* (all buffers at 0); the elfs_ prefix picks the real ones.
+	@${HOME_DIR}/makefiles/check_peano_stack.sh ${@D}/*/elfs_*_core_*/elfs_*_core_*.elf
 endif
 
 XCLBIN_TARGETS += ${IRON_BOTH_XCLBIN_TARGET} 

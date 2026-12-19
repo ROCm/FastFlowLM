@@ -7,12 +7,10 @@ import sys
 from ml_dtypes import bfloat16
 
 from aie.extras.context import mlir_mod_ctx
-from pyparsing import col
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -26,15 +24,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 from attention_CT import setup_CT_configure
@@ -117,9 +115,10 @@ def matmul(
             link_o_name = f"window_attention_{LQ}_{LK}_mm_{r}_{s}_{t}_DH_{DH}_LOW_PRECISION_casual_mask.o"
         else:
             link_o_name = f"window_attention_{LQ}_{LK}_mm_{r}_{s}_{t}_DH_{DH}_casual_mask.o"
+        # Upstream mlir-aie names the kernel object on external_func, not on the core.
         zero_int_array_func = external_func("zero_int32_array", inputs=[
             ping_pong_ty, np.int32
-        ])
+        ], link_with = link_o_name)
         attention_bf16_func = external_func("attention_bf16",inputs=[
             CT_lq_ty, CT_lq_ty,
             CT_lk_ty,
@@ -127,7 +126,7 @@ def matmul(
             CT_S_pij_ty,
             CT_O_ty,
             ping_pong_ty
-        ])
+        ], link_with = link_o_name)
         
         
         
@@ -140,6 +139,7 @@ def matmul(
                     stack_size=stack_size,
                     CT_lq_len=CT_q_len, CT_lk_len=CT_k_len, CT_lv_len=CT_v_len,
                     CT_O_len=CT_O_len,
+                    CT_S_pij_len=CT_S_pij_len,
                     CT_S_pij_ty=CT_S_pij_ty,
                     CT_O_ty=CT_O_ty,
                     CT_lq_ty=CT_lq_ty, CT_lk_ty=CT_lk_ty, CT_lv_ty=CT_lv_ty,
@@ -206,14 +206,20 @@ def matmul(
             Q_str, K_V_str, O_str = get_SHIM_str(col_idx=col_idx)
         
             # shimtile, configure it for now
-            memref.global_(Q_str, T.memref(SHIM_L_SEQ*DH, T.bf16()), sym_visibility="public")
-            memref.global_(K_V_str, T.memref(SHIM_S_SEQ*DH*2, T.bf16()), sym_visibility="public")
-            memref.global_(O_str, T.memref(SHIM_S_SEQ*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
+            # Upstream mlir-aie rejects two symbols with one name, and
+            # aie.shim_dma_allocation is a symbol too. These globals only declare a
+            # shape and nothing refers to them, so they take the suffix. The
+            # allocation keeps the plain name because the runtime_sequence below
+            # addresses it by that name (npu_dma_memcpy_nd metadata=).
+            memref.global_(Q_str + "_decl", T.memref(SHIM_L_SEQ*DH, T.bf16()), sym_visibility="public")
+            memref.global_(K_V_str + "_decl", T.memref(SHIM_S_SEQ*DH*2, T.bf16()), sym_visibility="public")
+            memref.global_(O_str + "_decl", T.memref(SHIM_S_SEQ*SHIM_L_SEQ, T.bf16()), sym_visibility="public")
 
             
-            shim_dma_allocation(Q_str, DMAChannelDir.MM2S, 0,col_idx)
-            shim_dma_allocation(K_V_str, DMAChannelDir.MM2S, 1, col_idx)
-            shim_dma_allocation(O_str, DMAChannelDir.S2MM, 0, col_idx)
+            # shim_dma_allocation now takes the shim tile, not its column number.
+            shim_dma_allocation(Q_str, Shimtile_core, DMAChannelDir.MM2S, 0)
+            shim_dma_allocation(K_V_str, Shimtile_core, DMAChannelDir.MM2S, 1)
+            shim_dma_allocation(O_str, Shimtile_core, DMAChannelDir.S2MM, 0)
             
             
             

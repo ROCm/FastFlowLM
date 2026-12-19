@@ -11,7 +11,15 @@ IRON_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_DIR}/f
 
 .PRECIOUS: ${IRON_MLIR_TARGET}
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge --alloc-scheme=basic-sequential
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default,
+# and input_physical.mlir (which check_routes.py reads) needs the generic form
+# --get=input_physical.mlir. Both land beside the xclbin, not in <design>.mlir.prj/.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 	mkdir -p ${@D}
@@ -20,9 +28,9 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin --get=input_physical.mlir \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
-	python3 ${HOME_DIR}/check_routes.py ${@D}/$(*F).mlir.prj/input_physical.mlir $<
+	python3 ${HOME_DIR}/check_routes.py ${@D}/input_physical.mlir $<
 	mkdir -p build/xclbins
 	cp ${@} build/xclbins/
 

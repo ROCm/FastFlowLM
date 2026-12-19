@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from constants import kv_out_pkt_id
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
@@ -60,12 +60,12 @@ class RoPE(AIE_CT_IP):
         self.rope_prod_lock = aie.lock(self.ct, lock_id = 8, init = 1)
         self.rope_cons_lock = aie.lock(self.ct, lock_id = 9, init = 0)
 
-        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.rope_ty]) # sometimes rope_phi4.o
+        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.qkv_ty, self.rope_ty], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.rope(self.q_buffer, self.k_buffer, self.v_buffer, self.qkv_buffer, self.rope_buffer)
@@ -95,14 +95,14 @@ class RoPE(AIE_CT_IP):
             with block[5]:
                 lock_acquire(self.k_cons_lock, 1)
                 aie.dma_bd_packet(0, kv_out_pkt_id.to_it7)
-                aie.dma_bd(self.k_buffer, offset = 0, len = self.DK)
+                aie.dma_bd(self.k_buffer, offset = 0, transfer_len = self.DK)
                 lock_release(self.k_prod_lock, 1)
                 aie.next_bd(block[6])
 
             with block[6]:
                 lock_acquire(self.v_cons_lock, 1)
                 aie.dma_bd_packet(0, kv_out_pkt_id.to_it7)
-                aie.dma_bd(self.v_buffer, offset = 0, len = self.DV)
+                aie.dma_bd(self.v_buffer, offset = 0, transfer_len = self.DV)
                 lock_release(self.v_prod_lock, 1)
                 aie.next_bd(block[5])
 

@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -59,7 +59,7 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, attn_y_ty, L_ty, T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, attn_y_ty, L_ty, T.i32()], link_with = "attn.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_mt * 2 * d, T.bf16()), sym_visibility = "public")
@@ -67,10 +67,15 @@ def flow_arch():
 
             attn_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
+            # The engine writes this RTP at a fixed address (FLM_Pybind/SmolVLA/src/SmolVLA/vlm/vision/seq_gen.hpp:446),
+            # through vision.switches. The old mlir-aie allocator happened to put it there.
+            # Upstream's allocator does not, so it is pinned.
+            RTP_L_ATTN_ADDRESS = 10496
+
             L_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = RTP_L_ATTN_ADDRESS))
 
             for j in range(total_cols):
                 for i in range(total_rows):

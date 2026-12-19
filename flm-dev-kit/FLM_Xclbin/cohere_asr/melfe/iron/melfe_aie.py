@@ -34,10 +34,15 @@ def flow_arch():
             scratch_ty = mctx.data_ty('scratch_ty', (SCRATCH_WORDS, ), i32)
             rtp_ty = mctx.data_ty('rtp_ty', (16,), i32)
 
-            mctx.func("melfe", [blk_ty] * 8 + [params_ty, scratch_ty, rtp_ty])
+            mctx.func("melfe", [blk_ty] * 8 + [params_ty, scratch_ty, rtp_ty], link_with = "melfe.o")
 
+            # The engine writes this RTP at a fixed address: package_rtp() in
+            # FLM_DLL/detail/cohere_asr_npu/npu/cohere_asr_chain.cpp ("melfe", 45056),
+            # also locked in rtp_addresses.lock.txt. Upstream mlir-aie has no
+            # --alloc-scheme=basic-sequential, so pin it explicitly.
+            rtp_address = 45056
             for j in range(total_cols):
-                mctx.buffer(f"rtp_melfe_{CT[0][j].row}_{CT[0][j].col}", CT[0][j], rtp_ty, use_write_rtp = True)
+                mctx.buffer(f"rtp_melfe_{CT[0][j].row}_{CT[0][j].col}", CT[0][j], rtp_ty, use_write_rtp = True, address = rtp_address)
 
             for j in range(total_cols):
                 melfe_cu(CT[0][j], mctx)

@@ -12,10 +12,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -57,7 +57,10 @@ class linear_aux_memtile(AIE_MT_IP):
         if self.B > 1:
             # b2: one window per sequence (3 old rows + the new row, CONV_SIZE x CONV_WIDTH each), then the weights once
             self.window = self.CONV_SIZE * self.CONV_WIDTH
-            self.conv_wx_ty = np.ndarray[((self.B + 1) * self.window,), self.dtype]
+            # Seen as int32 (2 bf16 per word): upstream checks strides in elements
+            # (max 131072), and the window stride for B = 8 is 196608 bf16. Only
+            # DMAs touch this buffer, so the bytes and addresses stay the same.
+            self.conv_wx_ty = np.ndarray[((self.B + 1) * self.window // 2,), np.dtype[np.int32]]
         comment_print(f"Conv weight ty: {self.conv_wx_ty}")
         self.delta_norm_w_ty = np.ndarray[(self.delta_net_norm_size,), self.dtype]
         comment_print(f"delta_norm_ty: {self.delta_norm_w_ty}")
@@ -103,7 +106,7 @@ class linear_aux_memtile(AIE_MT_IP):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
 
             with block[1]:
                 lock_acquire(self.ab_proj_prod_lock, 1)
@@ -118,7 +121,7 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
 
             with block[4]:
                 lock_acquire(self.ab_proj_cons_lock, 1)
@@ -133,11 +136,11 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[4])
 
             with block[6]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[7], chain = block[10])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[7], chain = block[10])
 
             with block[7]:
                 lock_acquire(self.conv_w_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = self.CONV_WIDTH, len = self.CONV_WIDTH * self.CONV_SIZE, dimensions=[(self.CONV_SIZE, self.CONV_WIDTH * 2), (16, self.CONV_WIDTH // 16), (self.CONV_WIDTH // 16, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = self.CONV_WIDTH, transfer_len = self.CONV_WIDTH * self.CONV_SIZE, sizes = [self.CONV_SIZE, 16, self.CONV_WIDTH // 16], strides = [self.CONV_WIDTH * 2, self.CONV_WIDTH // 16, 1])
                 lock_release(self.conv_old_qkv_prod_lock, 1)
                 aie.next_bd(block[8])
 
@@ -155,21 +158,21 @@ class linear_aux_memtile(AIE_MT_IP):
             
             with block[100]:
                 lock_acquire(self.conv_old_qkv_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = 0, len = (self.CONV_SIZE - 1) * self.CONV_WIDTH, dimensions=[(self.CONV_SIZE - 1, self.CONV_WIDTH * 2), (16, self.CONV_WIDTH // 16), (self.CONV_WIDTH // 16, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = 0, transfer_len = (self.CONV_SIZE - 1) * self.CONV_WIDTH, sizes = [self.CONV_SIZE - 1, 16, self.CONV_WIDTH // 16], strides = [self.CONV_WIDTH * 2, self.CONV_WIDTH // 16, 1])
                 lock_release(self.conv_new_qkv_prod_lock, 1)
                 aie.next_bd(block[7])
 
             with block[10]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[11], chain = block[12])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[11], chain = block[12])
 
             with block[11]:
                 lock_acquire(self.conv_all_qkvw_cons_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = 0, len = 2 * self.CONV_WIDTH * self.CONV_SIZE, dimensions = [(self.CONV_WIDTH // self.DH, self.DH), (2 * self.CONV_SIZE, self.CONV_WIDTH),(self.DH, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = 0, transfer_len = 2 * self.CONV_WIDTH * self.CONV_SIZE, sizes = [self.CONV_WIDTH // self.DH, 2 * self.CONV_SIZE, self.DH], strides = [self.DH, self.CONV_WIDTH, 1])
                 lock_release(self.conv_new_cache_out_cons_lock, 1)
                 aie.next_bd(block[11])
 
             with block[12]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[13], chain = block[14])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest = block[13], chain = block[14])
 
             with block[13]:
                 lock_acquire(self.delta_norm_cons_lock, 1)
@@ -178,7 +181,7 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[13])
 
             with block[14]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest = block[15], chain = block[16])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest = block[15], chain = block[16])
 
             with block[15]:
                 lock_acquire(self.hidden_states_prod_lock, 1)
@@ -188,7 +191,7 @@ class linear_aux_memtile(AIE_MT_IP):
 
             
             with block[16]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest = block[17], chain = block[19])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 3, dest = block[17], chain = block[19])
 
             with block[17]:
                 lock_acquire(self.hidden_states_cons_lock, 1)
@@ -203,20 +206,20 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[17])
             
             with block[19]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest = block[20], chain = block[21])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest = block[20], chain = block[21])
 
             with block[20]:
                 lock_acquire(self.conv_new_qkv_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = (2 * (self.CONV_SIZE - 1) * self.CONV_WIDTH), len = self.CONV_WIDTH)
+                aie.dma_bd(self.conv_wx_buffer, offset = (2 * (self.CONV_SIZE - 1) * self.CONV_WIDTH), transfer_len = self.CONV_WIDTH)
                 lock_release(self.conv_all_qkvw_cons_lock, 1)
                 aie.next_bd(block[20])
 
             with block[21]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4, dest = block[22], chain = block[400])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 4, dest = block[22], chain = block[400])
 
             with block[22]:
                 lock_acquire(self.conv_new_cache_out_cons_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = 2 * self.CONV_WIDTH, len = (self.CONV_SIZE - 1) * self.CONV_WIDTH, dimensions = [(3, self.CONV_WIDTH * 2), (16, self.CONV_WIDTH // 16),(self.CONV_WIDTH // 16, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = 2 * self.CONV_WIDTH, transfer_len = (self.CONV_SIZE - 1) * self.CONV_WIDTH, sizes = [3, 16, self.CONV_WIDTH // 16], strides = [self.CONV_WIDTH * 2, self.CONV_WIDTH // 16, 1])
                 lock_release(self.conv_w_prod_lock, 1)
                 aie.next_bd(block[22])
 
@@ -225,14 +228,16 @@ class linear_aux_memtile(AIE_MT_IP):
 
     def _call_rows(self):
         """b2 (B > 1): same lock chain as __call__, windows per sequence. R = one projection round (512 values)."""
-        W = self.CONV_WIDTH
-        S = self.window
+        # conv_wx_buffer is int32 here, so W, S, R and DH count 32-bit words (2 bf16 each)
+        W = self.CONV_WIDTH // 2
+        S = self.window // 2
         B = self.B
-        R = 512
+        R = 512 // 2
+        DH = self.DH // 2
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.ab_proj_prod_lock, 1)
                 aie.dma_bd(self.ab_proj_w_buffer_0)
@@ -245,7 +250,7 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
             with block[4]:
                 lock_acquire(self.ab_proj_cons_lock, 1)
                 aie.dma_bd(self.ab_proj_w_buffer_0)
@@ -259,10 +264,10 @@ class linear_aux_memtile(AIE_MT_IP):
 
             # weights (once, after the windows) -> delta norm weight -> A / dt bias -> old rows of every window
             with block[6]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[7], chain = block[10])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[7], chain = block[10])
             with block[7]:
                 lock_acquire(self.conv_w_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = B * S, len = S)
+                aie.dma_bd(self.conv_wx_buffer, offset = B * S, transfer_len = S)
                 lock_release(self.conv_old_qkv_prod_lock, 1)
                 aie.next_bd(block[8])
             with block[8]:
@@ -277,24 +282,24 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[100])
             with block[100]:
                 lock_acquire(self.conv_old_qkv_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = 0, len = B * (S - W),
-                           dimensions = [(B, S), ((S - W) // R, R), (R, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = 0, transfer_len = B * (S - W),
+                           sizes = [B, (S - W) // R, R], strides = [S, R, 1])
                 lock_release(self.conv_new_qkv_prod_lock, 1)
                 aie.next_bd(block[7])
 
             # per sequence: for every head slice, window row k then weight row k (the conv core's wx layout)
             with block[10]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[200], chain = block[12])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[200], chain = block[12])
             for b in range(B):
                 with block[200 + b]:
                     lock_acquire(self.conv_all_qkvw_cons_lock if b == 0 else self.window_relay_lock, 1)
-                    aie.dma_bd(self.conv_wx_buffer, offset = b * S, len = 2 * S,
-                               dimensions = [(W // self.DH, self.DH), (self.CONV_SIZE, W), (2, (B - b) * S), (self.DH, 1)])
+                    aie.dma_bd(self.conv_wx_buffer, offset = b * S, transfer_len = 2 * S,
+                               sizes = [W // DH, self.CONV_SIZE, 2, DH], strides = [DH, W, (B - b) * S, 1])
                     lock_release(self.conv_new_cache_out_cons_lock if b == B - 1 else self.window_relay_lock, 1)
                     aie.next_bd(block[200 + (b + 1) % B])
 
             with block[12]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[13], chain = block[14])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest = block[13], chain = block[14])
             with block[13]:
                 lock_acquire(self.delta_norm_cons_lock, 1)
                 aie.dma_bd(self.delta_norm_buffer)
@@ -302,7 +307,7 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[13])
 
             with block[14]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest = block[15], chain = block[16])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest = block[15], chain = block[16])
             with block[15]:
                 lock_acquire(self.hidden_states_prod_lock, 1)
                 aie.dma_bd(self.hiddens_states_buffer)
@@ -310,7 +315,7 @@ class linear_aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[15])
 
             with block[16]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest = block[17], chain = block[19])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 3, dest = block[17], chain = block[19])
             with block[17]:
                 lock_acquire(self.hidden_states_cons_lock, 1)
                 aie.dma_bd(self.hiddens_states_buffer)
@@ -324,21 +329,21 @@ class linear_aux_memtile(AIE_MT_IP):
 
             # the new qkv rows arrive as [round][sequence][512]: each lands in its sequence's window row 3
             with block[19]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest = block[20], chain = block[21])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest = block[20], chain = block[21])
             with block[20]:
                 lock_acquire(self.conv_new_qkv_prod_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = S - W, len = B * W,
-                           dimensions = [(W // R, R), (B, S), (R, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = S - W, transfer_len = B * W,
+                           sizes = [W // R, B, R], strides = [R, S, 1])
                 lock_release(self.conv_all_qkvw_cons_lock, 1)
                 aie.next_bd(block[20])
 
             # new caches: rows 1..3 of every window, one sequence after another
             with block[21]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4, dest = block[22], chain = block[400])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 4, dest = block[22], chain = block[400])
             with block[22]:
                 lock_acquire(self.conv_new_cache_out_cons_lock, 1)
-                aie.dma_bd(self.conv_wx_buffer, offset = W, len = B * (S - W),
-                           dimensions = [(B, S), ((S - W) // R, R), (R, 1)])
+                aie.dma_bd(self.conv_wx_buffer, offset = W, transfer_len = B * (S - W),
+                           sizes = [B, (S - W) // R, R], strides = [S, R, 1])
                 lock_release(self.conv_w_prod_lock, 1)
                 aie.next_bd(block[22])
 

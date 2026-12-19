@@ -49,7 +49,7 @@ class q_park_memtile(AIE_MT_IP):
         for t in range(L_TOKENS):
             with blocks[first + t]:
                 aie.use_lock(cons, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(buf, offset = t * dh, len = nq * dh, dimensions = [(nq, L_TOKENS * dh), (dh, 1)])
+                aie.dma_bd(buf, offset = t * dh, transfer_len = nq * dh, sizes = [dim[0] for dim in [(nq, L_TOKENS * dh), (dh, 1)]], strides = [dim[1] for dim in [(nq, L_TOKENS * dh), (dh, 1)]])
                 aie.use_lock(prod, aie.LockAction.Release, value = 1)
                 aie.next_bd(blocks[first + (t + 1) % L_TOKENS])
 
@@ -57,27 +57,27 @@ class q_park_memtile(AIE_MT_IP):
         nq = self.nq
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
             with block[1]:
                 aie.use_lock(self.g_prod, aie.LockAction.AcquireGreaterEqual, value = L_TOKENS)
-                aie.dma_bd(self.g_buf, offset = 0, len = nq * L_TOKENS * self.dh_g)
+                aie.dma_bd(self.g_buf, offset = 0, transfer_len = nq * L_TOKENS * self.dh_g)
                 aie.use_lock(self.g_cons, aie.LockAction.Release, value = L_TOKENS)
                 aie.next_bd(block[1])
 
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[10], chain = block[20])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[10], chain = block[20])
             self._chain(block, 10, self.g_buf, self.dh_g, self.g_prod, self.g_cons, None)
 
             with block[20]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[21], chain = block[22])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[21], chain = block[22])
             with block[21]:
                 aie.use_lock(self.s_prod, aie.LockAction.AcquireGreaterEqual, value = L_TOKENS)
-                aie.dma_bd(self.s_buf, offset = 0, len = nq * L_TOKENS * self.dh_s)
+                aie.dma_bd(self.s_buf, offset = 0, transfer_len = nq * L_TOKENS * self.dh_s)
                 aie.use_lock(self.s_cons, aie.LockAction.Release, value = L_TOKENS)
                 aie.next_bd(block[21])
 
             with block[22]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[30], chain = block[40])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[30], chain = block[40])
             self._chain(block, 30, self.s_buf, self.dh_s, self.s_prod, self.s_cons, None)
 
             with block[40]:

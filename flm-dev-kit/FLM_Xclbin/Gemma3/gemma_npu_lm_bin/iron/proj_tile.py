@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import mlir_context, tile_with_location, connect_dma, dma_port, connect_port, lock_acquire, lock_release
@@ -59,14 +59,15 @@ def proj_tile(tile: tile_with_location, ctx: mlir_context):
     L_buffer = ctx.buffers[f"IS_ATTN_PROJ_BUFFER_{ct_row}_{ct_col}"]
 
 
-    @aie.core(ct, link_with = "proj.o", stack_size = 1024 * 10)
+    # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+    @aie.core(ct, stack_size = 1024 * 10)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             proj(y_buffer_0, w_buffer_0, x_buffer_0, y_buffer_1, w_buffer_1, x_buffer_1, L_buffer)
     
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         with block[1]:
             lock_acquire(x_prod_lock, 1)
             aie.dma_bd(x_buffer_0)
@@ -80,7 +81,7 @@ def proj_tile(tile: tile_with_location, ctx: mlir_context):
             aie.next_bd(block[1])
         
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
         
         with block[4]:
             lock_acquire(w_prod_lock, 1)
@@ -95,17 +96,17 @@ def proj_tile(tile: tile_with_location, ctx: mlir_context):
             aie.next_bd(block[4])
 
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[7], chain = block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[7], chain = block[9])
             
         with block[7]: # x, to mt
             lock_acquire(y_cons_lock, 1)
-            aie.dma_bd(y_buffer_0, offset = 14, len = m + 2)
+            aie.dma_bd(y_buffer_0, offset = 14, transfer_len = m + 2)
             lock_release(y_prod_lock, 1)
             aie.next_bd(block[8])
 
         with block[8]: # w, to mt
             lock_acquire(y_cons_lock, 1)
-            aie.dma_bd(y_buffer_1, offset = 14, len = m + 2)
+            aie.dma_bd(y_buffer_1, offset = 14, transfer_len = m + 2)
             lock_release(y_prod_lock, 1)
             aie.next_bd(block[7])
 
@@ -150,13 +151,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
         s0 = aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[3])
         with block[1]:
             lock_acquire(y_prod_lock_0, 1)
-            aie.dma_bd(y_buffer_0, offset = 0, len = m + 2)
+            aie.dma_bd(y_buffer_0, offset = 0, transfer_len = m + 2)
             lock_release(y_prod_lock_1, 1)
             aie.next_bd(block[2])
 
         with block[2]:
             lock_acquire(y_prod_lock_0, 1)
-            aie.dma_bd(y_buffer_1, offset = 0, len = m + 2)
+            aie.dma_bd(y_buffer_1, offset = 0, transfer_len = m + 2)
             lock_release(y_prod_lock_1, 1)
             aie.next_bd(block[1])
             
@@ -165,13 +166,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
         
         with block[4]:
             lock_acquire(y_prod_lock_1, 1)
-            aie.dma_bd(y_buffer_0, offset = m + 2, len = m)
+            aie.dma_bd(y_buffer_0, offset = m + 2, transfer_len = m)
             lock_release(y_prod_lock_2, 1)
             aie.next_bd(block[5])
             
         with block[5]:
             lock_acquire(y_prod_lock_1, 1)
-            aie.dma_bd(y_buffer_1, offset = m + 2, len = m)
+            aie.dma_bd(y_buffer_1, offset = m + 2, transfer_len = m)
             lock_release(y_prod_lock_2, 1)
             aie.next_bd(block[4])
             
@@ -180,13 +181,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
         
         with block[7]:
             lock_acquire(y_prod_lock_2, 1)
-            aie.dma_bd(y_buffer_0, offset = 2 * m + 2, len = m)
+            aie.dma_bd(y_buffer_0, offset = 2 * m + 2, transfer_len = m)
             lock_release(y_prod_lock_3, 1)
             aie.next_bd(block[8])
 
         with block[8]:
             lock_acquire(y_prod_lock_2, 1)
-            aie.dma_bd(y_buffer_1, offset = 2 * m + 2, len = m)
+            aie.dma_bd(y_buffer_1, offset = 2 * m + 2, transfer_len = m)
             lock_release(y_prod_lock_3, 1)
             aie.next_bd(block[7])
 
@@ -195,13 +196,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[10]:
             lock_acquire(y_prod_lock_3, 1)
-            aie.dma_bd(y_buffer_0, offset = 3 * m + 2, len = m)
+            aie.dma_bd(y_buffer_0, offset = 3 * m + 2, transfer_len = m)
             lock_release(y_cons_lock, 1)
             aie.next_bd(block[11])
 
         with block[11]:
             lock_acquire(y_prod_lock_3, 1)
-            aie.dma_bd(y_buffer_1, offset = 3 * m + 2, len = m)
+            aie.dma_bd(y_buffer_1, offset = 3 * m + 2, transfer_len = m)
             lock_release(y_cons_lock, 1)
             aie.next_bd(block[10])
             
@@ -210,13 +211,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[13]:
             lock_acquire(w_p0_prod_lock, 1)
-            aie.dma_bd(w_buffer_0, offset = 0, len = 2 * w_block_size)
+            aie.dma_bd(w_buffer_0, offset = 0, transfer_len = 2 * w_block_size)
             lock_release(w_p0_cons_lock_0, 1)
             aie.next_bd(block[14])
             
         with block[14]:
             lock_acquire(w_p0_prod_lock, 1)
-            aie.dma_bd(w_buffer_1, offset = 0, len = 2 * w_block_size)
+            aie.dma_bd(w_buffer_1, offset = 0, transfer_len = 2 * w_block_size)
             lock_release(w_p0_cons_lock_0, 1)
             aie.next_bd(block[13])
 
@@ -225,13 +226,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[16]:
             lock_acquire(w_p0_cons_lock_0, 1)
-            aie.dma_bd(w_buffer_0, offset = 0, len = w_block_size)
+            aie.dma_bd(w_buffer_0, offset = 0, transfer_len = w_block_size)
             lock_release(w_p0_cons_lock_1, 1)
             aie.next_bd(block[17])
 
         with block[17]:
             lock_acquire(w_p0_cons_lock_0, 1)
-            aie.dma_bd(w_buffer_1, offset = 0, len = w_block_size)
+            aie.dma_bd(w_buffer_1, offset = 0, transfer_len = w_block_size)
             lock_release(w_p0_cons_lock_1, 1)
             aie.next_bd(block[16])
 
@@ -240,13 +241,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[19]:
             lock_acquire(w_p0_cons_lock_1, 1)
-            aie.dma_bd(w_buffer_0, offset = w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_0, offset = w_block_size, transfer_len = w_block_size)
             lock_release(w_p0_prod_lock, 1)
             aie.next_bd(block[20])
             
         with block[20]:
             lock_acquire(w_p0_cons_lock_1, 1)
-            aie.dma_bd(w_buffer_1, offset = w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_1, offset = w_block_size, transfer_len = w_block_size)
             lock_release(w_p0_prod_lock, 1)
             aie.next_bd(block[19])
 
@@ -255,13 +256,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[22]:
             lock_acquire(w_p1_cons_lock_0, 1)
-            aie.dma_bd(w_buffer_0, offset = 2 * w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_0, offset = 2 * w_block_size, transfer_len = w_block_size)
             lock_release(w_p1_cons_lock_1, 1)
             aie.next_bd(block[23])
 
         with block[23]:
             lock_acquire(w_p1_cons_lock_0, 1)
-            aie.dma_bd(w_buffer_1, offset = 2 * w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_1, offset = 2 * w_block_size, transfer_len = w_block_size)
             lock_release(w_p1_cons_lock_1, 1)
             aie.next_bd(block[22])
             
@@ -270,13 +271,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[25]:
             lock_acquire(w_p1_cons_lock_1, 1)
-            aie.dma_bd(w_buffer_0, offset = 3 * w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_0, offset = 3 * w_block_size, transfer_len = w_block_size)
             lock_release(w_p1_prod_lock, 1)
             aie.next_bd(block[26])
 
         with block[26]:
             lock_acquire(w_p1_cons_lock_1, 1)
-            aie.dma_bd(w_buffer_1, offset = 3 * w_block_size, len = w_block_size)
+            aie.dma_bd(w_buffer_1, offset = 3 * w_block_size, transfer_len = w_block_size)
             lock_release(w_p1_prod_lock, 1)
             aie.next_bd(block[25])
 
@@ -300,13 +301,13 @@ def memtile_assemble(tile: tile_with_location, ctx: mlir_context):
         
         with block[31]:
             lock_acquire(w_p1_prod_lock, 1)
-            aie.dma_bd(w_buffer_0, offset = 2 * w_block_size, len = 2 * w_block_size)
+            aie.dma_bd(w_buffer_0, offset = 2 * w_block_size, transfer_len = 2 * w_block_size)
             lock_release(w_p1_cons_lock_0, 1)
             aie.next_bd(block[32])
             
         with block[32]:
             lock_acquire(w_p1_prod_lock, 1)
-            aie.dma_bd(w_buffer_1, offset = 2 * w_block_size, len = 2 * w_block_size)
+            aie.dma_bd(w_buffer_1, offset = 2 * w_block_size, transfer_len = 2 * w_block_size)
             lock_release(w_p1_cons_lock_0, 1)
             aie.next_bd(block[31])
 

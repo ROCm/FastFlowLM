@@ -16,7 +16,7 @@ start at [`README.md`](README.md).
 | Artifact | Produced by | Consumed by |
 |---|---|---|
 | `model.q4nx` (quantized weights) | `FLM_Q4NX_Converter/convert.py` | an engine at load time |
-| `*.xclbin` (NPU kernels) | `FLM_Xclbin/<kernel>/Makefile` → IRON → `aiecc.py` | an engine at load time (`../src/xclbins/<MODEL>-NPU2/`) |
+| `*.xclbin` (NPU kernels) | `FLM_Xclbin/<kernel>/Makefile` → IRON → `aiecc` | an engine at load time (`../src/xclbins/<MODEL>-NPU2/`) |
 | engine library (`.so` / `.dll`) | `FLM_DLL/build.sh` (g++-13), `FLM_DLL/build_manylinux.sh` (HRX), or the Windows/CMake path | `flm`: `../src/lib/xrt/` for XRT and `../src/lib/hrx/` for HRX. Both are needed; see "Adding a model?" in `../CONTRIBUTING.md`. Windows XRT libraries are named `<family>_npu.dll`, without the `lib` prefix. |
 
 A model runs only when all three agree. Nothing validates that a `.q4nx` matches the xclbins it is
@@ -88,7 +88,7 @@ from anywhere else.
 | `bash FLM_DLL/build_manylinux.sh` | HRX engines in Docker + `check_abi.sh`; the only way to get HRX libs FastFlowLM can ship | tens of minutes |
 | `cd FLM_DLL/detail/<dir> && make clean && make -j4` | one unit → `FLM_DLL/build/lib/<TARGET>` (see the Makefile's `TARGET =`); needs its deps built first | 1-3 min |
 | `source FLM_Xclbin/setup.sh` | kernel toolchain env; set `MLIR_AIE_DIR` and `PEANO_INSTALL_DIR` first (`FLM_Xclbin/README.md`) | seconds |
-| `cd FLM_Xclbin/<kernel> && make bitstream [MODEL_TYPE=<T>]` | IRON → MLIR → `aiecc.py` → `build/[<T>/]xclbins/*.xclbin` + `rtp_addresses.txt` | seconds to 30 min |
+| `cd FLM_Xclbin/<kernel> && make bitstream [MODEL_TYPE=<T>]` | IRON → MLIR → `aiecc` → `build/[<T>/]xclbins/*.xclbin` + `rtp_addresses.txt` | seconds to 30 min |
 | `make kernel` / `make link` / `make host` | single stages (`.cc`→`.o` / IRON→`.mlir` / host exe); not every unit has `link` | seconds-minutes |
 | `make clean_all` (or `make clean`) | wipe the unit's build tree; not in every unit | instant |
 | `cd FLM_Q4NX_Converter && ./setup_venv.sh && source activate.sh` | venv from the pinned `requirements.txt` | minutes |
@@ -352,7 +352,7 @@ model's xclbins → the constructor allocates KV caches and per-kernel `npu_app`
 `load_weights(Q4NX&)` stages weights → `prefill(ids)` runs the prompt, `forward(id)` decodes one
 token; `checkpoint()` / `restore()` save and restore KV state.
 
-Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → `.xclbin` →
+Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc` → `.xclbin` →
 `build/[<MT>/]xclbins/`. The bitstream rule also writes `%RTP` buffer addresses to
 `xclbins/rtp_addresses.txt`. That file is part of the host contract (§7).
 
@@ -389,9 +389,25 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
    changing a virtual is a lockstep, dev-kit-wide edit and a change to `flm`.
 6. **Weights/kernels/engine agree only by convention** (§1). Rebuilding one without the others is
    a silent mismatch.
-7. **Toolchain versions.** Build kernels only with the mlir-aie commit and Peano version in
-   `FLM_Xclbin/README.md`. A newer or older one can build without error and compute wrong numbers;
-   the Peano that mlir-aie's build puts in its venv (21.x) is one of them.
+7. **Toolchain versions.** Build kernels only with the mlir-aie commit and the Peano versions in
+   `FLM_Xclbin/toolchain.lock`. A newer or older one can build without error and compute wrong
+   numbers; the Peano that `env_setup.sh` falls back to is one of them. mlir-aie is **upstream**
+   `Xilinx/mlir-aie` now, not the old fork, and `aiecc` is a C++ binary: there is no `aiecc.py`.
+   There are deliberately **two** Peanos. The default is what upstream `main` pins; the older one is
+   still required by `dequant_mm_bfp16_acc16_512x1024` `TEXT` and `SHARE`, where the newer compiler
+   needs 256 more stack bytes than the core tile physically has. `toolchain.lock` has the arithmetic.
+8. **The migration is not finished.** `FLM_Xclbin/UPSTREAM_STATUS.md` says which units are ported and
+   which are not, and lists the open defects. `FLM_Xclbin/UPSTREAM_PORT.md` is the how-to for moving
+   one of the rest. Do not assume an unported unit builds. `FLM_Xclbin/upstream_ported.json` lists the
+   ported builds by artifact name; `devkit-xclbins` builds the rest too, as report only (no failure,
+   no upload), and its summary says which of them now build. Add a unit's artifacts there when you
+   port it. To see only what is left, dispatch `devkit-xclbins` with mode `unported`: it skips the
+   listed builds. `FLM_Xclbin/PORT_WORKLIST.md` is the current to-do list.
+9. **RTP addresses move silently.** An engine writes run-time parameters to addresses compiled into
+   it; nothing checks the kernel's buffer is still there. Upstream removed
+   `--alloc-scheme=basic-sequential`, and raising a core's `stack_size` slides every unpinned buffer
+   above it. Run `FLM_Xclbin/tools/rtp/verify_rtp.py` after any kernel change, and always after a
+   `stack_size` change. `FLM_Xclbin/tools/rtp/README.md` explains why.
 
 ## 8. Gotchas
 
@@ -403,7 +419,15 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
   (`AIETOOLS_ROOT`, or `xchesscc` on `PATH`) and a license (`LM_LICENSE_FILE`), and stops with a clear
   message when Vitis is missing. There is no automatic fallback. Clean the unit when switching.
 - **`setup.sh` and `PEANO_INSTALL_DIR`.** Set it before sourcing `FLM_Xclbin/setup.sh`: without it
-  mlir-aie's `env_setup.sh` uses the venv's Peano, or pip-installs the newest nightly.
+  mlir-aie's `env_setup.sh` uses the venv's Peano, or pip-installs the newest nightly. Point it at
+  the older Peano for the two builds that need it. Nothing to source inside the `aie-build` image.
+- **`env_setup.sh` breaks `import aie.*`.** It prepends `/usr/lib/python3/dist-packages` to
+  `PYTHONPATH` when it finds `pyxrt` there. That directory's older numpy then shadows the venv's and
+  every `import aie.*` dies with a NumPy C-API error naming neither cause. `FLM_Xclbin/setup.sh`
+  strips that entry; if you source `env_setup.sh` directly, do the same.
+- **`input_with_addresses.mlir` moved.** Upstream writes it only when asked
+  (`--get-input-with-addresses`), and beside the xclbin rather than inside `<design>.mlir.prj/`.
+  Anything that greps it needs both changes.
 - **Kernel builds take seconds to 30 min** per `MODEL_TYPE`. Fail fast with `make kernel`.
 - **BFP16 emulation.** `-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16` is set in most kernels'
   `makefiles/common.mk` (`PEANOWRAP2P_FLAGS` / `CHESSCCWRAP2P_FLAGS`), not all; check the kernel's

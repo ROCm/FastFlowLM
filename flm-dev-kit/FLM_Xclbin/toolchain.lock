@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 #
-# The kernel (xclbin) toolchain, pinned: the exact versions that built every
+# The kernel (xclbin) toolchain, pinned: the exact versions that build every
 # xclbin FastFlowLM ships. A newer mlir-aie or Peano can build without an error
 # and still produce kernels that compute wrong numbers, so change a value here
 # only together with an NPU accuracy run of the kernels it rebuilds.
@@ -24,61 +24,138 @@
 #   docker build -f docker/aie-build.Dockerfile -t aie-build \
 #     $(grep -E '^[A-Z0-9_]+=' flm-dev-kit/FLM_Xclbin/toolchain.lock | sed 's/^/--build-arg /') docker
 
-# Base image of both stages: Ubuntu 24.04 (Python 3.12, g++-13), by digest.
+# Base image of every stage: Ubuntu 24.04 (Python 3.12), by digest.
 UBUNTU_IMAGE=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 
-# The Ubuntu packages that build mlir-aie or run its Python, by exact apt
-# version (noble-updates; lld is noble's only build). Ubuntu keeps only the
-# newest version in noble-updates, so the image build fails at these pins
-# once one is superseded: bump it to the version apt-cache policy shows.
-# GCC13 pins g++-13 and gcc-13; PYTHON312 pins python3.12, -dev and -venv.
-GCC13_VERSION=13.3.0-6ubuntu2~24.04.1
-LLD_VERSION=1:18.0-59~exp2
-LLD18_VERSION=1:18.1.3-1ubuntu1
-PYTHON312_VERSION=3.12.3-1ubuntu0.17
-# zlib1g-dev: the MLIR wheel's LLVM exports link ZLIB::ZLIB, so its CMake
-# package needs zlib's development files (CMake generate fails without them).
-ZLIB1G_DEV_VERSION=1:1.3.dfsg-3.1ubuntu2.3
-# libssl-dev: mlir-aie's tools/bootgen requires OpenSSL (find_package REQUIRED).
-LIBSSL_DEV_VERSION=3.0.13-0ubuntu3.16
-
-# mlir-aie: the FLM fork, built from source with its
-# utils/build-mlir-aie-from-wheels.sh. Its python/requirements.txt (exact
-# versions) and python/requirements_extras.txt (mlir-python-extras at git
-# commit ba2e6fe) are pinned by this commit. REF is informational: the image
-# build checks that SHA is still on it (the fork's owner does not rewrite it).
-MLIR_AIE_REPO=https://github.com/ngdxzy/mlir-aie
-MLIR_AIE_REF=flm_build
-MLIR_AIE_SHA=4143812c93bf205250a9b762fb09147410e87558
-
-# The LLVM/MLIR distribution build-mlir-aie-from-wheels.sh builds against: the
-# version utils/clone-llvm.sh --get-wheel-version prints at MLIR_AIE_SHA (the
-# image build checks they agree), from the mlir-distro release.
-MLIR_WHEEL_VERSION=22.0.0.2025090500+064f02da
-MLIR_WHEEL_URL=https://github.com/Xilinx/mlir-aie/releases/download/mlir-distro/mlir-22.0.0.2025090500+064f02da-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-MLIR_WHEEL_SHA256=44a05e1ffb59c004e0459b15a8fcb3331c1e080b16b8f3c59edfa6e334860784
-
-# The prebuilt mlir_aie wheel installed into ironenv before the source build
-# (README.md, step 1), from the latest-wheels-2 release; cp312 for Ubuntu
-# 24.04's Python.
-MLIR_AIE_WHEEL_VERSION=0.0.1.2025101504+ae29ec5
-MLIR_AIE_WHEEL_URL=https://github.com/Xilinx/mlir-aie/releases/download/latest-wheels-2/mlir_aie-0.0.1.2025101504+ae29ec5-cp312-cp312-manylinux_2_35_x86_64.whl
-MLIR_AIE_WHEEL_SHA256=54fb1bf62451290f402c96b86d23a01cca09fa5f6ebc402606ed917717baabdd
+# Python, by exact apt version (noble-updates). Ubuntu keeps only the newest
+# version there, so the image build fails at this pin once it is superseded:
+# bump it to the version apt-cache policy shows. PYTHON312 pins python3.12 and
+# -venv.
+PYTHON312_VERSION=3.12.3-1ubuntu0.19
 
 # The pip ironenv installs everything with.
-PIP_VERSION=26.2.1
+PIP_VERSION=26.3.1
 
-# Peano (llvm-aie), the AIE core compiler of every ENABLE_CHESSCC=0 build: the
-# version the kernels were developed with, from the llvm-aie nightly index
-# (LLVM_AIE_INDEX, which pip -f would read; the image downloads the wheel by
-# URL and checks its digest). The image installs it outside the venv and also
-# passes it to the mlir-aie build, so ironenv has no second (older) Peano.
-LLVM_AIE_VERSION=22.0.0.2026090201+a36c62b9
+# ---------------------------------------------------------------------------
+# mlir-aie: UPSTREAM Xilinx/mlir-aie, main.
+#
+# This replaces the fork github.com/ngdxzy/mlir-aie at flm_build commit
+# 4143812c93bf205250a9b762fb09147410e87558, which the dev kit used until the
+# port in this branch. A fork gets none of upstream's fixes and the gap only
+# grows. UPSTREAM_PORT.md beside this file explains what changed in the kernel
+# sources and what is still open.
+#
+# Nothing is built from source any more. Upstream publishes a rolling mlir_aie
+# wheel that contains the whole install tree (bin/aiecc, bin/aie-opt,
+# bin/aie-translate, include/, lib/, python/aie/), so the image installs that
+# wheel instead of compiling mlir-aie and LLVM. This is upstream's own
+# utils/env_install.sh route, and it takes about a minute instead of an hour.
+#
+# aiecc is a C++ program now, named "aiecc". There is no aiecc.py and no
+# aie.compiler.aiecc Python module.
+#
+# A published wheel is tied to one commit, and utils/env_install.sh refuses a
+# wheel that does not match the checkout. MLIR_AIE_SHA is therefore the commit
+# the newest wheel was built from, not the branch tip; it is a commit on main.
+# To bump: list
+# https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5,
+# take the newest mlir_aie-*-cp312-*manylinux*.whl, and read the commit out of
+# its version (1.5.1.dev61+g31a6e0c -> 31a6e0c).
+#
+# MLIR_AIE_REF is informational: the image build checks that MLIR_AIE_SHA is
+# still an ancestor of it. The source checkout is kept for utils/ only (its
+# env_setup.sh and peano-requirements.txt); the toolchain itself is the wheel.
+MLIR_AIE_REPO=https://github.com/Xilinx/mlir-aie
+MLIR_AIE_REF=main
+MLIR_AIE_SHA=31a6e0cfc648ef18bd0f1a1739c55ec675978b99
+MLIR_AIE_WHEEL_VERSION=1.5.1.dev61+g31a6e0c
+MLIR_AIE_WHEEL_URL=https://github.com/Xilinx/mlir-aie/releases/download/latest-wheels-5/mlir_aie-1.5.1.dev61%2Bg31a6e0c-cp312-cp312-manylinux_2_35_x86_64.whl
+MLIR_AIE_WHEEL_SHA256=5e73334c97c18e815ffeca58225c330ec96afc70fc79da8936daf1af916b4ae6
+
+# ---------------------------------------------------------------------------
+# Peano (llvm-aie), the AIE core compiler of every ENABLE_CHESSCC=0 build.
+#
+# There are TWO of them in the image, on purpose. Read the next paragraphs
+# before deleting either one.
+#
+# LLVM_AIE_VERSION is the default, and is what upstream main pins in its own
+# utils/peano-requirements.txt, so it is the version main is tested against.
+# It builds everything except the two units named below, and it is the only
+# Peano that can build Qwen3_5/dflash2_layer at all: the older one below
+# crashes there with a backend assertion ("unable to legalize instruction:
+# G_PTRMASK" in gather_tv) on both glue_up.o and glue_dn.o. It also compiles
+# three more units the older one cannot (Gemma4/lm_head_8 GEMMA4_E4B,
+# Embedding_Gemma2/attention_vision, Inkling2/prefill_attention), which fail
+# there with an assertion in TailDuplicator.cpp at plain -O2.
+LLVM_AIE_VERSION=22.0.0.2026121001+ec00ccf6
+LLVM_AIE_WHEEL_URL=https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026121001%2Bec00ccf6-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+LLVM_AIE_WHEEL_SHA256=85e374f32c44ee96d6eca29470bd23c07b22d78465c64ef41ac440fdc1caaffc
+
+# LLVM_AIE_FLM_VERSION is the Peano the FastFlowLM kernels were developed
+# with. NOTHING NEEDS IT ANY MORE. No Makefile, build.sh or .mk under
+# FLM_Xclbin selects it, and every build makes on LLVM_AIE_VERSION above. It is
+# kept as a fallback, and because dropping it is a separate decision from the
+# kernel work that made it unnecessary.
+#
+# It used to be required, and the history is worth keeping because it shows how
+# to read a stack failure. Two builds could not be made without it:
+#
+#   dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE=TEXT and MODEL_TYPE=SHARE
+#
+# A core tile on aie2p has 65536 bytes, shared between its buffers and its
+# stack. In the SHARE build the buffers take 63488 of them:
+#
+#     K_div_k      64   (pinned at 5376, the engine reads it)
+#     rtp_act      64   (pinned at 5440, the engine reads it)
+#     tab_a      1024
+#     tab_b      1024
+#     x_0        2304
+#     x_1        2304
+#     qw         4736
+#     y_acc     32768
+#     w         18432
+#     hx          768
+#     ---------------
+#     buffers   63488      leaving exactly 2048 for the stack
+#
+# On LLVM_AIE_VERSION this core's stack wanted 2304 bytes, not 2048: one
+# function, dq_half2 (the Q4_K dequantiser in kernel/dequant_mm_acc16.h),
+# spilled 256 more bytes of vector registers than on the older Peano. With the
+# tile 100% allocated, no address change could win back 256 bytes, so this was
+# read as impossible rather than tight.
+#
+# That read was wrong, in a useful way: it treated the demand for stack as
+# fixed. The fix was to spill less. The kt loop in dq_q_g is now rolled
+# (#pragma clang loop unroll(disable)) instead of fully unrolled, so the bfp16
+# output stream's block registers stay in registers. dq_half2 then wants 960
+# bytes, the same as on the older Peano. TEXT measures 1856 and SHARE 2048
+# against the declared 2048, and no address moved anywhere. The lesson: when a
+# stack does not fit, ask what is asking for it before you move anything.
+#
+# SHARE now has NO headroom: 24 of its 32 cores measure exactly 2048 of 2048.
+# It builds, but it is the first thing a later kernel or Peano change breaks.
+# Rolling the inner j loop as well drops dq_half2 to 192 bytes of stack and
+# costs about 700 bytes of program memory per core, if margin is ever wanted.
+#
+# Do NOT "fix" a stack error with aiecc's --no-measure-stack-size. Hiding the
+# measurement lets the stack grow into a buffer and corrupt it, silently. The
+# one exception in this tree is Bonsai/prefill_overlay, whose core really does
+# have two stacks (one op per configuration, never both at once) and whose own
+# tools/check_stack.py checks each one; its Makefile says so.
+#
+# Changing Peano does NOT move RTP buffer addresses (the allocator lives in
+# mlir-aie, not in Peano), but a stack_size you raise BECAUSE of Peano does:
+# the stack grows up from address 0 and everything above it slides. Re-run
+# tools/rtp/verify_rtp.py after any stack_size change.
+LLVM_AIE_FLM_VERSION=22.0.0.2026090201+a36c62b9
+LLVM_AIE_FLM_WHEEL_URL=https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026090201+a36c62b9-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+LLVM_AIE_FLM_WHEEL_SHA256=5b76445852a75310b3c5b8304b9f48a71c434452ecc6183b06c34892e6890200
+
+# Where both wheels are published; nothing reads this.
 LLVM_AIE_INDEX=https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
-LLVM_AIE_WHEEL_URL=https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026090201+a36c62b9-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-LLVM_AIE_WHEEL_SHA256=5b76445852a75310b3c5b8304b9f48a71c434452ecc6183b06c34892e6890200
 
-# xclbinutil, which aiecc.py runs from PATH to package the xclbin: XRT's
+# ---------------------------------------------------------------------------
+# xclbinutil, which aiecc runs from PATH to package the xclbin: XRT's
 # libxrt-utils, and the libxrt2 of the same build, from the PPA
 # build-container.yml uses for Ubuntu 24.04. The PPA
 # keeps only its latest build, so when it moves on the image build fails here

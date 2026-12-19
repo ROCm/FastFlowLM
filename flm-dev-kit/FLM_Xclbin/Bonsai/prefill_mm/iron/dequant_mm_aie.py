@@ -10,7 +10,7 @@ from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
 try:  # mlir-aie as pinned by CI
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:  # newer mlir-aie moved it
     from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref

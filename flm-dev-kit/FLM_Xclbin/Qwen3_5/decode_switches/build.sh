@@ -10,15 +10,26 @@
 #   build.sh <out dir>        out/: qwen3_5_decode.switches, qwen3_5_decode_switches_base.xclbin (the layer build's xclbin)
 #
 # Each app is built from a copy of its unit (`make kernel MODEL_TYPE=...`, its iron/ design with the unit's IRON_ARGS
-# for that MODEL_TYPE, aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees
+# for that MODEL_TYPE, aiecc with the unit's bitstream.mk flags) plus --get-txn, so the units' own build trees
 # are left alone; the toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md).
+#
+# Ported to upstream Xilinx/mlir-aie. Five toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/.
+#   5. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$HERE/build/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 export ENABLE_CHESSCC=0
 
 # build_one APP UNIT IRON_SCRIPT MODEL_TYPE
@@ -36,10 +47,8 @@ build_one() {
     # shellcheck disable=SC2086
     (cd "$unit" && python3 "iron/$script" $args) > "$out/design.mlir"
     find "$unit/build" -name '*.o' -exec cp {} "$out/" \;
-    (cd "$out" && aiecc.py $FLAGS --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
@@ -48,8 +57,9 @@ build_one lm    Qwen3_5/lm_head_npu_bin  lm_head_aie.py QWEN3_5_4B_Q4K
 
 # The engine writes the attention context length to fixed RTP addresses (qwen3_5_decoding/makefiles/bitstream.mk):
 # lm_then_layer restores this build's layer, so its RTPs must be where the engine writes them.
-grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' \
-    "$WORK"/layer/design.mlir.prj/input_with_addresses.mlir |
+# (upstream may or may not print mem_bank, so the attribute list between address and sym_name is optional)
+grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' \
+    "$WORK"/layer/input_with_addresses.mlir |
     sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' |
     awk '{ want = ($2 == "RTP_L_attn_qk") ? 53248 : 53536; n++ }
          $1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $2, $3, $1, want; bad = 1 }

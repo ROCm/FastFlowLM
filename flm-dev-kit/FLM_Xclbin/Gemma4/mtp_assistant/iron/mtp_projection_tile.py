@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import lock_acquire, lock_release, mlir_context, tile_with_location
 
@@ -28,7 +28,7 @@ def mtp_projection_compute_tile(tile: tile_with_location, mctx: mlir_context, rt
     output_cons = aie.lock(ct, lock_id=5, init=0)
     aie.lock(ct, lock_id=6, init=0)
 
-    @aie.core(ct, link_with="mtp_projection.o", stack_size=2048)
+    @aie.core(ct, stack_size=2048)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             mctx.mtp_projection(

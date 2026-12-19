@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from ml_dtypes import bfloat16
 
 from utils import comment_print, mlir_context, tile_with_location, lock_acquire, lock_release, AIE_CT_IP
@@ -79,28 +79,28 @@ class passthrough_tile(AIE_CT_IP):
         self.x_prod_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.x_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
 
-        self.core_func = ctx.func("passthrough", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.w_ty])
+        self.core_func = ctx.func("passthrough", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.w_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.core_func(self.y, self.x_ping, self.x_pong, self.w_embed, self.w_hidden)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_ping, offset = 0, len = self.D)
+                aie.dma_bd(self.x_ping, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_pong, offset = 0, len = self.D)
+                aie.dma_bd(self.x_pong, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
 
@@ -108,26 +108,26 @@ class passthrough_tile(AIE_CT_IP):
             # 2*D BD for the same reason the x side is split: each fills its own
             # buffer and releases once, and the core acquires once per half.
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[4], chain = block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[4], chain = block[6])
 
             with block[4]:
                 lock_acquire(self.w_prod_lock, 1)
-                aie.dma_bd(self.w_embed, offset = 0, len = self.D)
+                aie.dma_bd(self.w_embed, offset = 0, transfer_len = self.D)
                 lock_release(self.w_cons_lock, 1)
                 aie.next_bd(block[5])
 
             with block[5]:
                 lock_acquire(self.w_prod_lock, 1)
-                aie.dma_bd(self.w_hidden, offset = 0, len = self.D)
+                aie.dma_bd(self.w_hidden, offset = 0, transfer_len = self.D)
                 lock_release(self.w_cons_lock, 1)
                 aie.next_bd(block[4])
 
             with block[6]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[7], chain = block[8])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[7], chain = block[8])
 
             with block[7]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y, offset = 14, len = self.D + 2)
+                aie.dma_bd(self.y, offset = 14, transfer_len = self.D + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[7])
 

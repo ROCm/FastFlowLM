@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from ml_dtypes import bfloat16
 
 from utils import comment_print, mlir_context, tile_with_location, lock_acquire, lock_release, AIE_CT_IP
@@ -140,34 +140,34 @@ class rms_residual_tile(AIE_CT_IP):
         # token order. The kernel gathers them back into an array, so this
         # ordering is the ABI -- kernels/rms_residual.cc static_asserts on the
         # count rather than trusting it.
-        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty] + [self.x_ty] * L_TOKENS)
+        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty] + [self.x_ty] * L_TOKENS, link_with = link_with)
 
         # create mlir code
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.core_func(self.y, self.x_ping, self.x_pong, self.w_buffer, *self.residual)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[2])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[2])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_ping, offset = 0, len = self.D)
+                aie.dma_bd(self.x_ping, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[11])
 
             with block[11]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_pong, offset = 0, len = self.D)
+                aie.dma_bd(self.x_pong, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
 
             with block[2]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[3], chain=block[5])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[3], chain=block[5])
 
             # One weight vector per *norm*. The kernel acquires w_cons once
             # outside each norm's send pass and releases w_prod at the end of
@@ -179,20 +179,20 @@ class rms_residual_tile(AIE_CT_IP):
             # many and the surplus desynchronises the next invocation.
             with block[3]:
                 lock_acquire(self.w_prod_lock, 1)
-                aie.dma_bd(self.w_buffer, offset = 0, len = self.D)
+                aie.dma_bd(self.w_buffer, offset = 0, transfer_len = self.D)
                 lock_release(self.w_cons_lock, 1)
                 aie.next_bd(block[3])
 
 
             with block[5]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[6], chain = block[10])
 
             # Fires once per row: 1 word of packet header at y[14:16] then the
             # D-element result at y[16:]. The header is stripped by the
             # packetflow, so the replay tile sees L_TOKENS * D contiguous bf16.
             with block[6]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y, offset = 14, len = self.D + 2)
+                aie.dma_bd(self.y, offset = 14, transfer_len = self.D + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[6])
 

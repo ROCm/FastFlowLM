@@ -9,7 +9,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
 try:
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:
     from aie.helpers.dialects.scf import _for as range_
 from typing import List
@@ -58,7 +58,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[2])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[2])
 
         # the memtile sends both cores of a row the same 64 q rows; this core keeps its 32 (first half on even
         # columns) and writes the other 32 (2304 words) over and over into 99 words of junk
@@ -81,7 +81,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[2]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[3], chain=block[5])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[3], chain=block[5])
         
         with block[3]:
             lock_acquire(in_prod_lock, 1)
@@ -96,7 +96,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[3])
         
         with block[5]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[6], chain=block[8])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[6], chain=block[8])
         
         with block[6]:
             lock_acquire(o_cons_lock, 1)
@@ -146,7 +146,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         
         with block[1]:
             lock_acquire(q_prod_lock_0, 1)
@@ -161,7 +161,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
         
         with block[3]:
-            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
         
         with block[4]:
             lock_acquire(q_prod_lock_1, 1)
@@ -176,7 +176,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
         
         with block[6]:
-            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
         
         with block[7]:
             lock_acquire(q_cons_lock_0, 1)
@@ -191,7 +191,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[7])
         
         with block[9]:
-            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest=block[10], chain=block[12])
+            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest=block[10], chain=block[12])
         
         with block[10]:
             lock_acquire(q_cons_lock_1, 1)
@@ -206,7 +206,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[10])
         
         with block[12]:
-            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest=block[13], chain=block[15])
+            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest=block[13], chain=block[15])
         
         with block[13]:
             lock_acquire(q_cons_lock_2, 1)
@@ -221,7 +221,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[13])
         
         with block[15]:
-            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest=block[16], chain=block[18])
+            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 3, dest=block[16], chain=block[18])
 
         with block[16]:
             lock_acquire(q_cons_lock_3, 1)
@@ -236,7 +236,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[16])
     
         with block[18]:
-            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[19], chain=block[21])
+            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest=block[19], chain=block[21])
         
         with block[19]:
             lock_acquire(o_prod_lock_0, 1)
@@ -251,7 +251,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[19])
         
         with block[21]:
-            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[22], chain=block[24])
+            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest=block[22], chain=block[24])
         
         with block[22]:
             lock_acquire(o_prod_lock_1, 1)
@@ -266,7 +266,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[22])
         
         with block[24]:
-            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 4, dest=block[25], chain=block[27])
+            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 4, dest=block[25], chain=block[27])
         
         with block[25]:
             lock_acquire(o_prod_lock_2, 1)
@@ -281,7 +281,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[25])
         
         with block[27]:
-            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 5, dest=block[28], chain=block[30])
+            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 5, dest=block[28], chain=block[30])
 
         with block[28]:
             lock_acquire(o_prod_lock_3, 1)
@@ -296,7 +296,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[28])
 
         with block[30]:
-            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest=block[31], chain=block[33])
+            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 5, dest=block[31], chain=block[33])
         
         with block[31]:
             lock_acquire(o_cons_lock, 1)
@@ -343,7 +343,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         
         with block[1]:
             lock_acquire(in_prod_lock, 1)
@@ -358,7 +358,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
         
         with block[3]:
-            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
         
         with block[4]:
             lock_acquire(in_prod_lock, 1)
@@ -373,7 +373,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
         
         with block[6]:
-            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
         
         with block[7]:
             lock_acquire(in_cons_lock, 2)
@@ -388,7 +388,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[7])
         
         with block[9]:
-            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[10], chain=block[12])
+            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest=block[10], chain=block[12])
         
         with block[10]:
             lock_acquire(o_prod_lock_0, 1)
@@ -403,7 +403,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[10])
         
         with block[12]:
-            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[13], chain=block[15])
+            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest=block[13], chain=block[15])
         
         with block[13]:
             lock_acquire(o_prod_lock_1, 1)
@@ -418,7 +418,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[13])
         
         with block[15]:
-            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 4, dest=block[16], chain=block[18])
+            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 4, dest=block[16], chain=block[18])
         
         with block[16]:
             lock_acquire(o_prod_lock_2, 1)
@@ -433,7 +433,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[16])
         
         with block[18]:
-            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 5, dest=block[19], chain=block[21])
+            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 5, dest=block[19], chain=block[21])
         
         with block[19]:
             lock_acquire(o_prod_lock_3, 1)
@@ -448,7 +448,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[19])
         
         with block[21]:
-            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest=block[22], chain=block[24])
+            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 5, dest=block[22], chain=block[24])
         
         with block[22]:
             lock_acquire(o_cons_lock, 1)

@@ -36,10 +36,15 @@ def flow_arch():
             params_ty = mctx.data_ty('params_ty', (PARAMS, ), bf)
             rtp_ty = mctx.data_ty('rtp_ty', (16,), np.dtype[np.int32])
 
-            mctx.func("bnorm", [blk_ty] * 8 + [params_ty, rtp_ty])
+            mctx.func("bnorm", [blk_ty] * 8 + [params_ty, rtp_ty], link_with = "bnorm.o")
 
+            # The engine writes this RTP at a fixed address: package_rtp() in
+            # FLM_DLL/detail/cohere_asr_npu/npu/cohere_asr_chain.cpp ("bnorm", 24576),
+            # also locked in rtp_addresses.lock.txt. Upstream mlir-aie has no
+            # --alloc-scheme=basic-sequential, so pin it explicitly.
+            rtp_address = 24576
             for j in range(total_cols):
-                mctx.buffer(f"rtp_bnorm_{CT[0][j].row}_{CT[0][j].col}", CT[0][j], rtp_ty, use_write_rtp = True)
+                mctx.buffer(f"rtp_bnorm_{CT[0][j].row}_{CT[0][j].col}", CT[0][j], rtp_ty, use_write_rtp = True, address = rtp_address)
 
             for j in range(total_cols):
                 bnorm_cu(CT[0][j], mctx)

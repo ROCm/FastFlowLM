@@ -11,16 +11,23 @@
 #   build.sh <out dir>        out/: eg2.switches, eg2_switches_base.xclbin (the mm build's xclbin)
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS,
-# aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
+# aiecc with the unit's bitstream.mk flags) plus --get-txn, so the units' own build trees are left alone; the
 # toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md). The switches load the
 # mm app cold (cold_mm), so the engine's base hardware context only has to be an xclbin with the same partition.
+#
+# Ported to upstream Xilinx/mlir-aie:
+#   1. aiecc.py -> aiecc, --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn.
+#   2. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#   3. --alloc-scheme=basic-sequential is gone; mm_eg2 pins its buffers by address instead.
+#   4. --get-input-with-addresses is now needed (the file lands beside the xclbin).
+#   5. The core ELF symlink loop is gone: make_package.py finds elfs_main_core_C_R/ itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 MM_UNIT=Embedding_Gemma2/mm_eg2
 
 # build_one APP UNIT IRON_SCRIPT EXTRA_AIECC_FLAGS MAKE_VARS [IRON_ARGS...]
@@ -35,14 +42,13 @@ build_one() {
     mkdir -p "$out"
     python3 "$unit/iron/$script" "$@" > "$out/design.mlir"
     cp "$unit"/build/*/kernel/*.o "$out/" 2>/dev/null || cp "$unit"/build/kernel/*.o "$out/"
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    # shellcheck disable=SC2086
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_TYPE=TEXT_W16_GEGLU TEXT_W16
+build_one mm $MM_UNIT dequant_mm_aie.py "" MODEL_TYPE=TEXT_W16_GEGLU TEXT_W16
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
 python3 "$X/$MM_UNIT/check_y_out.py" "$WORK/mm"

@@ -12,10 +12,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -76,7 +76,7 @@ class aux_memtile(AIE_MT_IP):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
 
             with block[1]:
                 lock_acquire(self.down_prod_lock, self.repeats)
@@ -92,7 +92,7 @@ class aux_memtile(AIE_MT_IP):
 
 
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
 
             with block[4]:
                 lock_acquire(self.down_cons_lock, 1)
@@ -103,7 +103,7 @@ class aux_memtile(AIE_MT_IP):
 
 
             with block[6]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[7], chain = block[8])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[7], chain = block[8])
 
             with block[7]:
                 lock_acquire(self.q_prod_lock, 1)
@@ -112,43 +112,43 @@ class aux_memtile(AIE_MT_IP):
                 aie.next_bd(block[7])
 
             with block[8]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[9], chain = block[10])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[9], chain = block[10])
 
             with block[9]:
                 lock_acquire(self.q_cons_lock_0, 1)
-                aie.dma_bd(self.q_buffer, offset = 0, len = self.q_heads_len, dimensions = self.q_out_order)
+                aie.dma_bd(self.q_buffer, offset = 0, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_out_order], strides = [dim[1] for dim in self.q_out_order])
                 lock_release(self.q_cons_lock_1, 1)
                 aie.next_bd(block[9])
 
             with block[10]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[11], chain = block[16])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest = block[11], chain = block[16])
 
             with block[11]:
                 lock_acquire(self.q_cons_lock_1, 1)
-                aie.dma_bd(self.q_buffer, offset = self.q_offset, len = self.q_heads_len, dimensions = self.q_out_order)
+                aie.dma_bd(self.q_buffer, offset = self.q_offset, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_out_order], strides = [dim[1] for dim in self.q_out_order])
                 lock_release(self.q_prod_lock, 1)
                 aie.next_bd(block[11])
 
             with block[16]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest = block[17], chain = block[18])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest = block[17], chain = block[18])
 
             with block[17]:
                 lock_acquire(self.o_prod_lock_0, self.repeats)
-                aie.dma_bd(self.o_buffer, offset = 0, len = self.DQ // 2)
+                aie.dma_bd(self.o_buffer, offset = 0, transfer_len = self.DQ // 2)
                 lock_release(self.o_prod_lock_1, 1)
                 aie.next_bd(block[17])
 
             with block[18]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest = block[19], chain = block[24])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest = block[19], chain = block[24])
 
             with block[19]:
                 lock_acquire(self.o_prod_lock_1, 1)
-                aie.dma_bd(self.o_buffer, offset = self.DQ // 2, len = self.DQ // 2)
+                aie.dma_bd(self.o_buffer, offset = self.DQ // 2, transfer_len = self.DQ // 2)
                 lock_release(self.o_cons_lock, self.repeats)
                 aie.next_bd(block[19])
 
             with block[24]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest = block[25], chain = block[26])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 5, dest = block[25], chain = block[26])
 
             with block[25]:
                 lock_acquire(self.o_cons_lock, 1)

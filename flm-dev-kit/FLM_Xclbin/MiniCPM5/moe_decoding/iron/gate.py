@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
@@ -49,19 +49,20 @@ class gate_tile(AIE_CT_IP):
         self.gated_attn_out_prod_lock = aie.lock(self.ct, lock_id = 4, init = self.repeats)
         self.gated_attn_out_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
 
-        self.gate = ctx.func(link_with[:-2], [self.gate_ty, self.gate_ty, self.gate_ty])
+        self.gate = ctx.func(link_with[:-2], [self.gate_ty, self.gate_ty, self.gate_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.gate(self.gated_attn_out_buffer, self.gate_buffer, self.attn_out_buffer)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
             with block[1]:
                 lock_acquire(self.gate_prod_lock, 1)
                 aie.dma_bd(self.gate_buffer)
@@ -69,7 +70,7 @@ class gate_tile(AIE_CT_IP):
                 aie.next_bd(block[1])
 
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[3], chain = block[4])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[3], chain = block[4])
 
             with block[3]:
                 lock_acquire(self.attn_out_prod_lock, 1)
@@ -78,7 +79,7 @@ class gate_tile(AIE_CT_IP):
                 aie.next_bd(block[3])
 
             with block[4]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[5], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[5], chain = block[6])
 
             with block[5]:
                 lock_acquire(self.gated_attn_out_cons_lock, 1)
