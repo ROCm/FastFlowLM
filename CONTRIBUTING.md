@@ -39,8 +39,8 @@ To choose the models the NPU tests run, put a line in the PR description such as
 adds, in the suites your change reaches, instead of its own pick; a comment on the PR lists what
 of that pick the line leaves untested, with the model that would cover it. A model that is not in
 `src/model_list.json` fails the run. The merge queue tests the same list, so after editing the
-line, re-run the PR's checks before queueing it. Details: the NPU test
-[README](.github/script/npu_test/README.md).
+line, re-run the PR's checks with **Re-run all jobs** (re-running failed jobs keeps the list the
+run read) before queueing it. Details: the NPU test [README](.github/script/npu_test/README.md).
 
 ## Gotchas
 

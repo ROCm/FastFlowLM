@@ -130,13 +130,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # without it. The changes job reads the description through the API when
 # the run starts ("Read the pull request's description"), reports in its
 # summary what of the usual selection no listed model covers, and so does
-# devkit-stage for the kernels it stages; test-models-comment.yml posts both
-# as one comment on the pull request, which records the list the run
-# tested. A merge queue entry with a line fails unless its pull request's
-# last run on its head tested the same list ("Check the Test models line
-# against the pull request's run"): an edit of the description starts no
-# run.
-# Without a line, nothing here changes.
+# devkit-stage for what it stages and the suites and engines that adds;
+# test-models-comment.yml posts both as one comment on the pull request,
+# which records the list the run tested. A merge queue entry with a line
+# fails unless its pull request's last run on its head tested the same list
+# ("Check the Test models line against the pull request's run"): an edit of
+# the description starts no run. Without a line, nothing here changes.
 #
 # Prebuilt binaries (flm-dev-kit/AGENTS.md, "Prebuilt binaries"): the engine
 # libraries in src/lib/{xrt,hrx}/ and the kernels in src/xclbins/ are never
@@ -1680,8 +1679,11 @@ jobs:
           PANEL: ${{ needs.changes.outputs.panel }}
           # A Test models line: the product test jobs test its NPU models
           # (changes test-models) instead of this job's families, required and
-          # kernel models, and this job reports the staged kernels none of
-          # them loads, for the pull request's Test models comment.
+          # kernel models, and this job reports what of its selection none of
+          # them covers (the staged kernels, the panel and the suites' own
+          # models of the suites it adds, the engines it requires a model
+          # of) and the listed models no suite the jobs run loads, for the
+          # pull request's Test models comment.
           TEST_MODELS_LIST: ${{ needs.changes.outputs.test-models-list }}
           TEST_MODELS: ${{ needs.changes.outputs.test-models }}
         run: |
@@ -1701,8 +1703,9 @@ jobs:
           [ "${FULL_REFRESH}" = true ] && args+=(--require-all --full-refresh)
           python3 .github/script/ci/devkit_stage.py "${args[@]}"
 
-      # devkit_stage.py's Test models report (the staged kernels no model of
-      # the line loads), which test-models-comment.yml posts with changes'.
+      # devkit_stage.py's Test models report (what of its selection no model
+      # of the line covers), which test-models-comment.yml posts with
+      # changes'.
       - name: Upload the Test models report
         if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.test-models-list != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

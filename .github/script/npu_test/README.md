@@ -205,18 +205,22 @@ builds, the dev-kit staging and the swap are as without the line, so the
 listed models run on the staged binaries. `.github/script/ci/changes.py`
 ("The Test models line") still works out the usual selection, and the
 changes job's summary and a comment on the pull request
-(`test-models-comment.yml`, with devkit-stage's staged kernels) list what of
-it no listed model covers (a family, a changed or staged kernel output, a
-dev-kit engine, a panel, Test Windows HIPEP, the models-from-source jobs)
-with the smallest model that would. The line counts in any markdown
+(`test-models-comment.yml`, with devkit-stage's staged kernels, suites and
+engines) list what of it no listed model covers (a family, an edited
+catalog entry, a changed or staged kernel output, a dev-kit engine, a panel,
+a selected suite's own models, Test Windows HIPEP, the models-from-source
+jobs) with the smallest model that would, and the listed models no job
+loads (no suite of their kind runs). The line counts in any markdown
 decoration (a bullet, a quote, bold, code), and not in an HTML comment or a
 code block (fenced, or indented four spaces after a blank line, as above:
 in a list too, so start the line within three spaces of the bullet's
 text); a model the catalog lacks fails the run, naming the closest ones.
 The description is read when a run starts and an edit of it starts none, so
-after editing the line re-run the pull request's checks: the merge queue
-fails an entry whose list differs from the one its pull request's last run
-tested ("the test list changed after the last PR run; re-run the PR").
+after editing the line re-run the pull request's checks with Re-run all
+jobs (Re-run failed jobs keeps the changes job, and the list it read): the
+merge queue fails an entry whose list differs from the one its pull
+request's last run tested ("the test list changed after the last PR run;
+re-run the PR").
 
 ## HIPEP bench
 

@@ -2924,6 +2924,11 @@ class Decision:
     # oga-hipep backend runs (Test Windows HIPEP's); the NPU runs the rest.
     test_models: Optional[list] = None
     test_gpu: list = field(default_factory=list)
+    # The catalog entries model_list.json has on both sides, edited: their
+    # families run in full (families), and the Test models report names each
+    # that no listed model is and that has no new weights (new_models, which
+    # join the list; models_line_report). In no output.
+    edited_models: set = field(default_factory=set)
 
     def unconfine(self, why: str, kind: str) -> None:
         """A changed product file reaches beyond the families it names: why
@@ -3198,6 +3203,7 @@ class Decision:
         self.deb = False
         self.msi = False
         self.api_modules = []
+        self.edited_models = set()
         if carried:
             self.reasons.append(f"verified dev-kit swap, carried from swap {carried[:10]}: the head is no swap commit, "
                                 "but nothing it changed since needs a test (devkit_swap.py verify --carry): no "
@@ -5852,6 +5858,7 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
                 d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too", full=True)
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
+            d.edited_models |= {mid for mid, entry in head_catalog.items() if mid in base and base[mid] != entry}
             d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog), head_catalog)
             moved = moved_onto_gpu(base, head_catalog)
             if moved:
@@ -5963,8 +5970,8 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # model covers (models_line_report): in the changes job's summary, and in
 # the pull request's Test models comment, which test-models-comment.yml
 # posts from that report and devkit-stage's (devkit_stage.py --test-models:
-# the kernels it stages). Without a line every output is as it was and the
-# test_models ones are empty.
+# the kernels it stages, and the suites and engines that adds). Without a
+# line every output is as it was and the test_models ones are empty.
 #
 # The changes job reads the description through the API when the run starts
 # (a re-run replays the event that started the run, and the event's copy of
@@ -6031,9 +6038,35 @@ SOURCE_TEST_MODELS = ("gemma4-it:e2b", "gemma4-it:e4b")
 EXTENSION_TEST_MODEL = "gemma4-open-it:e2b"
 # npu_test plan.py PANELS, whose models a panel's chat suite runs (this file
 # cannot import npu_test, as one_kernel_model_per_family says;
-# test_changes.py keeps the two equal).
+# test_models_line.py keeps the two equal).
 PANEL_MODELS = {"server": ("qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"),
                 "http": ("qwen3:0.6b",), "model": ("qwen3:0.6b",)}
+# The models each suite besides chat runs of its own on a pull request's pr
+# tier that is not families_only, as npu_test plan.py's Plan.suite gives
+# them with no family touched and no model required (fixed_suite_models;
+# test_models_line.py checks it against Plan): SUITE_MODELS' pr lists, the
+# api suite's by OS (API_PR_BY_OS: Linux's, then Windows'), and the asr
+# suite's two (whisper's, then asr_chat's). With the server or http panel
+# asr_chat runs gemma4-it:e2b alone (PANEL_ASR_CHAT) unless the change
+# reaches speech code (asr_full), which adds PANEL_ASR_SPEECH
+# (ASR_CHAT_SPEECH); the stand-in panel (model) runs its model in api and
+# prefix_cache (STAND_IN_SUITES) and no other suite's own models.
+SUITE_PR_MODELS = {
+    "serving": ("qwen3:0.6b", "llama3.2:1b"),
+    "prefix_cache": ("qwen3:0.6b", "gemma4-it:e2b"),
+    "api": ("gemma4-it:e2b", "qwen3:0.6b"),
+    "embedding": ("embed-gemma:300m",),
+    "rerank": (),
+    "decision": ("d3:lite", "d1-omni:600m"),
+    "asr": ("whisper-v3:turbo", "gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"),
+    "shutdown": (),
+}
+PANEL_ASR_SPEECH = ("gemma4-it:e4b", "gemma4-it:12b")
+STAND_IN_SUITES = ("api", "prefix_cache")
+# The draft package of a family of two kinds of drafter
+# (TWO_DRAFTER_FAMILIES) that holds this is an MTP assistant
+# (load_mtp_assistant); one without it, a DFlash draft (drafter_kind).
+MTP_DRAFT_FILE = "mtp_weight.q4nx"
 # The Test models comment (test-models-comment.yml): its first line, by which
 # it is found, the account that writes it, and the record of the list the
 # pull request run it reports tested, on a line of its own: the run and
@@ -6061,9 +6094,14 @@ REPORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}(?: [A-Za-z0-9._:/
 TEST_MODELS_JOBS = ("npu", "hipep", "source", "bench")
 # What a list can leave untested (models_line_report's items): what the
 # reach is, and what the usual selection runs for it ({via}: render_item).
+# render_models_report makes one row of the items with the same what and
+# subject (a family both one model of which runs and whose engine is
+# rebuilt).
 TEST_MODELS_KINDS = {
     "family": ("family", "every model of it runs: the change edits its catalog entries, a changed test's suite "
-                         "needs it, or it is a draft family of two kinds of drafter"),
+                         "needs it, or it is a draft family of two kinds of drafter, which one model of each kind "
+                         "covers"),
+    "entry": ("catalog entry", "the change edits it: every model of its family runs, it among them"),
     "one-model": ("family", "the change reaches it through code every model of it runs (its frontend or "
                             "engine): one model of it runs"),
     "kernel": ("changed kernel", "the smallest model that loads it runs{via}"),
@@ -6072,9 +6110,13 @@ TEST_MODELS_KINDS = {
     "engine": ("family", "the dev-kit engines it runs are rebuilt from changed source and staged into the "
                          "product builds{via}: one model of it runs"),
     "panel": ("panel", "code no model family owns changed{via}: the chat suite runs the panel's models"),
-    "tier": ("the pr tier", "the change reaches beyond the families it names{via}: the pr tier's own models run "
-                            "(one model of every engine family in chat, each selected suite's fixed models)"),
-    "hipep": ("Test Windows HIPEP", "the change reaches the oga-hipep backend: its smoke test runs"),
+    "suite": ("suite", "the change selects it, and it runs its own models{via}"),
+    "tier": ("the pr tier", "the change reaches beyond the families it names{via}: the chat suite runs one model "
+                            "of every engine family"),
+    "hipep": ("Test Windows HIPEP", "the change reaches the oga-hipep backend: its smoke test runs (the smoke "
+                                    "model, and the smallest model of each oga-hipep family the change touches)"),
+    "hipep-panel": ("Test Windows HIPEP", "the change reaches the oga-hipep backend in a way not known file by "
+                                          "file: its whole GPU panel runs"),
     "source": ("the models-from-source jobs", "the change reaches the Gemma4e engine built from source: they test "
                                               "their models"),
     "extension": ("the model-extension jobs", "they test the extension's own model, which no catalog lists and a "
@@ -6089,6 +6131,7 @@ TEST_MODELS_KINDS = {
 TEST_MODELS_UNTESTED = {
     "hipep": "the change does not reach Test Windows HIPEP, the only job that runs an oga-hipep model",
     "npu": "the change runs no NPU suite, so no NPU test job runs it",
+    "kind": "no suite the change selects runs a model of its kind, so no NPU test job loads it",
 }
 # What a line CI cannot use is (ModelsLineError.kind), as the comment says it.
 TEST_MODELS_ERRORS = {
@@ -6270,6 +6313,79 @@ def first_path(text: Optional[str]) -> Optional[str]:
     return m.group(1) if m and REPORT_NAME.fullmatch(m.group(1)) else None
 
 
+def fixed_suite_models(suite: str, panel: str, asr_full: bool) -> tuple:
+    """The models a suite besides chat runs of its own (SUITE_PR_MODELS) on
+    either OS, on a pull request that is not families_only: with panel
+    (changes panel), or the whole pr tier when it is ""."""
+    if panel == "model":
+        return PANEL_MODELS["model"] if suite in STAND_IN_SUITES else ()
+    models = SUITE_PR_MODELS.get(suite, ())
+    if suite == "asr" and panel and not asr_full:
+        models = tuple(m for m in models if m not in PANEL_ASR_SPEECH)
+    return models
+
+
+def selected_suites(value: str) -> set:
+    """The suites a suites output names ("all", "none" or a list)."""
+    if value == "all":
+        return set(SUITES)
+    return {s for s in value.split(",") if s and s != "none"}
+
+
+def listed_suites(model: str, entry: dict) -> set:
+    """The suites the NPU test jobs run a listed model in, when the change
+    selects them: every suite of its kind (model_suites), and serving too
+    for a model of its own list."""
+    return model_suites(entry) | ({"serving"} if model in SUITE_PR_MODELS["serving"] else set())
+
+
+def drafter_kind(entry: dict) -> str:
+    """The drafter a model of a TWO_DRAFTER_FAMILIES family is: "mtp" for a
+    draft package with MTP_DRAFT_FILE, else "dflash"."""
+    files = entry.get("files")
+    return "mtp" if isinstance(files, list) and MTP_DRAFT_FILE in files else "dflash"
+
+
+def family_cover(name: str, catalog: dict[str, dict], runs: set, tested: set) -> list:
+    """The model a runner runs (runs) that would cover family name when no
+    tested model is of it, its smallest (download_size); for a family of two
+    kinds of drafter (TWO_DRAFTER_FAMILIES), the smallest of each kind no
+    tested model is. [] when the tested models cover it."""
+    models = sorted((m for m, e in catalog.items() if m in runs and family_of(e) == name),
+                    key=lambda m: (download_size(catalog, m), m))
+    if name not in TWO_DRAFTER_FAMILIES:
+        return models[:1] if not tested & set(models) else []
+    kinds: dict = {}
+    for model in models:
+        kinds.setdefault(drafter_kind(catalog[model]), []).append(model)
+    return sorted((ms[0] for ms in kinds.values() if not tested & set(ms)),
+                  key=lambda m: (download_size(catalog, m), m))
+
+
+def suite_items(suites: Iterable[str], panel: str, asr_full: bool, tested: set, runs: set,
+                why: Iterable[str] = ()) -> list:
+    """The items of the models a pull request's selected suites (suites) run
+    of their own, when it is not families_only: the panel's (panel, every
+    one of them) when chat runs, and each other suite's own
+    (fixed_suite_models) no tested model is, less the panel's already named;
+    of the models a runner runs (runs), as npu_test plan.py keeps only the
+    catalog's. why: what reached beyond the families (the panel item's
+    via)."""
+    suites = set(suites)
+    items, named = [], []
+    if panel and "chat" in suites:
+        named = [m for m in PANEL_MODELS[panel] if m in runs and m not in tested]
+        if named:
+            items.append({"kind": "panel", "subject": panel, "via": list(why), "cover": named})
+    for suite in SUITES:
+        if suite != "chat" and suite in suites:
+            missing = [m for m in fixed_suite_models(suite, panel, asr_full)
+                       if m in runs and m not in tested and m not in named]
+            if missing:
+                items.append({"kind": "suite", "subject": suite, "via": [panel] if panel else [], "cover": missing})
+    return items
+
+
 def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[DevkitEngines]) -> dict:
     """The report of a run with a Test models line: the line's models
     (list), those added for their new weights (added), what each test job
@@ -6277,20 +6393,38 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
     models-from-source jobs, the benches) and whether it runs (runs), and
     the items: what the change reaches that the usual selection tests and no
     model the jobs test covers, each with the smallest model a runner runs
-    that would (cover, by download_size), or the models a panel, the HIPEP
-    smoke test or the models-from-source jobs would run. A family counts as
-    covered by any of its models, a kernel output by any model that loads
-    it, a panel only by all of its models. Listed models no job runs are
-    items too (untested). JSON, for render_models_report (the changes job's
-    summary) and the pull request's comment (test-models-comment.yml)."""
-    tested = set(d.models_npu()) | set(d.models_hipep())
+    that would (cover, by download_size), or the models a panel, a suite of
+    its own, the HIPEP smoke test or the models-from-source jobs would run.
+
+    A listed model is tested when it loads: an NPU one in a suite of its
+    kind the change selects (listed_suites; any while the dev kit may stage
+    more, which devkit_stage.py --test-models then reports), an oga-hipep
+    one when Test Windows HIPEP runs. A family counts as covered by any of
+    its tested models (one of each kind of drafter for TWO_DRAFTER_FAMILIES),
+    but a catalog entry the change edits only by itself (entry); a kernel
+    output by any that loads it; a panel, a suite's own models and the HIPEP
+    smoke model only by themselves, a family the smoke test adds a model of
+    by any of its own. A family a kernel's item names a model of is that
+    item's (npu_test plan.py: the kernel pick stands for its family). With
+    every dev-kit engine rebuilt (devkit_everything) no engine's family is
+    an item: the jobs run the panel (devkit_stage.py: no model per engine),
+    or the whole tier, whose engines devkit_stage.py reports. Listed models
+    no job loads are items too (untested). JSON, for render_models_report
+    (the changes job's summary) and the pull request's comment
+    (test-models-comment.yml)."""
     runs = set(split_downloads(catalog, catalog)[0])
+    suites = selected_suites(d.suites_value())
+    product = d.run_tests and bool(suites)
+    if d.devkit_stage():
+        loaded = d.models_npu()
+    elif product:
+        loaded = [m for m in d.models_npu() if m in catalog and listed_suites(m, catalog[m]) & suites]
+    else:
+        loaded = []
+    tested = set(loaded) | (set(d.models_hipep()) if d.runs_hipep() else set())
 
     def size(model: str) -> tuple:
         return download_size(catalog, model), model
-
-    def own(name: str) -> list:
-        return sorted((m for m, e in catalog.items() if m in runs and family_of(e) == name), key=size)
 
     items: list = []
 
@@ -6298,19 +6432,17 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
         items.append({"kind": kind, "subject": subject, "via": list(via), "cover": list(cover)})
 
     def family(kind: str, name: str, via: Iterable[str] = ()) -> None:
-        models = own(name)
-        if models and not tested & set(models):
-            add(kind, name, models[:1], via)
+        cover = family_cover(name, catalog, runs, tested)
+        if cover:
+            add(kind, name, cover, via)
 
-    product = d.run_tests and d.suites_value() != "none"
     if product:
         for name in sorted(d.full_families()):
             family("family", name)
-        # A family a kernel pick stands for (npu_test plan.py) is the
-        # kernel's item, not its own.
-        picks, _ = d.kernel_selection()
-        for name in sorted(d.one_model_families() - {d.kernel_models.get(m) for m in picks}):
-            family("one-model", name)
+        for model in sorted(d.edited_models):
+            if model in runs and model not in tested and model not in d.new_models:
+                add("entry", model, [model])
+        kernels: list = []
         if d.kernel_outputs is None:
             reached: dict = {}
             for model, name in d.kernel_models.items():
@@ -6318,33 +6450,53 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
                     reached.setdefault(name, []).append(model)
             for name, models in sorted(reached.items()):
                 if not tested & set(models):
-                    add("kernel-family", name, [min(models, key=size)])
+                    kernels.append({"kind": "kernel-family", "subject": name, "via": [],
+                                    "cover": [min(models, key=size)]})
         else:
             for output, loaders in sorted(d.kernel_outputs.items()):
                 models = sorted((m for m in loaders if m in runs), key=size)
                 if models and not tested & set(models):
-                    add("kernel", output, models[:1], models)
+                    kernels.append({"kind": "kernel", "subject": output, "via": models, "cover": models[:1]})
+        named = {family_of(catalog[m]) for item in kernels for m in item["cover"] if m in catalog}
+        for name in sorted(d.one_model_families() - named):
+            family("one-model", name)
+        items += kernels
         why = first_path(d.unconfined)
-        if d.panel():
-            missing = [m for m in PANEL_MODELS.get(d.panel(), ()) if m not in tested]
+        if not d.families_only():
+            # Chat runs when the dev kit stages too (devkit_stage.py), which
+            # reports the suites it adds.
+            items += suite_items(suites | ({"chat"} if d.devkit_stage() else set()), d.panel(), d.asr_full,
+                                 tested, runs, [why] if why else [])
+            if not d.panel():
+                where = first_path(d.tier_block) or why
+                add("tier", "pr", [], [where] if where else [])
+    if not d.devkit_everything:
+        for name in sorted(d.devkit_families):
+            family("engine", name, rebuilt_engines(engines, name, d.devkit_build))
+    if d.runs_hipep():
+        hipep = set(d.models_hipep())
+        if d.hipep_full:
+            add("hipep-panel", "oga-hipep", [])
+        else:
+            missing = []
+            for model in (m for m in d.hipep_smoke().split(",") if m):
+                name = family_of(catalog.get(model) or {})
+                if model in hipep or (model != HIPEP_SMOKE_MODEL and name and any(
+                        family_of(catalog.get(m) or {}) == name for m in hipep)):
+                    continue
+                missing.append(model)
             if missing:
-                add("panel", d.panel(), missing, [why] if why else [])
-        elif not d.families_only():
-            where = first_path(d.tier_block) or why
-            add("tier", "pr", [], [where] if where else [])
-    for name in sorted(d.devkit_families):
-        family("engine", name, rebuilt_engines(engines, name, d.devkit_build))
-    if d.runs_hipep() and not d.models_hipep():
-        add("hipep", "oga-hipep", [m for m in d.hipep_smoke().split(",") if m] or [HIPEP_SMOKE_MODEL])
+                add("hipep", "oga-hipep", missing)
     if d.run_tests and d.source_build:
         if not d.models_source():
             add("source", "models-from-source", SOURCE_TEST_MODELS)
         add("extension", EXTENSION_TEST_MODEL, [])
     for model in d.test_models or ():
-        if model in d.test_gpu and not d.runs_hipep():
-            add("untested", model, [], ["hipep"])
-        elif model not in d.test_gpu and not (product or d.devkit_stage()):
-            add("untested", model, [], ["npu"])
+        if model in d.test_gpu:
+            if not d.runs_hipep():
+                add("untested", model, [], ["hipep"])
+        elif model not in tested and not d.devkit_stage():
+            add("untested", model, [], ["kind" if product else "npu"])
     # A verified dev-kit swap (skip_for_swap) builds and tests nothing: its
     # verdict is the run's that tested the commit the swap was made on, and
     # so is the list the comment records for it (carried).
@@ -6432,24 +6584,35 @@ def _code(names: Iterable[str], limit: int = 0) -> str:
     return ", ".join(f"`{n}`" for n in shown) + more
 
 
-def render_item(item: dict) -> str:
-    """One item of a report as a table row: what, why the usual selection
-    tests it, and the models that would cover it. Text of this file's, and
-    the item's names in code spans."""
-    what, why = TEST_MODELS_KINDS[item["kind"]]
+def item_text(item: dict) -> str:
+    """Why the usual selection tests an item (TEST_MODELS_KINDS, with its
+    via). Text of this file's, and the item's names in code spans."""
+    why = TEST_MODELS_KINDS[item["kind"]][1]
     via = item["via"]
     if item["kind"] == "untested":
-        text = TEST_MODELS_UNTESTED[via[0]]
-    elif item["kind"] in ("kernel", "staged-kernel"):
-        text = why.format(via=f" (loaded by {_code(via, 6)})" if via else "")
-    elif item["kind"] == "engine":
-        text = why.format(via=f" ({_code(via, 6)})" if via else "")
-    elif item["kind"] in ("panel", "tier"):
-        text = why.format(via=f" (e.g. {_code(via[:1])})" if via else "")
-    else:
-        text = why
-    cover = _code(item["cover"], 6) or "none: delete the line for the usual selection"
-    return f"| {what} `{item['subject']}` | {text} | {cover} |"
+        return TEST_MODELS_UNTESTED[via[0]]
+    if item["kind"] in ("kernel", "staged-kernel"):
+        return why.format(via=f" (loaded by {_code(via, 6)})" if via else "")
+    if item["kind"] == "engine":
+        return why.format(via=f" ({_code(via, 6)})" if via else "")
+    if item["kind"] in ("panel", "tier"):
+        return why.format(via=f" (e.g. {_code(via[:1])})" if via else "")
+    if item["kind"] == "suite":
+        return why.format(via=f" beside the {_code(via[:1])} panel" if via else " (the whole pr tier)")
+    return why
+
+
+def item_row(what: str, subject: str, texts: Iterable[str], cover: Iterable[str]) -> str:
+    """A report's table row: what, why the usual selection tests it (for a
+    listed model no job loads, why), and the models that would cover it."""
+    empty = ("none: take it off the line" if what == TEST_MODELS_KINDS["untested"][0]
+             else "none: delete the line for the usual selection")
+    return f"| {what} `{subject}` | {'; '.join(texts)} | {_code(cover, 6) or empty} |"
+
+
+def render_item(item: dict) -> str:
+    """One item of a report as a table row (item_row)."""
+    return item_row(TEST_MODELS_KINDS[item["kind"]][0], item["subject"], [item_text(item)], item["cover"])
 
 
 def render_models_report(report: Optional[dict], staged: Optional[dict] = None) -> str:
@@ -6469,9 +6632,12 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
                 f"tests nothing, so the line ({_code(report['list'])}) picks nothing here. The pull request's Test "
                 "models comment records the list of the run whose verdict it carries, which the merge queue "
                 "checks its own against.\n")
+    items = (report or {}).get("items", []) + (staged or {}).get("items", [])
+    # A listed model no job loads (untested) is in no job's row.
+    untested = {item["subject"] for item in items if item["kind"] == "untested"}
     if report is not None:
         def job(key: str, what: str) -> str:
-            models = report["jobs"][key]
+            models = [m for m in report["jobs"][key] if m not in untested]
             if not report["runs"][key]:
                 state = "does not run for this change" + (f" ({_code(models)} listed)" if models else "")
             else:
@@ -6492,14 +6658,21 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
             out.append(f"| Dev-kit benches (when on) | {_code(report['jobs']['bench']) or 'none'}"
                        + (f" of the picks {_code(picks)}" if picks else "") + " |")
         out.append("")
-    items = (report or {}).get("items", []) + (staged or {}).get("items", [])
-    seen: set = set()
-    rows = []
+    # One row per what and subject, both reports' items merged: one reason
+    # per kind (the vias of its items together), and the models that would
+    # cover them.
+    merged: dict = {}
     for item in items:
-        key = (item["kind"], item["subject"])
-        if key not in seen:
-            seen.add(key)
-            rows.append(render_item(item))
+        kinds = merged.setdefault((TEST_MODELS_KINDS[item["kind"]][0], item["subject"]), {})
+        via, cover = kinds.setdefault(item["kind"], ([], []))
+        via += [v for v in item["via"] if v not in via]
+        cover += [m for m in item["cover"] if m not in cover]
+    rows = []
+    for (what, subject), kinds in merged.items():
+        texts = [item_text({"kind": kind, "subject": subject, "via": via, "cover": cover})
+                 for kind, (via, cover) in kinds.items()]
+        cover = list(dict.fromkeys(m for _, models in kinds.values() for m in models))
+        rows.append(item_row(what, subject, texts, cover))
     if rows:
         out += ["**Not covered by the list.** What the change reaches that the usual selection tests and no "
                 "model of the list does (add a model on the right to the line to cover it, or delete the line "

@@ -5,10 +5,13 @@ how changes.py reads it from the description, what it outputs with and
 without it (nothing changes without one), its report of what the usual
 selection would test that no listed model covers, the comment
 test-models-comment.yml renders from that report (main's code, the report
-anyone's), the merge queue's check against the pull request's run, the
-shadow selector's agreement, what npu_test runs for the listed models, the
-staged kernels devkit_stage.py reports, and the wiring in build-and-test.yml,
-detect-changes and the comment workflow, evaluated as GitHub would.
+anyone's), the merge queue's check against the pull request's last run,
+the shadow selector's agreement, what npu_test runs for the listed models
+(and changes.py's copy of it: each suite's own models, the suites a listed
+model loads in), what devkit_stage.py reports of its selection, and the
+wiring in build-and-test.yml, detect-changes and the comment workflow,
+evaluated as GitHub would (the comment workflow's scripts run with a fake
+gh).
 
     python3 .github/script/ci/test_models_line.py
 """
@@ -23,7 +26,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -58,18 +60,29 @@ def model_list(**entries) -> str:
     return json.dumps({"model_path": "models", "models": models})
 
 
-CATALOG = model_list(
-    **{"qwen3__0.6b": ("qwen3", 0.6), "qwen3__4b": ("qwen3", 4),
-       "qwen3.5__0.8b": ("qwen3.5", 0.8), "qwen3.5__2b": ("qwen3.5", 2), "qwen3.5__4b": ("qwen3.5", 4),
-       "qwen3.5-dflash2__9b": ("qwen3.5-dflash2", 1, {"base_model": "qwen3.5:9b"}),
-       "qwen3.5__9b": ("qwen3.5", 9),
-       "d3__edge": ("d3", 0.6, {"label": ["decision"]}), "d3__lite": ("d3", 0.8, {"label": ["decision"]}),
-       "whisper-v3__turbo": ("whisper-v3", 0.6, {"label": ["transcription"], "asr": True}),
-       "gemma4-it__e2b": ("gemma4e", 3, {"asr": True}), "gemma4-it__e4b": ("gemma4e", 5, {"asr": True}),
-       "lfm3__1.7b": ("lfm3", 1.7),
-       "qwen3.5-oga-hipep__9b": ("qwen3.5", 7.5),
-       "minicpm-v-4.7-oga-hipep__1b": ("minicpm-v-4.7", 1),
-       "qwen3-core__0.6b": ("qwen3", 0.6, {"supported_platforms": ["dev04"]})})
+ENTRIES = {
+    "qwen3__0.6b": ("qwen3", 0.6), "qwen3__4b": ("qwen3", 4),
+    "qwen3.5__0.8b": ("qwen3.5", 0.8), "qwen3.5__2b": ("qwen3.5", 2), "qwen3.5__4b": ("qwen3.5", 4),
+    "qwen3.5-dflash2__9b": ("qwen3.5-dflash2", 1, {"base_model": "qwen3.5:9b"}),
+    "qwen3.5__9b": ("qwen3.5", 9),
+    "d3__edge": ("d3", 0.6, {"label": ["decision"]}), "d3__lite": ("d3", 0.8, {"label": ["decision"]}),
+    "whisper-v3__turbo": ("whisper-v3", 0.6, {"label": ["transcription"], "asr": True}),
+    "gemma4-it__e2b": ("gemma4e", 3, {"asr": True}), "gemma4-it__e4b": ("gemma4e", 5, {"asr": True}),
+    "lfm3__1.7b": ("lfm3", 1.7),
+    "qwen3.5-oga-hipep__9b": ("qwen3.5", 7.5),
+    "minicpm-v-4.7-oga-hipep__1b": ("minicpm-v-4.7", 1),
+    "qwen3-core__0.6b": ("qwen3", 0.6, {"supported_platforms": ["dev04"]})}
+CATALOG = model_list(**ENTRIES)
+# With the models of the suites' own lists, and a family of two kinds of
+# drafter (TWO_DRAFTER_FAMILIES).
+WIDE = model_list(**ENTRIES, **{
+    "llama3.2__1b": ("llama3", 1), "embed-gemma__300m": ("embed-gemma", 0.3, {"label": ["embeddings"]}),
+    "d1-omni__600m": ("d1", 0.6, {"label": ["decision"]}), "gemma4-it__12b": ("gemma4-12b", 12, {"asr": True}),
+    "gemma4e-flash__e2b": ("gemma4e-flash", 3.5, {"asr": True}),
+    "gemma4-mtp__e4b": ("gemma4e-dflash", 0.16, {"base_model": "gemma4-it:e4b",
+                                                 "files": ["config.json", "mtp_weight.q4nx"]}),
+    "nemotron3.5-bolt-dflash__e4b": ("gemma4e-dflash", 0.27, {"base_model": "gemma4-it:e4b",
+                                                              "files": ["config.json", "dflash_weight.q4nx"]})})
 
 
 def decision(**fields) -> changes.Decision:
@@ -169,18 +182,28 @@ class Line(unittest.TestCase):
         # Every pull request's and merge queue entry's changes job reads its
         # description, line or none: runs of decoration, quote markers,
         # bullets or white space that a backtracking pattern could split
-        # many ways (40 underscores once took hours), and long tags.
-        bodies = ["*" * 100000, "_" * 100000, "`" * 100000, "~" * 100000, "> " + "`" * 100000,
-                  " " * 100000 + "x", "\t" * 100000 + "x", "> " * 50000 + "x", ">" + " " * 100000 + "x",
-                  "- " * 50000, "* " * 50000, "1." * 50000, "<!--" * 25000, "```\n" * 30000,
-                  "**Test models" + "*" * 100000, "Test models" + " " * 100000 + "x",
-                  "\n".join(["_" * 40] * 2000), "Test models: a" + "!" * 100000 + "b",
-                  "Test models:" + " ," * 50000 + " a:1"]
-        start = time.perf_counter()
-        for body in bodies:
-            self.tags(body)
-        self.assertLess(time.perf_counter() - start, 5)
-        self.assertEqual(self.tags(bodies[-2]), ["a" + "!" * 100000 + "b"])
+        # many ways (40 underscores once took hours), and long tags. In a
+        # process of its own, so that a pattern that backtracks fails the
+        # test instead of hanging it.
+        script = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import changes
+bodies = ["*" * 100000, "_" * 100000, "`" * 100000, "~" * 100000, "> " + "`" * 100000,
+          " " * 100000 + "x", "\\t" * 100000 + "x", "> " * 50000 + "x", ">" + " " * 100000 + "x",
+          "- " * 50000, "* " * 50000, "1." * 50000, "<!--" * 25000, "```\\n" * 30000,
+          "**Test models" + "*" * 100000, "Test models" + " " * 100000 + "x",
+          "\\n".join(["_" * 40] * 2000), "Test models: a" + "!" * 100000 + "b",
+          "Test models:" + " ," * 50000 + " a:1"]
+start = time.perf_counter()
+tags = [changes.models_line_tags(body) for body in bodies]
+print(time.perf_counter() - start, tags[-2] == ["a" + "!" * 100000 + "b"], tags[-1])
+"""
+        res = subprocess.run([sys.executable, "-c", script, str(HERE)], capture_output=True, text=True, timeout=60,
+                             check=True)
+        seconds, long_tag, last = res.stdout.split(" ", 2)
+        self.assertLess(float(seconds), 5)
+        self.assertEqual((long_tag, last.strip()), ("True", "['a:1']"))
 
     def test_a_line_without_models_is_an_error(self):
         for body in ("Test models:", "Test models: `` , ;", "Test models: a:1\n**Test models:**"):
@@ -284,9 +307,9 @@ class Outputs(unittest.TestCase):
 class Report(unittest.TestCase):
     """What the usual selection tests that no listed model covers."""
 
-    def report(self, d: changes.Decision, body: str, engines=None) -> dict:
-        with_line(d, body)
-        return changes.models_line_report(d, changes.load_catalog(CATALOG), engines)
+    def report(self, d: changes.Decision, body: str, engines=None, catalog: str = CATALOG) -> dict:
+        with_line(d, body, catalog)
+        return changes.models_line_report(d, changes.load_catalog(catalog), engines)
 
     def items(self, report: dict) -> dict:
         return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in report["items"]}
@@ -337,11 +360,161 @@ class Report(unittest.TestCase):
         d = decision(tier_block="src/model_list.json", kernel_outputs=None,
                      kernel_models={"qwen3.5:0.8b": "qwen3.5", "qwen3.5:4b": "qwen3.5"})
         items = self.items(self.report(d, "Test models: d3:edge"))
+        # The whole tier's chat suite, and each suite's own models (of the
+        # catalog's: no llama3.2:1b here).
         self.assertEqual(items, {("tier", "pr"): ([], ["src/model_list.json"]),
-                                 ("kernel-family", "qwen3.5"): (["qwen3.5:0.8b"], [])})
+                                 ("kernel-family", "qwen3.5"): (["qwen3.5:0.8b"], []),
+                                 ("suite", "serving"): (["qwen3:0.6b"], []),
+                                 ("suite", "prefix_cache"): (["qwen3:0.6b", "gemma4-it:e2b"], []),
+                                 ("suite", "api"): (["gemma4-it:e2b", "qwen3:0.6b"], []),
+                                 ("suite", "decision"): (["d3:lite"], []),
+                                 ("suite", "asr"): (["whisper-v3:turbo", "gemma4-it:e2b", "gemma4-it:e4b"], [])})
         # Everything covered: no item.
         self.assertEqual(self.report(decision(families={"d3"}, suites={"decision"}), "Test models: d3:lite")["items"],
                          [])
+
+    def test_each_selected_suites_own_models(self):
+        # Code no family owns (the server panel): beside the panel in chat,
+        # every other suite the change selects runs its own models, which
+        # the panel's models do not cover (they did not show before).
+        def panel_change(**fields):
+            return decision(unconfined="src/server/rest_handler.cpp belongs to no model family",
+                            unconfined_kinds={"shared"}, panel_kinds={"server"}, **fields)
+
+        body = "Test models: qwen3:0.6b, qwen3.5:0.8b, lfm3:1.7b, gemma4-it:e2b"
+        want = {("suite", "serving"): (["llama3.2:1b"], ["server"]),
+                ("suite", "embedding"): (["embed-gemma:300m"], ["server"]),
+                ("suite", "decision"): (["d3:lite", "d1-omni:600m"], ["server"]),
+                ("suite", "asr"): (["whisper-v3:turbo"], ["server"])}
+        self.assertEqual(self.items(self.report(panel_change(), body, catalog=WIDE)), want)
+        # Speech code: asr_chat's speech models too.
+        got = self.items(self.report(panel_change(asr_full=True), body, catalog=WIDE))
+        self.assertEqual(got[("suite", "asr")], (["whisper-v3:turbo", "gemma4-it:e4b", "gemma4-it:12b"], ["server"]))
+        # A model the panel names is its row's, not a suite's again.
+        got = self.items(self.report(panel_change(), "Test models: d3:lite", catalog=WIDE))
+        self.assertEqual(got[("panel", "server")][0], ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"])
+        self.assertNotIn(("suite", "api"), got)
+        self.assertEqual(got[("suite", "serving")], (["llama3.2:1b"], ["server"]))
+        self.assertEqual(got[("suite", "decision")], (["d1-omni:600m"], ["server"]))
+        # The stand-in panel runs its model in api and prefix_cache only.
+        stand_in = decision(families={"lfm3"}, unconfined="src/include/minja/minja.hpp belongs to no model family",
+                            unconfined_kinds={"shared"}, panel_kinds={"server"})
+        self.assertEqual(self.items(self.report(stand_in, "Test models: lfm3:1.7b", catalog=WIDE)),
+                         {("panel", "model"): (["qwen3:0.6b"], ["src/include/minja/minja.hpp"])})
+
+    def test_a_suite_the_change_does_not_select(self):
+        # A change to the asr suite's test: the jobs run asr alone, so no
+        # chat (no panel row), and a chat model of the list loads nowhere.
+        d = decision(suites={"asr"}, unconfined=".github/script/npu_test/suites/asr.py is a test",
+                     unconfined_kinds={"tests"}, panel_kinds={"server"})
+        report = self.report(d, "Test models: qwen3:0.6b", catalog=WIDE)
+        self.assertEqual(self.items(report), {("suite", "asr"): (["whisper-v3:turbo", "gemma4-it:e2b"], ["server"]),
+                                              ("untested", "qwen3:0.6b"): ([], ["kind"])})
+        text = changes.render_models_report(changes.check_models_report(json.loads(json.dumps(report)), "changes"))
+        self.assertIn("| NPU test jobs (Linux, Windows; XRT, HRX) | no listed model: it tests nothing |", text)
+        self.assertIn("| listed model `qwen3:0.6b` | no suite the change selects runs a model of its kind", text)
+        self.assertIn("| none: take it off the line |", text)
+        # A listed model of the right kind covers its suite's own model.
+        self.assertEqual(self.items(self.report(d, "Test models: whisper-v3:turbo", catalog=WIDE)),
+                         {("suite", "asr"): (["gemma4-it:e2b"], ["server"])})
+        # While the dev kit may stage more suites, devkit_stage.py says what
+        # of the list loads nowhere.
+        d = decision(suites={"asr"}, devkit_families={"d3"}, devkit_areas={"dll"})
+        self.assertNotIn(("untested", "qwen3:0.6b"), self.items(self.report(d, "Test models: qwen3:0.6b")))
+
+    def test_every_engine_rebuilt_names_no_engine(self):
+        # A shared dev-kit header: the jobs run the panel and no model per
+        # engine (devkit_stage.py), which reports what they run.
+        d = decision(run_tests=False, suites=set(), devkit_everything=True, devkit_areas={"dll"},
+                     devkit_families={"d3", "qwen3.5", "lfm3", "gemma4e"})
+        self.assertEqual(self.report(d, "Test models: qwen3:0.6b")["items"], [])
+        d = decision(run_tests=False, suites=set(), devkit_areas={"dll"}, devkit_families={"d3", "lfm3"})
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3:0.6b")),
+                         {("engine", "d3"): (["d3:edge"], []), ("engine", "lfm3"): (["lfm3:1.7b"], [])})
+
+    def test_an_edited_entry_runs_itself(self):
+        # Another model of its family does not cover a catalog entry the
+        # change edits.
+        d = decision(families={"qwen3.5"}, suites={"chat", "api", "prefix_cache"}, edited_models={"qwen3.5:9b"})
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3.5:0.8b")),
+                         {("entry", "qwen3.5:9b"): (["qwen3.5:9b"], [])})
+        self.assertEqual(self.report(d, "Test models: qwen3.5:9b")["items"], [])
+        # One with new weights joins the list anyway.
+        d = decision(families={"qwen3.5"}, suites={"chat", "api", "prefix_cache"}, edited_models={"qwen3.5:9b"},
+                     new_models=["qwen3.5:9b"])
+        self.assertEqual(self.report(d, "Test models: qwen3.5:0.8b")["items"], [])
+
+    def test_the_edited_entries_of_the_catalog(self):
+        # add_catalog_files records the entries model_list.json edits.
+        head = json.loads(CATALOG)
+        base = json.loads(CATALOG)
+        base["models"]["qwen3.5"]["9b"]["footprint"] = 7.6
+        head["models"]["qwen3.5"]["9b"]["footprint"] = 7.7
+        head["models"]["qwen3.5"]["27b"] = {"name": "qwen3.5-27b", "size": 27e9, "details": {"family": "qwen3.5"}}
+
+        class Git:
+            def show(self, side, path):
+                return json.dumps(base) if side == "base" else json.dumps(head)
+
+        d = changes.Decision(pull_request=True)
+        text = json.dumps(head)
+        changes.add_catalog_files(d, [changes.MODEL_LIST], Git(), text, changes.load_catalog(text))
+        self.assertEqual(d.edited_models, {"qwen3.5:9b"})
+        self.assertEqual(d.new_models, ["qwen3.5:27b"])
+
+    def test_a_family_its_kernel_pick_does_not_cover(self):
+        # gemma4e is reached through its frontend (one model) and through a
+        # kernel output gemma4e-flash:e2b loads too: listing that model
+        # covers the output, not gemma4e.
+        d = decision(families=set(), frontend_families={"gemma4e"}, suites={"chat", "api", "prefix_cache", "asr"},
+                     kernel_models={"gemma4-it:e2b": "gemma4e"},
+                     kernel_outputs={"out-a": {"gemma4-it:e2b": "gemma4e", "gemma4e-flash:e2b": "gemma4e-flash"}},
+                     kernel_sizes={"gemma4-it:e2b": (3e9, 3e9, True), "gemma4e-flash:e2b": (3.5e9, 3.5e9, True)})
+        self.assertEqual(self.items(self.report(d, "Test models: gemma4e-flash:e2b", catalog=WIDE)),
+                         {("one-model", "gemma4e"): (["gemma4-it:e2b"], [])})
+        # When the kernel's row names a model of the family, it is its row.
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3:0.6b", catalog=WIDE)),
+                         {("kernel", "out-a"): (["gemma4-it:e2b"], ["gemma4-it:e2b", "gemma4e-flash:e2b"])})
+
+    def test_two_kinds_of_drafter(self):
+        # One frontend serves an MTP assistant and a DFlash draft: a model
+        # of each kind covers the family.
+        d = decision(families={"gemma4e-dflash"}, suites={"chat", "api", "prefix_cache", "asr"})
+        items = self.items(self.report(d, "Test models: nemotron3.5-bolt-dflash:e4b", catalog=WIDE))
+        self.assertEqual(items, {("family", "gemma4e-dflash"): (["gemma4-mtp:e4b"], [])})
+        items = self.items(self.report(d, "Test models: d3:edge", catalog=WIDE))
+        self.assertEqual(items[("family", "gemma4e-dflash")], (["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"], []))
+        self.assertEqual(self.report(d, "Test models: gemma4-mtp:e4b, nemotron3.5-bolt-dflash:e4b",
+                                     catalog=WIDE)["items"], [])
+
+    def test_the_hipep_smoke_test_model_by_model(self):
+        # The smoke model, and the smallest oga-hipep model of each family
+        # the change touches on the GPU path, each covered on its own (the
+        # smoke model by itself): a model with new weights joins the list.
+        d = decision(hipep=True, gpu_path_families={"qwen3.5"}, families={"qwen3"},
+                     suites={"chat", "api", "prefix_cache"},
+                     gpu_smallest={"qwen3.5": "qwen3.5-oga-hipep:9b", "minicpm-v-4.7": changes.HIPEP_SMOKE_MODEL},
+                     gpu_models={changes.HIPEP_SMOKE_MODEL})
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3:0.6b")),
+                         {("hipep", "oga-hipep"): (["qwen3.5-oga-hipep:9b"], [])})
+        d.gpu_models = set()
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3.5-oga-hipep:9b, qwen3:0.6b")),
+                         {("hipep", "oga-hipep"): ([changes.HIPEP_SMOKE_MODEL], [])})
+        # Reached in a way not known file by file: the whole GPU panel.
+        d.hipep_full = True
+        self.assertEqual(self.items(self.report(d, "Test models: qwen3.5-oga-hipep:9b, qwen3:0.6b")),
+                         {("hipep-panel", "oga-hipep"): ([], [])})
+
+    def test_one_row_per_family(self):
+        # A family one model of which runs for its code and whose engine is
+        # rebuilt: one row, with both reasons.
+        report = {"items": [{"kind": "one-model", "subject": "lfm3", "via": [], "cover": ["lfm3:1.7b"]},
+                            {"kind": "engine", "subject": "lfm3", "via": ["lfm3_npu"], "cover": ["lfm3:1.7b"]}]}
+        text = changes.render_models_report(None, report)
+        rows = [l for l in text.splitlines() if l.startswith("| family `lfm3`")]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("one model of it runs; the dev-kit engines it runs are rebuilt", rows[0])
+        self.assertTrue(rows[0].endswith("| `lfm3:1.7b` |"))
 
 
 class CheckReport(unittest.TestCase):
@@ -771,9 +944,12 @@ class Staging(tds.StageCase):
         self.assertEqual(items, {"xclbins-b": ("staged-kernel", ["big:8b"], ["big:8b"])})
         self.assertIn("#### Test models", text)
         self.assertIn("| staged kernel `xclbins-b` |", text)
+        # d3:lite loads in no suite the jobs run (the staged kernels' chat
+        # suites): it covers nothing, and is a listed model no job loads.
         items, _, _ = self.items("d3:lite", report)
         self.assertEqual(items, {"xclbins-a": ("staged-kernel", ["qwen3:0.6b"], ["qwen3:0.6b", "big:8b"]),
-                                 "xclbins-b": ("staged-kernel", ["big:8b"], ["big:8b"])})
+                                 "xclbins-b": ("staged-kernel", ["big:8b"], ["big:8b"]),
+                                 "d3:lite": ("untested", [], ["kind"])})
         # An empty list (no NPU model of the line): every staged kernel.
         items, _, _ = self.items("", report)
         self.assertEqual(set(items), {"xclbins-a", "xclbins-b"})
@@ -785,6 +961,88 @@ class Staging(tds.StageCase):
         self.assertEqual(out, plain)
         self.assertNotIn("Test models", text)
         self.assertFalse(report.exists())
+
+
+class StagedSelection(unittest.TestCase):
+    """devkit_stage.py --test-models beyond the staged kernels: the panel and
+    the suites' own models of the suites a staged run adds, the models it
+    requires so that each staged engine loads once, and the listed models no
+    product test job loads (models_line_items)."""
+
+    def items(self, outputs: dict, listed: list, panel: str = "", product: str = "none",
+              unpicked: tuple = ()) -> dict:
+        catalog = changes.load_catalog(WIDE)
+        catalog["r2t2:1.7b"] = {"name": "R2T2-1.7B-NPU2", "size": 1.7e9, "details": {"family": "r2t2"}}
+        plan = devkit_stage.Plan()
+        plan.outputs = outputs
+        plan.unpicked = list(unpicked)
+        got = devkit_stage.models_line_items(plan, catalog, {}, [], listed, panel, product)
+        return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in got}
+
+    def test_every_engine_staged_runs_the_panel(self):
+        staged = {"staged": "true", "suites": "chat,prefix_cache,api,decision,asr"}
+        # The panel in chat; decision's and asr's own models; api's and
+        # prefix_cache's, and gemma4-it:e2b in asr, are the panel's.
+        self.assertEqual(self.items(staged, ["qwen3:0.6b"], "server"), {
+            ("panel", "server"): (["qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"], []),
+            ("suite", "decision"): (["d3:lite", "d1-omni:600m"], ["server"]),
+            ("suite", "asr"): (["whisper-v3:turbo"], ["server"])})
+        # A listed model of a suite the jobs do not run.
+        listed = ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b", "d3:lite", "d1-omni:600m",
+                  "whisper-v3:turbo", "embed-gemma:300m"]
+        self.assertEqual(self.items(staged, listed, "server"), {("untested", "embed-gemma:300m"): ([], ["kind"])})
+        # No panel (the whole tier): the engines the tier loads no model of.
+        self.assertEqual(self.items(staged, ["qwen3:0.6b"], unpicked=("r2t2:1.7b",)),
+                         {("engine", "r2t2"): (["r2t2:1.7b"], [])})
+        self.assertEqual(self.items(staged, ["qwen3:0.6b", "r2t2:1.7b"], unpicked=("r2t2:1.7b",)), {})
+
+    def test_nothing_staged(self):
+        # The jobs run the product's suites, which changes.py reports: only
+        # the listed models that load in none of them.
+        self.assertEqual(self.items({"staged": "false", "suites": "none"}, ["qwen3:0.6b", "whisper-v3:turbo"],
+                                    "server", product="asr"),
+                         {("untested", "qwen3:0.6b"): ([], ["kind"])})
+        self.assertEqual(self.items({"staged": "false", "suites": "none"}, ["qwen3:0.6b"]),
+                         {("untested", "qwen3:0.6b"): ([], ["npu"])})
+
+
+class SuiteModels(unittest.TestCase):
+    """changes.py's copy of what npu_test runs, which it cannot import: each
+    suite's own models (fixed_suite_models), and the suites a listed model
+    loads in (listed_suites), against npu_test's Plan on the catalog as a
+    runner lists it."""
+
+    def setUp(self):
+        import test_plan
+        self.catalog = changes.load_catalog((REPO / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        self.models = test_plan.runner_catalog(self.catalog)
+
+    def test_each_suites_own_models(self):
+        for panel in ("", "server", "http", "model"):
+            for asr_full in (False, True):
+                for suite in changes.SUITES:
+                    if suite == "chat":
+                        continue
+                    want: list = []
+                    for host in ("linux", "windows"):
+                        want += Plan(self.models, "pr", [], host_os=host, panel=panel, asr_full=asr_full).planned(
+                            [suite])
+                    with self.subTest(panel=panel, asr_full=asr_full, suite=suite):
+                        self.assertEqual(list(changes.fixed_suite_models(suite, panel, asr_full)),
+                                         list(dict.fromkeys(want)))
+
+    def test_the_suites_a_listed_model_loads_in(self):
+        from npu_test.plan import GPU_BACKENDS
+        suites = ("chat", "serving", "prefix_cache", "api", "embedding", "rerank", "tts", "decision", "asr")
+        for model_id, model in self.models.items():
+            if model.backend in GPU_BACKENDS:
+                continue
+            loads: set = set()
+            for host in ("linux", "windows"):
+                plan = Plan(self.models, "pr", [], only_models=[model_id], required=[model_id], host_os=host)
+                loads |= {s for s in suites if model_id in plan.planned([s])}
+            with self.subTest(model=model_id):
+                self.assertEqual(changes.listed_suites(model_id, self.catalog[model_id]), loads)
 
 
 def job(name: str) -> str:
