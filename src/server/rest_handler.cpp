@@ -3560,6 +3560,18 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 constraint_request.allow_reasoning = false;
             }
         }
+        // Muse Glimmer's is too (low / medium / high / xhigh): the same, the way llama-server takes it
+        if (is_muse && !resolved_effort.has_value() && request.contains("chat_template_kwargs") &&
+            request["chat_template_kwargs"].is_object() && request["chat_template_kwargs"].contains("reasoning_effort")) {
+            const json& value = request["chat_template_kwargs"]["reasoning_effort"];
+            const std::string effort = value.is_string() ? value.get<std::string>() : std::string();
+            if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
+                bad_request("chat_template_kwargs.reasoning_effort must be 'low', 'medium', 'high' or 'xhigh'",
+                            "chat_template_kwargs.reasoning_effort");
+                return;
+            }
+            resolved_effort = effort;
+        }
 
         // FLM_MINICPM_V_BATCH: this request shares the model with other batched ones. Everything it does with the
         // model up to handing its job over happens under the batch's host lock; the NPU thread does the rest.
