@@ -788,6 +788,7 @@ void parse_tool_block(const chat_format_spec& spec, const std::string& body, boo
         case chat_format_kind::CONTENT_ONLY:
         case chat_format_kind::HARMONY:
         case chat_format_kind::INKLING:
+        case chat_format_kind::MUSE:
             break;
     }
 }
@@ -1225,6 +1226,189 @@ chat_msg parse_inkling(const std::string& text, bool is_partial, const chat_pars
     return msg;
 }
 
+// ---------------------------------------------------------------- muse
+
+const std::string MUSE_START = "<|start|>";
+const std::string MUSE_MESSAGE = "<|message|>";
+const std::string MUSE_EOM = "<|eom|>";
+const std::string MUSE_EOT = "<|eot|>";
+const std::string MUSE_END_OF_TEXT = "<|end_of_text|>";
+const std::string ATEM_INVOKE_OPEN = "<atem:invoke name=\"";
+const std::string ATEM_INVOKE_CLOSE = "</atem:invoke>";
+const std::string ATEM_PARAM_OPEN = "<atem:parameter name=\"";
+const std::string ATEM_PARAM_CLOSE = "</atem:parameter>";
+const std::string ATEM_NAME_CLOSE = "\">";
+
+/// \brief An attribute as the Muse template escapes it: &amp; &quot; &#39; &lt; &gt;
+std::string muse_attribute(const std::string& s) {
+    static const std::pair<std::string, char> ENTITIES[] = {
+        {"&amp;", '&'}, {"&quot;", '"'}, {"&#39;", '\''}, {"&lt;", '<'}, {"&gt;", '>'}};
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        bool replaced = false;
+        if (s[i] == '&') {
+            for (const auto& [entity, c] : ENTITIES) {
+                if (s.compare(i, entity.size(), entity) == 0) {
+                    out += c;
+                    i += entity.size();
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (!replaced) out += s[i++];
+    }
+    return out;
+}
+
+/// \brief The calls in one message to a tool: <atem:function_calls><atem:invoke name="f">
+///        <atem:parameter name="k">v</atem:parameter>..</atem:invoke></atem:function_calls>
+/// \param recipient the tool the message is addressed to, the call's name until its invoke says
+/// \note The template writes a string raw and anything else as JSON, so a value is typed by
+///       the tool's schema the way a Qwen XML one is, and kept exactly as written: the
+///       system prompt tells the model spaces in a string are not stripped. A message holds
+///       one call, but every invoke in it is read.
+void parse_muse_calls(const std::string& body, const std::string& recipient, bool closed, const param_types& types,
+                      std::vector<chat_tool_call>& calls) {
+    size_t invoke = body.find(ATEM_INVOKE_OPEN);
+    if (invoke == npos) {
+        // a named call stands as soon as its header does; a body that is no atem block
+        // (a JSON object, say) is taken as the arguments
+        const std::string args = trim(body);
+        if (!recipient.empty()) {
+            add_call(calls, recipient, !closed ? "" : !args.empty() && args[0] == '{' ? args : "{}");
+        }
+        return;
+    }
+    while (invoke != npos) {
+        const size_t name_begin = invoke + ATEM_INVOKE_OPEN.size();
+        const size_t name_end = body.find(ATEM_NAME_CLOSE, name_begin);
+        if (name_end == npos) {
+            if (!closed && !recipient.empty()) {
+                add_call(calls, recipient, ""); // the name is still being written
+            }
+            return;
+        }
+        std::string name = trim(muse_attribute(body.substr(name_begin, name_end - name_begin)));
+        if (name.empty()) name = recipient;
+        const size_t invoke_end = body.find(ATEM_INVOKE_CLOSE, name_end);
+        const bool invoke_closed = invoke_end != npos || closed;
+        const size_t limit = invoke_end == npos ? body.size() : invoke_end;
+
+        std::string out = "{";
+        bool first = true;
+        size_t p = name_end + ATEM_NAME_CLOSE.size();
+        while (p < limit) {
+            const size_t open = body.find(ATEM_PARAM_OPEN, p);
+            if (open == npos || open >= limit) {
+                break;
+            }
+            const size_t key_begin = open + ATEM_PARAM_OPEN.size();
+            const size_t key_end = body.find(ATEM_NAME_CLOSE, key_begin);
+            if (key_end == npos || key_end >= limit) {
+                if (!invoke_closed) {
+                    add_call(calls, name, out);
+                    return; // the key is still being written
+                }
+                break;
+            }
+            const std::string key = muse_attribute(body.substr(key_begin, key_end - key_begin));
+            const size_t value_begin = key_end + ATEM_NAME_CLOSE.size();
+            const size_t close = body.find(ATEM_PARAM_CLOSE, value_begin);
+            std::string raw = body.substr(value_begin, (close == npos ? body.size() : close) - value_begin);
+            if (close == npos && !invoke_closed) {
+                raw = cut_partial_marker(raw, {&ATEM_PARAM_CLOSE});
+            }
+            const type_set allowed = types.of(name, key);
+
+            out += first ? "\"" : ",\"";
+            first = false;
+            chat_json_escape_append(out, key);
+            out += "\":";
+            if (close == npos && !invoke_closed) {
+                if (allowed == type_set{"string"}) {
+                    // strings stream as they come; anything else waits for its end
+                    out += '"';
+                    chat_json_escape_append(out, raw);
+                }
+                add_call(calls, name, out);
+                return;
+            }
+            out += xml_value_to_json(raw, allowed);
+            if (close == npos) {
+                break;
+            }
+            p = close + ATEM_PARAM_CLOSE.size();
+        }
+        if (invoke_closed) {
+            out += '}';
+        }
+        add_call(calls, name, out);
+        if (invoke_end == npos) {
+            return;
+        }
+        invoke = body.find(ATEM_INVOKE_OPEN, invoke_end + ATEM_INVOKE_CLOSE.size());
+    }
+}
+
+/// \brief Muse Glimmer output: assistant to=R<|message|>body<|eom|><|start|>assistant .. <|eot|>
+/// \note The recipient says what a message is: self is reasoning, user the answer,
+///       commentary text the user sees before or between calls, anything else a tool
+chat_msg parse_muse(const std::string& text, bool is_partial, const chat_parse_options& options) {
+    chat_msg msg;
+    text_parts reasoning;
+    text_parts content;
+    const param_types types(options.tools);
+
+    // the prefill puts us right after a <|start|>, so the text opens with a header
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t message = text.find(MUSE_MESSAGE, pos);
+        if (message == npos) {
+            break; // header still forming
+        }
+        const std::string recipient = parse_harmony_header(text.substr(pos, message - pos)).recipient;
+        const size_t body_begin = message + MUSE_MESSAGE.size();
+
+        const std::string* which = nullptr;
+        const size_t body_end =
+            find_first(text, body_begin, {&MUSE_EOM, &MUSE_EOT, &MUSE_END_OF_TEXT, &MUSE_START}, &which);
+        const bool body_closed = body_end != npos || !is_partial;
+        std::string body = text.substr(body_begin, (body_end == npos ? text.size() : body_end) - body_begin);
+        if (body_end == npos && is_partial) {
+            body = cut_partial_marker(body, {&MUSE_EOM, &MUSE_EOT, &MUSE_END_OF_TEXT, &MUSE_START});
+        }
+
+        if (recipient == "self") {
+            reasoning.add(body);
+        } else if (recipient.empty() || recipient == "user" || recipient == "commentary") {
+            content.add(body);
+        } else if (options.parse_tool_calls) {
+            parse_muse_calls(body, recipient, body_closed, types, msg.tool_calls);
+        }
+
+        if (body_end == npos) {
+            break;
+        }
+        pos = body_end + which->size();
+        if (which != &MUSE_START) {
+            // a closed message; the next one starts at its own <|start|>
+            const size_t next = text.find(MUSE_START, pos);
+            if (next == npos) {
+                break;
+            }
+            pos = next + MUSE_START.size();
+        }
+    }
+
+    msg.reasoning = reasoning.join(!is_partial);
+    msg.content = content.join(!is_partial);
+    if (!msg.tool_calls.empty() && trim(msg.content).empty()) {
+        msg.content.clear(); // whitespace before a call is layout, kept only as a whole answer
+    }
+    return msg;
+}
+
 } // namespace
 
 chat_msg chat_parse(const chat_format_spec& spec, const std::string& text, bool is_partial,
@@ -1234,6 +1418,9 @@ chat_msg chat_parse(const chat_format_spec& spec, const std::string& text, bool 
     }
     if (spec.kind == chat_format_kind::INKLING) {
         return parse_inkling(text, is_partial, options);
+    }
+    if (spec.kind == chat_format_kind::MUSE) {
+        return parse_muse(text, is_partial, options);
     }
     return parse_tagged(spec, text, is_partial, options);
 }
