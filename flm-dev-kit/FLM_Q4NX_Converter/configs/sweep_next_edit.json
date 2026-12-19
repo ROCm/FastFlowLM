@@ -2,7 +2,8 @@
  "_comment": [
   "Sweep Next-Edit 1.5B / 0.5B (sweepai, Qwen2.5-Coder fine-tunes). Upstream ships only a Q8_0 GGUF; use -f sweep-next-edit.",
   "Weights stay Q8_0 exactly as in the GGUF (no re-quantization), packed in plain 32-row column-major blocks for the generic decode layer's __Q8_0__ (same q4nx_config as qwen3_asr.json).",
-  "The class in q4nx/models/sweep_next_edit.py duplicates the 2 KV heads to 4 and zero-pads the FFN to a multiple of 512."
+  "The class in q4nx/models/sweep_next_edit.py duplicates the 2 KV heads to 4 and zero-pads the FFN to a multiple of 512.",
+  "It also zero-pads the hidden size to a multiple of 512 (0.5B: 896 -> 1024, norm weights x sqrt(896/1024)) and the Q heads per KV group (0.5B: 14 -> 16, empty heads 7 and 15). The 1.5B needs neither."
  ],
  "q4nx_config": {
   "row_block_size": 32,

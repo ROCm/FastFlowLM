@@ -21,6 +21,8 @@ context.
 - `sne_prefill.switches`: `cold_mm`, `mm_then_attn` and `attn_then_mm` of those two builds, packed by
   `LiquidAI/d1o_switches/switch_files.cpp`.
 
+`../prefill_switches_0_5b` runs the same `build.sh` with `Sweep_Next_Edit/prefill_attention_d64` for sweep-next-edit:0.5b.
+
 Kernel builds are not byte-reproducible, so the engine's `mm_bfp16.xclbin` and `attn.xclbin` must be the ones built
 here, next to the switches. `kernel_assignment.json` takes all three from this unit into `Sweep-Next-Edit-1.5B-NPU2`.
 
