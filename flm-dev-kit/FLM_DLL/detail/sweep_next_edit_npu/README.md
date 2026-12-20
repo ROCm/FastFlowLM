@@ -103,3 +103,5 @@ per token (`_prefill_with_mv`).
   Host attention writes its `attn_out` rows on the CPU, so it flushes them (`sync_to_device_range`) right after:
   otherwise a later NPU attention pass over the same rows can have those dirty cache lines written back over its
   output after its `sync_from_device_range`.
+- When a prompt needs more than `MAX_L`, `update_max_length` makes larger KV BOs, copies the old rows in on the host,
+  then syncs each BO to the device (after the copies, so no copied row stays only in the CPU cache).
