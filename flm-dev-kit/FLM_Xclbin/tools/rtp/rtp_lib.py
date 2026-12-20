@@ -1,3 +1,6 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
 """Shared helpers for the RTP pinning tools.
 
 An RTP is a run-time parameter buffer: a few bytes inside an AIE core's data

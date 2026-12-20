@@ -1,3 +1,7 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+  Portions of this file consist of AI-generated content.
+-->
 # RTP address checking
 
 A short guide to the tools in this folder. They answer one question:

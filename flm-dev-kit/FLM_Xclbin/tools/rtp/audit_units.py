@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 """Re-verify every build this project has produced, one row per build.
 
 This is the audit driver for notes/18-rtp-audit.md. It owns no logic: it just

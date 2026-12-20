@@ -1,3 +1,7 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+  Portions of this file consist of AI-generated content.
+-->
 # Port worklist: what is left for the aie2p machine
 
 This is the to-do list for finishing the port of the dev kit's kernel builds

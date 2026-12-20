@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 # Build one ported unit for a list of MODEL_TYPEs, one at a time.
 #   sweep_mt.sh <unit-dir> <unit-path> <MT> [<MT> ...]
 #

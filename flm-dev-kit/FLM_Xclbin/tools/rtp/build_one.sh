@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 # Build one ported unit for one MODEL_TYPE, then verify its RTPs.
 #   build_one.sh <unit-dir> <unit-path-for-rtp> [MODEL_TYPE]
 # Writes a one-line result to stdout and a full log under logs/$BATCH/.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 """Check a built design's RTP addresses against what the engine hard-codes.
 
 Run this after `make bitstream`. It reads the addresses the compiler chose out
