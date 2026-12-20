@@ -41,10 +41,10 @@ class StrictEvaluation(unittest.TestCase):
 
 class ResponseEvidence(unittest.TestCase):
     request_bytes = b'{"messages":[{"role":"user","content":"synthetic only"}],"seed":41}'
-    event = b'data: {"choices":[{"index":0,"delta":{"content":"[bad"},"logprobs":{"content":[{"token":"["}]}}]}\n\n'
+    event = b'data: {"id":"A","choices":[{"index":0,"delta":{"content":"[bad"},"logprobs":{"content":[{"token":"["}]}}]}\n\n'
 
-    ending = (b'data: {"choices":[{"index":0,"finish_reason":"length"}]}\n\n'
-              b'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2,"total_tokens":3,'
+    ending = (b'data: {"id":"A","choices":[{"index":0,"finish_reason":"length"}]}\n\n'
+              b'data: {"id":"A","choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2,"total_tokens":3,'
               b'"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]\n\n')
 
     def test_choice_integrity_and_invalid_scalars(self):
@@ -52,7 +52,7 @@ class ResponseEvidence(unittest.TestCase):
         b = {"index": 1, "delta": {"content": '"two"]'}}
         for frames in ([[a,b]], [[a],[b]], [[dict(a, finish_reason="stop")],[a]],
                        [[dict(a, delta={"content": "\ud800"})]]):
-            raw = b"".join(("data: " + json.dumps({"choices": c}) + "\n\n").encode() for c in frames) + self.ending
+            raw = b"".join(("data: " + json.dumps({"id": "A", "choices": c}) + "\n\n").encode() for c in frames) + self.ending
             with self.subTest(frames=frames), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "case"
                 def send(capture):
@@ -148,8 +148,8 @@ class ResponseEvidence(unittest.TestCase):
         ]:
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temp:
                 response = Mock(status=status)
-                response.getheader.return_value = content_type
-                response.readline.side_effect = source
+                response.getheader.side_effect = {"Content-Type": content_type}.get
+                response.read1.side_effect = source
                 response.read.side_effect = source
                 server = SimpleNamespace(check=lambda: None, set_stage=lambda _: None, stage="prefill", timeout=1)
                 path = Path(temp) / "case"
@@ -176,10 +176,10 @@ class ResponseEvidence(unittest.TestCase):
         usage = {"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,
                  "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024}
         events = [{"choices": [{"index": 0, "delta": {"content": actual}, "finish_reason": "stop"}]}, {"usage": usage}]
-        body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
-        response = Mock(status=200)
-        response.getheader.return_value = "text/event-stream"
-        response.readline.side_effect = [*body.splitlines(keepends=True), b""]
+        body = b"".join(f"data: {json.dumps(dict(event, id='A'))}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
+        response = Mock(status=200, length=0)
+        response.getheader.side_effect = {"Content-Type": "text/event-stream"}.get
+        response.read1.side_effect = [body[:3], body[3:], b""]
 
         def fake_measure(server, port, tag, case, args, tokenize, row):
             text, ids = bench.exact_prompt(lambda x: x, tokenize, case.input_tokens, 41, case.workload)

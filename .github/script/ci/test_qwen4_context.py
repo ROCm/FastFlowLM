@@ -15,6 +15,7 @@ from unittest.mock import patch
 RUNNER = Path(__file__).resolve().parents[3] / "src" / "test" / "qwen4_context" / "qwen4_context.py"
 sys.path.insert(0, str(RUNNER.parent))
 import qwen4_context as bench
+import retrieval_diagnostics as diag
 sys.path.pop(0)
 
 
@@ -72,7 +73,7 @@ class StreamEvidence(unittest.TestCase):
                   {"choices": [], "usage": {"prompt_tokens": count, "completion_tokens": generated,
                     "total_tokens": count + generated, "prompt_tokens_details": {"cached_tokens": cached},
                     "prefill_duration_ttft": 0.1, "decoding_duration": 0.2}}]
-        return [f"data: {json.dumps(event)}\n\n".encode() for event in events] + (
+        return [f"data: {json.dumps(dict(event, id='A'))}\n\n".encode() for event in events] + (
             [b"data: [DONE]\n\n"] if done else [])
 
     def test_real_usage_short_eos_and_observed_spec(self):
@@ -285,6 +286,10 @@ class Handler(BaseHTTPRequestHandler):
             Handler.primed = True
         elif request and 'FLM_DISABLE_SPECULATION' not in os.environ:
             print('DFlash acceptance length: 1.50, hit rate: 21.4%.', flush=True)
+        if 'wire' in sys.argv:
+            with open(sys.argv[2], 'rb') as reply:
+                self.wfile.write(reply.read())
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -293,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
                    'total_tokens': n + 1, 'max_kv_token_capacity': 1024,
                    'prompt_tokens_details': {'cached_tokens': cached}}}]
         for event in events:
-            self.wfile.write(('data: ' + json.dumps(event) + '\\n\\n').encode())
+            self.wfile.write(('data: ' + json.dumps(dict(event, id='A')) + '\\n\\n').encode())
         self.wfile.write(b'data: [DONE]\\n\\n')
 
 server = HTTPServer(('127.0.0.1', 0), Handler)
@@ -315,6 +320,95 @@ def memory_reading(t=0, available=66 * bench.GIB, pages_in=0, pages_out=0, page_
             "memory_psi": {"some_total_us": psi_us, "full_total_us": psi_us}, "cgroup_memory_psi": None,
             "hierarchy_verified": True, "pss_bytes": 0, "cgroups": [{"current_bytes": 0, "max_bytes": "max", "high_bytes": "max",
                                          "events": events}]}
+
+
+class CpuSweep(unittest.TestCase):
+    def sweep(self, out, command, driver=bench.main):
+        def provision(args, manifest, groups):
+            bundle = {"overlay_folder": "cpu", "prefill_chunk": 1}
+            manifest.update(bundle=bundle, offline_tokenizer_version="fixture")
+            return bundle, {}, lambda text: [len(w) for w in text.split()], time.monotonic() + 15
+
+        argv = ["--execute", "--flm-bin", sys.executable, "--out", str(out), "--contexts", "1024",
+                "--assets", str(out.parent), "--target-dir", str(out.parent), "--draft-dir", str(out.parent),
+                "--repetitions", "1", "--workload", "prose", "--no-boundaries", "--timeout-s", "5",
+                "--working-set-gib", "1", "--reserve-gib", "1", "--capture-server-logs"]
+        with (patch.object(sys, "stderr"), patch.object(bench, "provision", provision), patch.object(bench, "check_device"),
+              patch.object(bench, "qualify_memory"), patch.object(bench, "verify_loaded", return_value={}),
+              patch.object(bench, "memory", side_effect=lambda *a: memory_reading(time.monotonic())),
+              patch.object(bench, "serve_command", return_value=command)):
+            rc = driver(argv)
+        rows = list(map(json.loads, (out / "samples.jsonl").read_text().splitlines()))
+        return rc, rows, (out / "summary.csv").read_text().splitlines()[1:]
+
+    def test_completion_identity_and_framing(self):
+        def build(render, encode, target, seed):
+            text = "x " * (target - 1)
+            facts = [SimpleNamespace(key=k, value=v, depth=i, document_percent=i, rendered_token=i)
+                     for i, (k, v) in enumerate((("a", "one"), ("b", "two")))]
+            return text, encode(render(text)), facts
+
+        def driver(argv):
+            encoder = SimpleNamespace(encode=lambda text: [len(w) for w in text.split()])
+            return diag.run_synthetic(argv, build, lambda _: encoder)
+
+        def event(*choices, **fields):
+            return ("data: " + json.dumps({"id": "A", "choices": choices, **fields}) + "\n\n").encode()
+
+        a = {"index": 0, "delta": {"content": '["one",'}}
+        b = {"index": 0, "delta": {"content": '"two"]'}}
+        content = event(a) + event(b)
+        finish = event({"index": 0, "finish_reason": "stop"})
+        usage = event(usage={"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,
+                             "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024})
+        end = b"data: [DONE]\n\n"
+        valid = content + finish + usage + end
+        for name, body in {
+            "valid": valid, "chunked": valid, "short_http": valid, "short_chunked": valid,
+            "mixed_ids": event(a) + event(b, id="B") + finish + usage + end,
+            "finish_id": content + finish.replace(b'"A"', b'"B"') + usage + end,
+            "usage_id": content + finish + usage.replace(b'"A"', b'"B"') + end,
+            "missing_id": valid.replace(b'"id": "A", ', b''),
+            "empty_id": valid.replace(b'"A"', b'""'),
+            "numeric_id": valid.replace(b'"A"', b'1'),
+            "duplicate_index": valid.replace(b'"index": 0', b'"index": 1, "index": 0', 1),
+            "duplicate_id": valid.replace(b'"id":', b'"id": "B", "id":', 1),
+            "duplicate_cache": valid.replace(b'"cached_tokens":', b'"cached_tokens": 1, "cached_tokens":'),
+            "multiple_choices": event(a, dict(b, index=1)) + finish + usage + end,
+            "after_finish": content + finish + event(b) + usage + end,
+            "after_done": valid + event(b),
+        }.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
+                out, wire = Path(temp) / "out", Path(temp) / "wire"
+                if name.endswith("chunked"):
+                    header = b"Transfer-Encoding: chunked"
+                    data = b"%x\r\n" % len(body) + body + b"\r\n"
+                    if name == "chunked":
+                        data += b"0\r\n\r\n"
+                else:
+                    header = b"Content-Length: %d" % (len(body) + (100 if name == "short_http" else 0))
+                    data = body
+                wire.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" + header + b"\r\n\r\n" + data)
+                rc, rows, summary = self.sweep(out, [sys.executable, "-c", FAKE_SERVER, "wire", str(wire)], driver)
+                evidence = out / rows[0]["retrieval_diagnostics"]
+                verdict = json.loads((evidence / "qualification.json").read_text())
+                raw = (evidence / "response.body").read_bytes()
+                self.assertTrue(raw and body.startswith(raw))
+                if name in ("valid", "chunked"):
+                    self.assertEqual((rc, verdict["semantic_progression"]), (0, "pass"))
+                    self.assertTrue(summary)
+                    continue
+                self.assertEqual((rc, verdict["semantic_progression"], len(summary)), (2, "blocked", 0))
+                self.assertNotEqual(verdict["operational_status"], "ok")
+                self.assertNotEqual(verdict["retrieval_disposition"], "pass")
+                self.assertEqual((out / rows[0]["raw_response"]).read_bytes(), raw)
+                if name.startswith("short_"):
+                    self.assertEqual(raw, valid)
+                    self.assertEqual(verdict["transport"], "transport_failure")
+                else:
+                    self.assertIsNotNone(diag.stream_evidence(body.splitlines(True))[-1])
+                    with self.assertRaises(bench.Problem):
+                        bench.read_stream(body.splitlines(True), 0)
 
 
 class PressurePolicy(unittest.TestCase):

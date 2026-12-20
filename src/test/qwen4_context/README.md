@@ -113,8 +113,10 @@ expected-answer metadata, response body bytes read from HTTP, decoded visible
 text, and strict evaluation and qualification records. Body bytes received
 before a stream or transport error are retained. The parsed answer is not
 repaired: only a JSON array with the expected number of elements is scored and
-each value is compared exactly. A missing finish, usage, or stream terminator
-does not become a pass, even if the partial text would score correctly. Host
+each value is compared exactly. Content, finish and usage must share one completion
+ID, with only choice zero and no duplicate JSON properties. The stream terminator
+does not override an incomplete HTTP body. Received bytes remain evidence even
+when transport or stream validation prevents qualification. Host
 contamination is recorded separately from collection and scoring. Any token
 probabilities exposed by the response are retained; the capture does not
 request them or change generation settings. Keep diagnostic outputs for

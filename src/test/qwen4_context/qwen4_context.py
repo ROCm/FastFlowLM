@@ -217,9 +217,16 @@ def validate_usage(usage):
         raise ValueError("invalid token usage")
 
 
+def stream_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate SSE JSON property")
+    return obj
+
+
 def consume_stream(lines, on_delta):
     done = False
-    finish = usage = None
+    completion_id = finish = usage = None
     try:
         for data in sse_events(line for raw in lines for line in raw.splitlines(keepends=True)):
             if done:
@@ -227,9 +234,15 @@ def consume_stream(lines, on_delta):
             if data == "[DONE]":
                 done = True
                 continue
-            event = json.loads(data)
+            event = json.loads(data, object_pairs_hook=stream_object)
             if "error" in event:
                 raise response_problem(event)
+            identity = event.get("id")
+            if not isinstance(identity, str) or not re.fullmatch(r"[!-~]+", identity):
+                raise ValueError("invalid completion ID")
+            if completion_id is not None and identity != completion_id:
+                raise ValueError("completion ID changed")
+            completion_id = identity
             choices = event.get("choices", [])
             if not isinstance(choices, list) or len(choices) > 1:
                 raise ValueError("expected one response choice")
@@ -867,6 +880,33 @@ class OwnedServer:
                 self.logfile.close()
 
 
+def response_lines(response, server, record):
+    transfer = response.getheader("Transfer-Encoding")
+    length = response.getheader("Content-Length")
+    if transfer is not None and (not response.chunked or length is not None):
+        raise http.client.HTTPException("unsupported or ambiguous HTTP transfer framing")
+    if length is not None and (not length.isascii() or not length.isdecimal()):
+        raise http.client.HTTPException("invalid HTTP content length")
+
+    # HTTPResponse.readline uses peek for chunked bodies, which hides IncompleteRead.
+    pending = b""
+    while block := response.read1(64 * 1024):
+        record("body", block)
+        server.check()
+        lines = (pending + block).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            if len(line) + 1 >= 1024 * 1024:
+                raise Problem("malformed_response", "oversized SSE line")
+            yield line + b"\n"
+        if len(pending) >= 1024 * 1024:
+            raise Problem("malformed_response", "oversized SSE line")
+    if response.length:
+        raise http.client.IncompleteRead(b"", response.length)
+    if pending:
+        yield pending
+
+
 def request(server, port, path, body, stream=False, *, response_capture=None):
     def record(event, value):
         if event == "body" and stream and getattr(server, "response_file", None):
@@ -886,18 +926,8 @@ def request(server, port, path, body, stream=False, *, response_capture=None):
         content_type = response.getheader("Content-Type", "")
         record("http", {"status": response.status, "content_type": content_type})
         if stream and response.status == 200 and content_type.startswith("text/event-stream"):
-            def lines():
-                while True:
-                    line = response.readline(1024 * 1024)
-                    if not line:
-                        break
-                    record("body", line)
-                    if len(line) >= 1024 * 1024:
-                        raise Problem("malformed_response", "oversized SSE line")
-                    server.check()
-                    yield line
-
-            result = read_stream(lines(), start, first_token=lambda: server.set_stage("decode"))
+            result = read_stream(response_lines(response, server, record), start,
+                                 first_token=lambda: server.set_stage("decode"))
             result["generation_sha256"] = digest({k: v for k, v in body.items() if k not in {"model", "messages"}})
             return result
         data = response.read(8 * 1024 * 1024 + 1)
