@@ -48,4 +48,4 @@ has_children: true
 - [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later)
 - [Flint](flint/) (FLM v1.0.17 or later)
 - [Muse Glimmer](muse-glimmer/) (FLM v1.0.17 or later)
-- [Ornith](ornith1.5/) (FLM v1.0.17 or later)
+- [Ornith](ornith1.5/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)

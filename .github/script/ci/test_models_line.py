@@ -1018,13 +1018,13 @@ class CheckoutKernels(unittest.TestCase):
         return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in got}
 
     def test_a_verify_kernel_is_its_draft_packages(self):
-        verify = {("kernel", self.VERIFY_9B): (["qwen3.5-dflash2:9b"], ["qwen3.5-dflash2:9b"])}
+        verify = {("kernel", self.VERIFY_9B): (["ornith1.5-dflash:9b"], ["ornith1.5-dflash:9b", "qwen3.5-dflash2:9b"])}
         for event in ("pull_request", "merge_group"):
             with self.subTest(event=event):
                 # ornith1.5:9b, the pick for the 9B's layer, and qwen3.5:9b load it but not
-                # the verify kernel; the draft package loads both.
+                # the verify kernel; the draft packages load both, the smaller is the pick.
                 self.assertEqual(self.reported(self.NINE_B, "ornith1.5:9b", event),
-                                 (verify, "ornith1.5:9b,qwen3.5-dflash2:9b"))
+                                 (verify, "ornith1.5-dflash:9b,ornith1.5:9b"))
                 self.assertEqual(self.reported(self.NINE_B, "qwen3.5:9b", event)[0], verify)
                 self.assertEqual(self.reported(self.NINE_B, "qwen3.5-dflash2:9b", event)[0], {})
         staged = {("staged-kernel", self.VERIFY_9B): verify[("kernel", self.VERIFY_9B)]}
@@ -1047,8 +1047,8 @@ class CheckoutKernels(unittest.TestCase):
         no more than the 9B does (changes.kernel_loads goes by the engine's
         families): with the 9B's verify artifact rebuilt into both folders,
         a line naming qwen3.5:9b gets a verify row per design covered by the
-        draft package over the 9B, in both reports, not by the model, which
-        downloads less."""
+        smallest draft package over the 9B's folder (ornith1.5-dflash:9b), in
+        both reports, not by the model, which downloads less."""
         cat = json.loads(self.text)
         entry = dict(cat["models"]["qwen3.5"]["9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
         entry.pop("xclbin_folder", None)
@@ -1074,12 +1074,12 @@ class CheckoutKernels(unittest.TestCase):
 
         files = tuple(f"{folder}/{slot}" for folder in ("Qwen3.5-9B-NPU2", "Tuned-9B-NPU2")
                       for slot in ("verify.xclbin", "qwen3_5_verify.switches"))
-        draft = (["qwen3.5-dflash2:9b"], ["qwen3.5-dflash2:9b"])
+        draft = (["ornith1.5-dflash:9b"], ["ornith1.5-dflash:9b", "qwen3.5-dflash2:9b"])
         rows = [f"{self.VERIFY_9B.split('/')[0]}/{slot}" for slot in ("verify.xclbin", "qwen3_5_verify.switches")]
         for event in ("pull_request", "merge_group"):
             with self.subTest(event=event):
                 self.assertEqual(self.reported(files, "qwen3.5:9b", event, text, Git(), engines),
-                                 ({("kernel", row): draft for row in rows}, "qwen3.5-dflash2:9b"))
+                                 ({("kernel", row): draft for row in rows}, "ornith1.5-dflash:9b"))
         npu = devkit_stage.devkit_overlay.npu_catalog(REPO / "src")
         npu["tuned:9b"] = dict(npu["qwen3.5:9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
         npu["tuned:9b"].pop("xclbin_folder", None)

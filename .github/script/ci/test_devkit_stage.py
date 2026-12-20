@@ -615,9 +615,10 @@ class Selection(StageCase):
     def test_speculative_kernels_and_designs(self):
         """On the checkout's catalog and assignment: a staged verify kernel,
         which the base's entry assigns but only a draft package loads
-        (changes.DRAFT_ONLY_SLOTS), runs on the draft package, not on its
-        base or an alias that is no draft package (qwen4-lowmem:35b-a3b,
-        ornith1.5:9b, which runs the 9B's other staged kernels); the
+        (changes.DRAFT_ONLY_SLOTS), runs on the smallest draft package that
+        loads it (the 9B's on ornith1.5-dflash:9b), not on a base or an
+        alias that is no draft package (qwen4-lowmem:35b-a3b, ornith1.5:9b,
+        which runs the 9B's other staged kernels); the
         Qwen3.8 MTP head, which a DFlash2 drafter replaces
         (changes.UNDRAFTED_SLOTS), on qwen3.8-mtp:27b though the draft
         package over it runs in full; and an artifact of several designs,
@@ -633,7 +634,7 @@ class Selection(StageCase):
                 (["qwen3.5:4b"], ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", "Qwen3.5-4B-NPU2/verify.xclbin"), {},
                  "qwen3.5-dflash2:4b"),
                 (["qwen3.5:9b"], ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", "Qwen3.5-9B-NPU2/verify.xclbin",
-                                  "Qwen3.5-9B-NPU2/layer.xclbin"), {}, "ornith1.5:9b,qwen3.5-dflash2:9b"),
+                                  "Qwen3.5-9B-NPU2/layer.xclbin"), {}, "ornith1.5-dflash:9b,ornith1.5:9b"),
                 (["lfm3:1.7b"], ("LFM3-1.7B-NPU2/dspark.xclbin", "LFM3-1.7B-NPU2/lm_head_8.xclbin",
                                  "LFM3-1.7B-NPU2/verify.xclbin", "LFM3-1.7B-NPU2/layer.xclbin"), {},
                  "lfm3-dspark:1.7b,lfm3:1.7b"),
@@ -656,8 +657,9 @@ class Selection(StageCase):
         Qwen3.5 engine (as ornith1.5's), loads its folder's verify kernels
         no more than the 9B does (changes.kernel_loads goes by the engine's
         families): the 9B's verify artifact staged into both folders runs on
-        the draft package over the 9B, though the model downloads less, and
-        the model's other staged kernel on the model."""
+        the smallest draft package over the 9B's folder (ornith1.5-dflash:9b),
+        though the model downloads less, and the model's other staged kernel
+        on the model."""
         catalog = devkit_overlay.npu_catalog(REPO / "src")
         assignment = st.changes.load_assignment(
             (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
@@ -675,10 +677,10 @@ class Selection(StageCase):
                        for slot in ("verify.xclbin", "qwen3_5_verify.switches"))
         out = self.select(catalog, engines, set(), ["qwen3.5:9b", "tuned:9b"],
                           staged + ("src/xclbins/Tuned-9B-NPU2/layer.xclbin",), assignment)
-        self.assertEqual(out["kernel-models"], "qwen3.5-dflash2:9b,tuned:9b", self.notes)
+        self.assertEqual(out["kernel-models"], "ornith1.5-dflash:9b,tuned:9b", self.notes)
         note = next(n for n in self.notes if n.startswith("staged kernels: "))
         verify = assignment["qwen3.5:9b"]["kernels"]["verify.xclbin"]
-        self.assertIn(f"qwen3.5-dflash2:9b for {verify}/qwen3_5_verify.switches, {verify}/verify.xclbin;", note)
+        self.assertIn(f"ornith1.5-dflash:9b for {verify}/qwen3_5_verify.switches, {verify}/verify.xclbin;", note)
 
     def test_a_draft_family_of_two_kinds_of_drafter_stays_in_full(self):
         """A family whose frontend serves two kinds of drafter

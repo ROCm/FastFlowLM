@@ -36,7 +36,7 @@ sections:
         - "Bonsai (PrismML, 1-bit weights, tool use)"
         - "Flint 1.1 (MoE, coding agents, tool use)"
         - "Muse Glimmer 1.5 (Vision and video, dense 30B, tool use)"
-        - "Ornith-1.5 (Vision, coding agents, tool use)"
+        - "Ornith-1.5 (Vision, coding agents, tool use; DFlash speculative decoding)"
         - "GPT-OSS (MoE)"
         - "LFM2 / LFM3 (Liquid AI; DSpark speculative decoding)"
         - "EmbeddingGemma (RAG)"

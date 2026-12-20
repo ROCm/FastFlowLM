@@ -2365,6 +2365,7 @@ static bool model_reads_template_think(const AutoModel* model) {
 // for them. LFM3 and its DSpark variant render `<think></think>` when it is false.
 bool family_reads_template_think(std::string_view family) {
     return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "ornith1.5" ||
+           family == "ornith1.5-dflash" ||
            family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2" ||
            family == "lfm3" || family == "lfm3-dspark";
 }
