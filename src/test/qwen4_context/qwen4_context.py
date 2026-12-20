@@ -218,11 +218,20 @@ def validate_usage(usage):
         raise ValueError("invalid token usage")
 
 
-def stream_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate SSE JSON property")
-    return obj
+def response_object(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON property")
+        return obj
+
+    def invalid_number(value):
+        raise ValueError("non-finite JSON number")
+
+    event = json.loads(data, object_pairs_hook=unique, parse_constant=invalid_number)
+    if not isinstance(event, dict):
+        raise ValueError("expected a JSON object")
+    return event
 
 
 def consume_stream(lines, on_delta):
@@ -235,7 +244,7 @@ def consume_stream(lines, on_delta):
             if data == "[DONE]":
                 done = True
                 continue
-            event = json.loads(data, object_pairs_hook=stream_object)
+            event = response_object(data)
             if "error" in event:
                 raise response_problem(event)
             identity = event.get("id")
@@ -907,19 +916,80 @@ class OwnedServer:
                 self.logfile.close()
 
 
-def response_lines(response, server, record):
-    transfer = response.getheader("Transfer-Encoding")
-    length = response.getheader("Content-Length")
-    if transfer is not None and (not response.chunked or length is not None):
-        raise http.client.HTTPException("unsupported or ambiguous HTTP transfer framing")
-    if length is not None and (not length.isascii() or not length.isdecimal()):
-        raise http.client.HTTPException("invalid HTTP content length")
+def http_line(source):
+    line = source.readline(64 * 1024 + 1)
+    if len(line) > 64 * 1024 or not line.endswith(b"\r\n"):
+        raise http.client.HTTPException("oversized or incomplete HTTP line")
+    return line[:-2]
 
-    # HTTPResponse.readline uses peek for chunked bodies, which hides IncompleteRead.
+
+def http_fields(source):
+    fields = {}
+    for _ in range(100):
+        line = http_line(source)
+        if not line:
+            return fields
+        if not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7e\x80-\xff]*", line):
+            raise http.client.HTTPException("invalid HTTP field")
+        name, value = line.decode("latin-1").split(":", 1)
+        name = name.lower()
+        if name in {"content-length", "transfer-encoding", "content-type", "content-encoding"}:
+            if name in fields:
+                raise http.client.HTTPException("duplicate HTTP representation or framing field")
+            fields[name] = value.strip(" \t")
+    raise http.client.HTTPException("too many HTTP fields")
+
+
+def response_head(source):
+    status = re.fullmatch(rb"HTTP/(1\.[01]) ([2-5][0-9]{2}) [\t\x20-\x7e\x80-\xff]*", http_line(source))
+    if not status:
+        raise http.client.HTTPException("unexpected HTTP status line")
+    fields = http_fields(source)
+    if status[1] == b"1.0" and "transfer-encoding" in fields:
+        raise http.client.HTTPException("transfer encoding requires HTTP/1.1")
+    return int(status[2]), fields
+
+
+def response_blocks(source, fields):
+    def read_exact(remaining):
+        while remaining:
+            block = source.read1(min(remaining, 64 * 1024))
+            if not block:
+                raise http.client.IncompleteRead(b"", remaining)
+            remaining -= len(block)
+            yield block
+
+    transfer = fields.get("transfer-encoding")
+    length = fields.get("content-length")
+    if fields.get("content-encoding", "identity").lower() != "identity":
+        raise http.client.HTTPException("unsupported content encoding")
+    if transfer is None:
+        if not re.fullmatch(r"[0-9]{1,20}", length or ""):
+            raise http.client.HTTPException("missing or invalid HTTP content length")
+        yield from read_exact(int(length))
+        return
+    if transfer.lower() != "chunked" or length is not None:
+        raise http.client.HTTPException("unsupported or ambiguous HTTP transfer framing")
+
+    # HTTPResponse discards delimiters and accepts EOF inside the last size line or trailers.
+    while True:
+        size = http_line(source)
+        if not re.fullmatch(rb"[0-9a-fA-F]{1,16}", size):
+            raise http.client.HTTPException("invalid or unsupported chunk size")
+        count = int(size, 16)
+        if not count:
+            if http_fields(source):
+                raise http.client.HTTPException("unexpected representation or framing trailer")
+            return
+        yield from read_exact(count)
+        if source.read(2) != b"\r\n":
+            raise http.client.HTTPException("invalid chunk delimiter")
+
+
+def response_lines(blocks, received):
     pending = b""
-    while block := response.read1(64 * 1024):
-        record("body", block)
-        server.check()
+    for block in blocks:
+        received(block)
         lines = (pending + block).split(b"\n")
         pending = lines.pop()
         for line in lines:
@@ -928,58 +998,62 @@ def response_lines(response, server, record):
             yield line + b"\n"
         if len(pending) >= 1024 * 1024:
             raise Problem("malformed_response", "oversized SSE line")
-    if response.length:
-        raise http.client.IncompleteRead(b"", response.length)
     if pending:
         yield pending
 
 
-def request(server, port, path, body, stream=False, *, response_capture=None):
+def request(server, port, path, body, stream=False, *, response_capture=None, probe_body=None):
     def record(event, value):
         if event == "body" and stream and getattr(server, "response_file", None):
             server.response_file.write(value)
         if response_capture is not None:
             response_capture(event, value)
 
+    def received(block):
+        record("body", block)
+        server.check()
+
     server.check()
     start = time.monotonic()
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=server.timeout * 2)
     try:
         payload_bytes = json.dumps(body).encode()
         record("request", payload_bytes)
-        connection.request("POST", path, body=payload_bytes, headers={
-            "Content-Type": "application/json", "Connection": "close"})
-        response = connection.getresponse()
-        content_type = response.getheader("Content-Type", "")
-        record("http", {"status": response.status, "content_type": content_type})
-        if stream and response.status == 200 and content_type.startswith("text/event-stream"):
-            result = read_stream(response_lines(response, server, record), start,
-                                 first_token=lambda: server.set_stage("decode"))
-            result["generation_sha256"] = digest({k: v for k, v in body.items() if k not in {"model", "messages"}})
-            return result
-        data = response.read(8 * 1024 * 1024 + 1)
-        record("body", data)
-        server.check()
-        if len(data) > 8 * 1024 * 1024:
-            raise Problem("malformed_response", "oversized JSON response")
-        event = json.loads(data)
-        if not isinstance(event, dict):
-            raise Problem("malformed_response", "server response was not a JSON object")
-        if response.status != 200 or "error" in event:
-            raise response_problem(event, response.status)
+        head = (f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(payload_bytes)}\r\n\r\n")
+        with (socket.create_connection(("127.0.0.1", port), timeout=server.timeout * 2) as connection,
+              connection.makefile("rb") as source):
+            connection.sendall(head.encode("ascii") + payload_bytes)
+            status, fields = response_head(source)
+            content_type = fields.get("content-type", "").split(";", 1)[0].strip().lower()
+            record("http", {"status": status, "content_type": content_type})
+            blocks = response_blocks(source, fields)
+            if stream and status == 200 and content_type == "text/event-stream":
+                result = read_stream(response_lines(blocks, received), start,
+                                     first_token=lambda: server.set_stage("decode"))
+                result["generation_sha256"] = digest({k: v for k, v in body.items() if k not in {"model", "messages"}})
+                return result
+            data = bytearray() if probe_body is None else probe_body
+            for block in blocks:
+                data.extend(block)
+                received(block)
+                if len(data) > 8 * 1024 * 1024:
+                    raise Problem("malformed_response", "oversized JSON response")
+        if content_type != "application/json":
+            raise Problem("malformed_response", "expected a JSON response")
+        event = response_object(data.decode("utf-8"))
+        if status != 200 or "error" in event:
+            if "error" in event and ("prompt" in event or "tokens" in event):
+                raise Problem("malformed_response", "ambiguous diagnostic error response")
+            raise response_problem(event, status)
         if stream:
             raise Problem("malformed_response", "expected an SSE completion")
         return event
     except TimeoutError as exc:
         server.check()
         raise Problem("timeout", f"HTTP timed out during {server.stage}") from exc
-    except (OSError, http.client.HTTPException, ValueError) as exc:
-        if isinstance(exc, http.client.IncompleteRead):
-            record("body", exc.partial)
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
         server.check()
         raise Problem("malformed_response", f"incomplete HTTP or invalid JSON during {server.stage}") from exc
-    finally:
-        connection.close()
 
 
 def verify_loaded(server, binary, libraries, startup, bundle, args):
@@ -1042,11 +1116,28 @@ def pinned_prompt_renderer(target):
 
 
 def prompt_renderer(server, port, tag, args, tokenize, row):
+    @contextmanager
+    def probe_response(path, body):
+        received = bytearray()
+
+        try:
+            yield request(server, port, path, body, probe_body=received)
+        except Problem:
+            if getattr(server, "response_file", None):
+                server.response_file.write(received)
+                row["failed_probe"] = path
+            raise
+
     def render(text):
-        preview = request(server, port, "/apply-template", payload(tag, text)).get("prompt")
-        if not isinstance(preview, str):
-            raise Problem("malformed_response", "template preview lacked rendered text")
-        return preview
+        with probe_response("/apply-template", payload(tag, text)) as event:
+            preview = event.get("prompt")
+            if not isinstance(preview, str) or not preview:
+                raise Problem("malformed_response", "template preview lacked rendered text")
+            try:
+                preview.encode("utf-8")
+            except UnicodeError as exc:
+                raise Problem("malformed_response", "invalid template text") from exc
+            return preview
 
     try:
         probe = render("Tokenizer parity check: Café and 2048.")
@@ -1054,12 +1145,17 @@ def prompt_renderer(server, port, tag, args, tokenize, row):
         pinned = getattr(args, "pinned_renderer", None)
         if exc.status != "prompt_diagnostics_unavailable" or pinned is None:
             raise
+        if row.pop("failed_probe", None):
+            server.response_file.seek(0)
+            server.response_file.truncate()
         row["prompt_evidence"] = "pinned_template_and_server_usage"
         return lambda text: pinned(payload(tag, text))
-    server_ids = request(server, port, "/tokenize", {"model": tag, "content": probe}).get("tokens")
-    if server_ids != tokenize(probe):
-        raise Problem("count_mismatch", "server and pinned offline tokenizer disagree on the rendered probe")
-    row["prompt_evidence"] = "server_template_and_tokenizer_probe"
+    with probe_response("/tokenize", {"model": tag, "content": probe}) as event:
+        server_ids = event.get("tokens")
+        if not isinstance(server_ids, list) or not server_ids or any(type(n) is not int or n < 0 for n in server_ids):
+            raise Problem("malformed_response", "invalid tokenizer probe IDs")
+        if server_ids != tokenize(probe):
+            raise Problem("count_mismatch", "server and pinned offline tokenizer disagree on the rendered probe")
     return render
 
 
@@ -1067,6 +1163,7 @@ def measure(server, port, tag, case, args, tokenize, row):
     server.set_stage("prompt_counting")
     render = prompt_renderer(server, port, tag, args, tokenize, row)
     text, ids = exact_prompt(render, tokenize, case.input_tokens, args.seed, case.workload)
+    row.setdefault("prompt_evidence", "server_template_and_tokenizer_probe")
     prompt = payload(tag, text)
     row.update(rendered_prompt_tokens=len(ids), rendered_id_sha256=digest(ids),
                payload_sha256=digest({k: v for k, v in prompt.items() if k != "model"}))

@@ -99,6 +99,23 @@ For exactly one cold code pair, use `--repetitions 1 --workload code
 the owned server's raw stdout/stderr per executed case in the output directory;
 keep those logs private because they can contain local paths and prompt data.
 
+### HTTP evidence
+
+Template previews, tokenizer probes, errors and completions use the same local
+HTTP reader. It requires one exact `Content-Length` or HTTP/1.1 `chunked` framing
+with plain hexadecimal sizes, CRLF delimiters, a zero chunk and a complete
+trailer section (including its final blank line). Ordinary trailers are ignored;
+they cannot redefine framing or content metadata. The runner does not accept
+close-delimited bodies, chunk extensions, compressed content or ambiguous framing.
+It checks the wire boundaries directly because the standard HTTP decoder can
+accept EOF inside the last chunk-size line or trailers.
+
+JSON replies and SSE event objects must be UTF-8 with unique property names at
+every level. A failed prompt probe stops the run before completion. Its sample
+identifies the endpoint (`failed_probe`) and retains the body bytes read so far
+in `raw_response`, not a successful prompt-verification result. Keep these files
+private: they can include rendered prompts. Successful previews are not saved.
+
 ### Private synthetic retrieval diagnostics
 
 Synthetic retrieval drivers can opt in through

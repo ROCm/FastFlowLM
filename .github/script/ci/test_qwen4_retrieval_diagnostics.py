@@ -1,11 +1,12 @@
 import http.client
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src/test/qwen4_context"))
 import qwen4_context as bench
@@ -139,28 +140,36 @@ class ResponseEvidence(unittest.TestCase):
         self.assertEqual(diag.disposition({"status": "ok"}, "semantic_failure"), "semantic_failure")
         self.assertEqual(diag.disposition({"status": "timeout"}, "transport_failure"), "transport_failure")
 
+    def test_unsupported_or_ambiguous_framing(self):
+        length = b"Content-Length: 2\r\n"
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        for headers, body in [(b"", b"{}"), (length * 2, b"{}"), (length + chunked, b"{}"),
+                              (b"Transfer-Encoding: gzip\r\n", b"{}"), (chunked, b"2\r\n{}XX0\r\n\r\n"),
+                              (chunked, b"2\r\n{\r"), (chunked, b"0\r\nContent-Length: 2\r\n\r\n"),
+                              (chunked, b"0\r\nX-Check: xyz\n\n")]:
+            source = io.BytesIO(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
+            with self.subTest(headers=headers, body=body), self.assertRaises(http.client.HTTPException):
+                _, fields = bench.response_head(source)
+                list(bench.response_blocks(source, fields))
+
     def test_request_captures_partial_http_reads_and_json_errors(self):
-        for content_type, status, source, expected, classification in [
-            ("text/event-stream", 200, [self.event, http.client.IncompleteRead(b"partial")],
-             self.event + b"partial", "transport_failure"),
-            ("application/json", 500, [b'{"error":{"message":"server error"}}'],
-             b'{"error":{"message":"server error"}}', "server_error"),
+        for content_type, status, short, expected, classification in [
+            ("text/event-stream", 200, 1, self.event + b"partial", "transport_failure"),
+            ("application/json", 500, 0, b'{"error":{"message":"server error"}}', "server_error"),
         ]:
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temp:
-                response = Mock(status=status)
-                response.getheader.side_effect = {"Content-Type": content_type}.get
-                response.read1.side_effect = source
-                response.read.side_effect = source
+                head = (f"HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\n"
+                        f"Content-Length: {len(expected) + short}\r\n\r\n").encode()
                 server = SimpleNamespace(check=lambda: None, set_stage=lambda _: None, stage="prefill", timeout=1)
                 path = Path(temp) / "case"
-                with patch.object(http.client, "HTTPConnection") as connect:
-                    connection = connect.return_value
-                    connection.getresponse.return_value = response
+                with patch.object(bench.socket, "create_connection") as connect:
+                    connection = connect.return_value.__enter__.return_value
+                    connection.makefile.return_value = io.BytesIO(head + expected)
                     with self.assertRaises(bench.Problem):
                         diag.collect(path, {}, ["x"], lambda capture: bench.completion(
                             server, 5678, {"messages": []}, 41, 128, response_capture=capture))
-                    connection.close.assert_called_once()
-                    transmitted = connection.request.call_args.kwargs["body"]
+                    connect.return_value.__exit__.assert_called_once()
+                    transmitted = connection.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1]
                 self.assertEqual((path / "response.body").read_bytes(), expected)
                 self.assertEqual((path / "request.json").read_bytes(), transmitted)
                 self.assertEqual(json.loads(transmitted)["max_tokens"], 128)
@@ -177,9 +186,8 @@ class ResponseEvidence(unittest.TestCase):
                  "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024}
         events = [{"choices": [{"index": 0, "delta": {"content": actual}, "finish_reason": "stop"}]}, {"usage": usage}]
         body = b"".join(f"data: {json.dumps(dict(event, id='A'))}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
-        response = Mock(status=200, length=0)
-        response.getheader.side_effect = {"Content-Type": "text/event-stream"}.get
-        response.read1.side_effect = [body[:3], body[3:], b""]
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"3\r\n" + body[:3] + b"\r\n%x\r\n" % len(body[3:]) + body[3:] + b"\r\n0\r\n\r\n")
 
         def fake_measure(server, port, tag, case, args, tokenize, row):
             text, ids = bench.exact_prompt(lambda x: x, tokenize, case.input_tokens, 41, case.workload)
@@ -213,8 +221,8 @@ class ResponseEvidence(unittest.TestCase):
 
             with (patch.object(bench, "main", fake_main), patch.object(bench, "plan", return_value=[case]),
                   patch.object(bench, "measure", fake_measure), patch.object(bench, "run_case", fake_case),
-                  patch.object(http.client, "HTTPConnection") as connect):
-                connect.return_value.getresponse.return_value = response
+                  patch.object(bench.socket, "create_connection") as connect):
+                connect.return_value.__enter__.return_value.makefile.return_value = io.BytesIO(response)
                 self.assertEqual(diag.run_synthetic(
                     ["--target-dir", "/fake", "--workload", "prose", "--no-boundaries"],
                     lambda *args: ("synthetic", [42] * 992, [fact]), lambda _: encoder), 2)

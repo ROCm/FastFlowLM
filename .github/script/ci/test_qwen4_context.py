@@ -251,11 +251,20 @@ def render(body):
 
 class Handler(BaseHTTPRequestHandler):
     primed = False
+    injected = False
 
     def send_json(self, status, event):
+        if 'probe-wire' in sys.argv and self.path == sys.argv[2] and not Handler.injected:
+            Handler.injected = True
+            with open(sys.argv[3], 'rb') as reply:
+                self.wfile.write(reply.read())
+            return
+        data = json.dumps(event).encode()
         self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        self.wfile.write(json.dumps(event).encode())
+        self.wfile.write(data)
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -291,16 +300,17 @@ class Handler(BaseHTTPRequestHandler):
             with open(sys.argv[2], 'rb') as reply:
                 self.wfile.write(reply.read())
             return
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream')
-        self.end_headers()
         events = [{'choices': [{'index': 0, 'delta': {'content': 'sample'}, 'finish_reason': 'stop'}]},
                   {'choices': [], 'usage': {'prompt_tokens': n, 'completion_tokens': 1,
                    'total_tokens': n + 1, 'max_kv_token_capacity': 1024,
                    'prompt_tokens_details': {'cached_tokens': cached}}}]
-        for event in events:
-            self.wfile.write(('data: ' + json.dumps(dict(event, id='A')) + '\\n\\n').encode())
-        self.wfile.write(b'data: [DONE]\\n\\n')
+        data = b''.join(('data: ' + json.dumps(dict(event, id='A')) + '\\n\\n').encode() for event in events)
+        data += b'data: [DONE]\\n\\n'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 server = HTTPServer(('127.0.0.1', 0), Handler)
 print('Model folder /tmp/base runs as fixture:local (family qwen4-dflash2, flm)', flush=True)
@@ -435,31 +445,37 @@ class CpuSweep(unittest.TestCase):
                     self.assertEqual(row["observed_mode"], "spec")
                     self.assertTrue(row["speculation"]["verification_evidence"])
 
-    def test_completion_identity_and_framing(self):
+    @staticmethod
+    def synthetic(argv):
         def build(render, encode, target, seed):
             text = "x " * (target - 1)
             facts = [SimpleNamespace(key=k, value=v, depth=i, document_percent=i, rendered_token=i)
                      for i, (k, v) in enumerate((("a", "one"), ("b", "two")))]
             return text, encode(render(text)), facts
 
-        def driver(argv):
-            encoder = SimpleNamespace(encode=lambda text: [len(w) for w in text.split()])
-            return diag.run_synthetic(argv, build, lambda _: encoder)
+        encoder = SimpleNamespace(encode=lambda text: [len(w) for w in text.split()])
+        return diag.run_synthetic(argv, build, lambda _: encoder)
 
-        def event(*choices, **fields):
-            return ("data: " + json.dumps({"id": "A", "choices": choices, **fields}) + "\n\n").encode()
+    first = {"index": 0, "delta": {"content": '["one",'}}
+    last = {"index": 0, "delta": {"content": '"two"]'}}
 
-        a = {"index": 0, "delta": {"content": '["one",'}}
-        b = {"index": 0, "delta": {"content": '"two"]'}}
-        content = event(a) + event(b)
-        finish = event({"index": 0, "finish_reason": "stop"})
-        usage = event(usage={"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,
-                             "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024})
-        end = b"data: [DONE]\n\n"
+    @staticmethod
+    def event(*choices, **fields):
+        return ("data: " + json.dumps({"id": "A", "choices": choices, **fields}) + "\n\n").encode()
+
+    def completion_parts(self):
+        content = self.event(self.first) + self.event(self.last)
+        finish = self.event({"index": 0, "finish_reason": "stop"})
+        usage = self.event(usage={"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,
+                                  "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024})
+        return content, finish, usage, b"data: [DONE]\n\n"
+
+    def test_completion_identity_and_framing(self):
+        content, finish, usage, end = self.completion_parts()
         valid = content + finish + usage + end
         for name, body in {
             "valid": valid, "chunked": valid, "short_http": valid, "short_chunked": valid,
-            "mixed_ids": event(a) + event(b, id="B") + finish + usage + end,
+            "mixed_ids": self.event(self.first) + self.event(self.last, id="B") + finish + usage + end,
             "finish_id": content + finish.replace(b'"A"', b'"B"') + usage + end,
             "usage_id": content + finish + usage.replace(b'"A"', b'"B"') + end,
             "missing_id": valid.replace(b'"id": "A", ', b''),
@@ -468,9 +484,9 @@ class CpuSweep(unittest.TestCase):
             "duplicate_index": valid.replace(b'"index": 0', b'"index": 1, "index": 0', 1),
             "duplicate_id": valid.replace(b'"id":', b'"id": "B", "id":', 1),
             "duplicate_cache": valid.replace(b'"cached_tokens":', b'"cached_tokens": 1, "cached_tokens":'),
-            "multiple_choices": event(a, dict(b, index=1)) + finish + usage + end,
-            "after_finish": content + finish + event(b) + usage + end,
-            "after_done": valid + event(b),
+            "multiple_choices": self.event(self.first, dict(self.last, index=1)) + finish + usage + end,
+            "after_finish": content + finish + self.event(self.last) + usage + end,
+            "after_done": valid + self.event(self.last),
         }.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
                 out, wire = Path(temp) / "out", Path(temp) / "wire"
@@ -483,7 +499,7 @@ class CpuSweep(unittest.TestCase):
                     header = b"Content-Length: %d" % (len(body) + (100 if name == "short_http" else 0))
                     data = body
                 wire.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" + header + b"\r\n\r\n" + data)
-                rc, rows, summary = self.sweep(out, [sys.executable, "-c", FAKE_SERVER, "wire", str(wire)], driver)
+                rc, rows, summary = self.sweep(out, [sys.executable, "-c", FAKE_SERVER, "wire", str(wire)], self.synthetic)
                 evidence = out / rows[0]["retrieval_diagnostics"]
                 verdict = json.loads((evidence / "qualification.json").read_text())
                 raw = (evidence / "response.body").read_bytes()
@@ -503,6 +519,72 @@ class CpuSweep(unittest.TestCase):
                     self.assertIsNotNone(diag.stream_evidence(body.splitlines(True))[-1])
                     with self.assertRaises(bench.Problem):
                         bench.read_stream(body.splitlines(True), 0)
+
+    def check_http(self, name, path, body, *, ending=None, short=0, valid=False):
+        stream = path == "/v1/chat/completions"
+        content_type = "text/event-stream" if stream else "application/json"
+        head = f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n".encode()
+        if ending is None:
+            reply = head + b"Content-Length: %d\r\n\r\n" % (len(body) + short) + body
+        else:
+            chunks = b"".join(b"%x\r\n" % len(part) + part + b"\r\n" for part in (body[:3], body[3:]))
+            reply = head + b"Transfer-Encoding: chunked\r\n\r\n" + chunks + ending
+        for driver in (bench.main, self.synthetic):
+            with self.subTest(case=name, driver=driver.__name__), tempfile.TemporaryDirectory() as temp:
+                out, wire = Path(temp) / "out", Path(temp) / name
+                wire.write_bytes(reply)
+                server = FAKE_SERVER.replace("'sample'", repr('["one","two"]'))
+                flags = ["wire"] if stream else ["probe-wire", path]
+                rc, rows, summary = self.sweep(out, [sys.executable, "-c", server, *flags, str(wire)], driver)
+                row, second = rows
+                if valid:
+                    self.assertEqual((rc, row["status"], second["status"]), (0, "ok", "ok"))
+                    self.assertTrue(summary)
+                    if driver is self.synthetic:
+                        self.assertEqual(row["retrieval_research_gate_v3"]["status"], "pass")
+                    continue
+                self.assertEqual((rc, row["status"], second["status"], len(summary)),
+                                 (2, "malformed_response", "skipped", 0))
+                self.assertEqual((out / row["raw_response"]).read_bytes(), body)
+                self.assertEqual(bench.pair_disposition(rows), "ineligible_execution")
+                if not stream:
+                    self.assertEqual(row["failed_probe"], path)
+                    self.assertNotIn("prompt_evidence", row)
+                    self.assertNotIn("retrieval_diagnostics", row)
+                    self.assertNotIn("retrieval_research_gate_v3", row)
+                elif driver is self.synthetic:
+                    evidence = out / row["retrieval_diagnostics"]
+                    verdict = json.loads((evidence / "qualification.json").read_text())
+                    self.assertEqual((evidence / "response.body").read_bytes(), body)
+                    self.assertEqual((verdict["answer"], verdict["transport"], verdict["semantic_progression"]),
+                                     ("pass", "transport_failure", "blocked"))
+
+    def test_chunk_termination(self):
+        body = b"".join(self.completion_parts())
+        for name, ending in [("complete", b"0\r\n\r\n"), ("trailer", b"0\r\nX-Check: xyz\r\n\r\n"),
+                             ("absent", b""), ("partial-zero", b"0"), ("partial-cr", b"0\r"),
+                             ("missing-blank", b"0\r\n"), ("partial-trailer", b"0\r\nX-Check: xyz"),
+                             ("missing-trailer-end", b"0\r\nX-Check: xyz\r\n")]:
+            self.check_http(name, "/v1/chat/completions", body, ending=ending, valid=name in ("complete", "trailer"))
+
+    def test_probe_integrity(self):
+        prompt = "assistant Tokenizer parity check: Café and 2048."
+        tokens = [len(w) for w in prompt.split()]
+        ids = json.dumps({"tokens": tokens}).encode()
+        preview = json.dumps({"prompt": prompt}).encode()
+        for name, path, data in [("tokens", "/tokenize", ids), ("template", "/apply-template", preview)]:
+            self.check_http(name + "-fixed", path, data, valid=True)
+            self.check_http(name + "-chunked", path, data, ending=b"0\r\nX-Check: xyz\r\n\r\n", valid=True)
+            self.check_http(name + "-short", path, data, short=100)
+            self.check_http(name + "-partial", path, data, ending=b"0\r\n")
+        for name, data in [("conflicting", b'{"tokens":[99999],' + ids[1:]),
+                           ("identical", ids[:-1] + b',' + ids[1:]),
+                           ("nested", br'{"meta":{"x":1,"\u0078":1},' + ids[1:]),
+                           ("invalid-json", ids[:-1]), ("not-object", b'[]'),
+                           ("nonfinite", b'{"extra":NaN,' + ids[1:]),
+                           ("non-integer", json.dumps({"tokens": list(map(float, tokens))}).encode())]:
+            self.check_http(name, "/tokenize", data)
+        self.check_http("bad-template", "/apply-template", b'{"prompt":false}')
 
 
 class PressurePolicy(unittest.TestCase):
@@ -809,6 +891,21 @@ with b.operator_signals(), patch.object(b,'check_device'), patch.object(b,'quali
                 with self.assertRaises(bench.Problem) as failure:
                     server.check()
             self.assertEqual(failure.exception.status, "pressure")
+
+    def test_invalid_501_never_enables_pinned_template(self):
+        error = b'{"error":{"message":"Prompt diagnostics are not supported for this frontend"}}'
+        wire = self.cwd / "wire"
+        args = SimpleNamespace(pinned_renderer=lambda _: "offline")
+        for body, short in [(error, 1), (error[:-1] + b',' + error[1:], 0), (b'{"prompt":"x",' + error[1:], 0)]:
+            wire.write_bytes(b"HTTP/1.1 501 Unsupported\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: %d\r\n\r\n" % (len(body) + short) + body)
+            with self.subTest(body=body), self.owned("probe-wire", "/apply-template", str(wire)) as server:
+                port, tag, _, _ = server.ready()
+                row = {}
+                with self.assertRaises(bench.Problem) as failure:
+                    bench.prompt_renderer(server, port, tag, args, None, row)
+                self.assertEqual(failure.exception.status, "malformed_response")
+                self.assertNotIn("prompt_evidence", row)
 
     def test_pinned_template_fallback_requires_the_precise_501_and_checks_usage(self):
         case = bench.plan([1024], 1, 32, False, False)[1]
