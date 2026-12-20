@@ -14,6 +14,7 @@ This section reports the performance on NPU with FastFlowLM (FLM).
 > - Under FLM's default NPU power mode (Performance)
 > - Newer versions may deliver improved performance.
 > - Muse Glimmer 1.5 is a dense 30B vision-language model (52 layers, Q4_K quantization-aware weights); it always reasons before it answers, and `reasoning_effort` sets how long.
+> - `muse-glimmer1.5-dflash2:30b` (v1.0.17) decodes Muse Glimmer 1.5 with a DFlash 2 draft, 2.5× faster on average and up to 4.1× on math: see [DFlash 2 draft](#-dflash-2-draft-muse-glimmer15-dflash230b-against-muse-glimmer1530b-tps-greedy-decode) below.
 
 ---
 
@@ -68,3 +69,29 @@ Next-token distribution of `muse-glimmer1.5:30b` on the NPU against the BF16 mod
 | **all** | **3,652** | **0.0238** | **95.1%** |
 
 The quantization-aware Q4_K weights alone (on the CPU) are at KL 0.0218 and top-1 95.3% against BF16, so the NPU adds KL 0.0020.
+
+---
+
+### 🚀 DFlash 2 draft: `muse-glimmer1.5-dflash2:30b` against `muse-glimmer1.5:30b` (TPS, greedy, decode)
+
+Same machine, FLM v1.0.17, NPU power mode Performance. `muse-glimmer1.5-dflash2:30b` is Muse Glimmer 1.5 decoded with Meta's [DFlash 2 draft](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant): the draft proposes 7 tokens per step and the NPU checks them in one 8-row pass (about 3.2 tokens per step on average here). Decoding speed is **prompt-dependent**: predictable text gains the most.
+
+| **Group** | **Prompts** | **`muse-glimmer1.5:30b`** | **`muse-glimmer1.5-dflash2:30b`** | **Speed-up** |
+|-----------|------------:|--------------------------:|----------------------------------:|-------------:|
+| Math | 12 | 3.5 | 14.4 | 4.14× |
+| Tool calls | 8 | 3.5 | 13.1 | 3.78× |
+| Math (thinking on) | 8 | 3.5 | 13.0 | 3.75× |
+| Extraction / structured output | 12 | 3.5 | 11.2 | 3.20× |
+| Code | 12 | 3.5 | 9.8 | 2.82× |
+| Code (thinking on) | 6 | 3.5 | 9.2 | 2.64× |
+| Long documents (2-3.5k tokens) | 8 | 3.4 | 8.1 | 2.37× |
+| Chat | 12 | 3.5 | 8.1 | 2.31× |
+| Chat (thinking on) | 6 | 3.5 | 7.8 | 2.23× |
+| Creative writing | 10 | 3.5 | 6.1 | 1.76× |
+| Chinese / Japanese / Korean | 10 | 3.5 | 5.5 | 1.57× |
+| **All 104 (total tokens / total time)** | **104** | **3.48** | **8.72** | **2.50×** |
+
+> - At most 256 to 384 new tokens per prompt (by group), `temperature 0`, `top_k 1`, no penalties, `reasoning_effort` low (the "thinking on" groups: the default); both tags on the same machine, one after the other. Time to the first token is the same for both tags (within 2%).
+> - When a reply turns out to be unpredictable (too few tokens per step after 8 steps), the tag decodes the rest of it one token at a time; no reply of this mix came to that (the slowest gained 1.43×).
+> - Long context gains less, but the tag stays ahead: a step checks its 8 positions against the whole context, and the draft sees only the last 2,048 tokens. Summarizing a long novel excerpt and listing its characters (at most 512 new tokens), the tag decodes 1.9× and 2.4× as fast as `muse-glimmer1.5:30b` (3.4 tokens/s) with 7k tokens of context, 1.6× and 2.3× at 14k and 1.5× and 2.1× at 25k (3.3 tokens/s); time to the first token is the same.
+> - TBD(perf: KL)

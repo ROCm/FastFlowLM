@@ -91,10 +91,10 @@ Server mode reads a video given as a `video_url` content part: `{"type": "video_
 
 - **Type:** Image-Text-to-Text, with speculative decoding
 - **What it is:** the same model as [`muse-glimmer1.5:30b`](#-model-card-meta-modelsmuse-glimmer-15-30b-gguf), decoded with Meta's DFlash 2 draft (`Muse-Glimmer-1.5-30B-assistant`). The draft reads features of five layers of the main model, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
-- **Speed:** TBD(perf)x the decode speed of `muse-glimmer1.5:30b` over 104 mixed prompts (TBD(perf) against TBD(perf) tokens per second) ([benchmarks](https://fastflowlm.com/docs/benchmarks/muse-glimmer1.5_results/))
+- **Speed:** 2.5x the decode speed of `muse-glimmer1.5:30b` over 104 mixed prompts (8.7 against 3.5 tokens per second; math and tool calls about 4x) ([benchmarks](https://fastflowlm.com/docs/benchmarks/muse-glimmer1.5_results/))
 - **Think / Tool Calling / Vision / Video / Prefix cache:** as `muse-glimmer1.5:30b`
 - **Packages:** two downloads. The main weights are the `muse-glimmer1.5:30b` package (`Muse-Glimmer-1.5-30B-NPU2`); the draft is [`Muse-Glimmer-1.5-30B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2) (1822 MiB). `flm pull muse-glimmer1.5-dflash2:30b` downloads whichever is missing
-- **Draft:** 5 layers, Meta's quantization-aware-trained Q4_K weights (from the [GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)), TBD(perf: 64k-token or full) output vocabulary (the main model still checks every token over the full vocabulary)
+- **Draft:** 5 layers, Meta's quantization-aware-trained Q4_K weights (from the [GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)), a 65,536-token output vocabulary (the tokens that make up almost all replies) (the main model still checks every token over the full vocabulary)
 - **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **License:** the draft is [Apache-2.0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/blob/main/LICENSE) with Meta's [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/blob/main/USAGE_POLICY.md), as the main model
 - **FastFlowLM:** 1.0.17 or later
@@ -118,7 +118,7 @@ flm run muse-glimmer1.5-dflash2:30b
 >>> Write a Python function that checks whether a number is prime.
 ```
 
-Expected: a correct function with a docstring, decoding about TBD(perf)x faster than with `muse-glimmer1.5:30b`.
+Expected: a correct function with a docstring, decoding about 2.8x faster than with `muse-glimmer1.5:30b`.
 
 📝 **Note:**
 
@@ -127,6 +127,7 @@ Expected: a correct function with a docstring, decoding about TBD(perf)x faster 
 - Greedy output can differ from `muse-glimmer1.5:30b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. TBD(perf: KL vs base and vs BF16).
 - Speculation is only worth it when the draft is right often enough: after 8 steps of a reply with too few tokens per step, the engine decodes the rest of that reply one token at a time.
 - The draft sees the last 2048 tokens of the conversation. After a saved prompt is reused (server mode prefix cache) it starts without the reused part and fills up again from the tokens that follow, so the first steps accept less.
+- Long context gains less: with 25k tokens of context the tag decodes about 1.5x to 2.1x as fast as `muse-glimmer1.5:30b`.
 - `FLM_DISABLE_SPECULATION=1` in the environment loads the draft but decodes one token at a time: the tag then answers exactly like `muse-glimmer1.5:30b`.
 - Part of each step runs on the CPU, so heavy foreign CPU load slows decoding. Speculative decoding needs the XRT runtime; under HRX the tag decodes one token at a time.
 - `flm remove muse-glimmer1.5-dflash2:30b` removes only the draft package; `muse-glimmer1.5:30b` stays installed.
