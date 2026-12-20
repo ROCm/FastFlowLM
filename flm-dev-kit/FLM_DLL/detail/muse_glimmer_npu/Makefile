@@ -81,7 +81,8 @@ endif
 
 # Each source compiles to a flattened object in LIB_DIR so dependency (.d)
 # files are emitted next to the objects and -include picks up header changes.
-LOCAL_SOURCES = $(wildcard *.cpp)
+LOCAL_SOURCES = $(wildcard *.cpp) \
+                $(wildcard speculate/*.cpp)
 OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES))
 DEPS := $(OBJS:.o=.d)
 
@@ -93,7 +94,12 @@ directories:
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
 
+# speculate/: the muse-glimmer1.5-dflash2 drafter uses AVX-512 BF16 intrinsics (vcvtneps2bf16), which FLM_MARCH
+# does not enable. Only those files get the flag, so the base engine's code is unchanged.
+$(LIB_DIR)/speculate/%.o: CXX_FLAGS += -mavx512bf16
+
 $(LIB_DIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
 $(TARGET): $(OBJS)
@@ -102,8 +108,13 @@ $(TARGET): $(OBJS)
 clean:
 	rm -rf $(BUILD_DIR)
 
+# tools/muse_dflash2_run.cpp: the muse-glimmer1.5-dflash2 drafter (speculate/) alone on the host, teacher-forced on
+# taps dumped from the target (see the tool's header)
+dflash2run: directories
+	$(CXX) $(CXX_FLAGS) -mavx512bf16 -I. -o $(BIN_DIR)/muse_dflash2_run tools/muse_dflash2_run.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp $(LDFLAGS)
+
 -include $(DEPS)
-.PHONY: all clean directories
+.PHONY: all clean directories dflash2run
 
 else
 
