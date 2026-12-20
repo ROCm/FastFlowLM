@@ -3,7 +3,7 @@
 
 /// \file muse_dflash2_run.cpp
 /// \brief the Muse-Glimmer-1.5-30B DFlash2 drafter (speculate/) alone on the host, teacher-forced on taps dumped from
-///        the target: the cycle of the G0 simulation (new_muse-glimmer1.5-dflash2/g0/sim.py). Host only, no NPU
+///        the target: the cycle of the G0 simulation (new_muse-glimmer1.5-dflash2/g0/sim.py), on the host or the NPU
 ///
 /// Usage:
 ///   muse_dflash2_run DFLASH_PKG MODEL_Q4NX TAPS_DIR [options]
@@ -17,6 +17,13 @@
 ///                             at each of the sim's anchors and the drafted ids are compared token by token
 ///   --dump-full / --dump-pruned OUT.json  this run's own cycles, in the sim's dump format
 ///   --only NAME               one reply
+///   --npu XCLBIN              the matrix products and the context attention on the NPU (npu_matmul; the drafter overlay
+///                             FLM_Xclbin/Qwen3_5/dflash2_layer built with ATTN_HD=128); one head per run (--head full|pruned)
+///   --bench N                 then N timed drafts (and N 8-row re-extends) at the first reply's last anchor: ms by phase,
+///                             with --npu the NPU time per matrix kind
+///   muse_dflash2_run --mmcheck XCLBIN DFLASH_PKG   the NPU matrix layouts at D 6656 against the host: bfp16
+///                             [1664][6656] (OP_GEMMB, 13 K slices of 512) and the package's Q4_K q_proj, down_proj and
+///                             fc [6656][33280] (OP_PROJ8, 4, 8 and 16 K slices)
 /// Per reply the first anchor is the first reply token (position P); a cycle extends the context with the taps of the
 /// positions before the anchor, drafts 7 tokens, accepts the prefix matching the reply and moves the anchor to the
 /// next reply token (tau + 1 tokens per cycle). The block's rows are RAW rows of Muse's token embedding (the engine's
@@ -32,11 +39,14 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "nlohmann/json.hpp"
 #include "speculate/dflash2_draft.hpp"
+#include "speculate/dflash2_matmul.hpp"
 #include "speculate/dflash2_q4nx_file.hpp"
 
 namespace md = muse_dflash2;
@@ -132,6 +142,140 @@ struct full_head {
     }
 };
 
+static npu_xclbin_manager* npu_mgr() {
+    static npu_xclbin_manager* m = new npu_xclbin_manager(npu_device::device_npu2, new xrt::device(0), false);
+    return m;
+}
+
+/// the backend on the NPU; after set_vocab_q4k (the pruned head is one of its matrices)
+static std::unique_ptr<md::npu_matmul> attach_npu(md::drafter& dr, const std::string& xclbin) {
+    auto t = clk::now();
+    auto mm = std::make_unique<md::npu_matmul>(npu_mgr(), xclbin);
+    dr.set_backend(mm.get());
+    std::printf("drafter on the NPU (%s): %d matrices, %.1f MB on the device, set up %.2f s\n", xclbin.c_str(), mm->matrices(),
+                mm->device_bytes() / 1e6, since(t));
+    return mm;
+}
+
+/// the NPU's time since the last reset_stats() per matrix kind (set_backend's add() order: per layer qkv, o, gate_up,
+/// down, adyn, mdyn; then fc, kv, the pruned head)
+static void print_npu(const md::npu_matmul& mm, int NL, double n) {
+    static const char* kind[] = {"qkv", "o", "gate_up", "down", "adyn", "mdyn"};
+    std::map<std::string, md::npu_matmul::matrix_stats> by;
+    for (int i = 0; i < mm.matrices(); i++) {
+        const auto st = mm.stats(i);
+        const std::string k = i < 6 * NL ? kind[i % 6] : i == 6 * NL ? "fc" : i == 6 * NL + 1 ? "kv" : "head";
+        auto& b = by[k];
+        b.runs += st.runs; b.dev += st.dev; b.prep += st.prep; b.bytes += st.bytes; b.sync += st.sync;
+        b.N = st.N; b.K = st.K;
+    }
+    std::printf("npu per draft: %.2f ms in %.1f runs (prep %.2f, seq %.2f, dev %.2f), %.1f MB, %.1f GB/s over dev; attention %.2f ms (%.1f runs)\n",
+                mm.seconds() * 1e3 / n, mm.runs() / n, mm.seconds_prep() * 1e3 / n, mm.seconds_seq() * 1e3 / n, mm.seconds_dev() * 1e3 / n,
+                mm.weight_bytes() / 1e6 / n, mm.weight_bytes() / 1e9 / std::max(mm.seconds_dev(), 1e-9), mm.seconds_attn() * 1e3 / n,
+                mm.attn_runs() / n);
+    for (const auto& [k, b] : by) {
+        if (!b.runs) continue;
+        std::printf("  %-8s [%6d x %6d] %4.1f runs, dev %6.2f ms (y sync %5.2f), prep %5.2f ms, %7.1f MB, %5.1f GB/s\n", k.c_str(), b.N, b.K,
+                    b.runs / n, b.dev * 1e3 / n, b.sync * 1e3 / n, b.prep * 1e3 / n, b.bytes / 1e6 / n, b.bytes / 1e9 / std::max(b.dev, 1e-9));
+    }
+}
+
+static double cosine(const std::vector<float>& a, const std::vector<float>& b, double* rel) {
+    double ab = 0, aa = 0, bb = 0, dd = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; dd += ((double)a[i] - b[i]) * ((double)a[i] - b[i]);
+    }
+    *rel = std::sqrt(dd / std::max(bb, 1e-30));
+    return ab / std::sqrt(std::max(aa * bb, 1e-30));
+}
+
+/// --mmcheck: OP_GEMMB with K = 6656 (13 slices) and OP_PROJ8 with K = 6656, 19968 and 33280 (4, 8, 16 slices: q_proj,
+/// down_proj, fc) against the host on the bf16 x the NPU sees, T = 1, 3, 8; then the time of one 8-row run of each.
+/// OP_PROJ8 sums bf16 products of bfp16 x (8 values per exponent) and Q4_K's min term cancels much of the scale term,
+/// so its bar is cos > 0.999 (bfp16: 0.9999); a slice laid out wrong would be far below either
+static int mmcheck(const std::string& xclbin, const std::string& pkg) {
+    md::q4nx_file f;
+    f.open(std::filesystem::is_directory(pkg) ? pkg + "/dflash_weight.q4nx" : pkg);
+    constexpr int BN = 1664, BK = 6656;
+    // bfp16ebs8 [BN][BK/8][9], value q 2^(e - 133)
+    std::mt19937 rng(7);
+    std::vector<uint8_t> bw((size_t)BN * BK / 8 * 9);
+    for (size_t i = 0; i < bw.size(); i += 9) {
+        bw[i] = (uint8_t)(120 + rng() % 8);
+        for (int j = 1; j < 9; j++) bw[i + j] = (uint8_t)(int8_t)((int)(rng() % 255) - 127);
+    }
+    struct mcase { std::string name; const uint8_t* q = nullptr; int N = 0, K = 0, id = -1; };
+    std::vector<mcase> cs = {{"bfp16 [1664 x 6656] (13 slices)", nullptr, BN, BK}};
+    for (const char* t : {"model.layers.0.self_attn.q_proj.weight", "model.layers.0.mlp.down_proj.weight", "model.fc.weight"}) {
+        const auto& e = f.find(t);
+        cs.push_back({std::string("q4k ") + t, e.data, (int)e.shape.at(0) * 32, (int)e.shape.at(1) * 256});
+    }
+    md::npu_matmul mm(npu_mgr(), xclbin);
+    for (auto& c : cs) c.id = c.q ? mm.add({{c.q, c.N, true}}, c.K) : mm.add({{bw.data(), BN, false}}, BK);
+    mm.commit();
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int bad = 0;
+    for (const int T : {1, 3, 8}) {
+        for (const auto& mc : cs) {
+            const int N = mc.N, K = mc.K;
+            std::vector<float> X((size_t)T * K), Y((size_t)T * N), R((size_t)T * N, 0.0f);
+            for (auto& v : X) v = nd(rng);
+            mm.run(mc.id, X.data(), T, Y.data(), N);
+            // the host on the same bf16 x the NPU sees
+            std::vector<float> xb(X.size());
+            for (size_t i = 0; i < X.size(); i++) {
+                uint32_t u;
+                std::memcpy(&u, &X[i], 4);
+                u = (u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000u;
+                std::memcpy(&xb[i], &u, 4);
+            }
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
+            for (int r = 0; r < N; r++) {
+                std::vector<float> w(K);
+                if (!mc.q) {
+                    for (int kb = 0; kb < K / 8; kb++) {
+                        const uint8_t* b = &bw[((size_t)r * (K / 8) + kb) * 9];
+                        const float sc = b[0] < 6 ? 0.0f : std::ldexp(1.0f, (int)b[0] - 133);
+                        for (int j = 0; j < 8; j++) w[8 * kb + j] = sc * (float)(int8_t)b[1 + j];
+                    }
+                } else {
+                    for (int cb = 0; cb < K / 256; cb++) {   // value = S s8 q + M m8 (M stored negated)
+                        const uint8_t* blk = mc.q + ((size_t)(r / 32) * (K / 256) + cb) * 4736;
+                        const uint16_t* S = reinterpret_cast<const uint16_t*>(blk + 4608);
+                        const int rr = r % 32;
+                        const float s = bf2f(S[rr]), m = bf2f(S[32 + rr]);
+                        for (int g = 0; g < 8; g++) {
+                            const float sc = s * blk[g * 32 + rr], mn = m * blk[256 + g * 32 + rr];
+                            for (int c = 32 * g; c < 32 * g + 32; c++)
+                                w[256 * cb + c] = sc * (float)((blk[512 + c * 16 + rr / 2] >> (4 * (rr & 1))) & 15) + mn;
+                        }
+                    }
+                }
+                for (int t = 0; t < T; t++) R[(size_t)t * N + r] = dot(w.data(), &xb[(size_t)t * K], K);
+            }
+            double rel;
+            const double c = cosine(Y, R, &rel);
+            const bool ok = c > (mc.q ? 0.999 : 0.9999);
+            bad += !ok;
+            std::printf("mmcheck %s [%d x %d] T %d: cos %.6f, rel L2 %.2e %s\n", mc.name.c_str(), N, K, T, c, rel, ok ? "OK" : "MISMATCH");
+        }
+    }
+    for (const auto& mc : cs) {
+        const int N = mc.N, K = mc.K;
+        std::vector<float> X((size_t)8 * K), Y((size_t)8 * N);
+        for (auto& v : X) v = nd(rng);
+        for (int i = 0; i < 3; i++) mm.run(mc.id, X.data(), 8, Y.data(), N);
+        mm.reset_stats();
+        constexpr int R = 50;
+        auto t = clk::now();
+        for (int i = 0; i < R; i++) mm.run(mc.id, X.data(), 8, Y.data(), N);
+        const auto st = mm.stats(mc.id);
+        std::printf("mmcheck %s: %.3f ms per run (prep %.3f, dev %.3f, y sync %.3f), %.1f GB/s over dev\n", mc.name.c_str(),
+                    since(t) * 1e3 / R, st.prep * 1e3 / R, st.dev * 1e3 / R, st.sync * 1e3 / R, st.bytes / 1e9 / std::max(st.dev, 1e-9));
+    }
+    return bad ? 1 : 0;
+}
+
 struct reply {
     std::string name;
     int P = 0, L = 0;
@@ -215,7 +359,7 @@ static void run_free(md::drafter& dr, const target& tg, const std::vector<reply>
     }
     const double n = (double)std::max(1LL, ncyc);
     std::printf("[%s] ALL cycles %lld tau %.3f tokens/cycle %.3f\n", head, ncyc, ntau / n, ntau / n + 1);
-    std::printf("[%s] host per draft %.1f ms (mm %.1f, dyn %.1f, attn %.1f, elem %.1f, lm %.1f, sel %.1f); extend %.1f ms per cycle\n",
+    std::printf("[%s] per draft %.1f ms (mm %.1f, dyn %.1f, attn %.1f, elem %.1f, lm %.1f, sel %.1f); extend %.1f ms per cycle\n",
                 head, t_draft * 1e3 / n, ph.mm * 1e3 / n, ph.dyn * 1e3 / n, ph.attn * 1e3 / n, ph.elem * 1e3 / n, ph.lm * 1e3 / n,
                 ph.sel * 1e3 / n, t_ext * 1e3 / n);
 }
@@ -261,29 +405,76 @@ static void run_ref(md::drafter& dr, const target& tg, const std::vector<reply>&
                 head, cyc, same, tok, 100.0 * same / std::max(1LL, tok), same_cyc, tau_ours / n, tau_sim / n);
 }
 
+/// --bench: n drafts and n re-extends of 8 rows at the first reply's last anchor (3 untimed warm-ups each)
+static void run_bench(md::drafter& dr, const target& tg, const reply& r, const float* mask, const md::lm_head_fn& lm, const char* head,
+                      md::npu_matmul* npu, int n) {
+    const int D = dr.dims().D, NT = dr.dims().NTAP, a = r.L - 9;
+    dr.reset();
+    dr.extend(0, a, r.taps.data());
+    std::vector<float> ae(D);
+    tg.emb_row(r.ids[a], ae.data());
+    int d[md::NDRAFT];
+    for (int i = 0; i < 3; i++) dr.draft(a, r.ids[a], ae.data(), mask, lm, d);
+    if (npu) npu->reset_stats();
+    md::drafter::phases ph;
+    auto t = clk::now();
+    for (int i = 0; i < n; i++) {
+        dr.draft(a, r.ids[a], ae.data(), mask, lm, d);
+        const auto& p = dr.last_phases();
+        ph.dyn += p.dyn; ph.attn += p.attn; ph.mm += p.mm; ph.elem += p.elem; ph.lm += p.lm; ph.sel += p.sel;
+    }
+    const double td = since(t) / n;
+    std::printf("[%s] bench %s ctx %d: draft %.2f ms (mm %.2f, dyn %.2f, attn %.2f, elem %.2f, lm %.2f, sel %.2f)\n", head, r.name.c_str(), a,
+                td * 1e3, ph.mm * 1e3 / n, ph.dyn * 1e3 / n, ph.attn * 1e3 / n, ph.elem * 1e3 / n, ph.lm * 1e3 / n, ph.sel * 1e3 / n);
+    if (npu) print_npu(*npu, dr.dims().NL, n);
+    for (int i = 0; i < 3; i++) dr.extend(a - 8, 8, r.taps.data() + (size_t)(a - 8) * NT * D);
+    if (npu) npu->reset_stats();
+    t = clk::now();
+    for (int i = 0; i < n; i++) dr.extend(a - 8, 8, r.taps.data() + (size_t)(a - 8) * NT * D);
+    std::printf("[%s] bench extend 8 rows: %.2f ms\n", head, since(t) * 1e3 / n);
+    if (npu) print_npu(*npu, dr.dims().NL, n);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--mmcheck") {
+        try {
+            return mmcheck(argv[2], argv[3]);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "error: %s\n", e.what());
+            return 1;
+        }
+    }
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s DFLASH_PKG MODEL_Q4NX TAPS_DIR [--head full|pruned|both] [--vocab F] [--ref-full F] "
-                             "[--ref-pruned F] [--dump-full F] [--dump-pruned F] [--only NAME]\n", argv[0]);
+                             "[--ref-pruned F] [--dump-full F] [--dump-pruned F] [--only NAME] [--npu XCLBIN] [--bench N]\n"
+                             "       %s --mmcheck XCLBIN DFLASH_PKG\n", argv[0], argv[0]);
         return 2;
     }
     const std::string pkg = argv[1], model = argv[2], taps_dir = argv[3];
-    std::string heads = "both", vocab = pkg + "/draft_vocab.txt", only;
+    std::string heads = "both", vocab = pkg + "/draft_vocab.txt", only, xclbin;
+    int bench = 0;
     std::map<std::string, std::string> ref, dump;
     for (int i = 4; i + 1 < argc; i += 2) {
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--head") heads = v;
         else if (k == "--vocab") vocab = v;
         else if (k == "--only") only = v;
+        else if (k == "--npu") xclbin = v;
+        else if (k == "--bench") bench = std::stoi(v);
         else if (k == "--ref-full") ref["full"] = v;
         else if (k == "--ref-pruned") ref["pruned"] = v;
         else if (k == "--dump-full") dump["full"] = v;
         else if (k == "--dump-pruned") dump["pruned"] = v;
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
+    if (!xclbin.empty() && heads == "both") {
+        std::fprintf(stderr, "--npu: one head per run (--head full|pruned)\n");
+        return 2;
+    }
     try {
         auto t = clk::now();
         md::drafter dr;
+        std::unique_ptr<md::npu_matmul> npu;
         dr.load(pkg);
         const md::shape& sh = dr.dims();
         std::printf("drafter: D %d, %d layers, %d heads x %d (%d kv), FF %d, %d taps, theta %g, eps %g; load %.2f s\n", sh.D, sh.NL,
@@ -309,11 +500,13 @@ int main(int argc, char** argv) {
                 dr.set_vocab_q4k(ids, [&](int id, int* r) { return tg.head_block(id, r); });
                 std::printf("pruned head: %zu ids from %s, Q4_K rows as they are, %.2f s\n", ids.size(), vocab.c_str(), since(t));
             }
+            if (!xclbin.empty()) npu = attach_npu(dr, xclbin);
             const md::lm_head_fn lm = std::cref(fh);   // cref: not a copy (the pruned head does not call it)
             nlohmann::json d = nlohmann::json::array();
             run_free(dr, tg, rs, mask.data(), lm, head, dump.count(head) ? &d : nullptr);
             if (dump.count(head)) std::ofstream(dump[head]) << d.dump();
             if (ref.count(head)) run_ref(dr, tg, rs, mask.data(), lm, head, ref[head]);
+            if (bench > 0 && !rs.empty()) run_bench(dr, tg, rs.front(), mask.data(), lm, head, npu.get(), bench);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

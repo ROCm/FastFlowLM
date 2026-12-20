@@ -10,6 +10,10 @@
 /// block]; one BD per channel feeds all of it. The io BO takes the y units: per slice, per pair, two 96-float units whose
 /// first 64 floats are [row 8][token 8].
 ///
+/// A bfp16 matrix of 2 .. 16 K slices with few rows (kspl; Muse's [KP][D] kernel projections, 13 slices) is cut by K
+/// instead: channel c is slice c of every row, its header + x in the io BO (written once, two BDs per channel), so the
+/// host writes nsl copies of x instead of 16 x nsl; the host sums the channels' y.
+///
 /// Q4_K matrices (the package's FLM q4_k blocks) run as OP_PROJ8: K is cut into nsl slices (nsl divides 16, a slice
 /// at most 3072 columns), 16 / nsl channels per slice, each channel one task: the groups (3 row blocks of 32 rows)
 /// g0 .. g0 + ng - 1 of its slice, the blocks [group][column block][3] in the kernel's order (q4k_to_npu). The task's
@@ -113,6 +117,7 @@ struct matrix {
     size_t off = 0;           // in the weights BO (bytes)
     size_t ch_bytes = 0;      // per channel
     size_t y_units = 0;       // per channel (y units of YU floats)
+    bool kspl = false;        // bfp16, 2 .. 16 slices: channel c is slice c of every row, its header + x in the io BO
     // Q4_K (OP_PROJ8)
     bool q4k = false;
     int G = 0;                                  // groups of 3 row blocks
@@ -196,6 +201,7 @@ long long npu_matmul::attn_runs() const { return p_->n_attn; }
 double npu_matmul::attn_run_bytes() const { return p_->n_attn ? p_->b_attn / p_->n_attn : 0.0; }
 double npu_matmul::seconds_attn() const { return p_->t_attn; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
+size_t npu_matmul::device_bytes() const { return p_->wt_bytes + p_->a_wt.size(); }
 int npu_matmul::matrices() const { return (int)p_->m.size(); }
 void npu_matmul::count_stats(bool on) { p_->counting = on; }
 void npu_matmul::reset_stats() {
@@ -272,6 +278,21 @@ int npu_matmul::add(const std::vector<part>& parts, int K) {
     mx.ncb = mx.ks / 256;
     mx.hdr = (X_OFF + mx.ks * 16 + UNIT - 1) / UNIT;
     const int pairs = (mx.N + 15) / 16;
+    if (mx.nsl > 1 && mx.nsl <= NCH) {
+        // one slice per channel, all rows: x goes once per slice (not into every channel's header of every slice, 16 nsl
+        // copies and syncs per run) and no channel pads its rows; NCH - nsl channels stay idle (Muse's D = 6656: 13
+        // channels of 104 pairs x 2 column blocks, as many units each as 16 channels of 13 slices x 7 pairs would stream)
+        mx.kspl = true;
+        mx.npc = pairs;
+        mx.ch_bytes = (size_t)mx.npc * mx.ncb * UNIT;
+        mx.y_units = (size_t)mx.npc * 2;
+        mx.off = s.wt_bytes;
+        s.wt_bytes += mx.ch_bytes * mx.nsl;
+        s.io_bytes = std::max(s.io_bytes, mx.y_units * YU * 4 * NCH);
+        s.x_bytes = std::max(s.x_bytes, (size_t)mx.nsl * mx.hdr * UNIT);
+        s.m.push_back(std::move(mx));
+        return (int)s.m.size() - 1;
+    }
     mx.npc = (pairs + NCH - 1) / NCH;
     mx.ch_bytes = (size_t)mx.nsl * ((size_t)mx.hdr + (size_t)mx.npc * mx.ncb) * UNIT;
     mx.y_units = (size_t)mx.nsl * mx.npc * 2;
@@ -314,6 +335,23 @@ void npu_matmul::commit() {
         rowmap.reserve(mx.N);
         for (auto& p : mx.parts)
             for (int r = 0; r < p.N; r++) rowmap.push_back({p.data + (size_t)r * kb * 9, r});
+        if (mx.kspl) {
+            // channel sl: [pair][column block] units of slice sl (no header: it is in the io BO)
+#pragma omp parallel for schedule(static)
+            for (int sl = 0; sl < mx.nsl; sl++) {
+                uint8_t* u = s.wt.data() + mx.off + (size_t)sl * mx.ch_bytes;
+                for (int g = 0; g < mx.npc; g++)
+                    for (int cb = 0; cb < mx.ncb; cb++, u += UNIT)
+                        for (int kt = 0; kt < 32; kt++)
+                            for (int half = 0; half < 2; half++)
+                                for (int r8 = 0; r8 < 8; r8++) {
+                                    const int row = g * 16 + half * 8 + r8;
+                                    uint8_t* d = u + kt * 144 + half * 72 + r8 * 9;
+                                    if (row < mx.N) std::memcpy(d, rowmap[row].first + ((size_t)sl * mx.ks / 8 + (size_t)cb * 32 + kt) * 9, 9);
+                                }
+            }
+            continue;
+        }
 #pragma omp parallel for schedule(static)
         for (int c = 0; c < NCH; c++) {
             uint8_t* ch = s.wt.data() + mx.off + (size_t)c * mx.ch_bytes;
@@ -523,10 +561,12 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     if (mx.q4k) { run_q4k(id, X, T, Y, ldy); return; }
     const auto t0 = std::chrono::steady_clock::now();
     const bool shared = mx.nsl == 1;
+    const int nch = mx.kspl ? mx.nsl : NCH;   // channels that run
     // x -> [64-column chunk][token 8][64] bf16: one slice: once, in the io BO (every channel's stream starts there, then
-    // continues with its weights); more slices: in every channel's header of every slice
+    // continues with its weights); a slice per channel (kspl): each slice once, in the io BO, one sync; more slices
+    // otherwise: in every channel's header of every slice
     static thread_local std::vector<uint16_t> xs;   // kept across runs (no allocation per run)
-    xs.assign(shared ? 0 : (size_t)mx.ks * 8, 0);
+    xs.assign(shared || mx.kspl ? 0 : (size_t)mx.ks * 8, 0);
     if (shared) {
         uint8_t* at = s.io.data() + s.x_base;
         int32_t* h = (int32_t*)at;
@@ -541,7 +581,23 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
             }
         s.io.sync_range_to_device_exact(s.x_base, (size_t)X_OFF + (size_t)mx.ks * 16);
     }
-    for (int sl = 0; sl < (shared ? 0 : mx.nsl); sl++) {
+    if (mx.kspl) {
+        for (int sl = 0; sl < mx.nsl; sl++) {
+            uint8_t* at = s.io.data() + s.x_base + (size_t)sl * mx.hdr * UNIT;
+            int32_t* h = (int32_t*)at;
+            std::memset(at, 0, X_OFF);
+            h[0] = OP_GEMMB; h[1] = mx.npc; h[2] = mx.ncb; h[3] = 1;
+            uint16_t* x = (uint16_t*)(at + X_OFF);
+            for (int t = 0; t < 8; t++)
+                for (int j = 0; j < mx.ks / 64; j++) {
+                    uint16_t* d = x + ((size_t)j * 8 + t) * 64;
+                    if (t < T) f2bf64(X + (size_t)t * mx.K + (size_t)sl * mx.ks + 64 * j, d);
+                    else std::memset(d, 0, 128);
+                }
+        }
+        s.io.sync_range_to_device_exact(s.x_base, (size_t)mx.nsl * mx.hdr * UNIT);
+    }
+    for (int sl = 0; sl < (shared || mx.kspl ? 0 : mx.nsl); sl++) {
         std::fill(xs.begin(), xs.end(), (uint16_t)0);
         for (int t = 0; t < T; t++)
             for (int j = 0; j < mx.ks / 64; j++) f2bf64(X + (size_t)t * mx.K + (size_t)sl * mx.ks + 64 * j, &xs[((size_t)j * 8 + t) * 64]);
@@ -552,23 +608,27 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
-    const std::vector<size_t> key = {shared ? 2u : 0u, (size_t)mx.nsl, (size_t)mx.hdr, (size_t)mx.npc, (size_t)mx.ncb, mx.y_units, mx.ch_bytes};
+    const std::vector<size_t> key = {shared ? 2u : mx.kspl ? 3u : 0u, (size_t)mx.nsl, (size_t)mx.hdr, (size_t)mx.npc, (size_t)mx.ncb, mx.y_units, mx.ch_bytes};
     auto it = s.shape_app.find(key);
     if (it == s.shape_app.end()) {
         it = s.shape_app.emplace(key, s.am->create_app()).first;
         npu_sequence* seq = it->second.seq();
         seq->clear_cmds();
-        for (int c = 0; c < NCH; c++) {
+        for (int c = 0; c < nch; c++) {
             const int col = c % 8, r = c / 8;
             seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.y_units * YU)}, {1, 1, 1, (uint32_t)(mx.y_units * YU)}, {0, 0, 0, 1});
-            if (shared) {
+            if (mx.kspl) {
+                const size_t hb = (size_t)mx.hdr * UNIT;
+                seq->npu_dma_memcpy_nd(4, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)((s.x_base + (size_t)c * hb) / 4)}, {1, 1, 1, (uint32_t)(hb / 4)}, {0, 0, 0, 1});
+                seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.ch_bytes)}, {1, 1, 1, (uint32_t)mx.ch_bytes}, {0, 0, 0, 1});
+            } else if (shared) {
                 const size_t hb = (size_t)mx.hdr * UNIT;   // the header units in the weights stay unused
                 seq->npu_dma_memcpy_nd(4, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(s.x_base / 4)}, {1, 1, 1, (uint32_t)(hb / 4)}, {0, 0, 0, 1});
                 seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.ch_bytes + hb)}, {1, 1, 1, (uint32_t)(mx.ch_bytes - hb)}, {0, 0, 0, 1});
             } else
                 seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.ch_bytes)}, {1, 1, 1, (uint32_t)mx.ch_bytes}, {0, 0, 0, 1});
         }
-        for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        for (int c = 0; c < nch; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
         seq->cmds2seq();
     }
     const auto t2 = std::chrono::steady_clock::now();
@@ -579,8 +639,8 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         throw std::runtime_error("dflash2 npu: run did not complete");
     }
     const auto t2s = std::chrono::steady_clock::now();
-    s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
-    // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices
+    s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * nch, 0);
+    // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices (kspl: [channel = slice][pair][half])
     const auto t3 = std::chrono::steady_clock::now();
     if (s.counting) {
         s.t_pre += std::chrono::duration<double>(t1 - t0).count();
@@ -590,17 +650,18 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         mx.sync += std::chrono::duration<double>(t3 - t2s).count();
         mx.prep += std::chrono::duration<double>(t1 - t0).count();
         mx.runs++;
-        mx.bytes += (double)mx.ch_bytes * NCH;
+        mx.bytes += (double)mx.ch_bytes * nch;
     }
     const float* y = (const float*)s.io.data();
     for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
-    for (int c = 0; c < NCH; c++)
-        for (int sl = 0; sl < mx.nsl; sl++)
+    const int ysl = mx.kspl ? 1 : mx.nsl;   // slices per channel
+    for (int c = 0; c < nch; c++)
+        for (int sl = 0; sl < ysl; sl++)
             for (int g = 0; g < mx.npc; g++)
                 for (int half = 0; half < 2; half++) {
                     const float* u = y + ((size_t)c * mx.y_units + ((size_t)sl * mx.npc + g) * 2 + half) * YU;
                     for (int r = 0; r < 8; r++) {
-                        const int row = (c * mx.npc + g) * 16 + half * 8 + r;
+                        const int row = ((mx.kspl ? 0 : c) * mx.npc + g) * 16 + half * 8 + r;
                         if (row >= mx.N) continue;
                         for (int t = 0; t < T; t++) Y[(size_t)t * ldy + row] += u[8 * r + t];
                     }
@@ -608,7 +669,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     if (s.counting) {
         s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         s.nruns++;
-        s.wbytes += (double)mx.ch_bytes * NCH;
+        s.wbytes += (double)mx.ch_bytes * nch;
     }
 }
 
@@ -727,5 +788,6 @@ double npu_matmul::seconds_seq() const { return 0; }
 double npu_matmul::seconds_dev() const { return 0; }
 long long npu_matmul::runs() const { return 0; }
 double npu_matmul::weight_bytes() const { return 0; }
+size_t npu_matmul::device_bytes() const { return 0; }
 }  // namespace muse_dflash2
 #endif   // !FLM_USE_HRX

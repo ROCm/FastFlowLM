@@ -54,6 +54,7 @@ public:
     double seconds_dev() const;    //!< run on the NPU incl. wait and the sync of y
     long long runs() const;
     double weight_bytes() const;
+    size_t device_bytes() const;   //!< the weights BO (all matrices) plus the attention caches, bytes
 
 private:
     void run_q4k(int id, const float* X, int T, float* Y, int ldy);
