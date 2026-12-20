@@ -931,6 +931,7 @@ struct sweep_next_edit_prefill_context {
 
         if (this->_attn_on_cpu(s)) {
             this->_attn_cpu(s, kv_cache);
+            sne_npu::sync_to_device_range(this->attn_out, (size_t)s.L_offset * DQ, (size_t)s.L_in * DQ);
         } else {
             this->_attn_npu(layer_idx, kv_cache);
             sne_npu::sync_from_device_range(this->attn_out, (size_t)s.L_offset * DQ, (size_t)s.L_in * DQ);

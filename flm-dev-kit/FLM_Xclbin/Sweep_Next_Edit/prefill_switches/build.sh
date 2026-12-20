@@ -60,7 +60,7 @@ build_one mm MiniCPM_V_BF16 bfp16_mm gemm_aie.py "--alloc-scheme=basic-sequentia
 python3 "$X/MiniCPM_V_BF16/bfp16_mm/check_memtile_bds.py" "$WORK/mm"
 # the engine writes the core RTPs at a fixed address
 grep "%rtp_" "$WORK"/mm/design.mlir.prj/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
-    sed 's/%//g' | sort > "$OUT/rtp_addresses.txt"
+    sed 's/%//g' | sort > "$OUT/rtp_addresses.txt" || true
 if [ ! -s "$OUT/rtp_addresses.txt" ] || awk -v a=$CT_RTP_ADDR '$2 != a { bad = 1 } END { exit !bad }' "$OUT/rtp_addresses.txt"; then
     echo "GEMM RTPs not all at $CT_RTP_ADDR:" >&2; cat "$OUT/rtp_addresses.txt" >&2; exit 1
 fi
@@ -69,7 +69,7 @@ read -r L_BEGIN L_END WINDOW <<< "$ATTN_RTP_ADDR"
 printf 'L_begin_attn %s\nL_end_attn %s\nwindow_size_attn %s\n' "$L_BEGIN" "$L_END" "$WINDOW" > "$WORK/attn_rtp_expected.txt"
 grep -E "%(L_begin|L_end|window_size)_attn_core_" "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir |
     grep "aie.buffer" | awk '{n = $1; sub(/^%/, "", n); sub(/_core_[0-9]+_[0-9]+$/, "", n); print n, $6}' |
-    sort -u > "$WORK/attn_rtp_addresses.txt"
+    sort -u > "$WORK/attn_rtp_addresses.txt" || true
 if ! cmp -s "$WORK/attn_rtp_expected.txt" "$WORK/attn_rtp_addresses.txt"; then
     echo "attention RTPs moved (expected | built):" >&2
     diff "$WORK/attn_rtp_expected.txt" "$WORK/attn_rtp_addresses.txt" >&2 || true

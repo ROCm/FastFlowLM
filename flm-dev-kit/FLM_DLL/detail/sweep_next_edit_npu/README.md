@@ -63,7 +63,7 @@ Each token sends only the first `DH + DK` values (`rope_token_len`).
 | `rtp_qk_addr` / `rtp_kv_addr` | 5120 / 33536, 3072 / 33280 | `layer.xclbin`, `RTP_L_attn_qk_core_*` / `RTP_L_attn_kv_core_*` | `iron/attn.py`, `kernels/attn_qk.cc`, `kernels/attn_kv.cc` |
 | `rope_buffer_len`, `rope_token_len` | 2688, 640 / 1600, 320 | `layer.xclbin` | `iron/RoPE.py`, `kernels/rope.cc` (`HAS_QKV_BIAS`) |
 | K/V cache rows, 4 planes of `DK / 2` per row | 256 / 128 elements | `layer.xclbin` | `iron/models/sweep_next_edit.py` (`ATTN_IMPL_1x8x1`: the 3 or 4 Q heads of a KV head padded to 8) |
-| `sne_mha` attention RTPs (L_begin / L_end / window) | 15360 / 25088 / 36992, 59392 / 12416 / 45184 | `attn.xclbin` (`Sweep_Next_Edit/prefill_switches`, `_0_5b`) | `generic_prefill_attention/attention_DH_128_GQA_1_3`, `attention_DH_64_GQA_1_4` |
+| `sne_mha` attention RTPs (L_begin / L_end / window) | 15360 / 25088 / 36992, 59392 / 12416 / 45184 | `attn.xclbin` (`Sweep_Next_Edit/prefill_switches`, `_0_5b`) | `generic_prefill_attention/attention_DH_128_GQA_1_3`, `Sweep_Next_Edit/prefill_attention_d64` |
 | Q8_0 weights, 17 bytes per 16 values (`n / 16 * 17`), blocks of 32 rows | | `layer.xclbin` | `kernels/q8_core.h` |
 
 The addresses are the build's `xclbins/rtp_addresses.txt`; a kernel change that moves them must change the
@@ -100,3 +100,6 @@ per token (`_prefill_with_mv`).
   to a second context for `attn.xclbin`.
 - Host attention is used when `L_in * (L_begin + L_in / 2)` is at most `ATTN_CPU_MAX_WORK_SWITCH` (with the
   switches) or `ATTN_CPU_MAX_WORK` (two contexts): below that the NPU attention plus its switches costs more.
+  Host attention writes its `attn_out` rows on the CPU, so it flushes them (`sync_to_device_range`) right after:
+  otherwise a later NPU attention pass over the same rows can have those dirty cache lines written back over its
+  output after its `sync_from_device_range`.
