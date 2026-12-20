@@ -54,10 +54,11 @@ ACCEPTANCE = re.compile(r"DFlash acceptance length: (\d+\.\d+), hit rate: (\d+\.
 
 
 class Problem(Exception):
-    def __init__(self, status, reason, *, context_counts=None):
+    def __init__(self, status, reason, *, context_counts=None, termination=None):
         super().__init__(reason)
         self.status = status
         self.context_counts = context_counts
+        self.termination = termination
 
 
 _operator_signal = None
@@ -71,7 +72,7 @@ def operator_signals():
         global _operator_signal
         _operator_signal = number
 
-    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
@@ -754,6 +755,7 @@ class OwnedServer:
         self.failed = None
         self.telemetry = [dict(self.baseline, stage="before_launch", elapsed_s=0)]
         self.stop = threading.Event()
+        self.worker = None
         if log_path is None:
             self.logfile = tempfile.TemporaryFile(dir=cwd)
         else:
@@ -764,8 +766,20 @@ class OwnedServer:
         except BaseException:
             self.logfile.close()
             raise
-        self.worker = threading.Thread(target=self.monitor, daemon=True)
-        self.worker.start()
+        try:
+            check_operator()
+            self.worker = threading.Thread(target=self.monitor, daemon=True)
+            self.worker.start()
+        except BaseException as exc:
+            # Construction failed before the caller could enter the context.
+            self._shutdown()
+            if not isinstance(exc, Exception):
+                raise
+            if isinstance(exc, Problem):
+                exc.termination = self.termination
+                raise
+            raise Problem("monitor_error", f"could not start resource monitor: {type(exc).__name__}: {exc}",
+                          termination=self.termination) from exc
 
     def set_stage(self, name):
         self.window = (name, min(time.monotonic() + self.timeout, self.run_deadline))
@@ -841,9 +855,12 @@ class OwnedServer:
         return self
 
     def __exit__(self, exc_type, *_):
+        if exc_type is not None and not self.stage_at_failure:
+            self.stage_at_failure = self.stage
+        self._shutdown()
+
+    def _shutdown(self):
         try:
-            if exc_type is not None and not self.stage_at_failure:
-                self.stage_at_failure = self.stage
             self.set_stage("unload")
             requested = self.proc.poll() is None
             self.termination = {"shutdown_requested": requested, "signal": "SIGINT" if requested else None,
@@ -862,12 +879,14 @@ class OwnedServer:
                     pass  # Unreaped is an explicit failure, never an unlimited wait.
         finally:
             self.stop.set()
-            self.worker.join(timeout=min(5, self.timeout))
+            if self.worker is not None and self.worker.ident is not None:
+                self.worker.join(timeout=min(5, self.timeout))
+            monitoring = self.worker is not None and self.worker.is_alive()
             rc = self.proc.returncode
-            success = (requested and not self.worker.is_alive() and not self.forced_unload and
+            success = (requested and not monitoring and not self.forced_unload and
                        rc in (0, -signal.SIGINT))
             self.termination.update(returncode=rc, forced=self.forced_unload, successful=success,
-                                    reaped=rc is not None)
+                                    reaped=rc is not None, cleanup_unresolved=rc is None or monitoring)
             if not success and self.failed is None:
                 self.stage_at_failure = "unload"
                 self.failed = Problem("unload_failure", f"abnormal owned server teardown: {self.termination}")
@@ -1125,6 +1144,10 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
     except Problem as exc:
         row.update(status=exc.status, reason=str(exc), failure_phase=phase,
                    failure_stage=server.stage_at_failure if server else "pre_launch")
+        if exc.termination is not None:
+            row.update(termination=exc.termination, failure_phase="after_spawn", failure_stage="monitor_start")
+            if log_path is not None:
+                row["server_log"] = log_path.name
     except (OSError, ValueError) as exc:
         row.update(status="runner_error", reason=type(exc).__name__, failure_phase=phase)
     if row.get("status") in {"fallback", "chooser_mismatch"}:

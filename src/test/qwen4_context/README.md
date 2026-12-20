@@ -348,6 +348,12 @@ Equal work does not imply equal token IDs, logits, text, or state.
 
 Early EOS and partial warm hits remain individual execution measurements. The
 pair qualification file labels unequal actual work separately and excludes it
-from fixed-work summaries. Raw bytes read before failure are private evidence;
-catchable parent termination requests cleanup of the owned child and an interrupted
-row. No such guarantee is possible for SIGKILL, host failure, or blocked kernel I/O.
+from fixed-work summaries. Raw bytes read before failure are private evidence.
+
+During a Linux benchmark arm, parent SIGINT, SIGTERM and SIGHUP request cooperative
+cancellation. The runner records an interrupted row and attempts bounded shutdown
+of its own server only. If the monitor cannot start after spawn, the same cleanup
+runs before recording the failure. An unreaped child or a monitor still running
+after the bounded wait sets `termination.cleanup_unresolved`; the sweep stops.
+Check that the job has actually stopped before retrying. Cleanup and persistence
+cannot be guaranteed after SIGKILL, host loss, blocked kernel I/O or storage failure.

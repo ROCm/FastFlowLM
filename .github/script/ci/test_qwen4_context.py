@@ -4,6 +4,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -341,6 +342,61 @@ class CpuSweep(unittest.TestCase):
         rows = list(map(json.loads, (out / "samples.jsonl").read_text().splitlines()))
         return rc, rows, (out / "summary.csv").read_text().splitlines()[1:]
 
+    def test_monitor_setup_failure_stops_sweep(self):
+        command = [sys.executable, "-c", "import time; time.sleep(20)"]
+        popen = subprocess.Popen
+        children = []
+
+        def launch(argv, *args, **kwargs):
+            proc = popen(argv, *args, **kwargs)
+            if argv is command:
+                children.append((proc, kwargs["stdout"]))
+            return proc
+
+        for operation in ("threading.Thread", "threading.Thread.start"):
+            children.clear()
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temp:
+                try:
+                    with (patch(operation, side_effect=RuntimeError("fixture monitor failure")),
+                          patch.object(subprocess, "Popen", side_effect=launch)):
+                        rc, (row, skipped), summary = self.sweep(Path(temp) / "out", command)
+                    (proc, log), = children
+                    self.assertTrue(log.closed)
+                    self.assertIsNotNone(proc.returncode)
+                    self.assertEqual((rc, row["status"], skipped["status"], summary), (2, "monitor_error", "skipped", []))
+                    self.assertIn("fixture monitor failure", row["reason"])
+                    self.assertTrue(row["termination"]["reaped"])
+                    self.assertFalse(row["termination"]["cleanup_unresolved"])
+                    self.assertEqual(row["termination"]["returncode"], proc.returncode)
+                finally:
+                    for child, log in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=2)
+                        log.close()
+
+    def test_hangup_during_acquisition_and_shutdown(self):
+        command = [sys.executable, "-c", FAKE_SERVER]
+        popen, shutdown = subprocess.Popen, bench.OwnedServer._shutdown
+
+        def cancel_on_spawn(argv, *args, **kwargs):
+            child = popen(argv, *args, **kwargs)
+            if argv is command:
+                signal.raise_signal(signal.SIGHUP)
+            return child
+
+        def cancel_on_shutdown(server):
+            signal.raise_signal(signal.SIGHUP)
+            shutdown(server)
+
+        for owner, attr, operation in ((subprocess, "Popen", cancel_on_spawn),
+                                       (bench.OwnedServer, "_shutdown", cancel_on_shutdown)):
+            with self.subTest(stage=attr), tempfile.TemporaryDirectory() as temp, patch.object(owner, attr, operation):
+                rc, (row, skipped), summary = self.sweep(Path(temp) / "out", command)
+                self.assertEqual((rc, row["status"], skipped["status"], summary), (2, "interrupted", "skipped", []))
+                self.assertTrue(row["termination"]["reaped"])
+                self.assertFalse(row["termination"]["cleanup_unresolved"])
+
     def test_final_request_evidence(self):
         stats = "DFlash acceptance length: 0.00, hit rate: 0.0%, 3 declined, 2 guarded"
         warning = "qwen4_moe: the DFlash2 drafter failed (late): decoding one token at a time"
@@ -581,7 +637,6 @@ class OwnedProcess(unittest.TestCase):
                                  [], 10, 10, timeout, time.monotonic() + 10)
 
     def test_unload_exit_dispositions(self):
-        import signal
         for action, expected in [("sys.exit(0)", True), ("sys.exit(73)", False), ("None", False)]:
             with self.subTest(action=action):
                 script = ("import signal,sys,time;signal.signal(signal.SIGINT,lambda *_:" + action +
@@ -622,13 +677,20 @@ class OwnedProcess(unittest.TestCase):
         server = self.owned()
         server.ready()
         try:
-            with patch.object(server.proc, "wait", side_effect=subprocess.TimeoutExpired("fixture", 1)) as wait:
+            with (patch.object(server.proc, "wait", side_effect=subprocess.TimeoutExpired("fixture", 1)) as wait,
+                  patch.object(server.proc, "kill") as kill):
                 with server:
                     pass
+                kill.assert_called_once()
                 self.assertEqual(wait.call_count, 2)
                 self.assertTrue(all(call.kwargs["timeout"] == 1 for call in wait.call_args_list))
                 self.assertFalse(server.termination["successful"])
+                self.assertFalse(server.termination["reaped"])
+                self.assertTrue(server.termination["cleanup_unresolved"])
+                self.assertEqual(server.failed.status, "unload_failure")
         finally:
+            if server.proc.poll() is None:
+                server.proc.kill()
             server.proc.wait(timeout=2)
 
     def test_parent_only_cancel_persists_interruption(self):
@@ -653,19 +715,23 @@ with b.operator_signals(), patch.object(b,'check_device'), patch.object(b,'quali
         row=b.run_case(args,case,{'overlay_folder':'x','prefill_chunk':1},{},[],None,time.monotonic()+15,'config')
         b.add_evidence(stream,[],row)
 """
-        with subprocess.Popen([sys.executable, "-c", script, str(self.cwd)], env={**os.environ,
-                "PYTHONPATH": os.pathsep.join([str(RUNNER.parent), str(Path(__file__).parent)])}) as parent:
-            for _ in range(300):
-                if (self.cwd / "pid").exists() or parent.poll() is not None:
-                    break
-                time.sleep(.01)
-            self.assertTrue((self.cwd / "pid").exists())
-            parent.terminate()
-            self.assertEqual(parent.wait(timeout=8), 0)
-        row = json.loads((self.cwd / "rows").read_text())
-        self.assertEqual(row["status"], "interrupted")
-        self.assertIsNotNone(row["termination"]["returncode"])
-        self.assertFalse(Path('/proc', (self.cwd/'pid').read_text()).exists())
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(RUNNER.parent), str(Path(__file__).parent)])}
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name), tempfile.TemporaryDirectory() as temp:
+                pid = Path(temp) / "pid"
+                with subprocess.Popen([sys.executable, "-c", script, temp], env=env) as parent:
+                    for _ in range(300):
+                        if (pid.exists() and pid.read_text()) or parent.poll() is not None:
+                            break
+                        time.sleep(.01)
+                    self.assertTrue(pid.exists())
+                    parent.send_signal(sig)
+                    self.assertEqual(parent.wait(timeout=8), 0)
+                row = json.loads((Path(temp) / "rows").read_text())
+                self.assertEqual(row["status"], "interrupted")
+                self.assertIn(sig.name, row["reason"])
+                self.assertTrue(row["termination"]["reaped"])
+                self.assertFalse(Path("/proc", pid.read_text()).exists())
 
     def test_only_owned_process_and_actual_http(self):
         with self.owned() as server, self.owned(timeout=5) as other:
