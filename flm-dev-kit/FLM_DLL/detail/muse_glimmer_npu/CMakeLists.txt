@@ -58,9 +58,10 @@ endif()
 # ———————————————————————————————————————————————
 file(GLOB SOURCES
     "*.cpp"
+    "verify/*.cpp"
     "speculate/*.cpp"
 )
-file(GLOB HEADERS "../../include/*.hpp" "*.hpp" "speculate/*.hpp")
+file(GLOB HEADERS "../../include/*.hpp" "*.hpp" "verify/*.hpp" "speculate/*.hpp")
 
 # speculate/: the muse-glimmer1.5-dflash2 drafter uses AVX-512 BF16 intrinsics (see the Makefile). MSVC needs no flag for them.
 if(NOT MSVC)

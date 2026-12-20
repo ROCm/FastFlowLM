@@ -82,6 +82,7 @@ endif
 # Each source compiles to a flattened object in LIB_DIR so dependency (.d)
 # files are emitted next to the objects and -include picks up header changes.
 LOCAL_SOURCES = $(wildcard *.cpp) \
+                $(wildcard verify/*.cpp) \
                 $(wildcard speculate/*.cpp)
 OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES))
 DEPS := $(OBJS:.o=.d)

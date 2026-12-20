@@ -380,8 +380,10 @@
         "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
         "lm_head.xclbin": "xclbins-MuseGlimmer_lm_head_npu_bin",
         "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "muse_verify.switches": "xclbins-MuseGlimmer_verify_switches",
         "muse_vision.switches": "xclbins-MuseGlimmer_vision_switches",
         "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay",
+        "verify.xclbin": "xclbins-MuseGlimmer_verify_switches",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION",
         "vision_mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       }
