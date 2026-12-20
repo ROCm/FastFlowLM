@@ -6,6 +6,7 @@
 #include "muse_glimmer_model_def.hpp"
 #include "muse_glimmer_npu_sequence.hpp"
 #include "muse_glimmer_prefill.hpp"
+#include "muse_glimmer_speculate.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "utils/kv_rows_state.hpp"
 
@@ -132,4 +133,26 @@ struct muse_glimmer_npu::Impl{
     ///        the last layer's output
     void _run_layers_npu(int id);
     buffer<bf16> _gather_kv_row(int layer_idx, int kv, int idx);
+
+    // ---- DFlash2 speculation (muse_glimmer_speculate_impl.hpp; null: no drafter) ----
+    /// @brief the drafter of config.json's draft_model_path (FLM_DFLASH_PATH; FLM_DFLASH=0: none) and the verify
+    void spec_load(Q4NX& q4nx);
+    /// @brief the verify's context and BOs (once) and its per-MAX_L state (again after update_max_length)
+    bool spec_make_verify();
+    /// @brief whether the prefill keeps layer `layer_idx`'s output rows (a drafter tap)
+    bool spec_tapped(int layer_idx);
+    /// @brief the prefill's output rows of a tapped layer: positions pos0 .. pos0 + L_in into the tap ring
+    void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    /// @brief the taps end at L (tokens ran without them); reset: the drafter starts over too (a new context)
+    void spec_forget(int L, bool reset);
+    /// @brief waits for the last cycle's commit job
+    void spec_wait();
+    /// @brief before anything else uses the caches: spec_wait, the verify rows past the context zeroed again and
+    ///        (sequence) the decode sequence of the context length rebuilt
+    void spec_settle(bool sequence = true);
+    /// @brief one draft + verify + commit: the committed tokens into out (none: declined, decode one token)
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    std::string spec_stats_line() const;
+    std::string spec_timing_block() const;
+    std::unique_ptr<muse_spec> spec;              // last: its commit worker ends before the BOs it uses
 };
