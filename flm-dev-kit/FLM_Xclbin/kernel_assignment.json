@@ -374,6 +374,18 @@
         "prefill_overlay.xclbin": "xclbins-Flint_prefill_overlay"
       }
     },
+    "muse-glimmer1.5:30b": {
+      "folder": "Muse-Glimmer-1.5-30B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
+        "lm_head.xclbin": "xclbins-MuseGlimmer_lm_head_npu_bin",
+        "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "muse_vision.switches": "xclbins-MuseGlimmer_vision_switches",
+        "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION",
+        "vision_mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
+      }
+    },
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {

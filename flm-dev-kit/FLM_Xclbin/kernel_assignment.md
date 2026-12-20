@@ -68,6 +68,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Hy-Memory](#hy-memory)
 - [MiniCPM5](#minicpm5)
 - [Flint](#flint)
+- [Muse-Glimmer](#muse-glimmer)
 - [Qwen4](#qwen4)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
@@ -759,6 +760,48 @@ window), reading the decode weight buffers.
 | `moe_layer.xclbin` | `xclbins-Flint_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-Flint_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Flint_prefill_overlay` | Peano |
+
+### Muse-Glimmer
+
+#### `muse-glimmer1.5:30b` → `Muse-Glimmer-1.5-30B-NPU2`
+
+Muse-Glimmer-1.5-30B (dense, 52 layers, 6,656 wide, 19,968 SwiGLU FFN). One decode xclbin serves every
+layer: Q4_K projections (the two KV heads loaded twice, one per attention core), per-head QK norms, a
+sigmoid output gate, sandwich norms, NEOX RoPE with a 2,048-token sliding window on three layers in
+four and full attention without RoPE on the fourth; the host runs one sequence per kind. The prompt is
+prefilled by the prefill overlay into the decode KV caches: one xclbin that switches between a 32-core
+Q4_K dequant + bfp16 matmul (runtime row count, fused SwiGLU on the up|gate projection) and a
+causal flash attention (sliding window or full, 4 query heads per round); the host runs the norms,
+RoPE and the output gate in between. Without `prefill_overlay.xclbin` the prompt is prefilled on the
+host. The final norm and the Q4_K lm_head (202,752 padded rows) run on `lm_head.xclbin`, 32 cores, in
+their own hardware context; the embedding and the logit soft cap run on the host (without
+`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16.xclbin` in the folder (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` build, its own hardware context) the prompt's k|v|q|gate, o, up|gate +
+SwiGLU and down projections run on it, reading the decode Q4_K weights in place, and the overlay keeps the
+attention; `MUSE_NO_ACC16=1` turns it off.
+
+Images and video go through the engine's own vision tower (50 ViT layers, 1,536 wide, head dim 96), set up
+on the first image. Its linears (patch embedding, q|k|v, o, fc1 + GELU, fc2, the 6,144 -> 4,096 -> 4,096
+adapter with GELU and the 6,656-wide output) run on `vision_mm_acc16.xclbin` (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` VISION build: bf16 weights packed into bfp16 once, its own hardware
+context). The attention, 32 x 32-patch windows on most layers and the whole image on every fourth and
+the last, runs on `vision_attn.xclbin` (`VisionAttention/hostAttention_whoel_array` built for head
+dim 96, one batch per window). The host runs the layer norms, residuals, position embeddings and the
+2D RoPE. Without the two files (or with `MUSE_VISION_NPU=0`) the tower runs on the host.
+`muse_vision.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that run the
+attention inside the hardware context of `vision_mm_acc16.xclbin` (about 0.1 ms per switch instead of about
+2.7 ms for a second context, two per layer; see `MuseGlimmer/vision_switches/README.md`). The engine uses it
+when it is in the folder and preemption is off; `MUSE_VISION_NO_SWITCH=1` turns it off.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
+| `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `muse_vision.switches` | `xclbins-MuseGlimmer_vision_switches` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION` | Peano |
+| `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
 
 ### Qwen4
 

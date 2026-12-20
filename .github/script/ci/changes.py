@@ -1789,7 +1789,7 @@ HIPEP_SHARED = re.compile(
     r"|src/(common|include)/(chat|tokenizer|image)/"
     r"|src/include/(minja|onnxruntime-genai|utils)/"
     r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
-    r"|wstream_buf|harmony_filter|inkling_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
+    r"|wstream_buf|harmony_filter|inkling_filter|muse_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
     r"|src/include/(route|nlohmann|core)/"
     r"|src/common/utils\.cpp$"
     r"|src/(CMakeLists\.txt|CMakePresets\.json)$"

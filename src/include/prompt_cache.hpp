@@ -56,6 +56,7 @@ private:
         // earlier message must not count as the same conversation
         mix("images");
         mix("audios");
+        mix("videos");
         return sum;
     }
 
