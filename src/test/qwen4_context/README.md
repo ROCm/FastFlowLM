@@ -258,7 +258,9 @@ returns incomplete for performance purposes.
 - Plain leaves the drafter resident but disables speculation. Spec keeps the
   normal adaptive guard and is only confirmed by an acceptance log from the
   measured request. Rounded acceptance length/hit rate are not token counters.
-  Guarded and tail steps can still run plainly. Missing proof is
+  Guarded and tail steps can still run plainly. The measured log is checked again
+  through shutdown. Late warnings or evidence contradicting plain execution invalidate
+  the arm; shutdown-only statistics cannot qualify a speculative arm. Missing proof is
   `spec_unconfirmed`, not speculative throughput. Visible output hashes are
   available for comparison without retaining generated text.
 - The manifest records configuration and preflight; sample rows record actual

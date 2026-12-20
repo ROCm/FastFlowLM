@@ -341,6 +341,44 @@ class CpuSweep(unittest.TestCase):
         rows = list(map(json.loads, (out / "samples.jsonl").read_text().splitlines()))
         return rc, rows, (out / "summary.csv").read_text().splitlines()[1:]
 
+    def test_final_request_evidence(self):
+        stats = "DFlash acceptance length: 0.00, hit rate: 0.0%, 3 declined, 2 guarded"
+        warning = "qwen4_moe: the DFlash2 drafter failed (late): decoding one token at a time"
+        mismatch = "speculation committed 1 token(s) for 2 chosen, first difference at row 1"
+
+        def run(*, early=False, startup=False, late="", silence=False):
+            server = FAKE_SERVER.replace("DFlash acceptance length: 1.50, hit rate: 21.4%.", stats)
+            if early or silence:
+                server = server.replace("'FLM_DISABLE_SPECULATION' not in os.environ", str(early))
+            if startup:
+                server = server.replace("server = HTTPServer", f"print({stats!r}, flush=True)\nserver = HTTPServer")
+            if late:
+                condition = "'FLM_DISABLE_SPECULATION' not in os.environ" if silence else "True"
+                server = server.replace("server.serve_forever()", "try:\n    server.serve_forever()\nfinally:\n"
+                                        f"    if {condition}: print({late!r}, flush=True)")
+            with tempfile.TemporaryDirectory() as temp:
+                return self.sweep(Path(temp) / "out", [sys.executable, "-c", server])
+
+        rc, (plain, spec), summary = run()
+        self.assertEqual((rc, plain["observed_mode"], spec["observed_mode"]), (0, "plain", "spec"))
+        self.assertEqual(spec["speculation"]["acceptance_length"], 0)
+        self.assertTrue(summary)
+        for options in ({"startup": True}, {"late": stats}):
+            _, rows, _ = run(silence=True, **options)
+            self.assertEqual([r["status"] for r in rows], ["ok", "spec_unconfirmed"])
+        for options, status in [({"early": True}, "mode_mismatch"),
+                                ({"late": stats}, "mode_mismatch"),
+                                ({"late": stats + "\n" + warning}, "fallback"),
+                                ({"late": warning + "\n" + mismatch + "\n" + stats}, "chooser_mismatch")]:
+            with self.subTest(options=options):
+                rc, (row, skipped), summary = run(**options)
+                self.assertEqual((rc, row["status"], skipped["status"]), (2, status, "skipped"))
+                self.assertFalse(summary)
+                self.assertFalse(bench.summarize([row, spec]))
+                if status == "mode_mismatch":
+                    self.assertEqual(row["observed_mode"], "spec")
+                    self.assertTrue(row["speculation"]["verification_evidence"])
+
     def test_completion_identity_and_framing(self):
         def build(render, encode, target, seed):
             text = "x " * (target - 1)

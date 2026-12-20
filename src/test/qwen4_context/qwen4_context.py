@@ -304,6 +304,17 @@ def response_problem(event, status=None):
     return Problem("server_error", f"server rejected the request (HTTP {status or 'stream'})")
 
 
+def reconcile_mode(case, row, acceptance):
+    observed = "spec" if acceptance else ("plain" if case.mode == "plain" else None)
+    row["observed_mode"] = observed
+    row["speculation"].update(verification_evidence=bool(acceptance),
+                              acceptance_length=float(acceptance[1]) if acceptance else None,
+                              hit_rate_pct=float(acceptance[2]) if acceptance else None)
+    if observed != case.mode and row["status"] in {"ok", "retrieval_incorrect"}:
+        row.update(status="spec_unconfirmed" if case.mode == "spec" else "mode_mismatch",
+                   reason="fresh request did not demonstrate the requested decode path")
+
+
 def assess(case, result, log):
     usage = result["usage"]
     counts = usage.get("prompt_tokens_details")
@@ -311,30 +322,27 @@ def assess(case, result, log):
     cached = counts.get("cached_tokens") if isinstance(counts, dict) else None
     generated = usage.get("completion_tokens")
     finish = result["finish_reason"]
-    acceptance = ACCEPTANCE.search(log)
-    observed = "spec" if acceptance else ("plain" if case.mode == "plain" else None)
     timings = dict(result["timings_s"])
     for field in ("load_duration", "prefill_duration_ttft", "decoding_duration"):
         value = usage.get(field)
         timings[field] = value if type(value) in (float, int) and math.isfinite(value) and value >= 0 else None
-    status, reason = classify(case, prompt, cached, generated, usage.get("total_tokens"), finish, log, observed)
+    status, reason = classify(case, prompt, cached, generated, usage.get("total_tokens"), finish, log)
     rates = {field: usage[field] for field in ("prefill_speed_tps", "decoding_speed_tps")
              if type(usage.get(field)) in (int, float) and math.isfinite(usage[field]) and usage[field] >= 0}
-    return {"status": status, "reason": reason, "observed_mode": observed,
-            "prompt_tokens": prompt if type(prompt) is int else None, "cached_tokens": cached if type(cached) is int else None,
-            "generated_tokens": generated if type(generated) is int else None,
-            "generation_sha256": result.get("generation_sha256"),
-            "finish_reason": finish if isinstance(finish, str) else None, "timings_s": timings, "rates_tps": rates,
-            "visible_text_sha256": result["visible_text_sha256"],
-            "speculation": {"verification_evidence": bool(acceptance), "verification_cycles": None,
-                            "failure": (execution_failure(log) or (None,))[0],
-                            "acceptance_length": float(acceptance[1]) if acceptance else None,
-                            "hit_rate_pct": float(acceptance[2]) if acceptance else None,
-                            "proposed_tokens": None, "accepted_tokens": None, "committed_tokens": None,
-                            "counter_reason": "stock server logs expose rounded rates, not exact counts"}}
+    row = {"status": status, "reason": reason,
+           "prompt_tokens": prompt if type(prompt) is int else None, "cached_tokens": cached if type(cached) is int else None,
+           "generated_tokens": generated if type(generated) is int else None,
+           "generation_sha256": result.get("generation_sha256"),
+           "finish_reason": finish if isinstance(finish, str) else None, "timings_s": timings, "rates_tps": rates,
+           "visible_text_sha256": result["visible_text_sha256"],
+           "speculation": {"verification_cycles": None, "failure": (execution_failure(log) or (None,))[0],
+                           "proposed_tokens": None, "accepted_tokens": None, "committed_tokens": None,
+                           "counter_reason": "stock server logs expose rounded rates, not exact counts"}}
+    reconcile_mode(case, row, ACCEPTANCE.search(log))
+    return row
 
 
-def classify(case, prompt, cached, generated, total, finish, log, observed):
+def classify(case, prompt, cached, generated, total, finish, log):
     if failure := execution_failure(log):
         return failure
     if any(type(n) is not int or n < 0 for n in (prompt, cached, generated, total)):
@@ -350,9 +358,6 @@ def classify(case, prompt, cached, generated, total, finish, log, observed):
         return status, "exact-full response consumed no output tokens" if status == "boundary_observed" else "unexpected boundary completion"
     if finish not in ("stop", "length") or (finish == "length" and generated != case.budget):
         return "generation_mismatch", "unexpected stop or incomplete length-limited generation"
-    if observed != case.mode:
-        return ("spec_unconfirmed" if case.mode == "spec" else "mode_mismatch",
-                "fresh request did not demonstrate the requested decode path")
     return "ok", None
 
 
@@ -744,6 +749,7 @@ class OwnedServer:
         self.window = ("load", min(self.started + timeout, run_deadline))
         self.stage_at_failure = None
         self.measured_log_start = None
+        self.final_acceptance = None
         self.forced_unload = False
         self.failed = None
         self.telemetry = [dict(self.baseline, stage="before_launch", elapsed_s=0)]
@@ -868,7 +874,9 @@ class OwnedServer:
             try:
                 if self.measured_log_start is not None and not self.failed:
                     try:
-                        self.check_log(self.log(self.measured_log_start))
+                        measured_log = self.log(self.measured_log_start)
+                        self.check_log(measured_log)
+                        self.final_acceptance = ACCEPTANCE.search(measured_log)
                     except Problem as exc:
                         self.failed = exc
                         self.stage_at_failure = "measured_request_log"
@@ -1111,6 +1119,9 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
         check_operator()
         if server.failed:
             raise server.failed
+        # Shutdown-only statistics can contradict plain, never establish speculative success.
+        if case.mode == "plain" and server.final_acceptance and row.get("speculation"):
+            reconcile_mode(case, row, server.final_acceptance)
     except Problem as exc:
         row.update(status=exc.status, reason=str(exc), failure_phase=phase,
                    failure_stage=server.stage_at_failure if server else "pre_launch")
