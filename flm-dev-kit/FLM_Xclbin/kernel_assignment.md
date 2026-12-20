@@ -333,10 +333,23 @@ engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 | `lm_head.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B` | Peano |
 | `lm_head_q4k.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K` | Peano |
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
+| `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `mm_rtm2_glu.xclbin` | `xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512` | Peano |
+| `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
+| `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
+| `qwen3_5_acc16s.switches` | `xclbins-Qwen3_5_prefill_switches_acc16s` | Peano |
 | `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches_9b` | Peano |
 | `verify.xclbin` | `xclbins-Qwen3_5_verify_switches_9b` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_9B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_9B-VISION-MM` | Peano |
+
+The prompt runs on the 4B's prefill files, unchanged: the matmul kernels take any size, and the switch packages fix
+only the gated delta net and attention shapes, which are the 4B's (16 key / 32 value linear-attention heads of dim 128,
+16 query / 4 kv heads of dim 256). So `mm_acc16s.xclbin` with `qwen3_5_acc16s.switches` runs the prompt matmuls,
+conv1d, chunked gated delta net and attention in one hardware context, and the same switches as for the 4B step back
+(`QWEN35_NO_MM_SHARE=1` → `mm_acc16.xclbin`, `QWEN35_NO_BF16ACC=1` → `mm_rtm2_glu.xclbin`, `QWEN35_NO_SWITCH=1`). The
+decode and the vision encoder keep the 9B's own kernels.
 
 As for the 4B, decode reads the lm_head re-quantized to q4_k at load (`lm_head_q4k.xclbin`; `QWEN35_LMHEAD_Q8=1` keeps
 `lm_head.xclbin`), and speculative decoding (`qwen3.5-dflash2:9b`, which uses this folder) adds `verify.xclbin` with

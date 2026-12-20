@@ -13,7 +13,7 @@ This section reports the performance on NPU with FastFlowLM (FLM).
 > - Ornith-1.5 is supported from FastFlowLM v1.0.17, the version these numbers were measured on (`flm bench`, mean of 3 runs, idle machine); prefill speed is prompt tokens divided by time to first token.
 > - Under FLM's default NPU power mode (Performance)
 > - Newer versions may deliver improved performance.
-> - Ornith-1.5-9B runs on the Qwen3.5-9B NPU kernels, so its speed matches `qwen3.5:9b`.
+> - Ornith-1.5-9B runs on the Qwen3.5-9B NPU kernels, so its speed matches `qwen3.5:9b`. The prefill row and the image time were measured with `qwen3.5:9b` (mean of 2 runs).
 
 ---
 
@@ -35,9 +35,9 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point) with 64 GB DRAM, Linux.
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Ornith-1.5-9B**  | XDNA2    | 395 | 424 | 442 | 444 | 451 | 419 |
+| **Ornith-1.5-9B**  | XDNA2    | 1434 | 1544 | 1566 | 1563 | 1616 | 1510 |
 
-An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 3.3 s.
+An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 1.5 s.
 
 ---
 
