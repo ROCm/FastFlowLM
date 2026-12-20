@@ -127,6 +127,11 @@ class StreamEvidence(unittest.TestCase):
         self.assertTrue(bench.summarize(warm))
         self.assertFalse(bench.summarize([warm[0], dict(warm[1], cached_tokens=56)]))
 
+        short_pair = [dict(r, pair_id="short", generated_tokens=2, finish_reason="stop") for r in (plain, spec)]
+        summary = bench.summarize([plain, spec, *short_pair])
+        self.assertEqual(len(summary), 4)
+        self.assertTrue(all(r["n"] == 1 for r in summary))
+
     def test_request_verification_and_failure_precedence(self):
         result = bench.read_stream(self.stream(), 0)
         case = bench.Case(1024, 992, 32, "cold", "code", 0, "spec")
@@ -472,6 +477,14 @@ class OwnedProcess(unittest.TestCase):
         self.assertEqual(server.failed.status, "unload_failure")
         self.assertEqual(server.termination["returncode"], 73)
         self.assertFalse(server.termination["forced"])
+
+    def test_measured_request_failure_flushed_at_unload(self):
+        self.fixture.write_text(FAKE_SERVER.replace("server.serve_forever()", "try:\n    server.serve_forever()\nfinally:\n    print('qwen4_moe: the DFlash2 drafter failed (late): decoding one token at a time', flush=True)"))
+        with self.owned() as server:
+            port, _, _, _ = server.ready()
+            server.measured_log_start = server.log_offset()
+            self.assertEqual(bench.request(server, port, "/stream", {}, stream=True)["finish_reason"], "stop")
+        self.assertEqual(server.failed.status, "fallback")
 
     def test_incomplete_reap_is_bounded_and_ineligible(self):
         server = self.owned()

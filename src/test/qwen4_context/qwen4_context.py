@@ -343,11 +343,11 @@ def classify(case, prompt, cached, generated, total, finish, log, observed):
     return "ok", None
 
 
-SUMMARY_FIELDS = ("context", "kind", "workload", "output_budget", "configuration_sha256", "mode",
-                  "metric", "n", "median_s", "min_s", "max_s")
-
-
-GROUP_FIELDS = ("context", "kind", "workload", "output_budget", "configuration_sha256")
+IDENTITY_FIELDS = ("context", "kind", "workload", "output_budget", "configuration_sha256", "rendered_id_sha256",
+                   "payload_sha256", "prompt_evidence", "observed_context_capacity", "generation_sha256")
+COUNT_FIELDS = ("prompt_tokens", "rendered_prompt_tokens", "cached_tokens", "generated_tokens")
+GROUP_FIELDS = (*IDENTITY_FIELDS, *COUNT_FIELDS, "finish_reason")
+SUMMARY_FIELDS = (*GROUP_FIELDS, "mode", "metric", "n", "median_s", "min_s", "max_s")
 
 
 def pair_disposition(pair):
@@ -358,13 +358,12 @@ def pair_disposition(pair):
         return "ineligible_execution"
     a, b = pair
     # Configuration binds target artifacts, generation policy and tokenizer; payload excludes only the local tag.
-    identity = (*GROUP_FIELDS, "rendered_id_sha256", "payload_sha256", "prompt_evidence", "observed_context_capacity", "generation_sha256")
-    if any(a.get(k) is None or a[k] != b.get(k) for k in identity):
+    if any(a.get(k) is None or a[k] != b.get(k) for k in IDENTITY_FIELDS):
         return "different_or_unknown_configuration"
-    counts = ("prompt_tokens", "rendered_prompt_tokens", "cached_tokens", "generated_tokens")
-    if any(type(r.get(k)) is not int or r[k] < 0 for r in pair for k in counts):
+    if any(type(r.get(k)) is not int or r[k] < 0 for r in pair for k in COUNT_FIELDS):
         return "unknown_work"
-    if any(a[k] != b[k] for k in counts) or a.get("finish_reason") not in ("stop", "length") or a["finish_reason"] != b.get("finish_reason"):
+    if (any(a[k] != b[k] for k in COUNT_FIELDS) or a.get("finish_reason") not in ("stop", "length") or
+            a["finish_reason"] != b.get("finish_reason")):
         return "unequal_work"
     return "matched_work"
 
@@ -731,6 +730,7 @@ class OwnedServer:
         self.memory_guard = MemoryGuard(self.baseline, reserve, working_set, "runtime", memory_policy)
         self.window = ("load", min(self.started + timeout, run_deadline))
         self.stage_at_failure = None
+        self.measured_log_start = None
         self.forced_unload = False
         self.failed = None
         self.telemetry = [dict(self.baseline, stage="before_launch", elapsed_s=0)]
@@ -853,6 +853,12 @@ class OwnedServer:
                 self.stage_at_failure = "unload"
                 self.failed = Problem("unload_failure", f"abnormal owned server teardown: {self.termination}")
             try:
+                if self.measured_log_start is not None and not self.failed:
+                    try:
+                        self.check_log(self.log(self.measured_log_start))
+                    except Problem as exc:
+                        self.failed = exc
+                        self.stage_at_failure = "measured_request_log"
                 reason = self.memory_guard.observe(self.observe("after_unload"))
                 if reason and self.failed is None:
                     self.stage_at_failure = "unload"
@@ -1020,7 +1026,7 @@ def measure(server, port, tag, case, args, tokenize, row):
             server.response_file.seek(0)
             server.response_file.truncate()
         row["warmup"] = {"generated_tokens": 1, "excluded_from_summary": True, "spec_cycles_reported": False}
-    offset = server.log_offset()
+    offset = server.measured_log_start = server.log_offset()
     server.set_stage("prefill")
     try:
         result = completion(server, port, prompt, args.seed, case.budget)
@@ -1080,6 +1086,8 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
                    failure_stage=server.stage_at_failure if server else "pre_launch")
     except (OSError, ValueError) as exc:
         row.update(status="runner_error", reason=type(exc).__name__, failure_phase=phase)
+    if row.get("status") in {"fallback", "chooser_mismatch"}:
+        row["speculation"] = {**(row.get("speculation") or {}), "failure": row["status"]}
     if server:
         row["telemetry"] = server.telemetry
         row["memory_contamination"] = sorted(server.memory_guard.contamination)
