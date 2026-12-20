@@ -156,10 +156,10 @@ struct muse_spec {
 
     // ---- per reply (from the prompt's prefill): one token at a time once speculation is slower than that ----
     int fb_cycles = 8;                      ///< cycles before the check (MUSE_FALLBACK_CYCLES; 0: never)
-    float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode, at a short context (MUSE_FALLBACK_MIN)
-    /// cycle ms = [0] + [1] k, one-token step ms = [2] + [3] k, k = context / 1000 (MUSE_FALLBACK_COST). A first guess
-    /// from G2 (verify 346 ms at 2K + lm8 + draft ~410, decode 292 ms at 2K): refit on the engine (S8)
-    float fb_cost[4] = {380.0f, 15.0f, 285.0f, 3.5f};
+    float fb_min = 1.5f;                    ///< tokens per cycle below which a cycle is slower than one-token decode, at a short context (MUSE_FALLBACK_MIN)
+    /// cycle ms = [0] + [1] k, one-token step ms = [2] + [3] k, k = context / 1000 (MUSE_FALLBACK_COST). Engine fit:
+    /// cycle ~360 ms short, ~400 at 1K, ~455 at 2.3-4.9K (bounded from above); step 288 ms short, 293 at 4.8K
+    float fb_cost[4] = {360.0f, 30.0f, 288.0f, 1.2f};
     int reply_cycles = 0, reply_tokens = 0;
     bool reply_off = false;
 
