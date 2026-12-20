@@ -12,6 +12,7 @@ template <unsigned N>
 void scale_div_aie(bf16 *a, bf16* o, float *l);
 template <typename T_in, typename T_out, int N>
 void passThrough_aie(T_in *restrict in0, T_out *restrict out);
+void zero_v_tail(bf16 *__restrict pV, int valid);
 
 
 constexpr int s_prod_lock = 4;
@@ -22,6 +23,24 @@ constexpr int o_prod_lock = 0;
 constexpr int o_cons_lock = 1;  
 // constexpr int l_prod_lock = 6;
 constexpr int l_cons_lock = 7;
+
+// One 16-key chunk. Only the last chunk (LAST) can hold rows past the length, so the steady loop has no test.
+template <bool LAST>
+inline void attn_kv_chunk(bf16 *__restrict s_ping, bf16 *__restrict s_pong, bf16 *__restrict v_ping,
+                          bf16 *__restrict v_pong, y_acc_dtype *__restrict y, float *__restrict l,
+                          bool &is_svc_ping, int valid) {
+    _down_lock_acquire(s_cons_lock);
+    _lock_acquire(v_cons_lock);
+    is_svc_ping = !is_svc_ping;
+    bf16 *s = is_svc_ping ? s_ping : s_pong;
+    bf16 *v = is_svc_ping ? v_ping : v_pong;
+    float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+    if (LAST && valid < 16) zero_v_tail(v, valid);
+    calculate_l(s, c, l);
+    attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
+    _down_lock_release(s_prod_lock);
+    _lock_release(v_prod_lock);
+}
 
 extern "C"{
 
@@ -46,19 +65,11 @@ void attn_kv(
     aie::store_v(l, zero);
     _down_lock_acquire(l_cons_lock);
     AIE_LOCK_LOOP_CTR i = L[0];
-    do {
-        _down_lock_acquire(s_cons_lock);
-        _lock_acquire(v_cons_lock);
-        is_svc_ping = !is_svc_ping;
-        bf16 *s = is_svc_ping ? s_ping : s_pong;
-        bf16 *v = is_svc_ping ? v_ping : v_pong;
-        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
-        calculate_l(s, c, l);
-        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
-        _down_lock_release(s_prod_lock);
-        _lock_release(v_prod_lock);
+    while (i > 16) {
+        attn_kv_chunk<false>(s_ping, s_pong, v_ping, v_pong, y, l, is_svc_ping, 16);
         i -= 16;
-    } while (i > 0);
+    }
+    attn_kv_chunk<true>(s_ping, s_pong, v_ping, v_pong, y, l, is_svc_ping, i);
     passThrough_aie<y_acc_dtype, bf16, 8*DH>(y, y_bf16);
     is_lo_ping = !is_lo_ping;
     bf16 *o = is_lo_ping ? o_ping : o_pong;
@@ -68,6 +79,19 @@ void attn_kv(
 }
 }
 
+
+// V rows at or past the length share a bfp16 exponent with the valid rows of their 8-key block: zero them.
+// Chunk layout (iron/attn.py v_order): [8-key half][DH/8 dim blocks][8 keys][8 dims].
+static_assert(KV_HEADS_PER_CU == 1 && ATTN_IMPL == ATTN_IMPL_1x8x1, "zero_v_tail assumes one KV head per CU");
+void zero_v_tail(bf16 *__restrict pV, int valid) {
+    const aie::vector<bf16, 8> zero8 = aie::zeros<bf16, 8>();
+    for (int key = valid; key < 16; key++) {
+        bf16 *row = pV + (key >> 3) * (DH * 8) + (key & 7) * 8;
+        for (int b = 0; b < DH / 8; b++) {
+            aie::store_v(row + b * 64, zero8);
+        }
+    }
+}
 
 template <typename T_in, typename T_out, int N>
 void passThrough_aie(T_in *restrict in0, T_out *restrict out) {

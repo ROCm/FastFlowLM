@@ -50,6 +50,11 @@ the DDR layout are the generic ones (see that folder's README), with these chang
    `noinline` so the attn_qk core stays inside its 1 KB stack. The build keeps
    `-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`: that define only swaps the 4x8x8 and 8x8x8 bf16 shapes for bfp16
    (`aie_api/detail/aie2p/mmul_bf16_bf16.hpp`); 8x8x4 always maps to the native `mac_8x8_8x4_bf16`.
+6. **V tail mask** (`kernels/attn_kv.cc`, both sizes). The emulated P.V gives 8 keys of V one shared bfp16
+   exponent, so V rows at or past the length in the last 8-key block changed the result even though their
+   probability is 0 (whatever an earlier, longer request or rejected rows left there: up to 0.44 logit with
+   real rows, top-1 flips with large values). The last 16-key chunk now zeroes those rows before P.V; the
+   steady loop is unchanged. Same bytes as before when the tail is already zero.
 
 RTP addresses (`build/<MODEL_TYPE>/xclbins/rtp_addresses.txt`):
 
