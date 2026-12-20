@@ -965,6 +965,128 @@ class Staging(tds.StageCase):
         self.assertFalse(report.exists())
 
 
+class CheckoutKernels(unittest.TestCase):
+    """The kernel items on the checkout's catalog and kernel_assignment.json,
+    in changes.py's report (kernel_outputs) and devkit_stage.py
+    --test-models' (staged_outputs) alike, go by the rule kernel_models and
+    devkit-stage's kernel-models pick by (changes.py kernel_loads,
+    slot_outputs): a verify kernel is its draft package's alone, which
+    neither its base nor an alias that is no draft package loads
+    (ornith1.5:9b runs the Qwen3.5-9B engine from qwen3.5:9b's folder,
+    without one), and each design of an artifact of several is an output of
+    its own (parakeet_tdt/dec_loop's: v2's dec_loop.xclbin, v3's
+    dec_loop_v3.xclbin)."""
+
+    NINE_B = ("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/layer.xclbin")
+    VERIFY_9B = "xclbins-Qwen3_5_verify_switches_9b/verify.xclbin"
+    PARAKEET = ("Parakeet-TDT-0.6B-v2-NPU2/dec_loop.xclbin", "Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin")
+    DEC_LOOP_V3 = "xclbins-parakeet_tdt_dec_loop_g1/dec_loop_v3.xclbin"
+
+    def setUp(self):
+        self.text = (REPO / changes.MODEL_LIST).read_text(encoding="utf-8")
+        self.assignment = changes.load_assignment(
+            (REPO / changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        catalog = changes.load_catalog(self.text)
+        missing = [m for m in ("qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "parakeet-tdt-v2:0.6b",
+                               "parakeet-tdt-v3:0.6b") if m not in catalog]
+        if missing:
+            self.skipTest(f"the checkout's catalog lacks {missing}")
+
+    def reported(self, files: tuple, listed: str, event: str, text: str = "", git=None,
+                 engines: changes.DevkitEngines | None = None) -> tuple[dict, str]:
+        """(changes.py's report items, kernel_models) for a change to files;
+        text, git and engines: the head's catalog, files and engines.json,
+        else the checkout's."""
+        text = text or self.text
+        d = changes.decide([f"src/xclbins/{f}" for f in files], git, text, engines, repo=REPO, pull_request=True)
+        d.pull_request, d.merge_group = event == "pull_request", event == "merge_group"
+        report = changes.models_line_report(with_line(d, f"Test models: {listed}", text),
+                                            changes.load_catalog(text), None)
+        return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in report["items"]}, d.kernel_models_value()
+
+    def staged(self, files: tuple, listed: str, suites: str, catalog: dict | None = None,
+               assignment: dict | None = None, engines: changes.DevkitEngines | None = None) -> dict:
+        """devkit_stage.py's items for files staged, the jobs running suites;
+        catalog, assignment and engines: the staging's NPU catalog,
+        kernel_assignment.json and engines.json, else the checkout's."""
+        plan = devkit_stage.Plan(files={("linux", "xrt"): [
+            devkit_stage.Staged("kernel", f"src/xclbins/{f}", Path(f), "devkit-xclbins", f) for f in files]})
+        plan.outputs = {"staged": "true", "suites": suites}
+        got = devkit_stage.models_line_items(plan, catalog or devkit_stage.devkit_overlay.npu_catalog(REPO / "src"),
+                                             assignment or self.assignment, [], [listed],
+                                             engines=engines or changes.load_devkit_engines())
+        return {(i["kind"], i["subject"]): (i["cover"], i["via"]) for i in got}
+
+    def test_a_verify_kernel_is_its_draft_packages(self):
+        verify = {("kernel", self.VERIFY_9B): (["ornith1.5-dflash:9b"], ["ornith1.5-dflash:9b", "qwen3.5-dflash2:9b"])}
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                # ornith1.5:9b, the pick for the 9B's layer, and qwen3.5:9b load it but not
+                # the verify kernel; the draft packages load both, the smaller is the pick.
+                self.assertEqual(self.reported(self.NINE_B, "ornith1.5:9b", event),
+                                 (verify, "ornith1.5-dflash:9b,ornith1.5:9b"))
+                self.assertEqual(self.reported(self.NINE_B, "qwen3.5:9b", event)[0], verify)
+                self.assertEqual(self.reported(self.NINE_B, "qwen3.5-dflash2:9b", event)[0], {})
+        staged = {("staged-kernel", self.VERIFY_9B): verify[("kernel", self.VERIFY_9B)]}
+        self.assertEqual(self.staged(self.NINE_B, "ornith1.5:9b", "chat,prefix_cache,api"), staged)
+        self.assertEqual(self.staged(self.NINE_B, "qwen3.5-dflash2:9b", "chat,prefix_cache,api"), {})
+
+    def test_each_design_is_an_output(self):
+        v3 = (["parakeet-tdt-v3:0.6b"], ["parakeet-tdt-v3:0.6b"])
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertEqual(self.reported(self.PARAKEET, "parakeet-tdt-v2:0.6b", event),
+                                 ({("kernel", self.DEC_LOOP_V3): v3}, "parakeet-tdt-v2:0.6b,parakeet-tdt-v3:0.6b"))
+        self.assertEqual(self.staged(self.PARAKEET, "parakeet-tdt-v2:0.6b", "asr"),
+                         {("staged-kernel", self.DEC_LOOP_V3): v3})
+
+    def test_a_model_of_another_family_its_drafting_engine_runs(self):
+        """A model of a family of its own with a folder and an entry of its
+        own copied from qwen3.5:9b's, whose family engines.json puts on the
+        Qwen3.5 engine (as ornith1.5's), loads its folder's verify kernels
+        no more than the 9B does (changes.kernel_loads goes by the engine's
+        families): with the 9B's verify artifact rebuilt into both folders,
+        a line naming qwen3.5:9b gets a verify row per design covered by the
+        smallest draft package over the 9B's folder (ornith1.5-dflash:9b), in
+        both reports, not by the model, which downloads less."""
+        cat = json.loads(self.text)
+        entry = dict(cat["models"]["qwen3.5"]["9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
+        entry.pop("xclbin_folder", None)
+        cat["models"]["tuned"] = {"9b": entry}
+        text = json.dumps(cat)
+        assignment = dict(self.assignment, **{"tuned:9b": dict(self.assignment["qwen3.5:9b"], folder="Tuned-9B-NPU2")})
+        data = json.loads((REPO / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        unit = next(e for e in data["engines"].values() if "qwen3.5" in e["families"])
+        unit["families"].append("tuned")
+        unit["models"].append("tuned:9b")
+        engines = changes.DevkitEngines.parse(json.dumps(data))
+        head = {changes.MODEL_LIST: text, changes.KERNEL_ASSIGNMENT: json.dumps({"models": assignment})}
+
+        class Git:
+            def show(self, side, path):
+                return head.get(path) if side == "head" else None
+
+            def changed_lines(self, paths):
+                return ""
+
+            def head_blobs(self, paths):
+                return None
+
+        files = tuple(f"{folder}/{slot}" for folder in ("Qwen3.5-9B-NPU2", "Tuned-9B-NPU2")
+                      for slot in ("verify.xclbin", "qwen3_5_verify.switches"))
+        draft = (["ornith1.5-dflash:9b"], ["ornith1.5-dflash:9b", "qwen3.5-dflash2:9b"])
+        rows = [f"{self.VERIFY_9B.split('/')[0]}/{slot}" for slot in ("verify.xclbin", "qwen3_5_verify.switches")]
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertEqual(self.reported(files, "qwen3.5:9b", event, text, Git(), engines),
+                                 ({("kernel", row): draft for row in rows}, "ornith1.5-dflash:9b"))
+        npu = devkit_stage.devkit_overlay.npu_catalog(REPO / "src")
+        npu["tuned:9b"] = dict(npu["qwen3.5:9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
+        npu["tuned:9b"].pop("xclbin_folder", None)
+        self.assertEqual(self.staged(files, "qwen3.5:9b", "chat,prefix_cache,api", npu, assignment, engines),
+                         {("staged-kernel", row): draft for row in rows})
+
+
 class StagedSelection(unittest.TestCase):
     """devkit_stage.py --test-models beyond the staged kernels: the panel and
     the suites' own models of the suites a staged run adds, the models it

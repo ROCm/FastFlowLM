@@ -161,7 +161,7 @@ def flow_arch(model_type: str = "SWEEP_NEXT_EDIT_1_5B"):
 if __name__ == "__main__":
     model_type = "SWEEP_NEXT_EDIT_1_5B"
     if len(sys.argv) != 2:
-        print("Usage: python layer_aie.py <model_type>, Options: SWEEP_NEXT_EDIT_1_5B")
+        print("Usage: python layer_aie.py <model_type>, Options: SWEEP_NEXT_EDIT_1_5B, SWEEP_NEXT_EDIT_0_5B")
         print("Use default model type: SWEEP_NEXT_EDIT_1_5B")
     else:
         model_type = sys.argv[1]

@@ -1322,6 +1322,28 @@ public:
     }
 };
 
+// `x is sameas y`: Jinja's identity test, which upstream minja does not parse (the
+// test takes an argument). Muse Glimmer's chat template asks `d is sameas false` to
+// tell an explicit false from an unset flag. Only none and the booleans are
+// singletons, so anything else is the same when it has the same type and value.
+class SameAsExpr : public Expression {
+    std::shared_ptr<Expression> left;
+    std::shared_ptr<Expression> right;
+    bool negated;
+public:
+    SameAsExpr(const Location & loc, std::shared_ptr<Expression> && l, std::shared_ptr<Expression> && r, bool n)
+      : Expression(loc), left(std::move(l)), right(std::move(r)), negated(n) {}
+    Value do_evaluate(const std::shared_ptr<Context> & context) const override {
+        auto l = left->evaluate(context);
+        auto r = right->evaluate(context);
+        bool same;
+        if (l.is_null() || r.is_null()) same = l.is_null() && r.is_null();
+        else if (l.is_boolean() || r.is_boolean()) same = l.is_boolean() && r.is_boolean() && l.get<bool>() == r.get<bool>();
+        else same = l.is_string() == r.is_string() && l.is_number() == r.is_number() && l == r;
+        return Value(negated ? !same : same);
+    }
+};
+
 static bool in(const Value & value, const Value & container) {
   return (((container.is_array() || container.is_object()) && container.contains(value)) ||
       (value.is_string() && container.is_string() &&
@@ -2018,6 +2040,11 @@ private:
 
               auto identifier = parseIdentifier();
               if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+              if (identifier->get_name() == "sameas") {
+                auto other = parseStringConcat();
+                if (!other) throw std::runtime_error("Expected an expression after 'sameas'");
+                return std::make_shared<SameAsExpr>(left->location, std::move(left), std::move(other), negated);
+              }
 
               return std::make_shared<BinaryOpExpr>(
                   left->location,
@@ -2969,17 +2996,40 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // the key unique and sort compare by: Jinja folds the case of strings unless case_sensitive is set
+  // (Muse Glimmer's chat template sorts its tool recipients with unique and sort(case_sensitive=true))
+  auto compare_key = [](const Value & item, const Value & args) -> Value {
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      if (case_sensitive || !item.is_string()) return item;
+      auto s = item.get<std::string>();
+      std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+      return Value(s);
+  };
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [=](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        auto pair = seen.insert(compare_key(items.at(i), args));
         if (pair.second) {
           result.push_back(items.at(i));
         }
       }
+      return result;
+  }));
+  globals.set("sort", simple_function("sort", { "items", "reverse", "case_sensitive" }, [=](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("items");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      std::vector<std::pair<Value, Value>> keyed;
+      for (size_t i = 0, n = items.size(); i < n; i++) keyed.emplace_back(compare_key(items.at(i), args), items.at(i));
+      // reversed, equal items still keep their order, as in Python
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      std::stable_sort(keyed.begin(), keyed.end(), [reverse](const auto & a, const auto & b) {
+          return reverse ? b.first < a.first : a.first < b.first;
+      });
+      auto result = Value::array();
+      for (auto & [key, item] : keyed) result.push_back(item);
       return result;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {

@@ -87,12 +87,14 @@ engine is staged or whose models load a staged kernel); one-model-families
 npu_test plan.py tests one model of each); kernel-models (the product's,
 and the staged kernels' picks by changes.py's rule for a changed
 src/xclbins/ file: each output the staged slots hold, the artifact
-kernel_assignment.json puts in them, runs on the smallest NPU catalog model
-that loads a staged slot holding it (changes.kernel_loads,
-pick_kernel_models), unless a model the run tests anyway loads one (one of
-a family in families, a new model, one of the product's kernel models); the
-Qwen3.5-2B lm_head staged into qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's
-and qwen3.6-moe:35b-a3b's folders runs on qwen3.5:2b. plan.py requires each
+kernel_assignment.json puts in them (of an artifact of several designs, the
+design of the slot's name: changes.slot_outputs), runs on the smallest NPU
+catalog model that loads a staged slot holding it (changes.kernel_loads,
+where a verify kernel is its draft package's alone; pick_kernel_models),
+unless a model the run tests anyway loads one (one of a family in families,
+a new model, one of the product's kernel models); the Qwen3.5-2B lm_head
+staged into qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's and
+qwen3.6-moe:35b-a3b's folders runs on qwen3.5:2b. plan.py requires each
 as it is, and it stands for its family. When a staged slot's output cannot
 be told, one model per family of the staged kernels' models instead,
 PR_CHAT's pick else the smallest, as before:
@@ -119,13 +121,15 @@ selection above, which the outputs still give), the summary names, and
 (changes.py check_models_report's devkit-stage report), what of this
 selection no model of the line covers (models_line_items): the staged
 kernel outputs no listed model loads, each with the smallest model that
-does; with a panel (--panel), the panel's and the suites' own models of the
-suites the jobs run (the dev kit adds suites to the product's, and every
-engine staged runs the panel), and with every engine staged and no panel
-the whole pr tier and those suites' own models; the models required so
-that each staged engine loads once; and the listed models that load in
-none of the jobs' suites. Nothing else changes with it: what is staged,
-the manifests and the outputs are the same.
+does (the outputs and loaders kernel-models picks by, staged_outputs: a
+verify kernel is its draft package's alone); with a panel (--panel), the
+panel's and the suites' own models of the suites the jobs run (the dev kit
+adds suites to the product's, and every engine staged runs the panel), and
+with every engine staged and no panel the whole pr tier and those suites'
+own models; the models required so that each staged engine loads once; and
+the listed models that load in none of the jobs' suites. Nothing else
+changes with it: what is staged, the manifests and the outputs are the
+same.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -422,27 +426,32 @@ def unpicked_engine_models(catalog: dict, engines: changes.DevkitEngines, units:
     return sorted(set(out))
 
 
-def staged_outputs(plan: Plan, assignment: Optional[dict], catalog: dict) -> Optional[dict]:
-    """The staged kernels by output: the artifact kernel_assignment.json
-    puts in a staged slot (changes.kernel_artifacts) -> {model id: family}
-    of the NPU catalog models that load a staged slot holding it
-    (changes.kernel_loads: a model's own slots of its folder, or an alias's,
-    such as a draft package naming its base's folder, every slot of the
-    folder). A model whose folder got no staged slot of an output loads the
-    shipped one, so it is not among them. None when a staged slot's output
-    cannot be told: no assignment, or entries of its folder that disagree."""
+def staged_outputs(plan: Plan, assignment: Optional[dict], catalog: dict,
+                   engines: Optional[changes.DevkitEngines] = None) -> Optional[dict]:
+    """The staged kernels by output: the output kernel_assignment.json puts
+    in a staged slot (changes.slot_outputs: its artifact, or for an
+    artifact of several designs "<artifact>/<slot>", the design of the
+    slot's name) -> {model id: family} of the NPU catalog models that load
+    a staged slot holding it (changes.kernel_loads: a model's own slots of
+    its folder, or an alias's, such as a draft package naming its base's
+    folder, every slot of the folder; a draft package's speculative slots,
+    such as verify.xclbin, its alone, not any other model's its engine runs,
+    whatever its family: engines, engines.json, tells the engine). A model
+    whose folder got no staged slot of an output loads the shipped one, so
+    it is not among them. None when a staged slot's output cannot be told:
+    no assignment, or entries of its folder that disagree."""
     paths = sorted({s.repo_path for files in plan.files.values() for s in files
                     if getattr(s, "kind", "") == "kernel"})
     if not paths:
         return {}
     if assignment is None:
         return None
-    loads, artifacts = changes.kernel_loads(catalog, assignment), changes.kernel_artifacts(assignment)
+    loads, assigned = changes.kernel_loads(catalog, assignment, engines), changes.slot_outputs(assignment)
     out: dict = {}
     for path in paths:
-        if len(artifacts.get(path, ())) != 1:
+        if len(assigned.get(path, ())) != 1:
             return None
-        out.setdefault(next(iter(artifacts[path])), {}).update(loads.get(path, {}))
+        out.setdefault(next(iter(assigned[path])), {}).update(loads.get(path, {}))
     return out
 
 
@@ -481,7 +490,8 @@ def kernel_picks(plan: Plan, catalog: dict, outputs: Optional[dict], served: lis
 
 
 def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], served: list[str],
-                      listed: list[str], panel: str = "", product_suites: str = "") -> list[dict]:
+                      listed: list[str], panel: str = "", product_suites: str = "",
+                      engines: Optional[changes.DevkitEngines] = None) -> list[dict]:
     """With a Test models line (--test-models: the models the product test
     jobs test instead of their selection), as changes.py models_line_report's
     items, what of this job's selection no model of the line covers, and the
@@ -491,12 +501,13 @@ def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], ser
     which changes.py's report goes by when the dev kit does not stage.
     Listed models that load in none are untested items. When something is
     staged:
-      - for each staged output (staged_outputs), kind staged-kernel, the NPU
-        catalog models a runner runs that load it (via) and the smallest of
-        them (cover, by download size), the model the usual selection would
-        run it on; when an output cannot be told, each family of the models
-        the kernels were staged for (served) none of whose models the line
-        names (staged-kernel-family), with its smallest of them
+      - for each staged output (staged_outputs, by engines, engines.json,
+        as select reads them), kind staged-kernel, the NPU catalog models a
+        runner runs that load it (via) and the smallest of them (cover, by
+        download size), the model the usual selection would run it on; when
+        an output cannot be told, each family of the models the kernels were
+        staged for (served) none of whose models the line names
+        (staged-kernel-family), with its smallest of them
       - with a panel (changes.py panel), the panel's and the suites' own
         models of the suites run (changes.suite_items): the dev kit adds
         suites to the product's, and every engine staged runs the panel;
@@ -525,7 +536,7 @@ def models_line_items(plan: Plan, catalog: dict, assignment: Optional[dict], ser
         if model not in tested:
             items.append({"kind": "engine", "subject": changes.family_of(catalog[model]), "via": [],
                           "cover": [model]})
-    outputs = staged_outputs(plan, assignment, catalog)
+    outputs = staged_outputs(plan, assignment, catalog, engines)
     if outputs is None:
         reached: dict = {}
         for model in served:
@@ -573,7 +584,7 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
         # model that loads it, unless a model the run tests anyway does
         # (kernel_models: npu_test plan.py requires each as it is), so they
         # are not required here.
-        outputs = staged_outputs(plan, assignment, catalog)
+        outputs = staged_outputs(plan, assignment, catalog, engines)
         reached = (set(kernel_models) & set(catalog) if outputs is None
                    else {m for models in outputs.values() for m in models})
         drafts = (touched | {changes.family_of(catalog[m]) for m in reached}) & changes.TWO_DRAFTER_FAMILIES
@@ -679,7 +690,7 @@ def make_plan(args) -> Plan:
     if getattr(args, "test_models", None) is not None:
         plan.test_items = models_line_items(plan, catalog, assignment if isinstance(assignment, dict) else None,
                                             served, csv(args.test_models), getattr(args, "panel", ""),
-                                            args.suites)
+                                            args.suites, engines)
     return plan
 
 

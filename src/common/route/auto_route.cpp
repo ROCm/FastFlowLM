@@ -107,22 +107,22 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 }
 
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
-// 88 current aie2p + HiPEP tag aliases (8/22/14/30/14); the CPU catalog drift check enforces coverage.
+// 91 current aie2p + HiPEP tag aliases (8/24/14/30/15); the CPU catalog drift check enforces coverage.
 constexpr std::array<std::string_view, 8> kTier0Tags = {
     "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
     "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
     "qwen3.8-flash-next-oga-hipep:125b-a6b",
 };
 
-constexpr std::array<std::string_view, 22> kTier1Tags = {
+constexpr std::array<std::string_view, 24> kTier1Tags = {
     "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
-    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b",
+    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b",
     "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
     "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
     "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
     "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",
     "nemotron3.5-lightning-oga-hipep:30b-a3b", "step3.5-flash-oga-hipep:196b-a11b",
-    "flint1.1:40b-a2.5b", "minicpm-v-4.7-moe:35b-a3b",
+    "flint1.1:40b-a2.5b", "minicpm-v-4.7-moe:35b-a3b", "muse-glimmer1.5:30b",
 };
 
 constexpr std::array<std::string_view, 14> kTier2Tags = {
@@ -142,12 +142,12 @@ constexpr std::array<std::string_view, 30> kTier3Tags = {
     "minicpm-v-4.7-oga-hipep:1b",
 };
 
-constexpr std::array<std::string_view, 14> kExcludedTags = {
+constexpr std::array<std::string_view, 15> kExcludedTags = {
     "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
     "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
-    "sweep-next-edit:1.5b",
+    "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
 };
 
 template <size_t N>

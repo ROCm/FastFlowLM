@@ -32,7 +32,7 @@ def real_catalog() -> dict[str, dict]:
 # npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
 # now; drop a family here once its entry is in src/model_list.json.
 PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2", "flint1.1",
-                            "muse-glimmer1.5"}
+                            "muse-glimmer1.5", "muse-glimmer1.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
@@ -1167,11 +1167,28 @@ class KernelModels(unittest.TestCase):
         self.assertEqual(sorted(p.chat()), ["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b", "qwen3.5:9b"])
 
     def test_models_the_catalog_lacks_or_another_backend_runs_are_left_out(self):
+        """A model the package does not list has no stand-in (no other
+        model was chosen for its kernels): run.py check_required warns of
+        it, in each part, and the job goes on."""
+        from types import SimpleNamespace
+        from npu_test.harness import WARN
+        from npu_test.run import check_required
         cat = kernel_catalog()
         p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b"])
-        self.assertEqual((p.kernel_picks, p.required), ([], []))
-        p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b", "qwen3.5:9b"])
-        self.assertEqual((p.kernel_picks, p.required), (["qwen3.5:9b"], ["qwen3.5:9b"]))
+        self.assertEqual((p.kernel_picks, p.required, p.unlisted_kernel_models), ([], [], ["gone:1b"]))
+        p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b", "qwen3.5:9b", "gone:1b"])
+        self.assertEqual((p.kernel_picks, p.required, p.unlisted_kernel_models),
+                         (["qwen3.5:9b"], ["qwen3.5:9b"], ["gone:1b"]))
+        for part, selected in (("", None), ("chat", ["chat", "decision"]), ("rest", ["chat", "decision"])):
+            with self.subTest(part=part):
+                results = []
+                names = ["decision"] if part == "rest" else ["chat"]
+                check_required(SimpleNamespace(record=results.append), p, names, set(), part, selected)
+                self.assertEqual([(r.case, r.status, r.model) for r in results if r.model == "gone:1b"],
+                                 [("kernel model", WARN, "gone:1b")])
+                self.assertIn("does not list it on this machine, so this job does not test them on it",
+                              next(r.detail for r in results if r.model == "gone:1b"))
+        self.assertEqual(Plan(cat, "pr", [], kernel_models=["qwen3.5:9b"]).unlisted_kernel_models, [])
 
     def test_a_required_model_is_not_repeated(self):
         p = Plan(kernel_catalog(), "pr", [], required=["qwen3.5:0.8b", "new:1b"], kernel_models=self.QWEN35)

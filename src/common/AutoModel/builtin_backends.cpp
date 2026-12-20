@@ -19,6 +19,7 @@
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
 #include "models/flint/flm/aie2p/flint_npu.hpp"
+#include "models/muse_glimmer/flm/aie2p/muse_glimmer_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
 #include "models/lfm2/flm/aie2p/lfm2_npu.hpp"
@@ -97,6 +98,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5");         // Qwen3.5-9B architecture, its own weights
+    RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5-dflash");  // the same engine; the draft package turns the DFlash drafter on
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
@@ -133,6 +135,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
     RegisterFlm<flint_npu>(registry, "flint1.1");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");

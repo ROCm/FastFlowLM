@@ -1569,7 +1569,8 @@ def kernel_assignment_data() -> dict:
     attention kernel every qwen3.5 size and minicpm-v-4.7:1b ship; and the
     4B's folder a verify.xclbin, which the draft package qwen3.5-dflash2:4b
     (no entry of its own: it names the 4B's folder, an alias) loads with the
-    rest of the folder."""
+    rest of the folder, and the 4B, whose entry assigns it, does not
+    (changes.DRAFT_ONLY_SLOTS)."""
     def entry(folder: str, **slots: str) -> dict:
         return {"folder": folder, "kernels": {f"{slot}.xclbin": f"xclbins-{art}" for slot, art in slots.items()}}
     return {"models": {
@@ -1602,19 +1603,21 @@ class KernelModels(unittest.TestCase):
 
     def decide(self, *files: str, event: str = "pull_request", base: dict | None = None,
                head: dict | None = None, assignment: str | None = None, blobs: dict | None = None,
-               git: bool = True) -> changes.Decision:
+               git: bool = True, engines: changes.DevkitEngines | None = None) -> changes.Decision:
         """The decision for files on an event, with kernel_catalog() (or head)
         as the head catalog and kernel_assignment_data() (or assignment, its
         text) as the head's kernel_assignment.json; with base, the catalog
         changed from it; blobs, the head's blob ids. git=False: no git (the
-        checkout's kernel_assignment.json, the files' content unknown)."""
+        checkout's kernel_assignment.json, the files' content unknown).
+        engines: the head's engines.json (else the checkout's)."""
         text = json.dumps(head or kernel_catalog())
         fake = FakeGit(base={changes.MODEL_LIST: json.dumps(base)} if base else {},
                        head={changes.MODEL_LIST: text,
                              changes.KERNEL_ASSIGNMENT: (json.dumps(kernel_assignment_data()) if assignment is None
                                                          else assignment)},
                        blobs=blobs)
-        d = changes.decide(list(files), fake if git else None, text, pull_request=event == "pull_request")
+        d = changes.decide(list(files), fake if git else None, text, engines,
+                           pull_request=event == "pull_request")
         d.pull_request, d.merge_group, d.push = event == "pull_request", event == "merge_group", event == "push"
         return d
 
@@ -1661,13 +1664,22 @@ class KernelModels(unittest.TestCase):
                 self.assertEqual(self.kernels(self.decide(*files).outputs()), models)
 
     def test_a_draft_package_loads_its_base_folder(self):
-        # qwen3.5-dflash2:4b has no assignment entry and names Qwen3.5-4B-NPU2 (an alias):
-        # it loads every slot of that folder, verify.xclbin included, which its base's entry
-        # assigns. Smaller than its base, it still downloads the base: the 4B is the pick.
-        d = self.decide("src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin")
-        self.assertEqual(d.kernel_outputs, {"xclbins-verify": {"qwen3.5:4b": "qwen3.5",
-                                                               "qwen3.5-dflash2:4b": "qwen3.5-dflash2"}})
+        # qwen3.5-dflash2:4b has no assignment entry and names Qwen3.5-4B-NPU2 (an alias): it
+        # loads every slot of that folder, verify.xclbin included, which its base's entry
+        # assigns but the base loads only with a draft package (DRAFT_ONLY_SLOTS). So a change
+        # to verify.xclbin runs on the draft package, and one to the 4B's lm_head on the 4B
+        # (smaller than the draft package, whose download is the 4B's and its own); both, one
+        # each, as one model per family ran them.
+        verify, lm_head = "src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin", "src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin"
+        d = self.decide(verify)
+        self.assertEqual(d.kernel_outputs, {"xclbins-verify": {"qwen3.5-dflash2:4b": "qwen3.5-dflash2"}})
+        self.assertEqual(set(d.kernel_models), {"qwen3.5:4b", "qwen3.5-dflash2:4b"})
+        self.assertEqual(self.kernels(d.outputs()), ["qwen3.5-dflash2:4b"])
+        d = self.decide(lm_head)
+        self.assertEqual(d.kernel_outputs, {"xclbins-lm_head_4B": {"qwen3.5:4b": "qwen3.5",
+                                                                   "qwen3.5-dflash2:4b": "qwen3.5-dflash2"}})
         self.assertEqual(self.kernels(d.outputs()), ["qwen3.5:4b"])
+        self.assertEqual(self.kernels(self.decide(verify, lm_head).outputs()), ["qwen3.5-dflash2:4b", "qwen3.5:4b"])
         # A new draft package over the 4B is tested anyway, and loads the 4B's kernels: no pick.
         base = kernel_catalog()
         del base["models"]["qwen3.5-dflash2"]
@@ -1675,6 +1687,74 @@ class KernelModels(unittest.TestCase):
                           "src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin", base=base).outputs()
         self.assertEqual((families(out), out["new_models"], out["kernel_models"]),
                          ({"qwen3.5-dflash2"}, "qwen3.5-dflash2:4b", ""))
+
+    def test_an_alias_of_another_family_loads_no_speculative_kernel(self):
+        # ornith1.5:9b's shape: a model of a family of its own, no assignment entry and no
+        # base_model, that names the 4B's folder (an alias) runs the 4B's engine without a draft
+        # package, so it loads the folder's kernels but its verify.xclbin, by the folder's
+        # family's DRAFT_ONLY_SLOTS (the 4B's), not its own. Smaller than the 4B, it is the pick
+        # for the lm_head; the verify kernel stays the draft package's.
+        cat = kernel_catalog()
+        cat["models"]["tuned"] = {"4b": {"name": "Tuned-4B-NPU2", "size": 3.5e9, "xclbin_folder": "Qwen3.5-4B-NPU2",
+                                         "supported_platforms": ["aie2p"], "details": {"family": "tuned"}}}
+        loads = changes.kernel_loads(changes.load_catalog(json.dumps(cat)),
+                                     kernel_assignment_data()["models"])
+        self.assertEqual(loads["src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin"], {"qwen3.5-dflash2:4b": "qwen3.5-dflash2"})
+        self.assertEqual(set(loads["src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin"]),
+                         {"qwen3.5:4b", "qwen3.5-dflash2:4b", "tuned:4b"})
+        for files, models in ((("src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin",), ["qwen3.5-dflash2:4b"]),
+                              (("src/xclbins/Qwen3.5-4B-NPU2/lm_head.xclbin",), ["tuned:4b"])):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    self.assertEqual(self.kernels(self.decide(*files, event=event, head=cat).outputs()), models)
+        # A draft package (a base_model) is one in a catalog that lacks its base too.
+        catalog = changes.load_catalog(json.dumps(kernel_catalog()))
+        del catalog["qwen3.5:4b"]
+        self.assertEqual(changes.kernel_loads(catalog, kernel_assignment_data()["models"])[
+            "src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin"], {"qwen3.5-dflash2:4b": "qwen3.5-dflash2"})
+
+    def test_a_model_its_engine_runs_without_a_draft_package_loads_no_speculative_kernel(self):
+        # A model of a family of its own with a folder and an entry of its own copied from the
+        # 4B's (as nemotron3.5-bolt:e4b's is gemma4-it:e4b's), and an alias of that folder:
+        # engines.json puts the family on the 4B's engine, as it does ornith1.5, which runs both
+        # without a draft package, so neither loads the folder's verify.xclbin, by the engine's
+        # families' DRAFT_ONLY_SLOTS (the 4B's), not their own family's. A rebuild of the verify
+        # kernel into both folders runs on the draft package over the 4B, though the two
+        # download less; in their folder alone, on no model (unloaded_kernels); their folder's
+        # lm_head on the smaller of them. A draft package with an entry of its own on that engine
+        # loads what the entry assigns, verify.xclbin too.
+        def entry(name: str, family: str, size: float, **more) -> dict:
+            return {"name": name, "size": size, "supported_platforms": ["aie2p"], "details": {"family": family},
+                    **more}
+        cat = kernel_catalog()
+        cat["models"]["tuned"] = {"4b": entry("Tuned-4B-NPU2", "tuned", 3.5e9)}
+        cat["models"]["tuned-lowmem"] = {"4b": entry("Tuned-4B-Lowmem-NPU2", "tuned", 3e9,
+                                                     xclbin_folder="Tuned-4B-NPU2")}
+        cat["models"]["tuned-dflash2"] = {"4b": entry("Tuned-4B-DFlash2-NPU2", "tuned-dflash2", 5e8,
+                                                      base_model="tuned:4b")}
+        assignment = kernel_assignment_data()
+        assignment["models"]["tuned:4b"] = dict(assignment["models"]["qwen3.5:4b"], folder="Tuned-4B-NPU2")
+        assignment["models"]["tuned-dflash2:4b"] = {"folder": "Tuned-4B-DFlash2-NPU2",
+                                                    "kernels": {"verify.xclbin": "xclbins-verify"}}
+        data = json.loads((changes.REPO_ROOT / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        unit = next(e for e in data["engines"].values() if "qwen3.5" in e["families"])
+        unit["families"] += ["tuned", "tuned-dflash2"]
+        unit["models"] += ["tuned:4b", "tuned-lowmem:4b", "tuned-dflash2:4b"]
+        engines = changes.DevkitEngines.parse(json.dumps(data))
+        loads = changes.kernel_loads(changes.load_catalog(json.dumps(cat)), assignment["models"], engines)
+        self.assertEqual({path: set(models) for path, models in loads.items() if "/Tuned-" in path}, {
+            "src/xclbins/Tuned-4B-NPU2/attn.xclbin": {"tuned:4b", "tuned-lowmem:4b"},
+            "src/xclbins/Tuned-4B-NPU2/lm_head.xclbin": {"tuned:4b", "tuned-lowmem:4b"},
+            "src/xclbins/Tuned-4B-DFlash2-NPU2/verify.xclbin": {"tuned-dflash2:4b"}})
+        verify = ("src/xclbins/Qwen3.5-4B-NPU2/verify.xclbin", "src/xclbins/Tuned-4B-NPU2/verify.xclbin")
+        for files, models, unloaded in ((verify, ["qwen3.5-dflash2:4b"], []),
+                                        (verify[1:], [], ["xclbins-verify"]),
+                                        (("src/xclbins/Tuned-4B-NPU2/lm_head.xclbin",), ["tuned-lowmem:4b"], [])):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    d = self.decide(*files, event=event, head=cat, assignment=json.dumps(assignment),
+                                    engines=engines)
+                    self.assertEqual((self.kernels(d.outputs()), d.unloaded_kernels()), (models, unloaded))
 
     def test_draft_families_of_two_kinds_of_drafter_stay_in_full(self):
         d = self.decide("src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin")
@@ -1688,9 +1768,9 @@ class KernelModels(unittest.TestCase):
         self.assertEqual((families(out), out["kernel_models"]), (set(changes.TWO_DRAFTER_FAMILIES), ""))
 
     def test_a_family_in_full_takes_no_kernel_model(self):
-        # #1551's shape after its swap: a qwen3.5 catalog entry edited beside the kernels of the 9B
-        # and 4B folders: qwen3.5 in full, whose 4B also loads what the draft package over it
-        # does, so no kernel model.
+        # #1551's shape after its swap: a qwen3.5 catalog entry edited beside the kernels of the 9B,
+        # 4B and 2B folders: qwen3.5 in full, which loads the lm_heads, so no kernel model for
+        # them; the 4B's verify.xclbin, which only the draft package over the 4B loads, on that.
         base = kernel_catalog()
         head = kernel_catalog()
         head["models"]["qwen3.5"]["9b"]["default_context_length"] = 8192
@@ -1701,10 +1781,10 @@ class KernelModels(unittest.TestCase):
                 d = self.decide(*files, event=event, base=base, head=head)
                 out = d.outputs()
                 self.assertEqual((families(out), one_model(out), self.kernels(out), out["new_models"]),
-                                 ({"qwen3.5"}, set(), [], ""))
-                self.assertEqual(d.kernel_selection(), ({}, {"xclbins-lm_head_2B": "qwen3.5:2b",
-                                                             "xclbins-lm_head_9B": "qwen3.5:9b",
-                                                             "xclbins-verify": "qwen3.5:4b"}))
+                                 ({"qwen3.5"}, set(), ["qwen3.5-dflash2:4b"], ""))
+                self.assertEqual(d.kernel_selection(), ({"qwen3.5-dflash2:4b": ["xclbins-verify"]},
+                                                        {"xclbins-lm_head_2B": "qwen3.5:2b",
+                                                         "xclbins-lm_head_9B": "qwen3.5:9b"}))
         # A new model of the family: in full, the new model required.
         head = kernel_catalog()
         head["models"]["qwen3.5"]["27b"] = dict(head["models"]["qwen3.5"]["9b"], name="Qwen3.5-27B-NPU2")
@@ -1810,35 +1890,227 @@ class KernelModels(unittest.TestCase):
         self.assertEqual((d.families, d.kernel_models), ({"qwen3.5"}, {}))
         self.assertIn("(no model known to load these kernels: every model)", d.reasons[-1])
 
+    # The slots whose names speak of drafting that an engine running a draft
+    # package loads with one and without one alike, by its families:
+    # qwen3_8mtp_npu builds lm_head_8.xclbin, the verify's projection,
+    # whatever drafts (test_the_checkouts_kernels).
+    LOADED_EITHER_WAY = {"qwen3.8-mtp": {"lm_head_8.xclbin"}}
+
     def test_the_checkouts_kernels(self):
-        """The checkout's catalog and kernel_assignment.json: the slots each
-        NPU model loads are those its entry assigns, an alias's (no entry,
-        an xclbin_folder some entry has: devkit_check.py catalog_aliases)
-        every slot of its folder; a draft package over a base with no entry
-        of its own loads exactly its base's. The Qwen3.5-2B lm_head runs on
-        qwen3.5:2b alone through changes.py, as #1551's staged one did."""
+        """The checkout's catalog, kernel_assignment.json and engines.json:
+        the slots each NPU model loads are those its entry assigns, an
+        alias's (no entry, an xclbin_folder some entry has: devkit_check.py
+        catalog_aliases) every slot of its folder, bar the speculative ones
+        only a draft package loads (DRAFT_ONLY_SLOTS, by the families of the
+        engines that run the model, and its own or, an alias's, those of its
+        folder's entries) for any but a draft package, and those its drafter
+        replaces (UNDRAFTED_SLOTS) for a draft package with no entry of its
+        own. So a draft package over a base with no entry of its own loads
+        its base's slots, and the base's speculative ones besides, and an
+        alias that is no draft package, of its base's family
+        (qwen4-lowmem:35b-a3b) or not (ornith1.5:9b), its folder's slots but
+        those. Every slot whose name speaks of drafting, of a folder a draft
+        package runs, or another model that an engine running one runs (as
+        a model of a family of its own with an entry copied from its base's
+        would), has been sorted into one of those, or LOADED_EITHER_WAY, by
+        the engine's families: a new one fails here until its engine is
+        read. The Qwen3.5-2B lm_head runs on qwen3.5:2b alone through
+        changes.py, as #1551's staged one did."""
         real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         assignment = changes.load_assignment((changes.REPO_ROOT / changes.KERNEL_ASSIGNMENT).read_text(
             encoding="utf-8"))
+        engines = changes.load_devkit_engines()
+        self.assertIsNotNone(engines)
         npu = set(changes.split_downloads(real, real)[0])
-        loads = changes.kernel_loads(real, assignment)
+        loads = changes.kernel_loads(real, assignment, engines)
+
+        def unit(m: str) -> set:
+            # The families of the engines that run m: the one listing it, and those serving its family.
+            return {f for e in engines.engines.values()
+                    if m in e["models"] or changes.family_of(real[m]) in e["families"] for f in e["families"]}
+
+        def table(slots: dict, families: set) -> set:
+            return set().union(*(slots.get(f, ()) for f in families))
+
         by_model: dict = {}
         for path, models in loads.items():
             for m in models:
                 by_model.setdefault(m, set()).add(path)
+        drafts = [m for m in npu if real[m].get("base_model") and m not in assignment]
+        self.assertTrue(drafts)
         for m, entry in assignment.items():
             if m in npu:
                 with self.subTest(model=m):
-                    self.assertEqual(by_model.get(m),
-                                     {f"src/xclbins/{entry['folder']}/{slot}" for slot in entry["kernels"]})
-        drafts = [m for m in npu if real[m].get("base_model") and m not in assignment]
-        self.assertTrue(drafts)
+                    # A draft package with an entry of its own loads what the entry assigns.
+                    speculative = set() if real[m].get("base_model") else table(
+                        changes.DRAFT_ONLY_SLOTS, unit(m) | {changes.family_of(real[m])})
+                    self.assertEqual(by_model.get(m), {f"src/xclbins/{entry['folder']}/{slot}"
+                                                       for slot in entry["kernels"] if slot not in speculative})
         for m in drafts:
             with self.subTest(draft=m):
-                self.assertEqual(changes.xclbin_folder(real[m]), changes.xclbin_folder(real[real[m]["base_model"]]))
-                self.assertEqual(by_model.get(m), by_model.get(real[m]["base_model"]))
+                base = real[m]["base_model"]
+                folder, family = changes.xclbin_folder(real[base]), changes.family_of(real[base])
+                self.assertEqual(changes.xclbin_folder(real[m]), folder)
+                # A base that is an alias of a folder (ornith1.5:9b) has its folder's entries' slots.
+                slots = (assignment[base]["kernels"] if base in assignment
+                         else {s for e in assignment.values() if e["folder"] == folder for s in e["kernels"]})
+                speculative = {f"src/xclbins/{folder}/{slot}" for slot in slots
+                               if slot in table(changes.DRAFT_ONLY_SLOTS, unit(base) | {family})}
+                replaced = {f"src/xclbins/{folder}/{slot}"
+                            for slot in table(changes.UNDRAFTED_SLOTS, unit(m) | {family})}
+                self.assertEqual(by_model.get(m), (by_model.get(base, set()) | speculative) - replaced)
+        # The aliases that are no draft package: their folder's slots, bar those its engine
+        # (by its families, and those of the folder's entries, whatever the alias's own) loads
+        # only for one.
+        givers: dict = {}
+        for m, entry in assignment.items():
+            if m in real:
+                givers.setdefault(entry["folder"], set()).add(changes.family_of(real[m]))
+        aliases = [m for m in npu if m not in assignment and m not in drafts
+                   and changes.xclbin_folder(real[m]) in givers]
+        self.assertTrue({"qwen4-lowmem:35b-a3b", "ornith1.5:9b"} <= set(aliases))
+        for m in aliases:
+            with self.subTest(alias=m):
+                folder = changes.xclbin_folder(real[m])
+                speculative = table(changes.DRAFT_ONLY_SLOTS, unit(m) | givers[folder])
+                self.assertEqual(by_model.get(m), {f"src/xclbins/{folder}/{slot}"
+                                                   for e in assignment.values() if e["folder"] == folder
+                                                   for slot in e["kernels"] if slot not in speculative})
+        # Every slot whose name speaks of drafting that a draft package with no entry of its own,
+        # or any other model but a draft package an engine running one runs, may load: sorted.
+        drafting = re.compile(r"verify|dflash|dspark|lm_head_8|mtp", re.IGNORECASE)
+        drafted = set().union(*map(unit, drafts))
+        checked = []
+        for m in sorted(npu):
+            if m not in drafts and (real[m].get("base_model") or not unit(m) & drafted):
+                continue
+            folder, family = changes.xclbin_folder(real[m]), changes.family_of(real[m])
+            names = unit(m) | {family} | givers.get(folder, set())
+            slots = (assignment[m]["kernels"] if m in assignment
+                     else {s for e in assignment.values() if e["folder"] == folder for s in e["kernels"]})
+            sorted_out = (table(changes.DRAFT_ONLY_SLOTS, names) | table(changes.UNDRAFTED_SLOTS, names)
+                          | table(self.LOADED_EITHER_WAY, names))
+            with self.subTest(drafting=m):
+                self.assertEqual({s for s in slots if drafting.search(s)} - sorted_out, set())
+            checked.append(m)
+        self.assertTrue(set(drafts) | {"qwen3.5:9b", "ornith1.5:9b", "qwen4:35b-a3b", "lfm3:1.7b"} <= set(checked))
+        # Each speculative kernel on the models that load it, its draft packages' alone, and the
+        # Qwen3.8 MTP head on the model without a drafter.
+        for path, models in (("Qwen3.5-4B-NPU2/verify.xclbin", {"qwen3.5-dflash2:4b"}),
+                             ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:4b"}),
+                             ("Qwen3.5-4B-NPU2/layer.xclbin", {"qwen3.5:4b", "qwen3.5-dflash2:4b"}),
+                             ("Qwen3.5-9B-NPU2/verify.xclbin", {"qwen3.5-dflash2:9b", "ornith1.5-dflash:9b"}),
+                             ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:9b", "ornith1.5-dflash:9b"}),
+                             ("Qwen3.5-9B-NPU2/layer.xclbin",
+                              {"qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b"}),
+                             ("Qwen4-35B-A3B-NPU2/verify.xclbin", {"qwen4-dflash2:35b-a3b"}),
+                             ("Qwen4-35B-A3B-NPU2/decode.xclbin",
+                              {"qwen4:35b-a3b", "qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"}),
+                             ("Inkling-2-Mini-NPU2/dflash2.xclbin", {"inkling-2-dflash2:mini"}),
+                             ("LFM3-1.7B-NPU2/dspark.xclbin", {"lfm3-dspark:1.7b"}),
+                             ("LFM3-1.7B-NPU2/lm_head_8.xclbin", {"lfm3-dspark:1.7b"}),
+                             ("Qwen3.8-27B-NPU2/MTP_layer.xclbin", {"qwen3.8-mtp:27b"}),
+                             ("Qwen3.8-27B-NPU2/lm_head_8.xclbin", {"qwen3.8-mtp:27b", "qwen3.8-dflash2:27b"})):
+            with self.subTest(path=path):
+                self.assertEqual(set(loads.get(f"src/xclbins/{path}", {})), models)
         out = cli("--files", *self.LM_HEAD_2B, "--event", "pull_request")
         self.assertEqual((out["families"], out["kernel_models"]), ("", "qwen3.5:2b"))
+
+    def test_the_checkouts_designs_and_speculative_kernels(self):
+        """Through changes.py on the checkout: an artifact of several
+        designs is one output per design (slot_outputs), so a change to
+        parakeet_tdt/dec_loop's three files runs on v2 (dec_loop.xclbin,
+        dec_loop_e.xclbin) and v3 (dec_loop_v3.xclbin), and the DFlash2
+        drafter's layer, which fills Inkling-2-Mini's dflash2.xclbin and
+        LFM3's dspark.xclbin, on both draft packages; each verify kernel on
+        the smallest draft package that loads it (the 9B's on
+        ornith1.5-dflash:9b, the draft package over ornith1.5:9b), never a
+        base nor an alias that is no draft package (qwen4-lowmem:35b-a3b;
+        ornith1.5:9b, which downloads less than the 9B and runs a change to
+        the 9B's other kernels)."""
+        text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        for files, models in (
+                (("Parakeet-TDT-0.6B-v2-NPU2/dec_loop.xclbin", "Parakeet-TDT-0.6B-v2-NPU2/dec_loop_e.xclbin",
+                  "Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin"), "parakeet-tdt-v2:0.6b,parakeet-tdt-v3:0.6b"),
+                (("Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin",), "parakeet-tdt-v3:0.6b"),
+                (("Inkling-2-Mini-NPU2/dflash2.xclbin", "LFM3-1.7B-NPU2/dspark.xclbin"),
+                 "inkling-2-dflash2:mini,lfm3-dspark:1.7b"),
+                (("Qwen4-35B-A3B-NPU2/verify.xclbin",), "qwen4-dflash2:35b-a3b"),
+                (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/qwen3_5_verify.switches"), "ornith1.5-dflash:9b"),
+                (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/layer.xclbin"),
+                 "ornith1.5-dflash:9b,ornith1.5:9b"),
+                (("Inkling-2-Mini-NPU2/verify.xclbin", "Inkling-2-Mini-NPU2/inkling2_verify.switches"),
+                 "inkling-2-dflash2:mini"),
+                (("LFM3-1.7B-NPU2/verify.xclbin", "LFM3-1.7B-NPU2/lm_head_8.xclbin"), "lfm3-dspark:1.7b")):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(files=files, event=event):
+                    d = changes.decide([f"src/xclbins/{f}" for f in files], None, text, repo=changes.REPO_ROOT,
+                                       pull_request=event == "pull_request")
+                    d.pull_request, d.merge_group = event == "pull_request", event == "merge_group"
+                    self.assertEqual(d.outputs()["kernel_models"], models)
+        d = changes.decide(["src/xclbins/Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin"], None, text,
+                           repo=changes.REPO_ROOT, pull_request=True)
+        self.assertEqual(set(d.kernel_outputs), {"xclbins-parakeet_tdt_dec_loop_g1/dec_loop_v3.xclbin"})
+
+    def test_an_artifact_of_several_designs(self):
+        """slot_outputs: an artifact the assignment puts in slots of one name
+        is one output wherever it sits; one in slots of several names is the
+        design of each name (devkit_assemble_xclbins.py pick), so a change
+        to one design runs on a model that loads that design."""
+        assignment = {"v2:1b": {"folder": "V2", "kernels": {"loop.xclbin": "xclbins-loop", "head.xclbin": "xclbins-h"}},
+                      "v3:1b": {"folder": "V3", "kernels": {"loop_v3.xclbin": "xclbins-loop",
+                                                            "head.xclbin": "xclbins-h"}}}
+        self.assertEqual(changes.slot_outputs(assignment), {
+            "src/xclbins/V2/loop.xclbin": {"xclbins-loop/loop.xclbin"},
+            "src/xclbins/V3/loop_v3.xclbin": {"xclbins-loop/loop_v3.xclbin"},
+            "src/xclbins/V2/head.xclbin": {"xclbins-h"}, "src/xclbins/V3/head.xclbin": {"xclbins-h"}})
+        cat = {"model_path": "m", "models": {
+            name: {"1b": {"name": name.upper(), "size": size, "supported_platforms": ["aie2p"],
+                          "details": {"family": name}}} for name, size in (("v2", 1e9), ("v3", 2e9))}}
+        for files, models in ((("src/xclbins/V2/loop.xclbin", "src/xclbins/V3/loop_v3.xclbin"), ["v2:1b", "v3:1b"]),
+                              (("src/xclbins/V2/head.xclbin", "src/xclbins/V3/head.xclbin"), ["v2:1b"])):
+            with self.subTest(files=files):
+                out = self.decide(*files, head=cat, assignment=json.dumps({"models": assignment})).outputs()
+                self.assertEqual(self.kernels(out), models)
+
+    def test_a_kernel_its_drafter_replaces(self):
+        """UNDRAFTED_SLOTS: the Qwen3.8 MTP head (MTP_layer.xclbin) is built
+        only without a DFlash2 drafter, so a change to it runs on
+        qwen3.8-mtp:27b even with the draft package over it, which loads the
+        rest of its folder, tested in full (a catalog change)."""
+        cat = {"model_path": "m", "models": {
+            "qwen3.8-mtp": {"27b": {"name": "Qwen3.8-27B-NPU2", "size": 27e9, "supported_platforms": ["aie2p"],
+                                    "details": {"family": "qwen3.8-mtp"}}},
+            "qwen3.8-dflash2": {"27b": {"name": "Qwen3.8-27B-DFlash2-NPU2", "size": 1.4e9,
+                                        "base_model": "qwen3.8-mtp:27b", "xclbin_folder": "Qwen3.8-27B-NPU2",
+                                        "supported_platforms": ["aie2p"],
+                                        "details": {"family": "qwen3.8-dflash2"}}}}}
+        assignment = json.dumps({"models": {"qwen3.8-mtp:27b": {"folder": "Qwen3.8-27B-NPU2", "kernels": {
+            "MTP_layer.xclbin": "xclbins-mtp", "lm_head_8.xclbin": "xclbins-lm8"}}}})
+        head = json.loads(json.dumps(cat))
+        head["models"]["qwen3.8-dflash2"]["27b"]["default_context_length"] = 8192
+        files = (changes.MODEL_LIST, "src/xclbins/Qwen3.8-27B-NPU2/MTP_layer.xclbin",
+                 "src/xclbins/Qwen3.8-27B-NPU2/lm_head_8.xclbin")
+        d = self.decide(*files, base=cat, head=head, assignment=assignment)
+        out = d.outputs()
+        self.assertEqual((families(out), self.kernels(out)), ({"qwen3.8-dflash2"}, ["qwen3.8-mtp:27b"]))
+        self.assertEqual(d.kernel_selection(), ({"qwen3.8-mtp:27b": ["xclbins-mtp"]},
+                                                {"xclbins-lm8": "qwen3.8-dflash2:27b"}))
+
+    def test_a_kernel_no_runner_model_loads(self):
+        # Mapped, but loaded by no model a runner runs (an entry for another NPU alone): no pick,
+        # and unloaded_kernels names it for main's reason line; the 9B's attention still runs.
+        cat = kernel_catalog()
+        cat["models"]["other"] = {"1b": {"name": "Other-NPU2", "size": 1e9, "supported_platforms": ["xdna9"],
+                                         "details": {"family": "other"}}}
+        assignment = kernel_assignment_data()
+        assignment["models"]["other:1b"] = {"folder": "Other-NPU2", "kernels": {"own.xclbin": "xclbins-own"}}
+        files = ("src/xclbins/Other-NPU2/own.xclbin", "src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin")
+        for event, unloaded in (("pull_request", ["xclbins-own"]), ("merge_group", ["xclbins-own"]), ("push", [])):
+            with self.subTest(event=event):
+                d = self.decide(*files, event=event, head=cat, assignment=json.dumps(assignment))
+                self.assertEqual((d.kernel_outputs["xclbins-own"], d.unloaded_kernels()), ({}, unloaded))
+                self.assertEqual(self.kernels(d.outputs()), ["qwen3.5:9b"] if unloaded else [])
 
 
 BAT_TEXT = """name: Build and Test
@@ -4638,13 +4910,13 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_*, MiniCPM5, Flint, Qwen4 and Gemma4_26B_A4B prefill_overlay regs and run.exe targets (no
-        # bitstream prerequisite), and vision_overlay / vision_overlay2, which XCLBIN_NO_BITSTREAM
-        # leaves out.
+        # Hy_*, MiniCPM5, Flint, Qwen4, Gemma4_26B_A4B and MuseGlimmer prefill_overlay regs and run.exe
+        # targets (no bitstream prerequisite), and vision_overlay / vision_overlay2, which
+        # XCLBIN_NO_BITSTREAM leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
                  "Flint/prefill_overlay", "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay",
                  "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay", "Gemma4_26B_A4B/prefill_overlay",
-                 "Bonsai/prefill_overlay"}
+                 "Bonsai/prefill_overlay", "MuseGlimmer/prefill_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")

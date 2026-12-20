@@ -210,6 +210,36 @@ def reasoning_effort_error_leaves_no_state(api: Api) -> None:
            "a request without reasoning_effort did not get the model's default back after a refused level")
 
 
+def reads_nested_effort(api: Api) -> bool:
+    """Whether the model's template variable is reasoning_effort itself, read from chat_template_kwargs
+    the way llama-server passes it (Muse Glimmer: low / medium / high / xhigh)."""
+    family = loaded_family(api)
+    if family is not None:
+        return family == "muse-glimmer1.5"
+    return api.model.startswith("muse-glimmer1.5:")
+
+
+@case(tier="variant")
+def nested_reasoning_effort(api: Api) -> None:
+    """chat_template_kwargs.reasoning_effort takes the template's levels; any other value is 400 naming it."""
+    if not reads_nested_effort(api):
+        raise Skip("this model does not read chat_template_kwargs.reasoning_effort")
+    for level in ("low", "xhigh"):
+        body = api.body(user(PROMPT), max_tokens=EFFORT_LEVEL_TOKENS)
+        del body["think"]
+        body["chat_template_kwargs"] = {"reasoning_effort": level}
+        flm_api.check_message_contract(api.ok(body))
+    for bad in ("max", "bogus", 1):
+        body = api.body(user(PROMPT), max_tokens=64)
+        del body["think"]
+        body["chat_template_kwargs"] = {"reasoning_effort": bad}
+        resp = api.post(body)
+        err = resp.body.get("error") if isinstance(resp.body, dict) else None
+        expect(resp.status == 400 and isinstance(err, dict)
+               and err.get("param") == "chat_template_kwargs.reasoning_effort",
+               f"chat_template_kwargs.reasoning_effort={bad!r}: expected 400 naming it, got {resp.status} {resp.body!r}")
+
+
 @case(tier="variant")
 def think_switch_is_per_request(api: Api) -> None:
     """Off, on, off again: each request gets what it asked for."""
@@ -233,8 +263,8 @@ def reads_nested_switch(api: Api) -> bool:
         return declared == "on"
     family = loaded_family(api)
     if family is not None:
-        return family in ("qwen3", "qwen3.5", "qwen3.5-dflash2", "ornith1.5", "minicpm5", "qwen4", "qwen4-dflash2",
-                          "lfm3", "lfm3-dspark")
+        return family in ("qwen3", "qwen3.5", "qwen3.5-dflash2", "ornith1.5", "ornith1.5-dflash", "minicpm5", "qwen4",
+                          "qwen4-dflash2", "lfm3", "lfm3-dspark")
     model = api.model.lower()
     return (model.startswith(("qwen3:", "qwen3-core:", "qwen4:", "qwen4-dflash2:")) or "qwen3.5" in model
             or "ornith1.5" in model or "minicpm5" in model or model.startswith(("lfm3:", "lfm3-dspark:")))

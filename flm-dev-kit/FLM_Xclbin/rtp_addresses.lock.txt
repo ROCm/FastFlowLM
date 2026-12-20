@@ -20,6 +20,7 @@
 # So does the Qwen4_vision_switches stanza (Qwen4/vision_switches/build.sh also fails a build whose GEMM RTPs are not all at 60160).
 # The Embedding_Gemma2_attention_global_mqa, Embedding_Gemma2_attention_sliding_chunked and Embedding_Gemma2_attention_vision stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 # The Bonsai_decoding stanza comes from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms it.
+# So does the MuseGlimmer_dense_decoding stanza.
 
 [xclbins-Bonsai_decoding/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 39424
@@ -1385,6 +1386,33 @@ RTP_proj_mode_5_6 33280
 RTP_proj_mode_5_7 33280
 RTP_rms_mode_2_2 36864
 
+[xclbins-MuseGlimmer_dense_decoding/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 34816
+RTP_L_attn_kv_core_3_4 34816
+RTP_L_attn_kv_core_5_3 34816
+RTP_L_attn_kv_core_5_4 34816
+RTP_L_attn_qk_core_2_3 5120
+RTP_L_attn_qk_core_2_4 5120
+RTP_L_attn_qk_core_4_3 5120
+RTP_L_attn_qk_core_4_4 5120
+RTP_PROJ_IS_ATTN_BUFFER_2_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_7 33280
+RTP_RMS_IS_ATTN_BUFFER 57408
+
 [xclbins-Qwen2_5_decoding_3b_QWEN2VL_3B/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_7 34816
 RTP_L_attn_kv_core_5_7 34816
@@ -1513,6 +1541,33 @@ rtp_5_5 60160
 rtp_5_6 60160
 rtp_5_7 60160
 
+[xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 33280
+RTP_L_attn_kv_core_3_4 33280
+RTP_L_attn_kv_core_5_3 33280
+RTP_L_attn_kv_core_5_4 33280
+RTP_L_attn_qk_core_2_3 3072
+RTP_L_attn_qk_core_2_4 3072
+RTP_L_attn_qk_core_4_3 3072
+RTP_L_attn_qk_core_4_4 3072
+RTP_PROJ_IS_ATTN_BUFFER_2_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
+RTP_RMS_IS_ATTN_BUFFER 51200
+
 [xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 33536
 RTP_L_attn_kv_core_3_4 33536
@@ -1541,6 +1596,40 @@ RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
 RTP_RMS_IS_ATTN_BUFFER 52224
 
 [xclbins-Sweep_Next_Edit_prefill_switches/rtp_addresses.txt]
+rtp_2_0 58112
+rtp_2_1 58112
+rtp_2_2 58112
+rtp_2_3 58112
+rtp_2_4 58112
+rtp_2_5 58112
+rtp_2_6 58112
+rtp_2_7 58112
+rtp_3_0 58112
+rtp_3_1 58112
+rtp_3_2 58112
+rtp_3_3 58112
+rtp_3_4 58112
+rtp_3_5 58112
+rtp_3_6 58112
+rtp_3_7 58112
+rtp_4_0 58112
+rtp_4_1 58112
+rtp_4_2 58112
+rtp_4_3 58112
+rtp_4_4 58112
+rtp_4_5 58112
+rtp_4_6 58112
+rtp_4_7 58112
+rtp_5_0 58112
+rtp_5_1 58112
+rtp_5_2 58112
+rtp_5_3 58112
+rtp_5_4 58112
+rtp_5_5 58112
+rtp_5_6 58112
+rtp_5_7 58112
+
+[xclbins-Sweep_Next_Edit_prefill_switches_0_5b/rtp_addresses.txt]
 rtp_2_0 58112
 rtp_2_1 58112
 rtp_2_2 58112

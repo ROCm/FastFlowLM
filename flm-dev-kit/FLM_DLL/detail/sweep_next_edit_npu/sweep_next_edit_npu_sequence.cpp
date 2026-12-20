@@ -268,15 +268,15 @@ sweep_next_edit_npu_sequence::Impl::Impl(sweep_next_edit_desc& desc, LM_Config c
     K47_offset = kv_cache_size / 4;
     V03_offset = kv_cache_size / 2;
     V47_offset = 3 * kv_cache_size / 4;
-    // build/SWEEP_NEXT_EDIT_1_5B/xclbins/rtp_addresses.txt of FLM_Xclbin/Sweep_Next_Edit/decoding
-    l_kv_address = 33536;
+    l_qk_address = desc.rtp_qk_addr;
+    proj_addr = desc.rtp_proj_addr;
+    l_kv_address = desc.rtp_kv_addr;
+    rms_addr = desc.rtp_rms_addr;
     // unused: prefill attention runs through modules/mha, not gen_mha_engine_seq
     l_begin_mha_address = 0;
     l_end_mha_address = 0;
     vocab_size = config.get("vocab_size");
     vocab_size_padded = (vocab_size + D - 1) / D * D;
-
-    rms_addr = 52224;
 }
 
 /// @brief On decoding, these parameters are never changed so only update once

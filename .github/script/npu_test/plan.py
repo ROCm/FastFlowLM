@@ -117,6 +117,9 @@ PR_CHAT = {
     "qwen4-dflash2": None,
     "flint1.1": None,         # 24 GB, the only model of its engine; runs when the change touches it
     "muse-glimmer1.5": None,  # 21 GB dense 30B, the only model of its engine; runs when the change touches it
+    # The muse-glimmer1.5 engine with a 1.9 GB draft that needs the same 21 GB
+    # package; runs when the change touches it, as the other dflash2 ones do.
+    "muse-glimmer1.5-dflash2": None,
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -217,14 +220,14 @@ BACKEND_SUITES = {"api", "shutdown"}
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
                           "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
-                          "step3.5", "flint1.1", "muse-glimmer1.5"}
+                          "step3.5", "flint1.1", "muse-glimmer1.5", "muse-glimmer1.5-dflash2"}
 
 # Of those, the ones whose reasoning outgrows the API tests' default budget
 # (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for
 # about 2,900 tokens before a JSON schema answer; Muse Glimmer 1.5, which
 # reasons at effort xhigh unless asked otherwise, for 400 to 800 on an image,
 # about 1,100 on a video, and now and then past 1,024 on an image follow-up.
-REASONING_BUDGETS = {"step3.5": 4096, "muse-glimmer1.5": 2048}
+REASONING_BUDGETS = {"step3.5": 4096, "muse-glimmer1.5": 2048, "muse-glimmer1.5-dflash2": 2048}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -533,8 +536,11 @@ class Plan:
         # model that loads it, unless a model the run tests anyway does;
         # changes.py kernel_selection). Those the catalog lists count; a
         # draft family of theirs joins --families, as with
-        # --one-model-families.
+        # --one-model-families. One it does not list (a package built
+        # without its backend, say) has no stand-in, as no other model was
+        # chosen for its kernels: run.py check_required warns of it.
         kernel = [m for m in dict.fromkeys(kernel_models or ()) if m in catalog]
+        self.unlisted_kernel_models = [m for m in dict.fromkeys(kernel_models or ()) if m not in catalog]
         drafts = (one_model | {catalog[m].family for m in kernel}) & API_EVERY_TOUCHED_MODEL
         self.families = set(families) | drafts
         self.one_model_families = one_model - self.families

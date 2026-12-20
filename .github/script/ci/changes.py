@@ -52,16 +52,21 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the run tests anyway loads it (one of a family in families, a
              new model). A changed file under src/xclbins/<folder>/ is the
              dev-kit build output (artifact) kernel_assignment.json puts in
-             its slot, else its content at the head (identical files are one
-             output); the models that load it are those whose slots hold it
-             (kernel_loads: an entry's own slots of its folder, its
-             xclbin_folder else its name; for an entry with no assignment of
-             its own, such as a draft package that names its base's folder,
-             every slot of the folder), or for any other file every model of
-             its folder (xclbin_folder_models). So the Qwen3.5-2B lm_head
-             that qwen3.5:2b, minicpm-v-4.7-moe:35b-a3b and
-             qwen3.6-moe:35b-a3b ship runs on qwen3.5:2b alone, and a change
-             to Qwen3.5-9B-NPU2 alone on qwen3.5:9b. The pr tier requires
+             its slot (of an artifact of several designs, the design of the
+             slot's name: slot_outputs), else its content at the head
+             (identical files are one output); the models that load it are
+             those whose slots hold it (kernel_loads: an entry's own slots
+             of its folder, its xclbin_folder else its name; for an entry
+             with no assignment of its own, such as a draft package that
+             names its base's folder, every slot of the folder; a slot the
+             engine that runs a model (engines.json) loads only for a draft
+             package, verify.xclbin say, the draft package's alone:
+             DRAFT_ONLY_SLOTS, UNDRAFTED_SLOTS), or for any other file every
+             model of its folder (xclbin_folder_models). So the Qwen3.5-2B
+             lm_head that qwen3.5:2b, minicpm-v-4.7-moe:35b-a3b and
+             qwen3.6-moe:35b-a3b ship runs on qwen3.5:2b alone, a change to
+             Qwen3.5-4B-NPU2's lm_head on qwen3.5:4b, and one to its
+             verify.xclbin on qwen3.5-dflash2:4b. The pr tier requires
              each (npu_test plan.py), in every suite of its kind and
              downloaded whatever its size, as a new model, and it stands for
              its family (one_model_families). The other models that load a
@@ -1332,7 +1337,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
 # The dev-kit build output (artifact) each model's kernel slot holds
-# (kernel_loads, kernel_artifacts: kernel_models).
+# (kernel_loads, slot_outputs: kernel_models).
 KERNEL_ASSIGNMENT = f"{XCLBIN}kernel_assignment.json"
 XCLBIN_NO_BITSTREAM = re.compile(
     r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/|Bonsai/prefill_overlay/)(?:[^/]+/)+"
@@ -1442,6 +1447,17 @@ class DevkitEngines:
         stages for them (devkit_overlay.units_to_overlay, below every
         family)."""
         return {e for e in self.engines if self.families(e) & families}
+
+    def running_families(self, model: str, family: str) -> set:
+        """The families of the engines that may run a catalog model: the one
+        whose "models" list it (devkit_check.py: one at most), and those
+        serving its family, the one builtin_backends.cpp registers for it
+        among them (test_changes.py
+        test_every_engine_registration_is_one_of_its_families): what
+        kernel_loads reads DRAFT_ONLY_SLOTS and UNDRAFTED_SLOTS by."""
+        return {f for e, entry in self.engines.items()
+                if model in (entry.get("models") or []) or family in (entry.get("families") or [])
+                for f in self.families(e)}
 
     def with_users(self, engines: set) -> set:
         """These engines and every engine that uses one of them, transitively."""
@@ -1773,7 +1789,7 @@ HIPEP_SHARED = re.compile(
     r"|src/(common|include)/(chat|tokenizer|image)/"
     r"|src/include/(minja|onnxruntime-genai|utils)/"
     r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
-    r"|wstream_buf|harmony_filter|inkling_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
+    r"|wstream_buf|harmony_filter|inkling_filter|muse_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
     r"|src/include/(route|nlohmann|core)/"
     r"|src/common/utils\.cpp$"
     r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
@@ -3134,6 +3150,17 @@ class Decision:
                    for output, loaders in self.kernel_outputs.items()}
         return pick_kernel_models(outputs, tested, {m: s[0] for m, s in self.kernel_sizes.items()})
 
+    def unloaded_kernels(self) -> list:
+        """The changed kernel outputs a pull request or a merge queue entry
+        (pr_selection) runs on no model: mapped (kernel_outputs), but loaded
+        by no model a runner runs, so kernel_selection neither picks a model
+        for them nor finds one the run tests anyway; empty otherwise (main's
+        reason line)."""
+        if not self.pr_selection() or not self.kernel_outputs:
+            return []
+        picks, covered = self.kernel_selection()
+        return sorted(set(self.kernel_outputs) - set(covered) - {o for outs in picks.values() for o in outs})
+
     def pr_selection(self) -> bool:
         """Whether the run selects its tests as a pull request's: a pull
         request's own run, or its merge queue entry's (merge_group), which
@@ -4402,8 +4429,8 @@ def add_family_hit(d: Decision, path: str, hit: tuple, frontend: Optional[bool] 
         elif models and not mapped and d.kernel_outputs is not None:
             d.kernel_outputs = None
             d.reasons.append(f"{path}: {index.why.get(path, 'its kernels were not looked up')}: the changed kernels "
-                             "run on one model per family of the models that load them (kernel_models), as before "
-                             "they were picked output by output")
+                             "run on one model per family of the models that load them, the smallest of each, not "
+                             "output by output (kernel_models)")
         if new:
             what = f"kernel {mapped[0]}" if mapped else "kernels"
             d.reasons.append(f"{path}: {hit[0]} -> {', '.join(new)} ({what}: kernel_models picks among them on a "
@@ -4463,13 +4490,54 @@ def xclbin_folder_models(head_catalog: dict[str, dict]) -> dict[str, dict]:
 
 # A changed kernel runs on one model that loads it (kernel_models). A kernel
 # is a dev-kit build output: kernel_assignment.json names the artifact each
-# model's slot (src/xclbins/<folder>/<slot>) holds, and one artifact can sit
-# in the folders of many models and families (the Qwen3.5-2B lm_head in
-# qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's and qwen3.6-moe:35b-a3b's). One
-# model per family of the models that load a change's kernels loads the
-# same output once per family that ships it, the largest families' too; one
-# model per output, the smallest that loads it, loads each once. The same
-# rule picks the models for the kernels devkit_stage.py stages.
+# model's slot (src/xclbins/<folder>/<slot>) holds (slot_outputs), and one
+# artifact can sit in the folders of many models and families (the
+# Qwen3.5-2B lm_head in qwen3.5:2b's, minicpm-v-4.7-moe:35b-a3b's and
+# qwen3.6-moe:35b-a3b's). One model per family of the models that load a
+# change's kernels loads the same output once per family that ships it, the
+# largest families' too; one model per output, the smallest that loads it
+# (kernel_loads), loads each once. The same rule picks the models for the
+# kernels devkit_stage.py stages.
+
+# The slots an engine loads only for a draft package (draft_model_path), by
+# the family of the base model whose engine runs the folder. The base's
+# kernel_assignment.json entry assigns them with the rest of its folder, and
+# the draft package, an alias with no entry of its own, loads every slot
+# the folder's entries assign, so without these the base, and an alias that
+# is no draft package (qwen4-lowmem:35b-a3b, ornith1.5:9b), would count as
+# loading the kernels only the draft package runs. kernel_loads reads them
+# by every family of the engine that runs a model (engines.json:
+# DevkitEngines.running_families), whatever the model's own family and
+# whichever entry gives its folder: ornith1.5:9b, of a family of its own,
+# runs the Qwen3.5-9B engine from qwen3.5:9b's folder, and so would a model
+# of a family of its own with a folder of its own and an entry copied from
+# qwen3.5:9b's (nemotron3.5-bolt:e4b's is gemma4-it:e4b's); and, all there
+# is without engines.json, by the model's own family when its own entry
+# gives its folder, else by those of the models whose entries do:
+#   qwen3.5    qwen3_5vl_npu spec_load returns without a draft package,
+#              before spec_make_verify loads verify.xclbin and
+#              qwen3_5_verify.switches
+#   qwen4      qwen4_moe_npu load_drafter, likewise: verify.xclbin
+#   inkling-2  inkling2_npu load_drafter: dflash2.xclbin, and make_v8, which
+#              the drafter's load and speculate_cycle call: verify.xclbin and
+#              inkling2_verify.switches
+#   lfm3       lfm3_npu load_dspark (lfm3_verify.cpp), called for a draft
+#              package or a package holding dspark_weight.q4nx, which
+#              lfm3:1.7b's does not: dspark.xclbin, lm_head_8.xclbin and
+#              verify.xclbin
+DRAFT_ONLY_SLOTS = {
+    "qwen3.5": frozenset({"verify.xclbin", "qwen3_5_verify.switches"}),
+    "qwen4": frozenset({"verify.xclbin"}),
+    "inkling-2": frozenset({"dflash2.xclbin", "verify.xclbin", "inkling2_verify.switches"}),
+    "lfm3": frozenset({"dspark.xclbin", "lm_head_8.xclbin", "verify.xclbin"}),
+}
+# The slots an engine loads only without a draft package, whose drafter
+# replaces what they run, by the same family, read the same way:
+# qwen3_8mtp_npu builds the MTP head (MTP_layer.xclbin) only when no DFlash2
+# drafter is loaded, so qwen3.8-dflash2:27b does not load it (kernel_loads).
+UNDRAFTED_SLOTS = {
+    "qwen3.8-mtp": frozenset({"MTP_layer.xclbin"}),
+}
 
 
 def load_assignment(text: Optional[str]) -> Optional[dict]:
@@ -4495,41 +4563,92 @@ def assigned_slots(entry: object) -> Optional[tuple]:
     return entry["folder"], {slot: art for slot, art in kernels.items() if isinstance(art, str)}
 
 
-def kernel_artifacts(assignment: dict) -> dict[str, set]:
-    """src/xclbins/<folder>/<slot> -> the artifacts (dev-kit build outputs)
-    the assignment puts there: one, unless two entries of the folder
-    disagree, which devkit_assemble_xclbins.py refuses."""
-    out: dict[str, set] = {}
-    for folder, slots in filter(None, map(assigned_slots, assignment.values())):
+def slot_outputs(assignment: dict) -> dict[str, set]:
+    """src/xclbins/<folder>/<slot> -> the dev-kit build outputs the
+    assignment puts there: one, unless two entries of the folder disagree,
+    which devkit_assemble_xclbins.py refuses. An output is the slot's
+    artifact, or for an artifact the assignment puts in slots of several
+    names, "<artifact>/<slot>": devkit_assemble_xclbins.py fills a slot with
+    the artifact's file of the slot's name, else its only one, so a unit of
+    several designs fills each slot with its own (parakeet_tdt/dec_loop's
+    artifact holds v2's dec_loop.xclbin and dec_loop_e.xclbin and v3's
+    dec_loop_v3.xclbin: three outputs)."""
+    entries = list(filter(None, map(assigned_slots, assignment.values())))
+    names: dict[str, set] = {}
+    for _, slots in entries:
         for slot, artifact in slots.items():
-            out.setdefault(f"src/xclbins/{folder}/{slot}", set()).add(artifact)
+            names.setdefault(artifact, set()).add(slot)
+    out: dict[str, set] = {}
+    for folder, slots in entries:
+        for slot, artifact in slots.items():
+            output = artifact if len(names[artifact]) == 1 else f"{artifact}/{slot}"
+            out.setdefault(f"src/xclbins/{folder}/{slot}", set()).add(output)
     return out
 
 
-def kernel_loads(catalog: dict[str, dict], assignment: dict) -> dict[str, dict]:
+def kernel_loads(catalog: dict[str, dict], assignment: dict,
+                 engines: Optional[DevkitEngines] = None) -> dict[str, dict]:
     """src/xclbins/<folder>/<slot> -> {model id: family} of the catalog
     entries with a family that load it, for each slot the assignment gives a
     folder. An entry loads, from its folder (xclbin_folder: its xclbin_folder,
     else its name), the slots its own assignment entry gives that folder, or
     with no such entry (an alias: devkit_check.py catalog_aliases) every slot
-    the folder's entries assign. The draft packages without kernels of their
-    own are aliases: qwen3.5-dflash2, qwen3.8-dflash2, qwen4-dflash2,
-    inkling-2-dflash2 and lfm3-dspark name their base model's folder in
-    xclbin_folder and run its engine (builtin_backends.cpp), which loads the
-    base's kernels and, with a draft package, the speculative ones the
-    folder ships for it (verify.xclbin). A draft package with no
-    xclbin_folder loads its own name's folder (model_list::resolve_source),
-    as gemma4-mtp:e4b does, which has an entry of its own."""
+    the folder's entries assign; bar, for a draft package (a base_model) with
+    no entry of its own, the slots its drafter replaces (UNDRAFTED_SLOTS:
+    qwen3.8-mtp's MTP head), and for any entry but a draft package those the
+    engine that runs its folder loads only for a draft package
+    (DRAFT_ONLY_SLOTS: verify.xclbin and the like), which the base's entry
+    assigns with the rest of its folder. Both go by the families of the
+    engine that runs the entry (engines, the head's engines.json:
+    DevkitEngines.running_families), whatever its own family and whether
+    its own entry gives its folder, and by its base's family (a draft
+    package), its own (its own entry gives its folder) or those of the
+    models whose entries give its folder (an alias), all there is without
+    engines. The draft packages without kernels of their own are aliases:
+    qwen3.5-dflash2, qwen3.8-dflash2, qwen4-dflash2, inkling-2-dflash2 and
+    lfm3-dspark name their base model's folder in xclbin_folder and run its
+    engine (builtin_backends.cpp) with the draft package
+    (draft_model_path), so each loads its base's kernels and the
+    speculative ones besides, which neither the base nor a model the engine
+    runs without one loads: qwen4-lowmem:35b-a3b, an alias of its base's
+    family, and ornith1.5:9b, an alias of a family of its own, which runs
+    the Qwen3.5-9B engine from qwen3.5:9b's folder, as would a model of a
+    family of its own with an entry of its own copied from qwen3.5:9b's. A
+    draft package with an entry of its own loads what the entry assigns;
+    one with no xclbin_folder loads its own name's folder
+    (model_list::resolve_source), as gemma4-mtp:e4b does, which has an
+    entry of its own."""
     slots: dict[str, set] = {}
-    for folder, kernels in filter(None, map(assigned_slots, assignment.values())):
-        slots.setdefault(folder, set()).update(kernels)
+    # folder -> the families of the catalog models whose own entries give
+    # it, whose engine runs it: an alias's, whatever its own family, and a
+    # draft package's when the catalog lacks its base.
+    givers: dict[str, set] = {}
+    for model, assigned in assignment.items():
+        got = assigned_slots(assigned)
+        if got is None:
+            continue
+        slots.setdefault(got[0], set()).update(got[1])
+        if isinstance(catalog.get(model), dict) and family_of(catalog[model]):
+            givers.setdefault(got[0], set()).add(family_of(catalog[model]))
     out: dict[str, dict] = {}
     for model, entry in catalog.items():
         family, folder = family_of(entry), xclbin_folder(entry)
         if not family or not folder:
             continue
         own = assigned_slots(assignment.get(model))
-        for slot in own[1] if own and own[0] == folder else slots.get(folder, ()):
+        mine = own is not None and own[0] == folder
+        loaded = set(own[1] if mine else slots.get(folder, ()))
+        base = entry.get("base_model")
+        unit = engines.running_families(model, family) if engines is not None else set()
+        if isinstance(base, str) and not mine:
+            # A draft package: every slot of its folder, bar those its drafter replaces.
+            base_family = family_of(catalog[base]) if isinstance(catalog.get(base), dict) else ""
+            for name in unit | ({base_family} if base_family else givers.get(folder, set())):
+                loaded -= UNDRAFTED_SLOTS.get(name, frozenset())
+        elif not isinstance(base, str):
+            for name in unit | ({family} if mine else givers.get(folder) or {family}):
+                loaded -= DRAFT_ONLY_SLOTS.get(name, frozenset())
+        for slot in loaded:
             out.setdefault(f"src/xclbins/{folder}/{slot}", {})[model] = family
     return out
 
@@ -4619,12 +4738,13 @@ class KernelIndex:
     # folder's change reaches (kernel_models).
     folder_models: dict = field(default_factory=dict)
     # path -> (output, {model id: family} of the models a runner runs that
-    # load it). The output is the artifact the head's kernel_assignment.json
-    # puts in the file's slot; for a file it assigns no one artifact,
-    # "blob <id>" (its content at the head: identical files in several
-    # folders are one output) or "deleted <path>". The models that load an
-    # assigned slot are kernel_loads', those of any other file every model
-    # of its folder.
+    # load it). The output is the one the head's kernel_assignment.json
+    # puts in the file's slot (slot_outputs: the artifact, or
+    # "<artifact>/<slot>" for an artifact of several designs); for a file
+    # it gives no one output, "blob <id>" (its content at the head:
+    # identical files in several folders are one output) or "deleted
+    # <path>". The models that load an assigned slot are kernel_loads',
+    # those of any other file every model of its folder.
     outputs: dict = field(default_factory=dict)
     # path -> why it is not in outputs (add_family_hit's reason line).
     why: dict = field(default_factory=dict)
@@ -4633,12 +4753,15 @@ class KernelIndex:
     sizes: dict = field(default_factory=dict)
 
 
-def kernel_index(files: Iterable[str], git, head_catalog: dict[str, dict], root: Path) -> KernelIndex:
+def kernel_index(files: Iterable[str], git, head_catalog: dict[str, dict], root: Path,
+                 engines: Optional[DevkitEngines] = None) -> KernelIndex:
     """The KernelIndex of the changed files (none read unless one is a
     kernel file): kernel_assignment.json and each file's content from the
-    head (git), else the checkout at root. When the assignment cannot be
-    read, no file is mapped; when a file the assignment gives no one
-    artifact has content that cannot be read, that file is not."""
+    head (git), else the checkout at root; engines, the head's engines.json,
+    tells the engine that runs each model (kernel_loads). When the
+    assignment cannot be read, no file is mapped; when a file the
+    assignment gives no one output has content that cannot be read, that
+    file is not."""
     index = KernelIndex(folder_models=xclbin_folder_models(head_catalog))
     paths = sorted({f for f in files if XCLBIN_FOLDER.match(f)})
     if not paths:
@@ -4656,18 +4779,18 @@ def kernel_index(files: Iterable[str], git, head_catalog: dict[str, dict], root:
     if assignment is None:
         index.why = {path: f"{KERNEL_ASSIGNMENT} cannot be read at the head" for path in paths}
         return index
-    loads, artifacts = kernel_loads(head_catalog, assignment), kernel_artifacts(assignment)
-    blobs = head_blobs([p for p in paths if len(artifacts.get(p, ())) != 1], git, root)
+    loads, assigned = kernel_loads(head_catalog, assignment, engines), slot_outputs(assignment)
+    blobs = head_blobs([p for p in paths if len(assigned.get(p, ())) != 1], git, root)
     for path in paths:
-        if len(artifacts.get(path, ())) == 1:
-            output = next(iter(artifacts[path]))
+        if len(assigned.get(path, ())) == 1:
+            output = next(iter(assigned[path]))
         elif blobs is None:
             index.why[path] = (f"{KERNEL_ASSIGNMENT} gives its slot no one artifact, and its content at the head "
                                "cannot be read")
             continue
         else:
             output = f"blob {blobs[path]}" if blobs.get(path) else f"deleted {path}"
-        loaders = loads.get(path, {}) if path in artifacts else index.folder_models.get(
+        loaders = loads.get(path, {}) if path in assigned else index.folder_models.get(
             XCLBIN_FOLDER.match(path).group(1), {})
         index.outputs[path] = (output, {m: family for m, family in loaders.items() if m in runs})
     return index
@@ -5663,8 +5786,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     d.gpu_smallest = gpu_smallest_models(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
     # The changed kernel files' outputs and the models that load them
-    # (kernel_models).
-    kernels = kernel_index(code, git, head_catalog, root)
+    # (kernel_models), each model's engine by the head's engines.json.
+    kernels = kernel_index(code, git, head_catalog, root, devkit_engines)
     tables = with_written_rows(family_tables(devkit_engines, head_catalog, git, root))
     # A pull request's edits of the shared files a model is wired in by,
     # read as that model's (see BUILTIN_BACKENDS).
@@ -6402,15 +6525,18 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
     one when Test Windows HIPEP runs. A family counts as covered by any of
     its tested models (one of each kind of drafter for TWO_DRAFTER_FAMILIES),
     but a catalog entry the change edits only by itself (entry); a kernel
-    output by any that loads it; a panel, a suite's own models and the HIPEP
-    smoke model only by themselves, a family the smoke test adds a model of
-    by any of its own. A family a kernel's item names a model of is that
-    item's (npu_test plan.py: the kernel pick stands for its family). With
-    every dev-kit engine rebuilt (devkit_everything) no engine's family is
-    an item: the jobs run the panel (devkit_stage.py: no model per engine),
-    or the whole tier, whose engines devkit_stage.py reports. Listed models
-    no job loads are items too (untested). JSON, for render_models_report
-    (the changes job's summary) and the pull request's comment
+    output by any that loads it, as kernel_models takes outputs and their
+    loaders (kernel_outputs: each design of an artifact of several is an
+    output, slot_outputs; a verify kernel is its draft package's alone,
+    kernel_loads); a panel, a suite's own models and the HIPEP smoke model
+    only by themselves, a family the smoke test adds a model of by any of
+    its own. A family a kernel's item names a model of is that item's
+    (npu_test plan.py: the kernel pick stands for its family). With every
+    dev-kit engine rebuilt (devkit_everything) no engine's family is an
+    item: the jobs run the panel (devkit_stage.py: no model per engine), or
+    the whole tier, whose engines devkit_stage.py reports. Listed models no
+    job loads are items too (untested). JSON, for render_models_report (the
+    changes job's summary) and the pull request's comment
     (test-models-comment.yml)."""
     runs = set(split_downloads(catalog, catalog)[0])
     suites = selected_suites(d.suites_value())
@@ -7062,6 +7188,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if covered:
         decision.reasons.append("changed kernels that models the run tests anyway load (a family in full, a new "
                                 "model): " + ", ".join(f"{output} ({m})" for output, m in sorted(covered.items())))
+    if decision.unloaded_kernels():
+        decision.reasons.append("changed kernels that no model a runner runs loads (an NPU catalog entry for a "
+                                "runner's platform), so no test loads them: " + ", ".join(decision.unloaded_kernels()))
     # Here, not in decide: it decides nothing, and ci_select.py's compare
     # and the HRX pin's second decision would derive both sides' tables again.
     if git and files and any(FAMILY_TABLE_INPUTS.match(f) for f in files):

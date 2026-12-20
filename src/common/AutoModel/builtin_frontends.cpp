@@ -16,6 +16,7 @@
 #include "AutoModel/modeling_llama3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_flint.hpp"
+#include "AutoModel/modeling_muse_glimmer.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_minicpm_ocr.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
@@ -93,6 +94,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_5VL>(registry, "qwen3.5");
     Register<Qwen3_5VL>(registry, "qwen3.5-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Qwen3_5VL>(registry, "ornith1.5");
+    Register<Qwen3_5VL>(registry, "ornith1.5-dflash");   // the same frontend; it speculates when the engine loaded the drafter
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
     Register<MiniCPM_V_BF16>(registry, "minicpm-v-4.7-bf16");
@@ -120,6 +122,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<LFM3>(registry, "lfm3-dspark");
     Register<MiniCPM5>(registry, "minicpm5");
     Register<Flint>(registry, "flint1.1");
+    Register<MuseGlimmer>(registry, "muse-glimmer1.5");
     Register<Qwen4>(registry, "qwen4");
     Register<Qwen4>(registry, "qwen4-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Nanbeige>(registry, "nanbeige");

@@ -612,6 +612,76 @@ class Selection(StageCase):
         self.assertIn("qwen3.5:2b for xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B;", note)
         self.assertIn("on models the run tests anyway (qwen3.5-dflash2:4b, qwen3.5-dflash2:9b)", note)
 
+    def test_speculative_kernels_and_designs(self):
+        """On the checkout's catalog and assignment: a staged verify kernel,
+        which the base's entry assigns but only a draft package loads
+        (changes.DRAFT_ONLY_SLOTS), runs on the smallest draft package that
+        loads it (the 9B's on ornith1.5-dflash:9b), not on a base or an
+        alias that is no draft package (qwen4-lowmem:35b-a3b, ornith1.5:9b,
+        which runs the 9B's other staged kernels); the
+        Qwen3.8 MTP head, which a DFlash2 drafter replaces
+        (changes.UNDRAFTED_SLOTS), on qwen3.8-mtp:27b though the draft
+        package over it runs in full; and an artifact of several designs,
+        parakeet_tdt/dec_loop's, staged into v2's dec_loop.xclbin and
+        dec_loop_e.xclbin and v3's dec_loop_v3.xclbin, on both models
+        (changes.slot_outputs)."""
+        catalog = devkit_overlay.npu_catalog(REPO / "src")
+        engines = st.changes.load_devkit_engines()
+        assignment = st.changes.load_assignment(
+            (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        for served, staged, given, kernels in (
+                (["qwen4:35b-a3b"], ("Qwen4-35B-A3B-NPU2/verify.xclbin",), {}, "qwen4-dflash2:35b-a3b"),
+                (["qwen3.5:4b"], ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", "Qwen3.5-4B-NPU2/verify.xclbin"), {},
+                 "qwen3.5-dflash2:4b"),
+                (["qwen3.5:9b"], ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", "Qwen3.5-9B-NPU2/verify.xclbin",
+                                  "Qwen3.5-9B-NPU2/layer.xclbin"), {}, "ornith1.5-dflash:9b,ornith1.5:9b"),
+                (["lfm3:1.7b"], ("LFM3-1.7B-NPU2/dspark.xclbin", "LFM3-1.7B-NPU2/lm_head_8.xclbin",
+                                 "LFM3-1.7B-NPU2/verify.xclbin", "LFM3-1.7B-NPU2/layer.xclbin"), {},
+                 "lfm3-dspark:1.7b,lfm3:1.7b"),
+                (["qwen3.8-mtp:27b"], ("Qwen3.8-27B-NPU2/MTP_layer.xclbin", "Qwen3.8-27B-NPU2/lm_head_8.xclbin"),
+                 {"product_families": "qwen3.8-dflash2"}, "qwen3.8-mtp:27b"),
+                (["parakeet-tdt-v2:0.6b", "parakeet-tdt-v3:0.6b"],
+                 ("Parakeet-TDT-0.6B-v2-NPU2/dec_loop.xclbin", "Parakeet-TDT-0.6B-v2-NPU2/dec_loop_e.xclbin",
+                  "Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin"), {}, "parakeet-tdt-v2:0.6b,parakeet-tdt-v3:0.6b")):
+            missing = [m for m in served if m not in catalog or m not in assignment]
+            if missing or engines is None:
+                self.skipTest(f"the checkout's catalog, assignment or engines.json lacks {missing}")
+            with self.subTest(staged=staged):
+                out = self.select(catalog, engines, set(), served, tuple(f"src/xclbins/{p}" for p in staged),
+                                  assignment, **given)
+                self.assertEqual(out["kernel-models"], kernels, self.notes)
+
+    def test_a_model_of_another_family_its_drafting_engine_runs(self):
+        """A model of a family of its own with a folder and an entry of its
+        own copied from qwen3.5:9b's, whose family engines.json puts on the
+        Qwen3.5 engine (as ornith1.5's), loads its folder's verify kernels
+        no more than the 9B does (changes.kernel_loads goes by the engine's
+        families): the 9B's verify artifact staged into both folders runs on
+        the smallest draft package over the 9B's folder (ornith1.5-dflash:9b),
+        though the model downloads less, and the model's other staged kernel
+        on the model."""
+        catalog = devkit_overlay.npu_catalog(REPO / "src")
+        assignment = st.changes.load_assignment(
+            (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        data = json.loads((REPO / st.changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        unit = next((e for e in data["engines"].values() if "qwen3.5" in e["families"]), None)
+        if not {"qwen3.5:9b", "qwen3.5-dflash2:9b"} <= set(catalog) or "qwen3.5:9b" not in assignment or not unit:
+            self.skipTest("the checkout's catalog, assignment or engines.json lacks qwen3.5:9b's")
+        catalog["tuned:9b"] = dict(catalog["qwen3.5:9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
+        catalog["tuned:9b"].pop("xclbin_folder", None)
+        assignment = dict(assignment, **{"tuned:9b": dict(assignment["qwen3.5:9b"], folder="Tuned-9B-NPU2")})
+        unit["families"].append("tuned")
+        unit["models"].append("tuned:9b")
+        engines = st.changes.DevkitEngines.parse(json.dumps(data))
+        staged = tuple(f"src/xclbins/{folder}/{slot}" for folder in ("Qwen3.5-9B-NPU2", "Tuned-9B-NPU2")
+                       for slot in ("verify.xclbin", "qwen3_5_verify.switches"))
+        out = self.select(catalog, engines, set(), ["qwen3.5:9b", "tuned:9b"],
+                          staged + ("src/xclbins/Tuned-9B-NPU2/layer.xclbin",), assignment)
+        self.assertEqual(out["kernel-models"], "ornith1.5-dflash:9b,tuned:9b", self.notes)
+        note = next(n for n in self.notes if n.startswith("staged kernels: "))
+        verify = assignment["qwen3.5:9b"]["kernels"]["verify.xclbin"]
+        self.assertIn(f"ornith1.5-dflash:9b for {verify}/qwen3_5_verify.switches, {verify}/verify.xclbin;", note)
+
     def test_a_draft_family_of_two_kinds_of_drafter_stays_in_full(self):
         """A family whose frontend serves two kinds of drafter
         (changes.TWO_DRAFTER_FAMILIES) is tested in full when its engine is
