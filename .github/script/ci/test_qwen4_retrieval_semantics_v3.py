@@ -14,7 +14,7 @@ class FrozenContract(unittest.TestCase):
     facts = [('oak', 'red'), ('pine', 'blue')]
 
     def test_historical_decisions(self):
-        golden = json.loads(Path(__file__).with_name('qwen4_retrieval_golden.json').read_text())
+        golden = json.loads((Path(v3.__file__).parent / 'fixtures/historical-decisions.json').read_text())
         for case in golden['cases']:
             with self.subTest(text=case['text']):
                 strict = diag.evaluate(case['text'], [v for _, v in golden['facts']])

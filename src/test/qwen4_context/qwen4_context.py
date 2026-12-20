@@ -204,6 +204,8 @@ def sse_events(lines):
                 data.clear()
         elif line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
+    if data:
+        raise ValueError("unterminated SSE event")
 
 
 def validate_usage(usage):
@@ -216,13 +218,15 @@ def validate_usage(usage):
 
 
 def consume_stream(lines, on_delta):
+    done = False
     finish = usage = None
     try:
         for data in sse_events(line for raw in lines for line in raw.splitlines(keepends=True)):
+            if done:
+                raise ValueError("data after [DONE]")
             if data == "[DONE]":
-                if usage is not None and finish is not None:
-                    return finish, usage
-                break
+                done = True
+                continue
             event = json.loads(data)
             if "error" in event:
                 raise response_problem(event)
@@ -250,6 +254,8 @@ def consume_stream(lines, on_delta):
                 raise ValueError("event without choice or usage")
     except (ValueError, AttributeError, TypeError, RecursionError) as exc:
         raise Problem("malformed_response", f"invalid SSE event: {exc}") from exc
+    if done and finish is not None and usage is not None:
+        return finish, usage
     raise Problem("malformed_response", "SSE lacked a complete finish, usage and [DONE]")
 
 
@@ -312,8 +318,7 @@ def assess(case, result, log):
                             "acceptance_length": float(acceptance[1]) if acceptance else None,
                             "hit_rate_pct": float(acceptance[2]) if acceptance else None,
                             "proposed_tokens": None, "accepted_tokens": None, "committed_tokens": None,
-                            "counter_reason": "stock server logs expose rounded rates, not exact counts"}
-            }
+                            "counter_reason": "stock server logs expose rounded rates, not exact counts"}}
 
 
 def classify(case, prompt, cached, generated, total, finish, log, observed):
@@ -1011,6 +1016,9 @@ def measure(server, port, tag, case, args, tokenize, row):
         usage = prime["usage"]
         if usage.get("prompt_tokens") != len(ids) or usage.get("completion_tokens") != 1 or ACCEPTANCE.search(prime_log):
             raise Problem("warmup_failed", "one-token warmup did not leave an attributable live prefix")
+        if getattr(server, "response_file", None):
+            server.response_file.seek(0)
+            server.response_file.truncate()
         row["warmup"] = {"generated_tokens": 1, "excluded_from_summary": True, "spec_cycles_reported": False}
     offset = server.log_offset()
     server.set_stage("prefill")
@@ -1060,7 +1068,7 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
             row["load_evidence"] = verify_loaded(server, args.flm_bin, libraries, startup, bundle, args)
             phase = "after_load"
             response_path = args.out / (row["case_id"] + ".response.body")
-            with response_path.open("xb") as server.response_file:
+            with open(response_path, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as server.response_file:
                 row["raw_response"] = response_path.name
                 measure(server, port, tag, case, args, tokenize, row)
             row.setdefault("timings_s", {})["process_start_to_ready"] = load

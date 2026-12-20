@@ -463,6 +463,29 @@ class OwnedProcess(unittest.TestCase):
         self.assertTrue(server.termination["spontaneous"])
         self.assertFalse(server.termination["successful"])
 
+    def test_valid_completion_cannot_mask_abnormal_shutdown(self):
+        text = FAKE_SERVER.replace("server.serve_forever()", "import signal\nsignal.signal(signal.SIGINT, lambda *_: sys.exit(73))\nserver.serve_forever()")
+        self.fixture.write_text(text)
+        with self.owned() as server:
+            port, _, _, _ = server.ready()
+            self.assertEqual(bench.request(server, port, "/stream", {}, stream=True)["finish_reason"], "stop")
+        self.assertEqual(server.failed.status, "unload_failure")
+        self.assertEqual(server.termination["returncode"], 73)
+        self.assertFalse(server.termination["forced"])
+
+    def test_incomplete_reap_is_bounded_and_ineligible(self):
+        server = self.owned()
+        server.ready()
+        try:
+            with patch.object(server.proc, "wait", side_effect=subprocess.TimeoutExpired("fixture", 1)) as wait:
+                with server:
+                    pass
+                self.assertEqual(wait.call_count, 2)
+                self.assertTrue(all(call.kwargs["timeout"] == 1 for call in wait.call_args_list))
+                self.assertFalse(server.termination["successful"])
+        finally:
+            server.proc.wait(timeout=2)
+
     def test_parent_only_cancel_persists_interruption(self):
         script = """
 import os, sys, time

@@ -5,7 +5,6 @@ import random
 import sys
 from dataclasses import dataclass
 
-
 import qwen4_context as harness
 from retrieval_diagnostics import run_synthetic
 

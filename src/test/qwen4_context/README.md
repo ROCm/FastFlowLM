@@ -120,7 +120,7 @@ probabilities exposed by the response are retained; the capture does not
 request them or change generation settings. Keep diagnostic outputs for
 synthetic cases only and outside commits, along with raw logs and telemetry.
 
-The legacy score and status remain unchanged. The separate
+The legacy answer score remains unchanged. The separate
 [`synthetic-associations-v1`](retrieval_semantics.py) research metrics require
 ordered fixture keys and values. The canonical schema is an exact-length
 array of strings; value correctness is independent of syntax and schema.
@@ -133,7 +133,7 @@ associations cannot pass; values are never searched for in unrelated text.
 Wrong-length positional arrays are not aligned by guessing which item is missing.
 
 A schema failure remains a strict failure even if all associations are
-correct. The independent research gate also requires complete collection,
+correct. The historical v1/v2 gate also required complete collection,
 matching rendered/observed prompt counts and capacity, a clean environment,
 and the requested mode with positive verification for speculation. It does
 not replace separate reservation, device, memory, or numerical checks.
@@ -281,7 +281,7 @@ Use an existing Python Docker image (no device access or network needed):
 docker run --rm --pull=never --network none \
   -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=ci \
   -v "$(pwd):/work:ro" -w /work/.github/script python:3.12-slim \
-  python3 -m unittest -v test_qwen4_context
+  python3 -m unittest discover -s ci -p 'test_qwen4*.py' -t ci
 ```
 
 Python's standard library suffices for planning and fixtures. Install the
@@ -322,3 +322,28 @@ Catalogs, engine and overlays are verified against that commit's blobs, not
 against the benchmark HEAD. The manifest separates build metadata from runner
 revision, dirty state, executed module and generator hashes, evaluator versions,
 tokenizer and renderer identity. A local lock is not upstream build certification.
+
+### Interpreting timing rows
+
+Stock HTTP **prefill TPS** is `(prompt_tokens - cached_tokens) / prefill_duration_ttft`.
+Stock **decode TPS** is **all generated tokens** divided by engine `decoding_duration`
+(seconds). The first generated token is produced during prefill but is included in
+that numerator. The decode timer accumulates timed plain forward and speculative
+steps; the engine subtracts drafter priming from decode after the HTTP prefill
+interval has already been captured. Adding the two HTTP phase times therefore does
+not recover request time. A paired spec/plain decode TPS ratio is **not** an
+end-to-end speedup.
+
+Client time to first nonempty visible content and client completion time start
+at HTTP request start. Completion includes collection through stream termination;
+it is not engine decode time. A derived client TPOT is `(completion - first_visible)
+/ (generated_tokens - 1)` only when both times exist and more than one token was
+generated. Stream chunks need not be individual tokens. Process start-to-ready,
+request latency, and total load/request/unload wall time have different scopes.
+Equal work does not imply equal token IDs, logits, text, or state.
+
+Early EOS and partial warm hits remain individual execution measurements. The
+pair qualification file labels unequal actual work separately and excludes it
+from fixed-work summaries. Raw bytes read before failure are private evidence;
+catchable parent termination requests cleanup of the owned child and an interrupted
+row. No such guarantee is possible for SIGKILL, host failure, or blocked kernel I/O.

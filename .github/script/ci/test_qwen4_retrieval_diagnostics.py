@@ -64,6 +64,12 @@ class ResponseEvidence(unittest.TestCase):
                 self.assertNotEqual(json.loads((path / "diagnostics.json").read_text())["collection"], "complete")
                 self.assertIsNotNone(diag.stream_evidence(raw.splitlines(True))[-1])
 
+    def test_data_after_stream_termination(self):
+        raw = self.event + self.ending + self.event
+        with self.assertRaises(bench.Problem):
+            bench.read_stream(raw.splitlines(True), 0)
+        self.assertIsNotNone(diag.stream_evidence(raw.splitlines(True))[-1])
+
     def test_invalid_usage_and_evaluator_failure_persist_verdict(self):
         self.assertNotEqual(diag.disposition({"status": "malformed_response"}, "pass"), "pass")
         for malformed in (False, True):
@@ -173,7 +179,7 @@ class ResponseEvidence(unittest.TestCase):
         body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
         response = Mock(status=200)
         response.getheader.return_value = "text/event-stream"
-        response.readline.side_effect = body.splitlines(keepends=True)
+        response.readline.side_effect = [*body.splitlines(keepends=True), b""]
 
         def fake_measure(server, port, tag, case, args, tokenize, row):
             text, ids = bench.exact_prompt(lambda x: x, tokenize, case.input_tokens, 41, case.workload)

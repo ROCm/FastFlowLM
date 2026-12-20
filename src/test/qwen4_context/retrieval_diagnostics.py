@@ -88,7 +88,7 @@ def collect(directory, metadata, expected, send, *, facts=None):
                 "request_error": str(failure) if failure is not None else None,
                 "request_error_cause": type(failure.__cause__).__name__
                 if failure is not None and failure.__cause__ is not None else None,
-                "sse_error": event_error,
+                "transport_status": collection_failure(failure, http), "sse_error": event_error,
                 "visible_text_sha256": hashlib.sha256(visible.encode()).hexdigest() if visible else None,
                 "finish_reason": finish, "generated_tokens": (usage or {}).get("completion_tokens"),
                 "usage": usage, "api_token_evidence": tokens or None}
@@ -170,7 +170,7 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
         finally:
             harness.completion = completion
         row["retrieval_measurement_status"] = row["status"]
-        if row["status"] in {"ok", "spec_unconfirmed"} and not all(f["correct"] for f in row["retrieval"]):
+        if row["status"] == "ok" and not all(f["correct"] for f in row["retrieval"]):
             row.update(status="retrieval_incorrect", reason="visible output did not recover all seven facts")
 
     def qualify(args, case, *rest):
@@ -184,7 +184,10 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
                            else evidence["collection"])
                 row["retrieval_disposition"] = disposition(row, outcome)
                 verdict = {k: row.get(k) for k in ("case_id", "status", "reason", "memory_contamination", "retrieval_disposition")}
-                verdict.update(collection=evidence["collection"], answer=evidence["evaluation"]["classification"])
+                verdict.update(collection=evidence["collection"], transport=evidence["transport_status"],
+                               answer=evidence["evaluation"]["classification"],
+                               operational_status=row.get("retrieval_measurement_status", row["status"])
+                               if row["status"] in {"ok", "retrieval_incorrect"} else row["status"])
                 for suffix, evaluator in (("", semantics), ("_v2", semantics_v2), ("_v3", semantics_v3)):
                     key = "retrieval_metrics" + suffix
                     if key in evidence:
