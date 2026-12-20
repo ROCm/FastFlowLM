@@ -215,8 +215,8 @@ def reads_nested_effort(api: Api) -> bool:
     the way llama-server passes it (Muse Glimmer: low / medium / high / xhigh)."""
     family = loaded_family(api)
     if family is not None:
-        return family == "muse-glimmer1.5"
-    return api.model.startswith("muse-glimmer1.5:")
+        return family in ("muse-glimmer1.5", "muse-glimmer1.5-dflash2")
+    return api.model.startswith(("muse-glimmer1.5:", "muse-glimmer1.5-dflash2:"))
 
 
 @case(tier="variant")

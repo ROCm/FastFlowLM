@@ -228,11 +228,13 @@ void muse_glimmer_prefill_context::forward(bf16* x, int L, int pos0, std::vector
             const bf16* next =
                 layer + 1 < desc.num_hidden_layers ? rms_weight(layers[layer + 1], desc.layer.input_norm) : nullptr;
             _acc16_layer(layer, x, L, pos0, layers[layer], next, MAX_L);
+            if (on_layer) on_layer(layer, x, L, pos0);
         }
     } else {
         for (uint32_t layer = 0; layer < desc.num_hidden_layers; layer++) {
             _attention_block(layer, x, L, pos0, layers[layer], MAX_L);
             _mlp(layer, x, L, layers[layer]);
+            if (on_layer) on_layer(layer, x, L, pos0);
         }
     }
 

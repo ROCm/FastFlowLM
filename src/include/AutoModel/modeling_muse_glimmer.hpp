@@ -44,6 +44,10 @@ private:
     /// \throws ModelRequestError (400 / 422) when it cannot be read
     flm::muse_media::sampled_video_t load_video(const nlohmann::ordered_json& value, size_t index);
 
+    /// \brief decode with the DFlash2 drafter (muse-glimmer1.5-dflash2:30b): 8-token blocks verified in one pass
+    std::string _speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                      std::function<bool()> is_cancelled);
+
 public:
     MuseGlimmer(flm_rt::device* npu_device_inst);
 
@@ -52,6 +56,8 @@ public:
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
+    std::string show_profile() override;
+    void clear_context() override;
     bool supports_continue_final_message() const override {
         return true;
     }

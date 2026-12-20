@@ -708,3 +708,6 @@ muse_glimmer_npu::~muse_glimmer_npu() {
 extern "C" const flm_state_api* muse_glimmer_npu_state_api(void* engine) {
     return hybrid_state_api<muse_glimmer_npu>(engine);
 }
+
+// the DFlash2 speculation hooks (muse_glimmer_speculate_impl.hpp)
+#include "muse_glimmer_speculate_impl.hpp"
