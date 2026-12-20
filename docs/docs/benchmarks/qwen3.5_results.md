@@ -13,6 +13,7 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 > - Results are based on FastFlowLM v0.9.38.  
 > - Qwen3.5-4B prefill, decoding and image input are faster from v1.0.15: see [Test System 2](#test-system-2-qwen35-4b-from-v1015) below.  
 > - Coming in v1.0.17: Qwen3.5-4B prefill (`qwen3.5:4b` and `qwen3.5-dflash2:4b`) is a further 1.5× to 2.2× faster, and `qwen3.5-dflash2:4b` decodes faster too: see [v1.0.17](#coming-in-v1017-faster-prefill) below.  
+> - Coming in v1.0.17: Qwen3.5-9B prefill (`qwen3.5:9b`, `qwen3.5-dflash2:9b`) is about 3.5× faster: see [v1.0.17, Qwen3.5-9B](#coming-in-v1017-faster-qwen35-9b-prefill) below.  
 > - `qwen3.5-dflash2:4b` (v1.0.15) decodes Qwen3.5-4B with a DFlash 2 draft, 1.37× faster on average and up to 2.5× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash24b-against-qwen354b-tps-greedy-decode) below.  
 > - `qwen3.5-dflash2:9b` (v1.0.17) decodes Qwen3.5-9B with a DFlash 2 draft, 2.0× faster on average and up to 3.3× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash29b-against-qwen359b-tps-greedy-decode) below. From v1.0.17 `qwen3.5:9b` itself decodes about 9% faster (a 4-bit output projection).  
 > - Under FLM's default NPU power mode (Performance)    
@@ -138,6 +139,32 @@ Same machine and method as above. Before is the v1.0.16 Qwen3.5-4B engine. Prefi
 > - `flm bench qwen3.5:4b -c 32768`, mean of 3 runs, both builds in the same session.
 > - `qwen3.5-dflash2:4b` uses the same prefill, and its verify step (the NPU pass that checks the draft's tokens) is faster as well: greedy GSM8K decoding goes from 43.4 to 48.4 tokens/s on this machine.
 > - The answers do not change beyond near-ties: KL divergence against v1.0.16 over 39 prompts (text, code, tool calls, long documents, images, multi-turn chat), mean 0.0013, top-1 token match 99.3%.
+
+---
+
+#### Coming in v1.0.17: faster Qwen3.5-9B prefill
+
+AMD Ryzen™ AI 9 HX 370 (Strix Point), Linux, NPU power mode Performance. Before is the Qwen3.5-9B prefill just before this change. Qwen3.5-9B now runs its prompt on the same NPU path as Qwen3.5-4B (bfp16 matrix multiplications with bf16 running sums, chunked gated delta rule, short convolution and attention inside the matrix-multiplication hardware context). Decoding speed is unchanged.
+
+**Prefill Speed (TPS, with different prompt lengths)**
+
+| **Qwen3.5-9B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| Before | 401 | 425 | 440 | 443 | 450 | 419 |
+| v1.0.17 | 1434 | 1544 | 1566 | 1563 | 1616 | 1510 |
+| Speed-up | 3.6× | 3.6× | 3.6× | 3.5× | 3.6× | 3.6× |
+
+**Time to First Token (Seconds)**
+
+| **Qwen3.5-9B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| Before | 2.45 | 4.59 | 8.83 | 17.5 | 34.4 | 74.0 |
+| v1.0.17 | 0.70 | 1.28 | 2.50 | 4.98 | 9.61 | 20.6 |
+
+> - `flm bench qwen3.5:9b -c 32768`, mean of 2 runs, both builds on the same machine.
+> - An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 1.5 s (before: 3.3 s).
+> - `qwen3.5-dflash2:9b`, `ornith1.5:9b` and `ornith1.5-dflash:9b` use the same prefill.
+> - The answers do not change beyond quantization noise: teacher-forced against the BF16 model over 55 prompts (text, code, tool calls, long documents, images, multi-turn chat), mean KL divergence 0.021 (before: 0.026), same top-1 token 96.2% of the time (before: 95.7%).
 
 ---
 
