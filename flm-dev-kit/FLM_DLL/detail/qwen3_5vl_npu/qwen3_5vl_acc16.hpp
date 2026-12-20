@@ -138,11 +138,13 @@ struct seg { uint32_t cols; size_t base; uint32_t pitch = 0; };
 inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
     const bool glu = act == 3 || act == 5;
     if (rows % ROUND_M || Din % K_SLICE || act < 0 || act > 5 || act == 4) return false;
+    // the weight BD repeats once per k slice, and a BD repeats fewer than 64 times (npu_dma_memcpy_nd exits)
+    if (Din / K_SLICE >= 64) return false;
     if (Dout % ROUND_N && !(Dout % ROUND_N == 512 && !glu && Dout >= 3 * 512)) return false;
     return true;
 }
 
-/// rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
+/// rows a multiple of 512, Din of 256 (below 64 x 256), Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
 /// offsets in bytes (w, x) / elements (y)
 ///   act 0 none, 1 silu: y[:, n] = act(x . w[n]); several segments (act 0, every one a multiple of 1024 columns)
 ///   act 5: GLU, weights in slabs [up 512 | gate 512] (as load_linear_weights stores the up/gate projection), y =
