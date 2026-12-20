@@ -93,6 +93,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_5VL>(registry, "qwen3.5");
     Register<Qwen3_5VL>(registry, "qwen3.5-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Qwen3_5VL>(registry, "ornith1.5");
+    Register<Qwen3_5VL>(registry, "ornith1.5-dflash");   // the same frontend; it speculates when the engine loaded the drafter
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
     Register<MiniCPM_V_BF16>(registry, "minicpm-v-4.7-bf16");

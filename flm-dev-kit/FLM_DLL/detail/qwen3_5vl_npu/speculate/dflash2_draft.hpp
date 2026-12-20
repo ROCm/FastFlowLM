@@ -9,6 +9,8 @@
 ///       (2048) layers with two-tap grouped dynamic convolutions around attention and MLP, attending to the context's K/V
 ///       (computed from the target's NTAP taps by extend()) and to the block (non-causal), then the low-rank candidate
 ///       selector over the top 16 raw target logits (the target's lm_head) of each drafted row.
+///       A package without the convolutions and the selector is a DFlash (v1) drafter (ornith-ai/Ornith-1.5-9B-DFlash):
+///       the same layers without the convolutions, each drafted row the argmax of the (pruned) head.
 ///       The interface is inkling2_npu's dflash2::drafter; the shapes are the package's (dims()): the 4B's 5 layers of
 ///       16 heads x 256 (4 kv heads) on 5 taps, the 9B's 6 layers of 32 heads x 128 (8 kv heads) on 8 taps.
 #pragma once
@@ -119,7 +121,8 @@ public:
     const float* ctx_row(int layer, int pos, bool v) const;
     /// \brief draft the 7 tokens after `anchor` (token id; the first token of the block, at position `pos`, which is
     ///        context_length()). anchor_emb / mask_emb: the block's input rows (the target's token embeddings), [D] each.
-    ///        Greedy: out[j] is the selector's pick for the token after block position j (j = 0 .. 6)
+    ///        Greedy: out[j] is the selector's pick (a DFlash drafter: the head's argmax) for the token after block
+    ///        position j (j = 0 .. 6)
     void draft(int pos, int anchor, const float* anchor_emb, const float* mask_emb, const lm_head_fn& lm, int* out);
 
     /// \brief seconds of the last draft() call by phase: dyn (the convolutions' kernel projections), attn (q/k norms,

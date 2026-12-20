@@ -1951,7 +1951,10 @@ class KernelModels(unittest.TestCase):
                 base = real[m]["base_model"]
                 folder, family = changes.xclbin_folder(real[base]), changes.family_of(real[base])
                 self.assertEqual(changes.xclbin_folder(real[m]), folder)
-                speculative = {f"src/xclbins/{folder}/{slot}" for slot in assignment[base]["kernels"]
+                # A base that is an alias of a folder (ornith1.5:9b) has its folder's entries' slots.
+                slots = (assignment[base]["kernels"] if base in assignment
+                         else {s for e in assignment.values() if e["folder"] == folder for s in e["kernels"]})
+                speculative = {f"src/xclbins/{folder}/{slot}" for slot in slots
                                if slot in table(changes.DRAFT_ONLY_SLOTS, unit(base) | {family})}
                 replaced = {f"src/xclbins/{folder}/{slot}"
                             for slot in table(changes.UNDRAFTED_SLOTS, unit(m) | {family})}
@@ -1991,14 +1994,15 @@ class KernelModels(unittest.TestCase):
                 self.assertEqual({s for s in slots if drafting.search(s)} - sorted_out, set())
             checked.append(m)
         self.assertTrue(set(drafts) | {"qwen3.5:9b", "ornith1.5:9b", "qwen4:35b-a3b", "lfm3:1.7b"} <= set(checked))
-        # Each speculative kernel on the models that load it, its draft package's alone, and the
+        # Each speculative kernel on the models that load it, its draft packages' alone, and the
         # Qwen3.8 MTP head on the model without a drafter.
         for path, models in (("Qwen3.5-4B-NPU2/verify.xclbin", {"qwen3.5-dflash2:4b"}),
                              ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:4b"}),
                              ("Qwen3.5-4B-NPU2/layer.xclbin", {"qwen3.5:4b", "qwen3.5-dflash2:4b"}),
-                             ("Qwen3.5-9B-NPU2/verify.xclbin", {"qwen3.5-dflash2:9b"}),
-                             ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:9b"}),
-                             ("Qwen3.5-9B-NPU2/layer.xclbin", {"qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b"}),
+                             ("Qwen3.5-9B-NPU2/verify.xclbin", {"qwen3.5-dflash2:9b", "ornith1.5-dflash:9b"}),
+                             ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:9b", "ornith1.5-dflash:9b"}),
+                             ("Qwen3.5-9B-NPU2/layer.xclbin",
+                              {"qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b"}),
                              ("Qwen4-35B-A3B-NPU2/verify.xclbin", {"qwen4-dflash2:35b-a3b"}),
                              ("Qwen4-35B-A3B-NPU2/decode.xclbin",
                               {"qwen4:35b-a3b", "qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"}),
@@ -2019,10 +2023,11 @@ class KernelModels(unittest.TestCase):
         dec_loop_e.xclbin) and v3 (dec_loop_v3.xclbin), and the DFlash2
         drafter's layer, which fills Inkling-2-Mini's dflash2.xclbin and
         LFM3's dspark.xclbin, on both draft packages; each verify kernel on
-        its draft package, never the base nor an alias that is no draft
-        package (qwen4-lowmem:35b-a3b; ornith1.5:9b, which downloads less
-        than the 9B and its draft package, and runs a change to the 9B's
-        other kernels)."""
+        the smallest draft package that loads it (the 9B's on
+        ornith1.5-dflash:9b, the draft package over ornith1.5:9b), never a
+        base nor an alias that is no draft package (qwen4-lowmem:35b-a3b;
+        ornith1.5:9b, which downloads less than the 9B and runs a change to
+        the 9B's other kernels)."""
         text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
         for files, models in (
                 (("Parakeet-TDT-0.6B-v2-NPU2/dec_loop.xclbin", "Parakeet-TDT-0.6B-v2-NPU2/dec_loop_e.xclbin",
@@ -2031,9 +2036,9 @@ class KernelModels(unittest.TestCase):
                 (("Inkling-2-Mini-NPU2/dflash2.xclbin", "LFM3-1.7B-NPU2/dspark.xclbin"),
                  "inkling-2-dflash2:mini,lfm3-dspark:1.7b"),
                 (("Qwen4-35B-A3B-NPU2/verify.xclbin",), "qwen4-dflash2:35b-a3b"),
-                (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/qwen3_5_verify.switches"), "qwen3.5-dflash2:9b"),
+                (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/qwen3_5_verify.switches"), "ornith1.5-dflash:9b"),
                 (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/layer.xclbin"),
-                 "ornith1.5:9b,qwen3.5-dflash2:9b"),
+                 "ornith1.5-dflash:9b,ornith1.5:9b"),
                 (("Inkling-2-Mini-NPU2/verify.xclbin", "Inkling-2-Mini-NPU2/inkling2_verify.switches"),
                  "inkling-2-dflash2:mini"),
                 (("LFM3-1.7B-NPU2/verify.xclbin", "LFM3-1.7B-NPU2/lm_head_8.xclbin"), "lfm3-dspark:1.7b")):

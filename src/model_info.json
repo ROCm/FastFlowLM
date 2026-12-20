@@ -6688,5 +6688,31 @@
             "xetHash": "b7cbafceaa573a2941b9a5f4a7cb8404c010951a4028181869abbdf721b81bcd",
             "path": "vision_weight.q4nx"
         }
+    ],
+    "ornith1.5-dflash:9b": [
+        {
+            "type": "file",
+            "oid": "96c2ad510f2dc820b6d2c475bf86b0aab2fdf1b3",
+            "size": 1249,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "65bc87ef9611b56c43ef1117381831cc24ab5475",
+            "size": 746973520,
+            "lfs": {
+                "oid": "c10b82ec507eae205109c53fe413a109dac13084a4cfdb819a16b6fe1a9c4824",
+                "size": 746973520,
+                "pointerSize": 134
+            },
+            "xetHash": "0a0911df07bd3400819e5d08cb72580622beb2db8d78ef43dc9075ee66e1afc2",
+            "path": "dflash_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "ac2547cbc831a3b85f0cd2b4925914f0298b8dd4",
+            "size": 408000,
+            "path": "draft_vocab.txt"
+        }
     ]
 }
