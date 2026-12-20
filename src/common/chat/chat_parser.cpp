@@ -1379,10 +1379,12 @@ chat_msg parse_muse(const std::string& text, bool is_partial, const chat_parse_o
             body = cut_partial_marker(body, {&MUSE_EOM, &MUSE_EOT, &MUSE_END_OF_TEXT, &MUSE_START});
         }
 
+        // the first text of a continued message keeps its whitespace
+        const bool exact = options.keep_whitespace && pos == 0;
         if (recipient == "self") {
-            reasoning.add(body);
+            reasoning.add(body, exact);
         } else if (recipient.empty() || recipient == "user" || recipient == "commentary") {
-            content.add(body);
+            content.add(body, exact);
         } else if (options.parse_tool_calls) {
             parse_muse_calls(body, recipient, body_closed, types, msg.tool_calls);
         }

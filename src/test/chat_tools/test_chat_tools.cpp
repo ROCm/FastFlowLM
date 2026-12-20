@@ -2528,6 +2528,9 @@ void test_muse() {
           }).kind == chat_format_kind::MUSE);
     CHECK(!spec.has_reasoning());
     CHECK_EQ(chat_format_prefill(spec, "Hi<|eot|><|start|>assistant"), "assistant");
+    // a continued message hands on its header; its text is the client's, not output
+    CHECK_EQ(chat_format_prefill(spec, "Hi<|eot|><|start|>assistant to=user<|message|>The capital is", true),
+             "assistant to=user<|message|>");
 
     // as the model writes a turn after the prefill "assistant"; the end token is dropped before parsing, or kept
     const std::string answer = "assistant to=self<|message|>What is 17*23?\n\n17*23 = 391.<|eom|>"
@@ -2593,6 +2596,24 @@ void test_muse() {
     CHECK(grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"), weather, "muse function"));
     CHECK(!grammar.takes(tools_request(chat_tool_choice::REQUIRED), think + text));
     CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "ping"), weather));
+    // a forced call is the whole reply: one reasoning message may come first, no commentary
+    const std::string commentary = " to=commentary<|message|>Checking.<|eom|><|start|>assistant";
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"), think + weather,
+                          "muse function after reasoning"));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "get_weather"), commentary + weather));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "get_weather"), think + think + weather));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::REQUIRED), think + commentary + weather,
+                          "muse required after commentary"));
+    // a string keeps its minLength/maxLength
+    auto note = [](const std::string& text) {
+        return " to=save_note<|message|><atem:function_calls>\n<atem:invoke name=\"save_note\">\n"
+               "<atem:parameter name=\"text\">" + text + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    };
+    CHECK(grammar.accepts(note_request(), note("ab"), "muse note min"));
+    CHECK(grammar.accepts(note_request(), note("a<b>ef"), "muse note max"));
+    CHECK(!grammar.takes(note_request(), note("a")));
+    CHECK(!grammar.takes(note_request(), note("abcdefg")));
+    CHECK(!grammar.takes(note_request(), note("a</b")));
     // city is required
     CHECK(!grammar.takes(tools_request(), " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
                                           "<atem:parameter name=\"unit\">celsius</atem:parameter>\n"));

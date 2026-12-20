@@ -340,7 +340,12 @@ std::string chat_format_prefill(const chat_format_spec& spec, const std::string&
         // may have started a channel (harmony) or named the recipient too; the header
         // is parsed with the output
         size_t start = prompt_tail.rfind("<|start|>");
-        return start == std::string::npos ? std::string() : prompt_tail.substr(start + 9);
+        if (start == std::string::npos) {
+            return "";
+        }
+        // a continued message's text is the client's, not output: only its header is
+        size_t body = continuing ? prompt_tail.find("<|message|>", start) : std::string::npos;
+        return prompt_tail.substr(start + 9, body == std::string::npos ? std::string::npos : body + 11 - (start + 9));
     }
     if (spec.kind == chat_format_kind::INKLING) {
         // a new turn opens with the model's own <|message_model|>; a continued message

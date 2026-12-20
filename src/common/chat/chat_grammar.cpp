@@ -933,9 +933,11 @@ json minicpm_arguments(const json& schema, const json& sent) {
 /// \brief The arguments of a Muse call: <atem:parameter name="k">v</atem:parameter>\n for each
 /// \note Muse Glimmer's template writes a string raw, any text but the close tag, and
 ///       anything else as JSON. Declared properties come in their order, each optional
-///       one free to be left out; a schema without declared properties takes any keys.
+///       one free to be left out, and a string keeps its minLength/maxLength; a schema
+///       without declared properties takes any keys.
 /// \param schema the parameters schema, normalized for xgrammar
-json muse_arguments(const json& schema) {
+/// \param sent the schema as the request sent it, where a string still has its bounds
+json muse_arguments(const json& schema, const json& sent) {
     static const std::string OPEN = "<atem:parameter name=\"";
     static const std::string CLOSE = "</atem:parameter>\n";
     const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
@@ -944,6 +946,9 @@ json muse_arguments(const json& schema) {
         // the key and the raw value in one: the value runs to the close tag
         return {{"type", "star"}, {"content", tag(OPEN, any_text(), CLOSE)}};
     }
+    const json none;
+    const json& sent_properties =
+        sent.is_object() && sent.contains("properties") && sent["properties"].is_object() ? sent["properties"] : none;
     std::set<std::string> required;
     for (const auto& name : schema.value("required", json::array())) {
         if (name.is_string()) required.insert(name.get<std::string>());
@@ -963,7 +968,13 @@ json muse_arguments(const json& schema) {
             value = sequence({const_string(OPEN + name + "\">"), {{"type", "or"}, {"elements", std::move(options)}},
                               const_string(CLOSE)});
         } else if (glm_raw_value(property, schema)) {
-            value = tag(OPEN + name + "\">", any_text(), CLOSE);
+            std::optional<std::pair<int64_t, int64_t>> bounds;
+            if (sent_properties.contains(name) && sent_properties[name].is_object()) {
+                bounds = string_length_bounds(sent_properties[name]);
+            }
+            // a bounded value may hold no "</", as in GLM, so it cannot run into the close tag
+            value = tag(OPEN + name + "\">", bounds ? glm_bounded_string(bounds->first, bounds->second) : any_text(),
+                        CLOSE);
         } else {
             // a $ref in the property points into the schema it came from
             json sub = property;
@@ -1209,7 +1220,7 @@ json muse_format(const chat_constraint_request& request, const std::vector<tool_
             // as the template writes a call: the header names it, the invoke again
             call_tags.push_back(tag(" to=" + tool.name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" +
                                         tool.name + "\">\n",
-                                    muse_arguments(tool.parameters),
+                                    muse_arguments(tool.parameters, tool.declared),
                                     json::array({"</atem:invoke>\n</atem:function_calls>" + EOM,
                                                  "</atem:invoke>\n</atem:function_calls>" + EOT})));
         }
@@ -1218,9 +1229,13 @@ json muse_format(const chat_constraint_request& request, const std::vector<tool_
             spans->ends.push_back("</atem:function_calls>");
         }
     }
+    // a forced call is the whole reply: no commentary in front of it
+    const bool forced = request.tool_choice == chat_tool_choice::FUNCTION;
     std::vector<json> message_tags;
     message_tags.push_back(tag(" to=self<|message|>", any_text(), EOM));
-    message_tags.push_back(tag(" to=commentary<|message|>", any_text(), EOM));
+    if (!forced) {
+        message_tags.push_back(tag(" to=commentary<|message|>", any_text(), EOM));
+    }
     if (request.tool_choice == chat_tool_choice::AUTO || request.tool_choice == chat_tool_choice::NONE) {
         json answer = has_response_format(request) ? schema_content(response_schema(request)) : any_text();
         message_tags.push_back(tag(" to=user<|message|>", answer, EOT));
@@ -1243,8 +1258,9 @@ json muse_format(const chat_constraint_request& request, const std::vector<tool_
     const bool one_call = !request.parallel_tool_calls || request.tool_choice == chat_tool_choice::FUNCTION;
     json calls = {{"type", "tags_with_separator"}, {"tags", call_tags}, {"separator", SEPARATOR},
                   {"at_least_one", true}, {"stop_after_first", one_call}};
+    // and gets one reasoning message, which the call follows
     json messages = {{"type", "tags_with_separator"}, {"tags", message_tags}, {"separator", SEPARATOR},
-                     {"at_least_one", true}};
+                     {"at_least_one", true}, {"stop_after_first", forced}};
     json messages_then_calls = sequence({messages, const_string(SEPARATOR), calls});
     std::vector<json> options = {calls, messages_then_calls};
     if (!must_call) {

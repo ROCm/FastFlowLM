@@ -269,6 +269,15 @@ void test_parse() {
     CHECK_EQ(in_reasoning.content, "Paris.");
     // a newline before a tool call is layout, not an answer
     CHECK_EQ(chat_parse(qwen, "\n<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>", false, keep).content, "");
+    // muse: the prefill is the continued message's header; its first text is exact, later messages laid out
+    const chat_format_spec muse = chat_format_make(chat_format_kind::MUSE, false);
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris.", false, keep).content, " Paris.");
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris.", false, plain).content, "Paris.");
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris \n", true, keep).content, " Paris");
+    chat_msg muse_two = chat_parse(muse, "assistant to=self<|message|> the capital<|eom|><|start|>assistant to=user<|message|> Paris.",
+                                   false, keep);
+    CHECK_EQ(muse_two.reasoning, " the capital");
+    CHECK_EQ(muse_two.content, "Paris.");
 
     // a model that reasons first reads the continued message as reasoning, and closes it
     chat_parse_options closes = keep;
