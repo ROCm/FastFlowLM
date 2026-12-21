@@ -17,7 +17,7 @@ parent: Models
 - **Languages:** 10: Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish, Italian
 - **Output:** 24 kHz, 16-bit, mono; 12.5 audio frames per second (80 ms each)
 - **Limits:** text up to 4,096 characters, and the whole prompt (text, `instructions`, voice reference) inside the model's 4,096 positions; up to about 4,080 frames (about 5.4 min of speech) per request; voice reference 0.5 – 30 s
-- **Requires:** FLM v1.0.17 or later
+- **Requires:** FLM v1.0.18 or later
 
 Qwen3-TTS is Qwen's text-to-speech model. FastFlowLM serves two of its versions:
 
