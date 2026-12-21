@@ -226,6 +226,17 @@ def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     return list(names)
 
 
+def with_pressure(names: list[str], part: str) -> list[str]:
+    """The suites a job runs, with pressure after the others in the chat part
+    of a portable test job (the jobs that pass --part): it hammers the models
+    a change requires (suites/pressure.py), wherever chat runs, on Linux and
+    Windows, XRT and HRX. Not in ORDER: no other job runs it, nor does
+    changes.py select it (a hand run names it: --suites pressure)."""
+    if part == "chat" and "chat" in names and "pressure" not in names:
+        return [*names, "pressure"]
+    return names
+
+
 def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
                    selected: list[str] | None = None) -> None:
     """Records why a model the change adds would go untested in this run.
@@ -288,9 +299,9 @@ def main(argv=None) -> int:
     names = ORDER if args.suites == "all" else [s.strip() for s in args.suites.split(",") if s.strip()]
     unknown = [n for n in names if n not in SUITES]
     if unknown:
-        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
+        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(SUITES)}")
         return 2
-    selected, names = names, part_suites(names, args.part, parts_panel(args))
+    selected, names = names, with_pressure(part_suites(names, args.part, parts_panel(args)), args.part)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())
