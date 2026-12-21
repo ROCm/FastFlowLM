@@ -230,29 +230,19 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
 ){
     bf16* prefill_k_cache_ptr = prefill_cache.data();
     bf16* prefill_v_cache_ptr = prefill_cache.data() + (size_t)MAX_L * DK;
-    bf16* decoding_k_cache_ptr = decoding_cache.data();
-    bf16* decoding_v_cache_ptr = decoding_cache.data() + (size_t)MAX_L * DK;
-    // copy the existing cache up to L_begin from decoding_cache to prefill_cache, and then copy the new k cache from buffer_k and v cache from buffer_v to prefill_cache at the appropriate location, then sync the prefill_cache to device for the attention run
-    decoding_cache.sync_from_device();
     prefill_cache.sync_from_device();
-    memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
-    memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
 
-    prefill_k_cache_ptr += L_begin * DK;
-    prefill_v_cache_ptr += L_begin * DV;
-    decoding_k_cache_ptr += L_begin * DK;
-    decoding_v_cache_ptr += L_begin * DV;
+    const bf16* new_k_cache_ptr = buffer_k.data() + (size_t)L_offset * DK;
+    const bf16* new_v_cache_ptr = buffer_v.data() + (size_t)L_offset * DV;
 
-    // copy the new k cache and v cache to the appropriate location in prefill_cache and decoding_cache
-    bf16* new_k_cache_ptr = buffer_k.data() + L_offset * DK;
-    bf16* new_v_cache_ptr = buffer_v.data() + L_offset * DV;
+    gemma4e_kvbfp::sync_prefill_global_cache(
+        new_k_cache_ptr, new_v_cache_ptr,
+        prefill_k_cache_ptr, prefill_v_cache_ptr,
+        decoding_cache, (uint32_t)MAX_L,
+        (uint32_t)L_begin, (uint32_t)L_effective,
+        (uint32_t)DK, (uint32_t)DV
+    );
 
-    memcpy(prefill_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
-    memcpy(prefill_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
-    memcpy(decoding_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
-    memcpy(decoding_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
-
-    decoding_cache.sync_to_device();
     prefill_cache.sync_to_device();
 }
 
