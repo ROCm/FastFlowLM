@@ -4,7 +4,7 @@
 #
 # The decode layer of sweep-next-edit (../decoding) and the 9-row check layer (../check_decoding, DESIGN=check_layer,
 # CL_KV_SPLIT=1) built as one aie2p-launchlib package, and the control-packet switches between them: the check pass
-# runs as a guest of the decode hardware context (S11 C2f, not for PR yet).
+# runs as a guest of the decode hardware context.
 #
 #   build.sh <out dir> <SWEEP_NEXT_EDIT_1_5B|SWEEP_NEXT_EDIT_0_5B>
 #   out/: layer.xclbin (the engine's decode xclbin: the switches restore this build), sne_check.switches (cold_layer,

@@ -8,17 +8,17 @@
 
 include makefiles/common.mk
 
-DESIGN ?= lm_head
+DESIGN ?= check_layer
 ENABLE_CHESSCC ?= 0
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 FLM_VECTOR_BITS ?= 256
 
 ifeq ($(DESIGN),check_layer)
-# 9-row check layer (S11 C2c): MODEL = SWEEP_NEXT_EDIT_1_5B or SWEEP_NEXT_EDIT_0_5B
+# 9-row check layer (the shipped design): MODEL = SWEEP_NEXT_EDIT_1_5B or SWEEP_NEXT_EDIT_0_5B
 MODEL ?= SWEEP_NEXT_EDIT_1_5B
 # CL_REPEAT > 1: the projection math runs that many times per block (timing only, wrong numbers)
 CL_REPEAT ?= 1
-# CL_ATTN = 1: attention for the 9 rows inside the layer (S11 C2d); 0: o-proj input fed by the host (C2c)
+# CL_ATTN = 1: attention for the 9 rows inside the layer; 0: o-proj input fed by the host (test only)
 CL_ATTN ?= 1
 # CL_ATTN_FAST = 1: attention operands converted to bfp16 once and reused (same math)
 CL_ATTN_FAST ?= 0
@@ -26,7 +26,7 @@ CL_ATTN_FAST ?= 0
 CL_ATTN_FAST_KV ?= 0
 # CL_ATT_NB: K/V memtile slots (16 keys each)
 CL_ATT_NB ?= 2
-# CL_ATTN_C1 = 1: P.V skips the rescale of y when all 8 corrections of a lane group are exactly 1.0. NOT EXACT (C2e):
+# CL_ATTN_C1 = 1: P.V skips the rescale of y when all 8 corrections of a lane group are exactly 1.0. NOT EXACT:
 # the emulated fp32 multiply by 1.0 does not return every y unchanged (some 0.5B layer 9/11 and 1.5B rows differ), so 0
 CL_ATTN_C1 ?= 0
 # CL_ATTN_QKB: Q.K update batching. 1.5B: 2 = 4 lanes at once. 0.5B: 1 = corrections in one exp call, 2 = + 4 heads of a
@@ -34,13 +34,13 @@ CL_ATTN_C1 ?= 0
 CL_ATTN_QKB ?= $(if $(filter SWEEP_NEXT_EDIT_0_5B,$(MODEL)),4,2)
 # CL_ATT_DEDUP = 1: read K/V heads 0 and 2 only (the cache holds each real KV head twice) and broadcast each to 2 CUs
 CL_ATT_DEDUP ?= 0
-# CL_KV_SPLIT = 1: K/V write and read by cache region, linear BDs only (any MAX_L; the default needs region stride
+# CL_KV_SPLIT = 1: K/V write and read by cache region, linear BDs only (any MAX_L; 0 needs region stride
 # MAX_L * DK / 4 words <= 2^20: MAX_L <= 8192 for the 1.5B, 16384 for the 0.5B)
-CL_KV_SPLIT ?= 0
+CL_KV_SPLIT ?= 1
 # CL_ATTN_PROF = 1: profiling build (core timer cycle counts in the first values of output row 0; outputs not exact)
 CL_ATTN_PROF ?= 0
 ATT_TAG := A$(if $(filter-out 0,$(CL_ATTN_FAST)),F$(CL_ATTN_FAST))$(if $(filter 1,$(CL_ATTN_FAST_KV)),K)$(if $(filter 1,$(CL_ATTN_C1)),C1)$(if $(filter-out 0,$(CL_ATTN_QKB)),B$(CL_ATTN_QKB))$(if $(filter 1,$(CL_ATT_DEDUP)),D)$(if $(filter 1,$(CL_KV_SPLIT)),S)$(if $(filter 1,$(CL_ATTN_PROF)),P)$(if $(filter-out 2,$(CL_ATT_NB)),_NB$(CL_ATT_NB))
-# CL_TAG: build folder suffix; _E = the C2e design (projection cores with the layer / LM head mode RTP)
+# CL_TAG: build folder suffix; _E = the full-pass design (projection cores with the layer / LM head mode RTP)
 CL_TAG ?= _E
 MODEL_TYPE := CL$(if $(filter 1,$(CL_ATTN)),$(ATT_TAG))_$(MODEL)$(if $(filter-out 1,$(CL_REPEAT)),_X$(CL_REPEAT))$(CL_TAG)
 KERNEL_GLOB := cl_*.cc

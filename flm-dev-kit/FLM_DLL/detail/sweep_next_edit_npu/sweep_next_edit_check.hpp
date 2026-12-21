@@ -222,7 +222,7 @@ struct sweep_next_edit_check {
         ready = true;
     }
 
-    // ---- instruction streams (the C2e/C2f harness's, CL_KV_SPLIT design) ----
+    // ---- instruction streams (CL_KV_SPLIT design) ----
     static constexpr int A = 0, WA = 1, KVA = 2;
     static constexpr int PKT_ROPE = 1, PKT_K1 = 2, PKT_GLU = 3, PKT_V1 = 4;
 

@@ -3,6 +3,8 @@
 
 #include "sweep_next_edit_npu_detail.hpp"
 
+#include <stdexcept>
+
 sweep_next_edit_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance)
 {

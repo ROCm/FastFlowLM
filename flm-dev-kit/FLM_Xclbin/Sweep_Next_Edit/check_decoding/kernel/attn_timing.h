@@ -1,7 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-// Copied from ../../decoding/kernels/attn_qk.cc and attn_kv.cc (ATTN_IMPL_1x8x1 bodies) for the C2a attention
+// Copied from ../../decoding/kernels/attn_qk.cc and attn_kv.cc (ATTN_IMPL_1x8x1 bodies) for the attention
 // compute timing. _attn_qk_n is _attn_qk with the number of heads that get a softmax update as a parameter.
 #ifndef __ATTN_TIMING_H__
 #define __ATTN_TIMING_H__

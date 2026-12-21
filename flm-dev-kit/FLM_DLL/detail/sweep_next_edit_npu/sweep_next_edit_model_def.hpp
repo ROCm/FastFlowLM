@@ -84,7 +84,7 @@ struct sweep_next_edit_desc {
     uint32_t check_rtp_qk_addr = 0;
     uint32_t check_rtp_proj_addr = 0;
     /// @brief time of one check window (incl. host work) in decode steps at context 1K, 2K, 4K, 7.4K, 16K, 32K
-    ///        (S11 C2e/C2f, Krackan): a window pays only when it keeps more tokens than this
+    ///        (measured on Krackan Point): a window pays only when it keeps more tokens than this
     std::vector<f32> check_cost_ctx = {1024, 2048, 4096, 7400, 16384, 32768};
     std::vector<f32> check_cost;
     /// @brief smallest context this model is willing to run with.

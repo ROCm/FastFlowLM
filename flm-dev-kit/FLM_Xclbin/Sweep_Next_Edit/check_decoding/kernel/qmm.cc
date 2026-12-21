@@ -262,7 +262,7 @@ inline void q80_block_rows_convb(float * y_acc, const bf16 * x, const q80_block_
 #if VARIANT >= 10
 #include "attn_timing.h"
 
-// Attention compute timing (C2a step 2): one streamed "weight block" stands in for one 16-key KV chunk of one KV head
+// Attention compute timing (bench only): one streamed "weight block" stands in for one 16-key KV chunk of one KV head
 // (K = first 4 KB, V = next 4 KB); x stands in for Q. Results are not used, only the time per chunk.
 //   10: QK core work of one decode step (one 8-lane group, 3 heads updated)
 //   11: QK core work of a 9-row check (27 heads in 4 groups of 8 lanes: 8 + 8 + 8 + 3 updated)
