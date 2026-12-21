@@ -10,7 +10,7 @@
 
 #include <map>
 #include <stop_token>
-#include <string_view>
+#include <string>
 #include <tuple>
 
 namespace flm::qwen4::adaptive {
@@ -45,7 +45,7 @@ class HipepProgram {
         static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(graph)>> <= 64);
         for (size_t i = 0; i < graph.size(); ++i) {
             const auto& t = graph[i];
-            if (t.role != HIPEP_BACKEND_ROLE_NODE || t.exported || std::string_view(t.op) == "SET_ROWS")
+            if (t.role != HIPEP_BACKEND_ROLE_NODE || t.exported)
                 external |= uint64_t{1} << i;
             if (!t.in_split) continue;
             desc.n_tensors = i + 1; // supports() checks the last operation

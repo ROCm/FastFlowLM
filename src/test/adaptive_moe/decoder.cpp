@@ -88,7 +88,7 @@ struct Probe {
         for (size_t i = 0; i < data.size(); ++i) {
             const auto& t = graph[i];
             const bool external = t.exported || t.role == HIPEP_BACKEND_ROLE_INPUT ||
-                t.role == HIPEP_BACKEND_ROLE_KV_CACHE || (packed && !i) || std::string_view(t.op) == "SET_ROWS";
+                t.role == HIPEP_BACKEND_ROLE_KV_CACHE || (packed && !i);
             TEST_REQUIRE((data[i] != nullptr) == external);
             if (!external) continue;
             const auto* ptr = static_cast<std::byte*>(data[i]);

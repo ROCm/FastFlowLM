@@ -53,7 +53,8 @@ void attention_graph() {
         TEST_REQUIRE(split.n_tensors == 39 && split.tensors == g.data());
         for (size_t i = 0; i < g.size(); ++i) {
             const auto& t = g[i];
-            TEST_REQUIRE(bool(t.exported) == (i == 38));
+            const bool output = i == 20 || i == 24 || i == 38;
+            TEST_REQUIRE(bool(t.exported) == output && bool(t.flags & 2) == output);
             for (int s : t.src) TEST_REQUIRE(s >= -1 && s < static_cast<int>(i));
             // Graph edges name immediate sources but all views name their storage root.
             if (t.view_src >= 0) {

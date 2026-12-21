@@ -87,6 +87,9 @@ inline auto lower_attention(int64_t rows) {
         auto& result = g[cache + 1];
         result = detail::dense(tensor("written", 512, attention_capacity, 1, "SET_ROWS", updates, 18, cache), 1, 2);
         result.view_src = cache;
+        // EP stages an unexported result aside before considering donation.
+        result.exported = 1;
+        result.flags |= 2;
     };
     write(19, "cache_k", 17);
     g[21] = detail::packed_weight<8>("attn_v", 2048, 512);
