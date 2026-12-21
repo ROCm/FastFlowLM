@@ -4,6 +4,8 @@
 #include "executor_fixture.hpp"
 #include "modules/sampler.hpp"
 
+#include <thread>
+
 namespace {
 using namespace executor_fixture;
 
@@ -22,10 +24,19 @@ struct Package {
     }
 };
 struct Source : Disk {
+    static inline bool stuck = false;
+    static inline int readers = 0;
     Source(const std::shared_ptr<const Package>& files, uint32_t wait, uint32_t drain) {
         TEST_REQUIRE(wait == 20 && drain == 30 && files->validations);
         ++files->opens;
+        ++readers;
     }
+    ~Source() { --readers; }
+    View take(size_t i, std::stop_token stop) const {
+        if (stuck) throw std::runtime_error("late read");
+        return Disk::take(i, stop);
+    }
+    bool cancel_and_drain() noexcept { return !stuck; }
 };
 
 PhaseEnvelope phase(uint64_t id) {
@@ -170,7 +181,9 @@ struct Lease {
     GenerationBinding binding;
     bool outstanding = false, transient_load = false;
     std::optional<uint64_t> available = 42;
-    static inline std::unique_ptr<Lease> held;
+    static inline Lease* live = nullptr;
+    bool drained = false, released = true;
+    int checks = 0, releases = 0;
 
     explicit Lease(Layout layout) : binding{
         kPlans, layout, 3, calls.api(), calls.transfers(),
@@ -178,6 +191,8 @@ struct Lease {
         {reinterpret_cast<void*>(kBank), 1ULL << 30}, state->bytes, bridge, {}, output,
         Budget(layout).reserve(), 20, 30, hard.get_token()} {
         calls.arena = state->bytes;
+        TEST_REQUIRE(!live);
+        live = this;
     }
     HeldSample observe(Stage stage) const {
         HeldSample sample{{binding.reservation.phase(stage).identity, 101, {}}, {}, 101};
@@ -190,24 +205,76 @@ struct Lease {
         if (outstanding && stage == Stage::Decode) *sample.visible[index(Resource::SystemCommit)] -= 5;
         return sample;
     }
-    static void quarantine(std::unique_ptr<Lease> owner) noexcept { held = std::move(owner); }
+    bool quiescent() noexcept {
+        ++checks;
+        return drained;
+    }
+    bool release() noexcept {
+        ++releases;
+        return !Source::readers && released;
+    }
+    ~Lease() { live = nullptr; }
 };
 
 using Instance = HipepGeneration<Lease, Package, Source>;
 
+void occupied(const std::shared_ptr<Package>& package) {
+    int calls = 0;
+    RequireThrows<std::logic_error>([&] {
+        Instance::open([&] { ++calls; return std::unique_ptr<Lease>(); }, package, "fixture", {});
+    });
+    TEST_REQUIRE(!calls);
+}
+
+void retirement() {
+    auto package = std::make_shared<Package>();
+    // Even an early rejection cannot credit a release that has not succeeded.
+    auto acquire = [] {
+        auto lease = std::make_unique<Lease>(Layout::D1io);
+        lease->available.reset();
+        lease->released = false;
+        return lease;
+    };
+    RequireThrows<TextRefused>([&] { Instance::open(acquire, package, "fixture", {}); });
+    std::weak_ptr<Package> files = package;
+    package.reset();
+    TEST_REQUIRE(!files.expired() && Lease::live && Lease::live->releases == 1);
+    occupied(files.lock());
+    TEST_REQUIRE(!Instance::try_retire() && Lease::live->releases == 2 && !Lease::live->checks);
+    Lease::live->released = true;
+    bool first = false, second = false;
+    {
+        std::jthread a([&] { first = Instance::try_retire(); });
+        std::jthread b([&] { second = Instance::try_retire(); });
+    }
+    TEST_REQUIRE(first != second && !Lease::live && files.expired());
+    TEST_REQUIRE(!Instance::try_retire());
+    int attempts = 0;
+    auto denied = [&]() -> std::unique_ptr<Lease> {
+        ++attempts;
+        throw std::runtime_error("no allocation");
+    };
+    for (int i = 0; i < 2; ++i)
+        RequireThrows<std::runtime_error>([&] { Instance::open(denied, std::make_shared<Package>(), "fixture", {}); });
+    TEST_REQUIRE(attempts == 2);
+}
+
 void denied() {
     auto package = std::make_shared<Package>();
-    RequireThrows<std::invalid_argument>([&] { Instance::open(nullptr, package, "fixture", {}); });
-    auto lease = std::make_unique<Lease>(Layout::D1io);
+    std::unique_ptr<Lease> lease;
+    auto open = [&](std::stop_token stop = {}) {
+        return Instance::open([&] { return std::move(lease); }, package, "fixture", stop);
+    };
+    RequireThrows<std::invalid_argument>([&] { open(); });
+    lease = std::make_unique<Lease>(Layout::D1io);
     lease->available.reset();
-    RequireThrows<TextRefused>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    RequireThrows<TextRefused>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->hard.request_stop();
-    RequireThrows<TextRefused>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
-    lease = std::make_unique<Lease>(Layout::D1io);
+    RequireThrows<TextRefused>([&] { open(); });
     std::stop_source caller;
     caller.request_stop();
-    RequireThrows<TextCancelled>([&] { Instance::open(std::move(lease), package, "fixture", caller.get_token()); });
+    RequireThrows<TextCancelled>([&] { open(caller.get_token()); });
     lease = std::make_unique<Lease>(Layout::D1io);
     Budget bad(Layout::D1io);
     bad.profile.phases[2].identity = bad.profile.phases[1].identity;
@@ -216,19 +283,19 @@ void denied() {
     bad.profile.phases[2].bounds[index(Resource::Locked)].reset();
     RequireThrows<TextRefused>([&] { bad.reserve(); });
     lease->binding.device++;
-    RequireThrows<std::invalid_argument>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->binding.arena = lease->binding.arena.subspan(1);
-    RequireThrows<std::invalid_argument>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->binding.reservation = Budget(Layout::D1io).reserve(1);
-    RequireThrows<std::invalid_argument>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->outstanding = true;
     lease->transient_load = true;
-    const auto a = refusal([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    const auto a = refusal(open);
     TEST_REQUIRE(a.reason == Refusal::Insufficient && a.deficit == 1 && a.limiting == Resource::SystemCommit);
-    TEST_REQUIRE(!package->opens && !Lease::held);
+    TEST_REQUIRE(!package->opens && !Lease::live);
 }
 
 void integration() {
@@ -236,9 +303,12 @@ void integration() {
     auto package = std::make_shared<Package>();
     package->dir = &directory;
     auto lease = std::make_unique<Lease>(Layout::D1io);
+    auto open = [&] { return Instance::open([&] { return std::move(lease); }, package, "fixture", {}); };
     auto& device = *lease;
     {
-        TextBackend<Instance> backend(Instance::open(std::move(lease), package, "fixture", {}));
+        TextBackend<Instance> backend(open());
+        occupied(package);
+        TEST_REQUIRE(!Instance::try_retire());
         causal_lm& engine = backend.engine();
         TEST_REQUIRE(package->opens == 1 && device.calls.projections == 41);
         sampler_config config;
@@ -278,23 +348,41 @@ void integration() {
         TEST_REQUIRE(device.calls.fences == before + 1 && device.calls.heads == 3);
         RequireThrows<TextRefused>([&] { backend.begin({ids, 1}, {}); });
     }
-    TEST_REQUIRE(!Lease::held);
+    TEST_REQUIRE(!Lease::live && !Source::readers);
+    lease = std::make_unique<Lease>(Layout::Cio);
+    Source::stuck = true;
+    RequireThrows<std::runtime_error>(open);
+    TEST_REQUIRE(Lease::live && Source::readers == 1 && !Lease::live->releases);
+    Lease::live->drained = true;
+    TEST_REQUIRE(!Instance::try_retire() && !Lease::live->releases && Source::readers == 1);
+    occupied(package);
+    Source::stuck = false;
+    TEST_REQUIRE(Instance::try_retire() && !Lease::live && !Source::readers);
     lease = std::make_unique<Lease>(Layout::Cio);
     lease->calls.fail_sync = true;
-    RequireThrows<std::runtime_error>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
-    TEST_REQUIRE(Lease::held && Lease::held->calls.fences == 1 && !Lease::held->calls.steps);
-    Lease::held.reset(); // substituted calls never submitted device work
+    RequireThrows<std::runtime_error>(open);
+    TEST_REQUIRE(Lease::live && Lease::live->calls.fences == 1 && !Lease::live->calls.steps);
+    TEST_REQUIRE(!Instance::try_retire() && !Lease::live->releases && Source::readers == 1);
+    occupied(package);
+    Lease::live->drained = true;
+    Lease::live->released = false;
+    TEST_REQUIRE(!Instance::try_retire() && Lease::live->releases == 1 && !Source::readers);
+    occupied(package);
+    Lease::live->released = true;
+    TEST_REQUIRE(Lease::live->checks == 2 && Instance::try_retire() && !Lease::live);
     lease = std::make_unique<Lease>(Layout::Cio);
     lease->calls.fails = 1;
     {
-        TextBackend<Instance> backend(Instance::open(std::move(lease), package, "fixture", {}));
+        TextBackend<Instance> backend(open());
         std::vector<int> ids{42};
         backend.begin({ids, 1}, {});
         RequireThrows<std::runtime_error>([&] { backend.engine().prefill(ids); });
         TEST_REQUIRE(backend.poisoned());
     }
-    TEST_REQUIRE(Lease::held && Lease::held->calls.routed == 1 && !Lease::held->calls.heads);
-    Lease::held.reset();
+    TEST_REQUIRE(Lease::live && Lease::live->calls.routed == 1 && !Lease::live->calls.heads);
+    TEST_REQUIRE(!Instance::try_retire() && !Lease::live->releases);
+    Lease::live->drained = true;
+    TEST_REQUIRE(Instance::try_retire() && !Lease::live && !Source::readers);
 }
 } // namespace
 
@@ -303,11 +391,12 @@ template class flm::qwen4::adaptive::HipepGeneration<Lease>;
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--headers") {
-        RunTest(integration, "one leased decoder to FLM sampler, replay, stale package, hard stop and two quarantines");
+        RunTest(integration, "one leased decoder to FLM sampler, replay, stale package, hard stop and three quarantines");
         return 0;
     }
     if (argc != 1) return 2;
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
     RunTest(denied, "reject missing lease, telemetry, stopped device, phase alias or uncovered later phases before IO");
+    RunTest(retirement, "retain charge and files until release, reject second acquisition, recover after denial");
 }

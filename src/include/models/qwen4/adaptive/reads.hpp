@@ -26,6 +26,13 @@ public:
     /// Not a count of completed bytes, useful payload or physical SSD traffic.
     uint64_t submitted_bytes() const { return submitted_; }
 
+    /// For the exclusive retirement owner after the last read() has returned.
+    /// Retry a bounded drain without making a poisoned queue usable again.
+    bool drain_for_teardown() noexcept {
+        locked_ = true;
+        return io_.cancel_and_drain();
+    }
+
     Drain read(size_t shard, std::span<const ReadRange> batch, Condition pressure,
                std::stop_token stop, auto&& consume) {
         if (locked_) throw std::logic_error("Qwen4 reader busy or not drained");

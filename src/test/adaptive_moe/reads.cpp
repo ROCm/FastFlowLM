@@ -114,7 +114,10 @@ void cancellation() {
         TEST_REQUIRE(rc == (stuck ? Drain::Uncertain : Drain::Cancelled));
         TEST_REQUIRE(t.sent == 2 && t.received == 1 && t.aborted == 1);
         if (stuck) {
-            t.outstanding = 0; // A late notification cannot unpoison the owner.
+            TEST_REQUIRE(!q.drain_for_teardown() && t.outstanding == 1);
+            t.stuck = false;
+            TEST_REQUIRE(q.drain_for_teardown() && !t.outstanding && t.aborted == 3);
+            // A late completion permits destruction, never new submissions.
             RequireThrows<std::logic_error>([&] { q.read(0, batch, Condition::Normal, {}, complete); });
         } else {
             TEST_REQUIRE(t.outstanding == 0);

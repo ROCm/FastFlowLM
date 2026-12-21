@@ -7,6 +7,8 @@
 #include "models/qwen4/adaptive/hipep_decoder.hpp"
 #include "models/qwen4/adaptive/reservation.hpp"
 
+#include <atomic>
+
 namespace flm::qwen4::adaptive {
 
 /// A non-owning view of one reservation, not an allocator or an activation
@@ -26,14 +28,44 @@ struct GenerationBinding {
 };
 
 /// Lease owns the module, context, allocations, monitor and reservation.
-/// quarantine() must transfer them together to an independent retirement
-/// owner without allocating; never release the charge on a failed fence.
+/// quiescent() must prove all device users drained. release() must be
+/// restartable and retain outstanding charges until teardown is confirmed.
 template<class Lease, class Package = PackageFiles, class Transport = DirectReads>
 class HipepGeneration {
-    using Owner = std::unique_ptr<Lease>;
     using Files = std::shared_ptr<const Package>;
     using Path = std::filesystem::path;
-    static_assert(noexcept(Lease::quarantine(std::declval<Owner>())));
+    static_assert(noexcept(std::declval<Lease&>().quiescent()) && noexcept(std::declval<Lease&>().release()));
+
+    // The dedicated server admits one generation. Reserve the slot before
+    // acquisition; even a failed open may leave a charge. Keep the ring and
+    // files with the lease, not just the device pointers, through retirement.
+    struct Hold {
+        Files files;
+        std::unique_ptr<Lease> lease;
+        std::optional<ReadQueue<Transport>> reads;
+        bool pending = false;
+
+        bool release() noexcept {
+            reads.reset();
+            return !lease || lease->release();
+        }
+    };
+    inline static std::atomic_flag occupied_;
+    // No static destructor: an unresolved owner must survive until process
+    // exit, not be torn down by a timeout, a late callback or CRT shutdown.
+    inline static std::atomic<Hold*> quarantine_{nullptr};
+    struct Finish {
+        bool operator()(Hold* held) const noexcept {
+            if (held->pending || !held->release()) {
+                quarantine_.store(held);
+                return false;
+            }
+            delete held;
+            occupied_.clear();
+            return true;
+        }
+    };
+    using Owner = std::unique_ptr<Hold, Finish>;
 
     static Assessment sample(Lease& lease, const GenerationBinding& b, Stage stage) {
         if (b.hard_stop.stop_requested()) return kHardStop;
@@ -61,26 +93,34 @@ class HipepGeneration {
         std::stop_token token() const { return source_.get_token(); }
     };
 
-    HipepGeneration(Owner lease, Files files, Path folder, std::stop_token stop)
-        : lease_(std::move(lease)), binding_(lease_->binding), files_(std::move(files)),
-          folder_(std::move(folder)), queue_(files_, binding_.read_ms, binding_.drain_ms),
+    HipepGeneration(Owner owner, Path folder, std::stop_token stop)
+        : owner_(std::move(owner)), binding_(owner_->lease->binding), folder_(std::move(folder)),
           io_(binding_.hip, binding_.device, binding_.staging),
-          decoder_(binding_.plans, binding_.layout, files_->directory(stop), queue_, io_, binding_.fixed,
-                   binding_.bank, binding_.arena, binding_.retained, binding_.output) {}
+          decoder_(binding_.plans, binding_.layout, owner_->files->directory(stop), *owner_->reads, io_,
+                   binding_.fixed, binding_.bank, binding_.arena, binding_.retained, binding_.output) {}
 
     // Set the latch before entering code that could throw after a submission.
     Drain tracked(auto&& operation) {
-        if (pending_) throw std::logic_error("Qwen4 generation not drained");
-        pending_ = true;
+        if (owner_->pending) throw std::logic_error("Qwen4 generation not drained");
+        owner_->pending = true;
         const auto rc = operation();
-        if (rc == Drain::Complete || rc == Drain::Cancelled) pending_ = false;
+        if (rc == Drain::Complete || rc == Drain::Cancelled) owner_->pending = false;
         return rc;
     }
 
 public:
-    static std::unique_ptr<HipepGeneration> open(Owner lease, Files files, Path folder, std::stop_token request) {
-        if (!lease || !files || folder.empty()) throw std::invalid_argument("missing Qwen4 generation");
-        const auto& b = lease->binding;
+    // acquire must return a charged lease, or leave no outstanding work or
+    // allocations on failure. This guard is not a permit to initialize HIP.
+    static std::unique_ptr<HipepGeneration> open(auto&& acquire, Files files, Path folder, std::stop_token request) {
+        if (!files || folder.empty()) throw std::invalid_argument("missing Qwen4 generation");
+        if (request.stop_requested()) throw TextCancelled();
+        auto fresh = std::make_unique<Hold>();
+        if (occupied_.test_and_set()) throw std::logic_error("Qwen4 generation already held");
+        Owner owner(fresh.release());
+        owner->files = std::move(files);
+        owner->lease = acquire();
+        if (!owner->lease) throw std::invalid_argument("missing Qwen4 lease");
+        const auto& b = owner->lease->binding;
         if (!b.hard_stop.stop_possible() || !b.reservation.matches(b))
             throw std::invalid_argument("invalid Qwen4 reservation binding");
         Stops stops(request, b.hard_stop);
@@ -88,14 +128,15 @@ public:
         check_text_stop(request, b.hard_stop.stop_requested());
         // Later mandatory phases must be independently covered before
         // opening the read ring. Recheck each again on the actual turn.
-        FixedReservation::require_all([&](Stage stage) { return sample(*lease, b, stage); });
-        files->check_current(folder);
+        FixedReservation::require_all([&](Stage stage) { return sample(*owner->lease, b, stage); });
+        owner->files->check_current(folder);
         check_text_stop(request, b.hard_stop.stop_requested());
+        owner->reads.emplace(owner->files, b.read_ms, b.drain_ms);
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
         std::unique_ptr<HipepGeneration> result(
-            new HipepGeneration(std::move(lease), std::move(files), std::move(folder), stop));
-        const auto pressure = admit(*result->lease_, result->binding_, Stage::Load);
+            new HipepGeneration(std::move(owner), std::move(folder), stop));
+        const auto pressure = admit(*result->owner_->lease, result->binding_, Stage::Load);
         const auto rc = result->tracked([&] {
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
         });
@@ -107,8 +148,14 @@ public:
         return result;
     }
 
-    ~HipepGeneration() {
-        if (pending_) Lease::quarantine(std::move(lease_));
+    /// One bounded attempt by the teardown owner, never a retry of a turn.
+    /// No release until both readers and device users have independently drained.
+    static bool try_retire() noexcept {
+        auto* held = quarantine_.exchange(nullptr);
+        if (!held) return false;
+        if (held->pending && held->reads->drain_for_teardown() && held->lease->quiescent())
+            held->pending = false;
+        return Finish{}(held);
     }
     HipepGeneration(const HipepGeneration&) = delete;
     HipepGeneration& operator=(const HipepGeneration&) = delete;
@@ -116,14 +163,14 @@ public:
 private:
     template<class, class> friend class TextBackend;
 
-    const Package& package() const { return *files_; }
+    const Package& package() const { return *owner_->files; }
     bool hard_stopped() const { return binding_.hard_stop.stop_requested(); }
     TextPlans plans() const { return binding_.plans; }
-    void check_current() const { files_->check_current(folder_); }
+    void check_current() const { owner_->files->check_current(folder_); }
     Assessment check(Phase phase) const {
-        if (pending_ || (phase != Phase::Prefill && phase != Phase::Decode))
+        if (owner_->pending || (phase != Phase::Prefill && phase != Phase::Decode))
             return {Condition::Critical, Refusal::Identity, {}, 0, 0};
-        return sample(*lease_, binding_, phase == Phase::Prefill ? Stage::Prefill : Stage::Decode);
+        return sample(*owner_->lease, binding_, phase == Phase::Prefill ? Stage::Prefill : Stage::Decode);
     }
     Drain run(const TextStep& step, Condition pressure, std::stop_token request) {
         Stops stops(request, binding_.hard_stop);
@@ -131,14 +178,13 @@ private:
     }
     std::span<const float> logits() const { return decoder_.logits(); }
 
-    Owner lease_;
+    // Destroy last: the decoder and all borrowed views are gone before the
+    // owner can be published to an independent retirement thread.
+    Owner owner_;
     const GenerationBinding binding_;
-    const Files files_;
     const Path folder_;
-    ReadQueue<Transport> queue_;
     HipTransfers io_;
     HipepDecoder<Transport> decoder_;
-    bool pending_ = false;
 };
 
 } // namespace flm::qwen4::adaptive
