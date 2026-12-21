@@ -22,7 +22,7 @@ inline constexpr uint64_t kHostSlotBytes = kBlocks * (98 + 98 + 110);
 inline constexpr int kLateSlots = ((1ULL << 30) - kEarlyBytes) / kHostSlotBytes;
 static_assert(kLateSlots >= 256);
 
-/// Contiguous GGUF data in shard zero. Offsets already include the data base.
+/// Contiguous GGUF data. Offsets include the data base in the source shard.
 /// The directory reader, not this region, is responsible for package identity.
 struct Weight {
     std::string name;

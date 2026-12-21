@@ -10,6 +10,8 @@ function(adaptive_test name source)
 endfunction()
 
 adaptive_test(package package.cpp)
+adaptive_test(directory directory.cpp)
+target_include_directories(test_adaptive_moe_directory PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../pull")
 adaptive_test(assets assets.cpp)
 if(WIN32)
     target_include_directories(test_adaptive_moe_assets PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../pull")

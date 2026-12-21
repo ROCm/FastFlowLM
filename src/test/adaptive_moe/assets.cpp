@@ -128,6 +128,7 @@ void generation() {
     {
         const PackageFiles held(original.path, pins);
         held.check_current(original.path);
+        RequireThrows<std::invalid_argument>([&] { held.directory(); });
         TEST_REQUIRE(held.text("chat_template.jinja") == "{{ messages }}\n");
         TEST_REQUIRE(held.text("tokenizer.json") == "{\"vocab\":[]}");
         RequireThrows<std::invalid_argument>([&] { held.text(kAssetNames[1]); });

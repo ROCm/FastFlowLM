@@ -3,6 +3,7 @@
 #pragma once
 
 #include "AutoModel/local_model_adaptive.hpp"
+#include "models/qwen4/adaptive/directory.hpp"
 #include "models/qwen4/adaptive/manifest.hpp"
 #include "picosha2.h"
 #include "utils/file_access.hpp"
@@ -147,6 +148,13 @@ public:
             if (current.identity != files_[i].identity)
                 throw std::runtime_error(std::string("Qwen4 package file changed: ") + name(i));
         }
+    }
+
+    GgufDirectory directory(std::stop_token stop = {}) const {
+        return GgufDirectory({files_[0].identity.bytes, files_[1].identity.bytes},
+            [&](size_t i, uint64_t offset, std::span<unsigned char> out) {
+                files_[i].read(offset, out.data(), static_cast<DWORD>(out.size()));
+            }, stop);
     }
 
     std::string text(std::string_view filename) const {
