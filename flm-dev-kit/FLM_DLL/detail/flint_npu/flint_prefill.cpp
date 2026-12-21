@@ -19,7 +19,7 @@ const bool mm_forced_host = std::getenv("FLINT_MM_HOST") != nullptr;
 // through the overlay's mm_x / mm_y. FLINT_DIRECT_BIND is a per-side mask, one bit
 // each for the kvq run's y and x and the o projection's y and x, so a side can be put
 // back on the staging path on its own; 0 is the old behaviour throughout.
-enum { BIND_KVQ_Y = 1, BIND_KVQ_X = 2, BIND_O_Y = 4, BIND_O_X = 8, BIND_ALL = 15 };
+enum { BIND_KVQ_Y = 1, BIND_KVQ_X = 2, BIND_O_Y = 4, BIND_O_X = 8, BIND_ATTN_O = 16, BIND_ALL = 31 };
 const int direct_bind = std::getenv("FLINT_DIRECT_BIND") ? std::atoi(std::getenv("FLINT_DIRECT_BIND")) : BIND_ALL;
 // FLINT_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("FLINT_MM_CHECK") ? std::atoi(std::getenv("FLINT_MM_CHECK")) : 0;
@@ -187,7 +187,9 @@ void flint_prefill_context::_reserve(int L) {
         const size_t rows = (size_t)flint_prefill_overlay::dq_rows(L);
         xn_b = &overlay->batch_buffer(ACT_XN, rows * D);
         kvq_b = &overlay->batch_buffer(ACT_KVQ, rows * kvq_stride(desc));
-        attn_b = &overlay->batch_buffer(ACT_ATTN, rows * desc.DQ);
+        // the attention run writes this one too, and rounds L to its own multiple
+        const size_t attn_rows = std::max(rows, (size_t)flint_prefill_overlay::attn_rows(L));
+        attn_b = &overlay->batch_buffer(ACT_ATTN, attn_rows * desc.DQ);
         proj_b = &overlay->batch_buffer(ACT_PROJ, rows * D);
         return;
     }
@@ -304,7 +306,7 @@ flint_prefill_overlay::dq_weight flint_prefill_context::_w(const q4k_matrix& w, 
 }
 
 void flint_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf,
-                               buffer<bf16>* ybo, buffer<bf16>* xbo, int ybit, int xbit) {
+                               buffer<bf16>* ybo, buffer<bf16>* xbo, int ybit, int xbit, bool x_on_device) {
     if (!mm_on_npu || !flint_prefill_overlay::fits(w.K, w.N)) {
         dequant_mm(y, w, x, L);
         if (ybo) ybo->sync_range_to_device_exact(0, (size_t)L * w.N * sizeof(bf16));
@@ -312,7 +314,7 @@ void flint_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int
     }
     buffer<bf16>* yb = (direct_bind & ybit) ? ybo : nullptr;
     buffer<bf16>* xb = (direct_bind & xbit) ? xbo : nullptr;
-    overlay->dequant_mm(y, x, L, *buf.proj, _w(w, buf), w.K, w.N, 0, yb, xb);
+    overlay->dequant_mm(y, x, L, *buf.proj, _w(w, buf), w.K, w.N, 0, yb, xb, x_on_device && xb);
     // A staged copy out just wrote y on the host. A later run binds it and the device
     // DMAs over it, so those lines have to be recorded now or their writeback lands on
     // top of the device's result (hrx_cpp.hpp gates the h2d flush on host_dirty).
@@ -402,15 +404,20 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     const int stride = kvq_stride(desc);
     const bf16* q = kvq_p() + desc.DK + desc.DV;
     const bool sliding = desc.is_sliding(layer);
+    // Bound, the attention output is the o projection's input where it lies: both ends
+    // of that hop are device runs, so the rows have no reason to visit the host.
+    // (only when the o projection binds it as well, since nothing invalidates it)
+    const bool attn_direct = attn_on_npu && attn_b && (direct_bind & BIND_ATTN_O) && (direct_bind & BIND_O_X);
     if (attn_on_npu) {
-        overlay->attention(attn_p(), q, stride, *buf.kv_cache, layer, buf.sinks->data(), sliding);
+        overlay->attention(attn_p(), q, stride, *buf.kv_cache, layer, buf.sinks->data(), sliding,
+                           attn_direct ? attn_b : nullptr);
     } else {
         attention(attn_p(), q, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads, buf.sinks->data(),
                   sliding ? (int)desc.sliding_window : 0);
     }
     lap(S_ATTN, t);
 
-    _mm(proj_p(), o(layer, *buf.proj), attn_p(), L, buf, proj_b, attn_b, BIND_O_Y, BIND_O_X);
+    _mm(proj_p(), o(layer, *buf.proj), attn_p(), L, buf, proj_b, attn_b, BIND_O_Y, BIND_O_X, attn_direct);
     lap(S_MM_ATTN, t);
     add_rows(x, proj_p(), (size_t)L * D);
     lap(S_GLU_ADD, t);

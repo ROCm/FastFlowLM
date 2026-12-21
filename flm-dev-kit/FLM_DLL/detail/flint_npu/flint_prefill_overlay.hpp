@@ -69,8 +69,14 @@ public:
     /// \param layer    the layer: each has its own run (its sinks are in the run's RTP writes)
     /// \param sinks    the layer's num_heads sinks (logit units)
     /// \param sliding  a sliding-window layer (flint_desc::sliding_window), else full causal
+    /// \param obo      the device buffer `out` points into, when the caller has one:
+    ///                 the run writes it directly, so there is no copy out and the
+    ///                 rows stay device-resident. It must span attn_rows(L) rows.
     void attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache, int layer, const float* sinks,
-                   bool sliding);
+                   bool sliding, buffer<bf16>* obo = nullptr);
+
+    /// \brief rows an attention run of `rows` rows writes (and its out must span)
+    static int attn_rows(int rows);
 
     /// \brief where a Q4_K matrix's 64-row chunks are in the weight buffer (every
     ///        block in the overlay's relaid order); flint_cpu::q4k_matrix has the layouts
@@ -98,8 +104,12 @@ public:
     /// \param ybo, xbo the device buffer y / x point into, when the caller has one:
     ///        the run binds it directly and that side's staging copy does not happen.
     ///        It must span dq_rows(L) rows; rows L .. dq_rows(L) of x are zeroed here.
+    /// \param x_on_device xbo's rows are already the device's (a previous run wrote
+    ///        them and nothing read them back): neither the padding fill nor the h2d
+    ///        flush is needed, so the rows never make the trip through the host.
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, const dq_weight& w, int Din, int Dout,
-                    int glu_piece = 0, buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr);
+                    int glu_piece = 0, buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr,
+                    bool x_on_device = false);
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix w. The run computes dq_rows(rows)

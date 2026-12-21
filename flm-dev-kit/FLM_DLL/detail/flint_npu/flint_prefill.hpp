@@ -102,7 +102,8 @@ private:
     /// \param ybo, xbo the device buffers y and x point into, when they are the
     ///        overlay's own: the run then binds them and no staging copy happens
     void _mm(bf16* y, const flint_cpu::q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf,
-             buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr, int ybit = 0, int xbit = 0);
+             buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr, int ybit = 0, int xbit = 0,
+             bool x_on_device = false);
     /// \brief hid[L][w.N / 2] = silu(gate) * up of x W^T, W [up | gate] in pieces of
     ///        `piece` rows: fused into the overlay run, or _mm + silu_glu
     void _mm_glu(bf16* hid, const flint_cpu::q4k_matrix& w, const bf16* x, int L, int piece, flint_layer_buffers& buf);

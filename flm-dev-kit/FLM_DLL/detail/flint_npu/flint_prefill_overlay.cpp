@@ -606,9 +606,13 @@ void flint_prefill_overlay::prepare_attention(int L, int pos0, uint32_t MAX_L) {
     std::fill(q_buf.data() + (size_t)L * desc.DQ, q_buf.data() + (size_t)attn_L_pad * desc.DQ, (bf16)0.0f);
 }
 
+int flint_prefill_overlay::attn_rows(int rows) { return round_up(rows, ATTN_ROWS_PER_ROUND); }
+
 void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache, int layer,
-                                      const float* sinks, bool sliding) {
+                                      const float* sinks, bool sliding, buffer<bf16>* obo) {
     const size_t DQ = desc.DQ;
+    buffer<bf16>& O = obo ? *obo : o_buf;
+    assert(O.size() >= (size_t)attn_L_pad * DQ);
     stopwatch sw;
     flint_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
@@ -640,13 +644,16 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
             a.chunk = attn_chunk;
             a.from = configured;
         }
-        return a.app.run_for_state(o_buf, q_buf, kv_cache);
+        return a.app.run_for_state(O, q_buf, kv_cache);
     };
     sw.reset();
     run_again_on_failure("attention", run(), configured, run);
     configured = after(OP_ATTN);
     sw.lap(attn_us, "submit", "attention run");
 
+    // Bound directly, the rows are the next run's input as they stand: no invalidate,
+    // no copy, and no h2d flush on the way back in -- they never reach the host.
+    if (obo) return;
     o_buf.sync_range_from_device_exact(0, (size_t)attn_L_pad * DQ * sizeof(bf16));
     sw.lap(sync_us, "submit", "sync attn out");
     flint_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
@@ -662,7 +669,7 @@ void flint_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_elems) {
 
 void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights,
                                         const dq_weight& w, int Din, int Dout, int glu_piece,
-                                        buffer<bf16>* ybo, buffer<bf16>* xbo) {
+                                        buffer<bf16>* ybo, buffer<bf16>* xbo, bool x_on_device) {
     if (L <= 0) return;
     if (!fits(Din, Dout)) {
         throw std::runtime_error("flint_prefill_overlay: dequant_mm " + std::to_string(Din) + " -> "
@@ -678,14 +685,16 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
 
     // the padding rows only have to be finite; their output rows are dropped
     stopwatch sw;
-    if (!xbo) flint_cpu::copy_rows(X.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
-    std::fill(X.data() + (size_t)L * Din, X.data() + (size_t)L_pad * Din, (bf16)0.0f);
-    sw.lap(copy_us);
-    // really not the whole allocation: it is sized for the largest call, and the
-    // routed experts are the smallest. sync_to_device(elems) widens to the whole
-    // buffer (buffer.hpp), so the exact form is what the comment always meant.
-    X.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
-    sw.lap(sync_us);
+    if (!x_on_device) {
+        if (!xbo) flint_cpu::copy_rows(X.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
+        std::fill(X.data() + (size_t)L * Din, X.data() + (size_t)L_pad * Din, (bf16)0.0f);
+        sw.lap(copy_us);
+        // really not the whole allocation: it is sized for the largest call, and the
+        // routed experts are the smallest. sync_to_device(elems) widens to the whole
+        // buffer (buffer.hpp), so the exact form is what the comment always meant.
+        X.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
+        sw.lap(sync_us);
+    }
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
     auto run = [&]() {
