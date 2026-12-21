@@ -26,12 +26,19 @@ adaptive_test(sequence sequence.cpp)
 adaptive_test(state state.cpp)
 adaptive_test(ir routed_ir.cpp)
 adaptive_test(readout readout.cpp)
-target_sources(test_adaptive_moe_readout PRIVATE ../../common/modules/sampler.cpp)
+adaptive_test(backend backend.cpp)
 # As in test/sampler, only the runtime header is stubbed; use the real sampler.
-target_include_directories(test_adaptive_moe_readout BEFORE PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../model_frontend/stubs")
+add_library(adaptive_sampler STATIC ../../common/modules/sampler.cpp)
+target_compile_features(adaptive_sampler PUBLIC cxx_std_20)
+target_include_directories(adaptive_sampler PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/../model_frontend/stubs" "${CMAKE_CURRENT_LIST_DIR}/../../include")
 if(WIN32)
-    target_compile_definitions(test_adaptive_moe_readout PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_definitions(adaptive_sampler PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
+foreach(target IN ITEMS test_adaptive_moe_readout test_adaptive_moe_backend)
+    target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../model_frontend/stubs")
+    target_link_libraries(${target} PRIVATE adaptive_sampler)
+endforeach()
 
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
