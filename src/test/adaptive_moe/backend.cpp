@@ -60,6 +60,7 @@ void contract() {
     TEST_REQUIRE(!traits.needs_npu_device && !traits.needs_npu_xclbin && !traits.supports_preemption);
     TEST_REQUIRE(traits.max_context_length == 2048 && !traits.features.bits);
     TEST_REQUIRE(f.backend.id() == "adaptive-moe" && f.backend.supports_state());
+    TEST_REQUIRE(f.backend.max_decode_length() == traits.max_context_length);
     TEST_REQUIRE(!f.engine.supports_speculation() && !f.backend.supports_preemption());
     TEST_REQUIRE(!f.backend.forwards_past_eos() && !f.backend.keeps_state_on_restore());
     TEST_REQUIRE(!f.backend.matches_token_prefixes() && !f.backend.reused_tokens());

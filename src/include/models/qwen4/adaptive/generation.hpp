@@ -118,8 +118,9 @@ public:
     HipepGeneration& operator=(const HipepGeneration&) = delete;
 
 private:
-    friend class TextBackend<HipepGeneration>;
+    template<class, class> friend class TextBackend;
 
+    const Package& package() const { return *files_; }
     TextPlans plans() const { return binding_.plans; }
     void check_current() const { files_->check_current(folder_); }
     Assessment check(Phase phase) const {

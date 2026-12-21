@@ -13,6 +13,11 @@
 
 namespace flm::qwen4::adaptive {
 
+inline constexpr const char* kBackendId = "adaptive-moe";
+inline constexpr const char* kProviderId = "flm-adaptive-hip";
+
+template<class Generation> class TextFrontend;
+
 struct TextCancelled : std::runtime_error {
     TextCancelled() : std::runtime_error("Qwen4 text request cancelled") {}
 };
@@ -25,20 +30,21 @@ struct TextRefused : std::runtime_error {
 /// Generation owns the prepared decoder, leases and drain policy. Its check()
 /// must revalidate identity and headroom, and its run() must observe the
 /// request stop and any independent hard stop through completion. Single owner.
-template<class Generation>
+template<class Generation, class Assets = std::nullptr_t>
 class TextBackend final : public backend::ModelBackend, private causal_lm {
     enum class Turn { Idle, Prompt, Output };
 
 public:
-    explicit TextBackend(std::unique_ptr<Generation> generation)
+    explicit TextBackend(std::unique_ptr<Generation> generation, Assets assets = {})
         : owner_(std::move(generation)), plans_(owner_ ? owner_->plans() : TextPlans{}),
-          sequence_(plans_), row_(kTextRows) {}
+          sequence_(plans_), row_(kTextRows), assets_(std::move(assets)) {}
 
     static constexpr backend::BackendTraits traits() {
         return {false, false, attention_capacity, false, {}};
     }
     causal_lm& engine() override { return *this; }
-    std::string id() const override { return "adaptive-moe"; }
+    std::string id() const override { return kBackendId; }
+    uint32_t max_decode_length() const override { return attention_capacity; }
     bool supports_preemption() const override { return false; }
     bool forwards_past_eos() const override { return false; }
     bool keeps_state_on_restore() const override { return false; }
@@ -96,6 +102,12 @@ public:
     }
 
 private:
+    friend class TextFrontend<Generation>;
+
+    // The registry passes only ModelBackend to AutoModel. Carry the validated
+    // text owners with this generation until the paired frontend takes them.
+    const auto& package() const { return owner_->package(); }
+
     void end() {
         turn_ = Turn::Idle;
         stop_ = {};
@@ -201,6 +213,7 @@ private:
     const TextPlans plans_;
     TextSequence sequence_;
     buffer<bf16> row_;
+    Assets assets_;
     std::array<int, attention_capacity> expected_{};
     size_t count_ = 0;
     int remaining_ = 0;

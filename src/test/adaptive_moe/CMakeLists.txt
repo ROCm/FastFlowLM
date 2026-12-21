@@ -40,6 +40,45 @@ foreach(target IN ITEMS test_adaptive_moe_readout test_adaptive_moe_backend)
     target_link_libraries(${target} PRIVATE adaptive_sampler)
 endforeach()
 
+# Separate Windows fixture. The driver checks the executable's imports before
+# running it with two temporary one-byte shards and pinned text. Never use a
+# model directory or unconditionally add this executable to CTest.
+if(WIN32 AND FLM_ADAPTIVE_TEXT_BUILD)
+    set(src "${CMAKE_CURRENT_LIST_DIR}/../..")
+    set(tok "${FLM_ADAPTIVE_TEXT_BUILD}/tokenizers-cpp")
+    add_library(flm_xgrammar STATIC IMPORTED)
+    set_target_properties(flm_xgrammar PROPERTIES
+        IMPORTED_LOCATION "${FLM_ADAPTIVE_TEXT_BUILD}/flm_xgrammar.lib")
+    include("${src}/common/chat/chat_sources.cmake")
+    add_executable(test_adaptive_moe_frontend EXCLUDE_FROM_ALL
+        frontend.cpp
+        "${src}/common/AutoModel/automodel.cpp"
+        "${src}/common/AutoModel/model_backend.cpp"
+        "${src}/common/AutoModel/model_frontend.cpp"
+        "${src}/common/AutoModel/model_extension_backend.cpp"
+        "${src}/common/AutoModel/model_extension_frontend.cpp"
+        "${src}/common/AutoEmbeddingModel/model_extension_embedding.cpp"
+        "${src}/common/tokenizer/tokenizer.cpp"
+        "${src}/common/prefix_slot_cache.cpp"
+        "${src}/common/utils.cpp"
+        ${FLM_CHAT_SOURCES})
+    target_include_directories(test_adaptive_moe_frontend BEFORE PRIVATE
+        "${src}/test/model_frontend/stubs" "${src}/include" "${src}/pull" "${src}/server"
+        "${src}/../third_party/tokenizers-cpp/include"
+        "${src}/../third_party/xgrammar/include"
+        "${src}/../third_party/xgrammar/3rdparty/picojson"
+        "${src}/../third_party/xgrammar/3rdparty/dlpack/include")
+    target_compile_definitions(test_adaptive_moe_frontend PRIVATE
+        FLM_CORELIB_TESTING XGRAMMAR_ENABLE_CPPTRACE=0
+        CMAKE_INSTALL_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets"
+        CMAKE_XCLBIN_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets")
+    target_compile_options(test_adaptive_moe_frontend PRIVATE /utf-8 /bigobj)
+    target_link_libraries(test_adaptive_moe_frontend PRIVATE adaptive_sampler flm_xgrammar
+        "${tok}/tokenizers_cpp.lib" "${tok}/tokenizers_c.lib"
+        "${tok}/sentencepiece/src/sentencepiece.lib"
+        ntdll wsock32 ws2_32 bcrypt iphlpapi userenv psapi synchronization advapi32 ole32 shell32)
+endif()
+
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
     if(FLM_HIP_INCLUDE_DIR)

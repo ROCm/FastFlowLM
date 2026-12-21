@@ -39,13 +39,7 @@ struct TextPrompt {
     std::vector<int> ids;
     int output_tokens; // Includes the first sample taken at the end of prefill.
 
-    /// Use only with the authenticated text assets. The server supplies its
-    /// resolved optional output_budget, not the generic generation default.
-    static TextPrompt prepare(const nlohmann::ordered_json& messages, std::optional<int> cap,
-                              auto&& encode_off) {
-        constexpr int context = 2048;
-        if (cap && (*cap < 1 || *cap >= context))
-            throw std::invalid_argument("invalid Qwen4 output budget");
+    static void check_messages(const nlohmann::ordered_json& messages) {
         if (!messages.is_array() || messages.empty())
             throw std::invalid_argument("expected Qwen4 text messages");
         for (const auto& m : messages) {
@@ -61,7 +55,16 @@ struct TextPrompt {
                     !part.contains("text") || !part["text"].is_string())
                     throw std::invalid_argument("expected Qwen4 text part");
         }
+    }
 
+    /// Use only with the authenticated text assets. The server supplies its
+    /// resolved optional output_budget, not the generic generation default.
+    static TextPrompt prepare(const nlohmann::ordered_json& messages, std::optional<int> cap,
+                              auto&& encode_off) {
+        constexpr int context = 2048;
+        if (cap && (*cap < 1 || *cap >= context))
+            throw std::invalid_argument("invalid Qwen4 output budget");
+        check_messages(messages);
         auto ids = encode_off(messages);
         if (ids.size() >= context || cap.value_or(1) > context - static_cast<int>(ids.size()))
             throw std::invalid_argument("Qwen4 prompt and output exceed 2048 tokens");

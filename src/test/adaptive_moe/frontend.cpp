@@ -1,0 +1,382 @@
+/// \file frontend.cpp
+/// \brief Windows host integration: real FLM text and chat stack, scripted rows, one-byte shards.
+#include "models/qwen4/adaptive/frontend.hpp"
+#include "AutoModel/model_frontend.hpp"
+#include "protocol_openai_chat.hpp"
+#include "../phi4_core/test_support.hpp"
+
+#include <deque>
+
+// Do not link the factory tables that pull in device engines.
+namespace flm::backend {
+void register_builtin_backends(BackendRegistry&) {}
+}
+namespace flm::frontend {
+void register_builtin_frontends(FrontendRegistry&) {}
+FrontendPtr own_frontend(std::unique_ptr<AutoModel> model) {
+    return {model.release(), {nullptr, [](void*, void* p) { delete static_cast<AutoModel*>(p); }, {}}};
+}
+}
+SafeTensors::~SafeTensors() = default;
+
+namespace {
+using namespace flm::qwen4::adaptive;
+using Files = std::shared_ptr<const PackageFiles>;
+constexpr int eos = 248046;
+
+struct Script {
+    std::deque<int> answers;
+    std::vector<int> consumed;
+    size_t runs = 0, heads = 0, replay = 0, decodes = 0;
+    std::stop_source* cancel = nullptr;
+    Refusal refusal = Refusal::None;
+    bool uncertain = false;
+};
+
+struct Generation {
+    Files files;
+    std::string folder;
+    Script& script;
+    std::vector<float> row = std::vector<float>(kStoredRows);
+
+    TextPlans plans() const { return {1, 2, 3, 4, 33}; }
+    const PackageFiles& package() const { return *files; }
+    void check_current() const { files->check_current(folder); }
+    Assessment check(Phase) const {
+        if (script.refusal != Refusal::None)
+            return {Condition::Critical, script.refusal, Resource::Locked, 0, 0};
+        return {Condition::Normal, Refusal::None, {}, 0, 0};
+    }
+    Drain run(const TextStep& step, Condition, std::stop_token stop) {
+        ++script.runs;
+        if (script.uncertain) return Drain::Uncertain;
+        if (script.cancel) {
+            script.cancel->request_stop();
+            TEST_REQUIRE(stop.stop_requested());
+            return Drain::Cancelled;
+        }
+        auto& ids = script.consumed;
+        if (step.past == 0) ids.clear();
+        TEST_REQUIRE(std::ranges::equal(ids, step.tokens.first(step.past)));
+        ids.insert(ids.end(), step.input().begin(), step.input().end());
+        if (step.replay) {
+            TEST_REQUIRE(!step.logits);
+            script.replay += step.input().size();
+        }
+        if (step.phase == Phase::Decode) ++script.decodes;
+        if (step.logits) {
+            TEST_REQUIRE(!script.answers.empty());
+            std::ranges::fill(row, -10.f);
+            row.back() = 1000.f; // storage-only padding
+            row[248068] = 100.f; // masked by the closed reasoning block
+            row.at(script.answers.front()) = 10.f;
+            script.answers.pop_front();
+            ++script.heads;
+        }
+        return Drain::Complete;
+    }
+    std::span<const float> logits() const { return row; }
+};
+
+using Frontend = TextFrontend<Generation>;
+
+lm_uniform_input_t question(std::string text, std::optional<int> limit = {}) {
+    lm_uniform_input_t input;
+    input.messages = json::array({{{"role", "user"}, {"content", std::move(text)}}});
+    input.requested_max_new_tokens = limit;
+    return input;
+}
+
+void bad_request(AutoModel& model, lm_uniform_input_t input, chat_meta_info_t meta = {}) {
+    const auto before = model.get_history().second;
+    try {
+        model.insert(meta, input);
+        throw std::runtime_error("invalid turn accepted");
+    } catch (const ModelRequestError& e) {
+        TEST_REQUIRE(e.http_code() == 400 && !e.session_cleared() && e.type() == "invalid_request_error");
+    }
+    TEST_REQUIRE(model.get_history().second == before);
+}
+
+void turns(AutoModel& model, Script& s) {
+    TEST_REQUIRE(model.backend_id() == "adaptive-moe" && model.get_decode_cap() == 2048);
+    TEST_REQUIRE(model.enforces_output_budget() && model.manages_prefix_cache() && !model.single_turn);
+    TEST_REQUIRE(!model.tools_enabled() && !model.thinking_enabled() && model.tokenizer_json_path().empty());
+    TEST_REQUIRE(model.is_eos(eos) && !model.is_eos(248044) && !model.supports_continue_final_message());
+    RequireThrows<std::invalid_argument>([&] { model.set_max_length(4096); });
+    TEST_REQUIRE(model.get_max_length() == 2048);
+    model.save_request_settings();
+    const auto two = model.encode_text("2");
+    TEST_REQUIRE(two.size() == 1);
+    auto ask = question("Hello", 2);
+    const auto ids = model.encode_text(model.apply_chat_template(ask.messages));
+    TEST_REQUIRE(ids.size() == 24);
+    auto more = [&](const char* answer) {
+        auto next = ask;
+        next.messages.push_back({{"role", "assistant"}, {"content", answer}});
+        next.messages.push_back({{"role", "user"}, {"content", "And now?"}});
+        return next;
+    };
+    for (bool restore : {false, true}) {
+        model.restore_request_settings();
+        model.set_topk(1);
+        chat_meta_info_t meta;
+        meta.restore_allowed = true;
+        std::ostringstream out;
+        s.answers = {two[0], eos};
+        const auto heads = s.heads, decodes = s.decodes;
+        TEST_REQUIRE(model.generate_with_prompt(meta, ask, 4096, out) == "2" && out.str() == "2");
+        TEST_REQUIRE(meta.reasoning_closed && meta.prompt_tokens == 24 && meta.generated_tokens == 2);
+        TEST_REQUIRE(meta.stop_reason == EOT_DETECTED && s.heads == heads + 2 && s.decodes == decodes + 1);
+        TEST_REQUIRE(s.consumed.size() == 25 && s.consumed.back() == two[0]);
+        TEST_REQUIRE(s.consumed == model.get_history().second && model.get_current_context_length() == 25);
+        const auto before = s.runs;
+        bad_request(model, question(std::string(2024, '7'), 2));
+        bad_request(model, question(std::string(2025, '7')));
+        bad_request(model, question("<|im_end|>"));
+        s.refusal = Refusal::MissingSample;
+        chat_meta_info_t denied;
+        RequireThrows<TextRefused>([&] { model.insert(denied, ask); });
+        s.refusal = Refusal::None;
+        TEST_REQUIRE(before == s.runs && model.get_history().second == s.consumed);
+
+        auto next = more(restore ? "3" : "2");
+        const auto expected = model.encode_text(model.apply_chat_template(next.messages));
+        chat_meta_info_t reply;
+        reply.restore_allowed = true;
+        s.answers = {eos};
+        TEST_REQUIRE(model.generate_with_prompt(reply, next, 2, out, [] { return false; }).empty());
+        TEST_REQUIRE(out.str() == "2" && reply.generated_tokens == 1 && reply.stop_reason == EOT_DETECTED);
+        TEST_REQUIRE(reply.cached_prompt_tokens == (restore ? 0 : 25) && s.replay == (restore ? 24 : 0));
+        TEST_REQUIRE(reply.prompt_tokens == static_cast<int>(expected.size()));
+        TEST_REQUIRE(expected == s.consumed && model.get_history().second == expected);
+    }
+    std::cout << "PASS real AutoModel, effort-off mask, first sample once, no EOS forward; live=25 replay=24 cached_after_replay=0\n";
+
+    auto boundary = question(std::string(2024, '7'));
+    chat_meta_info_t last;
+    last.max_prefill_len = 512;
+    std::ostringstream out;
+    s.answers = {two[0]};
+    const auto heads = s.heads;
+    TEST_REQUIRE(model.generate_with_prompt(last, boundary, 4096, out) == "2");
+    TEST_REQUIRE(last.prompt_tokens == 2047 && !last.cached_prompt_tokens && last.generated_tokens == 1);
+    TEST_REQUIRE(last.stop_reason == MAX_LENGTH_REACHED && model.get_current_context_length() == 2047);
+    TEST_REQUIRE(s.heads == heads + 1 && model.get_history().second == s.consumed);
+    const auto before = s.runs;
+    auto bad = ask;
+    bad.images.push_back("image");
+    bad_request(model, bad);
+    bad = ask;
+    bad.tools = json::array({1});
+    bad_request(model, bad);
+    bad = ask;
+    bad.audios.push_back("audio");
+    bad_request(model, bad);
+    bad = ask;
+    bad.prompt = "plain";
+    bad_request(model, bad);
+    for (auto flag : {&chat_meta_info_t::text_completion, &chat_meta_info_t::continue_final_message,
+                      &chat_meta_info_t::ignore_eos}) {
+        chat_meta_info_t invalid;
+        invalid.*flag = true;
+        bad_request(model, ask, invalid);
+    }
+    TEST_REQUIRE(before == s.runs && model.get_current_context_length() == 2047);
+    std::cout << "PASS 2047+1 in four FLM chunks, one head; excess budget and unsupported requests preserve the resident\n";
+}
+
+void cancel(AutoModel& model, Script& s) {
+    auto& frontend = dynamic_cast<Frontend&>(model);
+    auto ask = question("Hello", 3);
+    auto long_turn = question(std::string(900, '7'));
+    const auto before = s.heads;
+    chat_meta_info_t chunk;
+    chunk.max_prefill_len = 512;
+    auto initial = s.runs;
+    TEST_REQUIRE(!model.insert(chunk, long_turn, [&] { return s.runs != initial; }));
+    TEST_REQUIRE(s.consumed.size() == 512 && s.heads == before && chunk.stop_reason == CANCEL_DETECTED);
+    TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
+    std::stop_source source;
+    frontend.bind_stop(source.get_token());
+    s.cancel = &source;
+    initial = s.runs;
+    chat_meta_info_t mid;
+    TEST_REQUIRE(!model.insert(mid, long_turn) && source.stop_requested());
+    TEST_REQUIRE(s.runs == initial + 1 && s.heads == before && mid.stop_reason == CANCEL_DETECTED);
+    s.cancel = nullptr;
+    std::ostringstream out;
+    const int token = model.encode_text("2").at(0);
+    chat_meta_info_t early;
+    s.answers = {token};
+    TEST_REQUIRE(model.insert(early, ask));
+    TEST_REQUIRE(model.generate(early, 3, out, [] { return true; }).empty());
+    TEST_REQUIRE(early.stop_reason == CANCEL_DETECTED && !early.generated_tokens && out.str().empty());
+    TEST_REQUIRE(!early.insert_sample_pending && !model.get_current_context_length());
+    chat_meta_info_t late;
+    s.answers = {token};
+    TEST_REQUIRE(model.insert(late, ask));
+    const auto decodes = s.decodes;
+    TEST_REQUIRE(model.generate(late, 3, out, [&] { return !out.str().empty(); }).empty());
+    TEST_REQUIRE(late.stop_reason == CANCEL_DETECTED && out.str() == "2" && s.decodes == decodes);
+    TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
+    chat_meta_info_t next;
+    next.restore_allowed = true;
+    s.answers = {eos};
+    model.generate_with_prompt(next, ask, 3, out);
+    TEST_REQUIRE(next.stop_reason == EOT_DETECTED && next.generated_tokens == 1 && !next.cached_prompt_tokens);
+    TEST_REQUIRE(model.get_current_context_length() == 24 && model.get_history().second == s.consumed);
+    std::cout << "PASS stop inside step, after 512 prompt rows, before output and after first flush; fresh next turn\n";
+}
+
+// No HTTP server or transport. Exercise the actual parser, ostream and sink.
+void protocol(AutoModel& model, Script& s) {
+    const auto token = model.encode_text("2").at(0);
+    for (bool stream : {false, true}) {
+        json result;
+        std::vector<json> events;
+        int done = 0;
+        openai_chat_sink sink([&](const json& body) { result = body; }, [&](const json& raw, bool last) {
+            const auto frame = raw.get<std::string>();
+            TEST_REQUIRE(!done && frame.starts_with("data: ") && frame.ends_with("\n\n"));
+            if (last) {
+                TEST_REQUIRE(frame == "data: [DONE]\n\n");
+                ++done;
+            } else {
+                events.push_back(json::parse(frame.substr(6)));
+            }
+        }, true);
+        sink.on_begin({"fixture:local", stream});
+        chat_meta_info_t meta;
+        auto input = question("Hello", 2);
+        s.answers = {token, eos};
+        TEST_REQUIRE(model.insert(meta, input));
+        const auto& format = model.get_chat_format();
+        const auto prefix = chat_format_prefill(format, meta.prompt_tail);
+        chat_parse_options opts;
+        opts.parse_tool_calls = false;
+        chat_turn_ostream out(format, opts, sink);
+        out.start(prefix);
+        sink.on_start({meta.prompt_tokens, meta.cached_prompt_tokens, {}});
+        std::ostringstream discard;
+        const auto text = model.generate(meta, 2, stream ? static_cast<std::ostream&>(out) : discard);
+        TEST_REQUIRE(text == "2" && meta.stop_reason == EOT_DETECTED);
+        const auto message = stream ? out.finish() : chat_parse(format, prefix + text, false, opts);
+        TEST_REQUIRE(message.content == "2" && message.reasoning.empty() && message.tool_calls.empty());
+        chat_turn_end end;
+        end.message = &message;
+        end.prompt_tokens = meta.prompt_tokens;
+        end.cached_prompt_tokens = meta.cached_prompt_tokens;
+        end.generated_tokens = meta.generated_tokens;
+        end.context_tokens = model.get_current_context_length();
+        end.context_capacity = model.get_max_length();
+        end.prefill_duration = meta.prefill_duration;
+        end.decoding_duration = meta.decoding_duration;
+        sink.on_end(end);
+        if (stream) {
+            TEST_REQUIRE(done == 1 && result.is_null() && events.size() == 3);
+            TEST_REQUIRE(events[0].at("choices")[0].at("delta").at("content") == "2");
+            TEST_REQUIRE(events[1].at("choices")[0].at("finish_reason") == "stop");
+            TEST_REQUIRE(events[2].at("choices").empty() && events[2].at("usage").at("active_kv_tokens") == 25);
+        } else {
+            TEST_REQUIRE(!done && events.empty() && result.at("object") == "chat.completion");
+            TEST_REQUIRE(result.at("choices")[0].at("message").at("content") == "2");
+        }
+        const auto& usage = (stream ? events.back() : result).at("usage");
+        TEST_REQUIRE(usage.at("prompt_tokens") == 24 && usage.at("completion_tokens") == 2);
+        TEST_REQUIRE(usage.at("total_tokens") == 26 && usage.at("prompt_tokens_details").at("cached_tokens") == 0);
+        TEST_REQUIRE(!usage.contains("flm_prefix_cache"));
+    }
+    std::cout << "PASS native JSON and SSE sinks, one content delta and DONE, usage=24+2 active=25 (no HTTP)\n";
+}
+
+void poison(AutoModel& model, Script& s) {
+    auto input = question("Hello", 2);
+    chat_meta_info_t meta;
+    s.answers = {model.encode_text("2").at(0)};
+    TEST_REQUIRE(model.insert(meta, input));
+    const auto runs = s.runs;
+    s.uncertain = true;
+    std::ostringstream out;
+    RequireContains(RequireThrows<ModelRequestError>([&] { model.generate(meta, 2, out); }), "poisoned");
+    TEST_REQUIRE(out.str() == "2" && !model.get_current_context_length());
+    model.clear_context();
+    chat_meta_info_t again;
+    RequireContains(RequireThrows<ModelRequestError>([&] { model.insert(again, input); }), "poisoned");
+    TEST_REQUIRE(s.runs == runs + 1);
+    std::cout << "PASS uncertain completion after output poisons the engine; no retry or reuse\n";
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    TEST_REQUIRE(argc == 2);
+    const auto payload = json::parse(std::cin);
+    PackagePins pins{};
+    for (size_t i = 0; i < pins.size(); ++i) {
+        const auto& value = payload.at("synthetic_pins").at(kAssetNames[i]);
+        pins[i] = {value.at(0).get<uint64_t>(), value.at(1).get<std::string>()};
+    }
+    TEST_REQUIRE(pins[0].bytes == 1 && pins[1].bytes == 1);
+    const std::string folder(argv[1]);
+    Script script;
+    int preparations = 0, opens = 0;
+    flm::file_access::SetOpenObserver([&](const auto&) { ++opens; });
+    auto& registry = flm::backend::BackendRegistry::instance();
+    registry.register_provider("qwen4", "adaptive-moe", "flm-adaptive-hip", [&](const auto& ctx) {
+        TEST_REQUIRE(!ctx.npu && !ctx.device && !ctx.config && !ctx.tokenizer_config);
+        TEST_REQUIRE(ctx.model_path == folder && ctx.frontend_provider == "flm-adaptive-hip");
+        auto files = std::make_shared<PackageFiles>(ctx.model_path, pins);
+        return Frontend::prepare(ctx, files, [&](Files held) {
+            ++preparations;
+            TEST_REQUIRE(files == held);
+            return std::make_unique<Generation>(Generation{std::move(held), folder, script});
+        });
+    }, TextBackend<Generation>::traits());
+    flm::frontend::FrontendRegistry frontends;
+    frontends.register_frontend("qwen4", [](void* device) {
+        TEST_REQUIRE(!device);
+        return flm::frontend::own_frontend(std::make_unique<Frontend>());
+    }, "flm-adaptive-hip");
+    auto model = frontends.create("qwen4", nullptr, "flm-adaptive-hip");
+    json info = {{"name", folder}, {"local", true}, {"backend", "adaptive-moe"},
+                 {"backend_provider", "flm-adaptive-hip"}, {"frontend_provider", "flm-adaptive-hip"},
+                 {"details", {{"family", "qwen4"}, {"think", false}}}, {"tools", false}, {"vlm", false},
+                 {"default_context_length", 2048}};
+    const auto load = [&] { model->load_model(folder, info); };
+    RequireThrows<std::invalid_argument>(load);
+    model->set_server_mode(true);
+    for (auto key : {"backend_provider", "frontend_provider"}) {
+        auto wrong = info;
+        wrong[key] = "builtin";
+        RequireThrows<std::invalid_argument>([&] { model->load_model(folder, wrong); });
+    }
+    RequireThrows<std::runtime_error>([&] { model->load_model(folder, info, -1, false, "flm"); });
+    RequireThrows<std::invalid_argument>([&] { model->load_model(folder, info, 4096); });
+    RequireThrows<std::invalid_argument>([&] { model->load_model(folder, info, -1, true); });
+    model->set_prefix_limits(-1, 2);
+    RequireThrows<std::invalid_argument>(load);
+    model->set_prefix_limits(-1, 0);
+    TEST_REQUIRE(!opens && !preparations);
+    if (payload.at("expect_conflict").get<bool>()) {
+        RequireContains(RequireThrows<std::invalid_argument>(load), "conflicting Qwen4 stop IDs");
+        TEST_REQUIRE(!preparations && model->backend_id().empty());
+        std::cout << "PASS conflicting stop IDs refused before decoder preparation\n";
+        return 0;
+    }
+    load();
+    TEST_REQUIRE(preparations == 1 && opens == 28);
+    RequireThrows<std::invalid_argument>(load);
+    RequireThrows<ModelRequestError>([&] { model->configure_parameter("enable_think", true); });
+    RequireThrows<ModelRequestError>([&] { model->configure_parameter("reasoning_effort", std::string("high")); });
+    TEST_REQUIRE(model->configure_parameter("reasoning_effort", std::string("off")));
+    std::cout << "PASS paired registries, seven early denials before file open, one prepare, no path tokenizer\n";
+    turns(*model, script);
+    cancel(*model, script);
+    protocol(*model, script);
+    poison(*model, script);
+    flm::file_access::SetOpenObserver({});
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "FAIL " << e.what() << '\n';
+    return 1;
+}

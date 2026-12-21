@@ -1,0 +1,245 @@
+/// \file frontend.hpp
+/// \brief A single-package Qwen4 text frontend. No native Qwen4 engine casts or NPU state API.
+#pragma once
+
+#include "AutoModel/automodel.hpp"
+#include "AutoModel/context_length.hpp"
+#include "models/qwen4/adaptive/backend.hpp"
+#include "models/qwen4/adaptive/text_assets.hpp"
+
+namespace flm::qwen4::adaptive {
+
+template<class Generation>
+class TextFrontend final : public AutoModel {
+    struct Handoff { TextAssets text; };
+    using Service = TextBackend<Generation, Handoff>;
+    using Cancelled = std::function<bool()>;
+
+    static void check_entry(const std::string& path, const json& info) {
+        const auto& details = info.at("details");
+        if (path.empty() || info.at("name") != path || info.at("local") != true ||
+            details.at("family") != "qwen4" || details.at("think") != false ||
+            info.at("vlm") != false || info.at("tools") != false || info.contains("draft_model_path") ||
+            info.at("backend") != kBackendId || info.at("backend_provider") != kProviderId ||
+            info.at("frontend_provider") != kProviderId || flm::is_single_turn(info) ||
+            info.at("default_context_length") != attention_capacity)
+            throw std::invalid_argument("expected a dedicated adaptive Qwen4 text entry");
+    }
+    static void check_traits(const backend::BackendTraits& traits) {
+        if (traits.needs_npu_device || traits.needs_npu_xclbin || traits.supports_preemption ||
+            traits.max_context_length != attention_capacity || traits.features.bits)
+            throw std::invalid_argument("incompatible adaptive Qwen4 provider");
+    }
+    [[noreturn]] static void invalid(const char* why) {
+        throw ModelRequestError(400, false, why, "invalid_request_error");
+    }
+    Service& service() const {
+        _shared_guard_poisoned();
+        auto* handle = dynamic_cast<Service*>(backend_.get());
+        if (!handle) throw std::logic_error("no paired Qwen4 text backend");
+        return *handle;
+    }
+    void abort(Service& backend, chat_meta_info_t& meta) {
+        pending_ = nullptr;
+        active_ = {};
+        meta.insert_sample_pending = false;
+        backend.abort();
+        _shared_after_inference_failure(backend.poisoned());
+        _shared_guard_poisoned();
+    }
+    static void check_options(const chat_meta_info_t& meta) {
+        if (meta.preserve_prompt_tokens() || meta.ignore_eos || meta.min_tokens || meta.thinking_budget ||
+            meta.constraint || meta.generated_tokens || meta.max_prefill_len > 1 << 30)
+            invalid("unsupported Qwen4 text generation options");
+    }
+
+public:
+    TextFrontend() : AutoModel(nullptr, "Qwen4") {}
+
+    // Only after independent load admission and authentication. Check the
+    // held text first; preparation must return that very file generation.
+    static std::unique_ptr<backend::ModelBackend> prepare(const backend::BackendContext& ctx,
+            std::shared_ptr<const PackageFiles> files, auto&& prepare_decoder) {
+        check_entry(ctx.model_path, ctx.model_info);
+        check_traits(ctx.traits);
+        if (!files || ctx.device || ctx.npu || ctx.config || ctx.tokenizer_config || ctx.enable_preemption ||
+            ctx.context_length != attention_capacity || ctx.frontend_provider != kProviderId ||
+            ctx.prefix_slots > 0 || ctx.prefix_cache_mb > 0)
+            throw std::invalid_argument("invalid adaptive Qwen4 load context");
+        files->check_current(ctx.model_path);
+        Handoff handoff{TextAssets(*files)};
+        auto owner = std::make_unique<Service>(prepare_decoder(files), std::move(handoff));
+        if (&owner->package() != files.get()) throw std::runtime_error("Qwen4 package generation mismatch");
+        files->check_current(ctx.model_path);
+        return owner;
+    }
+
+    void load_model(std::string path, json info, int context, bool preempt, const std::string& requested) override {
+        check_entry(path, info);
+        if (!is_server_mode || backend_ || preempt || (context != -1 && context != attention_capacity) ||
+            prefix_slots_arg_ > 0 || prefix_cache_mb_arg_ > 0 ||
+            prefix_min_gain_arg_ != -1 || prefix_min_boundary_arg_ != -1)
+            throw std::invalid_argument("expected one Qwen4 text server without switching or prefix slots");
+        check_traits(backend::BackendRegistry::instance().traits("qwen4", kBackendId, kProviderId));
+        // Do not open config or tokenizer paths through the default frontend.
+        _shared_load_backend(std::move(path), std::move(info), context, false, requested, nullptr, false, kProviderId);
+        try {
+            auto& engine = service();
+            auto& assets = engine.assets_.text;
+            if (!engine.supports_state() || !assets.tokenizer || !assets.chat)
+                throw std::runtime_error("incomplete Qwen4 text handoff");
+            tokenizer = std::move(assets.tokenizer);
+            chat_tmpl = std::move(assets.chat);
+            has_bos_token = false;
+            bos_token_id = -1;
+            eos_token = "<|im_end|>";
+            eos_token_ids = engine.forced_eos_ids().value();
+            _detect_chat_format(chat_tmpl->source());
+            if (eos_token_ids != std::vector<int>{248046} || !chat_format.has_reasoning())
+                throw std::runtime_error("incompatible Qwen4 template stops or reasoning markers");
+            forward_on_eos = false;
+            // AutoModel::set_sampler reads the *text* width on every settings
+            // restore, not the physical projection width in the package.
+            lm_config = std::make_unique<LM_Config>();
+            lm_config->_json_config = {{"vocab_size", kTextRows}};
+            sampler_config defaults;
+            set_sampler(defaults);
+        } catch (...) {
+            lm_engine = nullptr;
+            backend_.reset();
+            backend_provider_.clear();
+            tokenizer.reset();
+            chat_tmpl.reset();
+            lm_config.reset();
+            sampler.reset();
+            is_model_loaded = false;
+            throw;
+        }
+    }
+
+    bool manages_prefix_cache() const override { return true; }
+    bool thinking_enabled() const override { return false; }
+    bool tools_enabled() const override { return false; }
+    std::string tokenizer_json_path() const override { return {}; } // no path-based grammar
+    void set_max_length(unsigned int length) override {
+        if (length != attention_capacity) throw std::invalid_argument("Qwen4 text context is fixed at 2048");
+        AutoModel::set_max_length(length);
+    }
+    bool configure_parameter(std::string name, const std::any& value) override {
+        if (name == "enable_think") {
+            if (auto on = std::any_cast<bool>(&value); on && !*on) return true;
+            invalid("Qwen4 text requires thinking off");
+        }
+        if (name == "reasoning_effort") {
+            if (auto effort = std::any_cast<std::string>(&value); effort && *effort == "off") return true;
+            invalid("Qwen4 text requires reasoning_effort=off");
+        }
+        return false;
+    }
+    std::string apply_chat_template(json& messages, json tools, bool continuing) override {
+        if (!tools.empty() || continuing) invalid("expected a Qwen4 text chat");
+        if (!chat_tmpl) throw std::logic_error("no Qwen4 text assets");
+        TextPrompt::check_messages(messages);
+        return TextAssets::render(*chat_tmpl, messages);
+    }
+
+    // Bind a live request stop for waits inside a decoder step. Never retain
+    // the host's borrowed cancellation callback beyond its synchronous call.
+    void bind_stop(std::stop_token stop) {
+        if (pending_ || next_.stop_possible()) throw std::logic_error("Qwen4 request already bound");
+        next_ = stop;
+    }
+    void clear_context() override {
+        pending_ = nullptr;
+        active_ = next_ = {};
+        if (lm_engine) AutoModel::clear_context();
+    }
+
+    bool insert(chat_meta_info_t& meta, lm_uniform_input_t& input, Cancelled cancelled) override {
+        auto& engine = service();
+        if (pending_) throw std::logic_error("previous Qwen4 request not finished");
+        const auto stop = std::exchange(next_, {});
+        check_options(meta);
+        if (!input.prompt.empty() || !input.tools.empty() || !input.images.empty() || !input.audios.empty() ||
+            !input.raw_rgb8.empty() || !input.image_payload_types.empty() || !input.audio_payload_types.empty())
+            invalid("expected text-only Qwen4 chat messages");
+        TextPrompt prompt;
+        try {
+            prompt = TextPrompt::prepare(input.messages, input.requested_max_new_tokens, [&](const auto& messages) {
+                return tokenizer->encode(TextAssets::render(*chat_tmpl, messages));
+            });
+        } catch (const std::invalid_argument& e) {
+            invalid(e.what());
+        }
+        bool started = false;
+        try {
+            if (cancelled()) throw TextCancelled();
+            engine.begin(prompt, stop);
+            started = true;
+            if (meta.restore_allowed && engine.should_restore()) {
+                const int count = lm_engine->restore();
+                if (count <= 0 || count != static_cast<int>(checkpoint_his.size()) ||
+                    checkpoint_his.size() >= prompt.ids.size() ||
+                    !std::equal(checkpoint_his.begin(), checkpoint_his.end(), prompt.ids.begin()))
+                    throw std::logic_error("Qwen4 checkpoint history mismatch");
+                total_tokens = count;
+                _restore_history();
+            }
+            if (!_shared_insert(meta, prompt.ids, cancelled, nullptr, 0, prompt.output_tokens)) {
+                abort(engine, meta);
+                return false;
+            }
+            if (cancelled()) throw TextCancelled();
+            if (lm_engine->checkpoint() != static_cast<int>(token_history.size()))
+                throw std::logic_error("incomplete Qwen4 checkpoint");
+            _checkpoint_history();
+            allowance_ = prompt.output_tokens;
+            active_ = stop;
+            pending_ = &meta;
+            return true;
+        } catch (const TextCancelled&) {
+            if (started) abort(engine, meta);
+            meta.stop_reason = CANCEL_DETECTED;
+            return false;
+        } catch (...) {
+            if (started) abort(engine, meta);
+            throw;
+        }
+    }
+
+    std::string generate(chat_meta_info_t& meta, int limit, std::ostream& os, Cancelled cancelled) override {
+        auto& engine = service();
+        if (pending_ != &meta) throw std::logic_error("Qwen4 generation requires its admitted turn");
+        try {
+            check_options(meta);
+            if (active_.stop_requested() || cancelled()) throw TextCancelled();
+            const int count = limit > 0 ? std::min(limit, allowance_) : allowance_;
+            meta.insert_sample_pending = false;
+            auto text = _shared_generate(meta, count, os, cancelled);
+            if (meta.stop_reason == CANCEL_DETECTED || cancelled()) throw TextCancelled();
+            engine.finish();
+            pending_ = nullptr;
+            active_ = {};
+            return text;
+        } catch (const TextCancelled&) {
+            abort(engine, meta);
+            meta.stop_reason = CANCEL_DETECTED;
+            return {};
+        } catch (...) {
+            abort(engine, meta);
+            throw;
+        }
+    }
+    using AutoModel::generate_with_prompt;
+    std::string generate_with_prompt(chat_meta_info_t& meta, lm_uniform_input_t& input, int limit,
+                                     std::ostream& os) override {
+        return AutoModel::generate_with_prompt(meta, input, limit, os, [] { return false; });
+    }
+
+private:
+    chat_meta_info_t* pending_ = nullptr; // identity only; never dereferenced
+    std::stop_token next_, active_;
+    int allowance_ = 0;
+};
+
+} // namespace flm::qwen4::adaptive
