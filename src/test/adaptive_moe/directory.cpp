@@ -1,17 +1,11 @@
 /// \file directory.cpp
 /// \brief No files, model data or device required. Only the optional oracle
 /// mode accepts bytes: exactly two padded headers on standard input.
-#include "models/qwen4/adaptive/directory.hpp"
-#include "../phi4_core/test_support.hpp"
-
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#endif
+#include "header_input.hpp"
 
 namespace {
 using namespace flm::qwen4::adaptive;
-constexpr std::array<uint64_t, 2> lengths{15092736096ULL, 11520258240ULL};
+using header_input::lengths;
 
 void preflight() {
     size_t reads = 0;
@@ -50,20 +44,7 @@ void short_read() {
 }
 
 void headers() {
-#ifdef _WIN32
-    TEST_REQUIRE(_setmode(_fileno(stdin), _O_BINARY) != -1);
-#endif
-    std::array<uint64_t, 2> next{};
-    constexpr std::array<uint64_t, 2> end{11006560, 192};
-    const GgufDirectory dir(lengths, [&](size_t shard, uint64_t start, std::span<unsigned char> out) {
-        TEST_REQUIRE(shard <= 1 && start == next[shard] && start + out.size() <= end[shard]);
-        TEST_REQUIRE(!out.empty() && out.size() <= 65536);
-        if (!std::cin.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size())))
-            throw std::runtime_error("short header input");
-        next[shard] += out.size();
-    });
-    TEST_REQUIRE(next == end && std::cin.peek() == EOF);
-    TEST_REQUIRE(dir.records().size() == 912);
+    const auto dir = header_input::read();
     for (const auto& t : dir.records())
         std::cout << t.name << ' ' << t.type << ' ' << t.ne[0] << ' ' << t.ne[1] << ' '
                   << t.ne[2] << ' ' << t.offset << ' ' << t.bytes << '\n';

@@ -56,6 +56,25 @@ inline Weights routed_weights(int layer) {
              {prefix + "down_exps.weight", early ? 18 : 21, {512, 2048, 256}, down, down_bytes}}};
 }
 
+/// The graph and the individual expert transfers must use identical strides.
+/// Complete Cio layers live outside this bank and use their original IDs.
+struct RoutedPlanes {
+    bool resident;
+    int slots;
+    std::array<uint64_t, 3> offsets{};
+
+    RoutedPlanes(Layout layout, int layer, const Weights& weights)
+        : resident(layout == Layout::Cio && layer >= 36), slots(resident || layer < 8 ? 256 : kLateSlots) {
+        if ((layout != Layout::D1io && layout != Layout::Cio) || layer < 0 || layer >= 40)
+            throw std::invalid_argument("invalid Qwen4 routed plane class");
+        uint64_t next = layer < 8 || resident ? 0 : kEarlyBytes;
+        for (size_t p = 0; p < offsets.size(); ++p) {
+            offsets[p] = next;
+            next += slots * (weights[p].bytes / 256);
+        }
+    }
+};
+
 /// One global router decision, in original token then Top-8 order. A slot is
 /// the physical matrix index for all three projections, not a new expert ID.
 struct Route {
@@ -74,25 +93,13 @@ class RoutedRegion {
 public:
     RoutedRegion(Layout layout, int layer, const Weights& weights, std::span<const Route> routes)
         : weights_(routed_weights(layer)) {
-        if (layout != Layout::D1io && layout != Layout::Cio)
-            throw std::invalid_argument("unsupported Qwen4 layout");
         if (routes.empty() || routes.size() % 8 || routes.size() > 2048 * 8)
             throw std::invalid_argument("expected 1 to 2048 complete Top-8 rows");
 
-        // The two codec classes have different plane strides. Reserve enough
-        // early slots even for a prompt that touches all 256 experts, then
-        // fit complete late slots in the remainder of the fixed 1 GiB bank.
-        const bool resident = layout == Layout::Cio && layer >= 36;
-        const bool early = layer < 8;
-        slots_ = resident || early ? 256 : kLateSlots;
-        std::array<uint64_t, 3> planes{};
-        uint64_t next = early ? 0 : kEarlyBytes;
-        for (size_t p = 0; p < weights_.size(); ++p) {
-            const auto& w = weights_[p];
-            if (weights[p] != w) throw std::invalid_argument("invalid Qwen4 projection: " + w.name);
-            planes[p] = next;
-            next += slots_ * (w.bytes / 256);
-        }
+        const auto [resident, slots, planes] = RoutedPlanes(layout, layer, weights_);
+        slots_ = slots;
+        for (size_t p = 0; p < weights_.size(); ++p)
+            if (weights[p] != weights_[p]) throw std::invalid_argument("invalid Qwen4 projection: " + weights_[p].name);
 
         std::array<int32_t, 256> assigned;
         assigned.fill(-1);

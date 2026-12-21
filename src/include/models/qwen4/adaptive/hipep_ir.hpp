@@ -193,20 +193,20 @@ inline auto lower_shared_join(int64_t rows) {
 
 /// A split computes R only, not the shared expert, its scalar gate or the residual.
 /// Number leaves at first use, sources before consumers, as required by HIP EP.
-inline auto lower_routed(const RoutedRegion& region) {
+namespace detail {
+inline auto routed_graph(const Weights& weights, int slots, int64_t rows) {
     using detail::tensor;
     std::array<hipep_backend_tensor_desc, 26> graph{};
-    const auto rows = static_cast<int64_t>(region.ids().size() / 8);
     auto weight = [&](const char* name, size_t projection) {
-        const auto& w = region.weights()[projection];
-        auto t = tensor(name, w.ne[0], w.ne[1], region.slots());
+        const auto& w = weights[projection];
+        auto t = tensor(name, w.ne[0], w.ne[1], slots);
         t.flags = 0;
         t.role = HIPEP_BACKEND_ROLE_WEIGHT;
         t.type = w.type;
         t.nb[2] = w.bytes / 256; // one packed expert
         t.nb[1] = t.nb[2] / w.ne[1];
         t.nb[0] = t.nb[1] / (w.ne[0] / 256); // one IQ block, not one scalar
-        t.nb[3] = t.nb[2] * region.slots();
+        t.nb[3] = t.nb[2] * slots;
         return t;
     };
 
@@ -242,6 +242,18 @@ inline auto lower_routed(const RoutedRegion& region) {
     graph.back().exported = 1;
     graph.back().flags |= 2; // OUTPUT
     return graph;
+}
+} // namespace detail
+
+inline auto lower_routed(const RoutedRegion& region) {
+    return detail::routed_graph(region.weights(), region.slots(), static_cast<int64_t>(region.ids().size() / 8));
+}
+
+/// Prepare a code shape before any router decision. Never specialize by expert ID.
+inline auto lower_routed(Layout layout, int layer, int64_t rows) {
+    if (rows <= 0 || rows > 2048) throw std::invalid_argument("invalid Qwen4 routed rows");
+    const auto weights = routed_weights(layer);
+    return detail::routed_graph(weights, RoutedPlanes(layout, layer, weights).slots, rows);
 }
 
 } // namespace flm::qwen4::adaptive
