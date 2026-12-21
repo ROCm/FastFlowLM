@@ -144,22 +144,22 @@ Same machine and method as above. Before is the v1.0.16 Qwen3.5-4B engine. Prefi
 
 #### Coming in v1.0.17: faster Qwen3.5-9B prefill
 
-AMD Ryzen™ AI 9 HX 370 (Strix Point), Linux, NPU power mode Performance. Before is the Qwen3.5-9B prefill just before this change. Qwen3.5-9B now runs its prompt on the same NPU path as Qwen3.5-4B (bfp16 matrix multiplications with bf16 running sums, chunked gated delta rule, short convolution and attention inside the matrix-multiplication hardware context). Decoding speed is unchanged.
+AMD Ryzen™ AI 9 HX 370 (Strix Point), Linux, NPU power mode Performance. Before is the Qwen3.5-9B prefill just before this change. Qwen3.5-9B now runs its prompt on the same NPU path as Qwen3.5-4B (bfp16 matrix multiplications with bf16 running sums, chunked gated delta rule, short convolution and attention inside the matrix-multiplication hardware context, plus overlapped host/NPU pipelining and buffer/instruction reuse across prompt lengths). Decoding speed is unchanged.
 
 **Prefill Speed (TPS, with different prompt lengths)**
 
 | **Qwen3.5-9B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |----------------|--------:|--------:|--------:|--------:|---------:|---------:|
 | Before | 401 | 425 | 440 | 443 | 450 | 419 |
-| v1.0.17 | 1434 | 1544 | 1566 | 1563 | 1616 | 1510 |
-| Speed-up | 3.6× | 3.6× | 3.6× | 3.5× | 3.6× | 3.6× |
+| v1.0.17 | 1758 | 1815 | 1816 | 1779 | 1737 | 1569 |
+| Speed-up | 4.4× | 4.3× | 4.1× | 4.0× | 3.9× | 3.7× |
 
 **Time to First Token (Seconds)**
 
 | **Qwen3.5-9B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |----------------|--------:|--------:|--------:|--------:|---------:|---------:|
 | Before | 2.45 | 4.59 | 8.83 | 17.5 | 34.4 | 74.0 |
-| v1.0.17 | 0.70 | 1.28 | 2.50 | 4.98 | 9.61 | 20.6 |
+| v1.0.17 | 0.56 | 1.08 | 2.15 | 4.37 | 8.93 | 19.8 |
 
 > - `flm bench qwen3.5:9b -c 32768`, mean of 2 runs, both builds on the same machine.
 > - An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 1.5 s (before: 3.3 s).
