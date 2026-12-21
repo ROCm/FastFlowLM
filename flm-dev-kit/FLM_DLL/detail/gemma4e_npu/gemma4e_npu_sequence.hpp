@@ -46,8 +46,10 @@ struct gemma4e_npu_sequence{
 
     typedef struct {
         // for decoding layer
-        uint32_t l_qk_address;
-        uint32_t l_kv_address;
+        uint32_t l_attn_s0_address;
+        uint32_t l_attn_n0_address;
+        uint32_t l_attn_s1_address;
+        uint32_t l_attn_n1_address;
         uint32_t swa_l_qk_address;
         uint32_t swa_l_kv_address;
         uint32_t proj_swa_address;
@@ -63,15 +65,17 @@ struct gemma4e_npu_sequence{
     } rtp_address_book_t;
 
     static constexpr rtp_address_book_t e2b_rtp_addresses = {
-        .l_qk_address = 57344,
-        .l_kv_address = 14976,
+        .l_attn_s0_address = 50048,
+        .l_attn_n0_address = 49792,
+        .l_attn_s1_address = 50048,
+        .l_attn_n1_address = 41600,
         .swa_l_qk_address = 9216,
         .swa_l_kv_address = 40960,
         .proj_swa_address = 33280,
         .proj_skip_address = 49664,
         .rms_swa_address = 52224,
         .rms_skip_address = 25600,
-        .rope_skip_kv_address = 33792,
+        .rope_skip_kv_address = 33808,
         .swa_rope_skip_kv_address = 33280,
         .glu_skip_address = 34816,
         .lm_head_final_tune_address = 49152,
@@ -79,15 +83,17 @@ struct gemma4e_npu_sequence{
     };
 
     static constexpr rtp_address_book_t e4b_rtp_addresses = {
-        .l_qk_address = 57344,
-        .l_kv_address = 14976,
+        .l_attn_s0_address = 41856,
+        .l_attn_n0_address = 41344,
+        .l_attn_s1_address = 41856,
+        .l_attn_n1_address = 33152,
         .swa_l_qk_address = 53248,
         .swa_l_kv_address = 57664,
         .proj_swa_address = 33280,
         .proj_skip_address = 49664,
         .rms_swa_address = 55328,
         .rms_skip_address = 55392,
-        .rope_skip_kv_address = 34816,
+        .rope_skip_kv_address = 34848,
         .swa_rope_skip_kv_address = 33792,
         .glu_skip_address = 30720,
         .lm_head_final_tune_address = 10240,
@@ -102,8 +108,10 @@ struct gemma4e_npu_sequence{
     static constexpr npu_tiles glu_tile = CT13;
     static constexpr npu_tiles rope_ct = CT23;
     static constexpr npu_tiles swa_rope_ct = CT33;
-    static constexpr npu_tiles attn_qk_tile = CT02;
-    static constexpr npu_tiles attn_kv_tile = CT12;
+    static constexpr npu_tiles attn_kvbfp_s0_tile = CT02;
+    static constexpr npu_tiles attn_kvbfp_n0_tile = CT12;
+    static constexpr npu_tiles attn_kvbfp_s1_tile = CT24;
+    static constexpr npu_tiles attn_kvbfp_n1_tile = CT34;
     static constexpr npu_tiles swa_attn_qk_tile = CT22;
     static constexpr npu_tiles swa_attn_kv_tile = CT32;
     static constexpr npu_tiles proj_tiles[] = {CT00, CT10, CT20, CT30,

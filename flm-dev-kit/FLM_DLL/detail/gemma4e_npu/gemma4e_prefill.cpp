@@ -456,11 +456,9 @@ void gemma4e_attn_block_prefill_context::_forward_global(
                 sw_attn_g_rl->add(sw_launch->make_run("attn_g_then_mm"));
             }
             sw_attn_g_rl->execute();
-            const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-            std::memcpy(kv_cache.data(), k_src->data(), (size_t)s.L_effective * DK * sizeof(bf16));
-            std::memcpy(kv_cache.data() + (size_t)MAX_L * DK, v_src->data(), (size_t)s.L_effective * DV * sizeof(bf16));
-            kv_cache.sync_range_to_device_exact(0, (size_t)s.L_effective * DK * sizeof(bf16));
-            kv_cache.sync_range_to_device_exact(v_base, (size_t)s.L_effective * DV * sizeof(bf16));
+            gemma4e_kvbfp::pack_and_sync_global_cache(
+                k_src->data(), v_src->data(), kv_cache,
+                (uint32_t)MAX_L, 0u, (uint32_t)s.L_effective, (uint32_t)DK, (uint32_t)DV);
             sw_attn_g_rl->wait();
             PROF_TICK("attn.core.global");
         } else {
@@ -567,39 +565,24 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
 ){
     bf16* prefill_k_cache_ptr = prefill_cache.data();
     bf16* prefill_v_cache_ptr = prefill_cache.data() + (size_t)MAX_L * DK;
-    bf16* decoding_k_cache_ptr = decoding_cache.data();
-    bf16* decoding_v_cache_ptr = decoding_cache.data() + (size_t)MAX_L * DK;
-    // copy the existing cache up to L_begin from decoding_cache to prefill_cache, and then copy the new k cache from buffer_k and v cache from buffer_v to prefill_cache at the appropriate location, then sync the prefill_cache to device for the attention run
-    // sync only the rows involved: the buffers span the whole context (MAX_L rows), a batch touches [0, L_begin + L_effective)
     const size_t k_bytes = (size_t)(L_begin + L_effective) * DK * sizeof(bf16);
     const size_t v_bytes = (size_t)(L_begin + L_effective) * DV * sizeof(bf16);
     const size_t v_base  = (size_t)MAX_L * DK * sizeof(bf16);
-    if (L_begin > 0) {
-        decoding_cache.sync_range_from_device_exact(0, (size_t)L_begin * DK * sizeof(bf16));
-        decoding_cache.sync_range_from_device_exact(v_base, (size_t)L_begin * DV * sizeof(bf16));
-    }
     prefill_cache.sync_range_from_device_exact(0, k_bytes);
     prefill_cache.sync_range_from_device_exact(v_base, v_bytes);
-    memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
-    memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
 
-    prefill_k_cache_ptr += L_begin * DK;
-    prefill_v_cache_ptr += L_begin * DV;
-    decoding_k_cache_ptr += L_begin * DK;
-    decoding_v_cache_ptr += L_begin * DV;
+    const bf16* new_k_cache_ptr = buffer_k.data() + (size_t)L_offset * DK;
+    const bf16* new_v_cache_ptr = buffer_v.data() + (size_t)L_offset * DV;
 
-    // copy the new k cache and v cache to the appropriate location in prefill_cache and decoding_cache
-    bf16* new_k_cache_ptr = buffer_k.data() + L_offset * DK;
-    bf16* new_v_cache_ptr = buffer_v.data() + L_offset * DV;
-
-    memcpy(prefill_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
-    memcpy(prefill_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
-    memcpy(decoding_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
-    memcpy(decoding_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
+    gemma4e_kvbfp::sync_prefill_global_cache(
+        new_k_cache_ptr, new_v_cache_ptr,
+        prefill_k_cache_ptr, prefill_v_cache_ptr,
+        decoding_cache, (uint32_t)MAX_L,
+        (uint32_t)L_begin, (uint32_t)L_effective,
+        (uint32_t)DK, (uint32_t)DV
+    );
     global_scratch_rows = std::max(global_scratch_rows, static_cast<size_t>(L_begin + L_effective));
 
-    decoding_cache.sync_range_to_device_exact((size_t)L_begin * DK * sizeof(bf16), (size_t)L_effective * DK * sizeof(bf16));
-    decoding_cache.sync_range_to_device_exact(v_base + (size_t)L_begin * DV * sizeof(bf16), (size_t)L_effective * DV * sizeof(bf16));
     prefill_cache.sync_range_to_device_exact(0, k_bytes);
     prefill_cache.sync_range_to_device_exact(v_base, v_bytes);
 }
