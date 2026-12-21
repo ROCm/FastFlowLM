@@ -341,6 +341,13 @@ public:
     /// \brief like sync_range_from_device(), but really only [offset_bytes, offset_bytes + size_bytes)
     void sync_range_from_device_exact(size_t offset_bytes, size_t size_bytes) { assert(bo_); bo_->invalidate_range(offset_bytes, size_bytes); }
 
+    /// \brief sync_range_to_device_exact(), but flushed here instead of by the consuming
+    ///        dispatch. For a caller that already runs while the NPU is busy: the deferred
+    ///        form would do the same serial walk with the device parked.
+    /// \note Clears the buffer's host-dirty state, so the range must cover every byte the
+    ///       host has written since the last flush.
+    void sync_range_to_device_now(size_t offset_bytes, size_t size_bytes) { assert(bo_); bo_->flush_range_now(offset_bytes, size_bytes); }
+
     /// \brief bo
     /// \return the bo
     hrx::bo& bo() { assert(bo_); return *bo_; }
@@ -924,6 +931,12 @@ public:
         assert(offset_bytes + size_bytes <= bo_->size());
         bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE, size_bytes, offset_bytes);
         std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    /// \brief XRT twin of the HRX sync_range_to_device_now(): the ranged sync above is
+    ///        already immediate here, so there is nothing to bring forward.
+    void sync_range_to_device_now(size_t offset_bytes, size_t size_bytes) {
+        sync_range_to_device_exact(offset_bytes, size_bytes);
     }
     /// \brief ranged D2H that really syncs only [offset_bytes, offset_bytes + size_bytes)
     void sync_range_from_device_exact(size_t offset_bytes, size_t size_bytes) {

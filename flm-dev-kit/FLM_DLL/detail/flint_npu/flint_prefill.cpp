@@ -684,7 +684,13 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
         // The buffer is sized for the largest group this chunk could need and never
         // shrinks, so sync_to_device(elems) -- which widens to the whole allocation --
         // had the driver walk roughly twice the live bytes. Only these rows exist.
-        xs[g]->sync_range_to_device_exact(0, (size_t)gr.rows * D * sizeof(bf16));
+        //
+        // Flushed here rather than by the run that consumes it: this thread is already
+        // overlapped with another projection, while the deferred form does the same
+        // serial walk inside record(), with the NPU parked. The gather above is every
+        // host write this buffer has seen since its last flush, which is what the _now
+        // form requires.
+        xs[g]->sync_range_to_device_now(0, (size_t)gr.rows * D * sizeof(bf16));
         // FLINT_TRACE: the syncs are serial, outside the pool, so they are what the
         // stage's core-occupancy column is missing. Own track: they nest in the stage.
         hrx::tracer().slice("detail", "gather: sync_to_device", ts, host_clock::now());
