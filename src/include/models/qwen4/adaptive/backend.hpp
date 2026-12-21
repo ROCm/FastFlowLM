@@ -56,6 +56,7 @@ public:
             std::ranges::any_of(prompt.ids, [](int id) { return id < 0 || id >= kTextRows; }))
             throw std::invalid_argument("invalid Qwen4 prompt or output budget");
         if (stop.stop_requested()) throw TextCancelled();
+        owner_->check_current();
         admit(Phase::Prefill);
         if (prompt.output_tokens > 1) admit(Phase::Decode);
         if (stop.stop_requested()) throw TextCancelled();

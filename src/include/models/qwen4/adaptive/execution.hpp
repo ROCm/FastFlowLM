@@ -21,7 +21,8 @@ struct TextPlans {
     bool operator==(const TextPlans&) const = default;
 
     bool valid() const {
-        return generation && prefill && tail && decode && rows && rows <= max_rows;
+        return generation && prefill && tail && decode && rows && rows <= max_rows &&
+               prefill != tail && prefill != decode && tail != decode;
     }
 
     uint64_t select(Phase phase, size_t count) const {

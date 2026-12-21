@@ -21,6 +21,7 @@ struct Generation {
     std::stop_source* stop_after = nullptr;
 
     TextPlans plans() const { return ids; }
+    void check_current() const {}
     Assessment check(Phase) { ++checks; return status; }
     Drain run(const TextStep& step, Condition pressure, std::stop_token stop) {
         TEST_REQUIRE(!stop.stop_requested() && pressure == status.pressure);

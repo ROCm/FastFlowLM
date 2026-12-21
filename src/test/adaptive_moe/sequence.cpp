@@ -134,6 +134,7 @@ void invalid() {
     seq.consume(plans, prefill, std::array{99}, true, done);
     TEST_REQUIRE(seq.checkpoint() == 1);
     for (auto bad : {TextPlans{0, 1, 2, 3, 1}, TextPlans{1, 1, 2, 0, 1},
+                     TextPlans{1, 3, 3, 4, 1}, TextPlans{1, 2, 3, 2, 1}, TextPlans{1, 2, 3, 3, 1},
                      TextPlans{1, 1, 2, 3, 0}, TextPlans{1, 1, 2, 3, 34}})
         RequireThrows([&] { TextSequence unused(bad); });
     size_t calls = 0;
