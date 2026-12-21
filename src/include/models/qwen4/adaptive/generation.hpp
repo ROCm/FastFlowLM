@@ -5,6 +5,7 @@
 #include "models/qwen4/adaptive/backend.hpp"
 #include "models/qwen4/adaptive/direct_reads.hpp"
 #include "models/qwen4/adaptive/hipep_decoder.hpp"
+#include "models/qwen4/adaptive/reservation.hpp"
 
 namespace flm::qwen4::adaptive {
 
@@ -19,8 +20,7 @@ struct GenerationBinding {
     DeviceRange fixed, bank;
     std::span<std::byte> arena, staging, retained;
     std::span<float> output;
-    PhaseEnvelope load, prefill, decode;
-    uint64_t age_ms;
+    FixedReservation reservation;
     uint32_t read_ms, drain_ms;
     std::stop_token hard_stop;
 };
@@ -35,16 +35,15 @@ class HipepGeneration {
     using Path = std::filesystem::path;
     static_assert(noexcept(Lease::quarantine(std::declval<Owner>())));
 
-    static Assessment sample(Lease& lease, const GenerationBinding& b, const PhaseEnvelope& phase) {
+    static Assessment sample(Lease& lease, const GenerationBinding& b, Stage stage) {
         if (b.hard_stop.stop_requested()) return kHardStop;
-        const auto [headroom, now] = lease.observe(phase.identity);
+        const auto observed = lease.observe(stage);
         if (b.hard_stop.stop_requested()) return kHardStop;
-        // The bounds are for an existing reservation. No new optional slots.
-        return assess(phase, headroom, now, b.age_ms, 0);
+        return b.reservation.recheck(stage, observed);
     }
 
-    static Condition admit(Lease& lease, const GenerationBinding& b, const PhaseEnvelope& phase) {
-        const auto a = sample(lease, b, phase);
+    static Condition admit(Lease& lease, const GenerationBinding& b, Stage stage) {
+        const auto a = sample(lease, b, stage);
         if (a.pressure == Condition::Critical) throw TextRefused(a);
         return a.pressure;
     }
@@ -82,26 +81,21 @@ public:
     static std::unique_ptr<HipepGeneration> open(Owner lease, Files files, Path folder, std::stop_token request) {
         if (!lease || !files || folder.empty()) throw std::invalid_argument("missing Qwen4 generation");
         const auto& b = lease->binding;
-        if (!b.plans.valid() || !b.hard_stop.stop_possible() || !b.age_ms ||
-            !b.load.identity || !b.prefill.identity || !b.decode.identity ||
-            b.load.identity == b.prefill.identity || b.load.identity == b.decode.identity ||
-            b.prefill.identity == b.decode.identity)
-            throw std::invalid_argument("invalid Qwen4 phase binding");
+        if (!b.hard_stop.stop_possible() || !b.reservation.matches(b))
+            throw std::invalid_argument("invalid Qwen4 reservation binding");
         Stops stops(request, b.hard_stop);
         const auto stop = stops.token();
         check_text_stop(request, b.hard_stop.stop_requested());
         // Later mandatory phases must be independently covered before
         // opening the read ring. Recheck each again on the actual turn.
-        admit(*lease, b, b.load);
-        admit(*lease, b, b.prefill);
-        admit(*lease, b, b.decode);
+        FixedReservation::require_all([&](Stage stage) { return sample(*lease, b, stage); });
         files->check_current(folder);
         check_text_stop(request, b.hard_stop.stop_requested());
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
         std::unique_ptr<HipepGeneration> result(
             new HipepGeneration(std::move(lease), std::move(files), std::move(folder), stop));
-        const auto pressure = admit(*result->lease_, result->binding_, result->binding_.load);
+        const auto pressure = admit(*result->lease_, result->binding_, Stage::Load);
         const auto rc = result->tracked([&] {
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
         });
@@ -129,7 +123,7 @@ private:
     Assessment check(Phase phase) const {
         if (pending_ || (phase != Phase::Prefill && phase != Phase::Decode))
             return {Condition::Critical, Refusal::Identity, {}, 0, 0};
-        return sample(*lease_, binding_, phase == Phase::Prefill ? binding_.prefill : binding_.decode);
+        return sample(*lease_, binding_, phase == Phase::Prefill ? Stage::Prefill : Stage::Decode);
     }
     Drain run(const TextStep& step, Condition pressure, std::stop_token request) {
         Stops stops(request, binding_.hard_stop);
