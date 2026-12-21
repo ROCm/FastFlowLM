@@ -67,10 +67,15 @@ class HipepGeneration {
     };
     using Owner = std::unique_ptr<Hold, Finish>;
 
+    // A monitor that disappeared without signalling is not a safe sample.
+    static bool halted(const std::stop_token& hard) {
+        return !hard.stop_possible() || hard.stop_requested();
+    }
+
     static Assessment sample(Lease& lease, const GenerationBinding& b, Stage stage) {
-        if (b.hard_stop.stop_requested()) return kHardStop;
+        if (halted(b.hard_stop)) return kHardStop;
         const auto observed = lease.observe(stage);
-        if (b.hard_stop.stop_requested()) return kHardStop;
+        if (halted(b.hard_stop)) return kHardStop;
         return b.reservation.recheck(stage, observed);
     }
 
@@ -109,28 +114,45 @@ class HipepGeneration {
     }
 
 public:
-    // acquire must return a charged lease, or leave no outstanding work or
-    // allocations on failure. This guard is not a permit to initialize HIP.
-    static std::unique_ptr<HipepGeneration> open(auto&& acquire, Files files, Path folder, std::stop_token request) {
+    // observe must not initialize HIP. acquire must honor the combined
+    // stop, return a charged lease or leave no outstanding work or charges
+    // on failure. The arithmetic here is not evidence of a driver bound.
+    static std::unique_ptr<HipepGeneration> open(Initialization initial, auto&& observe, auto&& acquire,
+                                                 Files files, Path folder, std::stop_token request) {
         if (!files || folder.empty()) throw std::invalid_argument("missing Qwen4 generation");
-        if (request.stop_requested()) throw TextCancelled();
+        const auto check = [&] { check_text_stop(request, halted(initial.hard_stop)); };
+        check();
         auto fresh = std::make_unique<Hold>();
         if (occupied_.test_and_set()) throw std::logic_error("Qwen4 generation already held");
         Owner owner(fresh.release());
         owner->files = std::move(files);
-        owner->lease = acquire();
+        owner->files->check_current(folder);
+        Stops stops(request, initial.hard_stop);
+        const auto stop = stops.token();
+        check();
+        const Initialization::Sample before = observe();
+        check();
+        initial.require(before);
+        check();
+        try {
+            owner->lease = acquire(stop);
+        } catch (const TextCancelled&) {
+            // Acquisition sees a combined token. Only the original sources
+            // can distinguish a client cancellation from a mandatory stop.
+            if (!request.stop_requested() || halted(initial.hard_stop)) throw TextRefused(kHardStop);
+            throw;
+        }
+        check();
         if (!owner->lease) throw std::invalid_argument("missing Qwen4 lease");
         const auto& b = owner->lease->binding;
-        if (!b.hard_stop.stop_possible() || !b.reservation.matches(b))
+        if (b.hard_stop != initial.hard_stop || b.plans.generation != initial.application.identity ||
+            !b.reservation.matches(b, before.now_ms))
             throw std::invalid_argument("invalid Qwen4 reservation binding");
-        Stops stops(request, b.hard_stop);
-        const auto stop = stops.token();
-        check_text_stop(request, b.hard_stop.stop_requested());
         // Later mandatory phases must be independently covered before
         // opening the read ring. Recheck each again on the actual turn.
         FixedReservation::require_all([&](Stage stage) { return sample(*owner->lease, b, stage); });
         owner->files->check_current(folder);
-        check_text_stop(request, b.hard_stop.stop_requested());
+        check();
         owner->reads.emplace(owner->files, b.read_ms, b.drain_ms);
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
@@ -141,10 +163,10 @@ public:
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
         });
         if (rc == Drain::Uncertain) throw std::runtime_error("Qwen4 preparation not drained");
-        check_text_stop(request, b.hard_stop.stop_requested());
+        check();
         if (rc != Drain::Complete) throw TextRefused(kHardStop);
         result->check_current();
-        check_text_stop(request, b.hard_stop.stop_requested());
+        check();
         return result;
     }
 
@@ -164,7 +186,7 @@ private:
     template<class, class> friend class TextBackend;
 
     const Package& package() const { return *owner_->files; }
-    bool hard_stopped() const { return binding_.hard_stop.stop_requested(); }
+    bool hard_stopped() const { return halted(binding_.hard_stop); }
     TextPlans plans() const { return binding_.plans; }
     void check_current() const { owner_->files->check_current(folder_); }
     Assessment check(Phase phase) const {

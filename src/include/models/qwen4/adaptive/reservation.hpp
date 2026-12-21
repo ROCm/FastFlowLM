@@ -11,6 +11,36 @@ namespace flm::qwen4::adaptive {
 
 enum class Stage : size_t { Load, Prefill, Decode };
 
+/// Before acquiring a module, context or device allocation. The independent
+/// owner must cover every path through handoff or failed-start teardown.
+/// application excludes implicit runtime/driver growth. No credit for a
+/// warm cache, past peaks or the fixed allocations not yet acquired.
+struct Initialization {
+    PhaseEnvelope application; // identity of the intended TextPlans generation
+    Resources<uint64_t> runtime;
+    uint64_t age_ms = 0;
+    std::stop_token hard_stop;
+
+    struct Sample {
+        Headroom room;
+        uint64_t now_ms = 0;
+    };
+
+    // Check independently supplied numbers, never infer a driver ceiling.
+    void require(const Sample& sample) const {
+        if (!age_ms) throw TextRefused({Condition::Critical, Refusal::Stale, {}, 0, 0});
+        auto phase = application;
+        for (size_t r = 0; r < runtime.size(); ++r) {
+            auto& charge = phase.bounds[r];
+            if (!charge || !runtime[r] || *runtime[r] > UINT64_MAX - charge->mandatory)
+                throw TextRefused({Condition::Critical, Refusal::UnknownBound, static_cast<Resource>(r), 0, 0});
+            charge->mandatory += *runtime[r];
+        }
+        const auto a = assess(phase, sample.room, sample.now_ms, age_ms, 0);
+        if (a.pressure == Condition::Critical) throw TextRefused(a);
+    }
+};
+
 /// All values require independent qualification for this generation. The
 /// per-phase mandatory, overlap and pending fields EXCLUDE the fixed allocation
 /// and retention below; they include remaining work through cancellation/drain.
@@ -42,12 +72,12 @@ struct HeldSample {
 class FixedReservation {
     using Amounts = Resources<uint64_t>;
     FixedProfile profile_;
-    uint64_t prepared_ms_;
+    uint64_t oldest_ms_, prepared_ms_;
     uint32_t slots_;
     std::array<Amounts, 3> held_;
 
     FixedReservation(const FixedProfile& p, uint64_t now, uint32_t ceiling)
-        : profile_(p), prepared_ms_(now), slots_(ceiling) {}
+        : profile_(p), oldest_ms_(now), prepared_ms_(now), slots_(ceiling) {}
 
     static constexpr uint64_t arena(size_t rows) {
         return DecoderState::bytes(rows) + ActivationFrame::bytes(rows);
@@ -120,6 +150,7 @@ public:
                 bound->pending += *p.fixed[r];
             }
             const auto limit = assess(phase, before[i], now, p.age_ms, ceiling);
+            result.oldest_ms_ = std::min(result.oldest_ms_, before[i].oldest_ms);
             result.slots_ = std::min(result.slots_, limit.retention_slots);
             return limit;
         });
@@ -137,9 +168,11 @@ public:
     const PhaseEnvelope& phase(Stage stage) const { return profile_.phases.at(static_cast<size_t>(stage)); }
     const Amounts& charge(Stage stage) const { return held_.at(static_cast<size_t>(stage)); }
 
-    /// Reject a mismatched lease before opening even the first read slot.
-    bool matches(const auto& b) const {
-        return profile_.plans == b.plans && profile_.layout == b.layout && profile_.device == b.device &&
+    /// Every phase sample must postdate the initialization check. Preparing
+    /// a reservation later does not refresh the counters that sized it.
+    bool matches(const auto& b, uint64_t initialization_ms) const {
+        return initialization_ms && oldest_ms_ > initialization_ms && profile_.plans == b.plans &&
+               profile_.layout == b.layout && profile_.device == b.device &&
                profile_.max_compile_calls == b.ep.max_compile_calls &&
                b.fixed.size() == WeightPlan::bytes(b.layout) && b.bank.size() == (1ULL << 30) &&
                b.arena.size() == arena(b.plans.rows) && b.staging.size() == kReadBytes &&

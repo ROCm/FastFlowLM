@@ -190,7 +190,7 @@ struct Lease {
     bool drained = false, released = true;
     int checks = 0, releases = 0;
 
-    explicit Lease(Layout layout) : binding{
+    explicit Lease(Layout layout, std::stop_source monitor = {}) : hard(std::move(monitor)), binding{
         kPlans, layout, 3, calls.api(), calls.transfers(),
         {reinterpret_cast<void*>(kBackbone), WeightPlan::bytes(layout)},
         {reinterpret_cast<void*>(kBank), 1ULL << 30}, state->bytes, bridge, {}, output,
@@ -223,24 +223,154 @@ struct Lease {
 
 using Instance = HipepGeneration<Lease, Package, Source>;
 
+// Synthetic monitor only. All ten limits are independent even when they
+// refer to the same UMA pages. No device or driver queries in the observer.
+struct Start {
+    std::stop_source hard;
+    Initialization first;
+    Initialization::Sample sample{{kPlans.generation, 90, {}}, 95};
+    int observations = 0;
+    std::stop_source* cancel = nullptr;
+    bool halt = false, lose_monitor = false;
+
+    explicit Start(std::stop_source monitor = {})
+        : hard(std::move(monitor)), first{phase(kPlans.generation), {}, 10, hard.get_token()} {
+        first.runtime.fill(7);
+        sample.room.available.fill(45); // 10 + 20 + 5 + 3 + 7, no soft cushion
+    }
+    auto open(auto&& acquire, const std::shared_ptr<Package>& package, std::stop_token request = {}) {
+        return Instance::open(first, [&] {
+            ++observations;
+            if (cancel) cancel->request_stop();
+            if (halt) hard.request_stop();
+            if (lose_monitor) hard = std::stop_source(std::nostopstate);
+            return sample;
+        }, acquire, package, "fixture", request);
+    }
+};
+
+void before_acquire() {
+    auto package = std::make_shared<Package>();
+    package->stale = true;
+    Start s;
+    int calls = 0;
+    auto acquire = [&](std::stop_token) { ++calls; return std::make_unique<Lease>(Layout::D1io, s.hard); };
+    auto open = [&] { return s.open(acquire, package); };
+    RequireThrows<std::runtime_error>(open);
+    TEST_REQUIRE(package->validations == 1 && !s.observations && !calls && !package->opens);
+    package->stale = false;
+    for (size_t r = 0; r < s.first.runtime.size(); ++r) {
+        s = Start{};
+        s.first.runtime[r].reset();
+        auto a = refusal(open);
+        TEST_REQUIRE(a.reason == Refusal::UnknownBound && a.limiting == static_cast<Resource>(r));
+        s.first.runtime[r] = UINT64_MAX;
+        TEST_REQUIRE(refusal(open).reason == Refusal::UnknownBound);
+        s.first.runtime[r] = 7;
+        s.sample.room.available[r].reset();
+        TEST_REQUIRE(refusal(open).reason == Refusal::MissingSample);
+        s.sample.room.available[r] = 44;
+        a = refusal(open);
+        TEST_REQUIRE(a.reason == Refusal::Insufficient && a.deficit == 1 && a.limiting == static_cast<Resource>(r));
+        s.sample.room.temporary[r] = 1;
+        TEST_REQUIRE(refusal(open).reason == Refusal::Transient);
+        s.first.application.bounds[r].reset();
+        TEST_REQUIRE(refusal(open).reason == Refusal::UnknownBound);
+    }
+    s = Start{};
+    s.sample.room.oldest_ms = 84;
+    TEST_REQUIRE(refusal(open).reason == Refusal::Stale);
+    s.sample.room.oldest_ms = 96;
+    TEST_REQUIRE(refusal(open).reason == Refusal::Stale);
+    s = Start{};
+    s.first.age_ms = 0;
+    TEST_REQUIRE(refusal(open).reason == Refusal::Stale);
+    s = Start{};
+    ++s.sample.room.identity;
+    TEST_REQUIRE(refusal(open).reason == Refusal::Identity);
+    s = Start{};
+    s.first.hard_stop = {};
+    TEST_REQUIRE(refusal(open).reason == Refusal::HardStop);
+    s = Start{};
+    s.lose_monitor = true;
+    TEST_REQUIRE(refusal(open).reason == Refusal::HardStop && !calls);
+    for (bool halt : {false, true}) {
+        s = Start{};
+        std::stop_source caller;
+        s.cancel = &caller;
+        s.halt = halt;
+        auto run = [&] { s.open(acquire, package, caller.get_token()); };
+        if (halt) TEST_REQUIRE(refusal(run).reason == Refusal::HardStop);
+        else RequireThrows<TextCancelled>(run);
+    }
+    TEST_REQUIRE(!calls && !package->opens && !Lease::live && !Instance::try_retire());
+    // A different monitor or generation cannot take over the admitted work.
+    s = Start{};
+    RequireThrows<std::invalid_argument>([&] {
+        s.open([](std::stop_token) { return std::make_unique<Lease>(Layout::D1io); }, package);
+    });
+    s.sample.room.identity = ++s.first.application.identity;
+    RequireThrows<std::invalid_argument>(open);
+    s = Start{};
+    s.sample.now_ms = s.sample.room.oldest_ms = 101; // reservation prepared before preflight
+    RequireThrows<std::invalid_argument>(open);
+    TEST_REQUIRE(calls == 2 && !package->opens && !Lease::live);
+    s = Start{};
+    // The reservation timestamp alone can conceal a pre-activation reading.
+    RequireThrows<std::invalid_argument>([&] {
+        s.open([&](std::stop_token stop) {
+            auto lease = acquire(stop);
+            Budget b(Layout::D1io);
+            b.before[1].oldest_ms = 94; // six ms old, but before the first-call check
+            lease->binding.reservation = b.reserve();
+            return lease;
+        }, package);
+    });
+    TEST_REQUIRE(calls == 3 && !package->opens && !Lease::live);
+    s = Start{};
+    auto stop_during_acquire = [&](std::stop_token stop) {
+        auto lease = acquire(stop);
+        s.hard.request_stop();
+        TEST_REQUIRE(stop.stop_requested());
+        return lease;
+    };
+    TEST_REQUIRE(refusal([&] { s.open(stop_during_acquire, package); }).reason == Refusal::HardStop);
+    TEST_REQUIRE(calls == 4 && !package->opens && !Lease::live);
+    for (bool halt : {false, true}) {
+        s = Start{};
+        std::stop_source request;
+        auto interrupted = [&](std::stop_token stop) -> std::unique_ptr<Lease> {
+            request.request_stop();
+            if (halt) s.hard.request_stop();
+            TEST_REQUIRE(stop.stop_requested());
+            throw TextCancelled(); // the combined token cannot say which one fired
+        };
+        auto run = [&] { s.open(interrupted, package, request.get_token()); };
+        if (halt) TEST_REQUIRE(refusal(run).reason == Refusal::HardStop);
+        else RequireThrows<TextCancelled>(run);
+    }
+}
+
 void occupied(const std::shared_ptr<Package>& package) {
     int calls = 0;
+    Start s;
     RequireThrows<std::logic_error>([&] {
-        Instance::open([&] { ++calls; return std::unique_ptr<Lease>(); }, package, "fixture", {});
+        s.open([&](std::stop_token) { ++calls; return std::unique_ptr<Lease>(); }, package);
     });
-    TEST_REQUIRE(!calls);
+    TEST_REQUIRE(!calls && !s.observations);
 }
 
 void retirement() {
     auto package = std::make_shared<Package>();
     // Even an early rejection cannot credit a release that has not succeeded.
-    auto acquire = [] {
-        auto lease = std::make_unique<Lease>(Layout::D1io);
+    Start s;
+    auto acquire = [&](std::stop_token) {
+        auto lease = std::make_unique<Lease>(Layout::D1io, s.hard);
         lease->available.reset();
         lease->released = false;
         return lease;
     };
-    RequireThrows<TextRefused>([&] { Instance::open(acquire, package, "fixture", {}); });
+    RequireThrows<TextRefused>([&] { s.open(acquire, package); });
     std::weak_ptr<Package> files = package;
     package.reset();
     TEST_REQUIRE(!files.expired() && Lease::live && Lease::live->releases == 1);
@@ -255,20 +385,25 @@ void retirement() {
     TEST_REQUIRE(first != second && !Lease::live && files.expired());
     TEST_REQUIRE(!Instance::try_retire());
     int attempts = 0;
-    auto denied = [&]() -> std::unique_ptr<Lease> {
+    auto denied = [&](std::stop_token) -> std::unique_ptr<Lease> {
         ++attempts;
         throw std::runtime_error("no allocation");
     };
     for (int i = 0; i < 2; ++i)
-        RequireThrows<std::runtime_error>([&] { Instance::open(denied, std::make_shared<Package>(), "fixture", {}); });
+        RequireThrows<std::runtime_error>([&] { s.open(denied, std::make_shared<Package>()); });
     TEST_REQUIRE(attempts == 2);
+}
+
+auto open_fixture(std::unique_ptr<Lease> lease, const std::shared_ptr<Package>& package, std::stop_token stop) {
+    Start s(lease ? lease->hard : std::stop_source{});
+    return s.open([&](std::stop_token) { return std::move(lease); }, package, stop);
 }
 
 void denied() {
     auto package = std::make_shared<Package>();
     std::unique_ptr<Lease> lease;
     auto open = [&](std::stop_token stop = {}) {
-        return Instance::open([&] { return std::move(lease); }, package, "fixture", stop);
+        return open_fixture(std::move(lease), package, stop);
     };
     RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
@@ -288,10 +423,11 @@ void denied() {
     bad.profile.phases[2].bounds[index(Resource::Locked)].reset();
     RequireThrows<TextRefused>([&] { bad.reserve(); });
     lease->binding.ep.max_compile_calls = 1;
-    TEST_REQUIRE(!lease->binding.reservation.matches(lease->binding));
+    TEST_REQUIRE(!lease->binding.reservation.matches(lease->binding, 95));
     Budget cold(Layout::D1io);
     cold.profile.max_compile_calls = 1;
-    TEST_REQUIRE(cold.reserve().matches(lease->binding));
+    TEST_REQUIRE(cold.reserve().matches(lease->binding, 95));
+    TEST_REQUIRE(!cold.reserve().matches(lease->binding, 99));
     RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->binding.device++;
@@ -315,7 +451,7 @@ void integration() {
     auto package = std::make_shared<Package>();
     package->dir = &directory;
     auto lease = std::make_unique<Lease>(Layout::D1io);
-    auto open = [&] { return Instance::open([&] { return std::move(lease); }, package, "fixture", {}); };
+    auto open = [&] { return open_fixture(std::move(lease), package, {}); };
     auto& device = *lease;
     {
         TextBackend<Instance> backend(open());
@@ -409,6 +545,7 @@ int main(int argc, char** argv) {
     if (argc != 1) return 2;
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
+    RunTest(before_acquire, "preflight before acquisition: package, ten independent bounds, stops and monitor handoff");
     RunTest(denied, "reject mismatched compile allowance, bad lease, telemetry or uncovered phases before IO");
     RunTest(retirement, "retain charge and files until release, reject second acquisition, recover after denial");
 }
