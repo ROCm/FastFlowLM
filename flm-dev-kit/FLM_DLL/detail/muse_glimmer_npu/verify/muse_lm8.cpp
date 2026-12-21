@@ -10,6 +10,7 @@
 #include "../muse_glimmer_cpu_functions.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
@@ -294,7 +295,7 @@ void muse_lm8::argmax(int T, int vocab, int* out) {
                                                _mm512_loadu_ps(yp + 2 * Y_PASS + 16 * q));
                 __mmask16 k = _mm512_cmp_ps_mask(v, _mm512_load_ps(zlo + 16 * q), _CMP_GE_OQ);
                 while (k) {
-                    const int l = 16 * q + __builtin_ctz(k);
+                    const int l = 16 * q + std::countr_zero((unsigned)k);
                     k &= k - 1;
                     if (f[l] == INT32_MAX && dec(yp[l] + yp[l + Y_PASS] + yp[l + 2 * Y_PASS]) == tgt[l / 8]) f[l] = blk * 8 + l % 8;
                 }

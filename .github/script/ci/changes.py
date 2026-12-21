@@ -4525,11 +4525,15 @@ def xclbin_folder_models(head_catalog: dict[str, dict]) -> dict[str, dict]:
 #              package or a package holding dspark_weight.q4nx, which
 #              lfm3:1.7b's does not: dspark.xclbin, lm_head_8.xclbin and
 #              verify.xclbin
+#   muse-glimmer1.5  muse_glimmer_npu spec_load returns without a draft
+#              package, before spec_make_verify loads verify.xclbin and
+#              muse_verify.switches
 DRAFT_ONLY_SLOTS = {
     "qwen3.5": frozenset({"verify.xclbin", "qwen3_5_verify.switches"}),
     "qwen4": frozenset({"verify.xclbin"}),
     "inkling-2": frozenset({"dflash2.xclbin", "verify.xclbin", "inkling2_verify.switches"}),
     "lfm3": frozenset({"dspark.xclbin", "lm_head_8.xclbin", "verify.xclbin"}),
+    "muse-glimmer1.5": frozenset({"verify.xclbin", "muse_verify.switches"}),
 }
 # The slots an engine loads only without a draft package, whose drafter
 # replaces what they run, by the same family, read the same way:
