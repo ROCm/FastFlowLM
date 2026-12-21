@@ -803,6 +803,41 @@ void flint_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& j
     lap(elf_us, "ELF");
 }
 
+hrx::run flint_prefill_overlay::submit_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
+                                              unsigned sync) {
+    batch_slot& s = *slots.at(slot);
+    if (s.x_elems == 0) return hrx::run();
+    if (s.from != configured) {
+        throw std::logic_error("flint_prefill_overlay: batch run prepared for another op of the array");
+    }
+    assert(x.size() >= s.x_elems && y.size() >= s.y_elems);
+    stopwatch sw;
+    if (sync & SYNC_X) x.sync_to_device(s.x_elems);
+    sw.lap(sync_us, "submit", "sync x");
+    hrx::run r = s.app.start_for_state(y, x, weights);
+    configured = after(OP_DQ);
+    sw.lap(run_us, "submit", "submit");
+    return r;
+}
+
+void flint_prefill_overlay::complete_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
+                                            unsigned sync, hrx::run& r) {
+    batch_slot& s = *slots.at(slot);
+    if (s.x_elems == 0) return;
+    stopwatch sw;
+    // The retry has to be synchronous: it re-runs from a full switch, and after a
+    // failure HRX has rebuilt its contexts, so nothing else may be in flight. The
+    // caller drains the pipeline before calling this on a run it means to retry.
+    run_again_on_failure("dequant_mm batch", r.wait(), configured, [&]() {
+        prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu);   // from a full switch now
+        return s.app.run_for_state(y, x, weights);
+    });
+    configured = after(OP_DQ);
+    sw.lap(run_us, "submit", "run");
+    if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
+    sw.lap(sync_us, "submit", "sync y");
+}
+
 void flint_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
                                              unsigned sync) {
     batch_slot& s = *slots.at(slot);

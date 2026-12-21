@@ -348,6 +348,26 @@ public:
         return run.wait();
     }
 
+    ///@brief run_for_state split in two, so a caller can submit the next run while
+    ///       this one is still executing. The returned run must be waited on, in
+    ///       submission order -- the stream is in-order and so is its timeline.
+    ///@see hrx::run::start, hrx::run::wait
+    template<typename... BoArgs>
+    hrx::run start_for_state(BoArgs&&... args){
+        if (this->module_valid == false || this->ctrl_seq->sequence_valid() == false || this->module_version != this->ctrl_seq->sequence_version()) {
+            this->_setup_kernel();
+        }
+        hrx::run run = this->_create_hrx_run();
+        std::array<bytes*, sizeof...(BoArgs)> bo_args = { bound_arg_buf(args)... };
+        std::array<size_t, sizeof...(BoArgs)> bo_offs = { bound_arg_off(args)... };
+        for (size_t i = 0; i < sizeof...(args); i++){
+            assert(bo_offs[i] <= bo_args[i]->bo().size());
+            run.add_binding(bo_args[i]->bo().handle(), bo_offs[i], bo_args[i]->bo().size() - bo_offs[i]);
+        }
+        run.start();
+        return run;
+    }
+
     ///@brief Operator() for running the kernel
     ///@param args arguments, shall be the buffers with real bo
     ///@see hrx::run

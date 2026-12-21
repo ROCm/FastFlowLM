@@ -170,6 +170,14 @@ public:
     ///        syncs; the caller syncs the others itself, or the host never touches them
     enum : unsigned { SYNC_NONE = 0, SYNC_X = 1, SYNC_Y = 2, SYNC_XY = 3 };
     void run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights, unsigned sync = SYNC_XY);
+
+    /// \brief run_batch split in two, so the caller can submit the next run while
+    ///        this one executes. Waits must be in submission order (in-order stream).
+    /// \note complete_batch() may retry the run from a full switch, which is
+    ///       synchronous and assumes nothing else is in flight: drain first.
+    hrx::run submit_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights, unsigned sync);
+    void complete_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights, unsigned sync,
+                        hrx::run& r);
     /// \brief at least n slots (not while any prepare / run is in flight)
     void batch_slots(int n);
     int current_op() const { return configured; }

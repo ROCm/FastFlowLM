@@ -296,6 +296,9 @@ struct PhaseAccum {
     // npu_idle = scope_wall - busy_now_delta). Reusable by any engine for
     // fine-grained host<->device idle attribution; see busy_now() below.
     double total_busy_ms = 0.0;
+    // Runs submitted and not yet drained. APPENDED after every field above so the
+    // struct prefix stays binary-compatible with the shared singleton.
+    int in_flight_ = 0;
     void reset() {
         prefill_ms = decode_ms = other_ms = 0.0;
         prefill_n = decode_n = other_n = 0;
@@ -315,6 +318,18 @@ struct PhaseAccum {
             device_running = true;
             segment_start = std::chrono::steady_clock::now();
         }
+    }
+    // Submit-ahead: with more than one run outstanding the first drain does not mean
+    // the device went idle, so the segment has to stay open until the last one lands.
+    // Counted, not boolean, because note_flush() coalesces into an open segment.
+    void note_submitted() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        ++in_flight_;
+    }
+    bool note_drained_keep_open() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        if (in_flight_ > 0) --in_flight_;
+        return in_flight_ > 0;
     }
     // Close the current device-busy segment when its draining stream wait returns.
     void note_busy_done() {
@@ -402,6 +417,21 @@ inline hrx_status_t timed_stream_wait() {
                     std::chrono::steady_clock::now() - t0).count();
     ph_accum().note(ms);
     ph_accum().note_busy_done();  // close the device-busy segment this wait drained
+    return s;
+}
+
+// timed_stream_wait() for ONE submitted point rather than the stream's current
+// position: with submit-ahead the stream has already moved past this run, and
+// waiting for the whole stream would wait for the later ones too.
+inline hrx_status_t timed_stream_wait_on(hrx_timeline_point_t point, bool last) {
+    auto t0 = std::chrono::steady_clock::now();
+    hrx_status_t s = hrx_stream_wait_on(rt().stream, point);
+    double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+    ph_accum().note(ms);
+    // the device is still executing the runs behind this one; the segment they
+    // share closes when the last of them drains
+    if (last) ph_accum().note_busy_done();
     return s;
 }
 
@@ -972,6 +1002,10 @@ public:
     hrx_executable_t exe_ = nullptr;
     uint32_t ord_ = 0;
     std::vector<hrx_buffer_ref_t> binds_;
+    // where start() put this run on the stream timeline, so wait() can drain
+    // exactly it even when later runs are already submitted behind it
+    hrx_timeline_point_t point_{};
+    bool have_point_ = false;
 
     run() = default;
     explicit run(hrx_executable_t exe, uint32_t ord) : exe_(exe), ord_(ord) {}
@@ -980,7 +1014,8 @@ public:
     }
 
     run(const run& other)
-        : exe_(other.exe_), ord_(other.ord_), binds_(other.binds_) {
+        : exe_(other.exe_), ord_(other.ord_), binds_(other.binds_),
+          point_(other.point_), have_point_(other.have_point_) {
         if (exe_) hrx_executable_retain(exe_);
     }
 
@@ -991,12 +1026,16 @@ public:
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = other.binds_;
+        point_ = other.point_;
+        have_point_ = other.have_point_;
         return *this;
     }
 
     run(run&& other) noexcept
-        : exe_(other.exe_), ord_(other.ord_), binds_(std::move(other.binds_)) {
+        : exe_(other.exe_), ord_(other.ord_), binds_(std::move(other.binds_)),
+          point_(other.point_), have_point_(other.have_point_) {
         other.exe_ = nullptr;
+        other.have_point_ = false;
     }
 
     run& operator=(run&& other) noexcept {
@@ -1005,7 +1044,10 @@ public:
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = std::move(other.binds_);
+        point_ = other.point_;
+        have_point_ = other.have_point_;
         other.exe_ = nullptr;
+        other.have_point_ = false;
         return *this;
     }
 
@@ -1055,13 +1097,21 @@ public:
         hrx_status_t s = hrx_stream_flush(rt().stream);
         tracer().slice("dispatch", "hrx_stream_flush", _t_flush,
                        std::chrono::steady_clock::now());
-        if (!hrx_report(s, "run::start hrx_stream_flush"))
+        if (!hrx_report(s, "run::start hrx_stream_flush")) {
             ph_accum().note_flush();  // device starts executing at submit
+            // Where this run lands on the stream's timeline. Only needed to wait for
+            // it specifically, which only submit-ahead does; it costs a load.
+            have_point_ = hrx_status_is_ok(
+                hrx_stream_get_timeline_position(rt().stream, &point_));
+            ph_accum().note_submitted();
+        }
     }
 
     ert_cmd_state wait() {
         const auto _t_w = std::chrono::steady_clock::now();
-        hrx_status_t s = timed_stream_wait();
+        const bool last = !ph_accum().note_drained_keep_open();
+        hrx_status_t s = have_point_ ? timed_stream_wait_on(point_, last)
+                                     : timed_stream_wait();
         // the drain closes the device-busy segment; anything after it is host-only
         const auto _t_mk = std::chrono::steady_clock::now();
         tracer().slice("dispatch", "stream wait", _t_w, _t_mk);
