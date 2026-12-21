@@ -150,6 +150,52 @@ void replay() {
     f.service.finish();
 }
 
+void replay_admission() {
+    Fixture f;
+    std::vector<int> ids{10, 11};
+    f.service.begin({ids, 2}, {});
+    f.engine.prefill(ids);
+    f.engine.forward(12);
+    f.service.finish();
+    // A live continuation takes a new prompt checkpoint containing an
+    // original decode row, then diverges from the next requested suffix.
+    ids.insert(ids.end(), {12, 13});
+    f.service.begin({ids, 2}, {});
+    std::vector<int> suffix{13};
+    f.engine.prefill(suffix);
+    TEST_REQUIRE(f.engine.checkpoint() == 4);
+    f.engine.forward(14);
+    f.service.finish();
+    ids.push_back(15);
+    f.gen.decode = Assessment{Condition::Critical, Refusal::Stale, {}, 0, 0};
+    const auto before = f.gen.state;
+    RequireThrows<TextRefused>([&] { f.service.begin({ids, 1}, {}); });
+    TEST_REQUIRE(f.engine.get_current_context_length() == 5 && f.gen.runs == 4);
+    TEST_REQUIRE(f.gen.state == before && !f.service.replayed_tokens());
+    // Keeping a longer live prefix does not replay that checkpoint.
+    auto live = ids;
+    live.back() = 14;
+    live.push_back(16);
+    f.service.begin({live, 1}, {});
+    TEST_REQUIRE(!f.service.should_restore());
+    suffix[0] = 16;
+    f.engine.prefill(suffix);
+    f.service.finish();
+    TEST_REQUIRE(f.gen.runs == 5 && !f.service.replayed_tokens());
+    f.gen.decode.reset();
+    f.service.begin({ids, 1}, {});
+    TEST_REQUIRE(f.service.should_restore());
+    f.gen.decode = Assessment{Condition::Critical, Refusal::MissingSample, {}, 0, 0};
+    RequireThrows<TextRefused>([&] { f.engine.restore(); });
+    TEST_REQUIRE(f.engine.get_current_context_length() == 6 && f.gen.runs == 5);
+    f.gen.decode.reset();
+    TEST_REQUIRE(f.engine.restore() == 4);
+    suffix[0] = 15;
+    f.engine.prefill(suffix);
+    f.service.finish();
+    TEST_REQUIRE(f.service.replayed_tokens() == 4 && f.gen.runs == 9 && f.gen.heads == 6);
+}
+
 void between_calls() {
     Fixture f;
     std::vector<int> ids{10, 11}, first{10};
@@ -256,6 +302,7 @@ void independent_stop() {
 int main() {
     RunTest(contract, "real causal_lm ABI, no NPU or foreign state, exact IDs and single-use skip hint");
     RunTest(replay, "FLM sampler, first token, live prefix, replay debit and next token vs uninterrupted");
+    RunTest(replay_admission, "one-token turns must budget saved decode rows only when replaying them");
     RunTest(between_calls, "abort partial prefill, reject EOS forward and rebuild an identical prompt");
     RunTest(admission, "2047+1, stale identity, missing telemetry and late pressure before submission");
     RunTest(cancellation, "drained stop and clean next turn, uncertain drain and invalid row quarantine");

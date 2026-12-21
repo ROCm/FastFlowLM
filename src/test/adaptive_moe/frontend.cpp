@@ -35,7 +35,7 @@ struct Script {
     size_t runs = 0, heads = 0, replay = 0, decodes = 0;
     std::stop_source* cancel = nullptr;
     Refusal refusal = Refusal::None;
-    bool uncertain = false;
+    bool uncertain = false, missing_decode = false;
     bool stale = false;
 };
 
@@ -52,7 +52,9 @@ struct Generation {
         if (script.stale) throw std::runtime_error("stale test package");
         files->check_current(folder);
     }
-    Assessment check(Phase) const {
+    Assessment check(Phase phase) const {
+        if (phase == Phase::Decode && script.missing_decode)
+            return {Condition::Critical, Refusal::MissingSample, Resource::Locked, 0, 0};
         if (script.refusal != Refusal::None)
             return {Condition::Critical, script.refusal, Resource::Locked, 1, 0};
         return {Condition::Normal, Refusal::None, {}, 0, 0};
@@ -349,6 +351,44 @@ struct Wire {
     }
 };
 
+void replay_guard(AutoModel& model, Script& s) {
+    auto& frontend = dynamic_cast<TextChat&>(model);
+    const int token = model.encode_text("2").at(0);
+    auto input = question("Hello", 2);
+    std::ostringstream out;
+    for (int turn = 0; turn < 2; ++turn) {
+        chat_meta_info_t meta;
+        meta.restore_allowed = true;
+        s.answers = {token, eos};
+        TEST_REQUIRE(model.generate_with_prompt(meta, input, 2, out) == "2");
+        if (turn) TEST_REQUIRE(meta.cached_prompt_tokens == 25);
+        input.messages.push_back({{"role", "assistant"}, {"content", turn ? "3" : "2"}});
+        input.messages.push_back({{"role", "user"}, {"content", "And now?"}});
+    }
+    // The third request diverges after the second prompt's checkpoint.
+    // Replaying it must include the decode of the first assistant reply.
+    input.requested_max_new_tokens = 1;
+    const auto resident = model.get_history().second;
+    const auto before = s.runs, replay = s.replay;
+    int changes = 0;
+    std::stop_source source;
+    s.missing_decode = true;
+    Wire wire(true);
+    chat_meta_info_t denied;
+    denied.restore_allowed = true;
+    wire.failure([&] { frontend.insert_text(denied, input, source.get_token(), [&] { ++changes; }); }, 500, false);
+    TEST_REQUIRE(!changes && s.runs == before && !wire.done && wire.events.empty());
+    TEST_REQUIRE(s.consumed == resident && model.get_history().second == resident);
+    // With restore explicitly disabled, the same request needs only prefill.
+    chat_meta_info_t fresh;
+    s.answers = {eos};
+    TEST_REQUIRE(frontend.insert_text(fresh, input, source.get_token(), [&] { ++changes; }));
+    TEST_REQUIRE(model.generate(fresh, 1, out).empty() && fresh.generated_tokens == 1);
+    TEST_REQUIRE(changes == 1 && !fresh.cached_prompt_tokens && s.replay == replay);
+    s.missing_decode = false;
+    std::cout << "PASS one-token continuation budgets replayed decode before settings; no replay when disabled\n";
+}
+
 void protocol(AutoModel& model, Script& s) {
     const auto token = model.encode_text("2").at(0);
     auto& frontend = dynamic_cast<TextChat&>(model);
@@ -580,6 +620,7 @@ int main(int argc, char** argv) try {
     std::cout << "PASS paired registries, seven early denials before file open, one prepare, no path tokenizer\n";
     turns(*model, script);
     cancel(*model, script);
+    replay_guard(*model, script);
     protocol(*model, script);
     errors(*model, script);
     flm::file_access::SetOpenObserver({});

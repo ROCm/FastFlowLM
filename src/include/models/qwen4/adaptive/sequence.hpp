@@ -54,6 +54,14 @@ public:
         return std::ranges::equal(live.first(saved_.tokens), prompt.first(saved_.tokens));
     }
 
+    // A prompt checkpoint can extend a live prefix that consumed earlier
+    // assistant tokens with the decode plan. Replay keeps those phases.
+    bool checkpoint_uses_decode() const {
+        require_idle();
+        return std::any_of(chunks_.begin(), chunks_.begin() + saved_.chunks,
+                           [](Chunk c) { return c.phase == Phase::Decode; });
+    }
+
     int checkpoint() {
         if (state_ != State::Ready || !live_.tokens)
             throw std::logic_error("no completed Qwen4 step");

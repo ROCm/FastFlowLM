@@ -190,10 +190,10 @@ private:
         bool started = false;
         try {
             if (cancelled()) throw TextCancelled();
-            engine.begin(prompt, stop);
+            engine.begin(prompt, stop, meta.restore_allowed);
             started = true;
             if (configure) configure();
-            if (meta.restore_allowed && engine.should_restore()) {
+            if (engine.should_restore()) {
                 const int count = lm_engine->restore();
                 if (count <= 0 || count != static_cast<int>(checkpoint_his.size()) ||
                     checkpoint_his.size() >= prompt.ids.size() ||

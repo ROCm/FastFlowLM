@@ -58,7 +58,7 @@ public:
 
     // Call with the authenticated rendering before altering frontend history.
     // _shared_insert erases a prefix from its input, so hold a bounded copy.
-    void begin(const TextPrompt& prompt, std::stop_token stop) {
+    void begin(const TextPrompt& prompt, std::stop_token stop, bool restore_allowed = true) {
         require(Turn::Idle);
         const auto n = prompt.ids.size();
         if (!n || n >= attention_capacity || prompt.output_tokens < 1 ||
@@ -67,12 +67,9 @@ public:
             throw std::invalid_argument("invalid Qwen4 prompt or output budget");
         check_text_stop(stop, owner_->hard_stopped());
         owner_->check_current();
-        const auto prefill = check(Phase::Prefill);
-        if (!allowed(prefill) && prefill.reason != Refusal::Transient) throw TextRefused(prefill);
-        // A retry cannot fix an independently disqualified decode phase.
-        if (prompt.output_tokens > 1) admit(Phase::Decode);
-        check_text_stop(stop, owner_->hard_stopped());
-        if (!allowed(prefill)) throw TextRefused(prefill);
+        const bool restore = restore_allowed && sequence_.should_restore(prompt.ids);
+        admit_prompt(prompt.output_tokens > 1 || (restore && sequence_.checkpoint_uses_decode()), stop);
+        restore_ = restore;
         std::ranges::copy(prompt.ids, expected_.begin());
         count_ = n;
         remaining_ = prompt.output_tokens;
@@ -82,7 +79,7 @@ public:
 
     bool should_restore() const {
         require(Turn::Prompt);
-        return sequence_.should_restore(prompt());
+        return restore_ && sequence_.should_restore(prompt());
     }
 
     void finish() {
@@ -157,6 +154,14 @@ private:
     void admit(Phase phase) const {
         if (const auto a = check(phase); !allowed(a)) throw TextRefused(a);
     }
+    void admit_prompt(bool decode, std::stop_token stop) const {
+        const auto prefill = check(Phase::Prefill);
+        if (!allowed(prefill) && prefill.reason != Refusal::Transient) throw TextRefused(prefill);
+        // A retry cannot fix an independently disqualified decode phase.
+        if (decode) admit(Phase::Decode);
+        check_text_stop(stop, owner_->hard_stopped());
+        if (!allowed(prefill)) throw TextRefused(prefill);
+    }
 
     buffer<bf16> consume(Phase phase, std::span<const int> ids, bool logits) {
         std::optional<Assessment> refused;
@@ -213,7 +218,7 @@ private:
     int restore() override {
         if (!should_restore()) return -1;
         check_text_stop(stop_, owner_->hard_stopped());
-        admit(Phase::Prefill);
+        admit_prompt(sequence_.checkpoint_uses_decode(), stop_);
         return sequence_.restore(plans_);
     }
     void clear_context() override {
@@ -244,7 +249,7 @@ private:
     int remaining_ = 0;
     std::stop_token stop_;
     Turn turn_ = Turn::Idle;
-    bool skip_ = false;
+    bool skip_ = false, restore_ = false;
 };
 
 } // namespace flm::qwen4::adaptive
