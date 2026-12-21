@@ -24,6 +24,13 @@ struct TextRefused : std::runtime_error {
     explicit TextRefused(Assessment a) : std::runtime_error("Qwen4 text request not admitted"), assessment(a) {}
 };
 
+inline constexpr Assessment kHardStop{Condition::Critical, Refusal::HardStop, {}, 0, 0};
+
+inline void check_text_stop(std::stop_token request, bool hard) {
+    if (hard) throw TextRefused(kHardStop);
+    if (request.stop_requested()) throw TextCancelled();
+}
+
 /// Generation owns the prepared decoder, leases and drain policy. Its check()
 /// must revalidate identity and headroom, and its run() must observe the
 /// request stop and any independent hard stop through completion. Single owner.
@@ -58,11 +65,14 @@ public:
             prompt.output_tokens > attention_capacity - static_cast<int>(n) ||
             std::ranges::any_of(prompt.ids, [](int id) { return id < 0 || id >= kTextRows; }))
             throw std::invalid_argument("invalid Qwen4 prompt or output budget");
-        if (stop.stop_requested()) throw TextCancelled();
+        check_text_stop(stop, owner_->hard_stopped());
         owner_->check_current();
-        admit(Phase::Prefill);
+        const auto prefill = check(Phase::Prefill);
+        if (!allowed(prefill) && prefill.reason != Refusal::Transient) throw TextRefused(prefill);
+        // A retry cannot fix an independently disqualified decode phase.
         if (prompt.output_tokens > 1) admit(Phase::Decode);
-        if (stop.stop_requested()) throw TextCancelled();
+        check_text_stop(stop, owner_->hard_stopped());
+        if (!allowed(prefill)) throw TextRefused(prefill);
         std::ranges::copy(prompt.ids, expected_.begin());
         count_ = n;
         remaining_ = prompt.output_tokens;
@@ -77,8 +87,10 @@ public:
 
     void finish() {
         require(Turn::Output);
-        if (stop_.stop_requested()) {
+        const bool hard = owner_->hard_stopped();
+        if (hard || stop_.stop_requested()) {
             abort();
+            if (hard) throw TextRefused(kHardStop);
             throw TextCancelled();
         }
         end();
@@ -104,6 +116,17 @@ private:
     // The registry passes only ModelBackend to AutoModel. Carry the validated
     // text owners with this generation until the paired frontend takes them.
     const auto& package() const { return owner_->package(); }
+
+    // There can be a gap between insert and the first write to the sink.
+    // Recheck the remaining work before publishing the pending sample.
+    void before_output(bool decode) const {
+        require(Turn::Output);
+        check_text_stop(stop_, owner_->hard_stopped());
+        if (decode) admit(Phase::Decode);
+        check_text_stop(stop_, owner_->hard_stopped());
+    }
+
+    bool stopping() const { return owner_->hard_stopped() || stop_.stop_requested(); }
 
     void end() {
         turn_ = Turn::Idle;
@@ -138,24 +161,29 @@ private:
     buffer<bf16> consume(Phase phase, std::span<const int> ids, bool logits) {
         std::optional<Assessment> refused;
         const auto rc = sequence_.consume(plans_, phase, ids, logits, [&](const TextStep& step) {
-            if (stop_.stop_requested()) return Drain::Cancelled;
+            if (stopping()) return Drain::Cancelled;
             const auto a = check(step.phase);
             if (!allowed(a)) {
                 refused = a;
                 return Drain::Cancelled; // between drained steps; no new submission
             }
-            if (stop_.stop_requested()) return Drain::Cancelled;
+            if (stopping()) return Drain::Cancelled;
             const auto result = owner_->run(step, a.pressure, stop_);
             if (result != Drain::Complete) return result;
-            if (stop_.stop_requested()) return Drain::Cancelled;
+            if (stopping()) return Drain::Cancelled;
             if (step.logits) write_sampling_logits(owner_->logits(), row_);
-            return stop_.stop_requested() ? Drain::Cancelled : Drain::Complete;
+            return stopping() ? Drain::Cancelled : Drain::Complete;
         });
         if (rc != Drain::Complete) {
+            const auto request = stop_;
             end();
+            if (rc != Drain::Cancelled) throw std::runtime_error("Qwen4 text execution not drained");
+            // Cancelled describes a drained operation, not who stopped it.
+            // Only the request's own stop may become a clean client abort.
+            if (owner_->hard_stopped()) throw TextRefused(kHardStop);
             if (refused) throw TextRefused(*refused);
-            if (rc == Drain::Cancelled) throw TextCancelled();
-            throw std::runtime_error("Qwen4 text execution not drained");
+            if (request.stop_requested()) throw TextCancelled();
+            throw TextRefused(kHardStop);
         }
         if (!logits) return {};
         --remaining_; // prefill's first sample counts too; only FLM samples
@@ -179,12 +207,12 @@ private:
     int get_current_context_length() override { return static_cast<int>(sequence_.history().size()); }
     int checkpoint() override {
         require(Turn::Output);
-        if (stop_.stop_requested()) throw TextCancelled();
+        check_text_stop(stop_, owner_->hard_stopped());
         return sequence_.checkpoint();
     }
     int restore() override {
         if (!should_restore()) return -1;
-        if (stop_.stop_requested()) throw TextCancelled();
+        check_text_stop(stop_, owner_->hard_stopped());
         admit(Phase::Prefill);
         return sequence_.restore(plans_);
     }

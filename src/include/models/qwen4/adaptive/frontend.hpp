@@ -23,6 +23,14 @@ class TextFrontend final : public AutoModel {
     [[noreturn]] static void invalid(const char* why) {
         throw ModelRequestError(400, false, why, "invalid_request_error");
     }
+    [[noreturn]] static void refused(const Assessment& a, bool cleared) {
+        // Retry-After belongs to the server's existing 503 writer, never
+        // to a partially executed turn or an unproven shortage.
+        if (!cleared && a.reason == Refusal::Transient && a.pressure == Condition::Critical &&
+            a.limiting && *a.limiting < Resource::Count && a.deficit)
+            throw ModelRequestError(503, false, "Temporary Qwen4 resource pressure", "service_unavailable_error");
+        throw ModelRequestError(500, cleared, "Qwen4 execution refused by resource guard", "server_error");
+    }
     Service& service() const {
         _shared_guard_poisoned();
         auto* handle = dynamic_cast<Service*>(backend_.get());
@@ -31,7 +39,6 @@ class TextFrontend final : public AutoModel {
     }
     void abort(Service& backend, chat_meta_info_t& meta) {
         pending_ = nullptr;
-        active_ = {};
         meta.insert_sample_pending = false;
         backend.abort();
         _shared_after_inference_failure(backend.poisoned());
@@ -143,7 +150,7 @@ public:
     }
     void clear_context() override {
         pending_ = nullptr;
-        active_ = next_ = {};
+        next_ = {};
         if (lm_engine) AutoModel::clear_context();
     }
 
@@ -186,9 +193,11 @@ public:
                 throw std::logic_error("incomplete Qwen4 checkpoint");
             _checkpoint_history();
             allowance_ = prompt.output_tokens;
-            active_ = stop;
             pending_ = &meta;
             return true;
+        } catch (const TextRefused& e) {
+            if (started) abort(engine, meta);
+            refused(e.assessment, started);
         } catch (const TextCancelled&) {
             if (started) abort(engine, meta);
             meta.stop_reason = CANCEL_DETECTED;
@@ -204,15 +213,18 @@ public:
         if (pending_ != &meta) throw std::logic_error("Qwen4 generation requires its admitted turn");
         try {
             check_options(meta);
-            if (active_.stop_requested() || cancelled()) throw TextCancelled();
+            if (cancelled()) throw TextCancelled();
             const int count = limit > 0 ? std::min(limit, allowance_) : allowance_;
+            engine.before_output(count > 1 && !is_eos(last_token));
             meta.insert_sample_pending = false;
             auto text = _shared_generate(meta, count, os, cancelled);
             if (meta.stop_reason == CANCEL_DETECTED || cancelled()) throw TextCancelled();
             engine.finish();
             pending_ = nullptr;
-            active_ = {};
             return text;
+        } catch (const TextRefused& e) {
+            abort(engine, meta);
+            refused(e.assessment, true);
         } catch (const TextCancelled&) {
             abort(engine, meta);
             meta.stop_reason = CANCEL_DETECTED;
@@ -230,7 +242,7 @@ public:
 
 private:
     chat_meta_info_t* pending_ = nullptr; // identity only; never dereferenced
-    std::stop_token next_, active_;
+    std::stop_token next_;
     int allowance_ = 0;
 };
 

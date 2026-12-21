@@ -70,7 +70,11 @@ void denied() {
     RequireThrows<TextRefused>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->hard.request_stop();
-    RequireThrows<TextCancelled>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    RequireThrows<TextRefused>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
+    lease = std::make_unique<Lease>(Layout::D1io);
+    std::stop_source caller;
+    caller.request_stop();
+    RequireThrows<TextCancelled>([&] { Instance::open(std::move(lease), package, "fixture", caller.get_token()); });
     lease = std::make_unique<Lease>(Layout::D1io);
     lease->binding.decode.identity = lease->binding.prefill.identity;
     RequireThrows<std::invalid_argument>([&] { Instance::open(std::move(lease), package, "fixture", {}); });
@@ -121,7 +125,7 @@ void integration() {
         engine.clear_context();
         device.calls.stop_on_sync = &device.hard;
         const auto before = device.calls.fences;
-        RequireThrows<TextCancelled>([&] { engine.prefill(ids); });
+        RequireThrows<TextRefused>([&] { engine.prefill(ids); });
         TEST_REQUIRE(!backend.poisoned() && !engine.get_current_context_length());
         TEST_REQUIRE(device.calls.fences == before + 1 && device.calls.heads == 3);
         RequireThrows<TextRefused>([&] { backend.begin({ids, 1}, {}); });

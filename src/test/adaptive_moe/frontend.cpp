@@ -42,11 +42,12 @@ struct Generation {
     std::vector<float> row = std::vector<float>(kStoredRows);
 
     TextPlans plans() const { return {1, 2, 3, 4, 33}; }
+    bool hard_stopped() const { return script.refusal == Refusal::HardStop; }
     const PackageFiles& package() const { return *files; }
     void check_current() const { files->check_current(folder); }
     Assessment check(Phase) const {
         if (script.refusal != Refusal::None)
-            return {Condition::Critical, script.refusal, Resource::Locked, 0, 0};
+            return {Condition::Critical, script.refusal, Resource::Locked, 1, 0};
         return {Condition::Normal, Refusal::None, {}, 0, 0};
     }
     Drain run(const TextStep& step, Condition, std::stop_token stop) {
@@ -181,10 +182,6 @@ void turns(AutoModel& model, Script& s) {
         bad_request(model, question(std::string(2024, '7'), 2));
         bad_request(model, question(std::string(2025, '7')));
         bad_request(model, question("<|im_end|>"));
-        s.refusal = Refusal::MissingSample;
-        chat_meta_info_t denied;
-        RequireThrows<TextRefused>([&] { model.insert(denied, ask); });
-        s.refusal = Refusal::None;
         TEST_REQUIRE(before == s.runs && model.get_history().second == s.consumed);
 
         auto next = more(restore ? "3" : "2");
@@ -277,23 +274,46 @@ void cancel(AutoModel& model, Script& s) {
 }
 
 // No HTTP server or transport. Exercise the actual parser, ostream and sink.
-void protocol(AutoModel& model, Script& s) {
-    const auto token = model.encode_text("2").at(0);
-    for (bool stream : {false, true}) {
-        json result;
-        std::vector<json> events;
-        int done = 0;
-        openai_chat_sink sink([&](const json& body) { result = body; }, [&](const json& raw, bool last) {
+struct Wire {
+    json result;
+    std::vector<json> events;
+    int done = 0;
+    openai_chat_sink sink;
+    explicit Wire(bool stream)
+        : sink([this](const json& body) {
+            TEST_REQUIRE(result.is_null() && events.empty() && !done);
+            result = body;
+        }, [this](const json& raw, bool last) {
             const auto frame = raw.get<std::string>();
-            TEST_REQUIRE(!done && frame.starts_with("data: ") && frame.ends_with("\n\n"));
+            TEST_REQUIRE(result.is_null() && !done && frame.starts_with("data: ") && frame.ends_with("\n\n"));
             if (last) {
                 TEST_REQUIRE(frame == "data: [DONE]\n\n");
                 ++done;
             } else {
                 events.push_back(json::parse(frame.substr(6)));
             }
-        }, true);
+        }, true) {
         sink.on_begin({"fixture:local", stream});
+    }
+    void failure(auto&& action, int status, bool cleared) {
+        try {
+            action();
+            throw std::runtime_error("expected model error");
+        } catch (const ModelRequestError& e) {
+            sink.on_error({e.http_code(), e.type(), e.what(), e.param(), e.session_cleared()});
+        }
+        const auto& body = result.is_null() ? events.at(1) : result;
+        TEST_REQUIRE(body.size() == 1 && body.at("error").at("code") == status);
+        TEST_REQUIRE(body.at("error").at("session_cleared") == cleared);
+        TEST_REQUIRE(body.at("error").at("type") == flm::error_model::default_type_for(status));
+    }
+};
+
+void protocol(AutoModel& model, Script& s) {
+    const auto token = model.encode_text("2").at(0);
+    for (bool stream : {false, true}) {
+        Wire wire(stream);
+        auto& sink = wire.sink;
         chat_meta_info_t meta;
         auto input = question("Hello", 2);
         s.answers = {token, eos};
@@ -320,13 +340,15 @@ void protocol(AutoModel& model, Script& s) {
         end.prefill_duration = meta.prefill_duration;
         end.decoding_duration = meta.decoding_duration;
         sink.on_end(end);
+        const auto& events = wire.events;
+        const auto& result = wire.result;
         if (stream) {
-            TEST_REQUIRE(done == 1 && result.is_null() && events.size() == 3);
+            TEST_REQUIRE(wire.done == 1 && result.is_null() && events.size() == 3);
             TEST_REQUIRE(events[0].at("choices")[0].at("delta").at("content") == "2");
             TEST_REQUIRE(events[1].at("choices")[0].at("finish_reason") == "stop");
             TEST_REQUIRE(events[2].at("choices").empty() && events[2].at("usage").at("active_kv_tokens") == 25);
         } else {
-            TEST_REQUIRE(!done && events.empty() && result.at("object") == "chat.completion");
+            TEST_REQUIRE(!wire.done && events.empty() && result.at("object") == "chat.completion");
             TEST_REQUIRE(result.at("choices")[0].at("message").at("content") == "2");
         }
         const auto& usage = (stream ? events.back() : result).at("usage");
@@ -337,21 +359,57 @@ void protocol(AutoModel& model, Script& s) {
     std::cout << "PASS native JSON and SSE sinks, one content delta and DONE, usage=24+2 active=25 (no HTTP)\n";
 }
 
-void poison(AutoModel& model, Script& s) {
+void errors(AutoModel& model, Script& s) {
     auto input = question("Hello", 2);
+    const auto before = s.runs;
+    const auto resident = model.get_history().second;
+    for (auto reason : {Refusal::None, Refusal::Transient, Refusal::Insufficient, Refusal::MissingSample,
+                        Refusal::UnknownBound, Refusal::Identity, Refusal::Stale}) {
+        Wire wire(true);
+        s.refusal = reason;
+        auto request = reason == Refusal::None ? question(std::string(2024, '7'), 2) : input;
+        const int code = reason == Refusal::None ? 400 : reason == Refusal::Transient ? 503 : 500;
+        chat_meta_info_t denied;
+        wire.failure([&] { model.insert(denied, request); }, code, false);
+        TEST_REQUIRE(!wire.done && wire.events.empty() && wire.result.is_object());
+        TEST_REQUIRE(before == s.runs && model.get_history().second == resident && resident.size() == 25);
+    }
+    s.refusal = Refusal::None;
+    std::cout << "PASS before SSE: one JSON error, 400 budget / 503 confirmed transient / 500 otherwise; resident intact\n";
+    // A new refusal after prefill must not publish the pending sample or
+    // invite an automatic retry of a turn that already changed state.
+    Wire stopped(true);
+    chat_meta_info_t late;
+    s.answers = {model.encode_text("2").at(0)};
+    TEST_REQUIRE(model.insert(late, input));
+    s.refusal = Refusal::Transient;
+    std::ostringstream discard;
+    stopped.failure([&] { model.generate(late, 2, discard); }, 500, true);
+    TEST_REQUIRE(discard.str().empty() && !late.generated_tokens && !model.get_current_context_length());
+    TEST_REQUIRE(!stopped.done && stopped.events.empty() && stopped.result.is_object());
+    s.refusal = Refusal::None;
+
+    Wire wire(true);
     chat_meta_info_t meta;
     s.answers = {model.encode_text("2").at(0)};
     TEST_REQUIRE(model.insert(meta, input));
     const auto runs = s.runs;
+    const auto& format = model.get_chat_format();
+    chat_parse_options opts;
+    opts.parse_tool_calls = false;
+    chat_turn_ostream out(format, opts, wire.sink);
+    out.start(chat_format_prefill(format, meta.prompt_tail));
+    wire.sink.on_start({meta.prompt_tokens, meta.cached_prompt_tokens, {}});
     s.uncertain = true;
-    std::ostringstream out;
-    RequireContains(RequireThrows<ModelRequestError>([&] { model.generate(meta, 2, out); }), "poisoned");
-    TEST_REQUIRE(out.str() == "2" && !model.get_current_context_length());
+    wire.failure([&] { model.generate(meta, 2, out); }, 500, true);
+    TEST_REQUIRE(wire.result.is_null() && wire.done == 1 && wire.events.size() == 2);
+    TEST_REQUIRE(wire.events[0].at("choices")[0].at("delta").at("content") == "2");
+    TEST_REQUIRE(!model.get_current_context_length());
     model.clear_context();
     chat_meta_info_t again;
     RequireContains(RequireThrows<ModelRequestError>([&] { model.insert(again, input); }), "poisoned");
     TEST_REQUIRE(s.runs == runs + 1);
-    std::cout << "PASS uncertain completion after output poisons the engine; no retry or reuse\n";
+    std::cout << "PASS late refusal before sample; uncertain after SSE: one delta, one 500, one DONE, no retry or reuse\n";
 }
 } // namespace
 
@@ -426,7 +484,7 @@ int main(int argc, char** argv) try {
     turns(*model, script);
     cancel(*model, script);
     protocol(*model, script);
-    poison(*model, script);
+    errors(*model, script);
     flm::file_access::SetOpenObserver({});
     return 0;
 } catch (const std::exception& e) {

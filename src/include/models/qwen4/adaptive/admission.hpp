@@ -38,10 +38,14 @@ struct PhaseEnvelope {
 struct Headroom {
     uint64_t identity = 0, oldest_ms = 0; // monotonic time of the oldest mandatory observation
     Resources<uint64_t> available;
+    // Independently confirmed temporary withholdings in that same sample,
+    // excluding available bytes. Never spend them, even for a single slot.
+    // A low counter, an eviction plan or an old peak is not such evidence.
+    Resources<uint64_t> temporary{};
 };
 
 enum class Condition { Normal, Pressure, Critical };
-enum class Refusal { None, Identity, Stale, MissingSample, UnknownBound, Insufficient };
+enum class Refusal { None, Identity, Stale, MissingSample, UnknownBound, Insufficient, Transient, HardStop };
 
 struct Assessment {
     Condition pressure;
@@ -76,16 +80,26 @@ inline Assessment assess(const PhaseEnvelope& phase, const Headroom& sample,
     }
 
     Assessment result{Condition::Normal, Refusal::None, {}, 0, ceiling};
+    std::optional<Assessment> temporary;
     for (size_t i = 0; i < phase.bounds.size(); ++i) {
         const auto r = static_cast<Resource>(i);
         const auto& c = *phase.bounds[i];
+        constexpr auto maximum = std::numeric_limits<uint64_t>::max();
         uint64_t left = *sample.available[i], deficit = 0;
         for (const auto bytes : {c.reserve, c.mandatory, c.pending, c.overlap}) {
             const auto covered = std::min(bytes, left);
             left -= covered;
-            deficit += std::min(bytes - covered, std::numeric_limits<uint64_t>::max() - deficit);
+            if (bytes - covered > maximum - deficit) return refuse(Refusal::Insufficient, r, maximum);
+            deficit += bytes - covered;
         }
-        if (deficit) return refuse(Refusal::Insufficient, r, deficit);
+        if (deficit) {
+            const auto withheld = sample.temporary[i].value_or(0);
+            if (withheld < deficit || withheld > maximum - *sample.available[i])
+                return refuse(Refusal::Insufficient, r, deficit);
+            // A later, non-transient shortage takes precedence.
+            if (!temporary) temporary = refuse(Refusal::Transient, r, deficit);
+            continue;
+        }
         if (left < c.cushion) {
             result = {Condition::Pressure, Refusal::None, r, 0, 0};
         } else if (c.per_slot) {
@@ -96,7 +110,7 @@ inline Assessment assess(const PhaseEnvelope& phase, const Headroom& sample,
             }
         }
     }
-    return result;
+    return temporary.value_or(result);
 }
 
 } // namespace flm::qwen4::adaptive

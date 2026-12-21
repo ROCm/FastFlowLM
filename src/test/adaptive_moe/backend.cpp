@@ -12,17 +12,22 @@ using namespace flm::qwen4::adaptive;
 struct Generation {
     TextPlans ids{1, 2, 3, 4, 33};
     Assessment status{Condition::Normal, Refusal::None, {}, 0, 0};
+    std::optional<Assessment> decode;
     std::vector<float> row = std::vector<float>(kStoredRows, -10.f);
     int runs = 0, heads = 0, checks = 0;
     size_t past = 0;
     uint32_t state = 0;
     Drain result = Drain::Complete;
-    bool bad_row = false;
+    bool bad_row = false, hard = false;
     std::stop_source* stop_after = nullptr;
 
+    bool hard_stopped() const { return hard; }
     TextPlans plans() const { return ids; }
     void check_current() const {}
-    Assessment check(Phase) { ++checks; return status; }
+    Assessment check(Phase phase) {
+        ++checks;
+        return phase == Phase::Decode && decode ? *decode : status;
+    }
     Drain run(const TextStep& step, Condition pressure, std::stop_token stop) {
         TEST_REQUIRE(!stop.stop_requested() && pressure == status.pressure);
         TEST_REQUIRE(step.plan == ids.select(step.phase, step.input().size()));
@@ -193,6 +198,16 @@ void admission() {
     std::vector<int> short_prompt{4};
     RequireThrows<TextRefused>([&] { f.engine.prefill(short_prompt); });
     TEST_REQUIRE(!f.engine.get_current_context_length() && !f.backend.poisoned() && f.gen.heads == 1);
+    f.gen.status.reason = Refusal::Transient;
+    f.gen.decode = Assessment{Condition::Critical, Refusal::Stale, {}, 0, 0};
+    for (int n : {1, 2}) {
+        try {
+            f.service.begin({short_prompt, n}, {});
+            throw std::runtime_error("transient shortage admitted");
+        } catch (const TextRefused& e) {
+            TEST_REQUIRE(e.assessment.reason == (n == 1 ? Refusal::Transient : Refusal::Stale));
+        }
+    }
 }
 
 void cancellation() {
@@ -219,6 +234,23 @@ void cancellation() {
     RequireThrows<std::domain_error>([&] { bad.engine.prefill(ids); });
     TEST_REQUIRE(bad.backend.poisoned());
 }
+
+void independent_stop() {
+    Fixture f;
+    std::vector<int> ids{4};
+    f.service.begin({ids, 2}, {});
+    f.engine.prefill(ids);
+    f.gen.hard = true;
+    RequireThrows<TextRefused>([&] { f.engine.checkpoint(); });
+    f.service.abort();
+    RequireThrows<TextRefused>([&] { f.service.begin({ids, 2}, {}); });
+    TEST_REQUIRE(f.gen.runs == 1 && !f.backend.poisoned());
+    Fixture unexpected;
+    unexpected.service.begin({ids, 2}, {});
+    unexpected.gen.result = Drain::Cancelled;
+    RequireThrows<TextRefused>([&] { unexpected.engine.prefill(ids); });
+    TEST_REQUIRE(!unexpected.backend.poisoned() && !unexpected.engine.get_current_context_length());
+}
 } // namespace
 
 int main() {
@@ -227,4 +259,5 @@ int main() {
     RunTest(between_calls, "abort partial prefill, reject EOS forward and rebuild an identical prompt");
     RunTest(admission, "2047+1, stale identity, missing telemetry and late pressure before submission");
     RunTest(cancellation, "drained stop and clean next turn, uncertain drain and invalid row quarantine");
+    RunTest(independent_stop, "independent stop or unrequested drain cannot become client cancellation");
 }

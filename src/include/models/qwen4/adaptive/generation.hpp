@@ -36,8 +36,9 @@ class HipepGeneration {
     static_assert(noexcept(Lease::quarantine(std::declval<Owner>())));
 
     static Assessment sample(Lease& lease, const GenerationBinding& b, const PhaseEnvelope& phase) {
-        if (b.hard_stop.stop_requested()) return {Condition::Critical, Refusal::Identity, {}, 0, 0};
+        if (b.hard_stop.stop_requested()) return kHardStop;
         const auto [headroom, now] = lease.observe(phase.identity);
+        if (b.hard_stop.stop_requested()) return kHardStop;
         // The bounds are for an existing reservation. No new optional slots.
         return assess(phase, headroom, now, b.age_ms, 0);
     }
@@ -88,14 +89,14 @@ public:
             throw std::invalid_argument("invalid Qwen4 phase binding");
         Stops stops(request, b.hard_stop);
         const auto stop = stops.token();
-        if (stop.stop_requested()) throw TextCancelled();
+        check_text_stop(request, b.hard_stop.stop_requested());
         // Later mandatory phases must be independently covered before
         // opening the read ring. Recheck each again on the actual turn.
         admit(*lease, b, b.load);
         admit(*lease, b, b.prefill);
         admit(*lease, b, b.decode);
         files->check_current(folder);
-        if (stop.stop_requested()) throw TextCancelled();
+        check_text_stop(request, b.hard_stop.stop_requested());
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
         std::unique_ptr<HipepGeneration> result(
@@ -105,9 +106,10 @@ public:
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
         });
         if (rc == Drain::Uncertain) throw std::runtime_error("Qwen4 preparation not drained");
-        if (rc != Drain::Complete || stop.stop_requested()) throw TextCancelled();
+        check_text_stop(request, b.hard_stop.stop_requested());
+        if (rc != Drain::Complete) throw TextRefused(kHardStop);
         result->check_current();
-        if (stop.stop_requested()) throw TextCancelled();
+        check_text_stop(request, b.hard_stop.stop_requested());
         return result;
     }
 
@@ -121,6 +123,7 @@ private:
     template<class, class> friend class TextBackend;
 
     const Package& package() const { return *files_; }
+    bool hard_stopped() const { return binding_.hard_stop.stop_requested(); }
     TextPlans plans() const { return binding_.plans; }
     void check_current() const { files_->check_current(folder_); }
     Assessment check(Phase phase) const {

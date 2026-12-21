@@ -89,10 +89,39 @@ void stale_sample() {
     f.envelope.identity = f.sample.identity = 0;
     TEST_REQUIRE(f.check().reason == Refusal::Identity);
 }
+
+void temporary_shortage() {
+    Fixture f;
+    const auto ddr = static_cast<size_t>(Resource::PhysicalDdr);
+    const auto locked = static_cast<size_t>(Resource::Locked);
+    f.sample.available[ddr] = 98;
+    TEST_REQUIRE(f.check().reason == Refusal::Insufficient);
+    f.sample.temporary[ddr] = 1;
+    TEST_REQUIRE(f.check().reason == Refusal::Insufficient);
+    f.sample.temporary[ddr] = 2;
+    auto result = f.check();
+    TEST_REQUIRE(result.reason == Refusal::Transient && result.deficit == 2);
+    TEST_REQUIRE(result.pressure == Condition::Critical && result.retention_slots == 0);
+    f.sample.available[locked] = 99;
+    TEST_REQUIRE(f.check().reason == Refusal::Insufficient && f.check().limiting == Resource::Locked);
+    f.sample.temporary[locked] = 1;
+    TEST_REQUIRE(f.check(0).reason == Refusal::Transient);
+    f.available(Resource::AdapterShared).reset();
+    TEST_REQUIRE(f.check().reason == Refusal::MissingSample);
+    f.available(Resource::AdapterShared) = 100;
+    f.sample.oldest_ms = 1;
+    TEST_REQUIRE(f.check().reason == Refusal::Stale);
+    f.sample.oldest_ms = 990;
+    // Even a maximum-size pending release cannot cover an overflowing sum.
+    f.sample.available[ddr] = 0;
+    f.sample.temporary[ddr] = f.bound(Resource::PhysicalDdr).mandatory = UINT64_MAX;
+    TEST_REQUIRE(f.check().reason == Refusal::Insufficient);
+}
 } // namespace
 
 int main() {
     RunTest(startup_phase_limits, "independent resource limits, one-byte and overflow boundaries");
     RunTest(queued_resident, "fixed DDR retention and queued pressure recheck");
     RunTest(stale_sample, "missing, future, stale and wrong-generation telemetry");
+    RunTest(temporary_shortage, "only verified temporary bytes covering every deficit can signal a retry");
 }
