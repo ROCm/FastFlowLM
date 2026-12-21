@@ -294,13 +294,17 @@ retried dispatches:
 | head `c824ed304` | 2.2426 | 3.0372 |
 | delta | **−14.39%** | **−13.31%** |
 
-Added since: **`FLINT_SUBMIT_AHEAD`** (`c824ed304`), default 1. Depth 2 is a wash
-(−0.45% / +0.17%) because `hrx_stream_wait()` drains the whole stream, so draining the older
-run drains the newer one and the host work that used to overlap it runs after it instead.
-The per-run drain that would make it pay needs a primitive HRX does not have — nothing
-returns the timeline point that freshly flushed work will signal. That is now the
-best-specified HRX ask coming out of this round; the engine side is written, behind
-`FLINT_POINT_WAIT`.
+Added since: **`FLINT_SUBMIT_AHEAD`** (`c824ed304`, `d25bb1495`), default 1. The batched
+expert dispatch now runs on one dispatch thread, with a per-run host wait
+(`hrx_semaphore_wait` on the point `hrx_stream_get_timeline_position` reports straight after
+the flush) so draining the older run does not drain the newer one. Depth 2 is bit-identical
+with 0 retries over 20 iterations and worth −1.38% at 970 tok / −0.33% at 1938 — real but
+too small to default on, for the same reason `FLINT_BATCH_GROUPS` stays at 4: what is left
+to hide is small because this round already took the host work off the critical path.
+
+Note for anyone reaching for it: `hrx_stream_wait_on()` is **not** a host wait. It enqueues a
+device-side barrier and returns immediately, so used as one it reads output before the device
+writes it and breaks the next `hrx_stream_wait()`. See `knowledge/docs/08`.
 
 Also corrected: the amdxdna HAL context cache was **not** validly ruled out earlier — the
 instrumented runtime could not initialise, so its 0 trace events meant nothing. Measured
