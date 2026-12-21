@@ -30,6 +30,7 @@
 ///       FLINT_FAKE_FAIL_AT=<n>[,<n>...] makes the n-th run (0-based) of the process
 ///       report a failure, to test that path.
 #pragma once
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,7 +54,19 @@ public:
     ///        where the runtime may load the overlay again between two runs (HRX), so
     ///        that every run writes the full configuration
 #if defined(FLM_USE_HRX)
-    static constexpr int after(int) { return OP_NONE; }
+    /// FLINT_KEEP_OVERLAY_CFG=1 bets that the context survives (it does whenever no
+    /// executable was built or released in between) and keeps the op instead. The
+    /// configuration is ~40% of a dequant_mm run's control words, so a batch of them
+    /// writes it over and over. The bet is checked, not assumed: a run whose cores
+    /// never start ends on the driver's timeout, and run_again_on_failure makes it
+    /// again from a full switch -- correct either way, but seconds of stall, which is
+    /// why this is off by default.
+    static bool keep_overlay_cfg() {
+        static const bool on = std::getenv("FLINT_KEEP_OVERLAY_CFG")
+                            && std::atoi(std::getenv("FLINT_KEEP_OVERLAY_CFG")) != 0;
+        return on;
+    }
+    static int after(int op) { return keep_overlay_cfg() ? op : OP_NONE; }
 #else
     static constexpr int after(int op) { return op; }
 #endif
