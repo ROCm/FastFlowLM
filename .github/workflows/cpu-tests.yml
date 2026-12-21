@@ -424,7 +424,7 @@ jobs:
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
 
-  # Adaptive MoE package selection and routed IR. No weights, HIP EP headers or runtime.
+  # CPU only. Keep the dependency-free checks; then exercise the split ABI without linking any runtime.
   adaptive-moe:
     runs-on: ubuntu-latest
     steps:
@@ -434,6 +434,22 @@ jobs:
       - name: Build and run the adaptive MoE package and IR tests
         run: |
           cmake -S src/test/adaptive_moe -B build-adaptive-moe -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-adaptive-moe -j"$(nproc)"
+          ctest --test-dir build-adaptive-moe --output-on-failure
+      - name: Check out the pinned HIP EP public split header
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ROCm/hip-ep
+          ref: 2ec5f789074d7c57f4782a789b2e46665c62c9ec
+          path: hip-ep-api
+          sparse-checkout: /lib/HipepBackend/include/hipep_backend.h
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check split descriptors and prepared programs against ABI 6
+        run: |
+          api="$PWD/hip-ep-api/lib/HipepBackend/include"
+          echo "d23a9682ec85ad55363c31a3c131fa695048b175c4448b6343bb559a42415187  $api/hipep_backend.h" | sha256sum --check -
+          cmake -S src/test/adaptive_moe -B build-adaptive-moe -DFLM_HIPEP_INCLUDE_DIR="$api"
           cmake --build build-adaptive-moe -j"$(nproc)"
           ctest --test-dir build-adaptive-moe --output-on-failure
 
