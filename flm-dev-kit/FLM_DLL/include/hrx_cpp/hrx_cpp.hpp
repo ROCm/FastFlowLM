@@ -423,9 +423,15 @@ inline hrx_status_t timed_stream_wait() {
 // timed_stream_wait() for ONE submitted point rather than the stream's current
 // position: with submit-ahead the stream has already moved past this run, and
 // waiting for the whole stream would wait for the later ones too.
+//
+// NOT hrx_stream_wait_on(), despite the name: that one flushes and enqueues a
+// device-side barrier that waits on the point and signals the next timepoint,
+// then returns on the host immediately. It is for making a stream wait on another
+// stream. The host wait is hrx_semaphore_wait() on the stream's own semaphore,
+// which is exactly what hrx_stream_wait() does with stream->timepoint.
 inline hrx_status_t timed_stream_wait_on(hrx_timeline_point_t point, bool last) {
     auto t0 = std::chrono::steady_clock::now();
-    hrx_status_t s = hrx_stream_wait_on(rt().stream, point);
+    hrx_status_t s = hrx_semaphore_wait(point.semaphore, point.value, UINT64_MAX);
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
     ph_accum().note(ms);
@@ -1108,9 +1114,10 @@ public:
         if (!hrx_report(s, "run::start hrx_stream_flush")) {
             ph_accum().note_flush();  // device starts executing at submit
             // Where this run lands on the stream's timeline, so wait() can drain
-            // exactly it. Opt-in: hrx_stream_wait() drains everything submitted, and
-            // a caller that submits two runs before waiting relies on that -- waiting
-            // for only the first would hand it an output the device has not written.
+            // exactly it: hrx_stream_flush() has just set the stream's timepoint to
+            // the value this submission signals. Opt-in, because hrx_stream_wait()
+            // drains everything submitted and a caller that submits two runs before
+            // waiting relies on that.
             if (want_point_) {
                 have_point_ = hrx_status_is_ok(
                     hrx_stream_get_timeline_position(rt().stream, &point_));

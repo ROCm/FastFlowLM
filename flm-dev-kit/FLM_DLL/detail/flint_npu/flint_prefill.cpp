@@ -30,13 +30,11 @@ const int direct_bind = std::getenv("FLINT_DIRECT_BIND") ? std::atoi(std::getenv
 const int submit_ahead = std::max(1, std::getenv("FLINT_SUBMIT_AHEAD")
                                      ? std::atoi(std::getenv("FLINT_SUBMIT_AHEAD")) : 1);
 // FLINT_POINT_WAIT=1: drain each run by its own timeline point instead of draining
-// the whole stream. OFF, and it is not a knob to turn on: hrx_stream_wait_on() takes
-// the position hrx_stream_get_timeline_position() reports, and that position does not
-// cover work that hrx_stream_flush() has only just submitted -- the wait returns
-// before the device has written the output. It is kept because the plumbing is right
-// and only the primitive is missing; see task.md.
+// the whole stream, which is what makes submit-ahead worth anything -- otherwise
+// draining the older run drains the newer one too and the host work that should
+// overlap it runs after it instead. Only meaningful above depth 1.
 const bool point_wait = std::getenv("FLINT_POINT_WAIT")
-                        && std::atoi(std::getenv("FLINT_POINT_WAIT")) != 0;
+                        ? std::atoi(std::getenv("FLINT_POINT_WAIT")) != 0 : true;
 // FLINT_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("FLINT_MM_CHECK") ? std::atoi(std::getenv("FLINT_MM_CHECK")) : 0;
 // FLINT_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
@@ -686,7 +684,8 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                     dq_pending.pop_front();
                     lk.unlock();
                     ready[it.id].get();
-                    it.run = overlay->submit_batch(it.id, *it.y, *it.x, *buf.proj, it.sync, point_wait);
+                    it.run = overlay->submit_batch(it.id, *it.y, *it.x, *buf.proj, it.sync,
+                                               point_wait && submit_ahead > 1);
                     lk.lock();
                     dq_live.push_back(std::move(it));
                     continue;
