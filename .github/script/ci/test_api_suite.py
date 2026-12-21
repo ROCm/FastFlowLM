@@ -1237,6 +1237,16 @@ class ApiModulesPlumbing(unittest.TestCase):
     detect-changes action, Build and Test's changes job and the test jobs
     that run the api suite, the npu-test action, run.py --api-modules."""
 
+    def setUp(self) -> None:
+        # As in ApiCaseSelection: no switch of the run that runs these tests
+        # leaks in. A release run sets FLM_CASE_TIERS=off for the whole
+        # workflow, which would make case_selection() pick every tier.
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CI_MQ_LIVE", "FLM_CASE_TIERS", "GITHUB_EVENT_NAME"):
+            os.environ.pop(name, None)
+
     def test_the_workflow_and_actions_hand_it_on(self) -> None:
         detect = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
         self.assertIn("  api-modules:\n", detect)
