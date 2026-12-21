@@ -25,6 +25,10 @@ inline constexpr const char* kCoreBackendId = "core";
 /// \brief OGA packages run on the GPU through a separately installed hip-ep
 inline constexpr const char* kOgaHipepBackendId = "oga-hipep";
 
+/// \brief Dedicated local Qwen4 contract. Neither identifier registers an implementation.
+inline constexpr const char* kAdaptiveMoeBackendId = "adaptive-moe";
+inline constexpr const char* kAdaptiveMoeProviderId = "flm-adaptive-hip";
+
 /// \brief Provider id for implementations linked into FastFlowLM itself.
 /// \note A backend identifies an artifact/execution contract; a provider
 ///       identifies one implementation of that contract.
@@ -101,6 +105,9 @@ auto prepare_backend_device(const BackendTraits& traits, OpenDevice&& open)
 
 constexpr std::string_view device_for_backend(std::string_view backend) {
     if (backend == kOgaHipepBackendId) return "gpu";
+#if defined(FLM_ENABLE_ADAPTIVE_MOE)
+    if (backend == kAdaptiveMoeBackendId) return "gpu";
+#endif
     if (backend == kFlmBackendId || backend == kCoreBackendId) return "npu";
     return {};
 }

@@ -69,7 +69,7 @@ if(WIN32 AND FLM_ADAPTIVE_TEXT_BUILD)
         "${src}/../third_party/xgrammar/3rdparty/picojson"
         "${src}/../third_party/xgrammar/3rdparty/dlpack/include")
     target_compile_definitions(test_adaptive_moe_frontend PRIVATE
-        FLM_CORELIB_TESTING XGRAMMAR_ENABLE_CPPTRACE=0
+        FLM_CORELIB_TESTING FLM_ENABLE_ADAPTIVE_MOE XGRAMMAR_ENABLE_CPPTRACE=0
         CMAKE_INSTALL_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets"
         CMAKE_XCLBIN_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets")
     target_compile_options(test_adaptive_moe_frontend PRIVATE /utf-8 /bigobj)

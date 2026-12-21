@@ -123,6 +123,43 @@ void reserved_with_reader() {
     valid.inspect();
     TEST_REQUIRE(reads == 1);
 }
+
+void local_identity() {
+    auto& formats = flm::catalog::local_package_formats();
+    const auto adaptive = std::find_if(formats.begin(), formats.end(), [](const auto& f) {
+        return f.marker == "adaptive_moe.json";
+    });
+    TEST_REQUIRE(adaptive != formats.end() && !adaptive->read);
+    struct Reset {
+        flm::catalog::LocalPackageFormat& format;
+        ~Reset() { format.read = nullptr; }
+    } reset{*adaptive};
+    int reads = 0;
+    adaptive->read = [&](const auto&, const auto&) {
+        ++reads;
+        return flm::catalog::LocalPackageFacts{};
+    };
+    Folder folder;
+    folder.put("adaptive_moe.json");
+    folder.put("chat_template.jinja", "{# tools and <think> are not capabilities #}");
+    const auto local = folder.inspect();
+    TEST_REQUIRE(!local.entry.at("tools").get<bool>() && !local.entry.at("details").at("think").get<bool>());
+    TEST_REQUIRE(local.backend == "adaptive-moe" && local.tag.ends_with("-adaptive-moe:local"));
+    TEST_REQUIRE(flm::backend::device_for_backend(local.backend).empty()); // provider-off executable
+    TEST_REQUIRE(!flm::catalog::build_local_model_entry(folder.path, "qwen4", "", false, false)
+                      .entry.at("vlm").get<bool>());
+    for (const auto* family : {"qwen4-core", "qwen4-dflash2", "qwen3.5"}) {
+        RequireThrows<std::runtime_error>([&] {
+            flm::catalog::build_local_model_entry(folder.path, family, "");
+        });
+    }
+    for (bool think : {false, true}) {
+        RequireThrows<std::runtime_error>([&] {
+            flm::catalog::build_local_model_entry(folder.path, "qwen4", "", think, !think);
+        });
+    }
+    TEST_REQUIRE(reads == 2);
+}
 }  // namespace
 
 int main() {
@@ -132,4 +169,5 @@ int main() {
     RunTest([] { mixed("genai_config.json", "oga-hipep"); }, "OGA with adaptive manifest");
     RunTest(invalid_marker, "invalid manifest path must not select NPU");
     RunTest(reserved_with_reader, "reserved marker remains exclusive with a reader");
+    RunTest(local_identity, "dedicated text-only family, template capabilities and override rejection before read");
 }

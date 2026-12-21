@@ -3,8 +3,8 @@
 #pragma once
 
 #include "AutoModel/automodel.hpp"
-#include "AutoModel/context_length.hpp"
 #include "models/qwen4/adaptive/backend.hpp"
+#include "models/qwen4/adaptive/catalog.hpp"
 #include "models/qwen4/adaptive/text_assets.hpp"
 
 namespace flm::qwen4::adaptive {
@@ -15,16 +15,6 @@ class TextFrontend final : public AutoModel {
     using Service = TextBackend<Generation, Handoff>;
     using Cancelled = std::function<bool()>;
 
-    static void check_entry(const std::string& path, const json& info) {
-        const auto& details = info.at("details");
-        if (path.empty() || info.at("name") != path || info.at("local") != true ||
-            details.at("family") != "qwen4" || details.at("think") != false ||
-            info.at("vlm") != false || info.at("tools") != false || info.contains("draft_model_path") ||
-            info.at("backend") != kBackendId || info.at("backend_provider") != kProviderId ||
-            info.at("frontend_provider") != kProviderId || flm::is_single_turn(info) ||
-            info.at("default_context_length") != attention_capacity)
-            throw std::invalid_argument("expected a dedicated adaptive Qwen4 text entry");
-    }
     static void check_traits(const backend::BackendTraits& traits) {
         if (traits.needs_npu_device || traits.needs_npu_xclbin || traits.supports_preemption ||
             traits.max_context_length != attention_capacity || traits.features.bits)
@@ -60,10 +50,10 @@ public:
     // held text first; preparation must return that very file generation.
     static std::unique_ptr<backend::ModelBackend> prepare(const backend::BackendContext& ctx,
             std::shared_ptr<const PackageFiles> files, auto&& prepare_decoder) {
-        check_entry(ctx.model_path, ctx.model_info);
+        CatalogReader::check_entry(ctx.model_path, ctx.model_info);
         check_traits(ctx.traits);
         if (!files || ctx.device || ctx.npu || ctx.config || ctx.tokenizer_config || ctx.enable_preemption ||
-            ctx.context_length != attention_capacity || ctx.frontend_provider != kProviderId ||
+            ctx.context_length != attention_capacity || ctx.frontend_provider != backend::kAdaptiveMoeProviderId ||
             ctx.prefix_slots > 0 || ctx.prefix_cache_mb > 0)
             throw std::invalid_argument("invalid adaptive Qwen4 load context");
         files->check_current(ctx.model_path);
@@ -75,14 +65,16 @@ public:
     }
 
     void load_model(std::string path, json info, int context, bool preempt, const std::string& requested) override {
-        check_entry(path, info);
+        CatalogReader::check_entry(path, info);
         if (!is_server_mode || backend_ || preempt || (context != -1 && context != attention_capacity) ||
             prefix_slots_arg_ > 0 || prefix_cache_mb_arg_ > 0 ||
             prefix_min_gain_arg_ != -1 || prefix_min_boundary_arg_ != -1)
             throw std::invalid_argument("expected one Qwen4 text server without switching or prefix slots");
-        check_traits(backend::BackendRegistry::instance().traits("qwen4", kBackendId, kProviderId));
+        check_traits(backend::BackendRegistry::instance().traits("qwen4", backend::kAdaptiveMoeBackendId,
+                                                                 backend::kAdaptiveMoeProviderId));
         // Do not open config or tokenizer paths through the default frontend.
-        _shared_load_backend(std::move(path), std::move(info), context, false, requested, nullptr, false, kProviderId);
+        _shared_load_backend(std::move(path), std::move(info), context, false, requested, nullptr, false,
+                             backend::kAdaptiveMoeProviderId);
         try {
             auto& engine = service();
             auto& assets = engine.assets_.text;

@@ -73,6 +73,9 @@ struct LocalPackageFormat {
     /// \param platform the NPU platform id this process runs on, "" if not known
     std::function<LocalPackageFacts(const std::filesystem::path& folder, const std::string& platform)> read;
     bool reserved = false;  ///< only an absent marker allows fallback, even with a reader
+    /// Fixed text-only contract, if any. Do not infer features by reopening
+    /// an unauthenticated template or by honoring a contradictory override.
+    std::string text_only_family = {};
 };
 
 /// \brief the formats this build recognises, in the order their headers were loaded
@@ -227,7 +230,15 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
     const std::string stem = local_detail::tag_name_from(absolute.filename().string());
 
     const auto& format = local_detail::resolve_format(absolute);
+    const bool text_only = !format.text_only_family.empty();
+    if (text_only && (family != format.text_only_family || think_override.value_or(false) ||
+                      tools_override.value_or(false))) {
+        throw std::runtime_error(format.name + " requires --family " + format.text_only_family +
+                                 " and text chat without thinking or tools");
+    }
     LocalPackageFacts facts = format.read(absolute, platform);
+    if (text_only && facts.vision)
+        throw std::runtime_error(format.name + " cannot advertise vision");
 
     std::vector<std::string> missing;
     std::uint64_t total = 0;
@@ -251,9 +262,9 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
     // catalog entries say the same in two fields. An absent template says neither.
     // The template is a file of its own or a string in tokenizer_config.json.
     std::string chat_template;
-    if (is_file(absolute / "chat_template.jinja")) {
+    if (!text_only && is_file(absolute / "chat_template.jinja")) {
         chat_template = local_detail::read_text(absolute / "chat_template.jinja");
-    } else if (is_file(absolute / "tokenizer_config.json")) {
+    } else if (!text_only && is_file(absolute / "tokenizer_config.json")) {
         try {
             const auto tokenizer_config = nlohmann::json::parse(local_detail::read_text(absolute / "tokenizer_config.json"));
             if (tokenizer_config.contains("chat_template") && tokenizer_config["chat_template"].is_string()) {

@@ -1,6 +1,8 @@
 /// \file frontend.cpp
 /// \brief Windows host integration: real FLM text and chat stack, scripted rows, one-byte shards.
 #include "models/qwen4/adaptive/frontend.hpp"
+#include "AutoModel/local_model_npu.hpp"
+#include "AutoModel/local_model_oga.hpp"
 #include "AutoModel/model_frontend.hpp"
 #include "protocol_openai_chat.hpp"
 #include "../phi4_core/test_support.hpp"
@@ -79,6 +81,51 @@ struct Generation {
 };
 
 using Frontend = TextFrontend<Generation>;
+
+std::pair<std::string, json> discover(const std::filesystem::path& path, std::string list_path,
+                                     const PackagePins& pins) {
+    auto& formats = flm::catalog::local_package_formats();
+    auto it = std::ranges::find(formats, "adaptive_moe.json", &flm::catalog::LocalPackageFormat::marker);
+    TEST_REQUIRE(it != formats.end() && !it->read);
+    // Only this isolated process installs the reader, with synthetic pins.
+    it->read = CatalogReader{pins};
+    flm::catalog::check_adaptive_package(path);
+    const auto local = flm::catalog::build_local_model_entry(path, "qwen4", "");
+    it->read = nullptr;
+    TEST_REQUIRE(local.tag.ends_with("-adaptive-moe:local") && local.backend == "adaptive-moe");
+    auto& registry = flm::backend::BackendRegistry::instance();
+    std::string root = ".";
+    const auto add = [&](model_list& models) {
+        models.add_local_model(local.model_type, local.size, local.entry);
+    };
+    model_list disabled(list_path, root, "", {"flm"});
+    RequireContains(RequireThrows<std::runtime_error>([&] { add(disabled); }), "no 'adaptive-moe' backend");
+    auto wrong = registry.provider_inventory();
+    wrong["qwen4"]["adaptive-moe"] = {"builtin"};
+    model_list mismatched(list_path, root, "", registry.backend_ids(), {}, {}, wrong);
+    RequireContains(RequireThrows<std::runtime_error>([&] { add(mismatched); }), "implementation for family");
+    TEST_REQUIRE(!disabled.is_model_supported(local.tag) && !mismatched.is_model_supported(local.tag));
+    model_list models(list_path, root, "", registry.backend_ids(), {}, {}, registry.provider_inventory());
+    add(models);
+    TEST_REQUIRE(models.is_model_supported(local.tag) && models.is_model_supported("demo:1b"));
+    TEST_REQUIRE(models.rectify_model_tag(local.model_type) == local.tag);
+    const auto [tag, info] = models.get_model_info(local.model_type);
+    const auto folder = models.get_load_path(tag);
+    TEST_REQUIRE(tag == local.tag && info == local.entry && std::filesystem::path(folder) == path);
+    const auto listing = models.get_all_models_openai();
+    int found = 0;
+    for (const auto& item : listing.at("data")) {
+        if (item.at("id") != tag) continue;
+        ++found;
+        TEST_REQUIRE(item.at("backend") == local.backend && item.at("device") == "gpu");
+        TEST_REQUIRE(item.at("context_length") == 2048 && item.at("supported_parameters").empty());
+        TEST_REQUIRE(item.at("capabilities") == nlohmann::json::array({"completion"}));
+        for (auto key : {"input_modalities", "output_modalities"})
+            TEST_REQUIRE(item.at("architecture").at(key) == nlohmann::json::array({"text"}));
+    }
+    TEST_REQUIRE(found == 1);
+    return {folder, info};
+}
 
 lm_uniform_input_t question(std::string text, std::optional<int> limit = {}) {
     lm_uniform_input_t input;
@@ -317,11 +364,14 @@ int main(int argc, char** argv) try {
         pins[i] = {value.at(0).get<uint64_t>(), value.at(1).get<std::string>()};
     }
     TEST_REQUIRE(pins[0].bytes == 1 && pins[1].bytes == 1);
-    const std::string folder(argv[1]);
+    std::string folder;
     Script script;
     int preparations = 0, opens = 0;
     flm::file_access::SetOpenObserver([&](const auto&) { ++opens; });
     auto& registry = flm::backend::BackendRegistry::instance();
+    registry.register_backend("demo", "flm", [](const auto&) -> std::unique_ptr<flm::backend::ModelBackend> {
+        throw std::runtime_error("unexpected fallback");
+    });
     registry.register_provider("qwen4", "adaptive-moe", "flm-adaptive-hip", [&](const auto& ctx) {
         TEST_REQUIRE(!ctx.npu && !ctx.device && !ctx.config && !ctx.tokenizer_config);
         TEST_REQUIRE(ctx.model_path == folder && ctx.frontend_provider == "flm-adaptive-hip");
@@ -337,11 +387,14 @@ int main(int argc, char** argv) try {
         TEST_REQUIRE(!device);
         return flm::frontend::own_frontend(std::make_unique<Frontend>());
     }, "flm-adaptive-hip");
-    auto model = frontends.create("qwen4", nullptr, "flm-adaptive-hip");
-    json info = {{"name", folder}, {"local", true}, {"backend", "adaptive-moe"},
-                 {"backend_provider", "flm-adaptive-hip"}, {"frontend_provider", "flm-adaptive-hip"},
-                 {"details", {{"family", "qwen4"}, {"think", false}}}, {"tools", false}, {"vlm", false},
-                 {"default_context_length", 2048}};
+    json info;
+    std::tie(folder, info) = discover(argv[1], payload.at("catalog").get<std::string>(), pins);
+    const auto family = info.at("details").at("family").get<std::string>();
+    const auto provider = frontends.generation_provider(family, info.at("frontend_provider").get<std::string>());
+    auto model = frontends.create(family, nullptr, provider);
+    TEST_REQUIRE(opens == 7 && !preparations);
+    opens = 0;
+    std::cout << "PASS catalog and alias, seven metadata opens, missing/wrong provider rejected, GPU text only 2048\n";
     const auto load = [&] { model->load_model(folder, info); };
     RequireThrows<std::invalid_argument>(load);
     model->set_server_mode(true);

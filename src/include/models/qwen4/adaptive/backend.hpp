@@ -13,9 +13,6 @@
 
 namespace flm::qwen4::adaptive {
 
-inline constexpr const char* kBackendId = "adaptive-moe";
-inline constexpr const char* kProviderId = "flm-adaptive-hip";
-
 template<class Generation> class TextFrontend;
 
 struct TextCancelled : std::runtime_error {
@@ -43,7 +40,7 @@ public:
         return {false, false, attention_capacity, false, {}};
     }
     causal_lm& engine() override { return *this; }
-    std::string id() const override { return kBackendId; }
+    std::string id() const override { return backend::kAdaptiveMoeBackendId; }
     uint32_t max_decode_length() const override { return attention_capacity; }
     bool supports_preemption() const override { return false; }
     bool forwards_past_eos() const override { return false; }

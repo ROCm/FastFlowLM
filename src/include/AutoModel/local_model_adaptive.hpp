@@ -7,7 +7,8 @@ namespace flm::catalog {
 
 inline constexpr const char* kAdaptiveMoeMarker = "adaptive_moe.json";
 inline const bool kAdaptiveMoePackageRegistered = register_local_package_format(
-    {"Adaptive MoE package", kAdaptiveMoeMarker, "", "", nullptr, true});
+    {"Adaptive MoE package", kAdaptiveMoeMarker, backend::kAdaptiveMoeBackendId,
+     "-adaptive-moe", nullptr, true, "qwen4"});
 
 /// Refuse a reserved package before loading extensions or probing the NPU.
 /// Leave ordinary folders alone; registration rechecks the markers before reading.

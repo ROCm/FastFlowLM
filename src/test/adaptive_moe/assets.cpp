@@ -5,6 +5,7 @@
 
 #ifdef _WIN32
 #include "AutoModel/local_model_oga.hpp"
+#include "models/qwen4/adaptive/catalog.hpp"
 #include "models/qwen4/adaptive/package_files.hpp"
 #include "models/qwen4/adaptive/direct_reads.hpp"
 #include <chrono>
@@ -123,6 +124,85 @@ struct Fixture {
     }
 };
 
+void preview() {
+    Fixture f;
+    auto& formats = flm::catalog::local_package_formats();
+    const auto it = std::ranges::find(formats, "adaptive_moe.json", &flm::catalog::LocalPackageFormat::marker);
+    TEST_REQUIRE(it != formats.end() && !it->read);
+    struct Reset {
+        flm::catalog::LocalPackageFormat& format;
+        ~Reset() { format.read = nullptr; }
+    } reset{*it};
+    it->read = CatalogReader{pins};
+    const auto inspect = [&] { return flm::catalog::build_local_model_entry(f.path, "qwen4", ""); };
+    const auto released = [&](const char* stage) {
+        const auto h = CreateFileW((f.path / "adaptive_moe.json").c_str(), GENERIC_WRITE, 0,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), stage);
+        CloseHandle(h);
+    };
+    {
+        // Forbid content reads. Only the manifest and file attributes are
+        // available to discovery; a real generation cannot be loaded yet.
+        struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
+        std::array<std::unique_ptr<void, Close>, 6> held;
+        for (size_t i = 0; i < held.size(); ++i) {
+            const auto h = CreateFileW((f.path / kAssetNames[i]).c_str(), GENERIC_READ, 0,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            TEST_REQUIRE(h != INVALID_HANDLE_VALUE);
+            held[i].reset(h);
+        }
+        const auto local = inspect();
+        const auto& info = local.entry;
+        TEST_REQUIRE(info.at("backend") == "adaptive-moe" && info.at("backend_provider") == "flm-adaptive-hip");
+        TEST_REQUIRE(info.at("frontend_provider") == "flm-adaptive-hip" && info.at("local") == true);
+        TEST_REQUIRE(info.at("default_context_length") == 2048 && info.at("files").size() == 7);
+        TEST_REQUIRE(info.at("details").at("think") == false && info.at("tools") == false);
+        TEST_REQUIRE(!info.contains("supported_platforms") && !info.contains("file_sources"));
+        const auto folder = f.path.string();
+        CatalogReader::check_entry(folder, info);
+        for (auto key : {"backend", "backend_provider", "frontend_provider", "details", "local", "files"}) {
+            auto bad = info;
+            bad.erase(key);
+            RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry(folder, bad); });
+        }
+        for (auto key : {"asr", "base_model", "draft_model_path", "model_kind", "xclbin_folder",
+                         "file_sources", "preferred_source", "tools", "vlm"}) {
+            auto bad = info;
+            bad[key] = true;
+            RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry(folder, bad); });
+        }
+        auto bad = info;
+        bad["details"]["think_toggleable"] = true;
+        RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry(folder, bad); });
+        bad = info;
+        bad["files"][0] = "../elsewhere";
+        RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry(folder, bad); });
+        RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry("elsewhere", info); });
+        released("after discovery");
+        RequireThrows<std::system_error>([&] { PackageFiles denied(f.path, pins); });
+        released("after denied content access");
+    }
+    f.put(kAssetNames[1], "bad!");
+    inspect(); // same size; no false claim of a payload hash at discovery
+    released("after second discovery");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "SHA-256");
+    released("after wrong digest");
+    f.put(kAssetNames[1], "short");
+    RequireContains(RequireThrows<std::runtime_error>(inspect), "size");
+    released("after wrong length");
+    f.put(kAssetNames[1], "ple!");
+    auto other = pins;
+    other[0].sha256[0] = '9';
+    f.put("adaptive_moe.json", manifest(other).dump());
+    RequireContains(RequireThrows<std::runtime_error>(inspect), "adaptive_moe.json");
+    released("after unknown manifest");
+    f.put("adaptive_moe.json", std::string(4097, ' '));
+    RequireContains(RequireThrows<std::runtime_error>(inspect), "size");
+    released("after oversized manifest");
+}
+
 void generation() {
     Fixture original, copy;
     {
@@ -188,6 +268,13 @@ void warm_reentry() {
     f.put("genai_config.json", "{}");
     RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(f.path); }), "genai_config.json");
     RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "genai_config.json");
+    fs::rename(f.path / "genai_config.json", f.path / "model.q4nx");
+    // Even in this standalone target, with no NPU reader registered.
+    RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(f.path); }), "model.q4nx");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles::inspect(f.path, pins); }), "model.q4nx");
+    fs::rename(f.path / "model.q4nx", f.path / "unused");
+    TEST_REQUIRE(fs::create_directory(f.path / "model.q4nx"));
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "model.q4nx");
 }
 
 void direct() {
@@ -260,6 +347,7 @@ int main() {
     RunTest(closed_schema, "versioned six-role manifest, 64-bit lengths and independent SHA-256 pins");
     RunTest(wire_format, "bound raw metadata and reject duplicate keys, deep structure and hidden tails");
 #ifdef _WIN32
+    RunTest(preview, "catalog preview without asset data rights, pinned roles, exact lengths and no hash credit");
     RunTest(generation, "held Windows files: warm identity, denied writes/renames and corrupt final byte");
     RunTest(fail_closed, "cancel, oversized manifest, missing asset and non-file leave no active generation");
     RunTest(warm_reentry, "refuse a replaced template or a new conflicting marker on warm re-entry");

@@ -81,20 +81,52 @@ class PackageFiles {
     };
 
     static constexpr size_t marker = kAssetNames.size();
-    std::array<File, marker + 1> files_;
+    using Handles = std::array<File, marker + 1>;
+    Handles files_;
     static const char* name(size_t i) {
         return i == marker ? catalog::kAdaptiveMoeMarker : kAssetNames[i];
     }
 
     // A second marker can appear even while the seven leases are intact.
-    // Recheck the registered names without invoking any package reader.
+    // The two competing formats are conflicts even if this translation
+    // unit's executable does not link their readers. Never invoke a reader.
     static void check_exclusive(const Path& folder) {
-        for (const auto& format : catalog::local_package_formats()) {
-            if (format.marker == catalog::kAdaptiveMoeMarker) continue;
+        const auto absent = [&](const std::string& marker_name) {
             std::error_code error;
-            const auto status = std::filesystem::symlink_status(folder / format.marker, error);
+            const auto status = std::filesystem::symlink_status(folder / marker_name, error);
             if (status.type() != std::filesystem::file_type::not_found)
-                throw std::runtime_error("conflicting or inaccessible package marker: " + format.marker);
+                throw std::runtime_error("conflicting or inaccessible package marker: " + marker_name);
+        };
+        constexpr std::array known{"model.q4nx", "genai_config.json"};
+        for (const auto* filename : known) absent(filename);
+        for (const auto& format : catalog::local_package_formats()) {
+            if (format.marker != catalog::kAdaptiveMoeMarker &&
+                std::ranges::find(known, format.marker) == known.end())
+                absent(format.marker);
+        }
+    }
+
+    static void check_stop(std::stop_token stop) {
+        if (stop.stop_requested()) throw std::runtime_error("Qwen4 verification cancelled");
+    }
+
+    // Keep the owner in the caller so that even a partial open unwinds
+    // every lease before a failed discovery/load returns to its caller.
+    static void open_names(Handles& files, const Path& folder, const PackagePins& trusted,
+                           DWORD access, std::stop_token stop) {
+        check_stop(stop);
+        check_exclusive(folder);
+        auto& manifest = files[marker];
+        manifest.open(folder / name(marker), GENERIC_READ);
+        if (manifest.identity.bytes > kManifestLimit)
+            throw std::runtime_error("invalid adaptive_moe.json size");
+        validate_manifest(manifest.text(), trusted);
+        for (size_t i = 0; i < marker; ++i) {
+            check_stop(stop);
+            files[i].open(folder / name(i), access);
+            const auto bytes = files[i].identity.bytes;
+            if (bytes != trusted[i].bytes || (i >= 2 && bytes > 16 * 1024 * 1024))
+                throw std::runtime_error(std::string("wrong Qwen4 file size: ") + name(i));
         }
     }
 
@@ -102,31 +134,22 @@ public:
     PackageFiles(const PackageFiles&) = delete;
     PackageFiles& operator=(const PackageFiles&) = delete;
 
+    /// Transient catalog check only: no asset data rights, no generation or
+    /// hash credit. Load must independently authenticate all six objects.
+    static void inspect(const Path& folder, const PackagePins& trusted) {
+        Handles temporary;
+        open_names(temporary, folder, trusted, FILE_READ_ATTRIBUTES, {});
+    }
+
     /// Requires separate load-phase admission, including file-cache charges.
     /// Never call this as part of discovery or on a warm request.
     PackageFiles(const Path& folder, const PackagePins& trusted, std::stop_token stop = {}) {
-        const auto check_stop = [&] {
-            if (stop.stop_requested()) throw std::runtime_error("Qwen4 verification cancelled");
-        };
-        check_stop();
-        check_exclusive(folder);
-        auto& manifest = files_[marker];
-        manifest.open(folder / name(marker), GENERIC_READ);
-        if (manifest.identity.bytes > kManifestLimit)
-            throw std::runtime_error("invalid adaptive_moe.json size");
-        validate_manifest(manifest.text(), trusted);
-        for (size_t i = 0; i < marker; ++i) {
-            check_stop();
-            files_[i].open(folder / name(i), GENERIC_READ);
-            const auto bytes = files_[i].identity.bytes;
-            if (bytes != trusted[i].bytes || (i >= 2 && bytes > 16 * 1024 * 1024))
-                throw std::runtime_error(std::string("wrong Qwen4 file size: ") + name(i));
-        }
+        open_names(files_, folder, trusted, GENERIC_READ, stop);
         std::array<unsigned char, 65536> buffer;
         for (size_t i = 0; i < marker; ++i) {
             picosha2::hash256_one_by_one hash;
             for (uint64_t pos = 0; pos < trusted[i].bytes;) {
-                check_stop();
+                check_stop(stop);
                 const auto n = static_cast<DWORD>(std::min<uint64_t>(buffer.size(), trusted[i].bytes - pos));
                 files_[i].read(pos, buffer.data(), n);
                 hash.process(buffer.begin(), buffer.begin() + n);
@@ -137,7 +160,7 @@ public:
                 throw std::runtime_error(std::string("Qwen4 SHA-256 mismatch: ") + name(i));
         }
         check_current(folder);
-        check_stop();
+        check_stop(stop);
     }
 
     void check_current(const Path& folder) const {
