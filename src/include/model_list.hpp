@@ -39,6 +39,22 @@ class model_list {
         /// \brief constructor
         model_list(){}
 
+        /// A dedicated local server must not list or switch to shipped or
+        /// overlay models, or silently use the sole entry for a misspelling.
+        static model_list for_single_local(std::vector<std::string> backends,
+                                           backend_provider_inventory_t providers) {
+            if (backends.empty() || providers.empty())
+                throw std::runtime_error("single local catalog requires a provider inventory");
+            model_list list;
+            list.single_local_ = true;
+            list.config["models"] = nlohmann::json::object();
+            list.backends_ = std::move(backends);
+            list.backend_providers_ = std::move(providers);
+            return list;
+        }
+
+        bool single_local() const { return single_local_; }
+
 
         /// \brief constructor
         /// \param list_path the path to the model list
@@ -539,6 +555,9 @@ class model_list {
                              nlohmann::json entry) {
             const std::string tag = model_type + ":" + size;
             auto& models = this->config["models"];
+            if (single_local_ && (!models.empty() || !entry.value("local", false) ||
+                                  entry.contains("base_model") || entry.contains("preferred_source")))
+                throw std::runtime_error("expected one independent local model");
             if (models.contains(model_type) && models[model_type].contains(size)) {
                 throw std::runtime_error("model tag already exists: " + tag);
             }
@@ -598,6 +617,7 @@ class model_list {
         }
         
     private:
+        bool single_local_ = false;
         std::string list_path;
         nlohmann::json config;
         std::string model_root_path;
@@ -907,6 +927,7 @@ class model_list {
         /// \note llama3.2:1b is the historical default, but it is pruned on
         ///       silicon that cannot run it, so fall back to whatever survived.
         std::pair<std::string, nlohmann::json> fallback_model() const {
+            if (single_local_) throw std::runtime_error("unknown model on a single local server");
             const auto& models = this->config["models"];
             if (models.contains("llama3.2") &&
                 models["llama3.2"].contains("1b")) {

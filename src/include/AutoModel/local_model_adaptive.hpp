@@ -12,15 +12,16 @@ inline const bool kAdaptiveMoePackageRegistered = register_local_package_format(
 
 /// Refuse a reserved package before loading extensions or probing the NPU.
 /// Leave ordinary folders alone; registration rechecks the markers before reading.
-inline void check_adaptive_package(const std::filesystem::path& folder) {
+inline bool check_adaptive_package(const std::filesystem::path& folder) {
     namespace fs = std::filesystem;
     const auto absolute = fs::absolute(folder).lexically_normal();
     std::error_code error;
     const auto status = fs::symlink_status(absolute / kAdaptiveMoeMarker, error);
-    if (status.type() == fs::file_type::not_found) return;
+    if (status.type() == fs::file_type::not_found) return false;
     if (error) throw std::runtime_error("cannot inspect adaptive_moe.json: " + error.message());
     if (local_detail::resolve_format(absolute).marker != kAdaptiveMoeMarker)
         throw std::runtime_error("adaptive_moe.json changed during package selection");
+    return true;
 }
 
 }  // namespace flm::catalog

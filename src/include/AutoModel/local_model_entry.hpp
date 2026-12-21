@@ -201,6 +201,8 @@ inline const LocalPackageFormat& resolve_format(const std::filesystem::path& abs
 ///        reads it from the chat template
 /// \param tools_override true or false sets the entry's tools flag; nullopt
 ///        reads it from the chat template
+/// \param expected_reserved a prior startup decision; reject a change of
+///        package class before calling the newly selected reader
 /// \return the tag parts, the backend and the entry; the entry's "name" is the
 ///         folder's absolute path, so the model path resolves to the folder itself
 /// \throws std::runtime_error naming what is wrong with the folder
@@ -212,7 +214,8 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
                                                const std::string& family,
                                                const std::string& platform,
                                                std::optional<bool> think_override = std::nullopt,
-                                               std::optional<bool> tools_override = std::nullopt) {
+                                               std::optional<bool> tools_override = std::nullopt,
+                                               std::optional<bool> expected_reserved = std::nullopt) {
     namespace fs = std::filesystem;
     using local_detail::is_file;
 
@@ -230,6 +233,8 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
     const std::string stem = local_detail::tag_name_from(absolute.filename().string());
 
     const auto& format = local_detail::resolve_format(absolute);
+    if (expected_reserved && format.reserved != *expected_reserved)
+        throw std::runtime_error("model package changed during startup");
     const bool text_only = !format.text_only_family.empty();
     if (text_only && (family != format.text_only_family || think_override.value_or(false) ||
                       tools_override.value_or(false))) {

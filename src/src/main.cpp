@@ -14,7 +14,7 @@
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
 #include "AutoModel/local_model_entry.hpp"
-#include "AutoModel/local_model_adaptive.hpp"
+#include "models/qwen4/adaptive/startup.hpp"
 #include "model_downloader.hpp"
 #include "update.hpp"
 #include "AutoModel/local_model_oga.hpp"
@@ -571,13 +571,15 @@ static BOOL WINAPI end_hipep_process_on_console_event(DWORD event) {
 ///      runs it (see AutoModel/local_model_*.hpp). The families listed in the
 ///      error are those this build can run on that backend: a frontend exists
 ///      and the backend is registered for it.
-static bool register_local_model(program_args_t& args, model_list& models, const std::string& platform) {
+static bool register_local_model(program_args_t& args, model_list& models, const std::string& platform,
+                                 bool adaptive) {
     auto& frontends = flm::frontend::FrontendRegistry::instance();
     auto& backends = flm::backend::BackendRegistry::instance();
     try {
         // --think / --tools: unset leaves the chat template in charge
         auto local = flm::catalog::build_local_model_entry(args.model_dir, args.family, platform,
-                                                           args.think_override, args.tools_override);
+                                                           args.think_override, args.tools_override, adaptive);
+        if (adaptive) flm::qwen4::adaptive::check_adaptive_pair(local, frontends, backends);
         const std::string backend = local.backend;
         if (!frontends.has(args.family) || !backends.has(args.family, backend)) {
             std::string runnable;
@@ -752,20 +754,20 @@ static int run_flm(int argc, char* argv[]) {
 #endif
     }
 
-    if (!parsed_args.model_dir.empty()) {
-        try {
-            flm::catalog::check_adaptive_package(parsed_args.model_dir);
-        } catch (const std::exception& error) {
-            header_print("ERROR", "--model-dir: " << error.what());
-            return 1;
-        }
+    bool adaptive = false;
+    try {
+        const auto* configured = std::getenv("FLM_BACKEND");
+        adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "");
+    } catch (const std::exception& error) {
+        header_print("ERROR", "--model-dir: " << error.what());
+        return 1;
     }
 
     // Get the command, model tag, and force flag
     std::string exe_dir = utils::get_executable_directory();
     std::string config_path;
     try {
-        config_path = utils::find_model_list(parsed_args.json_output);
+        if (!adaptive) config_path = utils::find_model_list(parsed_args.json_output);
         // header_print("FLM", "Fetching models from: " + config_path);
     }
     catch (const std::exception& e) {
@@ -804,7 +806,7 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     // Get the models directory from environment variable or default
-    std::string models_dir = utils::get_models_directory();
+    std::string models_dir = adaptive ? std::string{} : utils::get_models_directory();
 
     // validate opens its own probe device; do not open a model device first.
     if (parsed_args.command == "validate") {
@@ -815,18 +817,21 @@ static int run_flm(int argc, char* argv[]) {
     // The generation is the machine's, answered by the device itself, and says
     // which artifacts run here at all; the backend ids are the kernel flows
     // that were linked in, and a tag names its own flow.
-    const utils::npu_platform platform = utils::get_device();
+    // A dedicated GPU package does not need an NPU generation. In a
+    // core-enabled build even querying it can initialize the NPU runtime.
+    const auto platform = adaptive ? std::string{} : std::string(utils::platform_id(utils::get_device()));
 
     auto& backend_registry = flm::backend::BackendRegistry::instance();
-    model_list availble_models(
-        config_path, models_dir, std::string(utils::platform_id(platform)),
-        backend_registry.backend_ids(), frontend_registry.catalog_overlays(),
-        frontend_registry.available(), backend_registry.provider_inventory());
+    auto availble_models = adaptive
+        ? model_list::for_single_local(backend_registry.backend_ids(), backend_registry.provider_inventory())
+        : model_list(config_path, models_dir, platform, backend_registry.backend_ids(),
+                     frontend_registry.catalog_overlays(), frontend_registry.available(),
+                     backend_registry.provider_inventory());
 
     // --model-dir: the folder is the model, so it becomes a catalog entry here and
     // everything below sees an ordinary tag.
     if (!parsed_args.model_dir.empty() &&
-        !register_local_model(parsed_args, availble_models, std::string(utils::platform_id(platform)))) {
+        !register_local_model(parsed_args, availble_models, platform, adaptive)) {
         return 1;
     }
 
@@ -834,7 +839,7 @@ static int run_flm(int argc, char* argv[]) {
                               parsed_args.command == "bench";
 
     // An NPU folder runs on the kernels filed under xclbins/<model name>; pick that folder.
-    if (!parsed_args.model_dir.empty()) {
+    if (!adaptive && !parsed_args.model_dir.empty()) {
         try {
             const std::string note = flm::catalog::select_npu_kernels(
                 availble_models, parsed_args.model_tag, parsed_args.family, parsed_args.xclbin_folder,
@@ -998,7 +1003,7 @@ static int run_flm(int argc, char* argv[]) {
         }
 
         // Ensure models directory exists
-        if (!std::filesystem::exists(models_dir)) {
+        if (!adaptive && !std::filesystem::exists(models_dir)) {
             std::filesystem::create_directories(models_dir);
         }
 

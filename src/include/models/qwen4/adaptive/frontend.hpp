@@ -5,6 +5,7 @@
 #include "AutoModel/automodel.hpp"
 #include "models/qwen4/adaptive/backend.hpp"
 #include "models/qwen4/adaptive/catalog.hpp"
+#include "models/qwen4/adaptive/startup.hpp"
 #include "models/qwen4/adaptive/text_assets.hpp"
 
 namespace flm::qwen4::adaptive {
@@ -15,11 +16,6 @@ class TextFrontend final : public AutoModel {
     using Service = TextBackend<Generation, Handoff>;
     using Cancelled = std::function<bool()>;
 
-    static void check_traits(const backend::BackendTraits& traits) {
-        if (traits.needs_npu_device || traits.needs_npu_xclbin || traits.supports_preemption ||
-            traits.max_context_length != attention_capacity || traits.features.bits)
-            throw std::invalid_argument("incompatible adaptive Qwen4 provider");
-    }
     [[noreturn]] static void invalid(const char* why) {
         throw ModelRequestError(400, false, why, "invalid_request_error");
     }
@@ -58,7 +54,7 @@ public:
     static std::unique_ptr<backend::ModelBackend> prepare(const backend::BackendContext& ctx,
             std::shared_ptr<const PackageFiles> files, auto&& prepare_decoder) {
         CatalogReader::check_entry(ctx.model_path, ctx.model_info);
-        check_traits(ctx.traits);
+        check_adaptive_traits(ctx.traits);
         if (!files || ctx.device || ctx.npu || ctx.config || ctx.tokenizer_config || ctx.enable_preemption ||
             ctx.context_length != attention_capacity || ctx.frontend_provider != backend::kAdaptiveMoeProviderId ||
             ctx.prefix_slots > 0 || ctx.prefix_cache_mb > 0)
@@ -77,8 +73,8 @@ public:
             prefix_slots_arg_ > 0 || prefix_cache_mb_arg_ > 0 ||
             prefix_min_gain_arg_ != -1 || prefix_min_boundary_arg_ != -1)
             throw std::invalid_argument("expected one Qwen4 text server without switching or prefix slots");
-        check_traits(backend::BackendRegistry::instance().traits("qwen4", backend::kAdaptiveMoeBackendId,
-                                                                 backend::kAdaptiveMoeProviderId));
+        check_adaptive_traits(backend::BackendRegistry::instance().traits(
+            "qwen4", backend::kAdaptiveMoeBackendId, backend::kAdaptiveMoeProviderId));
         // Do not open config or tokenizer paths through the default frontend.
         _shared_load_backend(std::move(path), std::move(info), context, false, requested, nullptr, false,
                              backend::kAdaptiveMoeProviderId);
