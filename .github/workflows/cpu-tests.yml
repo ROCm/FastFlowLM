@@ -13,8 +13,8 @@ name: CPU Tests
 #     pushed by its App): the swap commit changes only the engine libraries
 #     and kernels under src/lib and src/xclbins, which Build and Test built and
 #     NPU-tested, and this workflow's run before it tested the code. Every
-#     job's if: (not-swap-push) skips it; a workflow_dispatch on the branch
-#     runs every job.
+#     job's if: (not-swap-push) skips it, and its run cancels none (the
+#     concurrency group); a workflow_dispatch on the branch runs every job.
 #     Only oga-hipep-windows reads a swapped file (test_builtin_backends links
 #     the engine import libraries): Build and Test's Windows build linked the
 #     same files on the pull request, and main's push links them again.
@@ -49,6 +49,15 @@ on:
 
 permissions:
   contents: read
+
+# A newer push to a pull request cancels the run of the one before, as in
+# Build and Test. The dev-kit auto-swap's push, whose run has no job, and
+# every other event take a group of their own: none cancels another run.
+concurrency:
+  group: >-
+    cpu-tests-${{ github.event_name == 'pull_request'
+    && github.actor != 'fastflowlm-devkit-swap-github-app[bot]' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 # Every job's if: is not-swap-push, written out on the first one: no job for
 # the dev-kit auto-swap's push to a pull request (see the top).

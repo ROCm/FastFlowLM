@@ -5,7 +5,8 @@ skip, read from the file. Its paths filter, matched as GitHub matches one,
 leaves out a change of documentation or of CI files alone and keeps every
 file its jobs read; every job's condition (not-swap-push), evaluated with
 test_merge_queue's evaluator of GitHub's expressions, skips the dev-kit
-auto-swap's push to a pull request and nothing else."""
+auto-swap's push to a pull request and nothing else; a newer push to a pull
+request cancels the older run, and no other run cancels one."""
 
 from __future__ import annotations
 
@@ -161,6 +162,33 @@ class SwapPush(unittest.TestCase):
             ctx = {"github": {"event_name": event, "actor": actor}}
             with self.subTest(event=event, actor=actor):
                 self.assertEqual(mq.truthy(mq.evaluate(condition, ctx)), runs)
+
+
+class Concurrency(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        block = re.search(r"^concurrency:\n((?:  .*\n)+)", read(), re.M).group(1)
+        cls.group = mq.value(block, "group", 2)
+        cls.cancel = mq.value(block, "cancel-in-progress", 2)
+
+    def group_of(self, event: str, actor: str, run_id: int, ref: str = "refs/pull/7/merge") -> str:
+        ctx = {"github": {"event_name": event, "actor": actor, "ref": ref, "run_id": run_id}}
+        return mq.text(mq.render(self.group, ctx))
+
+    def test_a_newer_push_to_a_pull_request_cancels_the_older_run(self):
+        self.assertEqual(self.cancel, "true")
+        self.assertEqual(self.group_of("pull_request", "a-contributor", 1), "cpu-tests-refs/pull/7/merge")
+        self.assertEqual(self.group_of("pull_request", "a-maintainer", 2), "cpu-tests-refs/pull/7/merge")
+
+    def test_no_other_run_cancels_one(self):
+        """The swap push's run (no job) would cancel the tested commit's,
+        a re-run of it say; a push to main or a tag, an earlier push's."""
+        for event, actor, ref in (("pull_request", SWAP_APP, "refs/pull/7/merge"),
+                                  ("push", "github-merge-queue[bot]", "refs/heads/main"),
+                                  ("push", "a-maintainer", "refs/tags/v1.0.17"),
+                                  ("workflow_dispatch", "a-maintainer", "refs/heads/a-branch")):
+            with self.subTest(event=event, actor=actor):
+                self.assertEqual(self.group_of(event, actor, 99, ref), "cpu-tests-99")
 
 
 if __name__ == "__main__":
