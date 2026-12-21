@@ -11,6 +11,17 @@ Build and Test's summary job runs it on every run (its Summarize step, before
 Verdict): test_merge_reports.py tests it, on reports the npu_test harness
 writes, so a change to it alone runs no NPU test (changes.py).
 
+It also sets each model's pressure suite (npu_test/suites/pressure.py) on
+Windows beside Linux, per runtime: a warning (never a failure) when a greedy
+answer parts within its first PRESSURE_SAME_START characters, or, on the same
+machine kind (the CPU's name), when TTFT, decode or prefill speed differ by
+more than PRESSURE_GAP. Greedy answers parting later are listed, not warned
+on: the host's numerics differ between the OSes, so a near tie goes one way
+on Linux and the other on Windows, every run alike (gemma4-it:e2b parts after
+37 to 654 characters; XRT and HRX agree within an OS, on any machine). Test
+jobs take any free runner, so a pair on different machine kinds is listed,
+not compared.
+
 Once the merge queue is live (CI_MQ_LIVE, or --check-budgets), it also
 compares each pr-tier report's suite times with .github/ci/budgets.yml and
 warns (a section of the summary and a ::warning annotation) when a suite
@@ -29,6 +40,13 @@ import sys
 from pathlib import Path
 
 BUDGETS = Path(__file__).resolve().parents[2] / "ci" / "budgets.yml"
+# Windows vs Linux in the pressure suite: "roughly similar" is within 25%.
+PRESSURE_GAP = 0.25
+# The perf case's readings: key, label, whether higher is better.
+PRESSURE_METRICS = (("ttft_s", "TTFT", False), ("decode_tps", "decode", True), ("prefill_tps", "prefill", True))
+# Greedy answers that part this early start differently: a template, tokenizer
+# or image path apart, not numerics.
+PRESSURE_SAME_START = 16
 
 
 def load_budgets(path: Path) -> dict:
@@ -134,6 +152,84 @@ def budget_section(rows: list[dict], warn_at: float) -> list[str]:
     return lines + [""]
 
 
+def pressure_readings(reports: list) -> dict:
+    """(model, runtime) -> OS -> the label, CPU and reference and perf data
+    of the first report with that model's pressure suite on that OS."""
+    out: dict = {}
+    for report in reports:
+        for r in report["results"]:
+            data = r.get("data") or {}
+            if r["suite"] != "pressure" or r["case"] not in ("reference", "perf") or "os" not in data:
+                continue
+            seen = out.setdefault((r["model"], data.get("runtime", "")), {}).setdefault(
+                data["os"], {"label": report["label"], "cpu": data.get("cpu", "")})
+            if seen["label"] == report["label"]:
+                seen[r["case"]] = data
+    return out
+
+
+def pressure_rows(reports: list) -> list[dict]:
+    """One row per model and runtime that ran on both OSes: what differs,
+    and what warns."""
+    rows = []
+    for (model, runtime), by_os in sorted(pressure_readings(reports).items()):
+        lin, win = by_os.get("linux"), by_os.get("windows")
+        if not lin or not win:
+            continue
+        notes, warns = [], []
+        ref_l, ref_w = lin.get("reference") or {}, win.get("reference") or {}
+        a, b = ref_l.get("answers"), ref_w.get("answers")
+        if a and b:
+            differ = sorted(k for k in set(a) & set(b) if a[k] != b[k])
+            texts_l, texts_w = ref_l.get("texts") or {}, ref_w.get("texts") or {}
+            early, late = [], []
+            for k in differ:
+                x, y = texts_l.get(k), texts_w.get(k)
+                if not (isinstance(x, str) and isinstance(y, str)):
+                    early.append(k)
+                    continue
+                at = len(os.path.commonprefix([x, y]))
+                (early if at < PRESSURE_SAME_START else late).append(f"{k} at {at} of {max(len(x), len(y))}")
+            if early:
+                warns.append("greedy answers start apart: " + ", ".join(early))
+            if late:
+                notes.append("greedy answers part (numerics): " + ", ".join(late))
+            if not differ:
+                notes.append("answers match")
+        same_kind = bool(lin["cpu"]) and lin["cpu"] == win["cpu"]
+        pl, pw = lin.get("perf") or {}, win.get("perf") or {}
+        for key, label, higher in PRESSURE_METRICS:
+            x, y = pl.get(key), pw.get(key)
+            if not (isinstance(x, (int, float)) and isinstance(y, (int, float)) and x > 0 and y > 0):
+                continue
+            gap = max(x, y) / min(x, y) - 1
+            worse = "Windows" if (y < x) == higher else "Linux"
+            text = f"{label} {x:.4g} vs {y:.4g}" + (f" ({worse} {gap:.0%} worse)" if gap >= 0.005 else "")
+            if same_kind and gap > PRESSURE_GAP:
+                warns.append(text)
+            else:
+                notes.append(text)
+        if pl and pw and not same_kind:
+            notes.append(f"perf not compared: different machines ({lin['cpu'] or '?'} vs {win['cpu'] or '?'})")
+        rows.append({"model": model, "runtime": runtime, "linux": lin["label"], "windows": win["label"],
+                     "warns": warns, "notes": notes})
+    return rows
+
+
+def pressure_section(rows: list[dict]) -> list[str]:
+    if not rows:
+        return []
+    lines = ["### Pressure: Windows vs Linux", "",
+             f"Linux first. A warning only, no run fails on it: greedy answers apart within their first "
+             f"{PRESSURE_SAME_START} characters, or, on the same machine kind, a gap over {PRESSURE_GAP:.0%}. "
+             f"Answers parting later (\"at\" characters in) are the OSes' numerics.", "",
+             "| Model | Runtime | Result | Detail |", "|---|---|---|---|"]
+    for row in rows:
+        detail = "; ".join(row["warns"] + row["notes"]).replace("|", "\\|")
+        lines.append(f"| {row['model']} | {row['runtime']} | {'⚠️' if row['warns'] else '✅'} | {detail} |")
+    return lines + [""]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("reports", type=Path)
@@ -208,6 +304,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::warning title=NPU time budget::{row['label']}: {row['suite']} took "
                   f"{row['what']}, {row['share']:.0%} of its {row['limit']:g} s budget",
                   file=sys.stderr)
+
+        rows = pressure_rows(reports)
+        lines += pressure_section(rows)
+        for row in rows:
+            if row["warns"]:
+                print(f"::warning title=Pressure Windows vs Linux::{row['model']} ({row['runtime']}): "
+                      + "; ".join(row["warns"]), file=sys.stderr)
 
     text = "\n".join(lines) + "\n"
     if args.output:
