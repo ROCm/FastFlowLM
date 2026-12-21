@@ -30,9 +30,9 @@ name: npu3 packages
 #                 (artifact fastflowlm_win_rai_<sha>).
 #   contents      Lists the three packages and checks each has every engine
 #                 and its images, and that the Core one is a corelib build.
-#   test-win-xrt  Self-hosted, on the npu3 machine: unzips the Windows XRT
-#                 package (no corelib) and runs npu_test's bench and
-#                 accuracy suites. flm lists only the models its NPU runs,
+#   test-win-xrt  Self-hosted, on the Windows npu3 machine: unzips the
+#                 Windows XRT package (no corelib) and runs npu_test's bench
+#                 and accuracy suites. flm lists only the models its NPU runs,
 #                 so on npu3 that is every npu3 chat model (full tier). One
 #                 `flm bench` each, then GSM8K (first 50 questions, the
 #                 Dev-kit Bench's run_acc.py) each; the numbers go to the
@@ -40,6 +40,10 @@ name: npu3 packages
 #                 fails the job.
 #                 The matrix holds one machine per entry, so this job can
 #                 later move into build-and-test.yml's test-win-xrt.
+#   test-lin-xrt  Self-hosted, on the Linux npu3 machine: the same suites
+#                 on the Linux XRT portable tarball. One machine per matrix
+#                 entry, so this job can later move into build-and-test.yml's
+#                 test-lin-xrt-portable.
 #
 # Engines: the ops matrix in devkit-aie4.yml; every job here takes whatever
 # engines it built.
@@ -426,5 +430,70 @@ jobs:
           tier: full
           suites: bench,accuracy
           sensitive: os
+          bench-timeout-minutes: "90"
+          bench-ctx-caps: ${{ matrix.bench-ctx-caps }}
+
+  # The Linux XRT portable tarball on each Linux NPU machine: the same
+  # bench and accuracy suites as test-win-xrt, with the same steps.
+  test-lin-xrt:
+    name: ${{ matrix.name }}
+    needs: lin-package
+    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: npu3
+            name: Test Linux XRT portable npu3
+            label: linux-xrt-portable-npu3
+            runs-on: '["self-hosted","Linux","npu3"]'
+            # As the Windows npu3 machine: the 35B model only up to a 4k context.
+            bench-ctx-caps: "qwen3.6-moe:35b-a3b=4096"
+    # Per run and machine. Never cancelled: the workflow's own group already
+    # makes a newer run wait.
+    concurrency:
+      group: npu-test-${{ github.run_id }}-test-lin-xrt-${{ matrix.machine }}
+      cancel-in-progress: false
+    steps:
+      # As build-and-test.yml's checkout-tests.
+      - name: Checkout test scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Self-hosted runners outlive the job: leave no token in .git/config
+          # for the pull request's code to find. Nothing here fetches again.
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+            src/test/openai_api_test
+            src/test/openai_usage
+            src/test/d3_video/fixtures
+          filter: blob:none
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm_linux_${{ github.sha }}
+          path: package
+
+      - name: Prepare package
+        id: package
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: package
+
+      # As test-win-xrt's step. No "sensitive: os": that is the Windows
+      # job's (npu_test/harness.py).
+      - name: Bench and accuracy
+        uses: ./.github/actions/npu-test
+        with:
+          flm-bin: ${{ steps.package.outputs.flm-bin }}
+          label: ${{ matrix.label }}
+          tier: full
+          suites: bench,accuracy
           bench-timeout-minutes: "90"
           bench-ctx-caps: ${{ matrix.bench-ctx-caps }}
