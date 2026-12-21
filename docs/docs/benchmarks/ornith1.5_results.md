@@ -35,7 +35,7 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point) with 64 GB DRAM, Linux.
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Ornith-1.5-9B**  | XDNA2    | 1434 | 1544 | 1566 | 1563 | 1616 | 1510 |
+| **Ornith-1.5-9B**  | XDNA2    | 1758 | 1815 | 1816 | 1779 | 1737 | 1569 |
 
 An image prompt (a 720 px photo, 676 prompt tokens) gets its first token after 1.5 s.
 
