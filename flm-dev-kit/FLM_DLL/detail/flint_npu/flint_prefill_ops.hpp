@@ -60,6 +60,15 @@ inline int prefill_threads() {
 ///       the runs slow down too (pf2048 1747 ms with OMP_WAIT_POLICY=passive, 2137
 ///       with the default). The policy is read at process start, before this
 ///       library loads, so it cannot be set from here; this pool sleeps instead.
+///
+///       A bounded spin before the sleep was tried, on the theory that the 9 to 15
+///       of 24 cores the host stages report is futex wake-up latency. It is not: at
+///       30000 pauses every stage got both slower and less occupied (flint1.1 1938
+///       tok, batched gather 104.8 -> 214.7 ms at 11.8 -> 6.3 cores, weighted sum
+///       197.8 -> 275.9 at 9.6 -> 6.4, TTFT +5%). The missing cores are the engine's
+///       own concurrent threads -- the batch writer alone is ~800 ms of a forward --
+///       so the machine is already full and the pool is sharing it, not waiting on
+///       it. Widening the pool cannot help; only removing host work can.
 class host_pool {
 public:
     explicit host_pool(int threads) : T(std::max(1, threads)) {
