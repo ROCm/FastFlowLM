@@ -674,9 +674,10 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     flint_cpu::copy_rows(mm_x.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
     std::fill(mm_x.data() + (size_t)L * Din, mm_x.data() + (size_t)L_pad * Din, (bf16)0.0f);
     sw.lap(copy_us);
-    mm_x.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
-                                                  // sized for the largest call, and the
-                                                  // routed experts are the smallest
+    // really not the whole allocation: it is sized for the largest call, and the
+    // routed experts are the smallest. sync_to_device(elems) widens to the whole
+    // buffer (buffer.hpp), so the exact form is what the comment always meant.
+    mm_x.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
@@ -696,7 +697,7 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     configured = after(OP_DQ);
     sw.lap(mm_us, "submit", "dequant_mm run");
 
-    mm_y.sync_from_device((size_t)L_pad * Dy);
+    mm_y.sync_range_from_device_exact(0, (size_t)L_pad * Dy * sizeof(bf16));
     sw.lap(sync_us, "submit", "sync mm out");
     flint_cpu::copy_rows(y, (size_t)Dy, mm_y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
     sw.lap(copy_us);
