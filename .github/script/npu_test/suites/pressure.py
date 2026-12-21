@@ -261,7 +261,8 @@ def _model_cases(ctx, server, model, partner: str) -> None:
     ref: dict = {}
     with ctx.case(NAME, "reference", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
         ref, problems = session.reference()
-        case.data.update(where, answers=digest(ref), tails={k: v[-80:] for k, v in ref.items()})
+        # The texts too: the summary tells where Windows and Linux part (merge_reports.py).
+        case.data.update(where, answers=digest(ref), texts=ref)
         path = ctx.out_dir / f"pressure-{model.id.replace(':', '_')}-reference.json"
         path.write_text(json.dumps(ref, indent=1, ensure_ascii=False), encoding="utf-8")
         expect(not problems, "; ".join(problems))

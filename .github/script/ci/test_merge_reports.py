@@ -270,12 +270,15 @@ class Pressure(unittest.TestCase):
 
     setUp, tearDown, put, run_merge = Merge.setUp, Merge.tearDown, Merge.put, Merge.run_merge
 
-    def readings(self, os_, cpu="AMD Ryzen AI 7 350", runtime="xrt", answers=None, model="gemma4-it:e2b",
+    def readings(self, os_, cpu="AMD Ryzen AI 7 350", runtime="xrt", texts=None, model="gemma4-it:e2b",
                  **perf) -> list:
+        """A model's pressure cases as one job records them; texts=None
+        leaves the texts out, as answers alone are always there."""
         where = {"os": os_, "cpu": cpu, "runtime": runtime}
         perf = {"ttft_s": 0.5, "decode_tps": 20.0, "prefill_tps": 1000.0, **perf}
-        return [dict(res("pressure", PASS, case="reference", model=model),
-                     data=dict(where, answers=answers or {"gsm": "aaa", "code": "bbb"})),
+        texts = texts or {"gsm": "So 72 clips.", "code": "def fib(n):"}
+        reference = dict(where, answers={k: v[::-1] for k, v in texts.items()}, texts=texts)
+        return [dict(res("pressure", PASS, case="reference", model=model), data=reference),
                 dict(res("pressure", PASS, case="perf", model=model), data=dict(where, **perf)),
                 dict(res("pressure", PASS, case="hammer", model=model), data={"counts": {}})]
 
@@ -302,11 +305,29 @@ class Pressure(unittest.TestCase):
                       "answers match", self.section(text))
         self.assertIn("::warning title=Pressure Windows vs Linux::gemma4-it:e2b (xrt): TTFT", err)
 
-    def test_different_answers_warn(self):
-        self.put_pair(win={"answers": {"gsm": "aaa", "code": "ccc"}})
+    def test_answers_apart_from_the_start_warn(self):
+        self.put_pair(win={"texts": {"gsm": "So 72 clips.", "code": "```python\ndef fib(n):"}})
         _, text, err = self.run_merge()
-        self.assertIn("| ⚠️ | greedy answers differ: code;", self.section(text))
-        self.assertIn("greedy answers differ: code", err)
+        self.assertIn("| ⚠️ | greedy answers start apart: code at 0 of 21;", self.section(text))
+        self.assertIn("greedy answers start apart: code at 0 of 21", err)
+
+    def test_answers_parting_later_are_listed(self):
+        """Linux's and Windows's numerics differ: a near tie goes either way."""
+        self.put_pair(lin={"texts": {"gsm": "So 72 clips.", "code": "def fib(n):\n    a, b = 0, 1"}},
+                      win={"texts": {"gsm": "So 72 clips.", "code": "def fib(n):\n    a = 0"}})
+        _, text, err = self.run_merge()
+        self.assertEqual(err, "")
+        self.assertIn("| ✅ | greedy answers part (numerics): code at 17 of 27;", self.section(text))
+
+    def test_answers_without_their_texts_warn(self):
+        lin, win = self.readings("linux"), self.readings("windows")
+        for case in lin[:1] + win[:1]:
+            del case["data"]["texts"]
+        win[0]["data"]["answers"]["code"] = "other"
+        self.put("lin", report("Linux XRT portable chat", ["pressure"], lin))
+        self.put("win", report("Windows XRT chat", ["pressure"], win))
+        _, text, err = self.run_merge()
+        self.assertIn("| ⚠️ | greedy answers start apart: code;", self.section(text))
 
     def test_different_machines_are_not_compared(self):
         self.put_pair(win={"cpu": "AMD Ryzen AI 9 HX 370", "decode_tps": 10.0})
