@@ -516,6 +516,10 @@ void drafter::hidden_norm(float* x, int n) const {
     for (int t = 0; t < n; t++) rms(x + (size_t)t * D, x + (size_t)t * D, p_->hidden_norm.data(), D);
 }
 
+const float* drafter::hidden_norm_weights() const {
+    return p_->hidden_norm.data();
+}
+
 void drafter::extend_kv(int pos0, int n, const std::function<const uint16_t*(int t)>& row) {
     impl& s = *p_;
     const int NL = s.NL, KVD = s.KVD, KVH = s.KVH, HD = s.HD;
@@ -528,6 +532,8 @@ void drafter::extend_kv(int pos0, int n, const std::function<const uint16_t*(int
         return;
     }
     // k_norm and rope per position (each with its own angles: rope()'s cache is not for threads), into the ring
+    std::vector<double> inv_freq(HD / 2);
+    for (int i = 0; i < HD / 2; i++) inv_freq[i] = std::pow((double)THETA, -2.0 * i / HD);
 #pragma omp parallel num_threads(OMP_T)
     {
         std::vector<float> cs(HD), k(KVD);
@@ -535,7 +541,7 @@ void drafter::extend_kv(int pos0, int n, const std::function<const uint16_t*(int
         for (int t = 0; t < n; t++) {
             const int pos = pos0 + t;
             for (int i = 0; i < HD / 2; i++) {
-                const double ang = (double)pos * std::pow((double)THETA, -2.0 * i / HD);
+                const double ang = (double)pos * inv_freq[i];
                 cs[i] = (float)std::cos(ang);
                 cs[HD / 2 + i] = (float)std::sin(ang);
             }
