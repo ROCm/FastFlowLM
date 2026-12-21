@@ -35,6 +35,8 @@ endif()
 
 # Check the real split descriptions without linking or opening any runtime.
 if(FLM_HIPEP_INCLUDE_DIR)
+    adaptive_test(program program.cpp)
+    target_include_directories(test_adaptive_moe_program PRIVATE "${FLM_HIPEP_INCLUDE_DIR}")
     adaptive_test(weights weights.cpp)
     target_include_directories(test_adaptive_moe_weights PRIVATE
         "${FLM_HIPEP_INCLUDE_DIR}" "${CMAKE_CURRENT_LIST_DIR}/../../pull")
