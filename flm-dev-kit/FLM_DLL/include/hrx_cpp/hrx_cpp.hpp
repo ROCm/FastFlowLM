@@ -17,6 +17,7 @@
 /// hrx_stream_dispatch() + hrx_stream_synchronize().
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -136,6 +137,135 @@ enum hrx_phase { HRX_PHASE_OTHER = 0, HRX_PHASE_PREFILL = 1, HRX_PHASE_DECODE = 
 // race the single busy segment and double-count overlapping intervals, yielding
 // npu_busy > wall. One shared (STB_GNU_UNIQUE) mutex keeps npu_busy a correct
 // union of device-busy wall. Byte-identical in the flm app and engine copies.
+// ---------------------------------------------------------------------------
+// FLINT_TRACE=<path>: a chrome://tracing / Perfetto timeline of the run.
+//
+// The per-stage counters (FLINT_TIME_HOST) say how MUCH idle each stage holds;
+// they cannot say what the host was doing while the NPU sat idle, because the
+// device runs, the host stages, the sequence writer and the submitting thread
+// all run at once. This records one finished slice per interval on a named
+// track ("NPU", "main", "writer", "submit"), so the overlap reads off directly:
+// wherever the NPU track has a gap, the track under it names the host work that
+// owns that idle.
+//
+// Off unless FLINT_TRACE is set; then a slice is a push_back under a mutex (a
+// few thousand per forward) and the JSON is written once at exit. One instance
+// per process, shared by the flm exe and the engine .so exactly as PhaseAccum
+// is, so device slices recorded in the shim and host slices recorded in the
+// engine share one clock and one file.
+// ---------------------------------------------------------------------------
+struct TraceSlice {
+    double ts_us, dur_us;
+    const char* track;
+    std::string name;
+};
+struct Tracer {
+    bool on = false;
+    bool dumped = false;
+    std::string path;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    std::mutex mu;
+    std::vector<TraceSlice> slices;
+
+    /// \brief record a finished interval on `track`; nothing when tracing is off.
+    ///        The literal-name overload builds no string unless tracing is on, so
+    ///        call sites on the dispatch path cost one predictable branch.
+    void slice(const char* track, const char* name,
+               std::chrono::steady_clock::time_point b,
+               std::chrono::steady_clock::time_point e) {
+        if (!on) return;
+        emit(track, name, b, e);
+    }
+    void slice(const char* track, std::string name,
+               std::chrono::steady_clock::time_point b,
+               std::chrono::steady_clock::time_point e) {
+        if (!on) return;
+        emit(track, std::move(name), b, e);
+    }
+
+    void emit(const char* track, std::string name,
+              std::chrono::steady_clock::time_point b,
+              std::chrono::steady_clock::time_point e) {
+        TraceSlice s{std::chrono::duration<double, std::micro>(b - t0).count(),
+                     std::chrono::duration<double, std::micro>(e - b).count(), track, std::move(name)};
+        std::lock_guard<std::mutex> lk(mu);
+        slices.push_back(std::move(s));
+    }
+    /// \brief write the trace once. Each track becomes a thread of one process,
+    ///        in the order the tracks were first seen.
+    void dump() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!on || dumped) return;
+        dumped = true;
+        FILE* f = std::fopen(path.c_str(), "w");
+        if (!f) {
+            std::fprintf(stderr, "[flint trace] cannot write %s\n", path.c_str());
+            return;
+        }
+        std::vector<const char*> tracks;
+        auto tid_of = [&](const char* t) {
+            for (size_t i = 0; i < tracks.size(); i++)
+                if (std::strcmp(tracks[i], t) == 0) return (int)i;
+            tracks.push_back(t);
+            return (int)tracks.size() - 1;
+        };
+        for (const TraceSlice& s : slices) tid_of(s.track);
+        std::fprintf(f, "{\"traceEvents\":[\n");
+        for (size_t i = 0; i < tracks.size(); i++)
+            std::fprintf(f,
+                         "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%zu,"
+                         "\"args\":{\"name\":\"%s\"}},\n",
+                         i, tracks[i]);
+        for (size_t i = 0; i < slices.size(); i++) {
+            const TraceSlice& s = slices[i];
+            std::fprintf(f,
+                         "{\"name\":\"%s\",\"cat\":\"flint\",\"ph\":\"X\",\"pid\":1,\"tid\":%d,"
+                         "\"ts\":%.3f,\"dur\":%.3f}%s\n",
+                         s.name.c_str(), tid_of(s.track), s.ts_us, s.dur_us,
+                         i + 1 == slices.size() ? "" : ",");
+        }
+        std::fprintf(f, "]}\n");
+        std::fclose(f);
+        std::fprintf(stderr, "[flint trace] %zu slices -> %s\n", slices.size(), path.c_str());
+    }
+};
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) unsigned long __stdcall
+    GetEnvironmentVariableA(const char*, char*, unsigned long);
+extern "C" __declspec(dllimport) int __stdcall
+    SetEnvironmentVariableA(const char*, const char*);
+inline Tracer& tracer() {
+    static Tracer& inst = *[]() -> Tracer* {
+        char buf[32];
+        unsigned long n = GetEnvironmentVariableA("__HRX_TRACER_PTR", buf, (unsigned long)sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            unsigned long long v = std::strtoull(buf, nullptr, 16);
+            if (v) return reinterpret_cast<Tracer*>((std::uintptr_t)v);
+        }
+        Tracer* np = new Tracer();
+        if (const char* p = std::getenv("FLINT_TRACE")) { np->on = true; np->path = p; }
+        std::snprintf(buf, sizeof(buf), "%llx", (unsigned long long)(std::uintptr_t)np);
+        SetEnvironmentVariableA("__HRX_TRACER_PTR", buf);
+        std::atexit([] { tracer().dump(); });
+        return np;
+    }();
+    return inst;
+}
+#else
+inline Tracer& tracer() {
+    // vague linkage (STB_GNU_UNIQUE) gives the exe and every engine .so the same
+    // instance, as it does for ph_accum(); heap-allocated so no static destructor
+    // can run before the atexit dump.
+    static Tracer& inst = *[]() -> Tracer* {
+        Tracer* np = new Tracer();
+        if (const char* p = std::getenv("FLINT_TRACE")) { np->on = true; np->path = p; }
+        std::atexit([] { tracer().dump(); });
+        return np;
+    }();
+    return inst;
+}
+#endif
+
 inline std::mutex& busy_accum_mu() { static std::mutex m; return m; }
 struct PhaseAccum {
     int phase = HRX_PHASE_OTHER;
@@ -189,13 +319,15 @@ struct PhaseAccum {
     void note_busy_done() {
         std::lock_guard<std::mutex> lk(busy_accum_mu());
         if (!device_running) return;
-        double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - segment_start).count();
+        const auto now = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(now - segment_start).count();
         if (phase == HRX_PHASE_PREFILL) prefill_busy_ms += ms;
         else if (phase == HRX_PHASE_DECODE) decode_busy_ms += ms;
         else other_busy_ms += ms;
         total_busy_ms += ms;
         device_running = false;
+        // the authoritative device timeline: exactly the interval npu_busy counts
+        tracer().slice("NPU", "device", segment_start, now);
     }
     // Device-busy wall accumulated so far, INCLUDING the elapsed portion of the
     // segment currently in flight. Snapshot it before and after a host region to
@@ -513,6 +645,28 @@ public:
 // This path avoids both by only acting when the matching dirty bit is set; on a
 // single turn the bits happen to line up either way, but turn>1 reuses buffers
 // whose bits diverge, which is why only later turns broke.
+// FLINT_SYNC_STATS=1: how many bytes the coherence bookkeeping actually hands to
+// the driver, split h2d / d2h. Reported at exit; the point is that a binding's
+// length is "the rest of the buffer", not the rows a run touches.
+struct SyncStats {
+    std::atomic<long long> h2d_bytes{0}, h2d_calls{0}, d2h_bytes{0}, d2h_calls{0};
+};
+inline SyncStats& sync_stats() {
+    static SyncStats& inst = *[] {
+        SyncStats* s = new SyncStats();
+        if (std::getenv("FLINT_SYNC_STATS"))
+            std::atexit([] {
+                const SyncStats& v = sync_stats();
+                std::fprintf(stderr,
+                             "[flint sync] h2d %lld calls, %.2f GB | d2h %lld calls, %.2f GB\n",
+                             v.h2d_calls.load(), v.h2d_bytes.load() / 1e9,
+                             v.d2h_calls.load(), v.d2h_bytes.load() / 1e9);
+            });
+        return s;
+    }();
+    return inst;
+}
+
 struct BufCoh {
     bool host_dirty = true;   // freshly-allocated content must reach the device once
     bool dev_dirty = false;
@@ -630,6 +784,8 @@ public:
         std::lock_guard<std::mutex> lk(buf_coh_mu());
         BufCoh& st = buf_coh()[hbuf_];
         if (st.dev_dirty) {
+            sync_stats().d2h_bytes += (long long)size_;
+            sync_stats().d2h_calls++;
             hrx_report(hrx_buffer_invalidate_range(hbuf_, 0, size_),
                        "hrx_buffer_invalidate_range");
             st.dev_dirty = false;
@@ -644,6 +800,8 @@ public:
         if (st.dev_dirty) {
             if (offset >= size_) return;
             if (offset + len > size_) len = size_ - offset;
+            sync_stats().d2h_bytes += (long long)len;
+            sync_stats().d2h_calls++;
             hrx_report(hrx_buffer_invalidate_range(hbuf_, offset, len),
                        "hrx_buffer_invalidate_range");
         }
@@ -710,6 +868,8 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
         if (st.host_dirty) {
             if (st.host_all) {
                 // whole-buffer mark (every flush() caller): the binding's range, as before
+                sync_stats().h2d_bytes += (long long)b.length;
+                sync_stats().h2d_calls++;
                 hrx_report(hrx_buffer_flush_range(b.buffer, b.offset, b.length),
                            "hrx_buffer_flush_range");
                 // A 0-offset binding spans the whole buffer (length == size), so
@@ -728,6 +888,8 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
                 for (const auto& r : dirty) {
                     const size_t lo = (std::max)(b0, r.first), hi = (std::min)(b1, r.second);
                     if (lo >= hi) continue;
+                    sync_stats().h2d_bytes += (long long)(hi - lo);
+                    sync_stats().h2d_calls++;
                     hrx_report(hrx_buffer_flush_range(b.buffer, lo, hi - lo),
                                "hrx_buffer_flush_range");
                     coh_remove_range(st.host_ranges, lo, hi);
@@ -821,25 +983,45 @@ public:
         // Zero bindings is valid: RTP/control-only runs such as
         // set_layer_rtp.create_run() and gemma4e layer_pre_load.create_run().
         // Opcode scalars live in the TXN stream, not as BO bindings.
+        // FLINT_TRACE: the h2d side of the clflush tax -- flushing a dirty binding
+        // walks its range one cache line at a time, on this thread.
+        const auto _t_h2d = std::chrono::steady_clock::now();
         hrx_h2d_bindings(binds_);
+        tracer().slice("dispatch", "h2d flush", _t_h2d,
+                       std::chrono::steady_clock::now());
         hrx_dispatch_config_t cfg = {{1, 1, 1}, {1, 1, 1}, 0};
+        // FLINT_TRACE: hrx_stream_dispatch builds the command for this run. It is
+        // host work that happens BEFORE the flush opens the device-busy window, so
+        // it shows up as npu_idle -- the per-dispatch tax, measured here directly.
+        const auto _t_disp = std::chrono::steady_clock::now();
         hrx_status_t s = hrx_stream_dispatch(rt().stream, exe_, ord_, &cfg,
                                              nullptr, 0, binds_.data(),
                                              binds_.size(), HRX_DISPATCH_FLAG_NONE);
+        tracer().slice("dispatch", "hrx_stream_dispatch", _t_disp,
+                       std::chrono::steady_clock::now());
         hrx_report(s, "run::record hrx_stream_dispatch");
     }
 
     void start() {
         record();
+        const auto _t_flush = std::chrono::steady_clock::now();
         hrx_status_t s = hrx_stream_flush(rt().stream);
+        tracer().slice("dispatch", "hrx_stream_flush", _t_flush,
+                       std::chrono::steady_clock::now());
         if (!hrx_report(s, "run::start hrx_stream_flush"))
             ph_accum().note_flush();  // device starts executing at submit
     }
 
     ert_cmd_state wait() {
+        const auto _t_w = std::chrono::steady_clock::now();
         hrx_status_t s = timed_stream_wait();
+        // the drain closes the device-busy segment; anything after it is host-only
+        const auto _t_mk = std::chrono::steady_clock::now();
+        tracer().slice("dispatch", "stream wait", _t_w, _t_mk);
         bool err = hrx_report(s, "run::wait hrx_stream_wait");
         hrx_mark_dispatched(binds_);
+        tracer().slice("dispatch", "mark dispatched", _t_mk,
+                       std::chrono::steady_clock::now());
         return err ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
     }
 };

@@ -41,17 +41,32 @@ constexpr int SHARED_HALVES = 2;
 enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
 }  // namespace
 
+const char* flint_prefill_context::stage_name(int s) {
+    static const char* names[S_COUNT] = {
+        "rms norm", "dequant_mm k|v|q, o", "q/k norm + rope + kv store",
+        "attention", "dequant_mm dense mlp", "router",
+        "dequant_mm experts", "glu + residual + gather", "kv cache sync",
+        "batched experts: gather", "batched experts: weighted sum"};
+    return (s >= 0 && s < S_COUNT) ? names[s] : "?";
+}
+
 // Close a stage: host wall since `t` -> stage_us[s], and the device-busy that
 // overlapped it (delta of the shared npu_busy accumulator) -> stage_busy_us[s].
 // Device-busy is sampled only under FLINT_TIME_HOST (busy_now() takes a lock).
 void flint_prefill_context::lap(int s, host_clock::time_point& t) {
     const host_clock::time_point now = host_clock::now();
     stage_us[s] += std::chrono::duration<double, std::micro>(now - t).count();
+    // FLINT_TRACE: the host side of the timeline. Paired with the NPU track the
+    // shim emits, a gap on NPU is attributable to the stage running here.
+    hrx::tracer().slice("main", stage_name(s), t, now);
     t = now;
     if (time_host) {
         const double b = hrx::ph_accum().busy_now();   // ms
         stage_busy_us[s] += (b - bt_) * 1000.0;
         bt_ = b;
+        const long long p = prefill_pool().part_us();
+        stage_part_us[s] += (double)(p - pt_);
+        pt_ = p;
     }
 }
 
@@ -188,7 +203,11 @@ void flint_prefill_context::forward(bf16* x, int L, int pos0, std::vector<flint_
     _reserve(L);
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
     std::fill(std::begin(stage_busy_us), std::end(stage_busy_us), 0.0);
-    if (time_host) bt_ = hrx::ph_accum().busy_now();   // baseline the per-stage busy sampler
+    std::fill(std::begin(stage_part_us), std::end(stage_part_us), 0.0);
+    if (time_host) {
+        bt_ = hrx::ph_accum().busy_now();        // baseline the per-stage busy sampler
+        pt_ = prefill_pool().part_us();          // and the per-stage core-occupancy sampler
+    }
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
         overlay->sync_us = overlay->copy_us = overlay->mm_us = overlay->attn_us = 0.0;
@@ -212,10 +231,6 @@ void flint_prefill_context::forward(bf16* x, int L, int pos0, std::vector<flint_
     }
 
     if (time_host) {
-        static const char* names[S_COUNT] = {"rms norm", "dequant_mm k|v|q, o", "q/k norm + rope + kv store",
-                                             "attention", "dequant_mm dense mlp", "router",
-                                             "dequant_mm experts", "glu + residual + gather", "kv cache sync",
-                                             "batched experts: gather", "batched experts: weighted sum"};
         const double total = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
         std::cout << "[flint prefill] " << L << " tokens at " << pos0 << ": " << total / 1000.0 << " ms ("
                   << total / L / 1000.0 << " ms/token), attention on " << (attn_on_npu ? "NPU" : "host")
@@ -230,9 +245,12 @@ void flint_prefill_context::forward(bf16* x, int L, int pos0, std::vector<flint_
             const double w = stage_us[s] / 1000.0, b = stage_busy_us[s] / 1000.0;
             const double idle = w - b;
             sum_wall += w; sum_busy += b;
-            std::cout << "    " << names[s] << ": " << w << " ms  (npu_busy " << b
+            // cores = share of the machine the stage's host work kept busy
+            const double cores = (w > 0.01) ? (stage_part_us[s] / 1000.0) / w : 0.0;
+            std::cout << "    " << stage_name(s) << ": " << w << " ms  (npu_busy " << b
                       << " ms, npu_idle " << idle << " ms, "
-                      << (w > 0.01 ? 100.0 * idle / w : 0.0) << "% idle)" << std::endl;
+                      << (w > 0.01 ? 100.0 * idle / w : 0.0) << "% idle, "
+                      << cores << " of " << prefill_pool().threads() << " cores)" << std::endl;
         }
         std::cout << "  [flint idle] prefill stages wall " << sum_wall << " ms, npu_busy " << sum_busy
                   << " ms, npu_idle " << (sum_wall - sum_busy) << " ms ("
@@ -608,7 +626,21 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
             }
             _mm_sfence();
         });
+        const host_clock::time_point ts = host_clock::now();
+        // FLINT_SYNC_STATS: sync_to_device(elems) is a WHOLE-buffer flush on HRX
+        // (buffer.hpp: "HRX has no partial flush"), so the driver walks the batch
+        // buffer's full allocation every group. This is how much of it is live.
+        if (sync_stats_once && std::getenv("FLINT_SYNC_STATS")) {
+            sync_stats_once = false;
+            std::fprintf(stderr, "[flint sync] batch x buffer: live %.2f MB of %.2f MB allocated (%.1f%%)\n",
+                         (double)gr.rows * D * sizeof(bf16) / 1e6,
+                         (double)xs[g]->bo().size() / 1e6,
+                         100.0 * gr.rows * D * sizeof(bf16) / (double)xs[g]->bo().size());
+        }
         xs[g]->sync_to_device((size_t)gr.rows * D);
+        // FLINT_TRACE: the syncs are serial, outside the pool, so they are what the
+        // stage's core-occupancy column is missing. Own track: they nest in the stage.
+        hrx::tracer().slice("detail", "gather: sync_to_device", ts, host_clock::now());
         lap(S_GATHER, t);
     };
     // host GLU per row (FLINT_HOST_GLU); a shared half's up|gate pieces are wider
@@ -631,7 +663,9 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     // token's routed rows of this group, weighted, in task order
     auto scatter = [&](int g) {
         const group_t& gr = groups[g];
+        const host_clock::time_point ts = host_clock::now();
         xs[g]->sync_from_device((size_t)gr.rows * D);
+        hrx::tracer().slice("detail", "scatter: sync_from_device", ts, host_clock::now());
         const bf16* yd = xs[g]->data();
         prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
             for (int64_t l = l0; l < l1; l++) {

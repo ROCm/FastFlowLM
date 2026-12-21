@@ -146,7 +146,17 @@ private:
     // under FLINT_TIME_HOST (busy_now() takes a lock); `bt_` is the last sample.
     double stage_busy_us[S_COUNT] = {};
     double bt_ = 0.0;
+    // Per-stage summed prefill_pool() part time (us): stage_part_us[s] / (stage_us[s]
+    // * threads) is the fraction of the machine the stage kept busy. Tells a
+    // core-saturated stage (overlap it; it will not get much cheaper) apart from a
+    // width-bound one. Only filled under FLINT_POOL_STATS / FLINT_TRACE; `pt_` is
+    // the last sample.
+    bool sync_stats_once = true;   // FLINT_SYNC_STATS: report the batch buffers once
+    double stage_part_us[S_COUNT] = {};
+    long long pt_ = 0;
     /// \brief close the current stage: add host wall since `t` to stage_us[s] and the
     ///        device-busy that overlapped it to stage_busy_us[s]; advance `t`.
     void lap(int s, std::chrono::steady_clock::time_point& t);
+    /// \brief a stage's name, for the FLINT_TIME_HOST report and the FLINT_TRACE timeline
+    static const char* stage_name(int s);
 };

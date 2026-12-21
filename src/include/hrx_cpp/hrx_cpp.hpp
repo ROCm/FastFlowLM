@@ -187,6 +187,135 @@ enum hrx_phase { HRX_PHASE_OTHER = 0, HRX_PHASE_PREFILL = 1, HRX_PHASE_DECODE = 
 // race the single busy segment and double-count overlapping intervals, yielding
 // npu_busy > wall. One shared (STB_GNU_UNIQUE) mutex keeps npu_busy a correct
 // union of device-busy wall. Byte-identical in the flm app and engine copies.
+// ---------------------------------------------------------------------------
+// FLINT_TRACE=<path>: a chrome://tracing / Perfetto timeline of the run.
+//
+// The per-stage counters (FLINT_TIME_HOST) say how MUCH idle each stage holds;
+// they cannot say what the host was doing while the NPU sat idle, because the
+// device runs, the host stages, the sequence writer and the submitting thread
+// all run at once. This records one finished slice per interval on a named
+// track ("NPU", "main", "writer", "submit"), so the overlap reads off directly:
+// wherever the NPU track has a gap, the track under it names the host work that
+// owns that idle.
+//
+// Off unless FLINT_TRACE is set; then a slice is a push_back under a mutex (a
+// few thousand per forward) and the JSON is written once at exit. One instance
+// per process, shared by the flm exe and the engine .so exactly as PhaseAccum
+// is, so device slices recorded in the shim and host slices recorded in the
+// engine share one clock and one file.
+// ---------------------------------------------------------------------------
+struct TraceSlice {
+    double ts_us, dur_us;
+    const char* track;
+    std::string name;
+};
+struct Tracer {
+    bool on = false;
+    bool dumped = false;
+    std::string path;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    std::mutex mu;
+    std::vector<TraceSlice> slices;
+
+    /// \brief record a finished interval on `track`; nothing when tracing is off.
+    ///        The literal-name overload builds no string unless tracing is on, so
+    ///        call sites on the dispatch path cost one predictable branch.
+    void slice(const char* track, const char* name,
+               std::chrono::steady_clock::time_point b,
+               std::chrono::steady_clock::time_point e) {
+        if (!on) return;
+        emit(track, name, b, e);
+    }
+    void slice(const char* track, std::string name,
+               std::chrono::steady_clock::time_point b,
+               std::chrono::steady_clock::time_point e) {
+        if (!on) return;
+        emit(track, std::move(name), b, e);
+    }
+
+    void emit(const char* track, std::string name,
+              std::chrono::steady_clock::time_point b,
+              std::chrono::steady_clock::time_point e) {
+        TraceSlice s{std::chrono::duration<double, std::micro>(b - t0).count(),
+                     std::chrono::duration<double, std::micro>(e - b).count(), track, std::move(name)};
+        std::lock_guard<std::mutex> lk(mu);
+        slices.push_back(std::move(s));
+    }
+    /// \brief write the trace once. Each track becomes a thread of one process,
+    ///        in the order the tracks were first seen.
+    void dump() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!on || dumped) return;
+        dumped = true;
+        FILE* f = std::fopen(path.c_str(), "w");
+        if (!f) {
+            std::fprintf(stderr, "[flint trace] cannot write %s\n", path.c_str());
+            return;
+        }
+        std::vector<const char*> tracks;
+        auto tid_of = [&](const char* t) {
+            for (size_t i = 0; i < tracks.size(); i++)
+                if (std::strcmp(tracks[i], t) == 0) return (int)i;
+            tracks.push_back(t);
+            return (int)tracks.size() - 1;
+        };
+        for (const TraceSlice& s : slices) tid_of(s.track);
+        std::fprintf(f, "{\"traceEvents\":[\n");
+        for (size_t i = 0; i < tracks.size(); i++)
+            std::fprintf(f,
+                         "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%zu,"
+                         "\"args\":{\"name\":\"%s\"}},\n",
+                         i, tracks[i]);
+        for (size_t i = 0; i < slices.size(); i++) {
+            const TraceSlice& s = slices[i];
+            std::fprintf(f,
+                         "{\"name\":\"%s\",\"cat\":\"flint\",\"ph\":\"X\",\"pid\":1,\"tid\":%d,"
+                         "\"ts\":%.3f,\"dur\":%.3f}%s\n",
+                         s.name.c_str(), tid_of(s.track), s.ts_us, s.dur_us,
+                         i + 1 == slices.size() ? "" : ",");
+        }
+        std::fprintf(f, "]}\n");
+        std::fclose(f);
+        std::fprintf(stderr, "[flint trace] %zu slices -> %s\n", slices.size(), path.c_str());
+    }
+};
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) unsigned long __stdcall
+    GetEnvironmentVariableA(const char*, char*, unsigned long);
+extern "C" __declspec(dllimport) int __stdcall
+    SetEnvironmentVariableA(const char*, const char*);
+inline Tracer& tracer() {
+    static Tracer& inst = *[]() -> Tracer* {
+        char buf[32];
+        unsigned long n = GetEnvironmentVariableA("__HRX_TRACER_PTR", buf, (unsigned long)sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            unsigned long long v = std::strtoull(buf, nullptr, 16);
+            if (v) return reinterpret_cast<Tracer*>((std::uintptr_t)v);
+        }
+        Tracer* np = new Tracer();
+        if (const char* p = std::getenv("FLINT_TRACE")) { np->on = true; np->path = p; }
+        std::snprintf(buf, sizeof(buf), "%llx", (unsigned long long)(std::uintptr_t)np);
+        SetEnvironmentVariableA("__HRX_TRACER_PTR", buf);
+        std::atexit([] { tracer().dump(); });
+        return np;
+    }();
+    return inst;
+}
+#else
+inline Tracer& tracer() {
+    // vague linkage (STB_GNU_UNIQUE) gives the exe and every engine .so the same
+    // instance, as it does for ph_accum(); heap-allocated so no static destructor
+    // can run before the atexit dump.
+    static Tracer& inst = *[]() -> Tracer* {
+        Tracer* np = new Tracer();
+        if (const char* p = std::getenv("FLINT_TRACE")) { np->on = true; np->path = p; }
+        std::atexit([] { tracer().dump(); });
+        return np;
+    }();
+    return inst;
+}
+#endif
+
 inline std::mutex& busy_accum_mu() { static std::mutex m; return m; }
 struct PhaseAccum {
     int phase = HRX_PHASE_OTHER;
@@ -240,13 +369,15 @@ struct PhaseAccum {
     void note_busy_done() {
         std::lock_guard<std::mutex> lk(busy_accum_mu());
         if (!device_running) return;
-        double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - segment_start).count();
+        const auto now = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(now - segment_start).count();
         if (phase == HRX_PHASE_PREFILL) prefill_busy_ms += ms;
         else if (phase == HRX_PHASE_DECODE) decode_busy_ms += ms;
         else other_busy_ms += ms;
         total_busy_ms += ms;
         device_running = false;
+        // the authoritative device timeline: exactly the interval npu_busy counts
+        tracer().slice("NPU", "device", segment_start, now);
     }
     // Device-busy wall accumulated so far, INCLUDING the elapsed portion of the
     // segment currently in flight. Snapshot it before and after a host region to

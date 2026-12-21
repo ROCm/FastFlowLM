@@ -1,0 +1,3 @@
+# FLINT_TRACE timelines: tens of MB each, regenerated in ~60 s by run_flint.sh.
+# The matching run_*.log (with the FLINT_TIME_HOST report) is kept.
+*.json

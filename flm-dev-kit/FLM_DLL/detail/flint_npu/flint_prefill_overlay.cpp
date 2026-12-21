@@ -53,9 +53,12 @@ constexpr int ATTN_ROWS_PER_ROUND = 128;               // q rows of one attentio
 struct stopwatch {
     std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
     void reset() { t = std::chrono::steady_clock::now(); }
-    void lap(double& acc) {
+    void lap(double& acc) { lap(acc, nullptr, nullptr); }
+    /// \brief close an interval and, under FLINT_TRACE, put it on `track` as `what`
+    void lap(double& acc, const char* track, const char* what) {
         const auto now = std::chrono::steady_clock::now();
         acc += std::chrono::duration<double, std::micro>(now - t).count();
+        if (track) hrx::tracer().slice(track, what, t, now);
         t = now;
     }
 };
@@ -640,10 +643,10 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
     sw.reset();
     run_again_on_failure("attention", run(), configured, run);
     configured = after(OP_ATTN);
-    sw.lap(attn_us);
+    sw.lap(attn_us, "submit", "attention run");
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
-    sw.lap(sync_us);
+    sw.lap(sync_us, "submit", "sync attn out");
     flint_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
 }
@@ -691,10 +694,10 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     sw.reset();
     run_again_on_failure("dequant_mm", run(), configured, run);
     configured = after(OP_DQ);
-    sw.lap(mm_us);
+    sw.lap(mm_us, "submit", "dequant_mm run");
 
     mm_y.sync_from_device((size_t)L_pad * Dy);
-    sw.lap(sync_us);
+    sw.lap(sync_us, "submit", "sync mm out");
     flint_cpu::copy_rows(y, (size_t)Dy, mm_y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
     sw.lap(copy_us);
 }
@@ -754,15 +757,33 @@ void flint_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& j
     // its kernel when the sequence changes.
     using clk = std::chrono::steady_clock;
     auto t = clk::now();
-    auto lap = [&](double& acc) {
+    auto lap = [&](double& acc, const char* what) {
         const auto now = clk::now();
         acc += std::chrono::duration<double, std::micro>(now - t).count();
+        hrx::tracer().slice("writer", what, t, now);   // FLINT_TRACE
         t = now;
     };
+    // FLINT_SEQ_PROBE=1: how much of a run's control code is the op-configuration
+    // write. On HRX after() is OP_NONE, so `switched` is true for EVERY run and a
+    // full switch (reset every channel, rewrite both ops' BDs) rides on each one.
+    // Generates the same batch from OP_DQ too and reports both sizes; the sequence
+    // left in the slot is the real one, so this only costs a second generation.
+    if (std::getenv("FLINT_SEQ_PROBE")) {
+        static std::once_flag once;
+        std::call_once(once, [&] {
+            gen_dq_seq(s.app.seq(), OP_DQ, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+            const size_t kept = s.app.seq()->dump().second;
+            gen_dq_seq(s.app.seq(), OP_NONE, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+            const size_t full = s.app.seq()->dump().second;
+            std::cerr << "[flint seq] batch control words: from OP_NONE " << full << ", from OP_DQ " << kept
+                      << " -> the switch is " << full - kept << " words ("
+                      << (full ? 100.0 * (double)(full - kept) / (double)full : 0.0) << "%)" << std::endl;
+        });
+    }
     gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
-    lap(seq_us);
+    lap(seq_us, "sequence");
     s.app.update_ctrl_seq();
-    lap(elf_us);
+    lap(elf_us, "ELF");
 }
 
 void flint_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
@@ -775,15 +796,15 @@ void flint_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x
     assert(x.size() >= s.x_elems && y.size() >= s.y_elems);
     stopwatch sw;
     if (sync & SYNC_X) x.sync_to_device(s.x_elems);
-    sw.lap(sync_us);
+    sw.lap(sync_us, "submit", "sync x");
     run_again_on_failure("dequant_mm batch", s.app.run_for_state(y, x, weights), configured, [&]() {
         prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu);   // from a full switch now
         return s.app.run_for_state(y, x, weights);
     });
     configured = after(OP_DQ);
-    sw.lap(run_us);
+    sw.lap(run_us, "submit", "run");
     if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
-    sw.lap(sync_us);
+    sw.lap(sync_us, "submit", "sync y");
 }
 
 void flint_prefill_overlay::dequant_mm_batch(buffer<bf16>& y, buffer<bf16>& x, const std::vector<dq_job>& jobs,

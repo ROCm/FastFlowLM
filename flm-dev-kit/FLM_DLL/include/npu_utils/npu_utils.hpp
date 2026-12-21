@@ -220,10 +220,15 @@ private:
     }
 
     hrx::run _create_hrx_run() {
+        // FLINT_TRACE: dumping the control code and resolving / rebuilding the
+        // executable, per dispatch, before anything reaches the device.
+        const auto _t_cr = std::chrono::steady_clock::now();
         std::pair<uint32_t*, size_t> data = this->ctrl_seq->dump();
         uint32_t ord = 0;
         hrx_executable_t exe = this->acquire_current_executable(
             this->module_version, data.first, data.second, &ord);
+        hrx::tracer().slice("dispatch", "create run", _t_cr,
+                            std::chrono::steady_clock::now());
         if (exe == nullptr) {
             header_print_r("ERROR", "Failed to acquire HRX executable");
             exit(1);

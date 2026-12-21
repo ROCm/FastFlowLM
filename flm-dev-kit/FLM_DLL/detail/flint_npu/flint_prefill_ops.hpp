@@ -75,6 +75,15 @@ public:
     host_pool& operator=(const host_pool&) = delete;
     int threads() const { return T; }
 
+    /// \brief summed busy time of every part run so far (us), or 0 when off
+    /// \note Sampled either side of a stage, `delta / (stage_wall * threads())` is the
+    ///       fraction of the machine that stage kept busy: it separates a stage that
+    ///       is core-saturated (making it cheaper is hard, overlap it instead) from
+    ///       one that is width- or latency-bound (more parallelism still available).
+    ///       Only measured under FLINT_POOL_STATS / FLINT_TRACE: timing every part
+    ///       costs two clock reads per part per call.
+    long long part_us() const { return part_us_.load(std::memory_order_relaxed); }
+
     /// \brief f(begin, end, part) over [0, n) in threads() contiguous parts (part 0
     ///        on the caller), like an OpenMP static schedule; returns when all are done
     /// \note One job at a time: callers on other threads wait; f must not call run().
@@ -100,7 +109,16 @@ public:
 private:
     void _part(int p) const {
         const int64_t b = job_n * p / T, e = job_n * (p + 1) / T;
-        if (b < e) job_fn(job_ctx, b, e, p);
+        if (b >= e) return;
+        if (!stats_) {
+            job_fn(job_ctx, b, e, p);
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        job_fn(job_ctx, b, e, p);
+        part_us_.fetch_add((long long)std::chrono::duration<double, std::micro>(
+                               std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
     }
     void _work(int t) {
         uint32_t seen = 0;
@@ -114,6 +132,9 @@ private:
     }
 
     const int T;
+    // core-occupancy accounting (see part_us()); mutable because _part is const
+    const bool stats_ = std::getenv("FLINT_POOL_STATS") != nullptr || std::getenv("FLINT_TRACE") != nullptr;
+    mutable std::atomic<long long> part_us_{0};
     std::vector<std::thread> workers;
     std::atomic<uint32_t> gen{0};
     std::atomic<int> pending{0};
