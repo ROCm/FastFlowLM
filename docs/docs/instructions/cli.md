@@ -635,11 +635,23 @@ Each line shows up when the next segment starts; the last one when the clip is d
 flm serve gemma3:4b --asr whisper-v3:turbo  # Background-load Whisper and initialize the LLM (gemma3:4b) concurrently.
 ```
 
-`--asr` also takes `r2t2:1.7b` (Confucius4-R2T2, Qwen3-ASR based) in server mode: `flm serve gemma3:4b --asr r2t2:1.7b`, or `flm serve --asr r2t2:1.7b` for speech-to-text only. See the [R2T2 page](https://fastflowlm.com/docs/models/r2t2/).
+`--asr` also takes `r2t2:1.7b` (Confucius4-R2T2, Qwen3-ASR based) in server mode: `flm serve gemma3:4b --asr r2t2:1.7b`, or `flm serve --asr r2t2:1.7b` for speech-to-text only. See the [R2T2 page](https://fastflowlm.com/docs/models/r2t2/). `qwen3-asr:1.7b` works the same way; see the [Qwen3-ASR page](https://fastflowlm.com/docs/models/qwen3-asr/).
 
 > **Note:** In CLI mode (`flm run`) an LLM must be present for end-to-end voice→text→LLM workflows.
 
 See the ASR guide [here](https://fastflowlm.com/docs/models/whisper/)
+
+---
+
+### 🔊 TTS (Text to Speech)
+
+```shell
+flm tts qwen3-tts:1.7b-customvoice "Hello there, this is the NPU speaking." --voice ryan -o hello.wav
+flm serve qwen3-tts:1.7b-customvoice                   # POST /v1/audio/speech
+flm serve qwen3:8b --tts qwen3-tts:1.7b-customvoice    # a chat model and a TTS model side by side
+```
+
+`flm tts <model> "<text>"` writes a WAV file (24 kHz, 16-bit, mono; `-o`, default `speech.wav`). It takes `--voice`, `--instructions`, `--language` and `--seed`, and for the voice clone model `qwen3-tts:1.7b-base` `--ref-audio`, `--ref-text` and `--x-vector-only`. `--tts` works with `flm serve` only. See the [Qwen3-TTS page](https://fastflowlm.com/docs/models/qwen3-tts/).
 
 ---
 

@@ -172,6 +172,7 @@ rules:
   - {paths: [".github/script/npu_test/suites/api.py"], impact: suite, suites: [api]}
   - {paths: [".github/script/npu_test/suites/embedding.py"], impact: suite, suites: [embedding]}
   - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: [".github/script/npu_test/suites/tts.py"], impact: suite, suites: [tts], families: [qwen3-tts]}
   - {paths: [".github/script/npu_test/suites/decision.py", ".github/script/npu_test/assets/d3_goldens*.jsonl"],
      impact: suite, suites: [decision]}
   # The shutdown suite runs on Test Windows HIPEP only (also: hipep).
@@ -196,6 +197,7 @@ rules:
   # The src/test programs: the NPU suites read a few (NPU_TEST_INPUTS),
   # cpu-tests.yml builds and runs the rest.
   - {paths: ["src/test/openai_api_test/test_rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: ["src/test/openai_api_test/test_tts.py"], impact: suite, suites: [tts], families: [qwen3-tts]}
   - {paths: ["src/test/{openai_api_test,openai_usage}/**"], impact: suite, suites: [api]}
   - {paths: ["src/test/d3_video/fixtures/**"], impact: family, families: [d3]}
   - {paths: ["src/test/{model_extension_gemma4e,model_extension_consumer}/**"], impact: suite, suites: [chat]}
@@ -210,6 +212,8 @@ rules:
   - {paths: ["src/server/multipart.{cpp,hpp}"], impact: asr}
   # The rerank endpoint dispatches to the Qwen3 reranker alone (changes.py SUBSYSTEMS).
   - {paths: ["src/server/rerank_handler.cpp"], impact: family, families: [qwen3-reranker]}
+  # /v1/audio/speech dispatches to Qwen3-TTS alone (changes.py SUBSYSTEMS).
+  - {paths: ["src/server/speech_handler.cpp"], impact: family, families: [qwen3-tts]}
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**"], impact: server}
 
   # Speech-only code (changes.py ASR_ONLY): the whole ASR set.
@@ -226,6 +230,7 @@ rules:
   # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
+  - {paths: ["src/{common,include}/qwen3_tts/**"], impact: family, families: [qwen3-tts]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,
      families: [embed-gemma]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_embedding_gemma2.*"], impact: family,
@@ -305,7 +310,8 @@ also:
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
              ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**"],
-     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py"], add: [hipep]}
+     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py",
+              "src/test/openai_api_test/test_tts.py"], add: [hipep]}
   # The harness at any depth, bar the suites, assets and tools (the suites
   # Test Windows HIPEP runs are named above).
   - {paths: [".github/script/npu_test/**"], unless: [".github/script/npu_test/{suites,assets,tools}/**"],

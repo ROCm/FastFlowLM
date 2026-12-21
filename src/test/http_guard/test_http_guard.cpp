@@ -318,7 +318,7 @@ void test_engine_routes_take_npu_queue() {
     const std::string src = ss.str();
 
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
-        "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
+        "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions", "handle_openai_audio_speech",
         "handle_systemone", "handle_rerank"};
     // Routes that optionally acquire a non-blocking exclusive decision turn without globally queueing on the NPU.
     const std::set<std::string> optional_decision = {"handle_openai_route"};
@@ -372,11 +372,13 @@ void test_engine_routes_take_npu_queue() {
             }
         }
     }
-    CHECK(engine_routes >= 9);
+    CHECK(engine_routes >= 10);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
     CHECK(requires_npu_access("POST", "/v1/messages"));
     CHECK(requires_npu_access("POST", "/v1/rerank"));
     CHECK(requires_npu_access("POST", "/api/rerank"));
+    CHECK(requires_npu_access("POST", "/v1/audio/speech"));
+    CHECK(!requires_npu_access("GET", "/v1/audio/speech"));
     CHECK(!requires_npu_access("POST", "/v1/route"));
     CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));

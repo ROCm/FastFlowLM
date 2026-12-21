@@ -11,7 +11,7 @@ sections:
       FastFlowLM curates the most requested families and publishes tuned manifests under `flm pull <model>`.
       We validate every build on Ryzen™ AI laptops and provide matching cards—see them [here](/docs/models/).
       The catalog already covers models spanning Qwen4 (35B-A3B MoE, Vision, low-memory package with CPU experts, DFlash 2 speculative decoding), Qwen3.8 (27B, MTP and DFlash 2 speculative decoding), Qwen3.6 (MoE), Qwen3.5 (Vision, DFlash 2 speculative decoding), Gemma4 (omni, 26B-A4B MoE), Nemotron Bolt (DFlash speculative decoding), Qwen3, GPT-OSS-20B (MoE), DeepSeek-R1, Whisper
-      (Audio: large-v3-turbo and medium), Parakeet-TDT (Speech recognition: English in v2, 25 European languages in v3), Hy-MT2, Hy-MT3 (Translation), MiniCPM-V 4.7 (Vision, 1B in Q4_K, Q8_0 with batched serving and BF16, and 35B-A3B MoE), MiniCPM-OCR (documents), MiniCPM5 (15B-A2.5B MoE, tool use), MedGemma (Medical), Qwen3-Reranker (8B, ranks documents for a query), Sweep Next-Edit (0.5B and 1.5B, predicts the next code edit), EmbeddingGemma 2 (embeds text, images and audio in one vector space), Inkling-2 (Vision, 26B-A3B MoE, DFlash 2 speculative decoding), Bonsai (PrismML's 8B with 1-bit weights), Flint 1.1 (40B-A2.5B MoE for coding agents, tool use), Muse Glimmer 1.5 (Vision and video, dense 30B, tool use, DFlash 2 speculative decoding), Ornith-1.5 (9B for coding agents, Vision, tool use), Decision 3.0 (d3-edge, d3-lite, d3-nano, d3-mini, d3-flash, d3-turbo, d3-ultra, the System One
+      (Audio: large-v3-turbo and medium), Parakeet-TDT (Speech recognition: English in v2, 25 European languages in v3), Qwen3-ASR (Speech recognition, 30 languages), Qwen3-TTS (Text to speech: 9 voices, voice cloning, 10 languages), Hy-MT2, Hy-MT3 (Translation), MiniCPM-V 4.7 (Vision, 1B in Q4_K, Q8_0 with batched serving and BF16, and 35B-A3B MoE), MiniCPM-OCR (documents), MiniCPM5 (15B-A2.5B MoE, tool use), MedGemma (Medical), Qwen3-Reranker (8B, ranks documents for a query), Sweep Next-Edit (0.5B and 1.5B, predicts the next code edit), EmbeddingGemma 2 (embeds text, images and audio in one vector space), Inkling-2 (Vision, 26B-A3B MoE, DFlash 2 speculative decoding), Bonsai (PrismML's 8B with 1-bit weights), Flint 1.1 (40B-A2.5B MoE for coding agents, tool use), Muse Glimmer 1.5 (Vision and video, dense 30B, tool use, DFlash 2 speculative decoding), Ornith-1.5 (9B for coding agents, Vision, tool use), Decision 3.0 (d3-edge, d3-lite, d3-nano, d3-mini, d3-flash, d3-turbo, d3-ultra, the System One
       decision model of vLLM Semantic Router), Decision d1 (d1 and d1-omni, Liquid AI's decision models for text, pictures and audio), and other leading open families.
     ctas:
       - label: "View model docs"
@@ -46,6 +46,8 @@ sections:
         - "Whisper (Audio: large-v3-turbo, medium)"
         - "Confucius4-R2T2 (Speech recognition)"
         - "Parakeet-TDT (Speech recognition, 25 European languages)"
+        - "Qwen3-ASR (Speech recognition, 30 languages)"
+        - "Qwen3-TTS (Text to speech, voice cloning)"
         - "Hy-MT2 (Translation)"
         - "Hy-MT3 (Translation)"
         - "SmolVLA (Robotics)"

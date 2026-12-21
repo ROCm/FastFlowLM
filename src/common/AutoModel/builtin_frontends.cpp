@@ -106,6 +106,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_8DFlash2>(registry, "qwen3.8-dflash2");
 #ifndef FLM_NO_AUDIO
     Register<Qwen3_ASR>(registry, "r2t2");
+    Register<Qwen3_ASR>(registry, "qwen3-asr");
 #endif
     Register<Gemma3>(registry, "gemma3");
     Register<Gemma3_Text_Only>(registry, "gemma3-text");

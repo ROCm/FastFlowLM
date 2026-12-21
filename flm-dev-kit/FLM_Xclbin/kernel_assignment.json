@@ -834,6 +834,34 @@
         "r2t2.switches": "xclbins-r2t2_switches"
       }
     },
+    "qwen3-asr:1.7b": {
+      "folder": "Qwen3-ASR-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-base": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-customvoice": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
     "cohere-transcribe2:nano": {
       "folder": "Cohere-Transcribe-2.0-Nano-NPU2",
       "kernels": {

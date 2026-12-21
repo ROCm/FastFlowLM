@@ -6,7 +6,8 @@ tools, takes images and thinks, and how long its context is. Each entry keeps th
 (`id`, `object`, `created`, `owned_by`) and adds:
 
 * ``capabilities``: Ollama's words, ``completion`` first (``tools``, ``vision``, ``audio``,
-  ``thinking``, ``embedding``), and ``rerank`` for a reranking model;
+  ``thinking``, ``embedding``), ``rerank`` for a reranking model, and ``tts`` for a
+  text-to-speech model (text in, audio out);
 * ``context_length``: the context the server will use, `--ctx-len` when it was started with it
   (a single-turn model keeps its own);
 * ``architecture.input_modalities`` / ``output_modalities`` and ``supported_parameters``
@@ -65,7 +66,7 @@ def single_turn_models() -> dict[str, int]:
             for family, sizes in catalog["models"].items()
             for size, entry in sizes.items()
             if "single-turn" in entry.get("label", [])}
-WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding", "rerank"}
+WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding", "rerank", "tts"}
 PARAMETERS = {"tools", "tool_choice", "reasoning"}
 # a 1x1 PNG
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
@@ -132,6 +133,8 @@ def every_entry_has_the_fields(api: Api) -> None:
                f"{name}: vision and input_modalities disagree: {entry}")
         expect(("audio" in capabilities) == ("audio" in architecture["input_modalities"]),
                f"{name}: audio and input_modalities disagree: {entry}")
+        expect(("tts" in capabilities) == (architecture["output_modalities"] == ["audio"]),
+               f"{name}: tts and output_modalities disagree: {entry}")
         expect(("tools" in capabilities) == ("tools" in parameters)
                == ("tool_choice" in parameters),
                f"{name}: tools and supported_parameters disagree: {entry}")
