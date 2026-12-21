@@ -152,6 +152,11 @@ void boundaries() {
         RequireThrows<std::invalid_argument>([&] { b.reserve(ceiling + 1); });
         b.profile.phases[0].bounds[locked]->per_slot = UINT64_MAX;
         TEST_REQUIRE(!b.reserve(ceiling).retained_bytes());
+        b.profile.max_compile_calls = layout == Layout::Cio ? 467 : 434;
+        TEST_REQUIRE(!b.reserve(ceiling).retained_bytes());
+        ++b.profile.max_compile_calls;
+        RequireThrows<std::invalid_argument>([&] { b.reserve(); });
+        b.profile.max_compile_calls = 0;
         b.profile.plans.tail = b.profile.plans.decode;
         RequireThrows<std::invalid_argument>([&] { b.reserve(); });
     }
@@ -282,6 +287,13 @@ void denied() {
     bad = Budget(Layout::D1io);
     bad.profile.phases[2].bounds[index(Resource::Locked)].reset();
     RequireThrows<TextRefused>([&] { bad.reserve(); });
+    lease->binding.ep.max_compile_calls = 1;
+    TEST_REQUIRE(!lease->binding.reservation.matches(lease->binding));
+    Budget cold(Layout::D1io);
+    cold.profile.max_compile_calls = 1;
+    TEST_REQUIRE(cold.reserve().matches(lease->binding));
+    RequireThrows<std::invalid_argument>([&] { open(); });
+    lease = std::make_unique<Lease>(Layout::D1io);
     lease->binding.device++;
     RequireThrows<std::invalid_argument>([&] { open(); });
     lease = std::make_unique<Lease>(Layout::D1io);
@@ -397,6 +409,6 @@ int main(int argc, char** argv) {
     if (argc != 1) return 2;
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
-    RunTest(denied, "reject missing lease, telemetry, stopped device, phase alias or uncovered later phases before IO");
+    RunTest(denied, "reject mismatched compile allowance, bad lease, telemetry or uncovered phases before IO");
     RunTest(retirement, "retain charge and files until release, reject second acquisition, recover after denial");
 }

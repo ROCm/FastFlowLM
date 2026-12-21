@@ -17,6 +17,7 @@ struct Probe {
     struct Entry { size_t count; int64_t rows, slots; };
     std::deque<Entry> handles;
     size_t finds = 0, builds = 0, nodes = 0;
+    size_t first_miss = 0;
     int status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
     int denied = -1;
     bool bad_build = false;
@@ -40,6 +41,7 @@ struct Probe {
     static Code* find(Context* ctx, const Desc* d, int* status_out) {
         auto& p = get(ctx);
         ++p.finds;
+        if (p.finds == p.first_miss) p.status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
         *status_out = p.status;
         return p.status == HIPEP_BACKEND_STATUS_READY ? make(p, d) : nullptr;
     }
@@ -59,14 +61,33 @@ struct Probe {
     HipepApi api() { return {reinterpret_cast<Context*>(this), version, supports, find, compile, run}; }
 };
 
+void cached_only() {
+    Probe p;
+    p.status = HIPEP_BACKEND_STATUS_READY;
+    p.first_miss = 467; // Last one-row Cio split, after 466 warm hits.
+    RequireThrows<std::runtime_error>([&] { HipepProgram program(p.api(), Layout::Cio, kPlans, {}); });
+    TEST_REQUIRE(p.finds == 467 && !p.builds && p.handles.size() == 466);
+
+    Probe partial;
+    partial.status = HIPEP_BACKEND_STATUS_READY;
+    partial.first_miss = 433;
+    auto api = partial.api();
+    api.max_compile_calls = 1;
+    RequireThrows<std::runtime_error>([&] { HipepProgram program(api, Layout::D1io, kPlans, {}); });
+    TEST_REQUIRE(partial.finds == 434 && partial.builds == 1 && partial.handles.size() == 433);
+    TEST_REQUIRE(api.max_compile_calls == 1);
+}
+
 void coverage() {
     Probe::runs.clear();
     for (auto layout : {Layout::D1io, Layout::Cio}) {
         Probe probe;
         const bool resident = layout == Layout::Cio;
         if (resident) probe.status = HIPEP_BACKEND_STATUS_READY;
-        HipepProgram program(probe.api(), layout, kPlans, {});
         const size_t required = 5 + 33 * (resident ? 14 : 13);
+        auto api = probe.api();
+        if (!resident) api.max_compile_calls = required;
+        HipepProgram program(api, layout, kPlans, {});
         TEST_REQUIRE(probe.finds == required && probe.handles.size() == required);
         TEST_REQUIRE(probe.builds == (resident ? 0 : required) && probe.nodes > required);
         const auto nodes = probe.nodes;
@@ -94,6 +115,7 @@ void coverage() {
 void admission() {
     Probe p;
     const auto load = [&](HipepApi api, std::stop_token stop = {}) {
+        api.max_compile_calls = 1;
         HipepProgram ignored(api, Layout::D1io, kPlans, stop);
     };
     auto bad = p.api();
@@ -126,6 +148,7 @@ void admission() {
 
 void quarantine() {
     Probe p;
+    p.status = HIPEP_BACKEND_STATUS_READY;
     Probe::runs.clear();
     HipepProgram program(p.api(), Layout::D1io, kPlans, {});
     std::array<int32_t, 2> ids{};
@@ -150,6 +173,7 @@ void quarantine() {
 } // namespace
 
 int main() {
+    RunTest(cached_only, "late cache miss refuses without allowance; hits do not consume the single permitted compile");
     RunTest(coverage, "all 1..33 exact handles, both layouts, synchronous misses, warm finds and no loop JIT");
     RunTest(admission, "reject ABI, unsupported node, non-ready status, missing call and cancelled preparation");
     RunTest(quarantine, "reject missing arguments and wrong plan before run; quarantine nonzero ABI status");

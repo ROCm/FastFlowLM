@@ -24,6 +24,9 @@ struct FixedProfile {
     // Attributed portions of device payload, not observed free bytes. On UMA
     // the dedicated/shared and local/nonlocal classifications are independent.
     std::optional<uint64_t> shared, nonlocal;
+    // The load envelope must cover lookup/JIT and all permitted builds,
+    // including EP-internal fallback work. No compile on a warm-only lease.
+    size_t max_compile_calls = 0;
 };
 
 /// Only credit charges independently attributed to the same reservation in
@@ -98,6 +101,7 @@ public:
                                     uint64_t now, uint32_t ceiling) {
         if (!p.plans.valid() || p.device < 0 || !p.age_ms ||
             (p.layout != Layout::D1io && p.layout != Layout::Cio) ||
+            p.max_compile_calls > 5 + p.plans.rows * (p.layout == Layout::Cio ? 14u : 13u) ||
             ceiling > (p.layout == Layout::Cio ? 36u : 40u) * 256)
             throw std::invalid_argument("invalid Qwen4 fixed profile");
         const auto& [load, prefill, decode] = p.phases;
@@ -136,6 +140,7 @@ public:
     /// Reject a mismatched lease before opening even the first read slot.
     bool matches(const auto& b) const {
         return profile_.plans == b.plans && profile_.layout == b.layout && profile_.device == b.device &&
+               profile_.max_compile_calls == b.ep.max_compile_calls &&
                b.fixed.size() == WeightPlan::bytes(b.layout) && b.bank.size() == (1ULL << 30) &&
                b.arena.size() == arena(b.plans.rows) && b.staging.size() == kReadBytes &&
                b.retained.size() == retained_bytes() && b.output.size() == kStoredRows;

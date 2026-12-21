@@ -24,6 +24,10 @@ struct HipepApi {
     decltype(&hipep_backend_find) find;
     decltype(&hipep_backend_compile) compile;
     decltype(&hipep_backend_run) run;
+    // Per preparation, supplied by the admitted owner. A validated warm
+    // cache gets zero. find() can still JIT-load code, and one compile()
+    // can try both dynamic and fixed shapes. Not a time or memory bound.
+    size_t max_compile_calls = 0;
 };
 
 class HipepProgram {
@@ -38,7 +42,7 @@ class HipepProgram {
         if (stop.stop_requested()) throw std::runtime_error("Qwen4 program preparation cancelled");
     }
 
-    static Code prepare(const HipepApi& api, const auto& graph, std::stop_token stop) {
+    static Code prepare(HipepApi& api, const auto& graph, std::stop_token stop) {
         check_stop(stop);
         auto desc = describe_split(graph);
         uint64_t external = 0;
@@ -58,6 +62,9 @@ class HipepProgram {
         auto* code = api.find(api.context, &desc, &status);
         check_stop(stop);
         if (!code && status == HIPEP_BACKEND_STATUS_NOT_COMPILED) {
+            if (!api.max_compile_calls)
+                throw std::runtime_error("Qwen4 HIP EP cache miss outside compile allowance");
+            --api.max_compile_calls;
             code = api.compile(api.context, &desc, 1, &status);
             check_stop(stop);
         }
