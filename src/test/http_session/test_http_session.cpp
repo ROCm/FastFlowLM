@@ -1039,11 +1039,62 @@ void body_parsed_once() {
     server.stop();
 }
 
+// A cancel request names another request, not itself. The handler must also
+// see the exact body that was checked before entering the exclusive queue.
+void cancel_active_chat() {
+    std::promise<std::shared_ptr<CancellationToken>> entered;
+    auto owner = entered.get_future();
+    std::atomic<bool> handed_over{false};
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::exclusive; });
+    server.set_chat_prepare([](auto& chat, const auto&, auto done) {
+        chat.body["checked"] = true;
+        done(std::nullopt, false);
+        return false;
+    });
+    server.register_handler("POST", "/v1/chat/completions",
+        [&](const auto& req, auto reply, auto, auto session, auto token) {
+            handed_over = take_request_body(req, session).contains("checked");
+            entered.set_value(token);
+            const auto until = std::chrono::steady_clock::now() + 2s;
+            while (!token->cancelled() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(2ms);
+            reply("finished");
+        });
+    server.register_handler("POST", "/api/cancel",
+        [&](const auto& req, auto reply, auto, auto session, auto) {
+            const json body = take_request_body(req, session);
+            reply(json{{"cancelled", server.cancel_request(body.at("request_id").get<std::string>())}});
+        });
+    server.start();
+    net::io_context io;
+    auto post = [&](const std::string& path, const std::string& type) {
+        auto peer = connect(io, server);
+        const auto body = json{{"request_id", "active-chat"}}.dump();
+        send(peer, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: " +
+                   type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+        return peer;
+    };
+    auto chat = post("/v1/chat/completions", "text/plain"); // fallback parse, as with content logging
+    require(owner.wait_for(2s) == std::future_status::ready, "chat handler did not start");
+    auto token = owner.get();
+    const auto cancel = [&] {
+        auto peer = post("/api/cancel?client=test", "application/json");
+        return json::parse(response(peer, 200).body()).at("cancelled").get<bool>();
+    };
+    require(cancel() && token->cancelled(), "cancel did not reach the active chat token");
+    require(!cancel(), "cancel registered itself as an active request");
+    require(handed_over, "chat discarded the body checked before admission");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
+             {"cancel_active_chat", cancel_active_chat},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},

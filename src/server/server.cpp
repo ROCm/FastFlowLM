@@ -924,6 +924,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         flm_prof::scope prof_parse("srv.json_parse");
         try {
             session->chat_request.body = json::parse(req.body());
+            session->chat_request.parsed = true;
         } catch (...) {
             // A full queue takes precedence over a malformed request, as on other routes.
             chat_parse_error = std::current_exception();
@@ -988,7 +989,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             request_id = "req_" + std::to_string(counter.fetch_add(1));
         }
 
-        register_active_request(request_id, cancellation_token);
+        // /api/cancel identifies the target, not the control request. Do not
+        // replace a running producer's token with the request cancelling it.
+        if (path != "/api/cancel") register_active_request(request_id, cancellation_token);
         auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
             cancellation_token->complete();
             unregister_active_request(request_id, cancellation_token);
