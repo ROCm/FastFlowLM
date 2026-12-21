@@ -612,7 +612,9 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
     stopwatch sw;
     flint_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
-    q_buf.sync_to_device((size_t)attn_L_pad * DQ);   // the buffer holds MAX_ROWS, this chunk is smaller
+    // the buffer holds MAX_ROWS, this chunk is smaller -- and the exact form is what
+    // makes that true of the flush too (sync_to_device(elems) widens to the whole bo)
+    q_buf.sync_range_to_device_exact(0, (size_t)attn_L_pad * DQ * sizeof(bf16));
     sw.lap(sync_us);
 
     // The layer's run, written again for a new chunk or another op the array comes
@@ -645,7 +647,7 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
     configured = after(OP_ATTN);
     sw.lap(attn_us, "submit", "attention run");
 
-    o_buf.sync_from_device((size_t)attn_L_pad * DQ);
+    o_buf.sync_range_from_device_exact(0, (size_t)attn_L_pad * DQ * sizeof(bf16));
     sw.lap(sync_us, "submit", "sync attn out");
     flint_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
