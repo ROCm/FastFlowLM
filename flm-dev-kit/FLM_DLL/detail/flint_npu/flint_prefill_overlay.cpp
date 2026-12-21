@@ -804,7 +804,7 @@ void flint_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& j
 }
 
 hrx::run flint_prefill_overlay::submit_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
-                                              unsigned sync) {
+                                              unsigned sync, bool wait_this_only) {
     batch_slot& s = *slots.at(slot);
     if (s.x_elems == 0) return hrx::run();
     if (s.from != configured) {
@@ -814,7 +814,7 @@ hrx::run flint_prefill_overlay::submit_batch(int slot, buffer<bf16>& y, buffer<b
     stopwatch sw;
     if (sync & SYNC_X) x.sync_to_device(s.x_elems);
     sw.lap(sync_us, "submit", "sync x");
-    hrx::run r = s.app.start_for_state(y, x, weights);
+    hrx::run r = s.app.start_for_state(wait_this_only, y, x, weights);
     configured = after(OP_DQ);
     sw.lap(run_us, "submit", "submit");
     return r;

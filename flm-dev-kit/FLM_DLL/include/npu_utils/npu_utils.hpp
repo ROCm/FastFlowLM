@@ -353,12 +353,12 @@ public:
     ///       submission order -- the stream is in-order and so is its timeline.
     ///@see hrx::run::start, hrx::run::wait
     template<typename... BoArgs>
-    hrx::run start_for_state(BoArgs&&... args){
+    hrx::run start_for_state(bool wait_this_only, BoArgs&&... args){
         if (this->module_valid == false || this->ctrl_seq->sequence_valid() == false || this->module_version != this->ctrl_seq->sequence_version()) {
             this->_setup_kernel();
         }
         hrx::run run = this->_create_hrx_run();
-        run.wait_for_this_run_only();
+        if (wait_this_only) run.wait_for_this_run_only();
         std::array<bytes*, sizeof...(BoArgs)> bo_args = { bound_arg_buf(args)... };
         std::array<size_t, sizeof...(BoArgs)> bo_offs = { bound_arg_off(args)... };
         for (size_t i = 0; i < sizeof...(args); i++){

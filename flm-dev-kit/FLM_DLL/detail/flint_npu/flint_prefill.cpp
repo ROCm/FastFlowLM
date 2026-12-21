@@ -24,9 +24,19 @@ const bool mm_forced_host = std::getenv("FLINT_MM_HOST") != nullptr;
 enum { BIND_KVQ_Y = 1, BIND_KVQ_X = 2, BIND_O_Y = 4, BIND_O_X = 8, BIND_ATTN_O = 16, BIND_ALL = 31 };
 const int direct_bind = std::getenv("FLINT_DIRECT_BIND") ? std::atoi(std::getenv("FLINT_DIRECT_BIND")) : BIND_ALL;
 // FLINT_SUBMIT_AHEAD: batched expert runs the dispatch thread may have on the stream
-// at once. 1 is submit-then-drain, which is what this always did.
+// at once. 1 is submit-then-drain, which is what this always did. Above 1 the win is
+// that the next run's record+flush happens while the device runs the previous one;
+// the drain itself cannot be split, see FLINT_POINT_WAIT.
 const int submit_ahead = std::max(1, std::getenv("FLINT_SUBMIT_AHEAD")
                                      ? std::atoi(std::getenv("FLINT_SUBMIT_AHEAD")) : 1);
+// FLINT_POINT_WAIT=1: drain each run by its own timeline point instead of draining
+// the whole stream. OFF, and it is not a knob to turn on: hrx_stream_wait_on() takes
+// the position hrx_stream_get_timeline_position() reports, and that position does not
+// cover work that hrx_stream_flush() has only just submitted -- the wait returns
+// before the device has written the output. It is kept because the plumbing is right
+// and only the primitive is missing; see task.md.
+const bool point_wait = std::getenv("FLINT_POINT_WAIT")
+                        && std::atoi(std::getenv("FLINT_POINT_WAIT")) != 0;
 // FLINT_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("FLINT_MM_CHECK") ? std::atoi(std::getenv("FLINT_MM_CHECK")) : 0;
 // FLINT_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
@@ -676,7 +686,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                     dq_pending.pop_front();
                     lk.unlock();
                     ready[it.id].get();
-                    it.run = overlay->submit_batch(it.id, *it.y, *it.x, *buf.proj, it.sync);
+                    it.run = overlay->submit_batch(it.id, *it.y, *it.x, *buf.proj, it.sync, point_wait);
                     lk.lock();
                     dq_live.push_back(std::move(it));
                     continue;
