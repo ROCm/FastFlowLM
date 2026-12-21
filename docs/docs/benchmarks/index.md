@@ -14,7 +14,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Gemma4](gemma4_results/)
 - [Qwen2.5](qwen2.5_results/)
 - [Qwen3](qwen3_results/)
-- [Qwen3.5](qwen3.5_results/) (`qwen3.5-dflash2:4b` v1.0.15 or later)
+- [Qwen3.5](qwen3.5_results/) (`qwen3.5-dflash2:4b` v1.0.15 or later, `qwen3.5-dflash2:9b` v1.0.17 or later)
 - [Qwen3.6](qwen3.6_results/)
 - [Qwen3.8](qwen3.8_results/)
 - [Qwen4](qwen4_results/) (FLM v1.0.15 or later; `qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` v1.0.16 or later)
@@ -47,5 +47,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Inkling](inkling_results/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 - [Bonsai](bonsai_results/) (`bonsai:8b` FLM v1.0.17 or later)
 - [Flint](flint_results/) (FLM v1.0.17 or later)
+- [Ornith](ornith1.5_results/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
+- [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` too)
 
 Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper and Qwen3-TTS) and notes about the test setup and hardware. 

@@ -9,8 +9,9 @@
 /// packets (qwen3_5_verify.switches): the delta-net verify layer, the attention
 /// verify layer, the 8-token Q4_K lm_head and the drafter's matrix products.
 /// The verify layers run on the decode engine's own weight, norm and cache BOs;
-/// the activations of the 32 layers chain through one BO of 7 slots of 8 rows
-/// (`xbo`), and five of the slots are the drafter's taps.
+/// the activations of the 32 layers chain through one BO of 2 + taps slots of
+/// 8 rows (`xbo`; 7 on the 4B, 10 on the 9B), the slots after the first two the
+/// drafter's taps.
 ///
 /// A cycle: the drafter catches up on the taps since its last extend and drafts
 /// 7 tokens; the 32 layers run on [last token, 7 drafts]; the lm_head scores the
@@ -108,11 +109,16 @@ private:
 };
 
 struct qwen35_spec {
-    static constexpr int D = qwen35_dflash2::D;
-    static constexpr int NTAP = qwen35_dflash2::NTAP;
     static constexpr int R = qwen35_dflash2::BLOCK;   ///< verify rows
     static constexpr int TAP_WINDOW = 2048;           ///< positions of taps kept
-    static constexpr int TAP_LAYER[NTAP] = {1, 9, 16, 23, 28};   ///< hidden_states[2, 10, 17, 24, 29]
+
+    // ---- the target's taps and the verify's activation slots (spec_load, from the drafter's config) ----
+    int D = 0, NTAP = 0;                    ///< the hidden size, the drafter's taps
+    std::vector<int> tap_layer;             ///< the target layers whose outputs are the taps (4B: 1, 9, 16, 23, 28; 9B: 1, 5, .. 29)
+    int slots = 0;                          ///< xbo's slots of R x D: S0, S1 carry the layers, the rest hold the taps
+    size_t LD = 0;                          ///< R x D
+    std::vector<int> layer_in, layer_out;   ///< per layer: the slot of x in, of h out
+    std::vector<int> tap_slot;              ///< per tap: its slot
 
     // ---- the drafter ----
     std::unique_ptr<qwen35_dflash2::drafter> df;
@@ -144,7 +150,7 @@ struct qwen35_spec {
     std::unique_ptr<qwen3_5vl_prime> prime;   ///< the prompt prime on the prefill mm context (null: 8 rows at a time)
     int prime_min_rows = 64;                  ///< QWEN35_PRIME_MIN_ROWS: shorter prompts prime 8 rows at a time
     bool prime_check = false;                 ///< QWEN35_PRIME_CHECK=1: DIAG, compare with the 8-row prime
-    buffer<bf16> xbo;                       ///< 7 slots of R x D
+    buffer<bf16> xbo;                       ///< `slots` slots of R x D
 #endif
     bool ready = false;
     bool kv_host_ok = false;                ///< the delta-net caches' host copies are current (once the commit job is done)
@@ -167,6 +173,7 @@ struct qwen35_spec {
     // ---- per reply (from the prompt's prefill): one token at a time once speculation is slower than that ----
     int fb_cycles = 8;                      ///< cycles before the check (QWEN35_FALLBACK_CYCLES; 0: never)
     float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode, at a short context (QWEN35_FALLBACK_MIN); see fallback_min()
+    float fb_cost[4] = {93.0f, 7.95f, 49.0f, 1.26f};   ///< cycle ms = [0] + [1] k, one-token step ms = [2] + [3] k, k = context / 1000: the 4B (the 9B: spec_load)
     int reply_cycles = 0, reply_tokens = 0;
     bool reply_off = false;
 
@@ -176,6 +183,7 @@ struct qwen35_spec {
         uint64_t hist[R] = {};
         uint64_t extend_us = 0, extend_rows = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
         uint64_t prime_us = 0, prime_cycles = 0, prime_rows = 0;
+        uint64_t forced = 0, forced_rows = 0, forced_us = 0;   ///< prefills run as one verify block (spec_force)
         uint64_t layers_us = 0, lm_us = 0;  ///< of verify: the 32-layer window, the lm_head window
         /// host parts: before the layers window (embeddings, rope, sequences, runlist), around the lm_head window
         /// (read x, norm + pack | read y + argmax), of the commit (read the delta-net arenas, replay, write S back)

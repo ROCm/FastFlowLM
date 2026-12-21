@@ -15,6 +15,7 @@ constexpr int   GLU_SLICE         = 1024;
 constexpr int   DH                = 128;
 constexpr int   VOCAB_SIZE        = 43839;
 constexpr float ATTN_SCALE        = 0.08838834764831843f;  // DH^-0.5
+constexpr float RMS_NORM_EPS      = 1e-6f;
 
 #define ATTN_IMPL ATTN_IMPL_1x8x1
 #define A_FUNC    A_SILU

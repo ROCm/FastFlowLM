@@ -55,8 +55,12 @@ request's own run has tested there. The models that skips are named.
 changes job passes it unless CI_PUSH_RETEST is "true"): only the kinds that
 run left out (left_out_by_the_queue), usually none; the STX Halo for a model
 larger than the others hold (gpt-oss, step3.5), so main's tree is tested
-there before the nightly. The two flags are for different events and
-exclusive.
+there before the nightly. The same when that run tested nothing, as main's
+copy of changes.py judged its change CI or NPU test code only (Build and
+Test's "Judge the NPU tests from main's copy", --queue-judge): the kinds the
+queue runs had nothing to test there that the pull request's own run did
+not, and the push cannot tell such a run from one that ran them. The two
+flags are for different events and exclusive.
 --tier is the run's tier; each machine in the matrix carries the tier its job
 runs, and the job's minutes (its timeout-minutes; MINUTES below).
 --changed-models, the change's (changes.py's hipep_models), goes to the
@@ -236,17 +240,22 @@ def left_out_by_the_queue(chosen: list[dict], tier: str, changed: str, families:
     """The kinds a push to main runs that its merge_group run left out
     (--queue-tested), and a line saying so. The queue's run, on exactly the
     pushed commit, chose with --merge-queue from the same change; every kind
-    it ran tested this tree already, so the push runs only the others: a
+    it chose tested this tree already, so the push runs only the others: a
     standby kind for a model larger than the others hold (gpt-oss, step3.5),
-    which the queue never runs for that reason."""
+    which the queue never runs for that reason. A queue run that tested
+    nothing (main's copy of changes.py judged its change CI or NPU test code
+    only, --queue-judge) counts the same: the kinds it would have chosen had
+    nothing to test there that the pull request's own run did not, so the
+    push still runs only the others, and the lines name what the queue
+    chooses, not what that run ran."""
     push, _ = standby(chosen, tier, changed, families, models, catalog_text)
     queue, _ = standby(chosen, tier, changed, families, models, catalog_text, merge_queue=True)
     ran = {m["id"] for m in queue}
     left = [m for m in push if m["id"] not in ran]
     if left:
-        return left, (f"queue-tested push: {', '.join(m['id'] for m in left)} only, which its merge_group run "
-                      f"left out (it ran {', '.join(sorted(ran)) or 'none'})")
-    return left, "queue-tested push: no kind, its merge_group run ran every kind this push would"
+        return left, (f"queue-tested push: {', '.join(m['id'] for m in left)} only, which the merge queue "
+                      f"leaves out (it chooses {', '.join(sorted(ran)) or 'none'})")
+    return left, "queue-tested push: no kind, the merge queue chooses every kind this push would"
 
 
 def tier_on(machine: dict, tier: str) -> str:

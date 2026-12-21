@@ -29,7 +29,7 @@
 
   <Package Name="FLM"
            Manufacturer="FastFlowLM"
-           Version="1.0.17"
+           Version="1.0.18"
            UpgradeCode="5A5B2872-1E63-4934-9F57-088554CF4959"
            Language="1033"
            Scope="perMachine"
@@ -213,6 +213,9 @@
       </Component>
       <Component Id="Comp_flint_npu.dll" Guid="*">
         <File Id="File_flint_npu.dll" Source="$(SourceDir)\flint_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_muse_glimmer_npu.dll" Guid="*">
+        <File Id="File_muse_glimmer_npu.dll" Source="$(SourceDir)\muse_glimmer_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
         <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />

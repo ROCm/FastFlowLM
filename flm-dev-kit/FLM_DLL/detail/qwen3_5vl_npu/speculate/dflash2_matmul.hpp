@@ -32,7 +32,7 @@ public:
     void commit() override;
     /// \brief Y[t][0 .. N) = W X[t] (X [T][K] fp32, T <= 8), one run. Y rows are ldy apart
     void run(int id, const float* X, int T, float* Y, int ldy) override;
-    void attn_init(int layers) override;
+    void attn_init(int layers, int hd) override;
     bool has_attention() const override;
     void attn_store(int layer, int pos, const float* k, const float* v) override;
     void attn_flush() override;

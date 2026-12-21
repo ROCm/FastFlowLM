@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc.
 
 /// \file reasoning_effort_levels.hpp
-/// \brief The reasoning_effort values the Hy-Memory and Inkling-2 chat templates read
+/// \brief The reasoning_effort values the Hy-Memory, Inkling-2 and Muse Glimmer chat templates read
 /// \note Header only, so the CPU tests check them without the NPU engines behind the models.
 #pragma once
 
@@ -53,6 +53,17 @@ inline bool inkling_valid_effort(const std::string& effort) {
     }
     double level = 0.0;
     return parse_inkling_numeric_effort(effort, level);
+}
+
+/// \brief Muse Glimmer's template level for a reasoning_effort
+/// \note The template takes low / medium / high / xhigh ("Reasoning strength: 8 / 32 / 256 / 512") and cannot turn
+///       reasoning off: none and minimal get its lowest level, max its highest.
+/// \return "low", "medium", "high" or "xhigh"; empty for anything else
+inline std::optional<std::string> muse_reasoning_effort(const std::string& effort) {
+    if (effort == "none" || effort == "minimal" || effort == "low") return std::string("low");
+    if (effort == "medium" || effort == "high" || effort == "xhigh") return effort;
+    if (effort == "max") return std::string("xhigh");
+    return std::nullopt;
 }
 
 }  // namespace flm

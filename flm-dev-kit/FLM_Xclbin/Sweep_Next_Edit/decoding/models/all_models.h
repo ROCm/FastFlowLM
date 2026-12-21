@@ -52,12 +52,14 @@
 //         it; aie_array_layout.h asserts that.
 
 #define SWEEP_NEXT_EDIT_1_5B 0
+#define SWEEP_NEXT_EDIT_0_5B 1
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE SWEEP_NEXT_EDIT_1_5B
 #endif
 
 #include "../models/sweep-next-edit-1.5b.h"
+#include "../models/sweep-next-edit-0.5b.h"
 
 // SELF_SEQUENCED_LM_HEAD is opt-in, per model.  Defining it (and, with it,
 // NUM_HIDDEN_LAYERS) makes proj_main.cc and rms_residual.cc run

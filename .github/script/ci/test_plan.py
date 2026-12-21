@@ -19,7 +19,7 @@ from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOU
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
-from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, SUITE_MODELS  # noqa: E402
+from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, PRESSURE_MAX_MODELS, PRESSURE_PARTNERS, SUITE_MODELS, is_chat  # noqa: E402
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -31,7 +31,8 @@ def real_catalog() -> dict[str, dict]:
 # every family needed one (a model's pull request cannot carry the line:
 # npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
 # now; drop a family here once its entry is in src/model_list.json.
-PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2", "flint1.1"}
+PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2", "flint1.1",
+                            "muse-glimmer1.5", "muse-glimmer1.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
@@ -1098,29 +1099,28 @@ def kernel_catalog() -> dict:
 
 class KernelModels(unittest.TestCase):
     """--kernel-models (changes.py kernel_models, devkit_stage.py's): the
-    models a change reaches through their kernels. On the NPU pr tier one of
-    each family, PR_CHAT's pick when it is one of them, else the smallest,
-    is required, and stands for its family, which leaves
-    one_model_families; the others are not tested. A family in --families,
-    a draft family among them, runs every model and gets no pick. Another
-    tier, --models and --backend require every one."""
+    models a change's kernels run on, which those two pick output by output
+    (for each changed kernel output, the smallest model that loads it). On
+    the NPU pr tier each is required as it is, and stands for its family,
+    which leaves one_model_families; the family's other models are not
+    tested. A family in --families, a draft family among them, runs every
+    model and gets no pick. Another tier, --models and --backend require
+    every one."""
 
     QWEN35 = ["qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"]
 
-    def test_pr_chats_pick_else_the_smallest(self):
+    def test_the_kernel_models_as_they_are(self):
+        """No pick per family: two models of one family stay two (each
+        loads an output the other does not, its size's lm_head say), and a
+        large model is not swapped for a smaller one of its family, which
+        would not load its kernels."""
         cat = kernel_catalog()
-        for kernel, picks in ((self.QWEN35, ["qwen3.5:0.8b"]),
-                              # A change to the Qwen3.5-9B-NPU2 folder alone: a changed kernel
-                              # always runs on a model that loads it.
-                              (["qwen3.5:9b"], ["qwen3.5:9b"]),
-                              (["qwen3.5:9b", "qwen3.5:4b"], ["qwen3.5:4b"]),
-                              (["kfam:8b", "kfam:2b"], ["kfam:2b"]),
-                              # One per family, in family order, whatever the order given.
-                              (["qwen3.5:9b", "kfam:8b", "d3:turbo", "qwen3.5:2b"],
-                               ["d3:turbo", "kfam:8b", "qwen3.5:2b"])):
+        for kernel in (self.QWEN35, ["qwen3.5:9b"], ["qwen3.5:9b", "qwen3.5:4b"], ["kfam:8b", "kfam:2b"],
+                       # In the order given (the emitters sort them).
+                       ["qwen3.5:9b", "kfam:8b", "d3:turbo", "qwen3.5:2b"]):
             with self.subTest(kernel=kernel):
                 p = Plan(cat, "pr", [], kernel_models=kernel)
-                self.assertEqual((p.kernel_picks, p.required), (picks, picks))
+                self.assertEqual((p.kernel_picks, p.required), (kernel, kernel))
 
     def test_the_pick_runs_every_suite_of_its_kind(self):
         """As a model the change adds: chat, api and prefix_cache on both OSes
@@ -1130,13 +1130,13 @@ class KernelModels(unittest.TestCase):
         for host in ("linux", "windows"):
             with self.subTest(host=host):
                 p = Plan(cat, "pr", [], host_os=host, families_only=True,
-                         kernel_models=self.QWEN35 + ["d3:turbo", "d3:edge"])
-                self.assertEqual(p.kernel_picks, ["d3:edge", "qwen3.5:0.8b"])
+                         kernel_models=["qwen3.5:2b", "d3:edge"])
+                self.assertEqual(p.kernel_picks, ["qwen3.5:2b", "d3:edge"])
                 self.assertEqual((p.chat(), p.suite("api"), p.suite("prefix_cache")),
-                                 (["qwen3.5:0.8b"], ["qwen3.5:0.8b"], ["qwen3.5:0.8b"]))
+                                 (["qwen3.5:2b"], ["qwen3.5:2b"], ["qwen3.5:2b"]))
                 self.assertEqual(p.suite("decision"), ["d3:edge"])
                 self.assertEqual(p.planned(["chat", "prefix_cache", "api", "decision", "asr"]),
-                                 ["qwen3.5:0.8b", "d3:edge"])
+                                 ["qwen3.5:2b", "d3:edge"])
                 # Beside the whole tier, the 9b folder alone runs 9b besides PR_CHAT's one model.
                 p = Plan(cat, "pr", [], host_os=host, kernel_models=["qwen3.5:9b"])
                 self.assertIn("qwen3.5:9b", p.suite("api"))
@@ -1167,15 +1167,32 @@ class KernelModels(unittest.TestCase):
         self.assertEqual(sorted(p.chat()), ["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b", "qwen3.5:9b"])
 
     def test_models_the_catalog_lacks_or_another_backend_runs_are_left_out(self):
+        """A model the package does not list has no stand-in (no other
+        model was chosen for its kernels): run.py check_required warns of
+        it, in each part, and the job goes on."""
+        from types import SimpleNamespace
+        from npu_test.harness import WARN
+        from npu_test.run import check_required
         cat = kernel_catalog()
         p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b"])
-        self.assertEqual((p.kernel_picks, p.required), ([], []))
-        p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b", "qwen3.5:9b"])
-        self.assertEqual((p.kernel_picks, p.required), (["qwen3.5:9b"], ["qwen3.5:9b"]))
+        self.assertEqual((p.kernel_picks, p.required, p.unlisted_kernel_models), ([], [], ["gone:1b"]))
+        p = Plan(cat, "pr", [], kernel_models=["gone:1b", "qwen3.5-oga-hipep:9b", "qwen3.5:9b", "gone:1b"])
+        self.assertEqual((p.kernel_picks, p.required, p.unlisted_kernel_models),
+                         (["qwen3.5:9b"], ["qwen3.5:9b"], ["gone:1b"]))
+        for part, selected in (("", None), ("chat", ["chat", "decision"]), ("rest", ["chat", "decision"])):
+            with self.subTest(part=part):
+                results = []
+                names = ["decision"] if part == "rest" else ["chat"]
+                check_required(SimpleNamespace(record=results.append), p, names, set(), part, selected)
+                self.assertEqual([(r.case, r.status, r.model) for r in results if r.model == "gone:1b"],
+                                 [("kernel model", WARN, "gone:1b")])
+                self.assertIn("does not list it on this machine, so this job does not test them on it",
+                              next(r.detail for r in results if r.model == "gone:1b"))
+        self.assertEqual(Plan(cat, "pr", [], kernel_models=["qwen3.5:9b"]).unlisted_kernel_models, [])
 
     def test_a_required_model_is_not_repeated(self):
         p = Plan(kernel_catalog(), "pr", [], required=["qwen3.5:0.8b", "new:1b"], kernel_models=self.QWEN35)
-        self.assertEqual((p.kernel_picks, p.required), (["qwen3.5:0.8b"], ["qwen3.5:0.8b", "new:1b"]))
+        self.assertEqual((p.kernel_picks, p.required), (self.QWEN35, ["qwen3.5:0.8b", "new:1b"] + self.QWEN35[1:]))
 
     def test_other_tiers_models_and_backend_require_every_one(self):
         cat = kernel_catalog()
@@ -1198,24 +1215,28 @@ class KernelModels(unittest.TestCase):
 
     # PR 1551 (qwen3.5-dflash2:9b), Build and Test run 50328288730: its dev-kit
     # engine (qwen3_5vl_npu, which d3 uses too) reached d3 and qwen3.5, and
-    # devkit-xclbins rebuilt kernels for these nine models.
-    PR1551_KERNELS = ["minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b", "minicpm-v-4.7:1b", "qwen3.5:0.8b",
-                      "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.8-mtp:27b"]
+    # devkit-xclbins rebuilt kernels for nine models, whose 19 build outputs
+    # devkit_stage.py runs on these three (test_devkit_stage.py
+    # Selection.test_pr_1551): the 0.8B and 2B lm_heads on their Qwen3.5
+    # sizes, not on the MiniCPM models that ship them too; the Qwen3.8 verify
+    # kernels on qwen3.8-mtp:27b; the rest on the new draft packages the run
+    # tests in full (qwen3.5-dflash2:4b and :9b load the 4B's and 9B's).
+    PR1551_KERNELS = ["qwen3.5:0.8b", "qwen3.5:2b", "qwen3.8-mtp:27b"]
 
     def test_pr_1551(self):
         """Its catalog change runs qwen3.5-dflash2 in full and requires the
         new model; the engine runs d3 and qwen3.5 through one model each, and
-        the staged kernels one model of each of their six families. So
-        qwen3.5 runs qwen3.5:0.8b alone and d3 d3:edge, its smallest, where
-        every job ran the four qwen3.5 sizes and the seven d3 models."""
+        the staged kernels three models (qwen3.5's stands for it). So d3
+        runs d3:edge, its smallest, and no job loads minicpm-v-4.7-moe:35b-a3b
+        (22 GB) or qwen3.6-moe:35b-a3b (35 GB), which one model per family of
+        the nine models given kernels did."""
         models = runner_catalog(real_catalog())
         # The entry the pull request adds (its family is touched in full: a catalog change).
         models.setdefault("qwen3.5-dflash2:9b", Model(id="qwen3.5-dflash2:9b", family="qwen3.5-dflash2",
                                                       size=1.1e9, base="qwen3.5:9b"))
         from npu_test.run import part_suites
         from npu_test.suites import ORDER
-        picks = ["minicpm-ocr:1.0", "minicpm-v-4.7:1b", "minicpm-v-4.7-moe:35b-a3b", "qwen3.5:0.8b",
-                 "qwen3.6-moe:35b-a3b", "qwen3.8-mtp:27b"]
+        picks = self.PR1551_KERNELS
         stand_in, dflash2 = PANELS["model"], ["qwen3.5-dflash2:4b", "qwen3.5-dflash2:9b"]
         hrx = [n for n in ORDER if n not in ("api", "serving")]
         for host in ("linux", "windows"):
@@ -1236,7 +1257,8 @@ class KernelModels(unittest.TestCase):
                     for part in ("chat", "rest"):
                         planned |= set(p.planned(part_suites(names, part, p.panel)))
                     self.assertEqual(planned, set(stand_in + dflash2 + picks + ["d3:edge"]), job)
-                    for model in ("qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "d3:lite", "d3:turbo", "d3:ultra"):
+                    for model in ("qwen3.5:4b", "qwen3.5:9b", "d3:lite", "d3:turbo", "d3:ultra", "minicpm-ocr:1.0",
+                                  "minicpm-v-4.7:1b", "minicpm-v-4.7-moe:35b-a3b", "qwen3.6-moe:35b-a3b"):
                         self.assertNotIn(model, planned, job)
 
     def test_run_takes_them(self):
@@ -1261,11 +1283,11 @@ class KernelModels(unittest.TestCase):
                                   pulls.append((list(models), required))), \
                 mock.patch.dict(run.SUITES, {"chat": suite}), redirect_stdout(StringIO()) as out:
             run.main(["--label", "x", "--suites", "chat", "--families-only", "--one-model-families", "qwen3.5",
-                      "--kernel-models", " , ".join(self.QWEN35), "--output-dir", tmp])
+                      "--kernel-models", "qwen3.5:9b , qwen3.5:0.8b,gone:1b", "--output-dir", tmp])
         self.assertEqual([(p.kernel_picks, p.one_model_families, p.chat()) for p in plans],
-                         [(["qwen3.5:0.8b"], set(), ["qwen3.5:0.8b"])])
-        self.assertIn(", kernel picks: qwen3.5:0.8b (of 4 kernel models)", out.getvalue())
-        self.assertEqual(pulls, [(["qwen3.5:0.8b"], True)])
+                         [(["qwen3.5:9b", "qwen3.5:0.8b"], set(), ["qwen3.5:0.8b", "qwen3.5:9b"])])
+        self.assertIn(", kernel picks: qwen3.5:9b, qwen3.5:0.8b (of 3 kernel models)", out.getvalue())
+        self.assertEqual(pulls, [(["qwen3.5:0.8b", "qwen3.5:9b"], True)])
 
     def test_the_action_passes_them_on_both_systems(self):
         action = (changes.REPO_ROOT / ".github/actions/npu-test/action.yml").read_text(encoding="utf-8")
@@ -1358,6 +1380,64 @@ class Whisper(unittest.TestCase):
     def test_models_option_never_chats_with_whisper(self):
         p = whisper_plan(only_models=["whisper:medium", "qwen3:0.6b"])
         self.assertEqual(p.chat(), ["qwen3:0.6b"])
+
+
+class Pressure(unittest.TestCase):
+    """suites/pressure.py: the models a change requires (a Test models line,
+    new models), at most PRESSURE_MAX_MODELS a job; the nightly's own list."""
+
+    def setUp(self):
+        self.cat = runner_catalog(real_catalog())
+
+    def test_a_pull_request_hammers_its_required_chat_models(self):
+        p = Plan(self.cat, "pr", ["gemma4"], required=["gemma4-it:e2b"], only_models=["gemma4-it:e2b"])
+        self.assertEqual(p.pressure(), ["gemma4-it:e2b"])
+        self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "qwen3:0.6b")
+        self.assertEqual(p.planned(["pressure"]), ["gemma4-it:e2b", "qwen3:0.6b"])
+
+    def test_no_required_model_hammers_nothing_on_a_pull_request(self):
+        for kw in ({}, {"panel": "server"}, {"families_only": True}):
+            with self.subTest(**kw):
+                self.assertEqual(Plan(self.cat, "pr", ["qwen3"], **kw).pressure(), [])
+        self.assertEqual(Plan(self.cat, "install", [], required=["gemma4-it:e2b"]).pressure(), [])
+
+    def test_kernel_picks_and_non_chat_models_are_not_hammered(self):
+        embed = next(m.id for m in self.cat.values() if not is_chat(m))
+        p = Plan(self.cat, "pr", ["qwen3"], required=[embed])
+        self.assertEqual(p.pressure(), [])
+
+    def test_at_most_two_a_job_the_rest_warn(self):
+        three = ["gemma4-it:e2b", "qwen3.5:4b", "llama3.2:1b"]
+        p = Plan(self.cat, "pr", [], required=three, only_models=three)
+        self.assertEqual(PRESSURE_MAX_MODELS, 2)
+        self.assertEqual(p.pressure(), three[:2])
+        self.assertEqual(p.pressure_left_out(), three[2:])
+        self.assertEqual(p.suite("pressure"), three[:2])
+
+    def test_the_nightly_hammers_its_list(self):
+        p = Plan(self.cat, "full", [])
+        self.assertEqual(p.pressure(), SUITE_MODELS["pressure"]["full"])
+        self.assertEqual(p.pressure_left_out(), [])
+        self.assertEqual([p.pressure_partner(m) for m in p.pressure()], ["qwen3:0.6b", "qwen3:0.6b"])
+
+    def test_the_partner_is_another_model(self):
+        p = Plan(self.cat, "full", [])
+        self.assertEqual(p.pressure_partner("qwen3:0.6b"), "llama3.2:1b")
+        p.unavailable = {"qwen3:0.6b", "llama3.2:1b"}
+        self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "")
+
+    def test_partners_are_in_the_catalog(self):
+        for model_id in PRESSURE_PARTNERS:
+            self.assertIn(model_id, self.cat)
+            self.assertTrue(is_chat(self.cat[model_id]))
+
+    def test_only_the_chat_part_runs_it(self):
+        from npu_test.run import with_pressure
+        self.assertEqual(with_pressure(["chat", "asr"], "chat"), ["chat", "asr", "pressure"])
+        self.assertEqual(with_pressure(["serving", "api"], "rest"), ["serving", "api"])
+        self.assertEqual(with_pressure(["chat"], ""), ["chat"])
+        self.assertEqual(with_pressure([], "chat"), [])
+        self.assertEqual(with_pressure(["chat", "pressure"], "chat"), ["chat", "pressure"])
 
 
 if __name__ == "__main__":

@@ -23,13 +23,22 @@ from enum import IntEnum, auto
 
 class ModelArch(IntEnum):
     QWEN3_5_4B_Q4K = auto()
+    QWEN3_5_9B_Q4K = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.QWEN3_5_4B_Q4K: "QWEN3_5_4B_Q4K",
+    ModelArch.QWEN3_5_9B_Q4K: "QWEN3_5_9B_Q4K",
 }
 
 DIM_TABLE = {
     ModelArch.QWEN3_5_4B_Q4K: 2560,
+    ModelArch.QWEN3_5_9B_Q4K: 4096,
+}
+
+# x split across a vertical core pair (see q4k_mm.py): the 8 tokens' x at 4096 (76 KB) does not fit in one core
+XSPLIT_TABLE = {
+    ModelArch.QWEN3_5_4B_Q4K: False,
+    ModelArch.QWEN3_5_9B_Q4K: True,
 }
 
 
@@ -43,6 +52,7 @@ def lm_head_top(model_name: str):
     Q4NX_COL_BLOCK_SIZE: int = 256
     
     MODEL_DIM: int = DIM_TABLE[ModelArch[model_name]]
+    X_SPLIT: bool = XSPLIT_TABLE[ModelArch[model_name]]
 
     # one 32x256 FLM q4_k block (4.625 bits per weight, 4736 B) in bf16 units
     W_BLOCK_SIZE = int(Q4NX_COL_BLOCK_SIZE * Q4NX_ROW_BLOCK_SIZE * 4.625 // 8 // 2)
@@ -62,6 +72,9 @@ def lm_head_top(model_name: str):
             # buffers are packed back to back and 512-bit loads ignore the low address bits, so a
             # buffer that does not end on 64 B misaligns the weight and y buffers after it
             XB = ((MODEL_DIM // 8 + MODEL_DIM // 256) * 72 * 2 // 2 + 31) // 32 * 32
+            # with X_SPLIT a core holds one half: [hi tiles][sum hi tiles] or [lo tiles][sum lo tiles]
+            if X_SPLIT:
+                XB = ((MODEL_DIM // 8 + MODEL_DIM // 256) * 72 // 2 + 31) // 32 * 32
             x_ty = mctx.data_ty('x_ty', (XB, 1), x_dtype)
             w_ty = mctx.data_ty('w_ty', (W_BLOCK_SIZE, 1), w_dtype)
             Y_CORE = 256
@@ -75,8 +88,9 @@ def lm_head_top(model_name: str):
             mctx.parameter('W_BLOCK_SIZE', W_BLOCK_SIZE)  
             mctx.parameter('Q4NX_ROW_BLOCK_SIZE', Q4NX_ROW_BLOCK_SIZE)
             mctx.parameter('Y_CORE', Y_CORE)
+            mctx.parameter('X_SPLIT', X_SPLIT)
 
-            mctx.func("qmm8", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty, mctx.x_ty])
+            mctx.func("qmm8", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty] + [mctx.x_ty] * (2 if X_SPLIT else 1))
 
             lm_head_core_0 = [CT[i][0] for i in range(total_rows)] 
             lm_head_core_1 = [CT[i][1] for i in range(total_rows)] 
@@ -103,7 +117,7 @@ def lm_head_top(model_name: str):
 if __name__ == '__main__':
     model_type = "QWEN3_5_4B_Q4K"
     if len(sys.argv) != 2:
-        print("Usage: python lm_head_aie.py <model_type>, Options: QWEN3_5_4B_Q4K")
+        print("Usage: python lm_head_aie.py <model_type>, Options: QWEN3_5_4B_Q4K, QWEN3_5_9B_Q4K")
         print("Use default model type: QWEN3_5_4B_Q4K")
     else:
         model_type = sys.argv[1]

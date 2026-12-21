@@ -779,7 +779,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     gpu_fams = changes.gpu_families(head_catalog)
     d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
-    folder_models = changes.xclbin_folder_models(head_catalog)
+    # changes.kernel_index: the changed kernel files' outputs and the models
+    # that load them, read as changes.py reads them (kernel_models).
+    kernels = changes.kernel_index(code, git, head_catalog, root, devkit_engines)
     tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
     # changes.py's reading of a pull request's model wiring (changes.model_wiring):
     # the registries' and the link list's lines reach their families alone.
@@ -825,10 +827,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             else:
                 # changes.add_family_hit: code's families (a frontend's, an
                 # engine's) are one model each on a pull request or a merge
-                # queue entry (one_model_families), a kernel folder's models
-                # one per family (kernel_models), a draft family of two kinds
-                # of drafter in full.
-                changes.add_family_hit(d, path, hit, folder_models=folder_models)
+                # queue entry (one_model_families), a kernel file's output
+                # the smallest model that loads it (kernel_models), a draft
+                # family of two kinds of drafter in full.
+                changes.add_family_hit(d, path, hit, kernels=kernels)
             d.gpu_path_families |= changes.gpu_path_hit(path, hit, gpu_fams)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
@@ -980,6 +982,9 @@ class Inputs:
     push: bool = False
     # changes.py --swap-carried: the swap commit whose verdict the head carries.
     swap_carried: str = ""
+    # changes.py --pr-body-file: the pull request's description, for its Test
+    # models line (changes.apply_models_line); None when not given.
+    pr_body: Optional[str] = None
 
 
 def gather(args) -> Inputs:
@@ -1003,14 +1008,22 @@ def gather(args) -> Inputs:
         except OSError:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
+    body = None
+    if getattr(args, "pr_body_file", None):
+        try:
+            body = Path(args.pr_body_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = None
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
                   args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
                   getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push",
-                  getattr(args, "swap_carried", "") or "")
+                  getattr(args, "swap_carried", "") or "", body)
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
-    """changes.main's event and swap handling, then the outputs."""
+    """changes.main's event and swap handling and its Test models line (the
+    same post-step, changes.apply_models_line, for both selectors), then the
+    outputs."""
     decision.pull_request = inp.pull_request
     decision.merge_group = inp.merge_group
     decision.push = inp.push
@@ -1018,6 +1031,7 @@ def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
         decision.skip_for_swap(inp.swap_carried)
     elif inp.git and decision.devkit_stage():
         changes.after_swap(decision, inp.git, inp.head_catalog, inp.engines, inp.repo, decide_fn=decide_fn)
+    changes.apply_models_line(decision, inp.pr_body, inp.head_catalog)
     return decision.outputs()
 
 
@@ -1089,6 +1103,9 @@ def main(argv: Optional[list] = None) -> int:
                         help="The GitHub event; merge_group selects as pull_request does "
                              "(changes.Decision.pr_selection), and only pull_request may reuse main's "
                              "packages (build).")
+    parser.add_argument("--pr-body-file", default="",
+                        help="The pull request's description (changes.py --pr-body-file): its Test models line, "
+                             "if any, as changes.py applies it (changes.apply_models_line).")
     parser.add_argument("--compare", action="store_true",
                         help="Also run changes.py's decision and print the outputs that differ.")
     parser.add_argument("--report", type=Path, default=None,

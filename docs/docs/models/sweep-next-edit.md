@@ -7,6 +7,7 @@ parent: Models
 
 ## 🧩 Model Card: [Sweep Next-Edit 1.5B](https://huggingface.co/sweepai/sweep-next-edit-1.5B)
 
+- **Tag:** `sweep-next-edit:1.5b` (a smaller [0.5B](#-model-card-sweep-next-edit-05b) is `sweep-next-edit:0.5b`)
 - **Type:** Code completion (predicts the next edit of the file you are working on)
 - **Think:** No
 - **Tool Calling Support:** No
@@ -77,5 +78,37 @@ greet("Alice")
 ```
 
 An editor plugin compares this text with the current file and shows the difference as the suggested edit.
+
+## 🧩 Model Card: [Sweep Next-Edit 0.5B](https://huggingface.co/sweepai/sweep-next-edit-0.5B)
+
+- **Tag:** `sweep-next-edit:0.5b`
+- **Type:** Code completion (predicts the next edit of the file you are working on)
+- **Think:** No
+- **Tool Calling Support:** No
+- **Prefix cache (server mode):** Yes, as for the 1.5B
+- **Base Model:** [sweepai/sweep-next-edit-0.5B](https://huggingface.co/sweepai/sweep-next-edit-0.5B) (Apache-2.0), fine-tuned from Qwen2.5-Coder
+- **Quantization:** Q8_0 (the original release's Q8_0 weights)
+- **Package:** [FastFlowLM/Sweep-Next-Edit-0.5B-NPU2](https://huggingface.co/FastFlowLM/Sweep-Next-Edit-0.5B-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Sweep-Next-Edit-0.5B-NPU2)), 956 MB download (1.5B: 1.66 GB)
+- **Memory footprint:** about 2.0 GiB (1.5B: about 4.0 GiB)
+- **Max Context Length:** 8k tokens (prompt and reply together)
+- **Default Context Length:** 8k tokens
+- **Requires:** FLM v1.0.17 or later, XDNA2 NPU
+
+The prompt format, the server use and the reply are the same as for the 1.5B: send the same prompt with
+`"model": "sweep-next-edit:0.5b"`, or start the server with `flm serve sweep-next-edit:0.5b`. The 0.5B decodes about
+twice as fast as the 1.5B (see the [benchmarks](/docs/benchmarks/sweep-next-edit_results/)). Its suggestions are
+those of a smaller model: on the example above it returns the current file unchanged (the original weights do the
+same).
+
+What differs from the 1.5B inside FLM:
+
+- The 0.5B (hidden size 896, 14 query heads, head size 64) runs on the 1.5B's NPU kernel code, which needs other
+  shapes. The package zero-pads it to those shapes (hidden size 1024, 16 query heads, the extra heads empty), which
+  leaves the results unchanged. The package (956 MB) is larger than the original GGUF (531 MB) because of this padding and because it
+  keeps the token embedding in bf16 next to the Q8_0 output layer.
+- Its attention scores (Q.K) are computed exactly: bf16 inputs with fp32 scores, in decoding and in a prefill
+  attention kernel of its own (head size 64), because the model's first layer has a few very large query and key
+  values that a shared-exponent format would round away.
+- It uses the full Qwen2.5 vocabulary (151,936 tokens; the 1.5B has a reduced 43,839-token vocabulary).
 
 ---

@@ -2,6 +2,38 @@
     "model_path": "models",
     "models": {
         "sweep-next-edit": {
+            "0.5b": {
+                "supported_platforms": ["aie2p"],
+                "name": "Sweep-Next-Edit-0.5B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Sweep-Next-Edit-0.5B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Sweep-Next-Edit-0.5B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Sweep-Next-Edit-0.5B-NPU2",
+                "modified_at": "2026-12-18T00:00:00Z",
+                "size": 956036590,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 8192,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "sweep-next-edit",
+                    "think": false,
+                    "parameter_size": "0.5B",
+                    "quantization_level": "Q8_0"
+                },
+                "label": [
+                    "single-turn"
+                ],
+                "footprint": 2.0
+            },
             "1.5b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Sweep-Next-Edit-1.5B-NPU2",
@@ -364,6 +396,85 @@
                     "tool-calling"
                 ],
                 "footprint": 28.0
+            }
+        },
+        "muse-glimmer1.5": {
+            "30b": {
+                "supported_platforms": [
+                    "aie2p"
+                ],
+                "tools": true,
+                "name": "Muse-Glimmer-1.5-30B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Muse-Glimmer-1.5-30B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Muse-Glimmer-1.5-30B-NPU2",
+                "modified_at": "2026-12-19T00:00:00Z",
+                "size": 21892642642,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "vision_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "muse-glimmer1.5",
+                    "think": true,
+                    "think_toggleable": false,
+                    "parameter_size": "30B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 29.7
+            }
+        },
+        "muse-glimmer1.5-dflash2": {
+            "30b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "base_model": "muse-glimmer1.5:30b",
+                "xclbin_folder": "Muse-Glimmer-1.5-30B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "size": 1910561691,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "muse-glimmer1.5-dflash2",
+                    "think": true,
+                    "think_toggleable": false,
+                    "parameter_size": "30B+2.8B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 31.8
             }
         },
         "inkling-2": {
@@ -1426,6 +1537,118 @@
                     "speculative"
                 ],
                 "footprint": 3.9
+            },
+            "9b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen3.5-9B-DFlash2-NPU2",
+                "base_model": "qwen3.5:9b",
+                "xclbin_folder": "Qwen3.5-9B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen3.5-9B-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-9B-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-9B-DFlash2-NPU2",
+                "size": 1104819663,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen3.5-dflash2",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "9B+1.5B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 8.9
+            }
+        },
+        "ornith1.5": {
+            "9b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Ornith-1.5-9B-NPU2",
+                "xclbin_folder": "Qwen3.5-9B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Ornith-1.5-9B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Ornith-1.5-9B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Ornith-1.5-9B-NPU2",
+                "modified_at": "2026-12-18T00:00:00Z",
+                "size": 8173071219,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vision_weight.q4nx",
+                    "chat_template.jinja"
+                ],
+                "vlm": true,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "ornith1.5",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "9B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 7.6
+            }
+        },
+
+        "ornith1.5-dflash": {
+            "9b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Ornith-1.5-9B-DFlash-NPU2",
+                "base_model": "ornith1.5:9b",
+                "xclbin_folder": "Qwen3.5-9B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Ornith-1.5-9B-DFlash-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Ornith-1.5-9B-DFlash-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Ornith-1.5-9B-DFlash-NPU2",
+                "size": 747382769,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "ornith1.5-dflash",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "9B+1.3B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 9.0
             }
         },
 

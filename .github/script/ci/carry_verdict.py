@@ -13,38 +13,58 @@ Build and Test's carry-verdict job runs it on a pull request's run, beside
 the other jobs and waited for by none, from main's copy of
 .github/script/ci (git archive of origin/main's tree), never the pull
 request's: a pull request that changes this file, devkit_swap.py or
-changes.py does not judge itself. It reads the GitHub API with the job's
-token (actions: read) and git in the job's clone (--repo-root: the merge
+changes.py does not judge itself. It reads the GitHub API (runs, their
+jobs, the logs of a cancelled run's test jobs) with the job's token
+(actions: read) and git in the job's clone (--repo-root: the merge
 commit's checkout, blob:none: it reads trees, and the few blobs a merge and
 known_failures.json need).
 
 The anchor (find_anchor): the newest run of Build and Test for this pull
 request before this one (a lower run id) that
   - is a pull_request run of this repository's build-and-test.yml on a
-    branch of this repository (no fork's), completed, on the pull
-    request's head branch, created at most MAX_AGE ago, and whose called
-    workflows GitHub loaded from refs/pull/<n>/merge (its
-    referenced_workflows: one commit, the merge M_G it tested);
+    branch of this repository (no fork's), on the pull request's head
+    branch, created at most MAX_AGE ago, and whose called workflows GitHub
+    loaded from refs/pull/<n>/merge (its referenced_workflows: one
+    commit, the merge M_G it tested);
   - has a head G that is a commit of this pull request (an ancestor of
     --head: none after a force-push);
+  - has completed;
   - passed its summary job (the required check) in its latest attempt (the
     jobs API's filter=latest: a re-run's result is the run's), and ran some
     NPU test job (NPU_TEST_JOB) that passed. A draft's run (npu-gate holds
     every NPU job until it is marked ready or gets run-npu) passes summary
     having tested nothing on an NPU; so does a verified swap's.
-A run that passes the first two checks but whose summary job failed in
-its latest attempt (FAILED: a failure or a time-out) ends the search: no
-older run's verdict is carried past a failure, which may be the one run
-that tested the pull request with main's latest change. A run whose
-summary was cancelled, skipped, not finished or not listed tells nothing
-of what it tested and is passed over, as is one that passed without an NPU
-test. So is a run cancelled before any of its jobs failed: a newer push
-cancels a pull request's run (or a person does), GitHub concludes the run
+A run that passes the first two checks but has not completed ends the
+search: a newer run of the pull request is cancelling it (Build and
+Test's concurrency group), and it completes once its jobs have stopped
+and its summary job ran, which can be after this run's carry-verdict job
+read it, so whether it failed is not known yet. A run that passes the
+first three checks but whose summary job failed in its latest attempt
+(FAILED: a failure or a time-out) ends the search too: no older run's
+verdict is carried past a failure, which may be the one run that tested
+the pull request with main's latest change. A run whose summary was
+cancelled, skipped, not finished or not listed tells nothing of what it
+tested and is passed over, as is one that passed without an NPU test. So
+is a run cancelled before any of its jobs failed: a newer push cancels a
+pull request's run (or a person does), GitHub concludes the run
 cancelled, and its summary job, which runs whatever happens, fails on the
 jobs the cancel stopped (cancelled_untested). A cancelled run in which a
-job had already failed ends the search; a failed bench job does not count,
-as summary only warns about it.
-MAX_CANDIDATES runs at most have their jobs read. No anchor: no carry.
+job had already failed ends the search; a failed bench job does not
+count, as summary only warns about it, nor does the carry-verdict job,
+which fails no run. A cancelled run whose NPU test job had failed a case
+ends it too, although that job concludes cancelled: the npu_test harness
+fails its job only once every suite has run. So the logs of the NPU test
+jobs the cancel stopped are read (stopped_tests: those a runner had
+taken; one stopped while it waited ran nothing and has no log): a FAIL
+line in one (FAIL_LINE; a known failure prints as a WARN), or a log that
+cannot be read, ends the search (failed_before_cancel). A FAIL the
+harness had not printed when the cancel came is not seen: the api suite
+prints each case only once the next one's result comes (suites/api.py
+RunAllParser gathers a FAIL's lines until then), so a log may lack the
+api case before the one the cancel stopped, and a run whose only failure
+was that case is passed over.
+MAX_CANDIDATES runs at most have their jobs read, and MAX_LOGS job logs
+are. No anchor: no carry.
 
 The delta: what this run tests (--merge, M_H: GitHub's merge of --head into
 main's B_H) against what the anchor tested (M_G, its head merged into B_G),
@@ -98,10 +118,13 @@ Standard library only; its tests are test_carry_verdict.py.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -127,9 +150,22 @@ SHOWN = 5
 NPU_TEST_JOB = re.compile(r"^(Test|Install test) (Linux|Windows) ")
 # The summary job's conclusions that fail the required check on what a run
 # tested: the search for the anchor stops at such a run, unless the run was
-# cancelled before any job failed (cancelled_untested). Not cancelled,
-# skipped or none (unfinished).
+# cancelled before any job failed (cancelled_untested) or any case did
+# (failed_before_cancel). Not cancelled, skipped or none (unfinished).
 FAILED = ("failure", "timed_out")
+# A case the npu_test harness failed, in its job's log. The harness prints
+# each case it records (harness.Context.record) as
+#     "  <MARK> <suite>/<case> [<model>] (<seconds>s): <detail>"
+# without the model or the detail when there is none (a case name may hold
+# spaces: "setup/new model"); MARK is PASS, FAIL, SKIP or WARN, and a known
+# failure (known_failures.json) is recorded, and so printed, as a WARN. The
+# runner puts its timestamp (LOG_TIMESTAMP) before each line of the log.
+LOG_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
+FAIL_LINE = re.compile(r"^\s*(FAIL [^/\s]+/.*?) \(\d+(?:\.\d+)?s\)(?:: |$)")
+# How many job logs the search reads at most (a request and a download
+# each; an NPU test job's is a few hundred KB), and how large one may be.
+MAX_LOGS = 20
+LOG_LIMIT = 32 << 20
 # Files that turn test results into the verdict, which no NPU test runs:
 # the known failures (a matching FAIL is a WARN until the entry expires)
 # and merge_reports.py, which summary runs. changes.py tests nothing for a
@@ -140,8 +176,8 @@ MODES = ("shadow", "off")
 
 
 class Api(ds.Api):
-    """devkit_swap.Api, and the one more call this script makes. The tests
-    replace it with a fake of the same methods."""
+    """devkit_swap.Api, and the two more calls this script makes. The tests
+    replace it with a fake of the same methods (_get and _text)."""
 
     def pr_runs(self, branch: str, since: datetime) -> list:
         """The pull_request runs of Build and Test on branch created since
@@ -149,6 +185,63 @@ class Api(ds.Api):
         return self._paged(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs",
                            {"event": "pull_request", "branch": branch, "created": f">={since:%Y-%m-%d}"},
                            limit=200)
+
+    def job_log(self, job_id: int) -> str:
+        """A job's log: each line its runner printed, after a timestamp."""
+        return self._text(f"actions/jobs/{int(job_id)}/logs")
+
+    def _text(self, path: str) -> str:
+        """The text file GitHub's answer to path redirects to (a job's log,
+        in its storage), the redirect followed without the token, as
+        devkit_swap.Api.download_artifact follows an artifact's. SwapError
+        when it cannot be had whole: none there (a job no runner took has
+        no log, and a log expires with the repository's retention), an API
+        or network error, a redirect elsewhere than https, a download that
+        broke off, or more than LOG_LIMIT bytes."""
+        opener = urllib.request.build_opener(ds._NoRedirect)
+
+        def attempt() -> bytes:
+            try:
+                opener.open(self._request(path), timeout=60).close()
+                raise ds.SwapError(f"GitHub API {path}: no redirect to the file")
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (301, 302, 303, 307, 308):
+                    raise
+                location = exc.headers.get("Location", "")
+            if not location.startswith("https://"):
+                raise ds.SwapError(f"GitHub API {path}: a redirect elsewhere than https")
+            data = bytearray()
+            req = urllib.request.Request(location, headers={"User-Agent": "carry-verdict"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    while True:
+                        chunk = resp.read(ds.CHUNK)
+                        if not chunk:
+                            break
+                        data += chunk
+                        if len(data) > LOG_LIMIT:
+                            raise ds.SwapError(f"GitHub API {path}: larger than {LOG_LIMIT >> 20} MB")
+                    # http.client's read ends quietly where the storage
+                    # closed the connection short of its Content-Length, and
+                    # the response keeps the bytes still to come (length): a
+                    # FAIL line among them would go unseen.
+                    if getattr(resp, "length", None):
+                        raise ConnectionError(f"the download broke off after {len(data)} of "
+                                              f"{len(data) + resp.length} bytes")
+            except http.client.HTTPException as exc:
+                # A chunked download that broke off (IncompleteRead), or
+                # another protocol error: tried again, as a dropped
+                # connection is.
+                raise ConnectionError(f"the download broke off ({exc!r})") from None
+            return bytes(data)
+        try:
+            # Each try asks for the redirect again: its address expires.
+            data = ds._retrying(f"GitHub API {path}", attempt)
+        except urllib.error.HTTPError as exc:
+            raise ds.SwapError(f"GitHub API {path}: HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            raise ds.SwapError(f"GitHub API {path}: {exc}") from None
+        return data.decode("utf-8-sig", errors="replace")
 
 
 @dataclass
@@ -201,18 +294,20 @@ def merge_of(run: dict, repo: str, number: int) -> Optional[str]:
 
 def run_problems(run: dict, repo: str, pull: Pull) -> list[str]:
     """Why a run cannot be the anchor, from its API record alone (its age
-    aside), each said of the run ("is ...", "has ...")."""
+    and whether it completed aside: find_anchor asks those), each said of
+    the run ("is ...", "has ...")."""
     head = run.get("head_sha")
     if not (isinstance(head, str) and ds.SHA1.match(head)):
         return ["names no head commit"]
     if run.get("event") != "pull_request":
         return [f"is a {run.get('event')} run"]
-    # devkit_swap's check of a swap's run: this repository's Build and Test,
-    # on a branch of it, completed, on the head branch, of this pull request
-    # when it lists one.
+    # devkit_swap's check of a swap's run, but whether it completed: this
+    # repository's Build and Test, on a branch of it, on the head branch, of
+    # this pull request when it lists one.
     prefix = f"run {run.get('id')} "
-    why = [w[len(prefix):].removesuffix(": wait for it") if w.startswith(prefix) else w
-           for w in ds.check_run(run, repo, head, ds.Pr(pull.number, pull.head_ref, pull.head, pull.head_repo))]
+    why = [w[len(prefix):] if w.startswith(prefix) else w
+           for w in ds.check_run(dict(run, status="completed"), repo, head,
+                                 ds.Pr(pull.number, pull.head_ref, pull.head, pull.head_repo))]
     if not why and merge_of(run, repo, pull.number) is None:
         why.append(f"did not load its workflows from refs/pull/{pull.number}/merge (another pull request's run)")
     return why
@@ -239,11 +334,55 @@ def cancelled_untested(run: dict, jobs: list) -> bool:
     """Whether a run whose summary job failed was cancelled before any of
     its other jobs failed: GitHub concludes the run cancelled, and summary,
     which runs whatever happens, fails on the jobs the cancel stopped. A
-    failed bench job does not count (summary only warns about it)."""
+    failed bench job does not count (summary only warns about it), nor does
+    the carry-verdict job (CARRY_VERDICT_JOB): it continues on error and
+    fails no run, but can still fail outside its steps (Set up job, a lost
+    runner), and devkit_swap.check_jobs passes over it too."""
     return run.get("conclusion") == "cancelled" and not any(
-        isinstance(j, dict) and j.get("name") != ds.SUMMARY_JOB
+        isinstance(j, dict) and j.get("name") not in (ds.SUMMARY_JOB, ds.CARRY_VERDICT_JOB)
         and not str(j.get("name")).startswith(ds.BENCH_JOB_PREFIX) and j.get("conclusion") in FAILED
         for j in jobs)
+
+
+def stopped_tests(jobs: list) -> list:
+    """The NPU test jobs (NPU_TEST_JOB) the cancel of a run stopped once a
+    runner had taken them. One it stopped before that lists no runner and no
+    step: it ran nothing, and has no log."""
+    return [j for j in jobs if isinstance(j, dict) and NPU_TEST_JOB.match(str(j.get("name")))
+            and j.get("conclusion") == "cancelled" and (j.get("runner_name") or j.get("steps"))]
+
+
+def first_failure(log: str) -> str:
+    """The first case a job's log says the npu_test harness failed
+    (FAIL_LINE), as "FAIL <suite>/<case> [<model>]"; "" when it failed
+    none."""
+    for line in log.splitlines():
+        m = FAIL_LINE.match(LOG_TIMESTAMP.sub("", line))
+        if m:
+            return m.group(1)
+    return ""
+
+
+def failed_before_cancel(api, stopped: list) -> str:
+    """Why a run cancelled before any job failed (cancelled_untested) failed
+    all the same, read from the logs of its NPU test jobs the cancel stopped
+    (stopped_tests): one had failed a case, which its job concludes
+    cancelled, as the npu_test harness fails its job only once every suite
+    has run; or a log cannot be read, so one may have. "" when neither. A
+    case the harness had not printed yet is not seen (the api suite prints
+    one when the next one's result comes: see the docstring)."""
+    for job in stopped:
+        name = f"{job.get('name')} (job {job.get('id')})"
+        try:
+            if not isinstance(job.get("id"), int):
+                raise ds.SwapError("the jobs list gives no id")
+            first = first_failure(api.job_log(job["id"]))
+        except ds.SwapError as exc:
+            return (f"was cancelled, and the log of its {name}, which the cancel stopped, cannot be read to tell "
+                    f"whether a case had failed ({exc})")
+        if first:
+            return f"was cancelled after its {name} had failed a case ({first})"
+    return ""
 
 
 def job_problems(jobs: list) -> list[str]:
@@ -263,13 +402,15 @@ def job_problems(jobs: list) -> list[str]:
 def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
                 now: datetime) -> tuple[Optional[Anchor], list[str], str]:
     """(the anchor or None, why each newer run is not, where the search
-    stopped short of the oldest run listed, if it did: at a run that
-    failed, at one too old, or once MAX_CANDIDATES runs' jobs were read):
-    see the docstring."""
+    stopped short of the oldest run listed, if it did). It stops at a run
+    that has not completed, that failed (a job, or a case before its
+    cancel) or one of whose stopped test jobs' logs cannot be read, at one
+    too old, and before reading the jobs of more than MAX_CANDIDATES runs
+    or more than MAX_LOGS job logs. See the docstring."""
     runs = api.pr_runs(pull.head_ref, now - MAX_AGE - timedelta(days=1))
     earlier = sorted((r for r in runs if isinstance(r, dict) and isinstance(r.get("id"), int) and r["id"] < run_id),
                      key=lambda r: r["id"], reverse=True)
-    rejected, read = [], 0
+    rejected, read, logs = [], 0, 0
     for run in earlier:
         name = f"run {run['id']} (head {str(run.get('head_sha') or '')[:10]})"
         created = parse_time(run.get("created_at"))
@@ -278,6 +419,13 @@ def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
         why = run_problems(run, repo, pull)
         if not why and not git.is_ancestor(run["head_sha"], pull.head):
             why = ["has a head that is no commit of the pull request (force-pushed since)"]
+        if not why and run.get("status") != "completed":
+            # A newer run of the pull request cancels it (Build and Test's
+            # concurrency group), and it completes once its jobs have
+            # stopped and its summary job ran, which may be after this
+            # judge reads it.
+            return None, rejected, (f"{name} has not completed ({run.get('status')}; a newer run is cancelling it), "
+                                    "so whether it failed is not known yet: no older run's verdict is carried past it")
         if not why:
             if read == MAX_CANDIDATES:
                 return None, rejected, f"{name} and older: no more than {MAX_CANDIDATES} runs' jobs are read"
@@ -287,8 +435,19 @@ def find_anchor(api, git: ds.Git, repo: str, pull: Pull, run_id: int,
             if how and not cancelled_untested(run, jobs):
                 return None, rejected, (f"{name} failed its summary job ({how}): no older run's verdict is carried "
                                         "past it")
-            why = ([f"was cancelled before any job failed (its summary job: {how})"] if how
-                   else job_problems(jobs))
+            if how:
+                stopped = stopped_tests(jobs)
+                if logs + len(stopped) > MAX_LOGS:
+                    return None, rejected, (f"{name} and older: no more than {MAX_LOGS} job logs are read (the "
+                                            f"run's cancel stopped {len(stopped)} NPU test job(s))")
+                logs += len(stopped)
+                failed = failed_before_cancel(api, stopped)
+                if failed:
+                    return None, rejected, f"{name} {failed}: no older run's verdict is carried past it"
+                note = f"; no FAIL in the logs of the {len(stopped)} NPU test job(s) it stopped" if stopped else ""
+                why = [f"was cancelled before any job failed (its summary job: {how}{note})"]
+            else:
+                why = job_problems(jobs)
         if not why:
             return Anchor(run, run["head_sha"], merge_of(run, repo, pull.number), created), rejected, ""
         rejected.append(f"{name} {'; '.join(why)}")

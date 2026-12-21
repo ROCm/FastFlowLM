@@ -1,0 +1,12 @@
+{
+    "q4nx_config": {
+        "row_block_size": 32,
+        "col_block_size": 256,
+        "parallel_size": 32,
+        "keep_block_in_2D": true
+    },
+    "default_tensor_type": "Q4_K",
+    "dflash2_config": {
+        "note": "Muse-Glimmer-1.5-30B DFlash-2 draft (muse-glimmer1.5-dflash2:30b). Q4_K (the FLM q4_k block of the base model) for the fc / q,k,v,o / gate,up,down matrices, repacked from the upstream QAT INT4 GGUF; BF16 for norms, the dynamic-conv tensors, the selector projection and the two selector codebooks (rows are gathered, never streamed)."
+    }
+}

@@ -17,7 +17,7 @@ has_children: true
 
 - [LLaMA](llama/)
 - [DeepSeek](deepseek/)
-- [Qwen](qwen/) (`qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` FLM v1.0.16 or later)
+- [Qwen](qwen/) (`qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` FLM v1.0.16 or later; `qwen3.5-dflash2:9b` v1.0.17 or later)
 - [Gemma](gemma/)
 - [Gemma 4 MTP](gemma4-mtp/) (FLM v1.0.16 or later)
 - [MedGemma](medgemma/)
@@ -49,3 +49,5 @@ has_children: true
 - [Inkling](inkling/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 - [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later)
 - [Flint](flint/) (FLM v1.0.17 or later)
+- [Muse Glimmer](muse-glimmer/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` with DFlash 2 speculative decoding)
+- [Ornith](ornith1.5/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)

@@ -102,17 +102,17 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "or a draft family (plan.py API_EVERY_TOUCHED_MODEL), is tested in "
                              "full, and one a --kernel-models pick stands for through that pick.")
     parser.add_argument("--kernel-models", default="",
-                        help="Comma-separated models the change reaches through their kernels "
-                             "(changes.py kernel_models, devkit_stage.py kernel-models): the pr tier "
-                             "requires one of each family, as --required-models (PR_CHAT's pick when "
-                             "it is one of them, else the smallest), in place of the family's "
-                             "--one-model-families model; a family in --families, or a draft "
-                             "family, is tested in full instead. Another tier, --models or "
+                        help="Comma-separated models the change's kernels run on (changes.py "
+                             "kernel_models, devkit_stage.py kernel-models: for each changed kernel "
+                             "output, the smallest model that loads it): the pr tier requires each as "
+                             "it is, as --required-models, in place of its family's "
+                             "--one-model-families model; one of a family in --families, or of a "
+                             "draft family, is tested in full instead. Another tier, --models or "
                              "--backend requires every one.")
     parser.add_argument("--families-only", action="store_true",
                         help="On the pr tier, test the touched families (--families, "
-                             "--one-model-families) and the required models (--kernel-models' "
-                             "picks among them) alone: not one model of every family, nor the api "
+                             "--one-model-families) and the required models (the --kernel-models "
+                             "among them) alone: not one model of every family, nor the api "
                              "suite's fixed models (changes.py families_only).")
     parser.add_argument("--panel", choices=("", *PANELS), default="",
                         help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "
@@ -226,6 +226,17 @@ def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     return list(names)
 
 
+def with_pressure(names: list[str], part: str) -> list[str]:
+    """The suites a job runs, with pressure after the others in the chat part
+    of a portable test job (the jobs that pass --part): it hammers the models
+    a change requires (suites/pressure.py), wherever chat runs, on Linux and
+    Windows, XRT and HRX. Not in ORDER: no other job runs it, nor does
+    changes.py select it (a hand run names it: --suites pressure)."""
+    if part == "chat" and "chat" in names and "pressure" not in names:
+        return [*names, "pressure"]
+    return names
+
+
 def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
                    selected: list[str] | None = None) -> None:
     """Records why a model the change adds would go untested in this run.
@@ -238,7 +249,17 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
     With --part, names are this part's suites and selected every part's: a
     model only the other part's suites test is that job's; one none of them
     tests warns, in each part.
+
+    A --kernel-models model the package does not list warns: the changed
+    kernels chosen to run on it (no other model was chosen for them) are
+    not tested on it here, but a package can leave a model out for good
+    reason (one built without its backend or audio).
     """
+    for model in plan.unlisted_kernel_models:
+        ctx.record(Result("setup", "kernel model", WARN, model,
+                          "the change's kernels were chosen to run on this model (--kernel-models), but "
+                          "`flm list --json --filter all` does not list it on this machine, so this job "
+                          "does not test them on it"))
     planned = set(plan.planned(names))
     everywhere = set(plan.planned(selected)) if part and selected is not None else planned
     for model in plan.required:
@@ -278,9 +299,9 @@ def main(argv=None) -> int:
     names = ORDER if args.suites == "all" else [s.strip() for s in args.suites.split(",") if s.strip()]
     unknown = [n for n in names if n not in SUITES]
     if unknown:
-        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
+        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(SUITES)}")
         return 2
-    selected, names = names, part_suites(names, args.part, parts_panel(args))
+    selected, names = names, with_pressure(part_suites(names, args.part, parts_panel(args)), args.part)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())

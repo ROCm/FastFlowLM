@@ -5,8 +5,8 @@ Tiers:
   pr       one model per engine family, plus every model of a family the
            change touches in full (--families), one model of a family it
            reaches only through code every model of it runs, its frontend or
-           engine (--one-model-families), and per family one of the models
-           whose kernels it changes (--kernel-models)
+           engine (--one-model-families), and the models its changed kernels
+           run on (--kernel-models)
   full     every model in the catalog (nightly)
 
 The chat suite covers language models family by family, so there is no
@@ -17,16 +17,17 @@ change that reaches a family only through code every model of it runs, its
 frontend or its engine (changes.py one_model_families), runs one model of
 it, PR_CHAT's pick, else its smallest: every model runs that code, and what
 only another model would show (its weights, its shapes, its kernels) is the
-nightly's, which tests every model. A change to kernels (--kernel-models:
-changes.py kernel_models, the models that load a changed
-src/xclbins/<folder>/; on a pull request that stages the dev kit,
-devkit_stage.py's, those and the models it rebuilt kernels for) runs one of
-those models per family, PR_CHAT's pick when it is one of them, else the
-smallest, as a model the change requires (below) and in place of the
-family's one model (--one-model-families), so the model tested always loads
-changed kernels. The draft families (API_EVERY_TOUCHED_MODEL) still run in
-full, whichever way the change reaches them: their frontend serves two kinds
-of drafter, and one model would test one kind.
+nightly's, which tests every model. A change to kernels runs the models
+--kernel-models names as they are (changes.py kernel_models for a changed
+src/xclbins/ file; on a pull request that stages the dev kit,
+devkit_stage.py's, those and the ones for the kernels it stages): for each
+changed kernel output (a dev-kit build output, which several models' folders
+can ship), the smallest model that loads it, unless a model the run tests
+anyway does. Each is a model the change requires (below) and stands for its
+family's one model (--one-model-families), so each changed kernel runs on a
+model that loads it. The draft families (API_EVERY_TOUCHED_MODEL) still run
+in full, whichever way the change reaches them: their frontend serves two
+kinds of drafter, and one model would test one kind.
 
 A pull request and its merge queue entry, which selects as the pull request
 does, narrow the NPU pr tier further (changes.py families_only and panel).
@@ -60,9 +61,9 @@ the install tier, which runs no api or prefix_cache, leaves those out):
 for the NPU, the entries it adds or whose weights it republishes; for a GPU
 backend, the entries it adds, republishes or moves onto it; an entry it
 only edits counts its family as touched (--families) instead. The kernel
-picks join them: on the NPU pr tier one model per family (above); on
-another tier, or with --models or --backend, every --kernel-models model
-the catalog lists.
+picks join them: on the NPU pr tier the --kernel-models models (above) bar
+one of a family in --families, which runs in full; on another tier, or with
+--models or --backend, every --kernel-models model the catalog lists.
 """
 
 from __future__ import annotations
@@ -115,6 +116,10 @@ PR_CHAT = {
     # runs when the change touches it, as the qwen3.5/qwen3.8 dflash2 ones do.
     "qwen4-dflash2": None,
     "flint1.1": None,         # 24 GB, the only model of its engine; runs when the change touches it
+    "muse-glimmer1.5": None,  # 21 GB dense 30B, the only model of its engine; runs when the change touches it
+    # The muse-glimmer1.5 engine with a 1.9 GB draft that needs the same 21 GB
+    # package; runs when the change touches it, as the other dflash2 ones do.
+    "muse-glimmer1.5-dflash2": None,
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -215,12 +220,14 @@ BACKEND_SUITES = {"api", "shutdown"}
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
                           "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
-                          "step3.5", "flint1.1"}
+                          "step3.5", "flint1.1", "muse-glimmer1.5", "muse-glimmer1.5-dflash2"}
 
 # Of those, the ones whose reasoning outgrows the API tests' default budget
 # (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for
-# about 2,900 tokens before a JSON schema answer.
-REASONING_BUDGETS = {"step3.5": 4096}
+# about 2,900 tokens before a JSON schema answer; Muse Glimmer 1.5, which
+# reasons at effort xhigh unless asked otherwise, for 400 to 800 on an image,
+# about 1,100 on a video, and now and then past 1,024 on an image follow-up.
+REASONING_BUDGETS = {"step3.5": 4096, "muse-glimmer1.5": 2048, "muse-glimmer1.5-dflash2": 2048}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -287,7 +294,20 @@ SUITE_MODELS = {
         "pr": ["whisper-v3:turbo"],
         "full": None,  # every model of TRANSCRIBE_FAMILIES
     },
+    # suites/pressure.py, 5 to 10 minutes a model (Plan.pressure): on a pull
+    # request only the chat models the change requires; nightly these too.
+    "pressure": {
+        "install": [],
+        "pr": [],
+        "full": ["gemma4-it:e4b", "qwen3.5:4b"],
+    },
 }
+
+# The pressure suite hammers at most this many models a job (the Test models
+# line's first), and switches each to the first of PRESSURE_PARTNERS that is
+# not the model itself: small models every runner keeps.
+PRESSURE_MAX_MODELS = 2
+PRESSURE_PARTNERS = ("qwen3:0.6b", "llama3.2:1b")
 
 # The api suite on the pr tier: one of its two models per OS, instead of both
 # OSes repeating both (about 6 minutes per XRT job). Most api tests run with
@@ -523,11 +543,17 @@ class Plan:
         one_model = set(one_model_families or ())
         # --kernel-models (changes.py kernel_models, on a pull request and in
         # the merge queue; devkit_stage.py's when it stages the dev kit): the
-        # models the change reaches through their kernels, those that load a
-        # changed src/xclbins/<folder>/ or that the dev kit rebuilt kernels
-        # for. Those the catalog lists count; a draft family of theirs joins
-        # --families, as with --one-model-families.
+        # models the change's kernels run on, chosen output by output by
+        # those two (for each changed kernel output, a changed
+        # src/xclbins/<folder>/<slot> or a staged dev-kit build, the smallest
+        # model that loads it, unless a model the run tests anyway does;
+        # changes.py kernel_selection). Those the catalog lists count; a
+        # draft family of theirs joins --families, as with
+        # --one-model-families. One it does not list (a package built
+        # without its backend, say) has no stand-in, as no other model was
+        # chosen for its kernels: run.py check_required warns of it.
         kernel = [m for m in dict.fromkeys(kernel_models or ()) if m in catalog]
+        self.unlisted_kernel_models = [m for m in dict.fromkeys(kernel_models or ()) if m not in catalog]
         drafts = (one_model | {catalog[m].family for m in kernel}) & API_EVERY_TOUCHED_MODEL
         self.families = set(families) | drafts
         self.one_model_families = one_model - self.families
@@ -538,21 +564,18 @@ class Plan:
         # tier, even past --models, and downloaded whatever their size. The
         # kernel picks join them.
         self.required = list(required or [])
-        # The kernel picks: on the NPU pr tier one kernel model per family not
-        # in --families (_pick among those this backend runs: PR_CHAT's pick
-        # when it is one of them, else the smallest), so the model tested
-        # always loads changed kernels. Each stands for its family, which
-        # leaves one_model_families; the family's other models are the
-        # nightly's. On another tier, or with --models or --backend, every
-        # kernel model.
+        # Those given (--required-models), without the kernel picks below.
+        self.given = list(self.required)
+        # The kernel picks: on the NPU pr tier the kernel models as they are,
+        # bar one of a family in --families (every model of it runs) and one
+        # this backend does not run; no other model of their families
+        # replaces them, so each changed kernel runs on the model chosen for
+        # it. Each stands for its family, which leaves one_model_families;
+        # the family's other models are the nightly's. On another tier, or
+        # with --models or --backend, every kernel model.
         if tier == "pr" and not backend and not only_models:
-            reached: dict[str, list[Model]] = {}
-            for model_id in kernel:
-                model = catalog[model_id]
-                if model.family not in self.families and self.backend_serves(model_id):
-                    reached.setdefault(model.family, []).append(model)
-            self.one_model_families -= set(reached)
-            kernel = [self._pick(family, reached[family]) for family in sorted(reached)]
+            kernel = [m for m in kernel if catalog[m].family not in self.families and self.backend_serves(m)]
+            self.one_model_families -= {catalog[m].family for m in kernel}
         self.kernel_picks = kernel
         self.required += [m for m in kernel if m not in self.required]
         # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
@@ -730,8 +753,32 @@ class Plan:
         picked += self._touched(is_chat)
         return self._known(picked)
 
+    def _pressure_all(self) -> list[str]:
+        if self.backend or self.tier == "install":
+            return []
+        # The models the change adds or its Test models line names, not the
+        # kernel picks (each kernel's smallest model, a pressure run of which
+        # says little), then the tier's own.
+        listed = [] if self.families_only or self.panel == "model" else SUITE_MODELS["pressure"][self.tier]
+        return self._known([m for m in self.given if m in self.catalog and is_chat(self.catalog[m])] + listed)
+
+    def pressure(self) -> list[str]:
+        """The models the pressure suite hammers (SUITE_MODELS, PRESSURE_MAX_MODELS)."""
+        return self._pressure_all()[:PRESSURE_MAX_MODELS]
+
+    def pressure_left_out(self) -> list[str]:
+        """The models pressure() leaves out for its cap."""
+        return self._pressure_all()[PRESSURE_MAX_MODELS:]
+
+    def pressure_partner(self, model_id: str) -> str:
+        """The model the pressure suite switches model_id to and back, "" for none."""
+        return next((m for m in PRESSURE_PARTNERS
+                     if m != model_id and m in self.catalog and self._serves(m)), "")
+
     def suite(self, name: str) -> list[str]:
         """Models for a suite with a fixed list in SUITE_MODELS."""
+        if name == "pressure":
+            return self.pressure()
         if self.backend and name in BACKEND_SUITES:
             return self.chat()
         table = SUITE_MODELS[name]
@@ -806,6 +853,9 @@ class Plan:
                 ids += self.chat()
             elif name == "asr":
                 ids += self.suite("whisper") + self.suite("asr_chat")
+            elif name == "pressure":
+                models = self.pressure()
+                ids += models + [p for p in map(self.pressure_partner, models) if p]
             elif name in SUITE_MODELS:
                 ids += self.suite(name)
         return list(dict.fromkeys(ids))

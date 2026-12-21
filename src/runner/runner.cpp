@@ -10,6 +10,7 @@
 #include "model_loader.hpp"
 #include "harmony_filter.hpp"
 #include "inkling_filter.hpp"
+#include "muse_filter.hpp"
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "build_features.hpp"
 #ifndef FLM_NO_AUDIO
@@ -415,6 +416,16 @@ void Runner::run() {
                 cli_inkling_filter inkling_filter_ostream(base_ostream);
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, inkling_filter_ostream);
+                }
+                catch (const std::exception& e) {
+                    header_print("ERROR", "Generation error: " + std::string(e.what()));
+                    this->auto_chat_engine->clear_context();
+                    continue;
+                }
+            } else if (this->auto_chat_engine->get_current_model() == "MuseGlimmer") {
+                cli_muse_filter muse_filter_ostream(base_ostream);
+                try {
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, muse_filter_ostream);
                 }
                 catch (const std::exception& e) {
                     header_print("ERROR", "Generation error: " + std::string(e.what()));

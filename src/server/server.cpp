@@ -141,6 +141,17 @@ void brief_print_message_request(nlohmann::json request) {
                             contentItem["input_audio"]["data"] = utf8_truncate_middle(audio_base64, 10, 10);
                         }
                     }
+                    else if (contentItem.contains("type") && contentItem["type"] == "video_url" &&
+                             contentItem["video_url"].is_object()) {
+                        auto& video = contentItem["video_url"];
+                        if (video.contains("url") && video["url"].is_string()) {
+                            std::string video_url = video["url"].get<std::string>();
+                            if (video_url.size() > 20) video["url"] = utf8_truncate_middle(video_url, 10, 10);
+                        }
+                        if (video.contains("frames") && video["frames"].is_array()) {
+                            video["frames"] = std::to_string(video["frames"].size()) + " frame(s)";
+                        }
+                    }
                 }
             }
             // Handle legacy "images" array

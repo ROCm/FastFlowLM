@@ -4,12 +4,15 @@
 #
 # Usage:
 #   make        - Build the test
-#   make test   - Build and run the model card example on sweep-next-edit:1.5b
-#                 (raw prompt, the same text as a message with the prompt cache, fresh context)
+#   make test   - Build and run the model card example on $(MODEL), default sweep-next-edit:1.5b
+#                 (raw prompt, the same text as a message with the prompt cache, fresh context);
+#                 make test MODEL=sweep-next-edit:0.5b for the 0.5B
 #   make clean  - Remove all built files
 #
 # =============================================================================
 -include ../common.mk
+
+MODEL ?= sweep-next-edit:1.5b
 
 SOURCES += test.cpp
 SOURCES += ../../common/AutoModel/automodel.cpp
@@ -50,7 +53,7 @@ clean:
 
 test: $(BUILD_DIR)/test_sweep_next_edit
 	cp ../../model_list.json $(BUILD_DIR)/model_list.json
-	cd $(BUILD_DIR) && ./test_sweep_next_edit --model sweep-next-edit:1.5b
+	cd $(BUILD_DIR) && ./test_sweep_next_edit --model $(MODEL)
 
 -include $(DEPS)
 .PHONY: all clean test
@@ -76,7 +79,7 @@ clean:
 
 test: directories $(BUILD_DIR)/test_sweep_next_edit.exe
 	cp ../../model_list.json $(BUILD_DIR)/model_list.json
-	cd $(BUILD_DIR) && ${PWSH} -Command "\$$env:PATH = '..\..\..\lib;' + \$$env:PATH; .\test_sweep_next_edit.exe -m sweep-next-edit:1.5b"
+	cd $(BUILD_DIR) && ${PWSH} -Command "\$$env:PATH = '..\..\..\lib;' + \$$env:PATH; .\test_sweep_next_edit.exe -m $(MODEL)"
 
 .PHONY: all clean test directories
 

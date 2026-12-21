@@ -2802,6 +2802,32 @@ void TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum() {
     TEST_REQUIRE(fixture.downloads == 3);
 }
 
+void TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt() {
+    RuntimeInstallFixture fixture;
+    const auto skipped = fixture.local.path / "hip-ep" / "2.0";
+    const auto older = fixture.local.path / "hip-ep" / "1.0";
+    MakePackage(skipped);
+    MakePackage(older);
+    std::filesystem::copy_file("C:\\Windows\\System32\\version.dll", skipped / "bin" / "hipgpu.dll",
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto version = flm::oga::ReadFileVersion(skipped / "bin" / "hipgpu.dll");
+    TEST_REQUIRE(version.has_value());
+    fixture.release.skipped_ep_versions = {*version};
+
+    // 2.0 is tried first, as the newer folder, but its hip-ep is skipped.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks()).bin == older / "bin");
+    // A model whose minimum is that very version still gets it.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks(), *version).bin ==
+                 skipped / "bin");
+    TEST_REQUIRE(fixture.downloads == 0);
+
+    // With nothing else installed, the release is installed next to it rather than the skipped one used.
+    std::filesystem::remove_all(older);
+    const auto installed = flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks());
+    TEST_REQUIRE(installed.bin == fixture.final_dir());
+    TEST_REQUIRE(fixture.downloads == 1);
+}
+
 void TestAutoInstallRejectsAnArchiveWithTheWrongHash() {
     RuntimeInstallFixture fixture;
     auto hooks = fixture.Hooks();
@@ -3909,6 +3935,7 @@ int main(int argc, char** argv) {
     RUN(TestAutoInstallFailsWhenTheDownloaderNeedsAnAliasThatDoesNotExist);
     RUN(TestAutoInstallStopsWhenDownloadReturnsFalse);
     RUN(TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum);
+    RUN(TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt);
     RUN(TestAutoInstallRejectsAnArchiveWithTheWrongHash);
     RUN(TestAutoInstallCleansFailedExtractionAndCanRetry);
     RUN(TestAutoInstallRejectsAnInvalidExtractedLayoutWithoutPromotingIt);

@@ -47,9 +47,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # catalog entries (a new model's among them), a changed test's suite or, for
 # a draft family of two kinds of drafter, any of its code or kernels: a
 # family it reaches only through code every model of it runs (its frontend,
-# its engine; changes.py one_model_families) gets one model, and the models
-# whose kernels it changes (changes.py kernel_models) one of them per
-# family, required as a new model is. A model the change adds to
+# its engine; changes.py one_model_families) gets one model, and each kernel
+# output it changes runs on the smallest model that loads it, unless a model
+# the run tests anyway does (changes.py kernel_models), required as a new
+# model is. A model the change adds to
 # src/model_list.json, or whose weights it republishes (new files, hashes in
 # src/model_info.json, or a raised flm_min_version), is tested whatever its
 # size: the test jobs get 600 minutes, of which the new models' downloads get
@@ -78,10 +79,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # committed. The packages are then what main would ship after the swap
 # (below), and one NPU test pass tests them: the four portable test jobs
 # run the union of the product's selection and the staged files' (one model
-# of each family of the staged engines; one per family of the staged
-# kernels' models and the new models, required), even when only the dev
-# kit changed. The Linux and Windows, XRT and HRX portable packages build
-# for that even then. The
+# of each family of the staged engines; the smallest model that loads each
+# staged kernel output, unless a model the run tests anyway does, and the
+# new models, required), even when only the dev kit changed. The Linux and
+# Windows, XRT and HRX portable packages build for that even then. The
 # product builds wait for the dev-kit builds that stage on such a pull
 # request (devkit-engines when it stages engines, devkit-xclbins whenever
 # anything is staged); a pull request whose dev-kit builds stage nothing
@@ -113,6 +114,28 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # every test job then runs only those, so a package without them runs
 # nothing. fresh-hip-ep has Test Windows HIPEP install hip-ep from scratch,
 # instead of reusing the runner's copy.
+#
+# A pull request can name the models to test with a line in its
+# description, "Test models: qwen3.5-dflash2:9b, qwen3.5:2b" (changes.py
+# "The Test models line"): its run and its merge queue entry's then test
+# exactly those catalog models and the ones the change adds or gives new
+# weights, in the suites the change reaches, as each test job's models and
+# required models (changes test-models, test-models-hipep,
+# test-models-source, test-models-bench), and none of the selection
+# outputs (families, one-model-families, kernel-models, families-only,
+# panel, the HIPEP smoke test, devkit-stage's selection, the jobs' own
+# models): a test job none of whose models the list names tests nothing and
+# passes, and the model-extension jobs, whose model is in no catalog, test
+# nothing. The builds, the dev-kit builds, the staging and the swap are as
+# without it. The changes job reads the description through the API when
+# the run starts ("Read the pull request's description"), reports in its
+# summary what of the usual selection no listed model covers, and so does
+# devkit-stage for what it stages and the suites and engines that adds;
+# test-models-comment.yml posts both as one comment on the pull request,
+# which records the list the run tested. A merge queue entry with a line
+# fails unless its pull request's last run on its head tested the same list
+# ("Check the Test models line against the pull request's run"): an edit of
+# the description starts no run. Without a line, nothing here changes.
 #
 # Prebuilt binaries (flm-dev-kit/AGENTS.md, "Prebuilt binaries"): the engine
 # libraries in src/lib/{xrt,hrx}/ and the kernels in src/xclbins/ are never
@@ -186,14 +209,18 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # 14 days for that.
 #
 # CI only: a pull request whose change can alter neither the packages the
-# NPU test jobs test nor how they test them (changes.py npu: the CI that
-# decides and reports, such as changes.py, detect-changes and the changes,
-# summary and ci-checks jobs and the scripts only they run, and the dev-kit
-# CI, which stages nothing without dev-kit source) builds no package and
-# runs no NPU test job, as for documentation; its merge queue entry runs
-# them before it merges. Main's copy judges that too (changes' "Judge the
-# NPU tests from main's copy", which documents the rule and its switch,
-# CI_ONLY_NPU), never the pull request's own.
+# NPU test jobs test nor the code that runs in them (changes.py npu: the CI
+# that decides and reports, such as changes.py, detect-changes and the
+# changes, summary and ci-checks jobs and the scripts only they run, and the
+# dev-kit CI, which stages nothing without dev-kit source) builds no package
+# and runs no NPU test job, as for documentation, and nor does its merge
+# queue entry (see "Merge queue" below); the nightly runs them on main. So,
+# while CI_MQ_JUDGE is on, no NPU job runs with a change to the CI that
+# steers them (the values of changes' outputs, the HIPEP matrix, the package
+# set) before it merges: a break there first fails the next pull request or
+# entry that runs NPU tests. Main's copy judges that too (changes' "Judge
+# the NPU tests from main's copy", which documents the rules and their
+# switches, CI_ONLY_NPU and CI_MQ_JUDGE), never the pull request's own.
 #
 # Carried verdict, in shadow: the carry-verdict job says whether a pull
 # request's run could carry the verdict of an earlier run of it that tested
@@ -215,26 +242,47 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # variant's jobs only once CI_MQ_LIVE is true (the workflow env below), the
 # MSI smoke test only when an MSI input changed, Test Windows HIPEP when
 # changes.py's hipep says so. The nightly's full tier is then the only run
-# that tests every family whatever changed. It builds its own packages
-# (never main's), no dev-kit engine or kernel (the swap commit's binaries
-# are in the tree and its tests test them) and runs no bench. npu-gate
-# trusts an entry whose pull request is from a branch of this repository
-# and fails a fork's (see npu-gate). That trust ignores CI_TRUST_MODE=list
-# on purpose: an entry has passed the ruleset's review and someone with
-# write access enqueued it, which is what the list's author and triggerer
-# checks stand for on a pull request. summary, the required check, judges
-# it as a pull request's run. Each entry's run has a group of its own and
-# is never cancelled by another entry's.
+# that tests every family whatever changed. An entry that needs no NPU test
+# there builds no package and runs no NPU test job, as for documentation:
+# one whose every changed file that counts is CI no package build or NPU
+# test job runs (as for a CI-only pull request, above) or NPU test code no
+# package is built from (the npu_test harness and suites, the test assets,
+# the API test scripts) that its pull request's own run tested on the NPU,
+# as the GitHub API shows: a passing summary on its head does not, since a
+# draft's run passes with no NPU job. Main's copy judges that on the
+# entry's own change, never the entry's copy (changes' "Judge the NPU
+# tests from main's copy", --queue-judge; CI_MQ_JUDGE "off" runs them in
+# the queue again). Anything else (src/, the dev kit, a catalog record a
+# download reads, the package builds, the NPU job wiring, the npu-test and
+# install-package actions, NPU test code no run of its pull request is
+# known to have tested, whatever the judge cannot read) runs the pull
+# request's selection as above. What the queue then leaves untested: that
+# test code against main's newest product code, which the nightly tests,
+# and the CI that steers the NPU jobs, whose new values first reach an NPU
+# job on the next pull request or entry that runs NPU tests (the nightly
+# sets its own: every suite, no panel). When it builds, it builds its own
+# packages (never main's), no dev-kit engine or kernel (the swap commit's
+# binaries are in the tree and its tests test them) and runs no bench.
+# npu-gate trusts an entry whose pull request is from a branch of this
+# repository and fails a fork's (see npu-gate). That trust ignores
+# CI_TRUST_MODE=list on purpose: an entry has passed the ruleset's review
+# and someone with write access enqueued it, which is what the list's
+# author and triggerer checks stand for on a pull request. summary, the
+# required check, judges it as a pull request's run (one that built and
+# tested nothing passes, as for documentation). Each entry's run has a
+# group of its own and is never cancelled by another entry's.
 #
 # A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
 # says: a merge_group run of this workflow has exactly the pushed commit as
 # its head and its summary job concluded success (changes' "Merge queue
-# provenance", mq-tested), so that run tested this exact tree. The one
+# provenance", mq-tested), so that run tested this exact tree, or main's
+# copy judged there that its change needs no NPU test (above). The one
 # exception is Test Windows HIPEP on a kind of machine the queue leaves out
 # for size (the standby STX Halo, for a gpt-oss or step3.5 model larger
 # than the shared runners hold), which the push still runs ("Pick HIPEP
-# machines", --queue-tested). The builds still run and keep their packages
-# for reuse, and summary names that merge_group run ("Queue-tested push").
+# machines", --queue-tested), whether that run ran the other kinds or,
+# judged, none. The builds still run and keep their packages for reuse,
+# and summary names that merge_group run ("Queue-tested push").
 # A push that did not come through the queue (a bypass) runs them all as
 # before and says so in a warning ci_alert.py can read.
 # CI_PUSH_RETEST (repository variable; unset is false) set to "true"
@@ -258,7 +306,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
 #                 cases; the nightly runs their variant cases.
 #   merge_group   as a pull request: the same cases on the same jobs (the
-#                 queue tests what the pull request tested, above).
+#                 queue tests what the pull request tested, above), when
+#                 main's copy does not judge that it needs none.
 #   push to main  unchanged: a bypass push runs the variant cases on every
 #                 variant (the env below is true on a pull request and a
 #                 merge queue entry only); a queue-tested push runs no NPU
@@ -396,15 +445,21 @@ jobs:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
     # the Build and Test run a swap commit names (release.yml grants it).
+    # pull-requests: read: the NPU judge of a merge queue entry reads its
+    # pull request's head, to find that pull request's own runs (release.yml
+    # grants it too).
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       # changes.py run_tests: "false" builds no package and runs no NPU test
-      # job; so does a pull request main's copy judges CI only (ci-only).
+      # job; so does a pull request main's copy judges CI only, and a merge
+      # queue entry it judges CI or NPU test code only (ci-only).
       run: ${{ steps.npu-judge.outputs.npu == 'false' && 'false' || steps.detect.outputs.run }}
-      # "true" on a pull request main's copy judges CI only ("Judge the NPU
-      # tests from main's copy"): run is "false" for it, and summary says so.
+      # "true" on a pull request or a merge queue entry main's copy judges so
+      # ("Judge the NPU tests from main's copy"): run is "false" for it, and
+      # summary says so.
       ci-only: ${{ steps.npu-judge.outputs.npu == 'false' }}
       families: ${{ steps.detect.outputs.families }}
       # changes.py one_model_families: the families a pull request or its merge
@@ -412,10 +467,12 @@ jobs:
       # (their frontend, modeling_*; their engine; a subsystem's code; a
       # model's wiring); the product test jobs test one model of each
       # (npu_test plan.py), not every model as for families. kernel-models
-      # (changes.py kernel_models): the models whose kernels it changes, bar
-      # those of a family in families; the product test jobs require one of
-      # them per family, whatever its size. Every other event (the weekly
-      # run among them) names their families in families.
+      # (changes.py kernel_models): the models its changed kernels run on,
+      # for each changed kernel output the smallest model that loads it,
+      # unless a model the run tests anyway does (a family in families, a
+      # new model); the product test jobs require each, whatever its size.
+      # Every other event (the weekly run among them) names their families
+      # in families.
       one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
       kernel-models: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.kernel-models || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
@@ -443,9 +500,9 @@ jobs:
       # ASR set and the server panel too), comment-only Python and engine
       # build timings as no change (drop_unchanged). A merge queue entry gets
       # its pull request's answer (changes.py Decision.pr_selection), one model
-      # of a family its code reaches and one per family of the models whose
-      # kernels it changes among it (one-model-families, kernel-models);
-      # pushes and the nightly always get the whole tier.
+      # of a family its code reaches and the models its changed kernels run on
+      # among it (one-model-families, kernel-models); pushes and the nightly
+      # always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
       # a pull request whose change reaches beyond the families it names; the
@@ -469,6 +526,23 @@ jobs:
       # changes.py hipep_core_only: the smoke model when it stands in for
       # shared code alone, whose variant cases are then the nightly's.
       hipep-core-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-core-only || '' }}
+      # The pull request's Test models line (changes.py test_models_list: its
+      # description's, read when the run starts, on a pull request and its
+      # merge queue entry): with one, each test job tests exactly its models
+      # among the line's and those the change gives new weights, which the
+      # outputs below name (test-models: the NPU test jobs; -hipep: Test
+      # Windows HIPEP; -source: the models-from-source jobs; -bench: the
+      # benches, a JSON list), and the test jobs leave out the selection
+      # outputs above (families, one-model-families, kernel-models,
+      # families-only, panel, hipep-smoke's, devkit-stage's): a job with none
+      # of its models tests nothing. The builds, the dev-kit builds, the
+      # staging and the swap are as without it. Empty without a line, and on
+      # every other event, so nothing changes then.
+      test-models-list: ${{ steps.detect.outputs.test-models-list }}
+      test-models: ${{ steps.detect.outputs.test-models }}
+      test-models-hipep: ${{ steps.detect.outputs.test-models-hipep }}
+      test-models-source: ${{ steps.detect.outputs.test-models-source }}
+      test-models-bench: ${{ steps.detect.outputs.test-models-bench }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -618,16 +692,73 @@ jobs:
           python3 .github/script/ci/devkit_swap.py verify --head "${HEAD_SHA}" --base "${BASE_SHA}"
           --pr "${PR_NUMBER}" --head-ref "${HEAD_REF}" --head-repo "${HEAD_REPO}" --carry --github-output
 
+      # The pull request's description as it is now, for its Test models
+      # line (changes.py "The Test models line"): on a pull request, and on
+      # its merge queue entry, whose queue ref names it. From the API, not
+      # the event: a re-run replays the event that started the run, and its
+      # copy of the description is the old one. Into a file changes.py reads
+      # (--pr-body-file), never into a command or an expression: it is
+      # anyone's text. line: it holds something like the line's key, so the
+      # report may be uploaded (a loose match; changes.py decides). Not
+      # read: no line is, and the usual selection runs, with a warning.
+      - name: Read the pull request's description
+        id: pr-body
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          pr="${PR_NUMBER}"
+          if [ -z "${pr}" ] && [[ "${QUEUE_REF}" =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            pr="${BASH_REMATCH[1]}"
+          fi
+          if [ -z "${pr}" ]; then
+            echo "::warning title=Test models::the merge queue ref ${QUEUE_REF} names no pull request: no Test models line is read"
+            exit 0
+          fi
+          file="${RUNNER_TEMP}/pr-body.md"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.body // ""' > "${file}"; then
+            rm -f "${file}"
+            echo "::warning title=Test models::cannot read the description of pull request #${pr}: no Test models line is read, so the usual selection runs"
+            exit 0
+          fi
+          echo "file=${file}" >> "$GITHUB_OUTPUT"
+          if grep -qiE 'test[[:space:]]+models' "${file}"; then echo "line=true" >> "$GITHUB_OUTPUT"; fi
+          echo "Read the description of pull request #${pr} ($(wc -c < "${file}") bytes)"
+
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
       # otherwise block every refresh. -f tier=full runs it there.
+      # It takes seconds. Should it hang (it reads the description, anyone's
+      # text, though in time linear in its length), it fails in ten minutes,
+      # not at the job's six hours or the merge queue's two.
       - name: Detect changes
         id: detect
+        timeout-minutes: 10
         uses: ./.github/actions/detect-changes
         with:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
           swap-carried: ${{ steps.swap.outputs.swap-carried }}
+          pr-body-file: ${{ steps.pr-body.outputs.file }}
+          test-models-report: ${{ runner.temp }}/test-models/changes/report.json
+
+      # The Test models report of a pull request's run (changes.py
+      # models_line_report: what each job tests, and what of the usual
+      # selection no listed model covers; or what is wrong with the line),
+      # which test-models-comment.yml posts on the pull request with
+      # devkit-stage's when the run completes: only for a description with
+      # the line (a failed detect included, for a line CI cannot use).
+      - name: Upload the Test models report
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.pr-body.outputs.line == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-models
+          path: ${{ runner.temp }}/test-models/changes/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
       # The manifest selector in shadow (.github/ci/manifest.yml, read by
       # ci_select.py): the same outputs from the manifest's path rules, for
@@ -646,10 +777,13 @@ jobs:
           SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
           SWAP_CARRIED: ${{ steps.swap.outputs.swap-carried }}
           EVENT: ${{ github.event_name }}
+          # The description changes.py read, for the Test models line (a
+          # file path: the description itself never reaches the command).
+          PR_BODY_FILE: ${{ steps.pr-body.outputs.file }}
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
           --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}"
-          --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --pr-body-file "${PR_BODY_FILE}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -769,39 +903,79 @@ jobs:
 
       # Whether a pull request runs its product builds and NPU test jobs
       # (changes.py npu), judged by main's copy as the build is above. One
-      # whose change can alter neither the packages they test nor how they
-      # test them builds no package and runs no NPU test job: the job's run
-      # output is "false", as for documentation, and "Find main's packages"
-      # does not run. Such a change is CI that decides and reports
+      # whose change can alter neither the packages they test nor the code
+      # that runs in them builds no package and runs no NPU test job: the
+      # job's run output is "false", as for documentation, and "Find main's
+      # packages" does not run. Such a change is CI that decides and reports
       # (changes.py, detect-changes, the changes, summary and ci-checks jobs,
       # the scripts only they run) or dev-kit CI, which stages nothing
       # without dev-kit source (its smoke build still runs). That includes
       # what steers the tests without running in them: the HIPEP machine
       # matrix (hipep-machines.json, hipep_machines.py), the package set
       # (package_plan.py) and the values of changes' outputs (suites, panel,
-      # hipep). Its merge queue entry, which no judge step runs for, tests it
-      # as before, so a change that breaks how the NPU test jobs run fails
-      # there, before it merges.
-      # While main's changes.py has no --npu-judge (the pull request that
-      # brings it), or main's tree cannot be read, or its copy fails, the
-      # NPU test jobs run. To run them on such a pull request anyway,
-      # dispatch this workflow on its branch (gh workflow run
+      # hipep). No NPU job runs with a change to those before it merges (its
+      # merge queue entry runs them only while CI_MQ_JUDGE is "off"), so one
+      # that breaks how the NPU jobs take them first fails the next pull
+      # request or entry that runs NPU tests. The nightly does not stand in
+      # for that: detect-changes sets every suite, source and hipep for it,
+      # and the values only a pull request's selection gives (panel,
+      # families-only, one-model-families, kernel-models, hipep-smoke,
+      # api-modules) it never has.
+      #
+      # Its merge queue entry (merge_group) is judged here too, by main's
+      # changes.py --queue-judge on the entry's own change
+      # (merge_group.base_sha to its head): one whose every changed file that
+      # counts is such CI, or NPU test code no package is built from
+      # (changes.py NPU_TEST_FILES: the npu_test harness and suites, the test
+      # assets, the API test scripts) that its pull request's own run tested
+      # on the NPU, builds no package and runs no NPU test job either. That
+      # run is read from the GitHub API (changes.py pr_npu_run; --queue-ref,
+      # the queue ref, names the pull request): the newest completed run on
+      # its head must have passed summary and run an NPU test job that
+      # passed. A passing summary on the head is not enough: a draft's run
+      # passes with every NPU job held (npu-gate), and the run that
+      # marking it ready starts gets its summary check only once its other
+      # jobs are done, so until then the pull request can be queued on the
+      # draft's. The nightly tests that code against main's newer product
+      # code. Anything else runs the pull request's selection, as before
+      # (changes.py add_npu), and a pull request that changes NPU test code
+      # runs its NPU tests. summary passes such an entry, as for
+      # documentation, and the push to main it becomes is queue-tested
+      # ("Merge queue provenance").
+      #
+      # While main's changes.py lacks the judge (--npu-judge for a pull
+      # request, --queue-judge for an entry: the pull request that brings it,
+      # and its queue entry), or main's tree cannot be read, or its copy
+      # fails, the NPU test jobs run. To run them on such a pull request
+      # anyway, dispatch this workflow on its branch (gh workflow run
       # build-and-test.yml --ref <branch>), which runs everything.
       #
-      # CI_ONLY_NPU (repository variable) is the switch: unset or "skip"
-      # skips them as above; "run" runs them for such a pull request too, as
-      # before. Values skip|run, default skip, legacy run. Observed until
-      # 2027-01-01; the run path and the variable are deleted by 2027-01-15.
+      # CI_ONLY_NPU (repository variable) is the pull request's switch: unset
+      # or "skip" skips them as above; "run" runs them for such a pull
+      # request too, as before. Values skip|run, default skip, legacy run.
+      # Observed until 2027-01-01; the run path and the variable are deleted
+      # by 2027-01-15. CI_MQ_JUDGE (repository variable) is the merge
+      # queue's: unset or "on" judges an entry as above; "off" judges none,
+      # and every entry runs its pull request's selection, as before. Values
+      # on|off, default on, legacy off. Observed until 2027-01-02; the off
+      # path and the variable are deleted by 2027-01-16.
       - name: Judge the NPU tests from main's copy
         id: npu-judge
         if: >-
-          github.event_name == 'pull_request' && !inputs.release
-          && vars.CI_ONLY_NPU != 'run' && steps.detect.outputs.run == 'true'
+          ((github.event_name == 'pull_request' && vars.CI_ONLY_NPU != 'run')
+          || (github.event_name == 'merge_group' && vars.CI_MQ_JUDGE != 'off'))
+          && !inputs.release && steps.detect.outputs.run == 'true'
         continue-on-error: true
         timeout-minutes: 5
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          # main's changes.py judges a pull request with --npu-judge, a merge queue entry with --queue-judge
+          FLAG: ${{ github.event_name == 'merge_group' && '--queue-judge' || '--npu-judge' }}
+          # an entry's queue ref names its pull request, whose runs main's copy reads (--queue-ref)
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           judge="${RUNNER_TEMP}/npu-judge"
           ci="${judge}/.github/script/ci"
@@ -811,13 +985,16 @@ jobs:
             echo "npu=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! grep -q -- "--npu-judge" "${ci}/changes.py"; then
-            echo "NPU judge: main's changes.py has no --npu-judge yet: the NPU tests run"
+          if ! grep -q -- "${FLAG}" "${ci}/changes.py"; then
+            echo "NPU judge: main's changes.py has no ${FLAG} yet: the NPU tests run"
             echo "npu=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! out=$(python3 -I "${ci}/changes.py" --base "${BASE}" --head "${HEAD}" --event pull_request \
-              --repo "${GITHUB_WORKSPACE}" --npu-judge); then
+          # --queue-ref came with --queue-judge: a pull request's judge gets none.
+          entry=()
+          if [ "${EVENT}" = merge_group ]; then entry=(--queue-ref "${QUEUE_REF}"); fi
+          if ! out=$(python3 -I "${ci}/changes.py" --base "${BASE}" --head "${HEAD}" --event "${EVENT}" \
+              --repo "${GITHUB_WORKSPACE}" "${FLAG}" "${entry[@]}"); then
             echo "::warning::NPU judge: main's changes.py failed: the NPU tests run"
             echo "npu=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -827,6 +1004,28 @@ jobs:
           [ "${npu}" = false ] || npu=true
           echo "NPU judge: main's copy says npu=${npu}"
           echo "npu=${npu}" >> "$GITHUB_OUTPUT"
+
+      # A merge queue entry with a Test models line tests the list its
+      # description names now. An edit of the description starts no run and
+      # keeps the approvals, so the entry checks that its pull request's last
+      # run on its head (the attempt of it that completed last) tested the
+      # same list, as that pull request's Test models comment records it
+      # (test-models-comment.yml posts it when the run completes; changes.py
+      # models_line_guard waits up to ten minutes for it), and fails
+      # otherwise: "the test list changed after the last PR run; re-run the
+      # PR". The changes job failing, nothing else runs. Not for an entry
+      # that tests nothing (run "false", or main's copy judges it so above):
+      # its list would select nothing.
+      - name: Check the Test models line against the pull request's run
+        if: >-
+          github.event_name == 'merge_group' && steps.detect.outputs.test-models-list != ''
+          && steps.detect.outputs.run == 'true' && steps.npu-judge.outputs.npu != 'false'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          MODELS: ${{ steps.detect.outputs.test-models-list }}
+        run: python3 .github/script/ci/changes.py --test-models-guard "${MODELS}" --queue-ref "${QUEUE_REF}"
 
       # A pull request whose changed files no product package is built from,
       # as main's copy judges them (above: the npu_test harness and suites,
@@ -934,7 +1133,12 @@ jobs:
       # A push to main that run tested (provenance above, CI_PUSH_RETEST not
       # "true") runs only the kinds it left out (--queue-tested): the Halo for
       # a model larger than the others hold, so a gpt-oss or step3.5 change
-      # is still tested on main's tree before the nightly; usually none.
+      # is still tested on main's tree before the nightly; usually none. The
+      # same when that run tested nothing (main's copy judged the entry CI,
+      # or NPU test code its pull request's run tested on the NPU, only:
+      # "Judge the NPU tests from main's copy"): the kinds the queue's rule
+      # runs had nothing to test there that the pull request's run did not,
+      # and the push cannot tell such a run apart.
       - name: Pick HIPEP machines
         id: hipep
         env:
@@ -948,7 +1152,21 @@ jobs:
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
           # the smoke test's models size the machines and minutes as a --models run would
           MODELS: ${{ steps.detect.outputs.hipep-smoke || inputs.models }}
+          # A Test models line: its oga-hipep models and those the change
+          # gives new weights (test-models-hipep) instead, no touched family,
+          # and no job when there are none.
+          LISTED: ${{ steps.detect.outputs.test-models-list != '' }}
+          LISTED_MODELS: ${{ steps.detect.outputs.test-models-hipep }}
         run: |
+          if [ "${LISTED}" = true ]; then
+            if [ -z "${LISTED_MODELS}" ]; then
+              echo "machines=[]" >> "$GITHUB_OUTPUT"
+              echo "The Test models line names no oga-hipep model and the change gives none new weights: Test Windows HIPEP runs on no machine"
+              exit 0
+            fi
+            MODELS="${LISTED_MODELS}"
+            FAMILIES=""
+          fi
           mq=()
           if [ "${MERGE_QUEUE}" = "true" ]; then mq=(--merge-queue); fi
           if [ "${QUEUE_TESTED}" = "true" ]; then mq=(--queue-tested); fi
@@ -1445,9 +1663,11 @@ jobs:
           DEVKIT_KERNEL_MODELS: ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.bench-models || '[]' }}
           SUITES: ${{ needs.changes.outputs.suites }}
           PRODUCT_FAMILIES: ${{ needs.changes.outputs.families }}
-          # The product's families reached through code or kernels alone: the
-          # staged engines' families join the former, the staged kernels'
-          # models the latter (devkit_stage.py).
+          # The product's families reached through code alone, which the
+          # staged engines' families join, and the models its changed
+          # kernels run on, which the staged kernels' picks join (a staged
+          # kernel one of them loads needs no pick of its own:
+          # devkit_stage.py).
           ONE_MODEL_FAMILIES: ${{ needs.changes.outputs.one-model-families }}
           PRODUCT_KERNEL_MODELS: ${{ needs.changes.outputs.kernel-models }}
           NEW_MODELS: ${{ needs.changes.outputs.new-models }}
@@ -1457,6 +1677,15 @@ jobs:
           # The product test jobs' panel: with one they load its models, and
           # no unpicked engine's.
           PANEL: ${{ needs.changes.outputs.panel }}
+          # A Test models line: the product test jobs test its NPU models
+          # (changes test-models) instead of this job's families, required and
+          # kernel models, and this job reports what of its selection none of
+          # them covers (the staged kernels, the panel and the suites' own
+          # models of the suites it adds, the engines it requires a model
+          # of) and the listed models no suite the jobs run loads, for the
+          # pull request's Test models comment.
+          TEST_MODELS_LIST: ${{ needs.changes.outputs.test-models-list }}
+          TEST_MODELS: ${{ needs.changes.outputs.test-models }}
         run: |
           set -euo pipefail
           args=(--out "${RUNNER_TEMP}/devkit-stage" --head-sha "${HEAD_SHA}" --base-sha "${BASE_SHA}"
@@ -1464,12 +1693,28 @@ jobs:
                 --one-model-families "${ONE_MODEL_FAMILIES}" --product-kernel-models "${PRODUCT_KERNEL_MODELS}"
                 --new-models "${NEW_MODELS}" --runtimes "${RUNTIMES}" --panel "${PANEL}"
                 --github-output)
+          if [ -n "${TEST_MODELS_LIST}" ]; then
+            args+=(--test-models "${TEST_MODELS}" --test-models-report "${RUNNER_TEMP}/test-models/devkit/report.json")
+          fi
           for dir in "${RUNNER_TEMP}"/devkit-libs/devkit-libs-*; do
             [ -d "${dir}" ] && args+=(--libs "${dir##*/devkit-libs-}=${dir}")
           done
           [ -d "${RUNNER_TEMP}/devkit-xclbins" ] && args+=(--xclbins "${RUNNER_TEMP}/devkit-xclbins")
           [ "${FULL_REFRESH}" = true ] && args+=(--require-all --full-refresh)
           python3 .github/script/ci/devkit_stage.py "${args[@]}"
+
+      # devkit_stage.py's Test models report (what of its selection no model
+      # of the line covers), which test-models-comment.yml posts with
+      # changes'.
+      - name: Upload the Test models report
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.test-models-list != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-models-devkit
+          path: ${{ runner.temp }}/test-models/devkit/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
       # What the product builds copy in (only when something was staged).
       - name: Upload the Linux XRT files
@@ -2017,11 +2262,12 @@ jobs:
   # dev kit's one NPU test pass: when devkit-stage staged files into their
   # packages, they run the union of the product's selection and the staged
   # files' (devkit-stage's suites, families, one-model families: the staged
-  # engines' families, one model each; kernel models: the staged kernels'
-  # models, one per family; and required models: the new models), even when
-  # no product suite runs. They get 600 minutes when models are required or
-  # kernel models given, by devkit-stage or changes (npu_test plan.py
-  # requires one kernel model per family, whatever its size). devkit_swap.py
+  # engines' families, one model each; kernel models: for each staged kernel
+  # output, the smallest model that loads it, unless a model the run tests
+  # anyway does; and required models: the new models), even when no product
+  # suite runs. They get 600 minutes when models are required or kernel
+  # models given, by devkit-stage or changes (npu_test plan.py requires each
+  # kernel model, whatever its size). devkit_swap.py
   # counts a system's and runtime's staged files as tested when its job
   # passed (TEST_JOBS: keep their names). Their npu_test harness is the pull
   # request's own (its merge commit), as for any product change: one pass
@@ -2117,21 +2363,26 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-lin-xrt-portable-{0}', matrix.part) || format('npu-test-{0}-test-lin-xrt-portable-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
-      # Whether this part has a suite to run (see above).
+      # Whether this part has a suite to run (see above), and with a Test
+      # models line a model too: an NPU one of the line's, or one the change
+      # adds (changes test-models); without, its steps are skipped and the
+      # job passes. The line also leaves out the panel's part split, as the
+      # test step leaves out the panel.
       PART_RUNS: >-
-        ${{ matrix.part == 'chat'
-        && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
-            || (needs.changes.outputs.panel != ''
-                && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
-                && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
-        || matrix.part == 'rest'
-        && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
+        ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
+        && (matrix.part == 'chat'
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+                || (needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel != ''
+                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
+                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
+            || matrix.part == 'rest'
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat') }}
     steps:
       - &checkout-tests
         name: Checkout test scripts
@@ -2168,15 +2419,19 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: ${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}
           part: ${{ matrix.part }}
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
+          # With a Test models line (changes test-models-list): its NPU models
+          # and those the change adds (test-models) as the models and the
+          # required ones, and none of the selection inputs below; the
+          # suites and the case inputs are the change's as without it.
+          required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
-          families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
-          families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
-          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
-          panel: ${{ needs.changes.outputs.panel }}
-          models: ${{ inputs.models }}
+          families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
+          families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
+          one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
+          kernel-models: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models) || '' }}
+          panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
+          models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
           primary-variant: "true"
@@ -2219,15 +2474,17 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-lin-hrx-portable-{0}', matrix.part) || format('npu-test-{0}-test-lin-hrx-portable-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
-      # Whether this part has a suite to run (see test-lin-xrt-portable).
+      # Whether this part has a suite to run, and with a Test models line a
+      # model to run it on (see test-lin-xrt-portable).
       PART_RUNS: >-
-        ${{ matrix.part == 'chat'
-        && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites), ',chat,'))
-        || matrix.part == 'rest'
-        && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat' }}
+        ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
+        && (matrix.part == 'chat'
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites), ',chat,'))
+            || matrix.part == 'rest'
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat') }}
     steps:
       - *checkout-tests
       # From the main run changes picked (reuse-run, which needs actions: read),
@@ -2254,15 +2511,19 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: ${{ matrix.part == 'chat' && 'linux-hrx-portable-chat' || 'linux-hrx-portable' }}
           part: ${{ matrix.part }}
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models }}
+          # With a Test models line (changes test-models-list): its NPU models
+          # and those the change adds (test-models) as the models and the
+          # required ones, and none of the selection inputs below; the
+          # suites and the case inputs are the change's as without it.
+          required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
-          families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
-          families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
-          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
-          panel: ${{ needs.changes.outputs.panel }}
-          models: ${{ inputs.models }}
+          families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
+          families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
+          one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
+          kernel-models: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models) || '' }}
+          panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
+          models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
           sensitive: runtime
@@ -2286,7 +2547,8 @@ jobs:
               && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-source-portable.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '') }}
     runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -2319,7 +2581,9 @@ jobs:
           label: linux-source-portable
           tier: ${{ needs.changes.outputs.tier }}
           suites: chat
-          models: ${{ inputs.models || 'gemma4-it:e2b,gemma4-it:e4b' }}
+          # With a Test models line, those of these two it names (changes
+          # test-models-source); the job is skipped when it names neither.
+          models: ${{ needs.changes.outputs.test-models-source || inputs.models || 'gemma4-it:e2b,gemma4-it:e4b' }}
 
   test-lin-extension-xrt:
     name: Test Linux XRT model extension
@@ -2339,7 +2603,8 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-lin-xrt-portable.result == 'success'
       && needs.build-lin-extension-xrt.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && needs.changes.outputs.test-models-list == '' }}
     runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -2398,7 +2663,8 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-lin-hrx-portable.result == 'success'
       && needs.build-lin-extension-hrx.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && needs.changes.outputs.test-models-list == '' }}
     runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -2595,21 +2861,23 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-xrt-{0}', matrix.part) || format('npu-test-{0}-test-win-xrt-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
-      # Whether this part has a suite to run (see test-lin-xrt-portable).
+      # Whether this part has a suite to run, and with a Test models line a
+      # model to run it on (see test-lin-xrt-portable).
       PART_RUNS: >-
-        ${{ matrix.part == 'chat'
-        && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
-            || (needs.changes.outputs.panel != ''
-                && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
-                && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
-                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
-        || matrix.part == 'rest'
-        && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
+        ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
+        && (matrix.part == 'chat'
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+                || (needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel != ''
+                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
+                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
+            || matrix.part == 'rest'
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat') }}
     steps:
       # A runner takes one job at a time, so an flm left running from an
       # earlier job's workspace is stale: it holds the NPU and keeps its
@@ -2695,15 +2963,19 @@ jobs:
           label: ${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}
           part: ${{ matrix.part }}
           sensitive: os
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
+          # With a Test models line (changes test-models-list): its NPU models
+          # and those the change adds (test-models) as the models and the
+          # required ones, and none of the selection inputs below; the
+          # suites and the case inputs are the change's as without it.
+          required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
-          families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
-          families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
-          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
-          panel: ${{ needs.changes.outputs.panel }}
-          models: ${{ inputs.models }}
+          families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
+          families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
+          one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
+          kernel-models: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models) || '' }}
+          panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
+          models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
           api-modules: ${{ needs.changes.outputs.api-modules }}
@@ -2840,9 +3112,13 @@ jobs:
           # shared code (hipep-core-only), and the smallest model of each
           # touched GPU family.
           suites: chat,api,shutdown
-          families: ${{ needs.changes.outputs.hipep-families }}
-          models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}
-          core-only-models: ${{ needs.changes.outputs.hipep-core-only }}
+          # With a Test models line, its oga-hipep models and those the
+          # change gives new weights (changes test-models-hipep; "Pick HIPEP
+          # machines" runs no job when there are none), all of their cases,
+          # and no touched family.
+          families: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.hipep-families || '' }}
+          models: ${{ needs.changes.outputs.test-models-hipep || needs.changes.outputs.hipep-smoke || inputs.models }}
+          core-only-models: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.hipep-core-only || '' }}
           required-models: ${{ matrix.changed-models }}
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
@@ -2943,15 +3219,17 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-hrx-{0}', matrix.part) || format('npu-test-{0}-test-win-hrx-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
-      # Whether this part has a suite to run (see test-lin-xrt-portable).
+      # Whether this part has a suite to run, and with a Test models line a
+      # model to run it on (see test-lin-xrt-portable).
       PART_RUNS: >-
-        ${{ matrix.part == 'chat'
-        && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites), ',chat,'))
-        || matrix.part == 'rest'
-        && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat' }}
+        ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
+        && (matrix.part == 'chat'
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites), ',chat,'))
+            || matrix.part == 'rest'
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat') }}
     steps:
       - *clear-workspace
       - *download-test-scripts
@@ -2980,15 +3258,19 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: ${{ matrix.part == 'chat' && 'windows-hrx-chat' || 'windows-hrx' }}
           part: ${{ matrix.part }}
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models }}
+          # With a Test models line (changes test-models-list): its NPU models
+          # and those the change adds (test-models) as the models and the
+          # required ones, and none of the selection inputs below; the
+          # suites and the case inputs are the change's as without it.
+          required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
-          families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
-          families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
-          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
-          panel: ${{ needs.changes.outputs.panel }}
-          models: ${{ inputs.models }}
+          families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
+          families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
+          one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
+          kernel-models: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models) || '' }}
+          panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
+          models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx
 
@@ -3009,7 +3291,8 @@ jobs:
               && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-win-source.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -3044,7 +3327,9 @@ jobs:
           label: windows-source
           tier: ${{ needs.changes.outputs.tier }}
           suites: chat
-          models: ${{ inputs.models || 'gemma4-it:e2b,gemma4-it:e4b' }}
+          # With a Test models line, those of these two it names (changes
+          # test-models-source); the job is skipped when it names neither.
+          models: ${{ needs.changes.outputs.test-models-source || inputs.models || 'gemma4-it:e2b,gemma4-it:e4b' }}
 
   test-win-extension-xrt:
     name: Test Windows XRT model extension
@@ -3064,7 +3349,8 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
       && needs.build-win-extension-xrt.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && needs.changes.outputs.test-models-list == '' }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -3125,7 +3411,8 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-hrx.result == 'success'
       && needs.build-win-extension-hrx.result == 'success'
-      && (needs.changes.outputs.source == 'true') }}
+      && (needs.changes.outputs.source == 'true')
+      && needs.changes.outputs.test-models-list == '' }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -3326,6 +3613,7 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
+              && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-bench != '')
               && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true')))
       && false }}
     permissions:
@@ -3343,9 +3631,11 @@ jobs:
       xclbin-models: ${{ needs.devkit-xclbins.outputs.touched-models || '[]' }}
       bench-models: ${{ github.event_name == 'pull_request' && needs.devkit-xclbins.outputs.bench-models || '' }}
       # The models to bench (changes devkit-bench is true only when it
-      # picked some). families, xclbin-models and bench-models select only
-      # for a caller from before it (select_models.py).
-      pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
+      # picked some; with a Test models line, those of its picks the test
+      # jobs test, test-models-bench, and no bench without one). families,
+      # xclbin-models and bench-models select only for a caller from before
+      # it (select_models.py).
+      pr-models: ${{ github.event_name == 'pull_request' && (needs.changes.outputs.test-models-bench || needs.changes.outputs.devkit-bench-models) || '' }}
       xclbins: >-
         ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.touched-models != ''
         && needs.devkit-xclbins.outputs.touched-models != '[]' && 'devkit-xclbins' || '' }}
@@ -3474,8 +3764,10 @@ jobs:
       # no report but Test Windows HIPEP's on a kind of machine the queue
       # left out. This says so, as a notice and in the job summary, and
       # names the merge_group run that tested this exact commit (changes
-      # mq-run), whose reports are the ones to read. With CI_PUSH_RETEST
-      # "true" the jobs ran again, and it says that instead. A change that
+      # mq-run), whose reports are the ones to read; it has none when main's
+      # copy judged there that the change needs no NPU test, and its summary
+      # says so ("Main's packages"). With CI_PUSH_RETEST "true" the jobs ran
+      # again, and it says that instead. A change that
       # selects no product build (changes run not "true": documentation, CI
       # no build uses or the dev kit alone) built no package and ran no NPU
       # test job, whatever the switch says, and it says that. It names the
@@ -3503,7 +3795,7 @@ jobs:
             msg="${msg} CI_PUSH_RETEST is \"true\", so this push ran its NPU test jobs again."
           else
             kinds=$(jq -r 'map(.id) | join(", ")' <<<"${HIPEP:-[]}" 2>/dev/null) || kinds=""
-            msg="${msg} This push ran its builds and none of its NPU test jobs (their reports are in that run)"
+            msg="${msg} This push ran its builds and none of its NPU test jobs (that run's summary has their reports, or says why it needed none)"
             if [ -n "${kinds}" ]; then
               case "${HIPEP_RESULT}" in
                 success|failure) msg="${msg} but Test Windows HIPEP on ${kinds}, a kind of machine the queue left out" ;;
@@ -3625,12 +3917,19 @@ jobs:
       # keeps changes' outputs, so the same reuse-run and skipped builds,
       # and changes alone reads CI_REUSE_MAIN_PACKAGES. reuse_main.py wants a
       # day of artifact lifetime left; an approval (npu-approve) held longer
-      # than that can outlive it.
+      # than that can outlive it. It also says when main's copy judged a pull
+      # request CI only, or a merge queue entry CI or NPU test code only
+      # (changes ci-only, "Judge the NPU tests from main's copy"): that run
+      # built no package and ran no NPU test job, and passes as for
+      # documentation. A merge queue entry never tests main's packages, so
+      # it says nothing else for one.
       - name: Main's packages
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         env:
+          EVENT: ${{ github.event_name }}
           BUILD: ${{ needs.changes.outputs.build }}
           CI_ONLY: ${{ needs.changes.outputs.ci-only }}
+          MQ_JUDGE: ${{ vars.CI_MQ_JUDGE }}
           REUSE_RUN: ${{ needs.changes.outputs.reuse-run }}
           REUSE_SHA: ${{ needs.changes.outputs.reuse-sha }}
           SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
@@ -3650,8 +3949,18 @@ jobs:
             HRX:test-win-hrx=${{ needs.test-win-hrx.result }}
             HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
         run: |
+          if [ "${CI_ONLY}" = true ] && [ "${EVENT}" = merge_group ]; then
+            msg="Nothing for the merge queue to test, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): every changed file is CI no package build or NPU test job runs, or NPU test code the pull request's own run tested on the NPU, so this entry built no package and ran no NPU test job; they next run with this change on the next pull request or entry that runs them, and on the nightly. CI_MQ_JUDGE \"off\" (a repository variable) runs them in the queue again."
+            echo "::notice title=Merge queue: nothing to test::${msg}"
+            { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Nothing else here concerns a merge queue entry: it never tests main's packages.
+          if [ "${EVENT}" = merge_group ]; then exit 0; fi
           if [ "${CI_ONLY}" = true ]; then
-            msg="CI only, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): this pull request built no package and ran no NPU test job; its merge queue entry runs them before it merges. CI_ONLY_NPU \"run\" (a repository variable) runs them on such a pull request too, and a dispatch of this workflow on its branch runs everything."
+            queue="its merge queue entry will not either (CI_MQ_JUDGE), and the nightly runs them on main"
+            if [ "${MQ_JUDGE}" = off ]; then queue="its merge queue entry runs them before it merges"; fi
+            msg="CI only, as main's copy judges it (changes' \"Judge the NPU tests from main's copy\"): this pull request built no package and ran no NPU test job; ${queue}. CI_ONLY_NPU \"run\" (a repository variable) runs them on such a pull request too, and a dispatch of this workflow on its branch runs everything."
             echo "::notice title=CI only::${msg}"
             { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
             exit 0

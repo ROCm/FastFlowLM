@@ -170,6 +170,33 @@ class Resolve(unittest.TestCase):
         self.assertIsNone(self.resolve(head))
         self.assertTrue(any(l.startswith(f"reuse: {rel} changed since") for l in self.log), self.log)
 
+    def test_ci_no_build_runs(self):
+        # With the real CI in the checkout: ci_alert.py and ci_select.py,
+        # which no build runs (changes.py, which the dev-kit build scripts
+        # import, only names them), are no build input as main's copy judges
+        # (changes.py build_closure, judged: what the builds run), on main
+        # since C or in the pull request; devkit_stage.py, which a build
+        # script imports, is one.
+        for sub in ("workflows", "actions", "script/ci"):
+            shutil.copytree(HERE.parents[1] / sub, self.repo / ".github" / sub,
+                            ignore=shutil.ignore_patterns("__pycache__", "test_*", "fixtures"))
+        self.main.append(self.commit())
+        self.api.add_run(1, self.main[-1])
+        self.on_main(".github/script/ci/ci_alert.py", "# main's change\n")
+        changes = reuse_main.changes
+        self.addCleanup(changes.build_closure.cache_clear)
+        changes.build_closure.cache_clear()
+        head = self.merge_texts({".github/script/ci/ci_select.py": "# the pull request's\n"})
+        self.assertEqual(self.resolve(head), {"run-id": "1", "sha": self.main[1]})
+        # The pull request's own copy (the old rule) counts what changes.py names.
+        self.assertEqual(changes.binary_files([".github/script/ci/ci_select.py"], self.repo),
+                         [".github/script/ci/ci_select.py"])
+        changes.build_closure.cache_clear()
+        head = self.merge_texts({".github/script/ci/devkit_stage.py": "# the pull request's\n"})
+        self.assertIsNone(self.resolve(head))
+        self.assertTrue(any(l.startswith("reuse: .github/script/ci/devkit_stage.py changed since") for l in self.log),
+                        self.log)
+
     def test_runs_that_do_not_count(self):
         sha = self.main[0]
         self.api.add_run(1, sha, head_repo="someone/FastFlowLM")
