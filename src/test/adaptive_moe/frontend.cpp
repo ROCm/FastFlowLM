@@ -596,8 +596,11 @@ int main(int argc, char** argv) try {
     registry.register_provider("qwen4", "adaptive-moe", "flm-adaptive-hip", [&](const auto& ctx) {
         TEST_REQUIRE(!ctx.npu && !ctx.device && !ctx.config && !ctx.tokenizer_config);
         TEST_REQUIRE(ctx.model_path == folder && ctx.frontend_provider == "flm-adaptive-hip");
-        auto files = std::make_shared<PackageFiles>(ctx.model_path, pins);
-        return Frontend::prepare(ctx, files, [&](Files held) {
+        Files files;
+        return Frontend::prepare(ctx, [&] {
+            files = std::make_shared<PackageFiles>(ctx.model_path, pins);
+            return files;
+        }, [&](Files held) {
             ++preparations;
             TEST_REQUIRE(files == held);
             return std::make_unique<Generation>(Generation{std::move(held), folder, script});

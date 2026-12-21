@@ -25,9 +25,8 @@ struct AssetPin {
 };
 using PackagePins = std::array<AssetPin, kAssetNames.size()>;
 
-/// Compare with a separately qualified set, not values taken from this folder.
-/// No paths, providers, loader options or URLs are selected by this document.
-inline void validate_manifest(std::string_view raw, const PackagePins& trusted) {
+/// Decode only. These values convey no authority without an external pin.
+inline PackagePins parse_inventory(std::string_view raw) {
     using Json = nlohmann::json;
     using Event = Json::parse_event_t;
     if (raw.empty() || raw.size() > kManifestLimit || raw.find('\0') != raw.npos)
@@ -44,21 +43,34 @@ inline void validate_manifest(std::string_view raw, const PackagePins& trusted) 
             throw std::runtime_error("duplicate adaptive_moe.json key");
         return true;
     };
+    PackagePins pins{};
     const auto doc = Json::parse(raw, unique, false);
     if (!doc.is_object() || doc.size() != 3 ||
         !doc.contains("format") || doc["format"] != "flm.qwen4.ud-iq2-m" ||
         !doc.contains("version") || !doc["version"].is_number_unsigned() || doc["version"] != 1 ||
-        !doc.contains("files") || !doc["files"].is_object() || doc["files"].size() != trusted.size())
+        !doc.contains("files") || !doc["files"].is_object() || doc["files"].size() != pins.size())
         throw std::runtime_error("invalid adaptive_moe.json format, version or inventory");
     const auto& files = doc["files"];
-    for (size_t i = 0; i < trusted.size(); ++i) {
-        const auto& [bytes, digest] = trusted[i];
+    for (size_t i = 0; i < pins.size(); ++i) {
         const auto file = files.find(kAssetNames[i]);
-        if (!bytes || digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos ||
-            file == files.end() || !file->is_object() || file->size() != 2 ||
+        if (file == files.end() || !file->is_object() || file->size() != 2 ||
             !file->contains("bytes") || !file->at("bytes").is_number_unsigned() ||
-            file->at("bytes").get<uint64_t>() != bytes ||
-            !file->contains("sha256") || file->at("sha256") != digest)
+            !file->contains("sha256") || !file->at("sha256").is_string())
+            throw std::runtime_error(std::string("invalid adaptive_moe.json entry: ") + kAssetNames[i]);
+        auto& [bytes, digest] = pins[i];
+        bytes = file->at("bytes").get<uint64_t>();
+        digest = file->at("sha256").get<std::string>();
+        if (!bytes || digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
+            throw std::runtime_error(std::string("invalid adaptive_moe.json entry: ") + kAssetNames[i]);
+    }
+    return pins;
+}
+
+/// Compare with a separately qualified set, not values taken from this folder.
+inline void validate_manifest(std::string_view raw, const PackagePins& trusted) {
+    const auto actual = parse_inventory(raw);
+    for (size_t i = 0; i < trusted.size(); ++i) {
+        if (actual[i].bytes != trusted[i].bytes || actual[i].sha256 != trusted[i].sha256)
             throw std::runtime_error(std::string("unrecognized adaptive_moe.json entry: ") + kAssetNames[i]);
     }
 }

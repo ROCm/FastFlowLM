@@ -28,7 +28,6 @@ struct Initialization {
 
     // Check independently supplied numbers, never infer a driver ceiling.
     void require(const Sample& sample) const {
-        if (!age_ms) throw TextRefused({Condition::Critical, Refusal::Stale, {}, 0, 0});
         auto phase = application;
         for (size_t r = 0; r < runtime.size(); ++r) {
             auto& charge = phase.bounds[r];
@@ -36,7 +35,23 @@ struct Initialization {
                 throw TextRefused({Condition::Critical, Refusal::UnknownBound, static_cast<Resource>(r), 0, 0});
             charge->mandatory += *runtime[r];
         }
+        if (!age_ms) throw TextRefused({Condition::Critical, Refusal::Stale, {}, 0, 0});
         const auto a = assess(phase, sample.room, sample.now_ms, age_ms, 0);
+        if (a.pressure == Condition::Critical) throw TextRefused(a);
+    }
+
+    // A full hash pass may populate the file cache before the decoder opens.
+    // Check the first-call evidence and a distinct authentication envelope
+    // before requesting any asset data rights. Recheck at actual acquisition.
+    void require_payload(const PhaseEnvelope& authentication, auto&& observe) const {
+        require(observe(application.identity));
+        const auto check = [&] { check_text_stop({}, !hard_stop.stop_possible() || hard_stop.stop_requested()); };
+        check();
+        if (!authentication.identity || authentication.identity == application.identity)
+            throw TextRefused({Condition::Critical, Refusal::Identity, {}, 0, 0});
+        const Sample sample = observe(authentication.identity);
+        check();
+        const auto a = assess(authentication, sample.room, sample.now_ms, age_ms, 0);
         if (a.pressure == Condition::Critical) throw TextRefused(a);
     }
 };
@@ -164,6 +179,9 @@ public:
         return result;
     }
 
+    const FixedProfile& profile() const { return profile_; }
+    bool postdates(uint64_t start) const { return start && oldest_ms_ > start; }
+    size_t arena_bytes() const { return arena(profile_.plans.rows); }
     uint64_t retained_bytes() const { return slots_ * kHostSlotBytes; }
     const PhaseEnvelope& phase(Stage stage) const { return profile_.phases.at(static_cast<size_t>(stage)); }
     const Amounts& charge(Stage stage) const { return held_.at(static_cast<size_t>(stage)); }
@@ -171,11 +189,11 @@ public:
     /// Every phase sample must postdate the initialization check. Preparing
     /// a reservation later does not refresh the counters that sized it.
     bool matches(const auto& b, uint64_t initialization_ms) const {
-        return initialization_ms && oldest_ms_ > initialization_ms && profile_.plans == b.plans &&
+        return postdates(initialization_ms) && profile_.plans == b.plans &&
                profile_.layout == b.layout && profile_.device == b.device &&
                profile_.max_compile_calls == b.ep.max_compile_calls &&
                b.fixed.size() == WeightPlan::bytes(b.layout) && b.bank.size() == (1ULL << 30) &&
-               b.arena.size() == arena(b.plans.rows) && b.staging.size() == kReadBytes &&
+               b.arena.size() == arena_bytes() && b.staging.size() == kReadBytes &&
                b.retained.size() == retained_bytes() && b.output.size() == kStoredRows;
     }
 

@@ -124,6 +124,23 @@ struct Fixture {
     }
 };
 
+void inventory_pin() {
+    Fixture f;
+    // Independently computed over the exact marker bytes, not its normalized DOM.
+    const std::string digest = "41842a8874ed716ec7410e1fbf11d3c17b7d8c8037013aa698acb46ad9e829d4";
+    const auto read = [&] { return PackageFiles::pinned_inventory(f.path, digest); };
+    const auto found = read();
+    validate_manifest(manifest(pins).dump(), found);
+    auto replacement = pins;
+    replacement[0].sha256[0] = 'a';
+    for (const auto& text : {manifest(replacement).dump(), manifest(pins).dump() + " "}) {
+        f.put("adaptive_moe.json", text);
+        RequireContains(RequireThrows<std::runtime_error>(read), "untrusted adaptive_moe.json");
+    }
+    f.put("adaptive_moe.json", std::string(kManifestLimit + 1, 'a'));
+    RequireContains(RequireThrows<std::runtime_error>(read), "size");
+}
+
 void preview() {
     Fixture f;
     auto& formats = flm::catalog::local_package_formats();
@@ -347,6 +364,7 @@ int main() {
     RunTest(closed_schema, "versioned six-role manifest, 64-bit lengths and independent SHA-256 pins");
     RunTest(wire_format, "bound raw metadata and reject duplicate keys, deep structure and hidden tails");
 #ifdef _WIN32
+    RunTest(inventory_pin, "exact external marker pin, no self-approval or canonicalization");
     RunTest(preview, "catalog preview without asset data rights, pinned roles, exact lengths and no hash credit");
     RunTest(generation, "held Windows files: warm identity, denied writes/renames and corrupt final byte");
     RunTest(fail_closed, "cancel, oversized manifest, missing asset and non-file leave no active generation");

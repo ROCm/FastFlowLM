@@ -57,13 +57,15 @@ public:
     // Only after independent load admission and authentication. Check the
     // held text first; preparation must return that very file generation.
     static std::unique_ptr<backend::ModelBackend> prepare(const backend::BackendContext& ctx,
-            std::shared_ptr<const PackageFiles> files, auto&& prepare_decoder) {
+            auto&& open_files, auto&& prepare_decoder) {
         CatalogReader::check_entry(ctx.model_path, ctx.model_info);
         check_adaptive_traits(ctx.traits);
-        if (!files || ctx.device || ctx.npu || ctx.config || ctx.tokenizer_config || ctx.enable_preemption ||
+        if (ctx.device || ctx.npu || ctx.config || ctx.tokenizer_config || ctx.enable_preemption ||
             ctx.context_length != attention_capacity || ctx.frontend_provider != backend::kAdaptiveMoeProviderId ||
             ctx.prefix_slots > 0 || ctx.prefix_cache_mb > 0)
             throw std::invalid_argument("invalid adaptive Qwen4 load context");
+        std::shared_ptr<const PackageFiles> files = open_files();
+        if (!files) throw std::invalid_argument("missing Qwen4 package generation");
         files->check_current(ctx.model_path);
         Handoff handoff{TextAssets(*files)};
         auto owner = std::make_unique<Service>(prepare_decoder(files), std::move(handoff));

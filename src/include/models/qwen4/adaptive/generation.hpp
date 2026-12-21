@@ -98,8 +98,8 @@ class HipepGeneration {
         std::stop_token token() const { return source_.get_token(); }
     };
 
-    HipepGeneration(Owner owner, Path folder, std::stop_token stop)
-        : owner_(std::move(owner)), binding_(owner_->lease->binding), folder_(std::move(folder)),
+    HipepGeneration(Owner owner, const GenerationBinding& binding, Path folder, std::stop_token stop)
+        : owner_(std::move(owner)), binding_(binding), folder_(std::move(folder)),
           io_(binding_.hip, binding_.device, binding_.staging),
           decoder_(binding_.plans, binding_.layout, owner_->files->directory(stop), *owner_->reads, io_,
                    binding_.fixed, binding_.bank, binding_.arena, binding_.retained, binding_.output) {}
@@ -144,7 +144,10 @@ public:
         }
         check();
         if (!owner->lease) throw std::invalid_argument("missing Qwen4 lease");
-        const auto& b = owner->lease->binding;
+        // The exclusive hold already owns the session. Even a partial device
+        // allocation in bind() now passes through release/quarantine.
+        const auto b = owner->lease->bind(initial, before.now_ms, stop);
+        check();
         if (b.hard_stop != initial.hard_stop || b.plans.generation != initial.application.identity ||
             !b.reservation.matches(b, before.now_ms))
             throw std::invalid_argument("invalid Qwen4 reservation binding");
@@ -157,7 +160,7 @@ public:
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
         std::unique_ptr<HipepGeneration> result(
-            new HipepGeneration(std::move(owner), std::move(folder), stop));
+            new HipepGeneration(std::move(owner), b, std::move(folder), stop));
         const auto pressure = admit(*result->owner_->lease, result->binding_, Stage::Load);
         const auto rc = result->tracked([&] {
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
@@ -184,6 +187,7 @@ public:
 
 private:
     template<class, class> friend class TextBackend;
+    friend class TextFrontend<HipepGeneration>;
 
     const Package& package() const { return *owner_->files; }
     bool hard_stopped() const { return halted(binding_.hard_stop); }

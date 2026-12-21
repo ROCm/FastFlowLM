@@ -10,6 +10,10 @@
 
 namespace flm::qwen4::adaptive {
 
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
+void register_windows_provider();
+#endif
+
 /// The CLI checks the positional argument before replacing it with a local tag.
 /// Check all other options again at the actual server boundary.
 inline void check_adaptive_options(const program_args_t& args, std::string_view requested) {
@@ -38,9 +42,10 @@ inline void check_adaptive_options(const program_args_t& args, std::string_view 
 
 /// Only inspect marker names here. A positive result is an option check,
 /// not authorization to read weights, open the runtime or launch a server.
-inline bool adaptive_startup(const program_args_t& args, std::string_view configured) {
+inline bool adaptive_startup(const program_args_t& args, std::string_view configured,
+                             void (*on_marker)() = nullptr) {
     const auto requested = args.backend.empty() ? configured : std::string_view(args.backend);
-    if (args.model_dir.empty() || !catalog::check_adaptive_package(args.model_dir)) {
+    if (args.model_dir.empty() || !catalog::check_adaptive_package(args.model_dir, on_marker)) {
         if (requested == backend::kAdaptiveMoeBackendId &&
             (args.command == "serve" || args.command == "run" || args.command == "bench"))
             throw std::runtime_error("adaptive-moe requires --model-dir with adaptive_moe.json");

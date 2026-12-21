@@ -757,7 +757,11 @@ static int run_flm(int argc, char* argv[]) {
     bool adaptive = false;
     try {
         const auto* configured = std::getenv("FLM_BACKEND");
-        adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "");
+        void (*on_marker)() = nullptr;
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
+        on_marker = flm::qwen4::adaptive::register_windows_provider;
+#endif
+        adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "", on_marker);
     } catch (const std::exception& error) {
         header_print("ERROR", "--model-dir: " << error.what());
         return 1;

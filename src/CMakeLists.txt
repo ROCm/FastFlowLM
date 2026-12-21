@@ -48,6 +48,24 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 # ———————————————————————————————————————————————
 option(FLM_USE_HRX "Use the HRX amdxdna NPU runtime instead of XRT (0=XRT default, 1=HRX)" OFF)
 option(FLM_PORTABLE_BUILD "Build portable distribution with bundled runtime libraries" OFF)
+option(FLM_ENABLE_ADAPTIVE_MOE "Build the Windows Qwen4 adaptive MoE preflight (no qualified driver profile yet)" OFF)
+if(FLM_ENABLE_ADAPTIVE_MOE)
+    if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "FLM_ENABLE_ADAPTIVE_MOE requires 64-bit Windows")
+    endif()
+    set(FLM_ADAPTIVE_MANIFEST_SHA256 "" CACHE STRING "Independently verified SHA-256 of the exact adaptive_moe.json")
+    string(LENGTH "${FLM_ADAPTIVE_MANIFEST_SHA256}" _adaptive_digest_length)
+    if(NOT _adaptive_digest_length EQUAL 64 OR NOT FLM_ADAPTIVE_MANIFEST_SHA256 MATCHES "^[0-9a-f]+$"
+       OR FLM_ADAPTIVE_MANIFEST_SHA256 MATCHES "^0+$")
+        message(FATAL_ERROR "Set FLM_ADAPTIVE_MANIFEST_SHA256 to an independent lowercase SHA-256 pin")
+    endif()
+    set(FLM_HIPEP_INCLUDE_DIR "" CACHE PATH "HIP EP split ABI include directory")
+    set(FLM_HIP_INCLUDE_DIR "" CACHE PATH "AMD HIP SDK include directory")
+    if(NOT EXISTS "${FLM_HIPEP_INCLUDE_DIR}/hipep_backend.h" OR
+       NOT EXISTS "${FLM_HIP_INCLUDE_DIR}/hip/hip_runtime_api.h")
+        message(FATAL_ERROR "Set FLM_HIPEP_INCLUDE_DIR and FLM_HIP_INCLUDE_DIR; no runtime is downloaded")
+    endif()
+endif()
 
 # Export the stable C model-extension header and runtime selection. Other
 # source-tree headers are internal even though this build-tree include path can
@@ -289,6 +307,16 @@ endif()
 
 
 add_executable(flm ${SOURCES} ${HEADERS})
+if(FLM_ENABLE_ADAPTIVE_MOE)
+    set(_adaptive_provider common/models/qwen4/adaptive/provider.cpp)
+    target_sources(flm PRIVATE "${_adaptive_provider}")
+    target_compile_definitions(flm PRIVATE FLM_ENABLE_ADAPTIVE_MOE)
+    # Only this TU consumes the SDK. No HIP import library or startup DLL dependency.
+    set_source_files_properties("${_adaptive_provider}" PROPERTIES
+        INCLUDE_DIRECTORIES "${FLM_HIPEP_INCLUDE_DIR};${FLM_HIP_INCLUDE_DIR}"
+        COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__;FLM_ADAPTIVE_MANIFEST_SHA256=\"${FLM_ADAPTIVE_MANIFEST_SHA256}\""
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
+endif()
 if(WIN32)
     target_link_libraries(flm PRIVATE pdh)
 endif()

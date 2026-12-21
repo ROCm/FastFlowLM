@@ -1,6 +1,7 @@
 /// \file generation.cpp
 /// \brief From a single pinned header fixture through the engine ABI. No real DLLs or I/O.
 #include "models/qwen4/adaptive/generation.hpp"
+#include "models/qwen4/adaptive/windows_lease.hpp"
 #include "executor_fixture.hpp"
 #include "modules/sampler.hpp"
 
@@ -199,6 +200,7 @@ struct Lease {
         TEST_REQUIRE(!live);
         live = this;
     }
+    GenerationBinding bind(const Initialization&, uint64_t, std::stop_token) const { return binding; }
     HeldSample observe(Stage stage) const {
         HeldSample sample{{binding.reservation.phase(stage).identity, 101, {}}, {}, 101};
         sample.room.available.fill(available);
@@ -248,6 +250,100 @@ struct Start {
         }, acquire, package, "fixture", request);
     }
 };
+
+// Real owner, synthetic device address space. No allocations on a GPU.
+void windows_lease() {
+    for (auto layout : {Layout::D1io, Layout::Cio}) {
+        for (int fault = 0; fault <= 6; ++fault) {
+            Budget b(layout);
+            const auto reserved = b.reserve(1);
+            Start start;
+            Calls calls({});
+            static std::vector<size_t> amounts;
+            static std::vector<uintptr_t> freed;
+            static int failure;
+            amounts.clear();
+            freed.clear();
+            failure = fault;
+            int retired = 0;
+            WindowsLease lease(reserved, start.hard.get_token(), 20, 30, {
+                calls.api(), calls.transfers(),
+                [](void** ptr, size_t bytes) {
+                    amounts.push_back(bytes);
+                    if (failure == 2 && amounts.size() == 2) return hipErrorOutOfMemory;
+                    *ptr = reinterpret_cast<void*>(kBackbone + (amounts.size() - 1) * (1ULL << 32));
+                    return hipSuccess;
+                },
+                [](void* ptr) {
+                    freed.push_back(reinterpret_cast<uintptr_t>(ptr));
+                    return failure == 4 ? hipErrorInvalidValue : hipSuccess;
+                },
+                [&](Stage stage) {
+                    auto h = b.before[static_cast<size_t>(stage)];
+                    h.oldest_ms = 101;
+                    if (fault == 5 && stage == Stage::Decode) h.available[0].reset();
+                    HeldSample result{h, {}, 101};
+                    result.visible.fill(0);
+                    return result;
+                },
+                [&] { return ++retired > (fault == 6 ? 1 : 0); }});
+            const auto bind = [&] { return lease.bind(start.first, fault == 1 ? 99 : 95, {}); };
+            if (fault == 1) RequireThrows<std::invalid_argument>(bind);
+            else if (fault == 2) RequireThrows<std::runtime_error>(bind);
+            else if (fault == 5) TEST_REQUIRE(refusal(bind).reason == Refusal::MissingSample);
+            else {
+                const auto view = bind();
+                TEST_REQUIRE(reserved.matches(view, 95));
+                TEST_REQUIRE(amounts == (std::vector<size_t>{WeightPlan::bytes(layout), 1ULL << 30, 116659968}));
+                TEST_REQUIRE(view.retained.size() == kHostSlotBytes && view.output.size() == kStoredRows);
+                RequireThrows<std::logic_error>(bind);
+            }
+            if (fault == 1 || fault == 5) TEST_REQUIRE(amounts.empty());
+            if (fault == 3) {
+                calls.fail_sync = true;
+                TEST_REQUIRE(!lease.release() && freed.empty() && !retired);
+                calls.fail_sync = false;
+            }
+            if (fault == 4) {
+                TEST_REQUIRE(!lease.release() && !lease.release() && freed.size() == 1 && !retired);
+                continue; // ambiguous free: never free again or credit release
+            }
+            if (fault == 6) TEST_REQUIRE(!lease.release() && retired == 1 && freed.size() == 3);
+            TEST_REQUIRE(lease.release() && lease.release());
+            TEST_REQUIRE(retired == (fault == 6 ? 2 : 1));
+            TEST_REQUIRE(freed.size() == (fault == 2 ? 1 : amounts.size()));
+            for (size_t i = 0; i < freed.size(); ++i)
+                TEST_REQUIRE(freed[i] == kBackbone + (freed.size() - i - 1) * (1ULL << 32));
+        }
+    }
+}
+
+void before_payload() {
+    Start s;
+    auto auth = phase(80);
+    int checks = 0;
+    auto load = [&] {
+        s.first.require_payload(auth, [&](uint64_t identity) {
+            ++checks;
+            auto sample = s.sample;
+            sample.room.identity = identity;
+            return sample;
+        });
+    };
+    const auto old = std::exchange(s.first.runtime[9], std::nullopt);
+    TEST_REQUIRE(refusal(load).reason == Refusal::UnknownBound && checks == 1);
+    s.first.runtime[9] = old;
+    auth.bounds[0]->mandatory += 8;
+    TEST_REQUIRE(refusal(load).deficit == 1 && checks == 3);
+    --auth.bounds[0]->mandatory;
+    load();
+    TEST_REQUIRE(checks == 5);
+    auth.identity = s.first.application.identity;
+    TEST_REQUIRE(refusal(load).reason == Refusal::Identity);
+    auth.identity = 80;
+    s.hard.request_stop();
+    TEST_REQUIRE(refusal(load).reason == Refusal::HardStop);
+}
 
 void before_acquire() {
     auto package = std::make_shared<Package>();
@@ -545,7 +641,9 @@ int main(int argc, char** argv) {
     if (argc != 1) return 2;
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
+    RunTest(before_payload, "initialization and independent authentication allowance before payload reads");
     RunTest(before_acquire, "preflight before acquisition: package, ten independent bounds, stops and monitor handoff");
+    RunTest(windows_lease, "Windows lease: two layouts, stale/incomplete room, partial allocation, fence/free/retire");
     RunTest(denied, "reject mismatched compile allowance, bad lease, telemetry or uncovered phases before IO");
     RunTest(retirement, "retain charge and files until release, reject second acquisition, recover after denial");
 }

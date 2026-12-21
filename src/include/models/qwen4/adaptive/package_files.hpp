@@ -134,6 +134,19 @@ public:
     PackageFiles(const PackageFiles&) = delete;
     PackageFiles& operator=(const PackageFiles&) = delete;
 
+    /// Only a build-supplied digest may authorize this inventory. Check the
+    /// raw marker before interpreting it; inspect and load recheck all roles.
+    static PackagePins pinned_inventory(const Path& folder, std::string_view digest) {
+        File file;
+        file.open(folder / name(marker), GENERIC_READ);
+        if (!file.identity.bytes || file.identity.bytes > kManifestLimit)
+            throw std::runtime_error("invalid adaptive_moe.json size");
+        const auto raw = file.text();
+        if (picosha2::hash256_hex_string(raw) != digest)
+            throw std::runtime_error("untrusted adaptive_moe.json");
+        return parse_inventory(raw);
+    }
+
     /// Transient catalog check only: no asset data rights, no generation or
     /// hash credit. Load must independently authenticate all six objects.
     static void inspect(const Path& folder, const PackagePins& trusted) {
