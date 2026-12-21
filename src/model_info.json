@@ -6818,7 +6818,7 @@
         },
         {
             "type": "file",
-            "oid": "467c5b1ea318fcfd6c4176721156954df7c5c51f",
+            "oid": "48c1bd03662bf7a51fcc4f8dc96a90d206a29657",
             "size": 6148,
             "path": "config.json"
         },
@@ -6868,7 +6868,7 @@
     "qwen3-tts:1.7b-customvoice": [
         {
             "type": "file",
-            "oid": "1a50845d3218e83490fe87ce10b03faa4f0db3f3",
+            "oid": "f5f32f777cec025c3f0561249fd9b454c77e6e16",
             "size": 5198,
             "path": "config.json"
         },
@@ -6972,7 +6972,7 @@
     "qwen3-tts:1.7b-base": [
         {
             "type": "file",
-            "oid": "a7684ee3c2923b731bac80e01c2a4f9fe6a68585",
+            "oid": "9388b81777e8183d5f5c0d833141b8521f0c4094",
             "size": 4778,
             "path": "config.json"
         },

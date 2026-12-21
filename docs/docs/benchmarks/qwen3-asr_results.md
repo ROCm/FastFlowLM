@@ -10,7 +10,7 @@ nav_order: 30
 This section reports the accuracy and the speed of Qwen3-ASR-1.7B (`qwen3-asr:1.7b`) on the NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Results are based on FastFlowLM v1.0.17, under FLM's default NPU power mode (Performance), Linux (XRT).
+> - Results are based on FastFlowLM v1.0.18, under FLM's default NPU power mode (Performance), Linux (XRT).
 > - The audio encoder, the prompt processing and the 28 decoder layers run on the NPU.
 > - Newer versions may deliver improved performance.
 

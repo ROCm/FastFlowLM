@@ -16,7 +16,7 @@ parent: Models
 - **Weights:** [FastFlowLM/Qwen3-ASR-1.7B-NPU2](https://huggingface.co/FastFlowLM/Qwen3-ASR-1.7B-NPU2)
 - **Languages:** 30, with automatic language detection: Chinese, English, Cantonese, Arabic, German, French, Spanish, Portuguese, Indonesian, Italian, Korean, Russian, Thai, Vietnamese, Japanese, Turkish, Hindi, Malay, Dutch, Swedish, Danish, Finnish, Polish, Czech, Filipino, Persian, Greek, Romanian, Hungarian, Macedonian
 - **Max / Default Context Length:** 2k tokens (12.5 audio tokens per second), enough for one piece of about a minute and its text. Requests have no length limit: audio longer than a minute is transcribed in pieces of about a minute, cut at quiet moments.
-- **Requires:** FLM v1.0.17 or later
+- **Requires:** FLM v1.0.18 or later
 
 Qwen3-ASR-1.7B is Qwen's speech recognition model. FastFlowLM transcribes **whole audio files**. The audio encoder, the prompt processing and the 28 decoder layers run on the NPU. The model runs on the same engine as [Confucius4-R2T2](../r2t2/), which is a fine-tune of it, but with its own NPU kernels.
 

@@ -601,7 +601,7 @@
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-ASR-1.7B-NPU2",
                 "modified_at": "2026-12-17T00:00:00Z",
                 "size": 3915438851,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.18",
                 "default_context_length": 2048,
                 "max_prefill_len": 2048,
                 "files": [
@@ -639,7 +639,7 @@
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2",
                 "modified_at": "2026-12-17T00:00:00Z",
                 "size": 2712753112,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.18",
                 "default_context_length": 4096,
                 "files": [
                     "config.json",
@@ -679,7 +679,7 @@
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-TTS-12Hz-1.7B-Base-NPU2",
                 "modified_at": "2026-12-17T00:00:00Z",
                 "size": 2736764220,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.18",
                 "default_context_length": 4096,
                 "files": [
                     "config.json",

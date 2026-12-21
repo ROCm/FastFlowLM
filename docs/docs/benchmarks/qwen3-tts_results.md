@@ -10,7 +10,7 @@ nav_order: 31
 This section reports the speed and the accuracy of Qwen3-TTS-12Hz-1.7B (`qwen3-tts:1.7b-customvoice`, `qwen3-tts:1.7b-base`) on the NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Results are based on FastFlowLM v1.0.17, under FLM's default NPU power mode (Performance), Linux (XRT).
+> - Results are based on FastFlowLM v1.0.18, under FLM's default NPU power mode (Performance), Linux (XRT).
 > - The talker runs on the NPU; the code predictor and the speech tokenizer decoder run on the CPU (the decoder on its own thread, beside the NPU).
 > - Newer versions may deliver improved performance.
 
