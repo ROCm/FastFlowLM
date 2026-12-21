@@ -149,9 +149,12 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     void spec_load(buffer<u8>& lm_head_q80);
     bool spec_make_verify();
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    void spec_taps_finish(int layer_idx, int L_in, int pos0);
+    std::function<void(int, int, bool)> spec_tap_chunk_fn(int layer_idx, const bf16* hs, int L_in, int pos0, bool& tap_done);
     /// the drafter reads this layer's prefill output (spec_taps)
     bool spec_tapped(int layer_idx);
-    void spec_prime(int L_in, int pos0);
+    void spec_prime(int L_in, int pos0, bool defer_sync = false);
+    void spec_prime_sync();
     void spec_forget(int L, bool reset);
     /// waits for the commit job and brings the decode sequence up to the context length:
     /// call before anything reads or writes the cache BOs or runs the decode layers

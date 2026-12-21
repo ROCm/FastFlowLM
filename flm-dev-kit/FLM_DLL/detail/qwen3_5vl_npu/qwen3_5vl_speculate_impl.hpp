@@ -311,6 +311,71 @@ bool qwen3_5vl_npu::Impl::spec_tapped(int layer_idx) {
     return this->spec && std::find(this->spec->tap_layer.begin(), this->spec->tap_layer.end(), layer_idx) != this->spec->tap_layer.end();
 }
 
+void qwen3_5vl_npu::Impl::spec_taps_finish(int layer_idx, int L_in, int pos0) {
+    if (!this->spec) return;
+    qwen35_spec& s = *this->spec;
+    s.kv_host_ok = false;
+    const int k = (int)(std::find(s.tap_layer.begin(), s.tap_layer.end(), layer_idx) - s.tap_layer.begin());
+    if (k == s.NTAP) return;
+    const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
+    if (k == s.NTAP - 1) {
+        // contiguous with what is kept, or a new window
+        if (s.tap_hi != pos0 || s.tap_lo > pos0) s.tap_lo = pos0 + from;
+        s.tap_hi = pos0 + L_in;
+        s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
+        s.prime_pending = true;
+#if !defined(FLM_USE_HRX)
+        if (s.prime) s.prime->lo = s.prime->hi = 0;   // spec_prime() makes the new rows
+#endif
+        // a prompt: a new reply
+        s.reply_cycles = s.reply_tokens = 0;
+        s.reply_off = false;
+    }
+}
+
+std::function<void(int, int, bool)> qwen3_5vl_npu::Impl::spec_tap_chunk_fn(int layer_idx, const bf16* hs, int L_in, int pos0, bool& tap_done) {
+    tap_done = false;
+#if !defined(FLM_USE_HRX)
+    static const bool no_tap_ovl = std::getenv("QWEN35_NO_TAP_OVL") != nullptr;
+    static const bool no_pack_ahead = std::getenv("QWEN35_NO_PRIME_PACK_AHEAD") != nullptr;
+    if (no_tap_ovl || no_pack_ahead || !this->spec) return {};
+    qwen35_spec& s = *this->spec;
+    if (!s.prime || s.df_broken) return {};
+    const int k = (int)(std::find(s.tap_layer.begin(), s.tap_layer.end(), layer_idx) - s.tap_layer.begin());
+    if (k == s.NTAP) return {};
+    const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
+    const int n = L_in - from;
+    if (n < s.prime_min_rows) return {};
+    const int p0 = pos0 + from, p1 = pos0 + L_in, groups = (n + 7) / 8;
+    try {
+        s.prime->pack_tap_begin(p0, p1);
+    } catch (const std::exception& ex) {
+        header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+        s.prime.reset();
+        return {};
+    }
+    auto next_gi = std::make_shared<int>(0);
+    auto ring = [&s](int pos) { return s.tap_row(pos); };
+    return [&s, k, hs, from, p0, p1, groups, next_gi, ring, &tap_done](int /*r0*/, int r1, bool last) {
+        if (!s.prime || s.df_broken) return;
+        const int g_end = (r1 <= from) ? 0 : (last ? groups : std::min(groups, (r1 - from) / 8));
+        const int g0 = *next_gi;
+        const int g1 = std::max(g0, g_end);
+        try {
+            s.prime->pack_tap_groups(k, hs + (size_t)from * s.D, p0, p1, g0, g1, last, ring);
+            *next_gi = g1;
+            if (last) tap_done = true;
+        } catch (const std::exception& ex) {
+            header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+            s.prime.reset();
+        }
+    };
+#else
+    (void)layer_idx; (void)hs; (void)L_in; (void)pos0;
+    return {};
+#endif
+}
+
 void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;
@@ -332,37 +397,35 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
     }
     if (!s.prime || s.df_broken || no_pack_ahead || L_in - from < s.prime_min_rows)
 #endif
-    for (int l = from; l < L_in; l++)
-        std::memcpy(s.tap_row(pos0 + l) + (size_t)k * s.D, hs + (size_t)l * s.D, s.D * sizeof(bf16));
-    if (k == s.NTAP - 1) {
-        // contiguous with what is kept, or a new window
-        if (s.tap_hi != pos0 || s.tap_lo > pos0) s.tap_lo = pos0 + from;
-        s.tap_hi = pos0 + L_in;
-        s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
-        s.prime_pending = true;
-#if !defined(FLM_USE_HRX)
-        if (s.prime) s.prime->lo = s.prime->hi = 0;   // spec_prime() makes the new rows
-#endif
-        // a prompt: a new reply
-        s.reply_cycles = s.reply_tokens = 0;
-        s.reply_off = false;
+    {
+        #pragma omp parallel for if (L_in - from >= 64)
+        for (int l = from; l < L_in; l++)
+            std::memcpy(s.tap_row(pos0 + l) + (size_t)k * s.D, hs + (size_t)l * s.D, s.D * sizeof(bf16));
     }
+    spec_taps_finish(layer_idx, L_in, pos0);
 }
 
-void qwen3_5vl_npu::Impl::spec_prime(int L_in, int pos0) {
+void qwen3_5vl_npu::Impl::spec_prime(int L_in, int pos0, bool defer_sync) {
 #if !defined(FLM_USE_HRX)
     if (!this->spec || !this->spec->prime || this->spec->df_broken) return;
     qwen35_spec& s = *this->spec;
     const int hi = pos0 + L_in, lo = std::max(s.tap_lo, pos0);
     if (s.tap_hi != hi || hi - lo < s.prime_min_rows) return;
     try {
-        s.prime->run(*s.df, [&s](int pos) { return (const uint16_t*)s.tap_row(pos); }, lo, hi);
+        s.prime->run(*s.df, [&s](int pos) { return (const uint16_t*)s.tap_row(pos); }, lo, hi, defer_sync);
     } catch (const std::exception& ex) {
         header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
         s.prime.reset();
     }
 #else
-    (void)L_in; (void)pos0;
+    (void)L_in; (void)pos0; (void)defer_sync;
+#endif
+}
+
+void qwen3_5vl_npu::Impl::spec_prime_sync() {
+#if !defined(FLM_USE_HRX)
+    if (!this->spec || !this->spec->prime || this->spec->df_broken) return;
+    this->spec->prime->sync_ykv();
 #endif
 }
 
@@ -498,13 +561,21 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                 qwen3_5vl_prime* pr = s.prime && s.prime->lo < s.prime->hi && s.prime->hi <= pos && s.prime->hi > from ? s.prime.get() : nullptr;
                 const int mid = pr ? std::max(from, pr->lo) : pos;
                 const int end = pr ? pr->hi : pos;
-                s.ext.resize((size_t)ext_rows * NTAP * D);
-                for (int p = from; p < pos; p++) {
-                    const uint16_t* src = s.tap_row(p);
-                    float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
-                    for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
+                auto fill_ext = [&](int a, int b) {
+                    if (b <= a) return;
+                    const int rows = b - a;
+                    s.ext.resize((size_t)rows * NTAP * D);
+                    #pragma omp parallel for if (rows >= 16)
+                    for (int p = a; p < b; p++) {
+                        const uint16_t* src = s.tap_row(p);
+                        float* dst = s.ext.data() + (size_t)(p - a) * NTAP * D;
+                        for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
+                    }
+                };
+                if (mid > from) {
+                    fill_ext(from, mid);
+                    s.df->extend(from, mid - from, s.ext.data());
                 }
-                if (mid > from) s.df->extend(from, mid - from, s.ext.data());
                 if (pr) {
                     s.df->extend_kv(mid, end - mid, [pr, mid](int t) { return pr->row(mid + t); });
                     if (s.prime_check) {
@@ -515,7 +586,8 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                             for (int l = 0; l < NL; l++)
                                 for (int v = 0; v < 2; v++)
                                     std::memcpy(&keep[(((size_t)(p - mid) * NL + l) * 2 + v) * KVD], s.df->ctx_row(l, p, v), KVD * 4);
-                        s.df->extend(mid, end - mid, s.ext.data() + (size_t)(mid - from) * NTAP * D);
+                        fill_ext(mid, end);
+                        s.df->extend(mid, end - mid, s.ext.data());
                         for (int l = 0; l < NL; l++)
                             for (int v = 0; v < 2; v++) {
                                 double dd = 0, nn = 0, mx = 0;
@@ -536,7 +608,10 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                     }
                     pr->lo = pr->hi = 0;
                 }
-                if (end < pos) s.df->extend(end, pos - end, s.ext.data() + (size_t)(end - from) * NTAP * D);
+                if (end < pos) {
+                    fill_ext(end, pos);
+                    s.df->extend(end, pos - end, s.ext.data());
+                }
             } else {
                 // tokens ran without taps (one-token decode): the drafter starts over at the anchor
                 s.df->restart(pos);

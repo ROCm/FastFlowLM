@@ -114,6 +114,8 @@ public:
     bool prime_weights(const uint8_t** fc, std::vector<const uint8_t*>* kv) const;
     /// \brief x[n][D] = rms(x) hidden_norm: fc's output into the k / v projections' input
     void hidden_norm(float* x, int n) const;
+    /// \brief hidden_norm weights [D] (fp32; eps = 1e-6)
+    const float* hidden_norm_weights() const;
     /// \brief extend() with fc, the hidden norm and the k / v projections done elsewhere: row(t) is position pos0 + t's
     ///        k / v projections, bf16 [KV_ROW()] (before k_norm and rope)
     void extend_kv(int pos0, int n, const std::function<const uint16_t*(int t)>& row);
