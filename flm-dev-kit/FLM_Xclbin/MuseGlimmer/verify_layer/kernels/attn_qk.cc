@@ -175,11 +175,7 @@ void attn_qk(
             bf16 *q_b = qg[g];
             bf16 *q_a = qg[g];
 #endif
-#if !defined(SKIP_ATTN)  // timing experiment: locks only
             _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q_a, q_b, k, s, m + 16 * g, c_local + 8 * g, mask, mask_b, is_first);
-#else
-            (void)mask; (void)mask_b; (void)is_first; (void)q_a; (void)q_b;
-#endif
             aie::vector<float, 8> c_vec = aie::load_v<8>(c_local + 8 * g);
             aie::store_v(c, c_vec);
         }

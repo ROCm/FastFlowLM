@@ -147,14 +147,8 @@ void attn_kv(
         for (int g = 0; g < ATTN_NY; g++) {
             bf16 *s = s_base + g * S_TOKEN_STRIDE;
             float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
-#if !defined(SKIP_ATTN)  // timing experiment: locks only
             calculate_l(s, c, l + 16 * g);
-#if !defined(SKIP_FV)  // timing experiment: scores and l only
             attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, yg[g], c);
-#endif
-#else
-            (void)c;
-#endif
         }
         _down_lock_release(s_prod_lock);
         _lock_release(v_prod_lock);
@@ -266,7 +260,6 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
     aie::vector<bf16, 64> S_down = aie::load_v<64>(pS + 64);
     aie::vector<bf16, MMUL::size_A> S0 = aie::concat(aie::filter_even(S_up, 8), aie::filter_even(S_down, 8));
     aie::vector<bf16, MMUL::size_A> S1 = aie::concat(aie::filter_odd(S_up, 8), aie::filter_odd(S_down, 8));
-#if !defined(FV_UNFUSED)
     aie::vector<y_acc_dtype, 64> CORRECT = aie::concat(
         aie::broadcast<float, 8>(c[0]), aie::broadcast<float, 8>(c[1]),
         aie::broadcast<float, 8>(c[2]), aie::broadcast<float, 8>(c[3]),
@@ -280,33 +273,6 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
         Y.mac(S1, aie::load_v<MMUL::size_B>(pVc + MMUL::size_B * colQ));
         aie::store_v(pYc, Y.template to_vector<y_acc_dtype>());
     }
-#else  // experiment: separate rescale pass (before FV fusion)
-    // c[h] is exactly 1.0f whenever head h's running max did not move.
-    bool need_correct = false;
-    for (int h = 0; h < 8; h++)
-        need_correct |= c[h] != 1.0f;
-    if (need_correct) {
-        aie::vector<y_acc_dtype, 64> CORRECT = aie::concat(
-            aie::broadcast<float, 8>(c[0]), aie::broadcast<float, 8>(c[1]),
-            aie::broadcast<float, 8>(c[2]), aie::broadcast<float, 8>(c[3]),
-            aie::broadcast<float, 8>(c[4]), aie::broadcast<float, 8>(c[5]),
-            aie::broadcast<float, 8>(c[6]), aie::broadcast<float, 8>(c[7]));
-        for (unsigned j = 0; j < colQ; j += 1) {
-            y_acc_dtype *__restrict pYc = pY + j * MMUL::size_C;
-            aie::store_v(pYc, aie::mul(CORRECT, aie::load_v<MMUL::size_C>(pYc)).template to_vector<y_acc_dtype>());
-        }
-    }
-    for (unsigned j = 0; j < colQ; j += 1) {
-        y_acc_dtype *__restrict pYc = pY + j * MMUL::size_C;
-        bf16 *__restrict pVc = pV + j * MMUL::size_B;
-        aie::vector<y_acc_dtype, MMUL::size_C> Yv = aie::load_v<MMUL::size_C>(pYc);
-        MMUL Y(need_correct ? aie::accum<accfloat, MMUL::size_C>(Yv)
-                            : aie::concat(mul_by_one(Yv.template extract<32>(0)), mul_by_one(Yv.template extract<32>(1))));
-        Y.mac(S0, aie::load_v<MMUL::size_B>(pVc));
-        Y.mac(S1, aie::load_v<MMUL::size_B>(pVc + MMUL::size_B * colQ));
-        aie::store_v(pYc, Y.template to_vector<y_acc_dtype>());
-    }
-#endif
 #else
 
 

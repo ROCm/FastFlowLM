@@ -117,9 +117,7 @@ void mvm(
             QUANT_BLOCK* w_using = is_w_ping ? w_ping : w_pong;
 
 
-            #if defined(Q4K_SKIP_MATH)
-                // timing experiment: the data movement without the block math
-            #elif QUANT_TYPE == __Q4_K__ && defined(Q4K_V3)
+            #if QUANT_TYPE == __Q4_K__ && defined(Q4K_V3)
                 // the column-sum buffers are pass A scratch here; the group sums
                 // come from the mmul
                 static_assert(B_BLOCKS_LO * B_BLOCK_LIMBS * 2 >= 4608 &&
