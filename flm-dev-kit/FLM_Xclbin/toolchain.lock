@@ -97,6 +97,25 @@ LLVM_AIE_WHEEL_SHA256=85e374f32c44ee96d6eca29470bd23c07b22d78465c64ef41ac440fdc1
 # kept as a fallback, and because dropping it is a separate decision from the
 # kernel work that made it unnecessary.
 #
+# One of those pieces of kernel work is worth remembering, because the failure
+# it fixed is silent. LLVM_AIE_VERSION used to miscompile one kernel:
+#
+#   Gemma4/verify_decoding, kernels/attnx_score.cc (DESIGN=fused8
+#   FUSED8_ATTN=x, MODEL_TYPE=GEMMA4_E4B -> verify.xclbin)
+#
+# It compiled, linked and kept its addresses, so no check caught it, but the
+# attention scores came out wrong and the model emitted one token and then
+# <pad> for ever. No -O level helped: -O1 and -O2 gave nothing but <pad>, -O3
+# only made it rarer (word error 0.32 against 0.02). The trigger was the size
+# of one function, row_softmax, not any one construct: splitting that body into
+# two smaller functions makes LLVM_AIE_VERSION correct, and it does not matter
+# where the split falls. attnx_score.cc now keeps the lazy running-max update
+# in a `noinline` helper for that reason, which both Peano versions compile
+# correctly (word error 0.0202 either way). The Peano bug itself is still
+# there, unreported and unfixed; the kernel only stays clear of it, so a future
+# kernel that grows a function of that shape can hit it again.
+# UPSTREAM_PORT.md 6.6 has the full walk.
+#
 # It used to be required, and the history is worth keeping because it shows how
 # to read a stack failure. Two builds could not be made without it:
 #

@@ -2152,9 +2152,9 @@ both and says why:
 | the older one | `PEANO_INSTALL_DIR=$FLM_PEANO_INSTALL_DIR` | the Peano the FastFlowLM kernels were developed with |
 
 **Use the default, main's.** That is the decision for this port, and no build
-needs the older one any more (6.5). The older Peano is kept as a fallback only.
-This section is the part you need while porting a unit; `toolchain.lock` has
-the full reasoning and the exact version strings.
+needs the older one any more (6.5, 6.6). The older Peano is kept as a fallback
+only. This section is the part you need while porting a unit; `toolchain.lock`
+has the full reasoning and the exact version strings.
 
 ### 6.1 What changing Peano does and does not change
 
@@ -2302,6 +2302,84 @@ full, go and read what the deepest function is doing.
 Keep `-ffunction-sections -fdata-sections -fstack-size-section` (step 3)
 whichever Peano you use: without them aiecc cannot measure and only warns,
 which means a real overrun would pass silently.
+
+### 6.6 The kernel main's Peano got wrong, and how it was reshaped
+
+A stack error is loud. A miscompile is not, and this port had one:
+
+    Gemma4/verify_decoding, kernels/attnx_score.cc
+    DESIGN=fused8 FUSED8_ATTN=x FUSED8_STAGE=full MODEL_TYPE=GEMMA4_E4B
+    -> verify.xclbin of gemma4-mtp:e4b
+
+On main's Peano this object built clean, linked clean, and every buffer address
+still matched `rtp_expected/`. Nothing in the build said a word. On hardware the
+model wrote one correct token and then `<pad>` for ever, for text, audio and
+image prompts alike, and decode fell from about 29 to about 13 tokens a second
+because no speculation was ever accepted. `attnx_score` computes q.K^T and the
+masked online softmax for global attention, so a wrong result there poisons
+every decode step.
+
+How it was pinned down, in case the next one needs the same walk:
+
+1. Rebuild the unit unchanged and reproduce the failure, so the bug is in the
+   tree and not in the CI image.
+2. Swap one object at a time between a main-Peano build and an older-Peano
+   build of the **same** `fused8.mlir`, re-running aiecc each time. Replacing
+   only `attnx_score.o` fixes it; replacing the other five projection and RoPE
+   kernels does not.
+3. Check it is not the stack. The core measures 7168 of its declared 8192
+   bytes, and the tile is full to the byte (stack 8192 + q 32768 + k 16384 +
+   pa 1280 + pb 1280 = 59904, the pinned RTP address), so the stack could not
+   be raised anyway.
+4. Compare the two ELFs. `.data` addresses and sizes, the four exp LUT symbols,
+   `core_data` placement and both linker scripts are identical. Only `.text`
+   differs, and `getExpBf16` is byte-identical, so the lookup tables are not it.
+5. Narrow inside the file. Split `attnx_score.cc` into translation units, build
+   each with a different Peano and `ld -r` them back into one `attnx_score.o`.
+   This is the step that found it. The split is a measuring tool, not a fix: it
+   changes inlining, so a split that passes proves only where the fault lives.
+
+That walk ends at one function: `row_softmax`. Build it with the older Peano
+and everything else with main's, and the layer is correct; the other way round
+it is wrong. `exp64`, `exp8` and `attnx_score`'s own body are all fine on main's
+Peano, and `exp64`'s LLVM IR is identical between the two compilers.
+
+**The trigger is the size of the function, not any one construct.** Break
+`row_softmax` into two smaller functions and main's Peano compiles it
+correctly, and it does not matter where the break falls: out-of-lining the
+running-max update, or the `rowmax8` reduction, or the `exp64`-and-store tail
+each fix it on their own. So this is a codegen fault that one large function
+body triggers, not a bad lowering of one operation that could be avoided by
+writing that operation differently.
+
+What does **not** fix it: `-O1`, `-O2`, `-Os`, `-O3`, `-fno-strict-aliasing`,
+`-fno-unroll-loops`, `volatile` RTP reads, an opaque loop counter,
+`#pragma clang loop unroll(disable)`, or the `-mllvm` switches that turn off AIE
+alias analysis, pointer chaining and loop-aware scheduling. `-O0` and `optnone`
+do not build at all.
+
+`-O3` deserves its own warning, because it is the trap here. It makes the short
+text prompts look perfect and the test suite pass. It is still broken: word
+error 0.32 against the shipped kernel's 0.02, and the runtime 2.4x. The
+transcripts show the same `<pad>` collapse, just later and less often. **A pass
+is not the bar; the shipped kernel's accuracy number is.** Read the output, do
+not just read PASS.
+
+The fix in the tree is the smallest of those splits: the lazy running-max
+update is now a `noinline` helper, `lazy_max`, that `row_softmax` calls. The
+maths is unchanged, down to the `LAZY = 8.0f` threshold and the order of the
+operations, and the call costs nothing measurable (the ASR suite runs in 13.4 s
+either way). Both Peanos build it correctly, with word error 0.0202 and every
+RTP address, every other object and both linker scripts unchanged.
+
+Be clear about what that is: **the Peano bug is still there.** It has not been
+reported or fixed, and nothing in the build detects it. The kernel only keeps
+out of its way, which is why `lazy_max` carries a comment saying the `noinline`
+is load-bearing. A later edit that merges it back, or a new kernel that grows a
+function of that shape, can walk into the same silence.
+
+So before you call a ported unit done, run it. Building, matching addresses and
+passing a threshold are three things a miscompiled kernel can all do.
 
 ---
 

@@ -103,15 +103,18 @@ mlir-aie used to ship for the same job.
 ```bash
 export MLIR_AIE_DIR=$HOME/flm-toolchain/mlir-aie
 export PEANO_INSTALL_DIR=$HOME/flm-toolchain/peano/llvm-aie
+export FLM_PEANO_INSTALL_DIR=$HOME/flm-toolchain/peano-flm/llvm-aie
 source flm-dev-kit/FLM_Xclbin/setup.sh
 $PEANO_INSTALL_DIR/bin/clang++ --version | head -1    # clang version 22.0.0 (... ec00ccf6 ...)
 ```
 
-For the two builds that need the older Peano, point `PEANO_INSTALL_DIR` at the other folder for that
-build only:
+`FLM_PEANO_INSTALL_DIR` is the older Peano, kept for the two builds that still want it. No kernel
+here is built with it; every Makefile under `FLM_Xclbin` uses `PEANO_INSTALL_DIR`.
+
+For those two builds, point `PEANO_INSTALL_DIR` at the older folder for that build only:
 
 ```bash
-PEANO_INSTALL_DIR=$HOME/flm-toolchain/peano-flm/llvm-aie make bitstream MODEL_TYPE=SHARE
+PEANO_INSTALL_DIR=$FLM_PEANO_INSTALL_DIR make bitstream MODEL_TYPE=SHARE
 ```
 
 `setup.sh` activates the mlir-aie venv, works out where the wheel put the toolchain, and runs
