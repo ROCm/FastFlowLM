@@ -345,6 +345,9 @@ struct PhaseAccum {
     // npu_idle = scope_wall - busy_now_delta). Reusable by any engine for
     // fine-grained host<->device idle attribution; see busy_now() below.
     double total_busy_ms = 0.0;
+    // Runs submitted and not yet drained. APPENDED after every field above so the
+    // struct prefix stays binary-compatible with the shared singleton.
+    int in_flight_ = 0;
     void reset() {
         prefill_ms = decode_ms = other_ms = 0.0;
         prefill_n = decode_n = other_n = 0;
@@ -364,6 +367,18 @@ struct PhaseAccum {
             device_running = true;
             segment_start = std::chrono::steady_clock::now();
         }
+    }
+    // Submit-ahead: with more than one run outstanding the first drain does not mean
+    // the device went idle, so the segment has to stay open until the last one lands.
+    // Counted, not boolean, because note_flush() coalesces into an open segment.
+    void note_submitted() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        ++in_flight_;
+    }
+    bool note_drained_keep_open() {
+        std::lock_guard<std::mutex> lk(busy_accum_mu());
+        if (in_flight_ > 0) --in_flight_;
+        return in_flight_ > 0;
     }
     // Close the current device-busy segment when its draining stream wait returns.
     void note_busy_done() {

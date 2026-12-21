@@ -358,6 +358,7 @@ public:
             this->_setup_kernel();
         }
         hrx::run run = this->_create_hrx_run();
+        run.wait_for_this_run_only();
         std::array<bytes*, sizeof...(BoArgs)> bo_args = { bound_arg_buf(args)... };
         std::array<size_t, sizeof...(BoArgs)> bo_offs = { bound_arg_off(args)... };
         for (size_t i = 0; i < sizeof...(args); i++){

@@ -1006,6 +1006,7 @@ public:
     // exactly it even when later runs are already submitted behind it
     hrx_timeline_point_t point_{};
     bool have_point_ = false;
+    bool want_point_ = false;
 
     run() = default;
     explicit run(hrx_executable_t exe, uint32_t ord) : exe_(exe), ord_(ord) {}
@@ -1015,7 +1016,7 @@ public:
 
     run(const run& other)
         : exe_(other.exe_), ord_(other.ord_), binds_(other.binds_),
-          point_(other.point_), have_point_(other.have_point_) {
+          point_(other.point_), have_point_(other.have_point_), want_point_(other.want_point_) {
         if (exe_) hrx_executable_retain(exe_);
     }
 
@@ -1028,12 +1029,13 @@ public:
         binds_ = other.binds_;
         point_ = other.point_;
         have_point_ = other.have_point_;
+        want_point_ = other.want_point_;
         return *this;
     }
 
     run(run&& other) noexcept
         : exe_(other.exe_), ord_(other.ord_), binds_(std::move(other.binds_)),
-          point_(other.point_), have_point_(other.have_point_) {
+          point_(other.point_), have_point_(other.have_point_), want_point_(other.want_point_) {
         other.exe_ = nullptr;
         other.have_point_ = false;
     }
@@ -1046,10 +1048,16 @@ public:
         binds_ = std::move(other.binds_);
         point_ = other.point_;
         have_point_ = other.have_point_;
+        want_point_ = other.want_point_;
         other.exe_ = nullptr;
         other.have_point_ = false;
         return *this;
     }
+
+    /// \brief Make start() record this run's timeline position so wait() drains only
+    ///        this run. For a caller that keeps more than one run in flight; everyone
+    ///        else wants wait() to drain the whole stream.
+    void wait_for_this_run_only() { want_point_ = true; }
 
     void add_binding(hrx_buffer_t b, size_t size) {
         binds_.push_back({b, 0, size});
@@ -1099,19 +1107,27 @@ public:
                        std::chrono::steady_clock::now());
         if (!hrx_report(s, "run::start hrx_stream_flush")) {
             ph_accum().note_flush();  // device starts executing at submit
-            // Where this run lands on the stream's timeline. Only needed to wait for
-            // it specifically, which only submit-ahead does; it costs a load.
-            have_point_ = hrx_status_is_ok(
-                hrx_stream_get_timeline_position(rt().stream, &point_));
-            ph_accum().note_submitted();
+            // Where this run lands on the stream's timeline, so wait() can drain
+            // exactly it. Opt-in: hrx_stream_wait() drains everything submitted, and
+            // a caller that submits two runs before waiting relies on that -- waiting
+            // for only the first would hand it an output the device has not written.
+            if (want_point_) {
+                have_point_ = hrx_status_is_ok(
+                    hrx_stream_get_timeline_position(rt().stream, &point_));
+                ph_accum().note_submitted();
+            }
         }
     }
 
     ert_cmd_state wait() {
         const auto _t_w = std::chrono::steady_clock::now();
-        const bool last = !ph_accum().note_drained_keep_open();
-        hrx_status_t s = have_point_ ? timed_stream_wait_on(point_, last)
-                                     : timed_stream_wait();
+        hrx_status_t s;
+        if (have_point_) {
+            const bool last = !ph_accum().note_drained_keep_open();
+            s = timed_stream_wait_on(point_, last);
+        } else {
+            s = timed_stream_wait();
+        }
         // the drain closes the device-busy segment; anything after it is host-only
         const auto _t_mk = std::chrono::steady_clock::now();
         tracer().slice("dispatch", "stream wait", _t_w, _t_mk);

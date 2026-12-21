@@ -4,6 +4,8 @@
 /// \file flint_prefill.cpp
 /// \brief Batched prefill of Flint 1.1 (40B-A2.5B), see flint_prefill.hpp
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <future>
 #include <iostream>
 #include "flint_prefill.hpp"
@@ -21,6 +23,10 @@ const bool mm_forced_host = std::getenv("FLINT_MM_HOST") != nullptr;
 // back on the staging path on its own; 0 is the old behaviour throughout.
 enum { BIND_KVQ_Y = 1, BIND_KVQ_X = 2, BIND_O_Y = 4, BIND_O_X = 8, BIND_ATTN_O = 16, BIND_ALL = 31 };
 const int direct_bind = std::getenv("FLINT_DIRECT_BIND") ? std::atoi(std::getenv("FLINT_DIRECT_BIND")) : BIND_ALL;
+// FLINT_SUBMIT_AHEAD: batched expert runs the dispatch thread may have on the stream
+// at once. 1 is submit-then-drain, which is what this always did.
+const int submit_ahead = std::max(1, std::getenv("FLINT_SUBMIT_AHEAD")
+                                     ? std::atoi(std::getenv("FLINT_SUBMIT_AHEAD")) : 1);
 // FLINT_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("FLINT_MM_CHECK") ? std::atoi(std::getenv("FLINT_MM_CHECK")) : 0;
 // FLINT_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
@@ -640,18 +646,85 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     // Syncs: x is flushed by gather and the down output invalidated by scatter, on
     // this thread while the NPU runs another projection; the hidden rows are the
     // NPU's alone (fused GLU), so they are never synced (host GLU: by the runs).
-    std::future<void> npu;   // the run in flight
+    // One dispatch thread, because the runtime stream is a single in-order queue:
+    // every submit and every wait has to happen on the same thread. The main thread
+    // keeps gathering and scattering while it blocks.
+    //
+    // submit_ahead > 1 lets it put the next run on the stream before draining the
+    // previous one, so hrx_stream_dispatch and hrx_stream_flush (292 ms per forward
+    // in the trace, all of it npu_idle) run while the device is still executing. It
+    // completes the oldest run when it is at depth or has nothing left to submit, so
+    // a wait can never deadlock behind a launch that has not happened yet.
+    struct item_t {
+        int id; buffer<bf16>* y; buffer<bf16>* x; unsigned sync; hrx::run run;
+    };
+    std::mutex dq_mu;
+    std::condition_variable dq_cv, done_cv;
+    std::deque<item_t> dq_pending, dq_live;
+    long long dq_launched = 0, dq_done = 0;
+    bool dq_stop = false;
+    std::exception_ptr dq_err;
+    std::thread dispatcher([&] {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(dq_mu);
+            dq_cv.wait(lk, [&] { return dq_stop || !dq_pending.empty() || !dq_live.empty(); });
+            if (dq_stop && dq_pending.empty() && dq_live.empty()) return;
+            const bool can_submit = !dq_pending.empty() && (int)dq_live.size() < submit_ahead;
+            try {
+                if (can_submit) {
+                    item_t it = std::move(dq_pending.front());
+                    dq_pending.pop_front();
+                    lk.unlock();
+                    ready[it.id].get();
+                    it.run = overlay->submit_batch(it.id, *it.y, *it.x, *buf.proj, it.sync);
+                    lk.lock();
+                    dq_live.push_back(std::move(it));
+                    continue;
+                }
+                if (dq_live.empty()) continue;
+                item_t it = std::move(dq_live.front());
+                dq_live.pop_front();
+                lk.unlock();
+                overlay->complete_batch(it.id, *it.y, *it.x, *buf.proj, it.sync, it.run);
+                lk.lock();
+            } catch (...) {
+                if (!lk.owns_lock()) lk.lock();
+                dq_err = std::current_exception();
+                dq_pending.clear();
+                dq_live.clear();
+                dq_done = dq_launched;
+                done_cv.notify_all();
+                return;
+            }
+            ++dq_done;
+            done_cv.notify_all();
+        }
+    });
     auto launch = [&](int id, buffer<bf16>* y, buffer<bf16>* x, unsigned sync) {
-        npu = std::async(std::launch::async, [&, id, y, x, sync] {
-            ready[id].get();
-            overlay->run_batch(id, *y, *x, *buf.proj, sync);
-        });
+        std::lock_guard<std::mutex> lk(dq_mu);
+        dq_pending.push_back(item_t{id, y, x, sync, hrx::run()});
+        ++dq_launched;
+        dq_cv.notify_one();
     };
     const unsigned up_sync = host_glu ? overlay_t::SYNC_Y : overlay_t::SYNC_NONE;
     const unsigned down_sync = host_glu ? overlay_t::SYNC_X : overlay_t::SYNC_NONE;
+    long long dq_waited = 0;
     auto wait_npu = [&] {
-        npu.get();
+        const long long want = ++dq_waited;
+        {
+            std::unique_lock<std::mutex> lk(dq_mu);
+            done_cv.wait(lk, [&] { return dq_done >= want || dq_err; });
+        }
         lap(S_MM_EXPERT, t);
+    };
+    auto dq_join = [&] {
+        {
+            std::lock_guard<std::mutex> lk(dq_mu);
+            dq_stop = true;
+            dq_cv.notify_all();
+        }
+        dispatcher.join();
+        if (dq_err) std::rethrow_exception(dq_err);
     };
 
     // gather: each real row is its token's normed input. Streaming stores: the host
@@ -798,17 +871,24 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     for (int g = 0; g < G; g++) {
         if (g + 1 < G) launch(2 * (g + 1), up_out(g + 1), xs[g + 1], up_sync);
         glu(g);
+        // Submit-ahead: queue the down run before draining the up run above it, so the
+        // dispatch thread has two on the stream and builds the second while the device
+        // runs the first. Same submission order either way, so the waits still line up
+        // one-to-one with the launches; only where the launch sits moves.
+        if (submit_ahead > 1) launch(2 * g + 1, xs[g], hs[g], down_sync);
         if (g + 1 < G) {
             wait_npu();
             check(g + 1, true);
         }
-        launch(2 * g + 1, xs[g], hs[g], down_sync);   // down into the x buffer, which up_gate is done with
+        // down into the x buffer, which up_gate is done with
+        if (submit_ahead == 1) launch(2 * g + 1, xs[g], hs[g], down_sync);
         if (g >= 1) scatter(g - 1);
         if (g + 2 < G) gather(g + 2);
         wait_npu();
         check(g, false);
     }
     scatter(G - 1);
+    dq_join();
     writer.get();
 }
 

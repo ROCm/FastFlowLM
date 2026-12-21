@@ -6,7 +6,11 @@
 set -euo pipefail
 
 WT=/home/nod/avarma_repro/worktree_for_flint_prefill_perf
-export HRX_HOME=${HRX_HOME:-/home/nod/avarma_repro/worktree_for_flint_prefill_perf/hrx-system/build/hrx-install}
+# The SHIPPED runtime (FastFlow-SDK's hrx-install), which is what every number in
+# task.md was measured against. Point HRX_HOME at a locally built hrx-install to
+# measure an HRX change -- and check it actually initialises first, because a build
+# with the amdgpu HAL driver compiled in fails hrx_gpu_initialize on this box.
+export HRX_HOME=${HRX_HOME:-/home/nod/avarma_repro/FastFlow-SDK/build/hrx-install}
 export FLM_HRX_LIBDIR="$HRX_HOME/lib"
 export FLM_ENGINE_LIBDIR="$WT/FastFlowLM/src/lib/hrx"
 export FLM_CONFIG_PATH="$WT/FastFlowLM/src/model_list.json"
