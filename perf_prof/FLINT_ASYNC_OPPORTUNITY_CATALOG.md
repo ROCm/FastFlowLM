@@ -251,3 +251,31 @@ since a group's sync cost becomes proportional to its live rows.
 Each follows the standing loop: one change per commit, rebuild the engine, prefill hash
 must match `970 -> b67f6026baa21ae2` / `1938 -> ac64eb9c6f672c03`, 20 iters, 0 wedges,
 delta recorded here and in `task.md`.
+
+---
+
+## Outcomes, 2026-12-21
+
+Measured on branch `avarma/flint_prefill_perf` against a locally built hrx-system at
+`1cd2913922`. Bar: logits hash bit-identical, 0 wedges, 20-iteration TTFT medians.
+
+| candidate | verdict | delta (970 / 1938) |
+|---|---|---|
+| A — sync only the live rows | **landed**, 4 commits | cumulative −12.80% / −10.21% with the staging-copy removal below |
+| staging copies (not in the original list) | **landed** `34c1eb1f4`, `f41607a7a` | host copies 165.9 → 39.4 ms per forward |
+| D — stop rewriting the op config | **measured, blocked** `aef73fdc8` | −13.7% / −10.7% but 7 of 40 forwards wedge |
+| host-side parallel efficiency | **rejected** `9f0ba0112` | +5% / +3% slower; the cores are taken, not asleep |
+| B, C — source-HRX per-call sync and flush cost | open | — |
+
+Three things the implementation round changed about the list itself:
+
+1. **The coherence rule that makes direct binding safe.** A host write to a buffer a later
+   dispatch will *write* must be recorded with `sync_range_to_device_exact`, or its dirty cache
+   lines are written back over the device's DMA result. Any future candidate that stops staging
+   a buffer and starts binding it has to satisfy this; the failure is intermittent.
+2. **Host parallel efficiency is not available.** Candidates priced on "this stage only uses
+   11 of 24 cores" should be re-read: the batch writer thread alone is ~800 ms of a forward, so
+   the machine is full. Only removing host work helps, not scheduling it differently.
+3. **D is the single biggest lever and its blocker is not understood yet.** The amdxdna HAL
+   context cache has been *ruled out* by instrumentation (0 events across a run with 7 wedges).
+   The next measurement is `shim/linux/kmq/hwctx.*` and the native KMQ device, not the cache.

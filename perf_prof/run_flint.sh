@@ -6,7 +6,7 @@
 set -euo pipefail
 
 WT=/home/nod/avarma_repro/worktree_for_flint_prefill_perf
-export HRX_HOME=${HRX_HOME:-/home/nod/avarma_repro/worktree_for_new_total_perf_improve/hrx-system/build/hrx-install}
+export HRX_HOME=${HRX_HOME:-/home/nod/avarma_repro/worktree_for_flint_prefill_perf/hrx-system/build/hrx-install}
 export FLM_HRX_LIBDIR="$HRX_HOME/lib"
 export FLM_ENGINE_LIBDIR="$WT/FastFlowLM/src/lib/hrx"
 export FLM_CONFIG_PATH="$WT/FastFlowLM/src/model_list.json"
