@@ -38,6 +38,24 @@
 #include "typedef.hpp"
 #include "verify/muse_lm8.hpp"
 #include "verify/muse_verify_sequence.hpp"
+#include "utils/hybrid_state.hpp"
+
+/// a prefix-cache state of the engine with a drafter: the K/V rows and the drafter's context, so a restore drafts what
+/// the saved sequence would (filled -1: none saved, the drafter starts over)
+struct FLM_ENGINE_LOCAL muse_saved_state : hybrid_engine_state {
+    using hybrid_engine_state::hybrid_engine_state;
+    muse_dflash2::drafter::context df;
+
+protected:
+    bool save_more(state_out& out) const override {
+        out.pod(df.base).pod(df.filled).vec(df.kv);
+        return out.ok();
+    }
+    bool load_more(state_in& in) override {
+        in.pod(df.base).pod(df.filled).vec(df.kv);
+        return in.ok();
+    }
+};
 
 /// one host thread: a cycle's commit job (the next cycle's verify sequences, runs and rope rows) runs on it while
 /// the next cycle drafts on the NPU

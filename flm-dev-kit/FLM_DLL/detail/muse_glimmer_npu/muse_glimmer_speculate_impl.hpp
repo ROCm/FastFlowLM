@@ -246,6 +246,87 @@ void muse_glimmer_npu::Impl::spec_forget(int L, bool reset) {
     }
 }
 
+int muse_glimmer_npu::Impl::spec_sync_drafter(int pos) {
+#if defined(FLM_USE_HRX)
+    (void)pos;
+    throw std::runtime_error("no drafter on HRX");
+#else
+    muse_spec& s = *this->spec;
+    int ext_rows = 0;
+    const int D = s.D, NTAP = s.NTAP;
+    // the array to the drafter, cold: another context may have run since
+    {
+        xrt::runlist rl = s.vmgr->create_runlist();
+        rl.add(s.vll.make_run("cold_draft"));
+        spec_run_window(rl, "draft");
+    }
+    if (s.df_reset_pending) {
+        s.df->reset();
+        s.df_reset_pending = false;
+    }
+    const int have = std::min(s.df->context_length(), pos);
+    if (have < pos) {
+        if (s.tap_hi == pos && s.tap_lo < pos) {
+            const int from = std::max(have, s.tap_lo);
+            if (from > have) s.df->restart(from);
+            ext_rows = pos - from;
+            s.ext.resize((size_t)ext_rows * NTAP * D);
+            for (int p = from; p < pos; p++) {
+                const uint16_t* src = s.tap_row(p);
+                float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
+                for (int i = 0; i < NTAP * D; i++) dst[i] = spec_bf_bits(src[i]);
+            }
+            s.df->extend(from, ext_rows, s.ext.data());
+        } else {
+            // tokens ran without taps (one-token decode): the drafter starts over at the anchor
+            s.df->restart(pos);
+            s.sc.restarts++;
+        }
+    } else if (s.df->context_length() != pos) {
+        s.df->extend(pos, 0, nullptr);
+    }
+    return ext_rows;
+#endif
+}
+
+void muse_glimmer_npu::Impl::spec_save_drafter(hybrid_engine_state& state) {
+    auto* st = dynamic_cast<muse_saved_state*>(&state);
+    if (!st) return;
+    st->df = {};
+    if (!this->spec) return;
+    muse_spec& s = *this->spec;
+    if (!s.ready || !s.df || s.df_broken || this->current_context_length <= 0) return;
+    // its taps go in now, as the next cycle would put them
+    try {
+        spec_sync_drafter(this->current_context_length);
+        s.df->save_context(st->df);
+    } catch (const std::exception& e) {
+        header_print_r("WARNING", std::string("muse: the DFlash2 drafter failed (") + e.what() + "); decoding one token at a time");
+        s.df_broken = true;
+        st->df = {};
+    }
+}
+
+void muse_glimmer_npu::Impl::spec_load_drafter(const hybrid_engine_state& state) {
+    if (!this->spec) return;
+    muse_spec& s = *this->spec;
+    const auto* st = dynamic_cast<const muse_saved_state*>(&state);
+    const int L = this->current_context_length;
+    if (st && s.ready && s.df && !s.df_broken && st->df.filled == L && L > 0) {
+        try {
+            s.df->load_context(st->df);
+            s.tap_lo = s.tap_hi = L;
+            s.df_reset_pending = false;
+            s.reply_cycles = s.reply_tokens = 0;
+            s.reply_off = false;
+            return;
+        } catch (const std::exception&) {
+            // a misshapen one: start over
+        }
+    }
+    spec_forget(L, true);
+}
+
 void muse_glimmer_npu::Impl::spec_wait() {
     if (!this->spec) return;
     muse_spec& s = *this->spec;
@@ -352,36 +433,7 @@ void muse_glimmer_npu::Impl::speculate_cycle(int last_token, int max_draft, std:
     spec_clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, tw, tl;
     try {
         // the array to the drafter, cold: another context may have run since
-        {
-            xrt::runlist rl = s.vmgr->create_runlist();
-            rl.add(s.vll.make_run("cold_draft"));
-            spec_run_window(rl, "draft");
-        }
-        if (s.df_reset_pending) {
-            s.df->reset();
-            s.df_reset_pending = false;
-        }
-        const int have = std::min(s.df->context_length(), pos);
-        if (have < pos) {
-            if (s.tap_hi == pos && s.tap_lo < pos) {
-                const int from = std::max(have, s.tap_lo);
-                if (from > have) s.df->restart(from);
-                ext_rows = pos - from;
-                s.ext.resize((size_t)ext_rows * NTAP * D);
-                for (int p = from; p < pos; p++) {
-                    const uint16_t* src = s.tap_row(p);
-                    float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
-                    for (int i = 0; i < NTAP * D; i++) dst[i] = spec_bf_bits(src[i]);
-                }
-                s.df->extend(from, ext_rows, s.ext.data());
-            } else {
-                // tokens ran without taps (one-token decode): the drafter starts over at the anchor
-                s.df->restart(pos);
-                s.sc.restarts++;
-            }
-        } else if (s.df->context_length() != pos) {
-            s.df->extend(pos, 0, nullptr);
-        }
+        ext_rows = spec_sync_drafter(pos);
         t1 = spec_clk::now();
         const bf16* a = this->embedding->w.data() + (size_t)last_token * D;
         for (int i = 0; i < D; i++) s.anchor_emb[i] = (float)a[i];

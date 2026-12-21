@@ -145,6 +145,14 @@ struct muse_glimmer_npu::Impl{
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
     /// @brief the taps end at L (tokens ran without them); reset: the drafter starts over too (a new context)
     void spec_forget(int L, bool reset);
+    /// @brief the drafter's context up to `pos` (the anchor), as a cycle at pos starts: the taps of the positions run
+    ///        since its last extend, or a restart at pos; the rows extended
+    int spec_sync_drafter(int pos);
+    /// @brief read_state: the drafter's context at the context length into the state (a muse_saved_state)
+    void spec_save_drafter(hybrid_engine_state& state);
+    /// @brief write_state, after the K/V rows: the saved drafter context back when it is at the context length, else
+    ///        spec_forget(reset)
+    void spec_load_drafter(const hybrid_engine_state& state);
     /// @brief waits for the last cycle's commit job
     void spec_wait();
     /// @brief before anything else uses the caches: spec_wait, the verify rows past the context zeroed again and

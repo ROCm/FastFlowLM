@@ -425,7 +425,11 @@ std::vector<muse_kv_ref> muse_glimmer_npu::Impl::kv_refs() {
 }
 
 std::unique_ptr<hybrid_engine_state> muse_glimmer_npu::Impl::new_state() {
-    return kv_rows_new_state(desc.num_hidden_layers, kv_layout());
+    const kv_row_layout l = kv_layout();
+    if (!spec || !spec->df || !l.valid()) return kv_rows_new_state(desc.num_hidden_layers, l);
+    // the drafter's context counts as fixed: at most its window, whatever the length
+    return std::make_unique<muse_saved_state>(spec->df->context_bytes(muse_glimmer_desc::MAX_CONTEXT),
+                                              desc.num_hidden_layers * (l.DK + l.DV) * sizeof(bf16));
 }
 
 int muse_glimmer_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
@@ -433,7 +437,9 @@ int muse_glimmer_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) 
                           + ", K/V rows from " + std::to_string(kv_from));
     spec_settle(false);
     std::vector<muse_kv_ref> refs = kv_refs();
-    return kv_rows_read(state, refs, kv_layout(), current_context_length, kv_from);
+    const int length = kv_rows_read(state, refs, kv_layout(), current_context_length, kv_from);
+    if (length >= 0) spec_save_drafter(state);
+    return length;
 }
 
 int muse_glimmer_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
@@ -453,7 +459,7 @@ int muse_glimmer_npu::Impl::write_state(const hybrid_engine_state& state) {
     header_print_r("FLM", "Writing state at context length " + std::to_string(length));
     is_checkpoint_valid = false;
     set_context_length(length);
-    spec_forget(current_context_length, true);
+    spec_load_drafter(state);
     return current_context_length;
 }
 

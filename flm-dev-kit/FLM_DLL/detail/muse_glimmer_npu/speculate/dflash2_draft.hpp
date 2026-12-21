@@ -116,6 +116,17 @@ public:
     void restart(int pos);
     /// \brief positions whose K/V are known: [0, context_length())
     int context_length() const;
+    /// \brief the context a later draft can attend to (a prefix-cache state): positions [base, filled), their K and V
+    ///        rows per layer, [NL][K, V][filled - base][KVD] fp32
+    struct context {
+        int base = 0, filled = -1;
+        std::vector<float> kv;
+    };
+    void save_context(context& c) const;
+    /// \brief the context of save_context() back, the backend's ring as extend() leaves it; throws on a misshapen one
+    void load_context(const context& c);
+    /// \brief the bytes of a saved context at context length `length` (at most the window's)
+    size_t context_bytes(int length) const;
     /// \brief the taps of positions [pos0, pos0 + n) ([n][NTAP][D] fp32, the target's; dims()) into the context K/V.
     ///        pos0 <= context_length(): rows from it on are recomputed (a rollback); a pos0 beyond it drops the older
     ///        context (the taps kept by the target are a window)
