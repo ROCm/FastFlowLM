@@ -279,3 +279,33 @@ Three things the implementation round changed about the list itself:
 3. **D is the single biggest lever and its blocker is not understood yet.** The amdxdna HAL
    context cache has been *ruled out* by instrumentation (0 events across a run with 7 wedges).
    The next measurement is `shim/linux/kmq/hwctx.*` and the native KMQ device, not the cache.
+
+
+## Correction and close-out, 2026-12-21 (end of round)
+
+The "Outcomes, 2026-12-21" table above was measured across two different HRX installs and is
+superseded. Re-run back to back against the shipped
+`FastFlow-SDK/build/hrx-install`, 20 iterations, both hashes exact in all 40 forwards, 0
+retried dispatches:
+
+| | 970 tok | 1938 tok |
+|---|---|---|
+| baseline `5f05da0ab` | 2.6194 | 3.5036 |
+| head `c824ed304` | 2.2426 | 3.0372 |
+| delta | **−14.39%** | **−13.31%** |
+
+Added since: **`FLINT_SUBMIT_AHEAD`** (`c824ed304`), default 1. Depth 2 is a wash
+(−0.45% / +0.17%) because `hrx_stream_wait()` drains the whole stream, so draining the older
+run drains the newer one and the host work that used to overlap it runs after it instead.
+The per-run drain that would make it pay needs a primitive HRX does not have — nothing
+returns the timeline point that freshly flushed work will signal. That is now the
+best-specified HRX ask coming out of this round; the engine side is written, behind
+`FLINT_POINT_WAIT`.
+
+Also corrected: the amdxdna HAL context cache was **not** validly ruled out earlier — the
+instrumented runtime could not initialise, so its 0 trace events meant nothing. Measured
+properly it is quiet (4 creates at startup, 4 destroys at teardown, nothing in between), and
+the `FLINT_KEEP_OVERLAY_CFG` blocker is a KMQ dispatch timeout
+(`native_linux_kmq.cc:1509 DEADLINE_EXCEEDED, ert state 8`), 3–6 per 20 iterations against 0
+with the gate off. With that gate on the prize is **−26.4% / −22.3%** against baseline, so it
+remains the largest single lever in the list.
