@@ -58,8 +58,16 @@ endif()
 # ———————————————————————————————————————————————
 file(GLOB SOURCES
     "*.cpp"
+    "verify/*.cpp"
+    "speculate/*.cpp"
 )
-file(GLOB HEADERS "../../include/*.hpp" "*.hpp")
+file(GLOB HEADERS "../../include/*.hpp" "*.hpp" "verify/*.hpp" "speculate/*.hpp")
+
+# speculate/: the muse-glimmer1.5-dflash2 drafter uses AVX-512 BF16 intrinsics (see the Makefile). MSVC needs no flag for them.
+if(NOT MSVC)
+    file(GLOB SPEC_SOURCES "speculate/*.cpp")
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx512bf16")
+endif()
 
 
 # ———————————————————————————————————————————————

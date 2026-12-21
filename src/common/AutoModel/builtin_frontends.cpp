@@ -123,6 +123,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<MiniCPM5>(registry, "minicpm5");
     Register<Flint>(registry, "flint1.1");
     Register<MuseGlimmer>(registry, "muse-glimmer1.5");
+    Register<MuseGlimmer>(registry, "muse-glimmer1.5-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Qwen4>(registry, "qwen4");
     Register<Qwen4>(registry, "qwen4-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Nanbeige>(registry, "nanbeige");

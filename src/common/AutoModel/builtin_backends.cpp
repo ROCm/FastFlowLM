@@ -136,6 +136,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
     RegisterFlm<flint_npu>(registry, "flint1.1");
     RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");

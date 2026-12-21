@@ -835,6 +835,12 @@
         "xclbins-MuseGlimmer_dense_decoding"
       ]
     },
+    "MuseGlimmer/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_lm_head8"
+      ]
+    },
     "MuseGlimmer/lm_head_npu_bin": {
       "model_types": [],
       "artifacts": [
@@ -845,6 +851,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-MuseGlimmer_prefill_overlay"
+      ]
+    },
+    "MuseGlimmer/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_verify_layer"
+      ]
+    },
+    "MuseGlimmer/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_verify_switches"
       ]
     },
     "MuseGlimmer/vision_switches": {

@@ -161,6 +161,9 @@ void muse_glimmer_npu::Impl::load_weights(Q4NX& q4nx) {
 
     // the prefill's buffers and threads now, not in the first prompt's time to first token
     pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
+    // the DFlash2 drafter of a -dflash2 model (draft_model_path), and its verify
+    spec.reset();
+    spec_load(q4nx);
     if (time_host) std::cout << "[muse time] load " << us_between(t0, host_clock::now()) / 1000 << " ms" << std::endl;
     clear_context();
 }
@@ -176,6 +179,7 @@ void muse_glimmer_npu::Impl::set_context_length(int L) {
         kv_rows_zero(refs, kv_layout(), want, dirty_rows);
     }
     dirty_rows = want;
+    if (spec) spec->ctx_stale = false;   // the decode sequence is the context length's again
     if (!host_only) _prepare_decode();
 }
 
@@ -243,6 +247,14 @@ void muse_glimmer_npu::Impl::_run_tokens(const int* ids, int n) {
         muse_cpu::rms_norm_row(hidden.data() + (size_t)i * D, src, nullptr, D, desc.rms_norm_eps);
     }
     std::vector<muse_glimmer_layer_buffers> layers = _layer_buffers();
+    // the drafter's taps: the tapped layers' output rows
+    if (spec) {
+        pctx->on_layer = [this](int layer, const bf16* hs, int L_in, int pos0) {
+            if (spec_tapped(layer)) spec_taps(layer, hs, L_in, pos0);
+        };
+    } else {
+        pctx->on_layer = nullptr;
+    }
     pctx->forward(hidden.data(), n, current_context_length, layers, MAX_L);
     current_context_length += n;
 }
@@ -286,6 +298,9 @@ buffer<bf16> muse_glimmer_npu::Impl::forward(int id) {
     if (current_context_length >= (int)MAX_L) {
         throw std::runtime_error("muse_glimmer_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
     }
+    // one token without taps: the drafter restarts at the next cycle's anchor
+    spec_settle();
+    spec_forget(current_context_length + 1, false);
     const host_clock::time_point t0 = host_clock::now();
     const bf16* h;
     if (host_only) {
@@ -332,6 +347,7 @@ buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payloa
         throw std::runtime_error("muse_glimmer_npu: prompt of " + std::to_string(ids.size()) + " tokens does not fit the KV cache ("
                                  + std::to_string(current_context_length) + " of " + std::to_string(MAX_L) + " used)");
     }
+    spec_settle(false);   // the decode sequence is rebuilt at the end
     // the tower rows of the payload's images / videos, used by _run_tokens across the chunks
     image_rows.clear();
     video_rows.clear();
@@ -355,6 +371,7 @@ buffer<bf16> muse_glimmer_npu::Impl::prefill(std::vector<int>& ids, void* payloa
 
 buffer<bf16> muse_glimmer_npu::Impl::_gather_kv_row(int layer_idx, int kv, int idx) {
     assert(idx >= 0 && idx < (int)MAX_L);
+    spec_settle(false);
     if (kv_caches[layer_idx].has_bo()) kv_caches[layer_idx].sync_from_device();
     const size_t col_row = desc.kv_col_row();
     buffer<bf16> row(muse_glimmer_desc::ATTN_COLS * col_row);
@@ -381,7 +398,9 @@ int muse_glimmer_npu::Impl::restore() {
         header_print_r("FLM", "No valid checkpoint to restore");
         return -1;
     }
+    spec_settle(false);
     set_context_length(checkpoint_context_length);
+    spec_forget(current_context_length, true);
     return current_context_length;
 }
 
@@ -406,22 +425,31 @@ std::vector<muse_kv_ref> muse_glimmer_npu::Impl::kv_refs() {
 }
 
 std::unique_ptr<hybrid_engine_state> muse_glimmer_npu::Impl::new_state() {
-    return kv_rows_new_state(desc.num_hidden_layers, kv_layout());
+    const kv_row_layout l = kv_layout();
+    if (!spec || !spec->df || !l.valid()) return kv_rows_new_state(desc.num_hidden_layers, l);
+    // the drafter's context counts as fixed: at most its window, whatever the length
+    return std::make_unique<muse_saved_state>(spec->df->context_bytes(muse_glimmer_desc::MAX_CONTEXT),
+                                              desc.num_hidden_layers * (l.DK + l.DV) * sizeof(bf16));
 }
 
 int muse_glimmer_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
     header_print_r("FLM", "Reading state at context length " + std::to_string(current_context_length)
                           + ", K/V rows from " + std::to_string(kv_from));
+    spec_settle(false);
     std::vector<muse_kv_ref> refs = kv_refs();
-    return kv_rows_read(state, refs, kv_layout(), current_context_length, kv_from);
+    const int length = kv_rows_read(state, refs, kv_layout(), current_context_length, kv_from);
+    if (length >= 0) spec_save_drafter(state);
+    return length;
 }
 
 int muse_glimmer_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
+    spec_settle(false);
     std::vector<muse_kv_ref> refs = kv_refs();
     return kv_rows_write(state, refs, kv_layout(), MAX_L);
 }
 
 int muse_glimmer_npu::Impl::write_state(const hybrid_engine_state& state) {
+    spec_settle(false);
     std::vector<muse_kv_ref> refs = kv_refs();
     const int length = kv_rows_write(state, refs, kv_layout(), MAX_L);
     if (length < 0) {
@@ -431,12 +459,15 @@ int muse_glimmer_npu::Impl::write_state(const hybrid_engine_state& state) {
     header_print_r("FLM", "Writing state at context length " + std::to_string(length));
     is_checkpoint_valid = false;
     set_context_length(length);
+    spec_load_drafter(state);
     return current_context_length;
 }
 
 void muse_glimmer_npu::Impl::clear_context() {
     is_checkpoint_valid = false;
+    spec_settle(false);
     set_context_length(0);
+    spec_forget(0, true);
 }
 
 /// The KV block offsets scale with MAX_L, so each column's K and V block moves
@@ -447,6 +478,7 @@ void muse_glimmer_npu::Impl::update_max_length(uint32_t new_max) {
         header_print("FLM", "New length is not longer than the current length, no need to update!");
         return;
     }
+    spec_settle(false);
     const size_t col_row = desc.kv_col_row();
     const size_t rows = (size_t)current_context_length;
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
@@ -467,6 +499,18 @@ void muse_glimmer_npu::Impl::update_max_length(uint32_t new_max) {
     MAX_L = new_max;
     if (sequence) sequence->set_max_length(MAX_L);
     set_context_length(current_context_length);   // (NPU) new sequences, runs bound to the new caches
+#if !defined(FLM_USE_HRX)
+    // the verify's runs bind the caches and its sequences MAX_L
+    if (spec && spec->ready) {
+        try {
+            spec_make_verify();
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", std::string("muse: the DFlash2 verify failed at the new length (") + e.what() +
+                                          "); decoding one token at a time");
+            spec->df_broken = true;
+        }
+    }
+#endif
 }
 
 namespace {
@@ -599,7 +643,13 @@ void muse_glimmer_npu::Impl::_encode_vision(const muse_glimmer_payload_t& p, con
     }
 }
 
-muse_glimmer_npu::Impl::~Impl() = default;
+muse_glimmer_npu::Impl::~Impl() {
+    // the commit job uses the caches and the verify's BOs
+    try {
+        spec_wait();
+    } catch (...) {
+    }
+}
 
 // ===============================================
 // Externals for muse_glimmer_npu
@@ -650,7 +700,9 @@ int muse_glimmer_npu::video_tokens_for(int height, int width, int num_frames) {
 }
 
 void muse_glimmer_npu::set_context_length(int L) {
+    this->_impl->spec_settle(false);
     this->_impl->set_context_length(L);
+    this->_impl->spec_forget(L, true);
 }
 
 void muse_glimmer_npu::load_weights(Q4NX& q4nx) {
@@ -708,3 +760,6 @@ muse_glimmer_npu::~muse_glimmer_npu() {
 extern "C" const flm_state_api* muse_glimmer_npu_state_api(void* engine) {
     return hybrid_state_api<muse_glimmer_npu>(engine);
 }
+
+// the DFlash2 speculation hooks (muse_glimmer_speculate_impl.hpp)
+#include "muse_glimmer_speculate_impl.hpp"

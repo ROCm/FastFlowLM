@@ -439,6 +439,44 @@
                 "footprint": 29.7
             }
         },
+        "muse-glimmer1.5-dflash2": {
+            "30b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "base_model": "muse-glimmer1.5:30b",
+                "xclbin_folder": "Muse-Glimmer-1.5-30B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Muse-Glimmer-1.5-30B-DFlash2-NPU2",
+                "size": 1910561691,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "muse-glimmer1.5-dflash2",
+                    "think": true,
+                    "think_toggleable": false,
+                    "parameter_size": "30B+2.8B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 31.8
+            }
+        },
         "inkling-2": {
             "mini": {
                 "supported_platforms": ["aie2p"],

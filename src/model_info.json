@@ -6745,6 +6745,32 @@
             "path": "vision_weight.q4nx"
         }
     ],
+    "muse-glimmer1.5-dflash2:30b": [
+        {
+            "type": "file",
+            "oid": "f1d06f67c2fb1c673aa926311a9bc75bf877849c",
+            "size": 1200,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "54097c3065e92bac08e3344066d6e046ce127a0e",
+            "size": 1910152792,
+            "lfs": {
+                "oid": "2d7a0c566e31af6022d5b5fea29e11381dbb77905077f66a38518ed89ca39419",
+                "size": 1910152792,
+                "pointerSize": 135
+            },
+            "xetHash": "4a4785df1b1adc190bdd2c679d04df817e4b90a22233faca3052f26d304390ab",
+            "path": "dflash_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "42f62cf8278a60d8726b3704f37a4d335b414e26",
+            "size": 407699,
+            "path": "draft_vocab.txt"
+        }
+    ],
     "ornith1.5-dflash:9b": [
         {
             "type": "file",

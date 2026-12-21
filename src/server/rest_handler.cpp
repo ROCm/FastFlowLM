@@ -2377,7 +2377,7 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const bool is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
     const bool is_gpt_oss = (family == "gpt-oss");
     const bool is_hy_memory = (family == "hy-memory");
-    const bool is_muse = (family == "muse-glimmer1.5");
+    const bool is_muse = (family == "muse-glimmer1.5" || family == "muse-glimmer1.5-dflash2");
     std::optional<std::string> resolved_effort;
     if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
                                        error_message, is_muse)) {
@@ -3382,7 +3382,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
-            pre_is_muse = (family == "muse-glimmer1.5");
+            pre_is_muse = (family == "muse-glimmer1.5" || family == "muse-glimmer1.5-dflash2");
             pre_reads_template_think = family_reads_template_think(family);
             if (thinking_budget > 0) {
                 bool supported = false;

@@ -25,6 +25,7 @@
 ///       keeps the matmuls on the overlay; MUSE_ACC16_MIN_L=n only from n tokens.
 #pragma once
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,6 +53,10 @@ public:
     /// \param layers the decode buffers, one entry per layer
     /// \param MAX_L the KV cache length the caches were allocated with
     void forward(bf16* x, int L, int pos0, std::vector<muse_glimmer_layer_buffers>& layers, uint32_t MAX_L);
+
+    /// \brief when set, called by forward() after each layer with that layer's output x [L][D] (the residual stream,
+    ///        bf16) of positions pos0 .. pos0 + L - 1: the DFlash2 drafter's taps
+    std::function<void(int layer, const bf16* x, int L, int pos0)> on_layer;
 
     /// \brief at load: the scratch and the host pool's threads of a first forward()
     void prewarm(int L);

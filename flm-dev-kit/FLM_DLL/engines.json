@@ -265,10 +265,12 @@
     },
     "muse_glimmer_npu": {
       "families": [
-        "muse-glimmer1.5"
+        "muse-glimmer1.5",
+        "muse-glimmer1.5-dflash2"
       ],
       "models": [
-        "muse-glimmer1.5:30b"
+        "muse-glimmer1.5:30b",
+        "muse-glimmer1.5-dflash2:30b"
       ],
       "uses": []
     },

@@ -806,13 +806,22 @@ attention inside the hardware context of `vision_mm_acc16.xclbin` (about 0.1 ms 
 2.7 ms for a second context, two per layer; see `MuseGlimmer/vision_switches/README.md`). The engine uses it
 when it is in the folder and preemption is off; `MUSE_VISION_NO_SWITCH=1` turns it off.
 
+Speculative decoding (`muse-glimmer1.5-dflash2:30b`, which uses this folder) adds `verify.xclbin` with
+`muse_verify.switches`: one hardware context whose apps are the 8-row verify layer (`MuseGlimmer/verify_layer`,
+Q4_K projections and both attention kinds, appending the 8 rows' K/V to the decode caches), the 8-row Q4_K
+lm_head (`MuseGlimmer/lm_head8`, reading the decode `lm_head.xclbin` weights in place) and the drafter
+(`Qwen3_5/dflash2_layer`, head dim 128), switched by control packets (`MuseGlimmer/verify_switches` builds
+both; see its README). The XRT engine only.
+
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `muse_verify.switches` | `xclbins-MuseGlimmer_verify_switches` | Peano |
 | `muse_vision.switches` | `xclbins-MuseGlimmer_vision_switches` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
+| `verify.xclbin` | `xclbins-MuseGlimmer_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION` | Peano |
 | `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
 

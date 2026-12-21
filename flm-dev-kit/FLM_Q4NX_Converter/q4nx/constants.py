@@ -54,6 +54,7 @@ class ModelArch(IntEnum):
     MUSE_GLIMMER = auto()
     SWEEP_NEXT_EDIT = auto()
     QWEN35_DFLASH2 = auto()
+    MUSE_GLIMMER_DFLASH2 = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -136,6 +137,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.MUSE_GLIMMER: ["muse-glimmer", "muse_glimmer"],
     # Read from the HF safetensors by convert_qwen35_dflash2.py, never detected from a GGUF.
     ModelArch.QWEN35_DFLASH2: [],
+    # Read by convert_muse_glimmer_dflash2.py (QAT GGUF or HF safetensors), never auto-detected.
+    ModelArch.MUSE_GLIMMER_DFLASH2: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -185,4 +188,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.FLINT: "flint.json",
     ModelArch.MUSE_GLIMMER: "muse_glimmer.json",
     ModelArch.QWEN35_DFLASH2: "qwen3.5_dflash2.json",
+    ModelArch.MUSE_GLIMMER_DFLASH2: "muse_glimmer_dflash2.json",
 }

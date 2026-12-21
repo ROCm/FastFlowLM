@@ -46,6 +46,6 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Bonsai](bonsai_results/) (`bonsai:8b` FLM v1.0.17 or later)
 - [Flint](flint_results/) (FLM v1.0.17 or later)
 - [Ornith](ornith1.5_results/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
-- [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later)
+- [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` too)
 
 Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper) and notes about the test setup and hardware. 

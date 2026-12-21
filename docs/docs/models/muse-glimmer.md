@@ -86,3 +86,50 @@ Server mode reads a video given as a `video_url` content part: `{"type": "video_
 ℹ️ Released under the [Apache License 2.0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/LICENSE), together with Meta's [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/USAGE_POLICY.md) (a list of prohibited uses).
 
 ---
+
+## 🧩 Model Card: [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) with the [DFlash 2 draft](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`muse-glimmer1.5:30b`](#-model-card-meta-modelsmuse-glimmer-15-30b-gguf), decoded with Meta's DFlash 2 draft (`Muse-Glimmer-1.5-30B-assistant`). The draft reads features of five layers of the main model, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** 2.5x the decode speed of `muse-glimmer1.5:30b` over 104 mixed prompts (8.7 against 3.5 tokens per second; math and tool calls about 4x) ([benchmarks](https://fastflowlm.com/docs/benchmarks/muse-glimmer1.5_results/))
+- **Think / Tool Calling / Vision / Video / Prefix cache:** as `muse-glimmer1.5:30b`
+- **Packages:** two downloads. The main weights are the `muse-glimmer1.5:30b` package (`Muse-Glimmer-1.5-30B-NPU2`); the draft is [`Muse-Glimmer-1.5-30B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-DFlash2-NPU2) (1822 MiB). `flm pull muse-glimmer1.5-dflash2:30b` downloads whichever is missing
+- **Draft:** 5 layers, Meta's quantization-aware-trained Q4_K weights (from the [GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)), a 65,536-token output vocabulary (the tokens that make up almost all replies) (the main model still checks every token over the full vocabulary)
+- **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **License:** the draft is [Apache-2.0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/blob/main/LICENSE) with Meta's [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/blob/main/USAGE_POLICY.md), as the main model
+- **FastFlowLM:** 1.0.17 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run muse-glimmer1.5-dflash2:30b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve muse-glimmer1.5-dflash2:30b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run muse-glimmer1.5-dflash2:30b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function with a docstring, decoding about 2.8x faster than with `muse-glimmer1.5:30b`.
+
+📝 **Note:**
+
+- **Memory:** about 2 GB more than `muse-glimmer1.5:30b` (the draft's weights and its 2048-token window); a system with 64 GB of RAM or more.
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding, so the reply follows the request as without speculation.
+- Greedy output can differ from `muse-glimmer1.5:30b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Accuracy is the same: against the BF16 model, mean KL divergence 0.0244 and the same top token at 95.0% of the positions (`muse-glimmer1.5:30b`: 0.0238 and 95.1%) ([benchmarks](https://fastflowlm.com/docs/benchmarks/muse-glimmer1.5_results/)).
+- Speculation is only worth it when the draft is right often enough: after 8 steps of a reply with too few tokens per step, the engine decodes the rest of that reply one token at a time.
+- The draft sees the last 2048 tokens of the conversation. Its state is saved with the prompt (server mode prefix cache), so a reused prompt drafts exactly as a fresh one.
+- Long context gains less: with 25k tokens of context the tag decodes about 1.5x to 2.1x as fast as `muse-glimmer1.5:30b`.
+- `FLM_DISABLE_SPECULATION=1` in the environment loads the draft but decodes one token at a time: the tag then answers exactly like `muse-glimmer1.5:30b`.
+- Part of each step runs on the CPU, so heavy foreign CPU load slows decoding. Speculative decoding needs the XRT runtime; under HRX the tag decodes one token at a time.
+- `flm remove muse-glimmer1.5-dflash2:30b` removes only the draft package; `muse-glimmer1.5:30b` stays installed.
+
+---
