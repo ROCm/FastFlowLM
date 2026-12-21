@@ -44,8 +44,11 @@ public:
     /// \param npu_lock held during each call: the engine's lock of the NPU (nullptr: a lock of its own)
     /// \param sw the control-packet switches loaded in mgr's context (qwen3_asr_launch::load): the attention then runs in that
     /// context and attn_mgr is not used; nullptr: attn_mgr's own context
+    /// \param attn_min_rows the prompt rows from which the NPU runs the attention (QWEN3_ASR_NPU_ATTENTION_MIN wins); < 0:
+    /// ATTN_MIN_SWITCHES on the switches, 1024 on attn_mgr's context
     qwen3_asr_prefill_npu(npu_app_manager* mgr, const layout& l, std::vector<buffer<u8>>& weights, npu_app_manager* attn_mgr = nullptr,
-                          std::mutex* npu_lock = nullptr, std::unique_ptr<qwen3_asr_launch::switches> sw = nullptr);
+                          std::mutex* npu_lock = nullptr, std::unique_ptr<qwen3_asr_launch::switches> sw = nullptr,
+                          int64_t attn_min_rows = -1);
     /// the attention runs on the NPU for long enough prompts (in attn.xclbin's context or on the switches)
     bool npu_attention() const { return attn_app_ != nullptr; }
     bool switches() const { return sw_ != nullptr; }
@@ -104,7 +107,11 @@ private:
     // that of a prompt of QWEN3_ASR_NPU_ATTENTION_MIN rows: 1024 between two contexts (below, the two switches per layer
     // between prefill.xclbin and attn.xclbin, ~2.5 ms each, cost more than the CPU attention), less on the switches
     int64_t attn_min_work_ = 0;
+
+public:
     static constexpr int64_t ATTN_MIN_SWITCHES = 384;
+
+private:
     buffer<u16> attn_q_, attn_kv_, attn_y_;
     std::mutex own_mu_;
     std::mutex& mu_;
