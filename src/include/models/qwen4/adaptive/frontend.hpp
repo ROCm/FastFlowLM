@@ -120,6 +120,11 @@ public:
     bool manages_prefix_cache() const override { return true; }
     bool thinking_enabled() const override { return false; }
     bool tools_enabled() const override { return false; }
+    std::string token_text(int token) override {
+        // PAD cuts PLE history but is not EOS. Keep the sampled ID and its
+        // budget charge, never the control spelling in the client's reply.
+        return token == 248044 ? std::string{} : AutoModel::token_text(token);
+    }
     std::string tokenizer_json_path() const override { return {}; } // no path-based grammar
     void set_max_length(unsigned int length) override {
         if (length != attention_capacity) throw std::invalid_argument("Qwen4 text context is fixed at 2048");

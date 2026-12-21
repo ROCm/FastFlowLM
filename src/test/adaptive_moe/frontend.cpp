@@ -389,21 +389,24 @@ void replay_guard(AutoModel& model, Script& s) {
     std::cout << "PASS one-token continuation budgets replayed decode before settings; no replay when disabled\n";
 }
 
-void protocol(AutoModel& model, Script& s) {
-    const auto token = model.encode_text("2").at(0);
+void protocol(AutoModel& model, Script& s, const std::vector<int>& reply, const std::string& visible) {
     auto& frontend = dynamic_cast<TextChat&>(model);
+    const auto count = static_cast<int>(reply.size());
+    const bool stopped = reply.back() == eos;
+    const auto finish = stopped ? "stop" : "length";
     for (bool stream : {false, true}) {
         Wire wire(stream);
         auto& sink = wire.sink;
         chat_meta_info_t meta;
-        auto input = question("Hello", 2);
-        s.answers = {token, eos};
+        auto input = question("Hello", count);
+        s.answers.assign(reply.begin(), reply.end());
         std::stop_source source;
         int changes = 0;
         const auto before = s.runs;
         TEST_REQUIRE(frontend.insert_text(meta, input, source.get_token(), [&] {
             TEST_REQUIRE(before == s.runs);
             model.restore_request_settings();
+            model.set_topk(1);
             TEST_REQUIRE(model.configure_parameter("reasoning_effort", std::string("none")));
             ++changes;
         }));
@@ -416,11 +419,17 @@ void protocol(AutoModel& model, Script& s) {
         out.start(prefix);
         sink.on_start({meta.prompt_tokens, meta.cached_prompt_tokens, {}});
         std::ostringstream discard;
-        const auto text = model.generate(meta, 2, stream ? static_cast<std::ostream&>(out) : discard);
-        TEST_REQUIRE(text == "2" && meta.stop_reason == EOT_DETECTED);
+        const auto text = model.generate(meta, count, stream ? static_cast<std::ostream&>(out) : discard);
+        TEST_REQUIRE(meta.stop_reason == (stopped ? EOT_DETECTED : MAX_LENGTH_REACHED));
+        TEST_REQUIRE(s.answers.empty() && meta.generated_tokens == count);
+        TEST_REQUIRE(s.consumed == model.get_history().second && s.consumed.size() == 23 + reply.size());
+        TEST_REQUIRE(std::equal(reply.begin(), reply.end() - 1, s.consumed.begin() + 24));
+        TEST_REQUIRE(text.find("<|endoftext|>") == std::string::npos);
+        TEST_REQUIRE(text == visible);
         const auto message = stream ? out.finish() : chat_parse(format, prefix + text, false, opts);
-        TEST_REQUIRE(message.content == "2" && message.reasoning.empty() && message.tool_calls.empty());
+        TEST_REQUIRE(message.content == visible && message.reasoning.empty() && message.tool_calls.empty());
         chat_turn_end end;
+        end.finish = meta.stop_reason == EOT_DETECTED ? chat_finish::STOP : chat_finish::LENGTH;
         end.message = &message;
         end.prompt_tokens = meta.prompt_tokens;
         end.cached_prompt_tokens = meta.cached_prompt_tokens;
@@ -434,18 +443,44 @@ void protocol(AutoModel& model, Script& s) {
         const auto& result = wire.result;
         if (stream) {
             TEST_REQUIRE(wire.done == 1 && result.is_null() && events.size() == 3);
-            TEST_REQUIRE(events[0].at("choices")[0].at("delta").at("content") == "2");
-            TEST_REQUIRE(events[1].at("choices")[0].at("finish_reason") == "stop");
-            TEST_REQUIRE(events[2].at("choices").empty() && events[2].at("usage").at("active_kv_tokens") == 25);
+            TEST_REQUIRE(events[0].at("choices")[0].at("delta").at("content") == visible);
+            TEST_REQUIRE(events[1].at("choices")[0].at("finish_reason") == finish);
+            TEST_REQUIRE(events[2].at("choices").empty() && events[2].at("usage").at("active_kv_tokens") == 23 + count);
         } else {
             TEST_REQUIRE(!wire.done && events.empty() && result.at("object") == "chat.completion");
-            TEST_REQUIRE(result.at("choices")[0].at("message").at("content") == "2");
+            TEST_REQUIRE(result.at("choices")[0].at("message").at("content") == visible);
+            TEST_REQUIRE(result.at("choices")[0].at("finish_reason") == finish);
         }
         const auto& usage = (stream ? events.back() : result).at("usage");
-        TEST_REQUIRE(usage.at("prompt_tokens") == 24 && usage.at("completion_tokens") == 2);
-        TEST_REQUIRE(usage.at("total_tokens") == 26 && usage.at("prompt_tokens_details").at("cached_tokens") == 0);
+        TEST_REQUIRE(usage.at("prompt_tokens") == 24 && usage.at("completion_tokens") == count);
+        TEST_REQUIRE(usage.at("total_tokens") == 24 + count && end.context_tokens == 23 + count);
+        TEST_REQUIRE(usage.at("prompt_tokens_details").at("cached_tokens") == 0);
         TEST_REQUIRE(!usage.contains("flm_prefix_cache"));
     }
+}
+
+void stops(AutoModel& model, Script& s) {
+    constexpr int pad = 248044;
+    const int token = model.encode_text("2").at(0);
+    protocol(model, s, {eos}, "");
+    protocol(model, s, {pad, token, pad, eos}, "2");
+    // Only visible content is echoed by a client. Never credit the hidden PADs
+    // as a matching live prefix or resample the restored prompt.
+    auto next = question("Hello", 1);
+    next.messages.push_back({{"role", "assistant"}, {"content", "2"}});
+    next.messages.push_back({{"role", "user"}, {"content", "And now?"}});
+    const auto expected = model.encode_text(model.apply_chat_template(next.messages));
+    const auto replay = s.replay;
+    chat_meta_info_t meta;
+    meta.restore_allowed = true;
+    std::ostringstream out;
+    s.answers = {eos};
+    TEST_REQUIRE(model.generate_with_prompt(meta, next, 1, out).empty() && out.str().empty());
+    TEST_REQUIRE(s.replay == replay + 24 && !meta.cached_prompt_tokens && meta.generated_tokens == 1);
+    TEST_REQUIRE(s.consumed == expected && model.get_history().second == expected);
+    protocol(model, s, {pad, pad}, "");
+    std::cout << "PASS JSON and SSE: sole EOS; PAD consumed, not printed; replay=24 cached=0; PAD-only cap=length\n";
+    protocol(model, s, {token, eos}, "2");
     std::cout << "PASS native JSON and SSE sinks, one content delta and DONE, usage=24+2 active=25 (no HTTP)\n";
 }
 
@@ -621,7 +656,7 @@ int main(int argc, char** argv) try {
     turns(*model, script);
     cancel(*model, script);
     replay_guard(*model, script);
-    protocol(*model, script);
+    stops(*model, script);
     errors(*model, script);
     flm::file_access::SetOpenObserver({});
     return 0;
