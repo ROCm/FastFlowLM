@@ -627,9 +627,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
             _mm_sfence();
         });
         const host_clock::time_point ts = host_clock::now();
-        // FLINT_SYNC_STATS: sync_to_device(elems) is a WHOLE-buffer flush on HRX
-        // (buffer.hpp: "HRX has no partial flush"), so the driver walks the batch
-        // buffer's full allocation every group. This is how much of it is live.
+        // FLINT_SYNC_STATS: how much of the allocation this group actually uses.
         if (sync_stats_once && std::getenv("FLINT_SYNC_STATS")) {
             sync_stats_once = false;
             std::fprintf(stderr, "[flint sync] batch x buffer: live %.2f MB of %.2f MB allocated (%.1f%%)\n",
@@ -637,7 +635,10 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                          (double)xs[g]->bo().size() / 1e6,
                          100.0 * gr.rows * D * sizeof(bf16) / (double)xs[g]->bo().size());
         }
-        xs[g]->sync_to_device((size_t)gr.rows * D);
+        // The buffer is sized for the largest group this chunk could need and never
+        // shrinks, so sync_to_device(elems) -- which widens to the whole allocation --
+        // had the driver walk roughly twice the live bytes. Only these rows exist.
+        xs[g]->sync_range_to_device_exact(0, (size_t)gr.rows * D * sizeof(bf16));
         // FLINT_TRACE: the syncs are serial, outside the pool, so they are what the
         // stage's core-occupancy column is missing. Own track: they nest in the stage.
         hrx::tracer().slice("detail", "gather: sync_to_device", ts, host_clock::now());
@@ -664,7 +665,9 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     auto scatter = [&](int g) {
         const group_t& gr = groups[g];
         const host_clock::time_point ts = host_clock::now();
-        xs[g]->sync_from_device((size_t)gr.rows * D);
+        // the down run wrote exactly these rows; invalidating the whole allocation
+        // walked the padding too (see gather)
+        xs[g]->sync_range_from_device_exact(0, (size_t)gr.rows * D * sizeof(bf16));
         hrx::tracer().slice("detail", "scatter: sync_from_device", ts, host_clock::now());
         const bf16* yd = xs[g]->data();
         prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
