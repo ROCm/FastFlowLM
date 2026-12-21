@@ -53,6 +53,7 @@ public:
                 flm_rt::device* npu_device);
     ~RestHandler();
 
+    std::optional<json> prepare_local_chat(json& request) const;
     void handle_show(const json& request,
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response);
@@ -226,6 +227,7 @@ private:
                              bool allow_pull = true, int* refusal_status = nullptr,
                              bool promote_default = true);
     std::string current_chat_tag() const;
+    bool local_generation_available() const;
     void evict_chat(std::size_t index);
     std::optional<json> generation_model_error(const std::string& model_tag);
     std::optional<json> chat_model_error(const std::string& model_tag);

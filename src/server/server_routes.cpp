@@ -44,8 +44,10 @@ void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& m
 ///@return the server
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
-    minicpm_v_q80_serve_defaults(models, args.model_tag);
-    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
+    const bool local = models.single_local();
+    if (!local) minicpm_v_q80_serve_defaults(models, args.model_tag);
+    const int slots = local ? 0 : RestHandler::minicpm_v_batch_slots();
+    if (slots >= 2 && !args.socket_given) {
         // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
         const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
         if (args.max_socket_connections < wanted) {
@@ -53,6 +55,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             header_print("FLM", "FLM_MINICPM_V_BATCH: up to " << wanted << " socket connections (--socket to change)");
         }
     }
+    // WebServer binds in its constructor. A failed dedicated load must not
+    // even bind a port. Keep ordinary startup order unchanged.
+    std::shared_ptr<RestHandler> rest_handler;
+    if (local) rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
@@ -60,7 +66,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     server->set_write_timeout(std::chrono::seconds(args.write_timeout));
     server->set_max_requests_per_connection(static_cast<unsigned>(args.max_requests_per_connection));
     server->set_cors_origins(args.cors_origins);
-    auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+    if (!local) rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
     WebServer* host_ptr = server.get();
     rest_handler->set_route_hooks({
         [host_ptr] { return host_ptr->accelerator_busy_state(); },
@@ -69,12 +75,18 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
-    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
+    if (slots >= 2) {
         // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
         server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
                                static_cast<unsigned>(2 * slots + 2));
     }
-    if (args.auto_model) {
+    if (local) {
+        server->set_single_local_chat();
+        server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat, const auto&, auto done) {
+            done(rest_handler->prepare_local_chat(chat.body), false);
+            return false;
+        });
+    } else if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
                                                 const std::shared_ptr<CancellationToken>& token,
                                                 std::function<void(std::optional<json>, bool)> done) {
@@ -198,7 +210,8 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             rest_handler->handle_pull(request_json, send_response, send_streaming_response);
         });
 
-    server->register_handler("GET", "/v1/flm/devices",
+    // The Windows reader starts sampling at construction, not on its first request.
+    if (!local) server->register_handler("GET", "/v1/flm/devices",
         [read = device_load::make_reader(), host = server.get()](const auto&, auto send, auto, auto, auto) {
             const auto sample = read();
             const auto row = [](const char* kind, const device_load::Device& d) -> json {

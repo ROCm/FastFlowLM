@@ -8,6 +8,8 @@
  */
 #include "rest_handler.hpp"
 #include "model_residency.hpp"
+#include "adaptive_chat.hpp"
+#include "adaptive_local.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
 #include "openai_generation_params.hpp"
@@ -555,12 +557,7 @@ static bool stream_include_usage(const json& request) {
     return include_usage != options->end() && include_usage->is_boolean() && include_usage->get<bool>();
 }
 
-/// Both completion routes use the same budget for context admission and generation.
-static std::optional<int> output_budget(const json& request) {
-    for (auto key : {"max_tokens", "max_completion_tokens"})
-        if (has_value(request, key)) return request.at(key).get<int>();
-    return std::nullopt;
-}
+using flm::openai::output_budget;
 
 ///@brief Read an OpenAI chat request's continue_final_message (vLLM's extension) and check
 ///       that the request can continue its final message.
@@ -661,6 +658,18 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     this->prefix_slots = args.prefix_slots;
     this->prefix_min_gain = args.prefix_min_gain;
     this->prefix_min_boundary = args.prefix_min_boundary;
+    if (models.single_local()) {
+        // Publish only a ready, immutable slot. No spill, auxiliary load,
+        // download or fallback can run on either success or failure.
+        auto owner = flm::qwen4::adaptive::load_local_chat(models, args, npu_device);
+        auto record = std::make_unique<ChatModel>();
+        record->tag = default_model_tag;
+        record->selection = std::move(owner.selection);
+        record->prefill_chunk = owner.prefill_chunk;
+        record->engine = std::move(owner.engine);
+        chat_models[0] = std::move(record);
+        return;
+    }
     if (!args.kv_spill_dir.empty()) {
         std::string error;
         const double gb = args.kv_spill_max_gb > 0 ? args.kv_spill_max_gb : 0.0;
@@ -738,6 +747,16 @@ std::string RestHandler::current_chat_tag() const {
     return chat_models[last_chat] ? chat_models[last_chat]->tag : "model-faker";
 }
 
+// The dedicated slot cannot be replaced after construction. Discovery checks
+// only its immutable identity and the frontend's thread-safe availability.
+bool RestHandler::local_generation_available() const {
+    const auto& owner = chat_models[0];
+    if (!owner || owner->tag != default_model_tag || owner->selection.backend != flm::backend::kAdaptiveMoeBackendId ||
+        owner->selection.provider != flm::backend::kAdaptiveMoeProviderId) return false;
+    const auto* chat = dynamic_cast<const flm::qwen4::adaptive::TextChat*>(owner->engine.get());
+    return chat && chat->generation_available();
+}
+
 void RestHandler::evict_chat(std::size_t index) {
     std::unique_ptr<ChatModel> removed;
     {
@@ -771,14 +790,21 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         return nullptr;
     }
 
-    // Nothing was chosen, so there is nothing to load; succeed only if a
-    // model is in fact loaded.
-    if (model_tag == "model-faker") {
-        return chat_models[last_chat].get();
-    }
-
     const auto& requested_backend = request_backend.empty() ? backend : request_backend;
     try {
+        if (supported_models.single_local()) {
+            // There is no cold path here. Re-resolve even after an ingress
+            // check: a queued request cannot select or replace an owner.
+            const auto local = flm::qwen4::adaptive::resolve_local_chat(
+                supported_models, default_model_tag, model_tag, requested_backend);
+            if (!local_generation_available()) return nullptr;
+            auto* owner = chat_models[0].get();
+            return owner->selection.backend == local.selection.backend &&
+                   owner->selection.provider == local.selection.provider ? owner : nullptr;
+        }
+        if (requested_backend == flm::backend::kAdaptiveMoeBackendId) return nullptr;
+        // The ordinary sentinel means whatever is already loaded.
+        if (model_tag == "model-faker") return chat_models[last_chat].get();
         auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models, requested_backend);
         auto slot = [&] { return flm::residency::slot_for(max_loaded_models, flm::backend::device_for_backend(plan.selection.backend)); };
         auto hit = [&]() -> ChatModel* {
@@ -1858,7 +1884,9 @@ json RestHandler::model_inventory(std::string_view target) {
         if (!id.empty() && id != tag) continue;
         bool installed = false;
         try {
-            installed = downloader.is_model_downloaded(tag, true, true) == ModelDownloader::ModelStatus::Ready;
+            installed = supported_models.single_local()
+                ? tag == default_model_tag && local_generation_available()
+                : downloader.is_model_downloaded(tag, true, true) == ModelDownloader::ModelStatus::Ready;
         } catch (const std::exception&) {
             // A partial, malformed, or vanished package is not usable. Keep the other entries visible.
         }
@@ -1876,6 +1904,8 @@ json RestHandler::model_inventory(std::string_view target) {
 }
 
 json RestHandler::health() {
+    if (supported_models.single_local() && !local_generation_available())
+        return flm::error_model::make_error(500, "Local Qwen4 generation unavailable");
     std::lock_guard lock(model_info_mutex);
     if (model_loading_.load(std::memory_order_acquire))
         return flm::error_model::make_error(503, "Model load in progress");
@@ -2833,6 +2863,12 @@ void RestHandler::handle_openai_route(const json& raw_request,
     }
 }
 
+std::optional<json> RestHandler::prepare_local_chat(json& request) const {
+    if (!supported_models.single_local())
+        return flm::error_model::make_error(500, "Expected a single local server");
+    return flm::qwen4::adaptive::check_text_chat(request, supported_models, default_model_tag);
+}
+
 ///@brief Handle the openai chat completion request
 ///@param request the request
 ///@param send_response the send response
@@ -2848,6 +2884,17 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                bool batched) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
+    if (supported_models.single_local()) {
+        if (target != Target::exclusive || auto_routed || preflighted || batched ||
+            !cancellation_token || !cancellation_token->stop_token().stop_possible()) {
+            send_response(flm::error_model::make_error(500, "Invalid local Chat admission"));
+            return;
+        }
+        if (auto error = prepare_local_chat(request)) {
+            send_response(*error);
+            return;
+        }
+    }
     const bool batch = has_value(request, "batch_messages");
     if (batch && !preflighted) {
         // Its conversations are in `batch_messages`, so the preflight, which wants `messages`, is not for it:
@@ -2886,6 +2933,13 @@ void RestHandler::handle_openai_chat_completion(json request,
         return;
     }
 
+    // Preserve native 404 precedence, including on an ordinary server with
+    // a warm default where the sentinel would otherwise skip resolution.
+    if (!supported_models.single_local() && has_value(request, "backend") &&
+        request.at("backend") == flm::backend::kAdaptiveMoeBackendId) {
+        send_response(flm::error_model::make_error(400, "adaptive-moe requires a dedicated local server", "backend"));
+        return;
+    }
     std::function<void()> on_before_begin;
     if (auto_routed && !routed_rule.empty() && set_route_header) {
         on_before_begin = [cb = std::move(set_route_header), rule = routed_rule] { cb(rule); };
@@ -3267,6 +3321,12 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
         auto& auto_chat_engine = chat->engine;
+        auto* local = supported_models.single_local()
+            ? dynamic_cast<flm::qwen4::adaptive::TextChat*>(auto_chat_engine.get()) : nullptr;
+        if (supported_models.single_local() && !local) {
+            sink.on_error(model_load_failed_error(model, {}));
+            return;
+        }
         if (!tool_images.image.empty()) {
             const auto info = supported_models.get_model_info(chat->tag).second;
             if (auto err = tool_image_error(tool_images, tool_image_layout(info, chat->selection))) {
@@ -3370,11 +3430,16 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return auto_chat_engine->get_current_context_length();
         };
 
-        configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, nested_think, resolved_effort);
-        apply_sampling_request(*auto_chat_engine, request);
-
+        auto configure = [&] {
+            configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, nested_think, resolved_effort);
+            apply_sampling_request(*auto_chat_engine, request);
+        };
+        // The dedicated frontend admits the actual rendered IDs before even
+        // restoring sampler settings. Keep the checked text parts and roles
+        // intact: the authenticated template handles them itself.
         std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
-        {
+        if (!local) {
+            configure();
             const json validated_messages = std::move(current_messages);
             std::string norm_err, norm_param;
             if (!prepare_chat_messages_for_model(*auto_chat_engine, validated_messages, request.at("messages"),
@@ -3457,7 +3522,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         meta_info.logprobs_top_n = logprobs_top_n;
         meta_info.continue_final_message = continue_final;
         try {
-            meta_info.constraint = auto_chat_engine->make_constraint(constraint_request);
+            if (!local) meta_info.constraint = auto_chat_engine->make_constraint(constraint_request);
         } catch (const std::invalid_argument& e) {
             // the request asks for something this model's format cannot do, or a bad schema
             bad_request(e.what());
@@ -3517,6 +3582,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         }
         // insert() and generate(), or the batch's: prepare under the host lock, then the NPU thread runs the job
         auto do_insert = [&]() -> bool {
+            if (local) return local->insert_text(meta_info, uniformed_input, cancellation_token->stop_token(), configure);
             if (!batched) {
                 return auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
             }
@@ -3591,7 +3657,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
                         sink.on_end(turn_end(ostream.finish(), false));
-                        drop_context();
+                        if (!local) drop_context(); // local insert aborts only if it started
                         return;
                     }
 
@@ -3695,7 +3761,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                         header_print("❌ ", "Prefill Cancelled!");
                         const chat_msg no_message;  // end.message points at it
                         sink.on_end(turn_end(no_message, false));
-                        drop_context();
+                        if (!local) drop_context(); // local insert aborts only if it started
                         return;
                     }
                     sink.on_error(prefill_failed_error(meta_info));

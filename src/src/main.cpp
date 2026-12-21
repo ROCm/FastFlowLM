@@ -1037,7 +1037,7 @@ static int run_flm(int argc, char* argv[]) {
             return 1;
         }
         flm_rt::device* npu_device = nullptr;
-        if ((parsed_args.command == "serve" || parsed_args.command == "bench") &&
+        if (!adaptive && (parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker") {
             const auto info = availble_models.get_model_info(parsed_args.model_tag).second;
             if (!is_embedding_model(info) && !flm::catalog::is_rerank_model(info)) {
@@ -1072,7 +1072,7 @@ static int run_flm(int argc, char* argv[]) {
         } else if (parsed_args.command == "serve") {
             // Request threads log on every request; keep them from waiting on a redirected console.
             flm::async_console::Console console;
-            check_and_notify_new_version();
+            if (!adaptive) check_and_notify_new_version();
             // Create the server
             int port = utils::get_server_port(parsed_args.port);
             if (parsed_args.port == -1) { // User did not specify port

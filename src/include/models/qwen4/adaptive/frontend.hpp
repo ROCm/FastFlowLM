@@ -7,11 +7,14 @@
 #include "models/qwen4/adaptive/catalog.hpp"
 #include "models/qwen4/adaptive/startup.hpp"
 #include "models/qwen4/adaptive/text_assets.hpp"
+#include "models/qwen4/adaptive/text_chat.hpp"
+
+#include <atomic>
 
 namespace flm::qwen4::adaptive {
 
 template<class Generation>
-class TextFrontend final : public AutoModel {
+class TextFrontend final : public AutoModel, public TextChat {
     struct Handoff { TextAssets text; };
     using Service = TextBackend<Generation, Handoff>;
     using Cancelled = std::function<bool()>;
@@ -37,12 +40,14 @@ class TextFrontend final : public AutoModel {
         pending_ = nullptr;
         meta.insert_sample_pending = false;
         backend.abort();
+        if (backend.poisoned()) unavailable_.store(true);
         _shared_after_inference_failure(backend.poisoned());
         _shared_guard_poisoned();
     }
     static void check_options(const chat_meta_info_t& meta) {
         if (meta.preserve_prompt_tokens() || meta.ignore_eos || meta.min_tokens || meta.thinking_budget ||
-            meta.constraint || meta.generated_tokens || meta.max_prefill_len > 1 << 30)
+            meta.constraint || meta.generated_tokens || meta.logprobs_top_n >= 0 ||
+            meta.max_prefill_len > catalog::kLocalModelPrefillChunk)
             invalid("unsupported Qwen4 text generation options");
     }
 
@@ -126,7 +131,8 @@ public:
             invalid("Qwen4 text requires thinking off");
         }
         if (name == "reasoning_effort") {
-            if (auto effort = std::any_cast<std::string>(&value); effort && *effort == "off") return true;
+            if (auto effort = std::any_cast<std::string>(&value); effort && (*effort == "off" || *effort == "none"))
+                return true;
             invalid("Qwen4 text requires reasoning_effort=off");
         }
         return false;
@@ -138,22 +144,37 @@ public:
         return TextAssets::render(*chat_tmpl, messages);
     }
 
-    // Bind a live request stop for waits inside a decoder step. Never retain
-    // the host's borrowed cancellation callback beyond its synchronous call.
-    void bind_stop(std::stop_token stop) {
-        if (pending_ || next_.stop_possible()) throw std::logic_error("Qwen4 request already bound");
-        next_ = stop;
+    bool generation_available() const noexcept override {
+        // The backend and file lease are immutable after publication. Do not
+        // inspect the mutable sequence, sampler or prompt from a health worker.
+        const auto* engine = dynamic_cast<const Service*>(backend_.get());
+        if (!engine || unavailable_.load()) return false;
+        try {
+            engine->owner_->check_current();
+            return !engine->owner_->hard_stopped() && !unavailable_.load();
+        } catch (...) {
+            return false;
+        }
     }
     void clear_context() override {
         pending_ = nullptr;
-        next_ = {};
         if (lm_engine) AutoModel::clear_context();
     }
 
     bool insert(chat_meta_info_t& meta, lm_uniform_input_t& input, Cancelled cancelled) override {
+        return insert_impl(meta, input, std::move(cancelled), {}, {});
+    }
+    bool insert_text(chat_meta_info_t& meta, lm_uniform_input_t& input, std::stop_token stop,
+                     const std::function<void()>& configure) override {
+        if (!stop.stop_possible() || !configure) throw std::logic_error("missing Qwen4 request handoff");
+        return insert_impl(meta, input, [stop] { return stop.stop_requested(); }, stop, configure);
+    }
+
+private:
+    bool insert_impl(chat_meta_info_t& meta, lm_uniform_input_t& input, Cancelled cancelled,
+                     std::stop_token stop, const std::function<void()>& configure) {
         auto& engine = service();
         if (pending_) throw std::logic_error("previous Qwen4 request not finished");
-        const auto stop = std::exchange(next_, {});
         check_options(meta);
         if (!input.prompt.empty() || !input.tools.empty() || !input.images.empty() || !input.audios.empty() ||
             !input.raw_rgb8.empty() || !input.image_payload_types.empty() || !input.audio_payload_types.empty())
@@ -171,6 +192,7 @@ public:
             if (cancelled()) throw TextCancelled();
             engine.begin(prompt, stop);
             started = true;
+            if (configure) configure();
             if (meta.restore_allowed && engine.should_restore()) {
                 const int count = lm_engine->restore();
                 if (count <= 0 || count != static_cast<int>(checkpoint_his.size()) ||
@@ -199,11 +221,14 @@ public:
             meta.stop_reason = CANCEL_DETECTED;
             return false;
         } catch (...) {
-            if (started) abort(engine, meta);
+            if (!started)
+                throw ModelRequestError(500, false, "Qwen4 generation could not be verified", "server_error");
+            abort(engine, meta);
             throw;
         }
     }
 
+public:
     std::string generate(chat_meta_info_t& meta, int limit, std::ostream& os, Cancelled cancelled) override {
         auto& engine = service();
         if (pending_ != &meta) throw std::logic_error("Qwen4 generation requires its admitted turn");
@@ -238,7 +263,7 @@ public:
 
 private:
     chat_meta_info_t* pending_ = nullptr; // identity only; never dereferenced
-    std::stop_token next_;
+    std::atomic<bool> unavailable_{false};
     int allowance_ = 0;
 };
 

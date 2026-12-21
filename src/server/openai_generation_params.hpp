@@ -8,6 +8,15 @@
 namespace flm::openai {
 using json = nlohmann::ordered_json;
 
+/// Both completion routes use the first non-null, validated cap for admission and generation.
+inline std::optional<int> output_budget(const json& request) {
+    for (auto key : {"max_tokens", "max_completion_tokens"}) {
+        auto it = request.find(key);
+        if (it != request.end() && !it->is_null()) return it->get<int>();
+    }
+    return std::nullopt;
+}
+
 inline std::optional<json> validate_generation_params(const json& request, bool chat) {
     if (!request.is_object()) return std::nullopt;  // the route reports its missing prompt or messages
     const auto number = [](const json& v, double lo, double hi) {

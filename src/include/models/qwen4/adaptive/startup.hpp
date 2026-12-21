@@ -10,18 +10,10 @@
 
 namespace flm::qwen4::adaptive {
 
-/// Only inspect marker names here. A positive result is an option check,
-/// not authorization to read weights, open the runtime or launch a server.
-inline bool adaptive_startup(const program_args_t& args, std::string_view configured) {
-    const auto requested = args.backend.empty() ? configured : std::string_view(args.backend);
-    if (args.model_dir.empty() || !catalog::check_adaptive_package(args.model_dir)) {
-        if (requested == backend::kAdaptiveMoeBackendId &&
-            (args.command == "serve" || args.command == "run" || args.command == "bench"))
-            throw std::runtime_error("adaptive-moe requires --model-dir with adaptive_moe.json");
-        return false;
-    }
-    if (args.command != "serve" || args.family != "qwen4" ||
-        (!args.model_tag.empty() && args.model_tag != "model-faker") ||
+/// The CLI checks the positional argument before replacing it with a local tag.
+/// Check all other options again at the actual server boundary.
+inline void check_adaptive_options(const program_args_t& args, std::string_view requested) {
+    if (args.command != "serve" || args.family != "qwen4" || args.model_dir.empty() ||
         (!requested.empty() && requested != backend::kAdaptiveMoeBackendId))
         throw std::runtime_error("adaptive_moe.json requires serve --model-dir <folder> --family qwen4 "
                                  "with the adaptive-moe backend");
@@ -42,6 +34,22 @@ inline bool adaptive_startup(const program_args_t& args, std::string_view config
     if (args.prefill_chunk_len != -1 && (args.prefill_chunk_len < 512 ||
                                          args.prefill_chunk_len > catalog::kLocalModelPrefillChunk))
         throw std::runtime_error("adaptive-moe requires a prefill chunk length in 512..4096");
+}
+
+/// Only inspect marker names here. A positive result is an option check,
+/// not authorization to read weights, open the runtime or launch a server.
+inline bool adaptive_startup(const program_args_t& args, std::string_view configured) {
+    const auto requested = args.backend.empty() ? configured : std::string_view(args.backend);
+    if (args.model_dir.empty() || !catalog::check_adaptive_package(args.model_dir)) {
+        if (requested == backend::kAdaptiveMoeBackendId &&
+            (args.command == "serve" || args.command == "run" || args.command == "bench"))
+            throw std::runtime_error("adaptive-moe requires --model-dir with adaptive_moe.json");
+        return false;
+    }
+    if (!args.model_tag.empty() && args.model_tag != "model-faker")
+        throw std::runtime_error("adaptive_moe.json requires serve --model-dir <folder> --family qwen4 "
+                                 "without a positional model");
+    check_adaptive_options(args, requested);
     return true;
 }
 
@@ -53,16 +61,21 @@ inline void check_adaptive_traits(const backend::BackendTraits& traits) {
 
 /// No family-only fallback: a Qwen4 NPU frontend can coexist with the text
 /// frontend. Validate the pair without constructing either engine.
-inline void check_adaptive_pair(const catalog::LocalModelEntry& local, const auto& frontends, const auto& backends) {
+inline void check_adaptive_pair(const std::string& id, const nlohmann::json& info,
+                                const auto& frontends, const auto& backends) {
     constexpr auto provider = backend::kAdaptiveMoeProviderId;
-    if (local.backend != backend::kAdaptiveMoeBackendId ||
-        local.entry.value(backend::kBackendKey, "") != local.backend ||
-        local.entry.value(backend::kBackendProviderKey, "") != provider ||
-        local.entry.value("frontend_provider", "") != provider ||
+    if (id != backend::kAdaptiveMoeBackendId ||
+        info.value(backend::kBackendKey, "") != id ||
+        info.value(backend::kBackendProviderKey, "") != provider ||
+        info.value("frontend_provider", "") != provider ||
         frontends.generation_provider("qwen4", provider) != provider ||
-        !backends.has_provider("qwen4", local.backend, provider))
+        !backends.has_provider("qwen4", id, provider))
         throw std::runtime_error("missing dedicated adaptive-moe provider pair");
-    check_adaptive_traits(backends.traits("qwen4", local.backend, provider));
+    check_adaptive_traits(backends.traits("qwen4", id, provider));
+}
+
+inline void check_adaptive_pair(const catalog::LocalModelEntry& local, const auto& frontends, const auto& backends) {
+    check_adaptive_pair(local.backend, local.entry, frontends, backends);
 }
 
 } // namespace flm::qwen4::adaptive
