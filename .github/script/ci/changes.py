@@ -3862,8 +3862,9 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # and the nightly, which builds every engine; before the merge, the CI unit
 # tests, which run on every event whatever changed (the ci-checks job has no if:;
 # test_devkit_engine_shards.py plans shards from the seconds file itself).
-# The internal reference scan and CPU Tests (cpu-tests.yml has no paths
-# filter) run on every event too, so a comment is still checked there. The
+# The internal reference scan runs on every event too, and CPU Tests on
+# every change but one of documentation or of CI files none of its jobs
+# reads (cpu-tests.yml's paths filter), so a comment is still checked there. The
 # packaging files (BUILD_ONLY: msi_smoke.py), which select no suite anyway,
 # keep their rule.
 ENGINE_SECONDS = ".github/script/ci/devkit_engine_seconds.json"

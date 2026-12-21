@@ -1,22 +1,60 @@
 name: CPU Tests
 
-# Unit tests that build and run on a plain hosted runner, no NPU.
+# Unit tests that build and run on a plain hosted runner, no NPU. No ruleset
+# requires them (main's requires Build and Test's summary alone) and no merge
+# queue entry runs them; a push to main does. Two kinds of change start no job:
+#   - one of documentation (*.md, docs/, assets/) or of CI files no job here
+#     reads (.github/ but the files listed in paths), on a pull request or a
+#     push to main: the paths filter. A tag push runs every job all the same
+#     (GitHub evaluates no path filter for a tag). GitHub reads the first 300
+#     changed files only: a larger change whose first 300 are documentation
+#     or CI starts nothing either.
+#   - the dev-kit auto-swap's push to a pull request (devkit-auto-swap.yml,
+#     pushed by its App): the swap commit changes only the engine libraries
+#     and kernels under src/lib and src/xclbins, which Build and Test built and
+#     NPU-tested, and this workflow's run before it tested the code. Every
+#     job's if: (not-swap-push) skips it; a workflow_dispatch on the branch
+#     runs every job.
+#     Only oga-hipep-windows reads a swapped file (test_builtin_backends links
+#     the engine import libraries): Build and Test's Windows build linked the
+#     same files on the pull request, and main's push links them again.
+# test_cpu_tests.py checks both against this file.
 on:
   push:
     branches:
       - main
     tags:
       - '*'
+    # A file is in when the last pattern it matches has no !, and one file
+    # in starts the run.
+    paths: &cpu-tests-paths
+      - '**'
+      # the submodules the jobs check out (by name: whether ** matches a
+      # leading dot GitHub does not say)
+      - '.gitmodules'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!assets/**'
+      - '!.github/**'
+      # the CI files the jobs below read: a job that reads another adds it here
+      - '.github/workflows/cpu-tests.yml'
+      - '.github/script/ci/setup_windows_deps.ps1'
+      - '.github/windows-deps/**'
+      - '.github/script/ci/oga_hipep_tests.ps1'
   pull_request:
     branches:
       - main
+    paths: *cpu-tests-paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Every job's if: is not-swap-push, written out on the first one: no job for
+# the dev-kit auto-swap's push to a pull request (see the top).
 jobs:
   model-residency:
+    if: &not-swap-push github.event_name != 'pull_request' || github.actor != 'fastflowlm-devkit-swap-github-app[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,6 +67,7 @@ jobs:
           ctest --test-dir build-residency --output-on-failure
 
   auto-route:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,6 +80,7 @@ jobs:
           ctest --test-dir build-auto-route --output-on-failure
 
   http-session:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +96,7 @@ jobs:
   # The d3 System One contract (src/common/decision) against fixtures written by the upstream
   # package: prompt bytes, request/question errors and answer objects. CPU only, no NPU.
   d3-contract:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -71,6 +112,7 @@ jobs:
   # d1 System One contract (src/common/decision/d1_*): Python str/re and parsing.py semantics, and
   # the package's prompts, sequences, slots, refusals and answers. CPU only, no NPU.
   d1-contract:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -86,6 +128,7 @@ jobs:
   # continue_final_message (src/common/chat): where the prompt is cut on the template shapes the
   # models ship, and how the output parser reads the continued text. CPU only, no NPU.
   chat-continue:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -101,6 +144,7 @@ jobs:
   # Message roles (src/include/chat/message_roles.hpp): what the probe finds on the Qwen3 and Qwen3.5
   # templates, and where a `developer` or later `system` message goes before the template. CPU only, no NPU.
   message-roles:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -116,6 +160,7 @@ jobs:
   # chat protocols (src/server/chat_core.hpp and its sinks): the events of a chat turn through the Chat Completions
   # sink give the bytes recorded from the handler before the sinks existed. Chat library only, no NPU.
   chat-protocols:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -130,6 +175,7 @@ jobs:
 
   # top_k <= 0 turns top-k off (effective_top_k, src/include/modules/top_k.hpp). Header only, no NPU.
   top-k:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -145,6 +191,7 @@ jobs:
   # The BOS id comes from the tokenizer when tokenizer_config.json states another (special_token_ids.hpp, #1171).
   # Builds FastFlowLM's Tokenizer with tokenizers-cpp (Rust, preinstalled on the runner). No NPU.
   special-token-ids:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -172,6 +219,7 @@ jobs:
   # API, so the pinned public HRX release is fetched first for its headers; the
   # test itself exercises only the pure key logic and needs no NPU.
   hrx-exe-key:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -211,6 +259,7 @@ jobs:
   # Tool calling (src/common/chat): the output parser on what models write, and the decoding grammar
   # against the calls the chat templates render. CPU only, no NPU.
   chat-tools:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -236,6 +285,7 @@ jobs:
   # ignore_eos (AutoModel::_sample, src/common/AutoModel/automodel.cpp): with a grammar that allows only EOS, the
   # request's ignore_eos samples a non-EOS token and drops the constraint. Stubbed runtime, CPU only, no NPU.
   ignore-eos:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -261,6 +311,7 @@ jobs:
   # empty thought channel (src/include/AutoModel/gemma4_12b_thought.hpp): Gemma4 12B drops the last four
   # tokens only when the prompt ends with the empty thought channel. Header only, CPU only, no NPU.
   gemma4-empty-thought:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -276,6 +327,7 @@ jobs:
   # plan_prompt_reuse (src/include/prompt_reuse.hpp): how much of a prompt the engine keeps and which images /
   # audio clips a model drops from its payload, the one rule every vision model and _shared_insert share. CPU only.
   prompt-reuse:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -291,6 +343,7 @@ jobs:
   # Unified error model (src/server/error_model.hpp): protocol writers (OpenAI / Ollama / System One),
   # M4 prefill resolution, M6 model_error mapping, Q7 session_cleared, exception mapping, and UTF-8 safe dumps.
   error-model:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -305,6 +358,7 @@ jobs:
 
   # Accelerator counters: sum processes on one engine; distinguish different engines of the same type.
   device-load:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -319,6 +373,7 @@ jobs:
   # HTTP request checks (src/server/http_guard.hpp): route normalization, which routes take the NPU queue
   # (read from server.cpp), Origin/Host policy, CORS headers and required fields. CPU only, no Boost.
   http-guard:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -334,6 +389,7 @@ jobs:
   # Server console writes (src/include/utils/async_console.hpp): lines from many threads arrive whole and in
   # order, and a thread that logs does not wait for a stalled sink. CPU only.
   async-console:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -349,6 +405,7 @@ jobs:
   # Finding model_list.json: FLM_CONFIG_PATH is honoured, and `--json` commands do not announce it on stderr (a
   # caller that merges stderr into stdout must still read one JSON document). CPU only.
   model-list-path:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -364,6 +421,7 @@ jobs:
   # Model catalog (WP-36): platform and backend filtering, the sweep of the shipped src/model_list.json, and
   # the capability record that GET /v1/models reports (tools, vision, thinking, context length). CPU only.
   model-catalog:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -379,6 +437,7 @@ jobs:
   # An empty or corrupt model config.json (an interrupted download) reads as needing a re-pull for that model
   # only, with a warning on stderr; `flm list` keeps listing the rest. Downloader status logic only, no NPU.
   model-config-tolerance:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -397,6 +456,7 @@ jobs:
   # asks for no newer hip-ep than this FastFlowLM runs; only the differing files are fetched, staged, then swapped
   # in. The Hub and the downloads are fakes. CPU only.
   model-update:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -412,6 +472,7 @@ jobs:
   # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
   # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.
   local-model-oga:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -428,6 +489,7 @@ jobs:
   # runtime loaded, lock release when that process dies, concurrent uninstalls, and what an uninstall leaves
   # behind. The OGA libraries are empty files and the download is a stub: no GPU, no network.
   oga-hipep-linux:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -446,6 +508,7 @@ jobs:
   # Restore only from a pull request (zizmor cache-poisoning); main saves a miss. A miss still
   # installs, then the next main run fills the cache.
   cli-switches:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -499,6 +562,7 @@ jobs:
   # Log privacy and download TLS (WP-15): the request log hides user text unless FLM_LOG_CONTENT=1, every
   # "Model RAW Output" dump goes through one switch, downloads verify TLS unless FLM_INSECURE_DOWNLOAD=1. CPU only.
   log-privacy:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -515,6 +579,7 @@ jobs:
   # folder it runs on, the refusal messages, and model_list taking the entry. CPU only; the real-package check is
   # opt-in by env.
   local-model-npu:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -530,6 +595,7 @@ jobs:
   # PrefixSlotCache (src/common/prefix_slot_cache.cpp) against a fake engine: which snapshot a prompt resumes from,
   # eviction, and that a snapshot is only reused for the same images (content hashes). CPU only.
   prefix-slot-cache:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -545,6 +611,7 @@ jobs:
   # Sampler (src/common/modules/sampler.cpp): ties, top-k, tiny temperatures, seeds, penalties and the top-p/min-p
   # distributions, on the scalar build and on the -DUSEAVX2=1 build the NPU test targets use. CPU only.
   sampler:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -560,6 +627,7 @@ jobs:
   # Whisper's per-window fallback rules (src/include/whisper/window_record.hpp): compression ratio, the sparse-segment
   # trigger, the fallback and no-speech decisions, and the verbose_json window lookup. CPU only.
   whisper-window:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -576,6 +644,7 @@ jobs:
   # directory, also against a link swapped in mid-request), and the request log that keeps frame data out
   # (src/include/utils/json_log.hpp). CPU only.
   raw-rgb8:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -590,6 +659,7 @@ jobs:
 
   # The same on Windows, where UNC and device paths must be refused before anything is opened.
   raw-rgb8-windows:
+    if: *not-swap-push
     runs-on: windows-2025
     steps:
       - name: Checkout code
@@ -615,6 +685,7 @@ jobs:
   # 8192-token limit, interleaved image and audio parts, the processor's image and audio sizes and the spans the
   # engine receives, against a stand-in engine. CPU only, no NPU.
   embedding-gemma2-request:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -631,6 +702,7 @@ jobs:
   # stable C ABI, manifest and catalog-overlay checks and registry rules, against fake extensions and stub
   # runtimes, for each NPU runtime. CPU only, no NPU.
   model-extension-contracts:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -659,6 +731,7 @@ jobs:
 
   # The same contracts on Windows, where extensions load as DLLs.
   model-extension-contracts-windows:
+    if: *not-swap-push
     runs-on: windows-2025
     steps:
       - name: Checkout code
@@ -698,6 +771,7 @@ jobs:
   # test_response_shape.py). This holds their family lists to the catalog, so a new oga-hipep family
   # cannot be left out of them. Python only: no build, no server, no model.
   exact-retry-families:
+    if: *not-swap-push
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -710,6 +784,7 @@ jobs:
   # The Gemma 4 frontend over a stub engine; no NPU. Only test_gemma4_frontend: the other src/test/gemma4_core
   # tests need a product build.
   gemma4-frontend-windows:
+    if: *not-swap-push
     runs-on: windows-2025
     steps:
       - name: Checkout code
@@ -760,6 +835,7 @@ jobs:
   # rewind, images, package discovery, runtime install and uninstall; and the Qwen3.5 / GPT-OSS frontends that
   # drive it. Windows only; no GPU, NPU or model (Test Windows HIPEP in build-and-test.yml runs the real one).
   oga-hipep-windows:
+    if: *not-swap-push
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -796,6 +872,8 @@ jobs:
       # On a pull request an engine library may be pending its dev-kit swap, as Build and Test's
       # devkit_check.py --pending-ok allows there only: test_builtin_backends is then linked without
       # it and ctest lists the link as skipped. On any other event a missing library fails the link.
+      # The swap commit's push runs no job (not-swap-push): a new engine's library is first linked
+      # here by main's push.
       - name: Build and run the oga-hipep tests
         shell: powershell
         run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev -PendingSwapOk:($env:GITHUB_EVENT_NAME -eq 'pull_request')
