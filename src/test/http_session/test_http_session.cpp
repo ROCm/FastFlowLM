@@ -483,31 +483,39 @@ void control_during_two_turns() {
     require(!server.accelerator_status().active && !server.get_active_requests() && !server.get_active_connections(), "two-worker test did not drain");
 }
 
-void ordinary_close_cancels_before_writing() {
+void ordinary_close_cancels_before_writing(bool dedicated) {
     std::promise<void> owner_entered, successor_entered;
     std::atomic<bool> owner_cancelled{false}, abandoned_waiter_ran{false};
     WebServer server("127.0.0.1", 0, false);
     server.set_io_threads(1);
     server.set_npu_queue_length(1);
-    server.register_handler("POST", "/v1/completions", [&](const auto& request, auto reply, auto, auto, auto token) {
-        if (request.body() == "owner") {
+    const std::string path = dedicated ? "/v1/chat/completions" : "/v1/completions";
+    if (dedicated) {
+        server.set_single_local_chat();
+        server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::exclusive; });
+    }
+    server.register_handler("POST", path, [&](const auto& request, auto reply, auto, auto, auto token) {
+        const auto body = dedicated ? json::parse(request.body()).at("name").template get<std::string>() : request.body();
+        if (body == "owner") {
             owner_entered.set_value();
             const auto deadline = std::chrono::steady_clock::now() + 5s;
-            while (!token->cancelled() && std::chrono::steady_clock::now() < deadline)
+            while (!(dedicated ? token->stop_token().stop_requested() : token->cancelled()) &&
+                   std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(2ms);
-            owner_cancelled = token->cancelled();
-        } else if (request.body() == "abandon") {
+            owner_cancelled = token->cancelled() && token->stop_token().stop_requested() == dedicated;
+        } else if (body == "abandon") {
             abandoned_waiter_ran = true;
         } else {
             successor_entered.set_value();
-            reply("granted");
+            reply(token->stop_token().stop_requested() ? "stale stop" : "granted");
         }
     });
     server.start();
     net::io_context io;
-    auto turn = [&](const std::string& body) {
+    auto turn = [&](const std::string& name) {
         auto peer = connect(io, server);
-        send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+        const auto body = dedicated ? json{{"name", name}}.dump() : name;
+        send(peer, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
              std::to_string(body.size()) + "\r\n\r\n" + body);
         return peer;
     };
@@ -522,6 +530,12 @@ void ordinary_close_cancels_before_writing() {
     require(owner_entered.get_future().wait_for(2s) == std::future_status::ready, "owner never entered");
     auto pending = turn("abandon");
     require(wait_for_queue(1), "waiter never entered the queue");
+    if (dedicated) {
+        auto overload = turn("overflow");
+        const auto busy = response(overload, 503);
+        require(busy[http::field::retry_after] == "1" && busy.body().find("NPU") == std::string::npos,
+                "dedicated overload must be retryable without claiming an NPU");
+    }
     pending.close();  // No abortive linger: this sends an ordinary FIN.
     require(wait_for_queue(0) && server.accelerator_status().active == 1,
             "ordinary close did not remove the waiter while the owner was active");
@@ -1041,11 +1055,12 @@ void body_parsed_once() {
 
 // A cancel request names another request, not itself. The handler must also
 // see the exact body that was checked before entering the exclusive queue.
-void cancel_active_chat() {
+void cancel_active_chat(bool dedicated, bool shutdown = false) {
     std::promise<std::shared_ptr<CancellationToken>> entered;
     auto owner = entered.get_future();
     std::atomic<bool> handed_over{false};
     WebServer server("127.0.0.1", 0, false);
+    if (dedicated) server.set_single_local_chat();
     server.set_io_threads(1);
     server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::exclusive; });
     server.set_chat_prepare([](auto& chat, const auto&, auto done) {
@@ -1057,7 +1072,7 @@ void cancel_active_chat() {
         [&](const auto& req, auto reply, auto, auto session, auto token) {
             handed_over = take_request_body(req, session).contains("checked");
             entered.set_value(token);
-            const auto until = std::chrono::steady_clock::now() + 2s;
+            const auto until = std::chrono::steady_clock::now() + 5s;
             while (!token->cancelled() && std::chrono::steady_clock::now() < until)
                 std::this_thread::sleep_for(2ms);
             reply("finished");
@@ -1067,6 +1082,12 @@ void cancel_active_chat() {
             const json body = take_request_body(req, session);
             reply(json{{"cancelled", server.cancel_request(body.at("request_id").get<std::string>())}});
         });
+    const auto echo = [](const auto&, auto reply, auto, auto, auto) { reply("reachable"); };
+    server.register_handler("GET", "/v1/models", echo);
+    server.register_handler("GET", "/health", echo);
+    const char* siblings[] = {"/v1/responses", "/v1/messages", "/api/generate", "/v1/completions", "/api/show",
+                              "/api/pull", "/v1/decisions", "/v1/embeddings", "/v1/rerank", "/future-route"};
+    for (const auto* path : siblings) server.register_handler("POST", path, echo);
     server.start();
     net::io_context io;
     auto post = [&](const std::string& path, const std::string& type) {
@@ -1079,11 +1100,30 @@ void cancel_active_chat() {
     auto chat = post("/v1/chat/completions", "text/plain"); // fallback parse, as with content logging
     require(owner.wait_for(2s) == std::future_status::ready, "chat handler did not start");
     auto token = owner.get();
+    const auto stop = token->stop_token();
+    require(stop.stop_possible() == dedicated && !stop.stop_requested(), "wrong initial stop state");
+    if (shutdown) {
+        server.stop();
+        require(token->cancelled() && stop.stop_requested(), "shutdown lost the active stop token");
+        return;
+    }
+    for (const auto* path : {"/health", "/v1/models", "/v1/models/demo?installed=true"}) {
+        auto peer = connect(io, server);
+        send(peer, std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        require(response(peer, 200).body() == "reachable", "discovery lost while chat was running");
+    }
+    if (dedicated) {
+        for (const auto* path : siblings) {
+            auto peer = post(path, "application/json");
+            require(response(peer, 400).body() != "reachable", "sibling dispatch bypassed local chat policy");
+        }
+    }
     const auto cancel = [&] {
         auto peer = post("/api/cancel?client=test", "application/json");
         return json::parse(response(peer, 200).body()).at("cancelled").get<bool>();
     };
     require(cancel() && token->cancelled(), "cancel did not reach the active chat token");
+    require(stop.stop_requested() == dedicated, "live stop did not reach the chat owner");
     require(!cancel(), "cancel registered itself as an active request");
     require(handed_over, "chat discarded the body checked before admission");
     server.stop();
@@ -1094,7 +1134,9 @@ int main() {
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
-             {"cancel_active_chat", cancel_active_chat},
+             {"cancel_active_chat", [] { cancel_active_chat(false); }},
+             {"single_local_chat", [] { cancel_active_chat(true); }},
+             {"single_local_shutdown", [] { cancel_active_chat(true, true); }},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},
@@ -1107,7 +1149,8 @@ int main() {
              {"streaming_handoff", [] { streaming_handoff(false); }},
              {"streaming_handoff_shutdown", [] { streaming_handoff(true); }},
              {"control_during_two_turns", control_during_two_turns},
-             {"ordinary_close_cancels_before_writing", ordinary_close_cancels_before_writing}}) {
+             {"ordinary_close_cancels_before_writing", [] { ordinary_close_cancels_before_writing(false); }},
+             {"single_local_disconnect", [] { ordinary_close_cancels_before_writing(true); }}}) {
         try {
             test();
         } catch (const std::exception& e) {

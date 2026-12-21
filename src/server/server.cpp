@@ -796,14 +796,16 @@ void WebServer::unregister_active_request(const std::string& request_id, const s
 ///@param request_id the request ID
 ///@return true if request was found and cancelled
 bool WebServer::cancel_request(const std::string& request_id) {
-    std::lock_guard<std::mutex> lock(active_requests_mutex_);
-    auto it = active_requests_.find(request_id);
-    if (it != active_requests_.end()) {
-        it->second->cancel();
+    std::shared_ptr<CancellationToken> token;
+    {
+        std::lock_guard<std::mutex> lock(active_requests_mutex_);
+        auto it = active_requests_.find(request_id);
+        if (it == active_requests_.end()) return false;
+        token = std::move(it->second);
         active_requests_.erase(it);
-        return true;
     }
-    return false;
+    token->cancel(); // Stop callbacks must not run under the request map lock.
+    return true;
 }
 
 ///@brief register handler
@@ -917,6 +919,14 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     const auto route_proto = flm::error_model::protocol_for_path(path);
+    // Use the matched route, including /v1/models/{id}. A sibling adapter
+    // reaching the same generation code is not a text Chat request.
+    if (single_local_chat_ && it->first != "POST /v1/chat/completions" && it->first != "GET /v1/models" &&
+        it->first != "GET /health" && it->first != "POST /api/cancel") {
+        apply_error_response(res, route_proto, flm::error_model::ErrorValue{
+            400, "invalid_request_error", "This local server supports text Chat Completions only"});
+        return false;
+    }
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
     const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
     const bool is_route_preview = key == "POST /v1/route";
@@ -930,7 +940,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             chat_parse_error = std::current_exception();
         }
     }
-    auto cancellation_token = std::make_shared<CancellationToken>(session);
+    auto cancellation_token = std::make_shared<CancellationToken>(session, single_local_chat_ && is_chat);
     session->set_cancellation_token(cancellation_token);
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
@@ -991,7 +1001,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
         // /api/cancel identifies the target, not the control request. Do not
         // replace a running producer's token with the request cancelling it.
-        if (path != "/api/cancel") register_active_request(request_id, cancellation_token);
+        if (path != "/api/cancel" && (!single_local_chat_ || is_chat))
+            register_active_request(request_id, cancellation_token);
         auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
             cancellation_token->complete();
             unregister_active_request(request_id, cancellation_token);
@@ -1160,7 +1171,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             apply_error_response(*res_ptr, route_proto, flm::error_model::ErrorValue{
                 503,
                 "service_unavailable_error",
-                "NPU is in use and request queue is full (limit: " +
+                std::string(single_local_chat_ ? "Local model" : "NPU") + " is in use and request queue is full (limit: " +
                     std::to_string(npu_request_coordinator_.capacity()) +
                     "). Please try again later."
             });

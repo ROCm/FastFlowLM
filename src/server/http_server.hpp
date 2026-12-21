@@ -26,6 +26,7 @@
 #include <vector>
 #include <future>
 #include <optional>
+#include <stop_token>
 #include "http_guard.hpp"
 #include "error_model.hpp"
 #include "accelerator_queue.hpp"
@@ -85,11 +86,15 @@ struct CancellationToken {
     std::atomic<bool> is_completed;
     std::weak_ptr<HttpSession> session;
 
-    CancellationToken(std::shared_ptr<HttpSession> s) : is_cancelled(false), is_completed(false), session(s) {}
+    CancellationToken(std::shared_ptr<HttpSession> s, bool interruptible = false)
+        : is_cancelled(false), is_completed(false), session(s),
+          stop_(interruptible ? std::stop_source{} : std::stop_source{std::nostopstate}) {}
 
     void cancel() {
         is_cancelled.store(true);
+        stop_.request_stop();
     }
+    std::stop_token stop_token() const noexcept { return stop_.get_token(); }
     void complete() {
         is_completed.store(true);
     }
@@ -99,6 +104,9 @@ struct CancellationToken {
     bool completed() const {
         return is_completed.load();
     }
+private:
+    // Only an interruptible producer allocates stop state, before publication.
+    std::stop_source stop_;
 };
 
 // Request handler callback type
@@ -124,6 +132,7 @@ public:
     // Configuration methods for concurrency
     void set_max_connections(size_t max_conns) { max_connections_ = max_conns; }
     void set_allow_request_half_close(bool allow) { allow_request_half_close_ = allow; }
+    void set_single_local_chat() { single_local_chat_ = true; }
     void set_idle_timeout(std::chrono::milliseconds timeout) { idle_timeout_ = timeout; }
     void set_read_timeout(std::chrono::milliseconds timeout) { read_timeout_ = timeout; }
     void set_write_timeout(std::chrono::milliseconds timeout) { write_timeout_ = timeout; }
@@ -228,6 +237,7 @@ private:
     // Concurrency configuration
     size_t max_connections_ = 10;
     bool allow_request_half_close_ = false;
+    bool single_local_chat_ = false;
     std::chrono::milliseconds idle_timeout_{5000}, read_timeout_{30000}, write_timeout_{30000};
     unsigned max_requests_per_connection_ = 100;
     size_t io_thread_count_ = 5;
