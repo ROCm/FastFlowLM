@@ -12,7 +12,7 @@ template <unsigned N>
 void scale_div_aie(bf16 *a, bf16* o, float *l);
 template <typename T_in, typename T_out, int N>
 void passThrough_aie(T_in *restrict in0, T_out *restrict out);
-void zero_v_tail(bf16 *__restrict pV, int valid);
+static void zero_v_tail(bf16 *__restrict pV, int valid);
 
 
 constexpr int s_prod_lock = 4;
@@ -83,7 +83,7 @@ void attn_kv(
 // V rows at or past the length share a bfp16 exponent with the valid rows of their 8-key block: zero them.
 // Chunk layout (iron/attn.py v_order): [8-key half][DH/8 dim blocks][8 keys][8 dims].
 static_assert(KV_HEADS_PER_CU == 1 && ATTN_IMPL == ATTN_IMPL_1x8x1, "zero_v_tail assumes one KV head per CU");
-void zero_v_tail(bf16 *__restrict pV, int valid) {
+static void zero_v_tail(bf16 *__restrict pV, int valid) {
     const aie::vector<bf16, 8> zero8 = aie::zeros<bf16, 8>();
     for (int key = valid; key < 16; key++) {
         bf16 *row = pV + (key >> 3) * (DH * 8) + (key & 7) * 8;

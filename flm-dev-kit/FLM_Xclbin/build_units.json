@@ -1305,6 +1305,22 @@
         "xclbins-VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW"
       ]
     },
+    "Sweep_Next_Edit/check_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_check_decoding"
+      ]
+    },
+    "Sweep_Next_Edit/check_switches": {
+      "model_types": [
+        "SWEEP_NEXT_EDIT_1_5B",
+        "SWEEP_NEXT_EDIT_0_5B"
+      ],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
+        "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B"
+      ]
+    },
     "Sweep_Next_Edit/decoding": {
       "model_types": [
         "SWEEP_NEXT_EDIT_1_5B",

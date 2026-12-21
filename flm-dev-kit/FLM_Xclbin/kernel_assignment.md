@@ -380,15 +380,16 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 #### `sweep-next-edit:0.5b` → `Sweep-Next-Edit-0.5B-NPU2`
 
 As `sweep-next-edit:1.5b` below, from the 0.5B builds: the decode layer is `Sweep_Next_Edit/decoding` with
-`SWEEP_NEXT_EDIT_0_5B` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
+`SWEEP_NEXT_EDIT_0_5B`, built with its check layer by `Sweep_Next_Edit/check_switches` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
 attention is `Sweep_Next_Edit/prefill_attention_d64` (`generic_prefill_attention/attention_DH_64_GQA_1_4` with an
 exact Q.K), built with the GEMM and the switches by `Sweep_Next_Edit/prefill_switches_0_5b`.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
-| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
+| `sne_check.switches` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B` | Peano |
 | `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
 
 #### `sweep-next-edit:1.5b` → `Sweep-Next-Edit-1.5B-NPU2`
@@ -396,13 +397,17 @@ exact Q.K), built with the GEMM and the switches by `Sweep_Next_Edit/prefill_swi
 Prefill runs its matmuls on `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`) and its attention on `attn.xclbin`
 (`generic_prefill_attention/attention_DH_128_GQA_1_3`); both come from `Sweep_Next_Edit/prefill_switches`, which
 also packs `sne_prefill.switches`, the control-packet switches that run the attention in the GEMM's hardware
-context (see `Sweep_Next_Edit/prefill_switches/README.md`).
+context (see `Sweep_Next_Edit/prefill_switches/README.md`). The decode layer (`Sweep_Next_Edit/decoding`) and the
+9-row check layer of speculative decoding (`Sweep_Next_Edit/check_decoding`) come from `Sweep_Next_Edit/check_switches`,
+which packs `sne_check.switches`, the switches that run the check pass in the decode layer's hardware context (see
+`Sweep_Next_Edit/check_switches/README.md`).
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
-| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
+| `sne_check.switches` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B` | Peano |
 | `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
 
 ### Gemma

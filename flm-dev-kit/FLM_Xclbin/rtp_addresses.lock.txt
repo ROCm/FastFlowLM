@@ -21,6 +21,7 @@
 # The Embedding_Gemma2_attention_global_mqa, Embedding_Gemma2_attention_sliding_chunked and Embedding_Gemma2_attention_vision stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 # The Bonsai_decoding stanza comes from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms it.
 # So does the MuseGlimmer_dense_decoding stanza.
+# The Sweep_Next_Edit_check_switches stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 
 [xclbins-Bonsai_decoding/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 39424
@@ -1541,7 +1542,29 @@ rtp_5_5 60160
 rtp_5_6 60160
 rtp_5_7 60160
 
-[xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B/rtp_addresses.txt]
+[xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B/check_rtp_addresses.txt]
+RTP_L_cl_qk_0 7168
+RTP_L_cl_qk_1 7168
+RTP_L_cl_qk_2 7168
+RTP_L_cl_qk_3 7168
+RTP_P_cl_proj_2_0 37376
+RTP_P_cl_proj_2_1 37376
+RTP_P_cl_proj_2_6 37376
+RTP_P_cl_proj_2_7 37376
+RTP_P_cl_proj_3_0 37376
+RTP_P_cl_proj_3_1 37376
+RTP_P_cl_proj_3_6 37376
+RTP_P_cl_proj_3_7 37376
+RTP_P_cl_proj_4_0 37376
+RTP_P_cl_proj_4_1 37376
+RTP_P_cl_proj_4_6 37376
+RTP_P_cl_proj_4_7 37376
+RTP_P_cl_proj_5_0 37376
+RTP_P_cl_proj_5_1 37376
+RTP_P_cl_proj_5_6 37376
+RTP_P_cl_proj_5_7 37376
+
+[xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 33280
 RTP_L_attn_kv_core_3_4 33280
 RTP_L_attn_kv_core_5_3 33280
@@ -1568,7 +1591,29 @@ RTP_PROJ_IS_ATTN_BUFFER_5_6 49664
 RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
 RTP_RMS_IS_ATTN_BUFFER 51200
 
-[xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B/rtp_addresses.txt]
+[xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B/check_rtp_addresses.txt]
+RTP_L_cl_qk_0 10240
+RTP_L_cl_qk_1 10240
+RTP_L_cl_qk_2 10240
+RTP_L_cl_qk_3 10240
+RTP_P_cl_proj_2_0 37376
+RTP_P_cl_proj_2_1 37376
+RTP_P_cl_proj_2_6 37376
+RTP_P_cl_proj_2_7 37376
+RTP_P_cl_proj_3_0 37376
+RTP_P_cl_proj_3_1 37376
+RTP_P_cl_proj_3_6 37376
+RTP_P_cl_proj_3_7 37376
+RTP_P_cl_proj_4_0 37376
+RTP_P_cl_proj_4_1 37376
+RTP_P_cl_proj_4_6 37376
+RTP_P_cl_proj_4_7 37376
+RTP_P_cl_proj_5_0 37376
+RTP_P_cl_proj_5_1 37376
+RTP_P_cl_proj_5_6 37376
+RTP_P_cl_proj_5_7 37376
+
+[xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 33536
 RTP_L_attn_kv_core_3_4 33536
 RTP_L_attn_kv_core_5_3 33536

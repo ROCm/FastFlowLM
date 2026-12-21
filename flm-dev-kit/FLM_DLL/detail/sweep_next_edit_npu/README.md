@@ -105,3 +105,25 @@ per token (`_prefill_with_mv`).
   output after its `sync_from_device_range`.
 - When a prompt needs more than `MAX_L`, `update_max_length` makes larger KV BOs, copies the old rows in on the host,
   then syncs each BO to the device (after the copies, so no copied row stays only in the CPU cache).
+
+## Speculative decoding (check pass)
+
+- The app guesses up to 8 next tokens by prompt lookup; `check_rows` runs them with the last token as 9 rows in one
+  pass and returns 9 logits rows. Every row equals one decode step byte for byte (logits and K/V rows), so the reply
+  is the same as plain greedy decoding. The pass does not move the context length: the caller keeps the accepted rows
+  with `set_context_length(L0 + kept)`. Rejected rows stay in the cache until a decode writes over them, and
+  `dirty_rows` covers them so `clear_context()` zeroes them.
+- The check layer runs as a guest of the decode hardware context through the control-packet switches in
+  `sne_check.switches` (about 0.6 ms per pass, instead of two context switches of about 5 ms). Every pass starts with
+  `cold_layer` and holds the system-wide array lock. The decode `layer.xclbin` must be the `check_switches` build.
+- The check layer reads its own copy of the layer weights in its own layout, packed from `model.q4nx` at load (1.5B
+  about +1.5 GB, 0.5B about +0.6 GB of memory).
+- `speculation_fits()`: the pass writes rows `L0..L0+8` and reads keys up to `ceil16(L0 + 9)`; it is used only when
+  that fits in `MAX_L` and never grows `MAX_L`.
+- `speculation_break_even()`: the pass's cost in decode steps at this context length (`check_cost` in the model
+  def). The app runs a pass only when its running estimate of kept tokens is above it; otherwise it decodes plainly.
+- After a pass, `set_context_length` only marks the decode runlist stale; it is rebuilt when a decode step needs it
+  (the next step is often another pass).
+- Plain decoding only: `SNE_CHECK_NO_SWITCH=1` (nothing loaded), preemption, HRX, or a missing `sne_check.switches`.
+  `FLM_DISABLE_SPECULATION=1` turns it off in the app (the check pass stays loaded). Sampled requests, penalties,
+  grammar constraints and logprobs always decode plainly.

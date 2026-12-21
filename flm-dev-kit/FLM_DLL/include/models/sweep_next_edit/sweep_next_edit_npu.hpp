@@ -72,6 +72,22 @@ public:
     int checkpoint() override;
     int restore() override;
 
+    /// \brief speculative decoding (greedy, exact): a check pass runs speculation_rows() tokens (the last sampled one,
+    ///        then guesses) at the current context length L0 in one window and gives each row's logits, byte for byte
+    ///        the ones decode would give at that position. The pass writes the K/V rows of all its tokens and does not
+    ///        move the context length: the caller keeps the rows up to the first guess the sampler would not have
+    ///        picked and calls set_context_length(L0 + kept). Fewer ids than speculation_rows() repeat the last one.
+    /// \return false without the check pass: its switches did not load (sne_check.switches, SNE_CHECK_NO_SWITCH=1),
+    ///         preemption, HRX
+    bool supports_speculation();
+    /// \brief a check pass fits at the current length: its keys stay within MAX_L (it never grows the cache)
+    bool speculation_fits();
+    int speculation_rows();
+    /// \brief the time of a check pass in decode steps at the current length: a pass pays when it keeps more tokens
+    float speculation_break_even();
+    /// \brief one check pass over ids; row t of the logits (vocab_size bf16) starts at the result + t * row_stride
+    const bf16* check_rows(const std::vector<int>& ids, size_t& row_stride);
+
     // ---- saved states (see flm_state_api.h) --------------------------------
     // The engine keeps no copy of its own context: read_state() copies the live K/V rows into a caller's
     // state, write_state() puts one back (and sets the context length), write_state_kv() puts back only the rows.

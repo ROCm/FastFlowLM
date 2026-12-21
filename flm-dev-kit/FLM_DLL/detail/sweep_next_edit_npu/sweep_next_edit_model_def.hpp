@@ -80,6 +80,13 @@ struct sweep_next_edit_desc {
     uint32_t rtp_proj_addr = 0;
     uint32_t rtp_qk_addr = 0;
     uint32_t rtp_kv_addr = 0;
+    /// @brief RTP addresses of the check layer of the same build (check_switches/build.sh checks both)
+    uint32_t check_rtp_qk_addr = 0;
+    uint32_t check_rtp_proj_addr = 0;
+    /// @brief time of one check window (incl. host work) in decode steps at context 1K, 2K, 4K, 7.4K, 16K, 32K
+    ///        (S11 C2e/C2f, Krackan): a window pays only when it keeps more tokens than this
+    std::vector<f32> check_cost_ctx = {1024, 2048, 4096, 7400, 16384, 32768};
+    std::vector<f32> check_cost;
     /// @brief smallest context this model is willing to run with.
     uint32_t min_max_length = 4096;
     /// @brief rope buffer length in bf16: cos/sin, k_shift, bq, bv
@@ -101,6 +108,18 @@ struct sweep_next_edit_desc {
     sweep_next_edit_desc(LM_Config config) { build(config); }
 
     inline size_t get_kv_cache_size(uint32_t MAX_L) const { return (size_t)MAX_L * (DK + DV); }
+
+    /// @brief check_cost at context L, linear between the measured points, flat outside them
+    inline f32 check_cost_at(int L) const {
+        if (L <= check_cost_ctx.front()) return check_cost.front();
+        for (size_t i = 1; i < check_cost_ctx.size(); i++) {
+            if (L <= check_cost_ctx[i]) {
+                const f32 t = (L - check_cost_ctx[i - 1]) / (check_cost_ctx[i] - check_cost_ctx[i - 1]);
+                return check_cost[i - 1] + t * (check_cost[i] - check_cost[i - 1]);
+            }
+        }
+        return check_cost.back();
+    }
     inline size_t get_lm_head_w_size() { return lm_head.get_size(); }
 
     inline uint32_t get_attn_q_offset() { return weight_desc[0]->attn_q.offset; }
@@ -137,12 +156,18 @@ struct sweep_next_edit_desc {
             rtp_proj_addr = 49664;
             rtp_qk_addr = 5120;
             rtp_kv_addr = 33536;
+            check_rtp_qk_addr = 10240;
+            check_rtp_proj_addr = 37376;
+            check_cost = {1.85f, 1.90f, 2.11f, 2.35f, 2.75f, 3.13f};
         } else if (D == 1024 && DH == 64 && num_heads == 16 && num_kv_heads == 4 && intermediate_size == 5120) {
             mha_type = mha_d64_q4;
             rtp_rms_addr = 51200;
             rtp_proj_addr = 49664;
             rtp_qk_addr = 3072;
             rtp_kv_addr = 33280;
+            check_rtp_qk_addr = 7168;
+            check_rtp_proj_addr = 37376;
+            check_cost = {2.07f, 2.21f, 2.48f, 2.91f, 3.53f, 4.09f};
         } else {
             throw std::runtime_error("sweep_next_edit_npu: no kernels for this shape (hidden_size " + std::to_string(D) + ")");
         }
