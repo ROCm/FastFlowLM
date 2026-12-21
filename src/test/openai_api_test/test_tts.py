@@ -22,6 +22,7 @@ Usage::
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import struct
@@ -56,6 +57,20 @@ LONG_TEXT = ("The old lighthouse keeper climbed the spiral stairs every evening,
              "At the market square, a baker stacked warm loaves beside jars of honey and small wheels of goat cheese. "
              "Meanwhile, in a quiet library, a student traced the route of an ancient trade road across a faded map.")
 REF_TEXT = "Romanticism had a large element of cultural determinism, drawn from writers such as Goethe, Fichte, and Schlegel."
+# 413 text tokens: a prompt of more than 384 positions, whose attention the talker runs on the NPU
+VERY_LONG_TEXT = LONG_TEXT + (
+    " On the hillside above the town, a shepherd whistled to two dogs that circled the flock in wide, patient arcs. "
+    "A train crossed the old stone bridge, its carriages half empty, carrying commuters who dozed against the windows. "
+    "In a workshop by the river, a carpenter planed a length of oak until the shavings curled like ribbons on the floor. "
+    "Children in bright raincoats splashed through puddles on their way home, arguing about which cloud looked like a whale. "
+    "A nurse finishing a long shift paused at the hospital door to watch the streetlights flicker on one by one. "
+    "Somewhere a radio played an old song about the sea, and a woman hanging laundry hummed along without noticing. "
+    "The postman, late as usual, apologised to every house for the delay and blamed the hill, the weather, and his bicycle. "
+    "By the time the first stars appeared, the bakery had sold its last loaf and the market stalls were folded away. "
+    "Up in the lighthouse, the keeper lit the great lamp, wrote the date in his logbook, and poured himself a cup of tea. "
+    "Its beam swept across the dark water, steady and slow, reminding the boats far out at sea exactly where the rocks were. "
+    "Nobody in the town thought much about that light anymore, yet every sailor who came home safely owed it a quiet thank you. "
+    "Tomorrow the same small routines would begin again, from the baker's first oven to the keeper's last careful step down the stairs.")
 
 
 def base(api: Api) -> str:
@@ -70,6 +85,26 @@ def post(api: Api, body: Any) -> tuple[int, dict[str, str], bytes]:
             return reply.status, {k.lower(): v for k, v in reply.headers.items()}, reply.read()
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def stream_speech(api: Api, body: Any) -> tuple[float, bytes, dict[str, Any]]:
+    """An SSE request: seconds to the first audio event, the samples, and the done event."""
+    req = urllib.request.Request(base(api) + "/v1/audio/speech", data=json.dumps(dict(body, stream_format="sse")).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    start = time.monotonic()
+    first, pcm, done = 0.0, b"", {}
+    with urllib.request.urlopen(req, timeout=api.timeout) as reply:
+        for line in reply:
+            if not line.startswith(b"data: "):
+                continue
+            event = json.loads(line[len(b"data: "):])
+            if event.get("type") == "speech.audio.delta":
+                if not pcm:
+                    first = time.monotonic() - start
+                pcm += base64.b64decode(event["audio"])
+            elif event.get("type") == "speech.audio.done":
+                done = event
+    return first, pcm, done
 
 
 def post_multipart(api: Api, fields: dict[str, Any], clip: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -333,6 +368,22 @@ def a_cancelled_request_gets_an_answer(api: Api) -> None:
     expect(status != 200 and error_message(raw), f"expected an error reply, got {status}: {raw[:200]!r}")
     expect(reply["done"] - cancelled_at < 15, f"the request ended {reply['done'] - cancelled_at:.1f} s after the cancel")
     expect(post(api, speech_body(api, max_new_tokens=8))[0] == 200, "the server stopped serving after the cancel")
+
+
+@case(tier="core")
+def a_long_prompt_speaks_the_same_twice(api: Api) -> None:
+    """A prompt of more than 384 positions (its attention on the NPU): speech, the same samples twice. The note line
+    (time to first audio, sha256) compares runtimes on one machine."""
+    needs_voices(api)
+    body = speech_body(api, input=VERY_LONG_TEXT, max_new_tokens=60)
+    first, pcm, done = stream_speech(api, body)
+    again_first, again, _ = stream_speech(api, body)
+    tokens = done.get("usage", {}).get("input_tokens", 0)
+    expect(tokens >= 384, f"the prompt holds {tokens} text tokens, fewer than 384")
+    expect(rms(pcm) > 0.01, f"the audio is (nearly) silent: rms {rms(pcm):.4f}")
+    expect(again == pcm, f"the same request gave other samples the second time ({len(again)} vs {len(pcm)} bytes)")
+    print(f"note: long prompt, {tokens} text tokens, first audio {first:.2f} s / {again_first:.2f} s, "
+          f"sha256 {hashlib.sha256(pcm).hexdigest()[:16]}")
 
 
 @case(tier="core")
