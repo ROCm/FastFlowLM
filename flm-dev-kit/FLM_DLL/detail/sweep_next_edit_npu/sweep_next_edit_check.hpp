@@ -183,17 +183,17 @@ struct sweep_next_edit_check {
             }
             wl[l] = layer_app.create_bo_buffer<u8>(W_END * 2);
             _pack_streams(wl[l].data(), projs, layer_stream_bytes);
-            bf16* small = reinterpret_cast<bf16*>(wl[l].data());
+            bf16* layer_bf16 = reinterpret_cast<bf16*>(wl[l].data());
             buffer<bf16> w1, w2, bq, bv;
             q4nx.load_weights(w1, pre + "input_layernorm.weight");
             q4nx.load_weights(w2, pre + "post_attention_layernorm.weight");
             q4nx.load_weights(bq, pre + "self_attn.q_proj.bias");
             q4nx.load_weights(bv, pre + "self_attn.v_proj.bias");
-            std::memcpy(small + W_W1, w1.data(), (size_t)D * 2);
-            std::memcpy(small + W_W2, w2.data(), (size_t)D * 2);
-            std::memcpy(small + W_BIAS, bq.data(), (size_t)DQ * 2);
-            std::memcpy(small + W_BIAS + DQ, bv.data(), (size_t)DK * 2);
-            std::memset(small + W_QKVR, 0, (size_t)ROWS * RW * 2);
+            std::memcpy(layer_bf16 + W_W1, w1.data(), (size_t)D * 2);
+            std::memcpy(layer_bf16 + W_W2, w2.data(), (size_t)D * 2);
+            std::memcpy(layer_bf16 + W_BIAS, bq.data(), (size_t)DQ * 2);
+            std::memcpy(layer_bf16 + W_BIAS + DQ, bv.data(), (size_t)DK * 2);
+            std::memset(layer_bf16 + W_QKVR, 0, (size_t)ROWS * RW * 2);
             wl[l].sync_to_device();
         }
         {
