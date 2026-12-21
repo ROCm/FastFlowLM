@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "adaptive_chat.hpp"
 
 #include <atomic>
 #include <barrier>
@@ -1056,21 +1057,32 @@ void body_parsed_once() {
 // A cancel request names another request, not itself. The handler must also
 // see the exact body that was checked before entering the exclusive queue.
 void cancel_active_chat(bool dedicated, bool shutdown = false) {
+    struct Catalog {
+        std::string rectify_model_tag(const std::string& id) const { return id == "demo" ? "demo:local" : id; }
+    };
     std::promise<std::shared_ptr<CancellationToken>> entered;
     auto owner = entered.get_future();
     std::atomic<bool> handed_over{false};
     WebServer server("127.0.0.1", 0, false);
-    if (dedicated) server.set_single_local_chat();
+    if (dedicated) {
+        server.set_single_local_chat();
+        server.set_npu_queue_length(0);
+    }
     server.set_io_threads(1);
     server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::exclusive; });
-    server.set_chat_prepare([](auto& chat, const auto&, auto done) {
-        chat.body["checked"] = true;
-        done(std::nullopt, false);
+    server.set_chat_prepare([dedicated](auto& chat, const auto&, auto done) {
+        if (dedicated) {
+            done(flm::qwen4::adaptive::check_text_chat(chat.body, Catalog{}, "demo:local"), false);
+        } else {
+            chat.body["checked"] = true;
+            done(std::nullopt, false);
+        }
         return false;
     });
     server.register_handler("POST", "/v1/chat/completions",
         [&](const auto& req, auto reply, auto, auto session, auto token) {
-            handed_over = take_request_body(req, session).contains("checked");
+            const auto body = take_request_body(req, session);
+            handed_over = dedicated ? body.value("model", "") == "demo:local" : body.contains("checked");
             entered.set_value(token);
             const auto until = std::chrono::steady_clock::now() + 5s;
             while (!token->cancelled() && std::chrono::steady_clock::now() < until)
@@ -1090,9 +1102,12 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     for (const auto* path : siblings) server.register_handler("POST", path, echo);
     server.start();
     net::io_context io;
-    auto post = [&](const std::string& path, const std::string& type) {
+    auto post = [&](const std::string& path, const std::string& type, json extra = json::object()) {
         auto peer = connect(io, server);
-        const auto body = json{{"request_id", "active-chat"}}.dump();
+        extra["request_id"] = "active-chat";
+        if (dedicated && path == "/v1/chat/completions")
+            extra["messages"] = json::array({{{"role", "user"}, {"content", "Hello"}}});
+        const auto body = extra.dump();
         send(peer, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: " +
                    type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
         return peer;
@@ -1113,6 +1128,17 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
         require(response(peer, 200).body() == "reachable", "discovery lost while chat was running");
     }
     if (dedicated) {
+        // With no waiting space, a validated Chat must see overload. Bad
+        // input gets its own error instead and cannot steal the owner's ID.
+        for (const auto& [extra, status] : std::initializer_list<std::pair<json, int>>{
+                 {{{"model", "demo"}}, 503}, {{{"model", "elsewhere"}}, 404},
+                 {{{"model", "model-faker"}, {"backend", "flm"}}, 400},
+                 {{{"model", nullptr}, {"batch_messages", json::array()}}, 400}}) {
+            auto peer = post("/v1/chat/completions", "application/json", extra);
+            const auto refused = response(peer, status);
+            require(json::parse(refused.body()).at("error").at("code") == status, "wrong ingress error");
+            require(refused.count(http::field::retry_after) == (status == 503), "wrong ingress retry hint");
+        }
         for (const auto* path : siblings) {
             auto peer = post(path, "application/json");
             require(response(peer, 400).body() != "reachable", "sibling dispatch bypassed local chat policy");

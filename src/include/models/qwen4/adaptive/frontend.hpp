@@ -203,6 +203,7 @@ private:
                 _restore_history();
             }
             if (!_shared_insert(meta, prompt.ids, cancelled, nullptr, 0, prompt.output_tokens)) {
+                if (engine.owner_->hard_stopped()) throw TextRefused(kHardStop);
                 abort(engine, meta);
                 return false;
             }
@@ -218,6 +219,9 @@ private:
             refused(e.assessment, started);
         } catch (const TextCancelled&) {
             if (started) abort(engine, meta);
+            // A disconnect may race an independent hard stop, including
+            // before begin(). Never classify both as a clean client abort.
+            if (engine.owner_->hard_stopped()) refused(kHardStop, started);
             meta.stop_reason = CANCEL_DETECTED;
             return false;
         } catch (...) {
@@ -248,6 +252,7 @@ public:
             refused(e.assessment, true);
         } catch (const TextCancelled&) {
             abort(engine, meta);
+            if (engine.owner_->hard_stopped()) refused(kHardStop, true);
             meta.stop_reason = CANCEL_DETECTED;
             return {};
         } catch (...) {
