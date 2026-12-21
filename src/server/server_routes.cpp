@@ -6,6 +6,7 @@
  * \date 2025-06-24
  *  \version 0.9.24
  */
+#include <set>
 #include "server.hpp"
 #include "device_load.hpp"
 #include "rest_handler.hpp"
@@ -368,6 +369,44 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 }
 #endif
                 rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+    server->register_handler("POST", "/v1/audio/speech",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+#ifndef FLM_NO_AUDIO
+                const std::string content_type(req[http::field::content_type]);
+                if (content_type.rfind("multipart/form-data", 0) == 0) {
+                    std::map<std::string, MultipartPart> parts;
+                    try {
+                        parts = parse_multipart(req);
+                    } catch (const std::exception& e) {
+                        send_response(flm::error_model::make_error(400, std::string("bad multipart/form-data body: ") + e.what()));
+                        return;
+                    }
+                    // form fields are text: the number and true / false fields are read as JSON values, the file as raw bytes
+                    static const std::set<std::string> typed = {"seed", "temperature", "top_k", "top_p", "repetition_penalty",
+                                                                "max_new_tokens", "speed", "do_sample", "x_vector_only"};
+                    for (const auto& [name, part] : parts) {
+                        if (name == "ref_audio" && !part.filename.empty()) {
+                            request_json["__ref_audio_bytes"] = part.content;
+                            continue;
+                        }
+                        const json value = typed.count(name) ? json::parse(part.content, nullptr, false) : json();
+                        request_json[name] = !value.is_discarded() && (value.is_number() || value.is_boolean()) ? value : json(part.content);
+                    }
+                    rest_handler->handle_openai_audio_speech(request_json, send_response, send_streaming_response, cancellation_token);
+                    return;
+                }
+#endif
+                if (!req.body().empty()) {
+                    request_json = take_request_body(req, session);
+                }
+                rest_handler->handle_openai_audio_speech(request_json, send_response, send_streaming_response, cancellation_token);
         });
 
     server->register_handler("POST", "/v1/completions",

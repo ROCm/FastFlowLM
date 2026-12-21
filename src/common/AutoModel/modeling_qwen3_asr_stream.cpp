@@ -233,6 +233,10 @@ std::string decode_with_rollback(Tokenizer& tok, const std::vector<int>& ids, in
 
 }  // namespace
 
+std::string qwen3_asr_fix_repetitions(const std::string& text) {
+    return detect_and_fix_repetitions(text);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // one prefill + bounded decode
 // ---------------------------------------------------------------------------------------------------------------------
@@ -282,6 +286,8 @@ std::string Qwen3_ASR::transcribe_streaming(chat_meta_info_t& meta_info, const s
                                             double& duration_seconds, std::function<bool()> is_cancelled) {
     detected_language.clear();
     duration_seconds = 0.0;
+    if (!this->streaming_trained_)
+        throw std::invalid_argument("this model transcribes whole files only: send the request without stream=true");
     // however the recording ends, the engine gives back the host memory it used for it
     struct release_at_exit {
         Qwen3_ASR* model;

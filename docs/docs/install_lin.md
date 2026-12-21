@@ -255,7 +255,8 @@ What the text-only build leaves out:
 
 - the audio decoders: libopus, libogg and libvorbis (not downloaded, built or linked) and dr_wav / dr_flac / dr_mp3
 - pocketfft (the FFT behind the audio features) and all audio feature code
-- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`r2t2`), Cohere Transcribe (`cohere-transcribe2:nano`) and Parakeet-TDT (`parakeet-tdt-v2:0.6b`, `parakeet-tdt-v3:0.6b`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`, `libparakeet_tdt_npu.so`) and their NPU kernels are not installed
+- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`qwen3-asr:1.7b`, `r2t2`), Cohere Transcribe (`cohere-transcribe2:nano`) and Parakeet-TDT (`parakeet-tdt-v2:0.6b`, `parakeet-tdt-v3:0.6b`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`, `libparakeet_tdt_npu.so`) and their NPU kernels are not installed
+- the text-to-speech models Qwen3-TTS (`qwen3-tts:1.7b-customvoice`, `qwen3-tts:1.7b-base`): their code, their engine library (`libqwen3_tts_npu.so`) and their NPU kernels are not installed
 - loading FFmpeg at run time for video input (`FLM_VIDEO_FFMPEG` is forced `OFF`): flm never opens libavformat or libavcodec
 
 What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4, Nemotron 3.5 Bolt and EmbeddingGemma 2 (`embed-gemma2:740m`) keep text and image input and lose only audio input.
@@ -264,10 +265,10 @@ How a text-only build answers audio requests:
 
 | Request | Answer |
 |---|---|
-| `flm list`, `GET /v1/models` | no speech-to-text models; no model lists `audio` |
-| `flm pull` / `flm run` / `flm serve` of a speech-to-text model | error: not in this build |
-| `flm run` / `flm serve` with `--asr` / `-a` | error: not in this build |
-| `POST /v1/audio/transcriptions` | HTTP 400 |
+| `flm list`, `GET /v1/models` | no speech-to-text or text-to-speech models; no model lists `audio` |
+| `flm pull` / `flm run` / `flm serve` / `flm tts` of a speech model | error: not in this build |
+| `flm run` / `flm serve` with `--asr` / `-a`, `flm serve` with `--tts` | error: not in this build |
+| `POST /v1/audio/transcriptions`, `POST /v1/audio/speech` | HTTP 400 |
 | audio in a chat request (`input_audio` parts, `audios`) | HTTP 400 |
 | `flm version` | `FLM v<version> (text-only build: no audio)`; `--json` and `GET /api/version` add `"audio": false` |
 

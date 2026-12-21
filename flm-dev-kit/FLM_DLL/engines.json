@@ -424,10 +424,12 @@
     },
     "qwen3_asr_npu": {
       "families": [
-        "r2t2"
+        "r2t2",
+        "qwen3-asr"
       ],
       "models": [
-        "r2t2:1.7b"
+        "r2t2:1.7b",
+        "qwen3-asr:1.7b"
       ],
       "uses": []
     },
@@ -457,6 +459,18 @@
         "qwen3-reranker:8b"
       ],
       "uses": []
+    },
+    "qwen3_tts_npu": {
+      "families": [
+        "qwen3-tts"
+      ],
+      "models": [
+        "qwen3-tts:1.7b-base",
+        "qwen3-tts:1.7b-customvoice"
+      ],
+      "uses": [
+        "qwen3_asr_npu"
+      ]
     },
     "qwen3vl_flash": {
       "families": [

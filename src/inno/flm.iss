@@ -81,6 +81,7 @@ Source: "qwen3_8mtp_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "cohere_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "parakeet_tdt_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "qwen3_tts_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sweep_next_edit_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "nanbeige_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "bonsai_npu.dll"; DestDir: "{app}"; Flags: ignoreversion

@@ -19,6 +19,8 @@
 # The parakeet_tdt stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 # So does the Qwen4_vision_switches stanza (Qwen4/vision_switches/build.sh also fails a build whose GEMM RTPs are not all at 60160).
 # The Embedding_Gemma2_attention_global_mqa, Embedding_Gemma2_attention_sliding_chunked and Embedding_Gemma2_attention_vision stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
+# The qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX and qwen3_speech_prefill_mm stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
+# The qwen3_speech_decoding_QWEN3_TTS_CP and qwen3_speech_decoding_QWEN3_TTS_TALKER stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 # The Bonsai_decoding stanza comes from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms it.
 # So does the MuseGlimmer_dense_decoding stanza.
 # The Sweep_Next_Edit_check_switches stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
@@ -2337,3 +2339,150 @@ rtp_5_7 64000
 [xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop_e.txt]
 
 [xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop_v3.txt]
+
+[xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 33792
+RTP_L_attn_kv_core_3_4 33792
+RTP_L_attn_kv_core_5_3 33792
+RTP_L_attn_kv_core_5_4 33792
+RTP_L_attn_qk_core_2_3 9216
+RTP_L_attn_qk_core_2_4 9216
+RTP_L_attn_qk_core_4_3 9216
+RTP_L_attn_qk_core_4_4 9216
+RTP_PROJ_IS_ATTN_BUFFER_2_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
+RTP_RMS_IS_ATTN_BUFFER 53248
+
+[xclbins-qwen3_speech_decoding_QWEN3_TTS_CP/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 33792
+RTP_L_attn_kv_core_3_4 33792
+RTP_L_attn_kv_core_5_3 33792
+RTP_L_attn_kv_core_5_4 33792
+RTP_L_attn_qk_core_2_3 9216
+RTP_L_attn_qk_core_2_4 9216
+RTP_L_attn_qk_core_4_3 9216
+RTP_L_attn_qk_core_4_4 9216
+RTP_PROJ_IS_ATTN_BUFFER_2_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
+RTP_RMS_IS_ATTN_BUFFER 51200
+
+[xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 33792
+RTP_L_attn_kv_core_3_4 33792
+RTP_L_attn_kv_core_5_3 33792
+RTP_L_attn_kv_core_5_4 33792
+RTP_L_attn_qk_core_2_3 9216
+RTP_L_attn_qk_core_2_4 9216
+RTP_L_attn_qk_core_4_3 9216
+RTP_L_attn_qk_core_4_4 9216
+RTP_PROJ_IS_ATTN_BUFFER_2_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_2_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_3_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_4_7 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_0 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_1 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_6 49664
+RTP_PROJ_IS_ATTN_BUFFER_5_7 49664
+RTP_RMS_IS_ATTN_BUFFER 53248
+
+[xclbins-qwen3_speech_prefill_mm/rtp_addresses.txt]
+K_div_k_2_0 53760
+K_div_k_2_1 53760
+K_div_k_2_2 53760
+K_div_k_2_3 53760
+K_div_k_2_4 53760
+K_div_k_2_5 53760
+K_div_k_2_6 53760
+K_div_k_2_7 53760
+K_div_k_3_0 61952
+K_div_k_3_1 61952
+K_div_k_3_2 61952
+K_div_k_3_3 61952
+K_div_k_3_4 61952
+K_div_k_3_5 61952
+K_div_k_3_6 61952
+K_div_k_3_7 61952
+K_div_k_4_0 53760
+K_div_k_4_1 53760
+K_div_k_4_2 53760
+K_div_k_4_3 53760
+K_div_k_4_4 53760
+K_div_k_4_5 53760
+K_div_k_4_6 53760
+K_div_k_4_7 53760
+K_div_k_5_0 61952
+K_div_k_5_1 61952
+K_div_k_5_2 61952
+K_div_k_5_3 61952
+K_div_k_5_4 61952
+K_div_k_5_5 61952
+K_div_k_5_6 61952
+K_div_k_5_7 61952
+rtp_act_2_0 53824
+rtp_act_2_1 53824
+rtp_act_2_2 53824
+rtp_act_2_3 53824
+rtp_act_2_4 53824
+rtp_act_2_5 53824
+rtp_act_2_6 53824
+rtp_act_2_7 53824
+rtp_act_3_0 62016
+rtp_act_3_1 62016
+rtp_act_3_2 62016
+rtp_act_3_3 62016
+rtp_act_3_4 62016
+rtp_act_3_5 62016
+rtp_act_3_6 62016
+rtp_act_3_7 62016
+rtp_act_4_0 53824
+rtp_act_4_1 53824
+rtp_act_4_2 53824
+rtp_act_4_3 53824
+rtp_act_4_4 53824
+rtp_act_4_5 53824
+rtp_act_4_6 53824
+rtp_act_4_7 53824
+rtp_act_5_0 62016
+rtp_act_5_1 62016
+rtp_act_5_2 62016
+rtp_act_5_3 62016
+rtp_act_5_4 62016
+rtp_act_5_5 62016
+rtp_act_5_6 62016
+rtp_act_5_7 62016
