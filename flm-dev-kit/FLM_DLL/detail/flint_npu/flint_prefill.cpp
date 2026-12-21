@@ -356,7 +356,11 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     // context length zero (flint_npu::Impl::set_context_length), so the round the
     // attention reads beyond this chunk is already zeros.
     lap(S_ROPE_KV, t);
-    buf.kv_cache->sync_to_device();    // the decode overlay reads them next
+    // The decode overlay reads them next. Narrowing this to the rows this chunk
+    // writes was measured and changes nothing: FLINT_SYNC_STATS shows the cache
+    // never reaches hrx_h2d_bindings as a dirty binding at all (37.02 GB either
+    // way), so the whole-buffer form costs nothing here.
+    buf.kv_cache->sync_to_device();
     lap(S_SYNC, t);
 
     // q is the last part of each k|v|q row

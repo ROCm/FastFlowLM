@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <algorithm>
 #include <utility>
@@ -650,6 +651,25 @@ public:
 // length is "the rest of the buffer", not the rows a run touches.
 struct SyncStats {
     std::atomic<long long> h2d_bytes{0}, h2d_calls{0}, d2h_bytes{0}, d2h_calls{0};
+    // per-buffer attribution, so "what is still being flushed" is answerable
+    std::mutex per_mu;
+    std::map<const void*, std::pair<long long, long long>> per, per_d2h;   // buffer -> {bytes, calls}
+    void note(const void* b, long long n, bool h2d = true) {
+        std::lock_guard<std::mutex> lk(per_mu);
+        auto& e = (h2d ? per : per_d2h)[b];
+        e.first += n;
+        e.second++;
+    }
+    void dump_per(const char* tag) {
+        std::lock_guard<std::mutex> lk(per_mu);
+        const auto& m = std::string(tag) == "h2d" ? per : per_d2h;
+        std::vector<std::pair<const void*, std::pair<long long, long long>>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+        for (size_t i = 0; i < v.size() && i < 40; i++)
+            std::fprintf(stderr, "[flint sync]   %s buf %p: %.2f GB over %lld calls (%.2f MB each)\n", tag,
+                         v[i].first, v[i].second.first / 1e9, v[i].second.second,
+                         v[i].second.first / 1e6 / (double)v[i].second.second);
+    }
 };
 inline SyncStats& sync_stats() {
     static SyncStats& inst = *[] {
@@ -661,6 +681,8 @@ inline SyncStats& sync_stats() {
                              "[flint sync] h2d %lld calls, %.2f GB | d2h %lld calls, %.2f GB\n",
                              v.h2d_calls.load(), v.h2d_bytes.load() / 1e9,
                              v.d2h_calls.load(), v.d2h_bytes.load() / 1e9);
+                sync_stats().dump_per("h2d");
+                sync_stats().dump_per("d2h");
             });
         return s;
     }();
@@ -786,6 +808,7 @@ public:
         if (st.dev_dirty) {
             sync_stats().d2h_bytes += (long long)size_;
             sync_stats().d2h_calls++;
+            sync_stats().note(hbuf_, (long long)size_, false);
             hrx_report(hrx_buffer_invalidate_range(hbuf_, 0, size_),
                        "hrx_buffer_invalidate_range");
             st.dev_dirty = false;
@@ -802,6 +825,7 @@ public:
             if (offset + len > size_) len = size_ - offset;
             sync_stats().d2h_bytes += (long long)len;
             sync_stats().d2h_calls++;
+            sync_stats().note(hbuf_, (long long)len, false);
             hrx_report(hrx_buffer_invalidate_range(hbuf_, offset, len),
                        "hrx_buffer_invalidate_range");
         }
@@ -870,6 +894,7 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
                 // whole-buffer mark (every flush() caller): the binding's range, as before
                 sync_stats().h2d_bytes += (long long)b.length;
                 sync_stats().h2d_calls++;
+                sync_stats().note(b.buffer, (long long)b.length);
                 hrx_report(hrx_buffer_flush_range(b.buffer, b.offset, b.length),
                            "hrx_buffer_flush_range");
                 // A 0-offset binding spans the whole buffer (length == size), so
@@ -890,6 +915,7 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
                     if (lo >= hi) continue;
                     sync_stats().h2d_bytes += (long long)(hi - lo);
                     sync_stats().h2d_calls++;
+                    sync_stats().note(b.buffer, (long long)(hi - lo));
                     hrx_report(hrx_buffer_flush_range(b.buffer, lo, hi - lo),
                                "hrx_buffer_flush_range");
                     coh_remove_range(st.host_ranges, lo, hi);
