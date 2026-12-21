@@ -167,6 +167,9 @@ Qwen3TTS::result Qwen3TTS::synthesize(const options& o, const std::string& tag,
     r.language = req.language;
     r.input_tokens = (int)(req.text_ids.size() + req.instruct_ids.size() + req.ref_ids.size());
     r.prompt_rows = engine_->build_prompt(req).rows;
+    if (r.prompt_rows >= context_rows())
+        throw request_error("the prompt is " + std::to_string(r.prompt_rows) + " positions; the model holds " +
+                                std::to_string(context_rows()) + ": shorten input, instructions or ref_text", "input");
     const int room = std::max(1, context_rows() - r.prompt_rows);
     qwen3_tts_npu::sampling talker = engine_->talker_sampling();
     const int asked = o.max_new_tokens ? *o.max_new_tokens : talker.max_new_tokens;

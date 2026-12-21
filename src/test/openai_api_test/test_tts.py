@@ -45,6 +45,8 @@ SAMPLES_PER_FRAME = 1920
 # FLEURS test clip (CC BY 4.0, see the assets README) and its transcript
 REF_CLIP = Path(__file__).resolve().parents[3] / ".github/script/npu_test/assets/asr_eval/en-short-00.mp3"
 CLONE_SILENCE_RMS = 10 ** (-75 / 20)
+# 4,000 different CJK characters (about one token each): input + instructions overflow the 4,096-position context
+CJK_4000 = "".join(chr(0x4E00 + (i * 37) % 20000) for i in range(4000))
 REF_TEXT = "Romanticism had a large element of cultural determinism, drawn from writers such as Goethe, Fichte, and Schlegel."
 
 
@@ -233,6 +235,8 @@ def bad_requests_get_400(api: Api) -> None:
         "speed 1.5": dict(good, speed=1.5),
         "temperature 0": dict(good, temperature=0),
         "top_p 2": dict(good, top_p=2),
+        "temperature 1e300": dict(good, temperature=1e300),
+        "prompt over the context": dict(good, input=CJK_4000, instructions=CJK_4000[::-1]),
         "seed not a number": dict(good, seed="x"),
         "stream_format raw": dict(good, stream_format="raw"),
         "clone field": dict(good, ref_text="hello"),

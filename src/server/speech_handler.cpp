@@ -6,6 +6,9 @@
 ///        (`flm serve <tts tag>` or `--tts <tag>`), whole WAV / PCM bodies or SSE audio events.
 #include "rest_handler.hpp"
 
+#include <algorithm>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <string_view>
 #include <utility>
@@ -38,12 +41,19 @@ void RestHandler::ensure_tts_model_loaded(const std::string& model_tag) {
         case ModelDownloader::ModelStatus::Incompatible:
             throw std::invalid_argument("Text-to-speech model is incompatible with this FastFlowLM: " + tag);
     }
+    const bool had_model = tts_engine != nullptr;
     tts_engine.reset();
     tts_tag.clear();
     auto* device = utils::require_npu_device(npu_device_inst, power_mode);
     const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
     auto engine = std::make_unique<Qwen3TTS>(device, preemption);
-    engine->load_model(supported_models.get_model_path(tag), utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+    try {
+        engine->load_model(supported_models.get_model_path(tag), utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+    } catch (const std::exception& e) {
+        header_print("FLM", "Loading text-to-speech model " << tag << " failed (" << e.what() << ")"
+                            << (had_model ? "; text-to-speech is off until a model loads" : ""));
+        throw;
+    }
     tts_engine = std::move(engine);
     tts_tag = tag;
 #endif
@@ -73,7 +83,8 @@ std::string read_sampling(const json& request, Qwen3TTS::options& o) {
     for (const char* name : {"temperature", "top_p", "repetition_penalty"}) {
         if (!has_field(request, name)) continue;
         if (!request[name].is_number()) return name;
-        const float v = request[name].get<float>();
+        const double d = request[name].get<double>();
+        const float v = std::fabs(d) <= FLT_MAX ? (float)d : (d > 0 ? INFINITY : -INFINITY);
         if (std::string(name) == "temperature") o.temperature = v;
         else if (std::string(name) == "top_p") o.top_p = v;
         else o.repetition_penalty = v;
@@ -81,7 +92,10 @@ std::string read_sampling(const json& request, Qwen3TTS::options& o) {
     for (const char* name : {"top_k", "max_new_tokens"}) {
         if (!has_field(request, name)) continue;
         if (!request[name].is_number_integer()) return name;
-        const int v = request[name].get<int>();
+        const json& n = request[name];
+        int v = 0;
+        if (n.is_number_unsigned()) v = n.get<uint64_t>() > (uint64_t)INT_MAX ? INT_MAX : (int)n.get<uint64_t>();
+        else v = (int)std::clamp<int64_t>(n.get<int64_t>(), INT_MIN, INT_MAX);
         if (std::string(name) == "top_k") o.top_k = v;
         else o.max_new_tokens = v;
     }
@@ -254,6 +268,7 @@ void RestHandler::handle_openai_audio_speech(const json& request, std::function<
         r = tts_engine->synthesize(o, tag, on_audio, cancelled);
     } catch (const Qwen3TTS::cancelled_error&) {
         header_print("FLM", "Speech request cancelled");
+        send_response(speech_error("the request was cancelled", ""));
         return;
     } catch (const Qwen3TTS::request_error& e) {
         send_response(speech_error(e.what(), e.param));

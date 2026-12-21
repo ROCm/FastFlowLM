@@ -203,6 +203,7 @@ public:
     void collect(bool wait, F&& on_samples) {
         std::unique_lock<std::mutex> lock(mu_);
         while (!jobs_.empty()) {
+            if (error_) std::rethrow_exception(error_);
             if (!jobs_.front().done) {
                 if (!wait) return;
                 cv_.wait(lock, [&] { return jobs_.front().done || error_; });
@@ -240,6 +241,7 @@ private:
         while (true) {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [&] { return stop_ || next_job(); });
+            if (stop_) return;
             job* next = next_job();
             if (!next) return;
             job& j = *next;

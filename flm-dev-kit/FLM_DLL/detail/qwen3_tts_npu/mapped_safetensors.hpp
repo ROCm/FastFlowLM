@@ -27,10 +27,14 @@ class mapped_safetensors {
 public:
     explicit mapped_safetensors(const std::string& path) : map_(path) {
         base_ = map_.data();
+        const size_t size = map_.size();
+        if (size < 8) throw std::runtime_error("not a safetensors file (too short): " + path);
         uint64_t header_len = 0;
         std::memcpy(&header_len, base_, 8);
+        if (header_len > size - 8) throw std::runtime_error("safetensors header past the end of the file: " + path);
         auto header = nlohmann::json::parse(std::string((const char*)base_ + 8, header_len));
         const uint8_t* data_start = base_ + 8 + header_len;
+        const size_t data_size = size - 8 - (size_t)header_len;
         for (auto it = header.begin(); it != header.end(); ++it) {
             if (it.key() == "__metadata__") continue;
             mapped_tensor t;
@@ -38,6 +42,8 @@ public:
             for (auto& d : it.value()["shape"]) t.shape.push_back(d.get<size_t>());
             size_t b = it.value()["data_offsets"][0].get<size_t>();
             size_t e = it.value()["data_offsets"][1].get<size_t>();
+            if (b > e || e > data_size)
+                throw std::runtime_error("tensor " + it.key() + " lies outside the file (truncated download?): " + path);
             t.data = data_start + b;
             t.bytes = e - b;
             tensors_[it.key()] = std::move(t);

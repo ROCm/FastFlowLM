@@ -16,7 +16,7 @@ parent: Models
 - **Weights:** [FastFlowLM/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2](https://huggingface.co/FastFlowLM/Qwen3-TTS-12Hz-1.7B-CustomVoice-NPU2), [FastFlowLM/Qwen3-TTS-12Hz-1.7B-Base-NPU2](https://huggingface.co/FastFlowLM/Qwen3-TTS-12Hz-1.7B-Base-NPU2)
 - **Languages:** 10: Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish, Italian
 - **Output:** 24 kHz, 16-bit, mono; 12.5 audio frames per second (80 ms each)
-- **Limits:** text up to 4,096 characters; up to about 4,080 frames (about 5.4 min of speech) per request; voice reference 0.5 – 30 s
+- **Limits:** text up to 4,096 characters, and the whole prompt (text, `instructions`, voice reference) inside the model's 4,096 positions; up to about 4,080 frames (about 5.4 min of speech) per request; voice reference 0.5 – 30 s
 - **Requires:** FLM v1.0.17 or later
 
 Qwen3-TTS is Qwen's text-to-speech model. FastFlowLM serves two of its versions:
@@ -151,7 +151,7 @@ A `wav` or `pcm` answer carries the headers `X-FLM-Audio-Frames` (frames made), 
 
 ### Notes
 
-- Errors are answered 400 with a message that says what to change: an unknown voice or language, `voice` or `instructions` sent to Base, a reference sent to CustomVoice, a missing reference on Base, a reference that cannot be decoded or is shorter than 0.5 s or longer than 30 s, text over 4,096 characters.
+- Errors are answered 400 with a message that says what to change: an unknown voice or language, `voice` or `instructions` sent to Base, a reference sent to CustomVoice, a missing reference on Base, a reference that cannot be decoded or is shorter than 0.5 s or longer than 30 s, text over 4,096 characters, a prompt longer than the model's 4,096 positions (the text, `instructions` and the voice reference together).
 - Requests are spoken one at a time; others wait in line.
 - A TTS model only speaks: a chat request to a server that serves only a TTS model is answered 400, and `flm run` does not take it (use `flm tts`).
 - Speech comes out of a sampler, so two seeds give two slightly different readings; the default seed 0 makes every answer repeatable.
