@@ -19,7 +19,7 @@ from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOU
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
-from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, SUITE_MODELS  # noqa: E402
+from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, PRESSURE_MAX_MODELS, PRESSURE_PARTNERS, SUITE_MODELS, is_chat  # noqa: E402
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -1380,6 +1380,64 @@ class Whisper(unittest.TestCase):
     def test_models_option_never_chats_with_whisper(self):
         p = whisper_plan(only_models=["whisper:medium", "qwen3:0.6b"])
         self.assertEqual(p.chat(), ["qwen3:0.6b"])
+
+
+class Pressure(unittest.TestCase):
+    """suites/pressure.py: the models a change requires (a Test models line,
+    new models), at most PRESSURE_MAX_MODELS a job; the nightly's own list."""
+
+    def setUp(self):
+        self.cat = runner_catalog(real_catalog())
+
+    def test_a_pull_request_hammers_its_required_chat_models(self):
+        p = Plan(self.cat, "pr", ["gemma4"], required=["gemma4-it:e2b"], only_models=["gemma4-it:e2b"])
+        self.assertEqual(p.pressure(), ["gemma4-it:e2b"])
+        self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "qwen3:0.6b")
+        self.assertEqual(p.planned(["pressure"]), ["gemma4-it:e2b", "qwen3:0.6b"])
+
+    def test_no_required_model_hammers_nothing_on_a_pull_request(self):
+        for kw in ({}, {"panel": "server"}, {"families_only": True}):
+            with self.subTest(**kw):
+                self.assertEqual(Plan(self.cat, "pr", ["qwen3"], **kw).pressure(), [])
+        self.assertEqual(Plan(self.cat, "install", [], required=["gemma4-it:e2b"]).pressure(), [])
+
+    def test_kernel_picks_and_non_chat_models_are_not_hammered(self):
+        embed = next(m.id for m in self.cat.values() if not is_chat(m))
+        p = Plan(self.cat, "pr", ["qwen3"], required=[embed])
+        self.assertEqual(p.pressure(), [])
+
+    def test_at_most_two_a_job_the_rest_warn(self):
+        three = ["gemma4-it:e2b", "qwen3.5:4b", "llama3.2:1b"]
+        p = Plan(self.cat, "pr", [], required=three, only_models=three)
+        self.assertEqual(PRESSURE_MAX_MODELS, 2)
+        self.assertEqual(p.pressure(), three[:2])
+        self.assertEqual(p.pressure_left_out(), three[2:])
+        self.assertEqual(p.suite("pressure"), three[:2])
+
+    def test_the_nightly_hammers_its_list(self):
+        p = Plan(self.cat, "full", [])
+        self.assertEqual(p.pressure(), SUITE_MODELS["pressure"]["full"])
+        self.assertEqual(p.pressure_left_out(), [])
+        self.assertEqual([p.pressure_partner(m) for m in p.pressure()], ["qwen3:0.6b", "qwen3:0.6b"])
+
+    def test_the_partner_is_another_model(self):
+        p = Plan(self.cat, "full", [])
+        self.assertEqual(p.pressure_partner("qwen3:0.6b"), "llama3.2:1b")
+        p.unavailable = {"qwen3:0.6b", "llama3.2:1b"}
+        self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "")
+
+    def test_partners_are_in_the_catalog(self):
+        for model_id in PRESSURE_PARTNERS:
+            self.assertIn(model_id, self.cat)
+            self.assertTrue(is_chat(self.cat[model_id]))
+
+    def test_only_the_chat_part_runs_it(self):
+        from npu_test.run import with_pressure
+        self.assertEqual(with_pressure(["chat", "asr"], "chat"), ["chat", "asr", "pressure"])
+        self.assertEqual(with_pressure(["serving", "api"], "rest"), ["serving", "api"])
+        self.assertEqual(with_pressure(["chat"], ""), ["chat"])
+        self.assertEqual(with_pressure([], "chat"), [])
+        self.assertEqual(with_pressure(["chat", "pressure"], "chat"), ["chat", "pressure"])
 
 
 if __name__ == "__main__":
