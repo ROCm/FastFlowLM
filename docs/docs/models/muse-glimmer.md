@@ -124,7 +124,7 @@ Expected: a correct function with a docstring, decoding about 2.8x faster than w
 
 - **Memory:** about 2 GB more than `muse-glimmer1.5:30b` (the draft's weights and its 2048-token window); a system with 64 GB of RAM or more.
 - Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding, so the reply follows the request as without speculation.
-- Greedy output can differ from `muse-glimmer1.5:30b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. TBD(perf: KL vs base and vs BF16).
+- Greedy output can differ from `muse-glimmer1.5:30b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Accuracy is the same: against the BF16 model, mean KL divergence 0.0244 and the same top token at 95.0% of the positions (`muse-glimmer1.5:30b`: 0.0238 and 95.1%) ([benchmarks](https://fastflowlm.com/docs/benchmarks/muse-glimmer1.5_results/)).
 - Speculation is only worth it when the draft is right often enough: after 8 steps of a reply with too few tokens per step, the engine decodes the rest of that reply one token at a time.
 - The draft sees the last 2048 tokens of the conversation. After a saved prompt is reused (server mode prefix cache) it starts without the reused part and fills up again from the tokens that follow, so the first steps accept less.
 - Long context gains less: with 25k tokens of context the tag decodes about 1.5x to 2.1x as fast as `muse-glimmer1.5:30b`.
