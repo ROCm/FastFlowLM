@@ -24,7 +24,9 @@ inline void print_help(po::options_description& general) {
     std::cout << std::endl;
     std::cout << "Commands:" << std::endl;
     std::cout << "  run <model_tag>     - Run the model interactively" << std::endl;
+    std::cout << "  tts <model_tag> \"<text>\" - Speak a text into a WAV file (a text-to-speech model)" << std::endl;
     std::cout << "  serve <model_tag>   - Start the  server" << std::endl;
+    std::cout << "  serve <npu_model_tag> <gpu_model_tag> - Start the server with both models loaded" << std::endl;
     std::cout << "  pull <model_tag>    - Download model files if not present" << std::endl;
     std::cout << "  remove <model_tag>  - Remove a model" << std::endl;
 #if defined(FLM_ENABLE_OGA_HIPEP)
@@ -44,6 +46,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm run llama3.2:1b --asr whisper:medium --timestamps" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
+    std::cout << "\tflm serve qwen3.5:4b qwen3.5-oga-hipep:9b" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm check llama3.2:1b" << std::endl;
@@ -67,6 +70,9 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
     std::cout << "\tflm serve -a whisper:medium" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
+    std::cout << "\tflm tts qwen3-tts:1.7b-customvoice \"Hello there.\" --voice ryan -o hello.wav" << std::endl;
+    std::cout << "\tflm serve qwen3-tts:1.7b-customvoice" << std::endl;
+    std::cout << "\tflm serve llama3.2:1b --tts qwen3-tts:1.7b-customvoice" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve qwen3vl-it:4b --img-pre-resize 1" << std::endl;
     std::cout << "\tflm bench llama3.2:1b --modelscope 1" << std::endl;
@@ -101,6 +107,24 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("timestamps", po::bool_switch(&parsed_args.timestamps),
              "Run with a Whisper --asr model: print the transcript of an /input audio file as timed segments, "
              "\"[00:00.000 --> 00:03.420]  text\"; the chat model still gets the plain text")
+            ("tts", po::value<std::string>(&parsed_args.tts_tag)->default_value(""),
+             "Serve a text-to-speech model next to the chat model, e.g. qwen3-tts:1.7b-customvoice (POST /v1/audio/speech)")
+            ("voice", po::value<std::string>(&parsed_args.tts_voice)->default_value(""),
+             "For tts: the voice (CustomVoice: vivian, serena, uncle_fu, dylan, eric, ryan, aiden, ono_anna, sohee; default vivian)")
+            ("instructions", po::value<std::string>(&parsed_args.tts_instructions)->default_value(""),
+             "For tts: how to speak, e.g. \"Speak slowly and calmly\" (CustomVoice)")
+            ("language", po::value<std::string>(&parsed_args.tts_language)->default_value("auto"),
+             "For tts: auto, or the language of the text (english, chinese, german, ...)")
+            ("seed", po::value<unsigned long long>(&parsed_args.tts_seed)->default_value(0),
+             "For tts: the sampling seed (the same seed gives the same audio on the same build)")
+            ("ref-audio", po::value<std::string>(&parsed_args.tts_ref_audio)->default_value(""),
+             "For tts with qwen3-tts:1.7b-base: the voice to clone, a WAV, FLAC or MP3 clip of 0.5 to 30 s")
+            ("ref-text", po::value<std::string>(&parsed_args.tts_ref_text)->default_value(""),
+             "For tts with --ref-audio: what the clip says (closest copy of the voice); without it only the voice timbre is used")
+            ("x-vector-only", po::bool_switch(&parsed_args.tts_x_vector_only),
+             "For tts with --ref-audio: use only the voice timbre, even with --ref-text")
+            ("output,o", po::value<std::string>(&parsed_args.tts_output)->default_value("speech.wav"),
+             "For tts: the WAV file to write (24 kHz, 16-bit, mono)")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
@@ -184,7 +208,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
             "Set the maximum number of socket connections allowed (for serve command)")
             ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
-             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2); two model tags imply 2")
             ("allow-request-half-close", po::bool_switch(&parsed_args.allow_request_half_close),
              "Serve: let a client finish reading a reply after closing its sending half (default: cancel on EOF)")
             ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
@@ -217,12 +241,14 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         po::positional_options_description pos_desc;
         pos_desc.add("command", 1);
         pos_desc.add("model_tag", 1);
+        pos_desc.add("argument", 1);
 
         // Define hidden options for positional arguments
         po::options_description hidden("Hidden options");
         hidden.add_options()
             ("command", po::value<std::string>(&parsed_args.command), "Command to execute")
-            ("model_tag", po::value<std::string>(&parsed_args.model_tag), "Model tag");
+            ("model_tag", po::value<std::string>(&parsed_args.model_tag), "Model tag")
+            ("argument", po::value<std::string>(), "Text to speak (tts), or a second model tag (serve)");
 
         // Combine all options
         po::options_description all_options;
@@ -294,6 +320,45 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             }
         }
 
+        if (vm.count("argument")) {
+            const auto& argument = vm["argument"].as<std::string>();
+            if (parsed_args.command == "tts") {
+                parsed_args.tts_text = argument;
+            } else if (parsed_args.command == "serve") {
+                for (const auto& tag : {parsed_args.model_tag, argument}) {
+                    if (tag.empty() || tag == "auto" || tag == "model-faker") {
+                        std::cerr << "Error: serve takes two model tags, one for the NPU and one for the GPU; '" << tag
+                                  << "' is not one" << std::endl;
+                        return false;
+                    }
+                }
+                if (vm["max-loaded-models"].defaulted()) parsed_args.max_loaded_models = 2;
+                if (parsed_args.max_loaded_models != 2) {
+                    std::cerr << "Error: serve with two model tags keeps both loaded; leave out --max-loaded-models 1" << std::endl;
+                    return false;
+                }
+                parsed_args.second_model_tag = argument;
+            } else {
+                std::cerr << "Error: unexpected argument '" << argument << "' after the model tag" << std::endl;
+                return false;
+            }
+        }
+        if (!parsed_args.tts_tag.empty() && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --tts is only supported with serve; use `flm tts <tag> \"<text>\"` to speak a text" << std::endl;
+            return false;
+        }
+        for (const char* name : {"voice", "instructions", "language", "seed", "output", "ref-audio", "ref-text", "x-vector-only"}) {
+            if (!vm[name].defaulted() && parsed_args.command != "tts") {
+                std::cerr << "Error: --" << name << " is only supported with tts" << std::endl;
+                return false;
+            }
+        }
+        if (parsed_args.command == "tts" && (parsed_args.model_tag.empty() || parsed_args.model_tag == "model-faker" ||
+                                             parsed_args.tts_text.empty())) {
+            std::cerr << "Error: usage: flm tts <model_tag> \"<text>\" [--voice v] [--instructions s] [--language l] "
+                         "[--ref-audio clip.wav [--ref-text \"...\"] [--x-vector-only]] [--seed n] [-o out.wav]" << std::endl;
+            return false;
+        }
         if (parsed_args.timestamps && (parsed_args.command != "run" || vm.count("version"))) {
             std::cerr << "Error: --timestamps is only supported with run" << std::endl;
             return false;

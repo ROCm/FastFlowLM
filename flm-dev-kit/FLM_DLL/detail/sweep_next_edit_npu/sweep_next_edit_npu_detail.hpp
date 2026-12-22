@@ -6,6 +6,7 @@
 #include "models/sweep_next_edit/sweep_next_edit_npu.hpp"
 #include "sweep_next_edit_model_def.hpp"
 #include "sweep_next_edit_prefill.hpp"
+#include "sweep_next_edit_check.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct sweep_next_edit_npu::Impl{
@@ -25,7 +26,19 @@ struct sweep_next_edit_npu::Impl{
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids);
 
+    /// @brief speculative decoding: the 9-row check pass (sweep_next_edit_check.hpp)
+    bool supports_speculation() const;
+    bool speculation_fits() const;
+    float speculation_break_even() const;
+    const bf16* check_rows(const std::vector<int>& ids, size_t& row_stride);
+
     void set_context_length(int L);
+    /// @brief the decode runlist and RoPE weights for the current length (set_context_length() right after a check
+    ///        pass leaves them stale: the next pass does not need them, the next forward() builds them)
+    void _build_decode(int L);
+    void _ensure_decode();
+    bool after_check = false;
+    bool decode_stale = false;
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
     void clear_context();
@@ -61,6 +74,8 @@ struct sweep_next_edit_npu::Impl{
     sweep_next_edit_desc desc;
     /// @brief everything the batched prefill path needs
     std::unique_ptr<sweep_next_edit_prefill_context> pctx;
+    /// @brief the check pass; not ready (plain decoding only) without its switches, with preemption, on HRX
+    std::unique_ptr<sweep_next_edit_check> check;
 
     void _set_rope_rms_weights(int idx);
 

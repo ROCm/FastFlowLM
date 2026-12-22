@@ -39,6 +39,8 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Confucius4-R2T2](r2t2_results/)
 - [Cohere Transcribe 2](cohere-transcribe2_results/) (FLM v1.0.16 or later)
 - [Parakeet-TDT](parakeet-tdt-v2_results/) (FLM v1.0.17 or later)
+- [Qwen3-ASR](qwen3-asr_results/) (FLM v1.0.18 or later)
+- [Qwen3-TTS](qwen3-tts_results/) (FLM v1.0.18 or later)
 - [Qwen3-Reranker](qwen3-reranker_results/) (FLM v1.0.17 or later)
 - [EmbeddingGemma 2](embed-gemma2_results/) (FLM v1.0.17 or later)
 - [Sweep Next-Edit](sweep-next-edit_results/) (FLM v1.0.17 or later)
@@ -48,4 +50,4 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Ornith](ornith1.5_results/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
 - [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` too)
 
-Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper) and notes about the test setup and hardware. 
+Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper and Qwen3-TTS) and notes about the test setup and hardware. 

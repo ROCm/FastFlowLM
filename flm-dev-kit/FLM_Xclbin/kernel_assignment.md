@@ -380,15 +380,16 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 #### `sweep-next-edit:0.5b` → `Sweep-Next-Edit-0.5B-NPU2`
 
 As `sweep-next-edit:1.5b` below, from the 0.5B builds: the decode layer is `Sweep_Next_Edit/decoding` with
-`SWEEP_NEXT_EDIT_0_5B` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
+`SWEEP_NEXT_EDIT_0_5B`, built with its check layer by `Sweep_Next_Edit/check_switches` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
 attention is `Sweep_Next_Edit/prefill_attention_d64` (`generic_prefill_attention/attention_DH_64_GQA_1_4` with an
 exact Q.K), built with the GEMM and the switches by `Sweep_Next_Edit/prefill_switches_0_5b`.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
-| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
+| `sne_check.switches` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B` | Peano |
 | `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
 
 #### `sweep-next-edit:1.5b` → `Sweep-Next-Edit-1.5B-NPU2`
@@ -396,13 +397,17 @@ exact Q.K), built with the GEMM and the switches by `Sweep_Next_Edit/prefill_swi
 Prefill runs its matmuls on `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`) and its attention on `attn.xclbin`
 (`generic_prefill_attention/attention_DH_128_GQA_1_3`); both come from `Sweep_Next_Edit/prefill_switches`, which
 also packs `sne_prefill.switches`, the control-packet switches that run the attention in the GEMM's hardware
-context (see `Sweep_Next_Edit/prefill_switches/README.md`).
+context (see `Sweep_Next_Edit/prefill_switches/README.md`). The decode layer (`Sweep_Next_Edit/decoding`) and the
+9-row check layer of speculative decoding (`Sweep_Next_Edit/check_decoding`) come from `Sweep_Next_Edit/check_switches`,
+which packs `sne_check.switches`, the switches that run the check pass in the decode layer's hardware context (see
+`Sweep_Next_Edit/check_switches/README.md`).
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
-| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
+| `sne_check.switches` | `xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B` | Peano |
 | `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
 
 ### Gemma
@@ -788,10 +793,14 @@ causal flash attention (sliding window or full, 4 query heads per round); the ho
 RoPE and the output gate in between. Without `prefill_overlay.xclbin` the prompt is prefilled on the
 host. The final norm and the Q4_K lm_head (202,752 padded rows) run on `lm_head.xclbin`, 32 cores, in
 their own hardware context; the embedding and the logit soft cap run on the host (without
-`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16.xclbin` in the folder (the Qwen3.5
-`dequant_mm_bfp16_acc16_512x1024` build, its own hardware context) the prompt's k|v|q|gate, o, up|gate +
-SwiGLU and down projections run on it, reading the decode Q4_K weights in place, and the overlay keeps the
-attention; `MUSE_NO_ACC16=1` turns it off.
+`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16s.xclbin` (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` SHARE build, falling back to `mm_acc16.xclbin` with `MUSE_NO_ACC16_SHARE=1`
+or if absent) the prompt's k|v|q|gate, o, up|gate + SwiGLU and down projections run on it, reading the decode
+Q4_K weights in place; `MUSE_NO_ACC16=1` turns it off. `muse_prefill.switches` is not a kernel: it packs the
+aie2p-launchlib control-packet switches that run the overlay's 32-core attention inside the hardware context
+of `mm_acc16s.xclbin` (eliminating the two context switches per layer between matmul and attention;
+`MUSE_PREFILL_NO_SWITCH=1` turns it off and falls back to `prefill_overlay.xclbin`, which also handles HRX,
+preemption, and short tail chunks).
 
 Images and video go through the engine's own vision tower (50 ViT layers, 1,536 wide, head dim 96), set up
 on the first image. Its linears (patch embedding, q|k|v, o, fc1 + GELU, fc2, the 6,144 -> 4,096 -> 4,096
@@ -818,6 +827,8 @@ both; see its README). The XRT engine only.
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `muse_prefill.switches` | `xclbins-MuseGlimmer_prefill_switches` | Peano |
 | `muse_verify.switches` | `xclbins-MuseGlimmer_verify_switches` | Peano |
 | `muse_vision.switches` | `xclbins-MuseGlimmer_vision_switches` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
@@ -1223,6 +1234,55 @@ build (packages without that file).
 
 `r2t2.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches between `prefill.xclbin`'s GEMM and
 the attention; see `r2t2_switches/README.md`.
+
+#### `qwen3-asr:1.7b` → `Qwen3-ASR-1.7B-NPU2`
+
+The same engine and slots as `r2t2:1.7b` (a different fine-tune of the same base model). The decode layer, the prompt
+prefill GEMM, the prompt attention and their switches come from `qwen3_speech_*` copies of the shared units
+(`generic_decoding_layer`, `dequant_mm_mix_bfp16`, `generic_prefill_attention/attention_DH_128_GQA_1_2`,
+`r2t2_switches`) whose kernels round fp32 → bf16 results to nearest even (the shared units round down); see each copy's
+README. `audio_gemm.xclbin` already rounds to nearest and is shared.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-qwen3_speech_prefill_attention` | Peano |
+| `audio_gemm.xclbin` | `xclbins-bfp16_gemm` | Peano |
+| `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
+
+### Qwen3-TTS
+
+Both packages (CustomVoice and Base) run on the same kernels, all from the round-to-nearest copies (`qwen3_speech_*`,
+as `qwen3-asr:1.7b`). Talker decode: `layer.xclbin` (`QWEN3_TTS_TALKER`, the `QWEN3_ASR_1_7B_MIX` layer with a
+3072-row Q8_0 codec head). Code predictor: `cp.xclbin` (`QWEN3_TTS_CP`, the Qwen3-0.6B layer in Q8_0 with a 2048-row
+head, 15 heads), in its own hardware context. The prompt prefill's projections run on `prefill.xclbin`, and prompts of
+about 384 rows or more run their attention inside its hardware context through `r2t2.switches`, with the host code of
+`qwen3-asr:1.7b`; where the switches do not load (HRX), the same rows run their attention on `attn.xclbin` in its own
+hardware context (same samples); if `attn.xclbin` is missing or does not register, the host runs that attention. The
+host keeps the norms, RoPE and shorter attention. Without `prefill.xclbin`, or with `QWEN3_TTS_CPU_PREFILL=1`, the
+prompt runs as decode steps. The codec decoder runs on the host. `QWEN3_TTS_TALKER=cpu` and `QWEN3_TTS_CP=cpu` run
+those parts on the host.
+
+#### `qwen3-tts:1.7b-base` → `Qwen3-TTS-12Hz-1.7B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-qwen3_speech_prefill_attention` | Peano |
+| `cp.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_CP` | Peano |
+| `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
+
+#### `qwen3-tts:1.7b-customvoice` → `Qwen3-TTS-12Hz-1.7B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-qwen3_speech_prefill_attention` | Peano |
+| `cp.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_CP` | Peano |
+| `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
 
 ### Cohere Transcribe 2
 

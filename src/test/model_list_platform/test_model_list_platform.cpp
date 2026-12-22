@@ -1052,6 +1052,11 @@ void test_every_shipped_entry_has_a_capability_record() {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
                 continue;
             }
+            if (flm::is_tts_family(kind)) {
+                TEST_REQUIRE(record.tts && !record.completion && !record.tools);
+                TEST_REQUIRE(words == std::vector<std::string>{"tts"});
+                continue;
+            }
             if (kind == "d3" || kind == "d1") {
                 TEST_REQUIRE(words.empty());
                 continue;

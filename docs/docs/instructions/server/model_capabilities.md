@@ -54,10 +54,10 @@ Each entry keeps the OpenAI fields (`id`, `object`, `created`, `owned_by`) and t
 | Field | Meaning |
 |---|---|
 | `installed` | The package and any required base are present and compatible on this machine. This does not mean the model is in memory. |
-| `capabilities` | What the model is for. `completion` comes first for every chat model. The other words: `tools` (the model is shown the tools a request offers), `vision` (takes images), `audio` (takes audio), `thinking` (can reason before it answers), `embedding`. |
+| `capabilities` | What the model is for. `completion` comes first for every chat model. The other words: `tools` (the model is shown the tools a request offers), `vision` (takes images), `audio` (takes audio), `thinking` (can reason before it answers), `embedding`, `tts` (turns text into speech). |
 | `context_length` | The context, in tokens, that the server asks for when it loads this model: the value of `--ctx-len` when the server was started with it, otherwise the model's default. A single-turn model (a dedicated translation model, for example) always keeps its own. Present for chat models. |
-| `architecture.input_modalities` | `text`, plus `image` and `audio` when the model takes them. A transcription-only model lists `audio` alone and has no `completion`. |
-| `architecture.output_modalities` | `text` for a chat model, `embeddings` for an embedding model. |
+| `architecture.input_modalities` | `text`, plus `image` and `audio` when the model takes them. A transcription-only model lists `audio` alone and has no `completion`; a text-to-speech model lists `text`. |
+| `architecture.output_modalities` | `text` for a chat model, `embeddings` for an embedding model, `audio` for a text-to-speech model. |
 | `supported_parameters` | `tools` and `tool_choice` for models with `tools`; `reasoning` for models with `thinking`. Chat Completions accepts `reasoning.effort` and `reasoning.enabled` as well as the native `reasoning_effort` and `think` fields. Chat Completions accepts `reasoning.max_tokens` as an enable hint only. It does not enforce a reasoning-token budget or hide reasoning output. Some models cannot turn reasoning off. See [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/). |
 
 The capability words are the ones Ollama uses; `context_length`, `architecture` and `supported_parameters` are the names OpenRouter uses for an OpenAI-style model list. All of them are read from one record per model, so they never disagree with each other.

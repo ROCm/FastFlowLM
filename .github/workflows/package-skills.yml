@@ -1,0 +1,51 @@
+name: Package Skills
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Agent platform
+        type: choice
+        options: [workbuddy]
+        default: workbuddy
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        skill: [local-ocr, local-translate, local-meeting]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            skills
+            .github/script/skill-package
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Build skill ZIP
+        env:
+          SKILL: ${{ matrix.skill }}
+          TARGET: ${{ inputs.target }}
+        run: uv run --script .github/script/skill-package/package.py --target "$TARGET" --skill "$SKILL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link the installable ZIP
+        env:
+          DOWNLOAD_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          echo "[Download the skill ZIP]($DOWNLOAD_URL)" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum dist/*.zip >> "$GITHUB_STEP_SUMMARY"

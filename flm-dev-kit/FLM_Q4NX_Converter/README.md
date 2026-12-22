@@ -188,6 +188,42 @@ dimensions come from `config.json`.
   this rebuilds the published `Whisper-V3-Turbo-NPU2` `model.q4nx` byte for byte from `openai/whisper-large-v3-turbo`.
   The default `--tables bf16` keeps them in plain bf16.
 
+## Qwen3-ASR: GPTQ fit for the NPU Q4_1 copies
+
+`-t npu_q41 --q41-calib H.safetensors` fits each Q4_1 group of `npu_q41.q4nx` with GPTQ (error feedback weighted by
+`H = E[x^T x]` at each matrix input) instead of round-to-nearest; same file layout and kernels. `H` comes from
+`qwen3_asr_q41_calib.py` (needs `qwen-asr` 0.0.6, which pins `transformers` 4.57.6): `fetch --out CAL` takes 7 FLEURS
+dev clips per language (6 for calibration, 1 held out), `collect --clips CAL --model <Qwen/Qwen3-ASR-1.7B> --part K
+--parts 6 --out CAL/parts/part_K.safetensors` runs one sixth of them through the HF model (bf16, CPU, 8 threads,
+greedy, language forced; about 5 minutes a part), and `merge --clips CAL --parts 6 --out CAL/H.safetensors` averages
+the parts. Keep 6 parts and 8 threads to get the same `H`.
+
+## Qwen3-TTS-12Hz-1.7B (`-f qwen3-tts`, CustomVoice and Base)
+
+There is no llama.cpp GGUF step: copy the HF `model.safetensors` into a GGUF with `load_safetensor_to_gguf.py` (HF names,
+BF16 bytes unchanged), then convert twice:
+
+```shell
+python load_safetensor_to_gguf.py $SRC/model.safetensors tts-BF16.gguf --arch qwen3_tts
+python convert.py -f qwen3-tts -t language -i tts-BF16.gguf -o $PKG    # model.q4nx
+python convert.py -f qwen3-tts -t npu_q41  -i tts-BF16.gguf -o $PKG    # npu_q41.q4nx
+```
+
+The talker uses the R2T2 mixed decode build: `npu_q41.q4nx` holds its q / k / o / gate / up in Q4_1 (`q4nx/q41_npu.py`,
+`--q41-calib` works as for Qwen3-ASR), `model.q4nx` holds v / down and the codec head (`lm_head.weight`) in Q8_0. The code
+predictor (layers and its 15 heads) is Q8_0; norms, embedding tables and Base's `speaker_encoder.*` stay BF16. Two folds,
+in float64 and rounded once to bf16: `model.text_embedding.weight` is the text table with `text_projection` applied, and
+`code_predictor.input_embedding.<g>.weight` is the table of code group g (0 = `model.codec_embedding`) with
+`small_to_mtp_projection` applied. Every tensor of the source must be used, or the conversion stops. The codec decoder
+(`speech_tokenizer/`) is not converted.
+
+The shipped talker uses the GPTQ fit: `qwen3_tts_q41_calib.py --clips CAL --model $SRC --kind customvoice|base --out H`
+(needs `qwen-tts` 0.1.1; CAL = `qwen3_asr_q41_calib.py fetch` output, its 10 TTS languages; about 25 minutes, 8 threads),
+then `-t npu_q41 --q41-calib H`. Each model gets its own `H`.
+
+The other package files: `qwen3_tts_small_files.py --src $SRC --out $PKG --flm-version <v>` (config.json with the talker
+fields at the top level, tokenizer.json saved as qwen-tts loads it, `speech_tokenizer/` and the rest copied unchanged).
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 

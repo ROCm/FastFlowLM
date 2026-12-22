@@ -11,6 +11,8 @@
 #pragma once
 #include "AutoModel/automodel.hpp"
 
+class sweep_next_edit_npu;
+
 class SweepNextEdit : public AutoModel {
 public:
     SweepNextEdit(flm_rt::device* npu_device_inst);
@@ -21,4 +23,10 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool tools_enabled() const override { return false; }
+
+private:
+    /// \brief greedy decoding with prompt-lookup guesses checked 8 at a time by the engine's check pass (the same
+    ///        tokens as plain decoding: every row is picked by _sample() from logits equal to decode's)
+    std::string _speculative_generate(sweep_next_edit_npu& engine, chat_meta_info_t& meta_info, int length_limit,
+                                      std::ostream& os, std::function<bool()> is_cancelled);
 };

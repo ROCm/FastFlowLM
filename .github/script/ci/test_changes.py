@@ -620,6 +620,9 @@ class Cli(unittest.TestCase):
             # The rerank suite runs test_rerank.py, which run_all.py leaves out.
             ("src/test/openai_api_test/test_rerank.py",): "rerank",
             (".github/script/npu_test/suites/rerank.py",): "rerank",
+            # The tts suite runs test_tts.py, which run_all.py leaves out.
+            ("src/test/openai_api_test/test_tts.py",): "tts",
+            (".github/script/npu_test/suites/tts.py",): "tts",
             ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache,api",
             # The oga-hipep backend alone runs no NPU suite, only Test Windows HIPEP.
             ("src/common/oga/oga_hipep_backend.cpp",): "none",
@@ -751,7 +754,7 @@ class Cli(unittest.TestCase):
         named here as off the GPU path (the NPU-only models' frontends and
         audio, the decision and embedding models, the NPU driver header)."""
         off_gpu = re.compile(r"^src/include/(AutoModel/modeling_|AutoDecisionModel/|AutoEmbeddingModel/"
-                             r"|audio/|whisper/|cohere_asr/|parakeet_tdt/|npu_utils/)")
+                             r"|audio/|whisper/|cohere_asr/|parakeet_tdt/|qwen3_tts/|npu_utils/)")
         root = changes.REPO_ROOT
         missing = set()
         for top in ("src/server", "src/src", "src/runner", "src/pull", "src/common/oga", "src/include/oga"):
@@ -1254,6 +1257,17 @@ class HipepSmoke(unittest.TestCase):
     def test_rerank_endpoint_tests_the_reranker(self):
         out = self.out("src/server/rerank_handler.cpp")
         self.assertEqual((one_model(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
+
+    def test_speech_endpoint_and_frontend_test_the_tts_models(self):
+        for path in ("src/server/speech_handler.cpp", "src/common/qwen3_tts/modeling_qwen3_tts.cpp",
+                     "src/include/qwen3_tts/modeling_qwen3_tts.hpp"):
+            with self.subTest(path=path):
+                out = self.out(path)
+                self.assertEqual((families(out), one_model(out), out["suites"]), (set(), {"qwen3-tts"}, "tts"))
+
+    def test_tts_engine_tests_the_tts_models(self):
+        out = self.out("flm-dev-kit/FLM_DLL/detail/qwen3_tts_npu/qwen3_tts_npu.cpp")
+        self.assertEqual(devkit_families(out), {"qwen3-tts"})
 
     def test_no_hipep_no_smoke(self):
         out = self.out("src/lib/xrt/lfm3_npu.dll")
@@ -2792,12 +2806,16 @@ class Decide(unittest.TestCase):
                   "src/include/models/qwen3_asr/flm/aie2p/qwen3_asr_npu.hpp",
                   "src/include/AutoModel/modeling_qwen3_asr.hpp",
                   "src/common/AutoModel/modeling_qwen3_asr_audio.cpp",
-                  "src/common/AutoModel/modeling_qwen3_asr_stream.cpp",
-                  "src/xclbins/Confucius4-R2T2-NPU2/a.xclbin"):
+                  "src/common/AutoModel/modeling_qwen3_asr_stream.cpp"):
             with self.subTest(f=f):
                 out = cli("--files", f)
                 self.assertEqual((families(out), out["suites"], out["asr_full"]),
-                                 ({"r2t2"}, "asr", "true"))
+                                 ({"r2t2", "qwen3-asr"}, "asr", "true"))
+        # each model loads its own xclbin folder
+        out = cli("--files", "src/xclbins/Confucius4-R2T2-NPU2/a.xclbin")
+        self.assertEqual((families(out), out["suites"], out["asr_full"]), ({"r2t2"}, "asr", "true"))
+        out = cli("--files", "src/xclbins/Qwen3-ASR-1.7B-NPU2/a.xclbin")
+        self.assertEqual((families(out), out["suites"]), ({"qwen3-asr"}, "asr"))
 
     def test_family_suites_route_by_catalog_label(self):
         """Decision, embedding and transcription entries go to the suite that
@@ -3501,10 +3519,11 @@ class DevKitFamilies(unittest.TestCase):
         # The reranker's copy of the qwen3 engine serves only the reranker.
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_prefill.hpp")
         self.assertEqual(devkit_families(out), {"qwen3-reranker"})
-        # r2t2's engine (#1068): ASR only, through either spelling of its dirs.
+        # r2t2's engine (#1068), which qwen3-asr shares and qwen3_tts_npu compiles (its prefill code), through
+        # either spelling of its dirs.
         for path in ("flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/qwen3_asr_npu.cpp",
                      "flm-dev-kit/FLM_DLL/include/models/qwen3_asr/qwen3_asr_npu.hpp"):
-            self.assertEqual(devkit_families(cli("--files", path)), {"r2t2"}, path)
+            self.assertEqual(devkit_families(cli("--files", path)), {"r2t2", "qwen3-asr", "qwen3-tts"}, path)
 
     def test_engines_that_use_another_add_their_families(self):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash and the
@@ -4755,9 +4774,9 @@ class DevKitNoStage(unittest.TestCase):
                            (f"{DLL}detail/d3_npu/tools/x.HPP", {"d3"}),
                            (f"{DLL}detail/d3_npu/tools/x.cuh", {"d3"}),
                            (f"{DLL}detail/d3_npu/tools/CMakeLists.txt", {"d3"}),
-                           (f"{DLL}detail/qwen3_asr_npu/audio/test/x.hpp", {"r2t2"}),
-                           (f"{DLL}detail/qwen3_asr_npu/decoder/qwen3_asr_cpu_decoder.cpp", {"r2t2"}),
-                           (f"{DLL}detail/qwen3_asr_npu/audio/qwen3_asr_audio_encoder.cpp", {"r2t2"}),
+                           (f"{DLL}detail/qwen3_asr_npu/audio/test/x.hpp", {"r2t2", "qwen3-asr", "qwen3-tts"}),
+                           (f"{DLL}detail/qwen3_asr_npu/decoder/qwen3_asr_cpu_decoder.cpp", {"r2t2", "qwen3-asr", "qwen3-tts"}),
+                           (f"{DLL}detail/qwen3_asr_npu/audio/qwen3_asr_audio_encoder.cpp", {"r2t2", "qwen3-asr", "qwen3-tts"}),
                            (f"{DLL}detail/d3_npu/d3_npu.cpp", {"d3"})):
             with self.subTest(path=path):
                 o = self.out(path)
@@ -6119,7 +6138,8 @@ class ModelWiring(unittest.TestCase):
                 self.assertEqual((out["one_model_families"], out["asr_full"], out["suites"], out["panel"],
                                   out["families_only"], out["hipep"]),
                                  ("r2t2", "true", "asr", "server", "false", "false"))
-                self.assertIn("wires the speech code of r2t2", d.unconfined)
+                # the CMake line names every family of the engine, the registry line its own
+                self.assertRegex(d.unconfined, r"wires the speech code of (qwen3-asr, )?r2t2,")
                 # As speech code (UNCONFINE_KINDS), so never the stand-in panel.
                 self.assertEqual((d.unconfined_kinds, d.model_panel()), ({"speech"}, False))
         for event, out in self.outs(self.BACKENDS).items():

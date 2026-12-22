@@ -257,9 +257,19 @@ flm serve llama3.2:1b
 
 ---
 
-### 🧠 Keep Two Chat Models Loaded (`--max-loaded-models`)
+### 🧠 Keep Two Chat Models Loaded (one on the NPU, one on the GPU)
 
-By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time. To retain one NPU chat model and one GPU chat model and run explicitly named, warm Chat Completions on both devices concurrently, pass `--max-loaded-models 2` (only `1` and `2` are accepted):
+Name two chat models, one that runs on the NPU and one that runs on the GPU, in either order:
+
+```shell
+flm serve qwen3.5:4b qwen3.5-oga-hipep:9b
+```
+
+The server checks that the two can stay loaded together, downloads what is not installed yet, loads both, and only then answers requests. If they cannot stay loaded together (both on one device, a pair, `--ctx-len` or `--prefix-*` setting that was not measured, or not enough free memory), `flm serve` exits with the reason instead of serving one of them. A request that names no model goes to the model used last, which at first is the first one. `GET /api/ps` lists both models with their `device`. The first start of a GPU model may also install the hip-ep runtime (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu)).
+
+Requests that name the two models then run at the same time, over `/v1/chat/completions`, `/v1/messages` and `/v1/responses` in any combination. For example, one app can use the NPU model through the Anthropic API while another uses the GPU model through the OpenAI API.
+
+To start with one model, or none, and let requests load the other, use `--max-loaded-models 2` instead. By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time (only `1` and `2` are accepted):
 
 ```shell
 flm serve qwen3.5:4b --max-loaded-models 2
@@ -635,11 +645,23 @@ Each line shows up when the next segment starts; the last one when the clip is d
 flm serve gemma3:4b --asr whisper-v3:turbo  # Background-load Whisper and initialize the LLM (gemma3:4b) concurrently.
 ```
 
-`--asr` also takes `r2t2:1.7b` (Confucius4-R2T2, Qwen3-ASR based) in server mode: `flm serve gemma3:4b --asr r2t2:1.7b`, or `flm serve --asr r2t2:1.7b` for speech-to-text only. See the [R2T2 page](https://fastflowlm.com/docs/models/r2t2/).
+`--asr` also takes `r2t2:1.7b` (Confucius4-R2T2, Qwen3-ASR based) in server mode: `flm serve gemma3:4b --asr r2t2:1.7b`, or `flm serve --asr r2t2:1.7b` for speech-to-text only. See the [R2T2 page](https://fastflowlm.com/docs/models/r2t2/). `qwen3-asr:1.7b` works the same way; see the [Qwen3-ASR page](https://fastflowlm.com/docs/models/qwen3-asr/).
 
 > **Note:** In CLI mode (`flm run`) an LLM must be present for end-to-end voice→text→LLM workflows.
 
 See the ASR guide [here](https://fastflowlm.com/docs/models/whisper/)
+
+---
+
+### 🔊 TTS (Text to Speech)
+
+```shell
+flm tts qwen3-tts:1.7b-customvoice "Hello there, this is the NPU speaking." --voice ryan -o hello.wav
+flm serve qwen3-tts:1.7b-customvoice                   # POST /v1/audio/speech
+flm serve qwen3:8b --tts qwen3-tts:1.7b-customvoice    # a chat model and a TTS model side by side
+```
+
+`flm tts <model> "<text>"` writes a WAV file (24 kHz, 16-bit, mono; `-o`, default `speech.wav`). It takes `--voice`, `--instructions`, `--language` and `--seed`, and for the voice clone model `qwen3-tts:1.7b-base` `--ref-audio`, `--ref-text` and `--x-vector-only`. `--tts` works with `flm serve` only. See the [Qwen3-TTS page](https://fastflowlm.com/docs/models/qwen3-tts/).
 
 ---
 

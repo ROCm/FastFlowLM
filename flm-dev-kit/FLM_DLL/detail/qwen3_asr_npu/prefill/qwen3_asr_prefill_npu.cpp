@@ -105,7 +105,8 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 }  // namespace
 
 qwen3_asr_prefill_npu::qwen3_asr_prefill_npu(npu_app_manager* mgr, const layout& l, std::vector<buffer<u8>>& weights, npu_app_manager* attn_mgr,
-                                             std::mutex* npu_lock, std::unique_ptr<qwen3_asr_launch::switches> sw)
+                                             std::mutex* npu_lock, std::unique_ptr<qwen3_asr_launch::switches> sw,
+                                             int64_t attn_min_rows)
     : mgr_(mgr), l_(l), weights_(weights), io_app_(mgr->create_app()), attn_mgr_(attn_mgr), sw_(std::move(sw)),
       mu_(npu_lock ? *npu_lock : own_mu_) {
     if (sw_ || attn_mgr_) {
@@ -113,7 +114,9 @@ qwen3_asr_prefill_npu::qwen3_asr_prefill_npu(npu_app_manager* mgr, const layout&
         mha_ = std::make_unique<MHA>(ty, l.DK / 128);
         attn_app_ = std::make_unique<npu_app>((sw_ ? mgr_ : attn_mgr_)->create_app());
         const char* min_env = std::getenv("QWEN3_ASR_NPU_ATTENTION_MIN");
-        const int64_t rows = min_env ? std::max(0, std::atoi(min_env)) : sw_ ? ATTN_MIN_SWITCHES : 1024;
+        const int64_t fallback = sw_ ? ATTN_MIN_SWITCHES : 1024;
+        const int64_t chosen = attn_min_rows >= 0 ? attn_min_rows : fallback;
+        const int64_t rows = min_env ? std::max(0, std::atoi(min_env)) : chosen;
         attn_min_work_ = rows * (rows + 1);
     }
     using seqg::MIX_FMT_Q4_1;

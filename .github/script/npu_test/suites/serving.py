@@ -173,7 +173,7 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
     _recover(ctx, server, client, primary, "client-disconnect")
 
     with ctx.case(NAME, "api-cancel", primary, server, tier="full",
-                  os_reviewed="skipped until POST /api/cancel finds the request") as case:
+                  os_reviewed="/api/cancel flips an in-process cancellation token: no OS path") as case:
         case.gate()
         _api_cancel(ctx, client, primary, case)
     _recover(ctx, server, client, primary, "api-cancel")
@@ -230,9 +230,16 @@ def _warm_named_npu(client, model: str, case) -> None:
                      completion_tokens=reply.usage.get("completion_tokens"), resident=resident)
     expect(served == model and reply.finish_reason in ("stop", "length") and reply.content.strip(),
            f"invalid warm reply from {served}: {reply.finish_reason}, {reply.content[:120]!r}")
+    # Messages and Responses run on the same loaded engine (that turns overlap is test_http_session's to show).
+    for path, body in (
+            ("/v1/messages", {"max_tokens": SHORT_TOKENS, "messages": [{"role": "user", "content": ANSWERS[0][0]}]}),
+            ("/v1/responses", {"max_output_tokens": SHORT_TOKENS, "input": ANSWERS[0][0]})):
+        served = client.post_json(path, {"model": model, **body}, timeout=120)
+        expect(served.get("model") == model and served["usage"]["output_tokens"] > 0,
+               f"invalid warm reply on {path}: {str(served)[:200]}")
     after = client.get_json("/api/ps")["models"]
     expect([(entry["name"], entry["details"].get("device")) for entry in after] == expected,
-           "warm Chat changed the resident model or device")
+           "a warm turn changed the resident model or device")
 
 
 def _queue_full(ctx, client, model: str, case) -> None:
@@ -316,23 +323,10 @@ def _client_disconnect(ctx, server, model: str, case) -> None:
 
 
 def _api_cancel(ctx, client, model: str, case) -> None:
-    # Off until the server bug is fixed: handle_request registers every request
-    # under the request_id in its body, /api/cancel included, so a cancel by id
-    # cancels itself and never reaches its target (src/server/server.cpp,
-    # process_task). Delete this line to turn the case back on.
-    skip("disabled: /api/cancel cancels itself rather than the request it names (server bug)")
     # /api/cancel finds a request by the request_id of its JSON body
     # (WebServer::handle_request registers it), which an OpenAI chat body
     # may carry like any other field.
     reply = client.post_json("/api/cancel", {"request_id": _request_id("none")}, timeout=30)
-    if reply.get("cancelled") is True:
-        # Known server bug: handle_request registers every request under the
-        # request_id in its body, /api/cancel included, so the cancel request
-        # replaces the target's entry and then cancels itself
-        # (src/server/server.cpp, process_task). A cancel by id never reaches
-        # its target until that is fixed; this turns back into a failure then.
-        warn("known server bug: /api/cancel cancels itself rather than the request "
-             "it names (server.cpp registers the cancel request under that request_id)")
     expect(reply.get("cancelled") is False, f"cancelling an unknown id answered {reply}")
 
     expect(_wait_idle(client, IDLE_TIMEOUT), "NPU still busy before the case started")

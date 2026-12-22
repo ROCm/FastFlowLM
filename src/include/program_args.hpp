@@ -17,6 +17,7 @@ struct program_args_t {
     // common commands
     std::string command = "version";
     std::string model_tag = "model-faker";
+    std::string second_model_tag; // serve <model_tag> <second_model_tag>: keep both loaded, one on the NPU and one on the GPU
     std::string power_mode = "performance";
     bool preemption = false;
     bool asr = false;
@@ -24,6 +25,16 @@ struct program_args_t {
     std::string asr_tag = "whisper-v3:turbo";   // ASR model to load when asr is set (-a <tag>)
     std::string embed_tag = "embed-gemma:300m"; // embedding model to load when embed is set (-e <tag>)
     bool timestamps = false; // run: print an audio transcript as timed segments (--timestamps, Whisper -a models)
+    std::string tts_tag; // serve: --tts <tag>, a text-to-speech model beside the chat model (POST /v1/audio/speech)
+    std::string tts_text; // tts: the text to speak (the argument after the model tag)
+    std::string tts_voice; // tts: --voice (CustomVoice; empty: the default voice)
+    std::string tts_instructions; // tts: --instructions (CustomVoice style instruction)
+    std::string tts_language = "auto"; // tts: --language
+    unsigned long long tts_seed = 0; // tts: --seed
+    std::string tts_ref_audio; // tts: --ref-audio, the clip whose voice the Base model clones (WAV / FLAC / MP3)
+    std::string tts_ref_text; // tts: --ref-text, the clip's transcript (ICL clone; empty: x-vector only)
+    bool tts_x_vector_only = false; // tts: --x-vector-only
+    std::string tts_output = "speech.wav"; // tts: -o / --output, the WAV file to write
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool auto_model = false; // --auto-model: enable experimental automatic model routing (serve)
     std::string auto_models; // --auto-models <tag,tag>: allowlist for --auto-model (serve)

@@ -386,6 +386,8 @@
         "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
         "lm_head.xclbin": "xclbins-MuseGlimmer_lm_head_npu_bin",
         "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "muse_prefill.switches": "xclbins-MuseGlimmer_prefill_switches",
         "muse_verify.switches": "xclbins-MuseGlimmer_verify_switches",
         "muse_vision.switches": "xclbins-MuseGlimmer_vision_switches",
         "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay",
@@ -413,8 +415,9 @@
       "folder": "Sweep-Next-Edit-0.5B-NPU2",
       "kernels": {
         "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
-        "layer.xclbin": "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B",
         "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
+        "sne_check.switches": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B",
         "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b"
       }
     },
@@ -422,8 +425,9 @@
       "folder": "Sweep-Next-Edit-1.5B-NPU2",
       "kernels": {
         "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
-        "layer.xclbin": "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
         "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
+        "sne_check.switches": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
         "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches"
       }
     },
@@ -832,6 +836,36 @@
         "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX",
         "prefill.xclbin": "xclbins-dequant_mm_mix_bfp16",
         "r2t2.switches": "xclbins-r2t2_switches"
+      }
+    },
+    "qwen3-asr:1.7b": {
+      "folder": "Qwen3-ASR-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-base": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-customvoice": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
       }
     },
     "cohere-transcribe2:nano": {

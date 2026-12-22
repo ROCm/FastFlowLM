@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "whisper/whisper_family.hpp"
 #include "chat/tool_images.hpp"
 #include <algorithm>
 #include <cctype>
@@ -322,9 +323,9 @@ AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candi
 
 /// \brief Whether a catalog model (already past generation_model_error) is allowed for
 ///        explicitly named or already-selected default Chat Completions and non-`auto` preview.
-/// Preserves R2T2 audio-via-Chat compatibility while keeping automatic literal "auto" gated on completion.
+/// Preserves R2T2 / Qwen3-ASR audio-via-Chat compatibility while keeping automatic literal "auto" gated on completion.
 inline bool allows_direct_chat_model(bool completion, std::string_view family) {
-    return completion || family == "r2t2";
+    return completion || flm::is_qwen3_asr_family(family);
 }
 
 /// \brief Whether the model family can consume raw RGB frames through Chat Completions.

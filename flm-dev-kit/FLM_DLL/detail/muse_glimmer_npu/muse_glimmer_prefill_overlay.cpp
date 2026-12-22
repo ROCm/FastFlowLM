@@ -251,29 +251,35 @@ void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size_t up, 
 void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_wanted, int MAX_L, int window, int DH,
                   int Heads, int KV_Heads, int heads_per_col) {
     constexpr float NO_SINK = -0x1.FEp127f;
-    // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share the K / V stream of shim 4h + 3
+    // 4 CUs of 2 columns, each CU handles 4 adjacent Q heads per call; CUs 2h, 2h + 1
+    // (columns 4h .. 4h + 3) share the K / V stream of shim 4h + 3 (8 Q heads per KV head)
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     const int lc = 16;
     const int num_cu = 4;
+    const int heads_per_cu = 4;
+    const int head_rounds = Heads / (num_cu * heads_per_cu);
     const int q_per_kv = Heads / KV_Heads;
     const int Q_chunks = L_wanted / (lc * 8);
     const size_t KV_CACHE_SIZE = (size_t)MAX_L * 2 * KV_Heads * DH;
-    assert(L_wanted % (lc * 8) == 0 && Heads % num_cu == 0 && q_per_kv % 2 == 0 && Heads / num_cu <= AT_SINK_WORDS);
+    assert(L_wanted % (lc * 8) == 0 && Heads % (num_cu * heads_per_cu) == 0 && q_per_kv % (2 * heads_per_cu) == 0
+           && head_rounds * heads_per_cu <= AT_SINK_WORDS);
 
     seq->clear_cmds();
     const bool switched = from != muse_glimmer_prefill_overlay::OP_ATTN;
     if (switched) gen_switch(seq, muse_glimmer_prefill_overlay::OP_ATTN, from);
-    // call h of column c's cores runs head h * 4 + c / 2 (CU c / 2)
+    // call h of column c's cores (CU c / 2) runs heads h * 16 + (c / 2) * 4 + {0..3}
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < ATTN_COLS; c++)
-            for (int h = 0; h < Heads / num_cu; h++)
-                write_reg(seq, r + 2, c, RTP_ADDR + 4 * (RTP_AT_SINK + h), std::bit_cast<uint32_t>(NO_SINK));
-    // one attn() call per head round
-    gen_dispatch(seq, muse_glimmer_prefill_overlay::OP_ATTN, Heads / num_cu, switched, ATTN_COLS,
+            for (int h = 0; h < head_rounds; h++)
+                for (int k = 0; k < heads_per_cu; k++)
+                    write_reg(seq, r + 2, c, RTP_ADDR + 4 * (RTP_AT_SINK + heads_per_cu * h + k),
+                              std::bit_cast<uint32_t>(NO_SINK));
+    // one attn() call per head round (4 Q heads per CU per call)
+    gen_dispatch(seq, muse_glimmer_prefill_overlay::OP_ATTN, head_rounds, switched, ATTN_COLS,
                  {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, (uint32_t)Q_chunks}, {RTP_AT_WINDOW, (uint32_t)window}});
 
     const int data_per_round = lc * 8;
-    for (int head = 0; head < Heads / num_cu; head++) {
+    for (int head = 0; head < head_rounds; head++) {
         for (int round = 0; round < Q_chunks; round++) {
             const int Lq_current = L_begin + round * data_per_round;
             // what the kernel reads: whole blocks from the 128 boundary at or before the
@@ -283,20 +289,21 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
             const int kv_length = (Lq_current + 2 * data_per_round - 1 - kv_begin) / data_per_round * data_per_round;
             const int bd_offset = (round % 2) * 8;
             for (int cu = 0; cu < num_cu; cu++) {
-                const int head_offset = head * num_cu + cu;
+                const int head_offset = head * (num_cu * heads_per_cu) + cu * heads_per_cu;
                 for (int col = 0; col < 2; col++) {
                     const size_t y_offset = (size_t)head_offset * DH + (size_t)(round * data_per_round + col * lc * 4) * DH * Heads;
                     seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                        {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)4 * lc, (uint32_t)DH},
-                        {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, true);
+                        {0, 0, 0, (uint32_t)y_offset}, {1, (uint32_t)heads_per_cu, (uint32_t)4 * lc, (uint32_t)DH},
+                        {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, true);
                 }
                 const size_t q_offset = (size_t)head_offset * DH + (size_t)round * data_per_round * DH * Heads;
                 seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
-                    {0, 0, 0, (uint32_t)q_offset}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
+                    {0, 0, 0, (uint32_t)q_offset}, {1, (uint32_t)heads_per_cu, (uint32_t)lc * 4, (uint32_t)DH},
+                    {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, false);
                 seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
+                    {1, (uint32_t)heads_per_cu, (uint32_t)lc * 4, (uint32_t)DH},
+                    {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, false);
             }
             // per half of the array, both CUs' q heads share one KV head (GQA): its column
             // block and half of the row, from shim 4h + 3. A BD size is at most 1024, so
@@ -313,7 +320,7 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
             const std::vector<uint32_t> rest_stride = {0, 0, row_stride, 1};
             const size_t rest_offset = (size_t)(nb - rest) * 128 * row_stride;
             for (int half = 0; half < num_cu / 2; half++) {
-                const int kv_head = (head * num_cu + 2 * half) / q_per_kv;
+                const int kv_head = (head * (num_cu * heads_per_cu) + 2 * half * heads_per_cu) / q_per_kv;
                 const size_t k_offset = (size_t)(kv_head / heads_per_col) * MAX_L * DH * heads_per_col
                                         + (size_t)(kv_head % heads_per_col) * DH + (size_t)kv_begin * DH * heads_per_col;
                 const size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
