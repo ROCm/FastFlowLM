@@ -251,7 +251,7 @@ runs:
         launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
         case "${VARIANT}" in
           XRT-portable)
-            cmake --preset linux-portable "${launcher[@]}"
+            cmake --preset linux-portable "${launcher[@]}" -DFLM_ENABLE_OGA_HIPEP=ON
             cmake --build build -j"$(nproc)"
             build_dir=src/build
             ;;

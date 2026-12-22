@@ -16,11 +16,13 @@ on:
 
 permissions:
   contents: read
-  packages: read
 
 jobs:
   build:
     name: Build Linux XRT portable
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: XRT-portable
@@ -28,7 +30,7 @@ jobs:
   test-lin-hipep:
     name: Test Linux HIPEP (smoke)
     needs: [build]
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, oga-hipep]
     timeout-minutes: 60
     steps:
       - name: Checkout tests
@@ -72,4 +74,5 @@ jobs:
           backend: oga-hipep
           suites: ${{ inputs.suites }}
           models: ${{ inputs.model }}
+          required-models: ${{ inputs.model }}
           max-model-gb: "32"
