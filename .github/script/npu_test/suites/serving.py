@@ -173,7 +173,7 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
     _recover(ctx, server, client, primary, "client-disconnect")
 
     with ctx.case(NAME, "api-cancel", primary, server, tier="full",
-                  os_reviewed="skipped until POST /api/cancel finds the request") as case:
+                  os_reviewed="/api/cancel flips an in-process cancellation token: no OS path") as case:
         case.gate()
         _api_cancel(ctx, client, primary, case)
     _recover(ctx, server, client, primary, "api-cancel")
