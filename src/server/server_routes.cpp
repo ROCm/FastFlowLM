@@ -69,7 +69,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr] { host_ptr->release_decision_turn(); },
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
-    server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    server->set_chat_classifier([rest_handler](const json& body, bool backend_field) {
+        return rest_handler->warm_chat_target(body, backend_field);
+    });
     if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
         // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
         server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
@@ -333,14 +335,15 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req, auto send, auto stream,
                        std::shared_ptr<HttpSession> session, auto cancel) {
             rest_handler->handle_anthropic_messages(take_request_body(req, session), std::move(send),
-                                                    std::move(stream), std::move(cancel));
+                                                    std::move(stream), std::move(cancel), session->chat_request.target);
         });
 
     server->register_handler("POST", "/v1/responses",
         [rest_handler](const http::request<http::string_body>& req, auto send_response,
                        auto send_streaming_response, std::shared_ptr<HttpSession> session, auto cancellation_token) {
             rest_handler->handle_openai_responses(take_request_body(req, session), std::move(send_response),
-                                                 std::move(send_streaming_response), std::move(cancellation_token));
+                                                 std::move(send_streaming_response), std::move(cancellation_token),
+                                                 session->chat_request.target);
         });
 
     server->register_handler("POST", "/v1/audio/transcriptions",

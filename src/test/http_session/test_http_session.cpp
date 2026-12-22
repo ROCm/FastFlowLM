@@ -3,6 +3,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -423,18 +424,18 @@ void streaming_handoff(bool shutdown) {
 
 // Use the minimum worker configuration and real TCP/strands. Hold both synthetic
 // producers until the client has observed status, overload and an active disconnect.
-void control_during_two_turns() {
+void control_during_two_turns(const std::string& owner_path, const std::string& peer_path) {
     using Target = AcceleratorRequestCoordinator::Target;
     std::atomic<bool> finish_peer{false}, owner_cancelled{false};
-    WebServer server("127.0.0.1", 0, false);
+    WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
     server.set_npu_queue_length(1);
-    server.set_chat_classifier([](const json& body) { return body.at("model") == "gpu" ? Target::gpu : Target::npu; });
+    server.set_chat_classifier([](const json& body, bool) { return body.at("model") == "gpu" ? Target::gpu : Target::npu; });
     server.register_handler("GET", "/status", [&](const auto&, auto reply, auto, auto, auto) {
         const auto [active, queued] = server.accelerator_status();
         reply(json{{"active", active}, {"queued", queued}});
     });
-    server.register_handler("POST", "/v1/chat/completions", [&](const auto&, auto reply, auto stream, auto session, auto token) {
+    for (const auto& path : std::set{owner_path, peer_path}) server.register_handler("POST", path, [&](const auto&, auto reply, auto stream, auto session, auto token) {
         const auto& body = session->chat_request.body;
         if (body.at("turn") == "follower") { reply("granted"); return; }
         const bool owner = body.at("turn") == "owner";
@@ -450,7 +451,7 @@ void control_during_two_turns() {
     auto turn = [&](const char* model, const char* name) {
         auto peer = connect(io, server);
         const auto body = json{{"model", model}, {"turn", name}}.dump();
-        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+        send(peer, "POST " + (std::string_view(model) == "npu" ? owner_path : peer_path) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
              std::to_string(body.size()) + "\r\n\r\n" + body);
         return peer;
     };
@@ -470,7 +471,13 @@ void control_during_two_turns() {
         std::this_thread::yield();
     require(status() == json{{"active", 2}, {"queued", 1}}, "control request could not see both busy producers and their waiter");
     auto overflow = turn("npu", "follower");
-    require(response(overflow, 503)[http::field::retry_after] == "1", "queue overload did not answer while both producers were busy");
+    const auto refused = response(overflow, 503);
+    require(refused[http::field::retry_after] == "1", "queue overload did not answer while both producers were busy");
+    require(json::parse(refused.body()).at("error").at("type") ==
+            (owner_path == "/v1/messages" ? "overloaded_error" : "service_unavailable_error"), "queue overload in another protocol's words");
+    auto browser = connect(io, server);
+    send(browser, "OPTIONS " + owner_path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:1\r\nConnection: close\r\n\r\n");
+    require(response(browser, 200)[http::field::access_control_allow_origin] == "http://localhost:1", "preflight waited for a busy producer");
     npu.set_option(tcp::socket::linger(true, 0));
     npu.close();
     require(response(follower, 200).body() == "granted" && owner_cancelled, "owner reset did not hand its device to the waiter");
@@ -541,7 +548,7 @@ void ordinary_close_cancels_before_writing() {
 void reuse_one_socket() {
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
-    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.set_chat_classifier([](const json&, bool) { return AcceleratorRequestCoordinator::Target::npu; });
     server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto session, auto) {
         // The parsed body belongs only to the current request, even after a deferred turn.
         reply(session->chat_request.body.is_null() ? "no-body" : "parsed");
@@ -845,7 +852,7 @@ void route_header_isolation() {
     using Target = AcceleratorRequestCoordinator::Target;
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
-    server.set_chat_classifier([](const json& body) {
+    server.set_chat_classifier([](const json& body, bool) {
         return body.value("model", "") == "gpu" ? Target::gpu : Target::npu;
     });
     std::barrier both_in(2);
@@ -918,6 +925,176 @@ void route_header_isolation() {
     server.stop();
 }
 
+// Chat Completions, Messages and Responses are admitted alike: one turn for each device, two at once.
+constexpr const char* kChatPaths[] = {"/v1/chat/completions", "/v1/messages", "/v1/responses"};
+
+tcp::socket post_turn(net::io_context& io, const WebServer& server, const std::string& target, const std::string& body,
+                      const std::string& headers = "Connection: close\r\nContent-Type: application/json\r\n") {
+    auto peer = connect(io, server);
+    send(peer, "POST " + target + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "Content-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n" + body);
+    return peer;
+}
+
+void every_protocol_pair_overlaps() {
+    using Target = AcceleratorRequestCoordinator::Target;
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    // Only Chat Completions has a `backend` field; a classifier that is told otherwise gives no device here.
+    server.set_chat_classifier([](const json& body, bool backend_field) {
+        if (backend_field != (body.at("path") == kChatPaths[0])) return Target::exclusive;
+        return body.at("model") == "gpu" ? Target::gpu : Target::npu;
+    });
+    std::mutex mutex;
+    std::condition_variable entered;
+    int inside = 0;
+    for (const char* path : kChatPaths) {
+        server.register_handler("POST", path, [&](const auto& request, auto reply, auto stream, auto session, auto) {
+            const json body = take_request_body(request, session);
+            std::unique_lock lock(mutex);
+            ++inside;
+            entered.notify_all();
+            const bool met = entered.wait_for(lock, 2s, [&] { return inside == 2; });
+            const json result = {{"model", body.at("model")}, {"target", static_cast<int>(session->chat_request.target)}, {"met", met}};
+            if (body.at("stream")) stream(result.dump(), true);
+            else reply(result);
+        });
+    }
+    server.start();
+    net::io_context io;
+    for (const std::string npu_path : kChatPaths) for (const std::string gpu_path : kChatPaths) for (const bool gpu_first : {false, true}) {
+        inside = 0;
+        // One of the two streams, and one pass spells the paths as some clients do.
+        const auto turn = [&](bool gpu) {
+            const auto& path = gpu ? gpu_path : npu_path;
+            return post_turn(io, server, gpu_first ? path + (gpu ? "/" : "?beta=true") : path,
+                             json{{"model", gpu ? "gpu" : "npu"}, {"path", path}, {"stream", gpu == gpu_first}}.dump());
+        };
+        auto first = turn(gpu_first), second = turn(!gpu_first);
+        for (auto* peer : {&first, &second}) {
+            const auto got = json::parse(response(*peer, 200).body());
+            require(got.at("met") == true, ("turns did not overlap: " + npu_path + " + " + gpu_path).c_str());
+            require(got.at("target") == static_cast<int>(got.at("model") == "gpu" ? Target::gpu : Target::npu), "wrong device");
+        }
+    }
+    server.stop();
+}
+
+// Each request on a kept connection gets its own device, lease and body; only Chat Completions joins a batch.
+void one_socket_cycles_protocols() {
+    using Target = AcceleratorRequestCoordinator::Target;
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.set_chat_classifier([](const json& body, bool) { return body.at("model") == "gpu" ? Target::gpu : Target::npu; });
+    server.set_chat_batch([](const json&) { return std::optional<Target>(Target::npu); }, 2);
+    for (const std::string path : {kChatPaths[0], kChatPaths[1], kChatPaths[2], "/v1/completions"}) {
+        server.register_handler("POST", path, [path](const auto& request, auto reply, auto, auto session, auto) {
+            const auto& chat = session->chat_request;
+            const json seen = {static_cast<int>(chat.target), chat.batched, chat.parsed};
+            reply(json{{"seen", seen}, {"model", take_request_body(request, session).at("model")}});
+        });
+    }
+    server.start();
+    net::io_context io;
+    auto peer = connect(io, server);
+    beast::flat_buffer buffer;
+    const std::string typed = "Content-Type: application/json\r\n";
+    const auto ask = [&](const std::string& path, const char* model, const std::string& headers, Target target, bool batched, bool parsed) {
+        const auto body = json{{"model", model}}.dump();
+        send(peer, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "Content-Length: " +
+                       std::to_string(body.size()) + "\r\n\r\n" + body);
+        require(json::parse(kept(peer, buffer, 200).body()) ==
+                    json{{"seen", {static_cast<int>(target), batched, parsed}}, {"model", model}},
+                (path + " was admitted or read as another request").c_str());
+    };
+    ask("/v1/messages", "gpu", typed, Target::gpu, false, true);
+    ask("/v1/completions", "npu", typed, Target::exclusive, false, true);
+    ask("/v1/responses", "npu", typed, Target::npu, false, true);
+    ask("/v1/chat/completions", "npu", typed, Target::npu, true, true);
+    ask("/v1/messages", "npu", "", Target::npu, false, true);  // read once, whatever its Content-Type
+    ask("/v1/responses", "gpu", "", Target::gpu, false, true);
+    server.stop();
+}
+
+// Turns that hold their device until released or cancelled, and the order in which they ended.
+struct HeldTurns {
+    using Target = AcceleratorRequestCoordinator::Target;
+    std::atomic<bool> release{false};
+    std::atomic<int> cancelled{0};
+    std::mutex mutex;
+    std::vector<std::string> ended;
+    WebServer server{"127.0.0.1", 0, false};
+    net::io_context io;
+
+    HeldTurns() {
+        server.set_io_threads(1);
+        server.set_chat_classifier([](const json& body, bool) { return body.at("model") == "gpu" ? Target::gpu : Target::npu; });
+        for (const std::string path : {kChatPaths[0], kChatPaths[1], kChatPaths[2], "/v1/completions"}) {
+            server.register_handler("POST", path, [this](const auto& request, auto, auto stream, auto session, auto token) {
+                const std::string name = take_request_body(request, session).at("name");
+                stream("begin", false);
+                const auto until = std::chrono::steady_clock::now() + 5s;
+                while (!release && !token->cancelled() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(2ms);
+                if (token->cancelled()) ++cancelled;
+                std::lock_guard lock(mutex);
+                ended.push_back(name);
+                stream("end", true);
+            });
+        }
+        server.start();
+    }
+    tcp::socket turn(const std::string& path, const char* model, const char* name) {
+        return post_turn(io, server, path, json{{"model", model}, {"name", name}}.dump());
+    }
+    bool reached(unsigned active, std::size_t queued) {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            const auto status = server.accelerator_status();
+            if (status.active == active && status.queued == queued) return true;
+            if (std::chrono::steady_clock::now() > until) return false;
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+};
+
+// What needs both devices, or cannot be read, waits for both turns and disturbs neither; later turns stay behind it.
+void exclusive_turns_and_bad_bodies_wait() {
+    HeldTurns held;
+    auto npu = held.turn("/v1/messages", "npu", "npu");
+    auto gpu = held.turn("/v1/responses", "gpu", "gpu");
+    require(held.reached(2, 0), "the two protocols did not run together");
+    auto text = held.turn("/v1/completions", "npu", "text");
+    require(held.reached(2, 1), "a text completion did not wait");
+    std::vector<tcp::socket> bad;
+    for (const char* path : {"/v1/messages", "/v1/responses"})
+        for (const char* body : {"{\"model\"", ""}) bad.push_back(post_turn(held.io, held.server, path, body));
+    require(held.reached(2, 5), "unreadable requests did not wait");
+    auto later = held.turn("/v1/responses", "gpu", "later");
+    require(held.reached(2, 6), "a later turn overtook the exclusive ones");
+    held.release = true;
+    for (auto* peer : {&npu, &gpu, &text, &later}) require(response(*peer, 200).body() == "beginend", "a turn was disturbed");
+    for (std::size_t i = 0; i < bad.size(); ++i) {
+        const auto error = json::parse(response(bad[i], 400).body());
+        require(error.at("error").at("type") == "invalid_request_error" && error.contains("type") == (i < 2),
+                "an unreadable body got another protocol's error");
+    }
+    require(held.ended.size() == 4 && held.ended[2] == "text" && held.ended[3] == "later" && !held.cancelled,
+            "the exclusive turn did not run between the parallel ones");
+    held.server.stop();
+}
+
+void stop_during_two_protocols() {
+    HeldTurns held;
+    auto npu = held.turn("/v1/messages", "npu", "npu");
+    auto gpu = held.turn("/v1/responses", "gpu", "gpu");
+    require(held.reached(2, 0), "the two protocols did not run together");
+    const auto start = std::chrono::steady_clock::now();
+    held.server.stop();
+    require(std::chrono::steady_clock::now() - start < 2s && held.cancelled == 2, "stop did not cancel both turns");
+    require(!held.server.accelerator_status().active && !held.server.get_active_requests() && !held.server.get_active_connections(),
+            "stop left a turn, request or connection behind");
+}
+
 // SOL-04: A slow optional d3 decision turn runs on turn_workers_ (while holding the exclusive
 // decision lease) so general workers_ remain free to answer /health immediately.
 void async_decision_does_not_block_control() {
@@ -926,7 +1103,7 @@ void async_decision_does_not_block_control() {
     server.set_idle_timeout(2s);
     server.set_read_timeout(2s);
     server.set_write_timeout(2s);
-    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.set_chat_classifier([](const json&, bool) { return AcceleratorRequestCoordinator::Target::npu; });
     server.register_handler("GET", "/health", [](const auto&, auto reply, auto, auto, auto) {
         reply(json{{"status", "ok"}});
     });
@@ -1045,9 +1222,11 @@ void body_parsed_once() {
 void cancel_by_request_id() {
     WebServer server("127.0.0.1", 0, false);
     server.set_io_threads(1);
+    server.set_chat_classifier([](const json&, bool) { return AcceleratorRequestCoordinator::Target::npu; });
     std::promise<void> started;
     std::promise<bool> outcome;
-    server.register_handler("POST", "/work", [&](const auto&, auto reply, auto, auto, auto token) {
+    // A body without a JSON Content-Type is read all the same, so its request_id counts too.
+    for (const char* path : {"/work", "/v1/responses"}) server.register_handler("POST", path, [&](const auto&, auto reply, auto, auto, auto token) {
         started.set_value();
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         while (!token->cancelled() && std::chrono::steady_clock::now() < deadline)
@@ -1061,11 +1240,11 @@ void cancel_by_request_id() {
     });
     server.start();
     net::io_context io;
-    const auto post = [&](const char* path, const json& body) {
+    const auto post = [&](const char* path, const json& body, const char* type = "Content-Type: application/json\r\n") {
         auto peer = connect(io, server);
         const auto bytes = body.dump();
         send(peer, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" +
-                       "Content-Type: application/json\r\nContent-Length: " + std::to_string(bytes.size()) +
+                       type + "Content-Length: " + std::to_string(bytes.size()) +
                        "\r\n\r\n" + bytes);
         return peer;
     };
@@ -1075,12 +1254,17 @@ void cancel_by_request_id() {
     };
 
     require(!cancel("nobody"), "cancelling an unknown request_id answered cancelled: true");
-    auto work = post("/work", json{{"request_id", "job-1"}});
-    require(started.get_future().wait_for(2s) == std::future_status::ready, "the request to cancel never started");
-    require(cancel("job-1"), "cancelling a running request answered cancelled: false");
-    auto cancelled = outcome.get_future();
-    require(cancelled.wait_for(2s) == std::future_status::ready && cancelled.get(),
-            "the cancel did not reach the request it names");
+    for (const bool typed : {true, false}) {
+        started = {};
+        outcome = {};
+        auto work = typed ? post("/work", json{{"request_id", "job-1"}}) : post("/v1/responses", json{{"request_id", "job-1"}}, "");
+        require(started.get_future().wait_for(2s) == std::future_status::ready, "the request to cancel never started");
+        require(cancel("job-1"), "cancelling a running request answered cancelled: false");
+        auto cancelled = outcome.get_future();
+        require(cancelled.wait_for(2s) == std::future_status::ready && cancelled.get(),
+                "the cancel did not reach the request it names");
+        response(work, 200);
+    }
     server.stop();
 }
 
@@ -1100,7 +1284,13 @@ int main() {
              {"stop_during_rejection_drain", stop_during_rejection_drain},
              {"streaming_handoff", [] { streaming_handoff(false); }},
              {"streaming_handoff_shutdown", [] { streaming_handoff(true); }},
-             {"control_during_two_turns", control_during_two_turns},
+             {"control_during_two_chats", [] { control_during_two_turns("/v1/chat/completions", "/v1/chat/completions"); }},
+             {"control_during_messages_and_responses", [] { control_during_two_turns("/v1/messages", "/v1/responses"); }},
+             {"control_during_responses_and_messages", [] { control_during_two_turns("/v1/responses", "/v1/messages"); }},
+             {"every_protocol_pair_overlaps", every_protocol_pair_overlaps},
+             {"one_socket_cycles_protocols", one_socket_cycles_protocols},
+             {"exclusive_turns_and_bad_bodies_wait", exclusive_turns_and_bad_bodies_wait},
+             {"stop_during_two_protocols", stop_during_two_protocols},
              {"ordinary_close_cancels_before_writing", ordinary_close_cancels_before_writing},
              {"cancel_by_request_id", cancel_by_request_id}}) {
         try {
