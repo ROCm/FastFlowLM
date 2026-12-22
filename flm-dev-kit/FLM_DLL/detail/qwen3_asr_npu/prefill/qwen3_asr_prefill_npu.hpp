@@ -37,6 +37,8 @@ public:
         int D = 0, DQ = 0, DK = 0, I = 0;      // hidden, q heads x head_dim, kv heads x head_dim, intermediate
         size_t k = 0, v = 0, q = 0, o = 0, up = 0, down = 0;   // byte offsets of the weights in a layer's buffer
     };
+    /// the prompt rows from which the attention runs on the NPU on the switches (see attn_min_work_)
+    static constexpr int64_t ATTN_MIN_SWITCHES = 384;
     /// \param mgr the app manager of prefill.xclbin
     /// \param weights the decode layer's weight buffers, one per layer (read in place)
     /// \param attn_mgr the app manager of attn.xclbin (prefill attention, head_dim 128, 2 q heads per kv head); nullptr: the
@@ -107,11 +109,6 @@ private:
     // that of a prompt of QWEN3_ASR_NPU_ATTENTION_MIN rows: 1024 between two contexts (below, the two switches per layer
     // between prefill.xclbin and attn.xclbin, ~2.5 ms each, cost more than the CPU attention), less on the switches
     int64_t attn_min_work_ = 0;
-
-public:
-    static constexpr int64_t ATTN_MIN_SWITCHES = 384;
-
-private:
     buffer<u16> attn_q_, attn_kv_, attn_y_;
     std::mutex own_mu_;
     std::mutex& mu_;

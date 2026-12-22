@@ -5,9 +5,10 @@
 
 # qwen3_speech_prefill_attention
 
-A copy of `generic_prefill_attention/attention_DH_128_GQA_1_2` (head size 128, 2 query heads per KV head), built for
-`qwen3-asr:1.7b` only (`attn.xclbin` of `Qwen3-ASR-1.7B-NPU2`, and the `attn` app of `qwen3_speech_switches`). The shared
-folder stays as it is for every other model. See `generic_prefill_attention/README.md` for the kernel itself.
+A copy of `generic_prefill_attention/attention_DH_128_GQA_1_2` (head size 128, 2 query heads per KV head), built for the
+Qwen3 speech models only: `attn.xclbin` of `Qwen3-ASR-1.7B-NPU2` and of `Qwen3-TTS-12Hz-1.7B-NPU2` (the TTS talker's prompt
+attention where the switches do not load, as on HRX), and the `attn` app of `qwen3_speech_switches`. The shared folder
+stays as it is for every other model. See `generic_prefill_attention/README.md` for the kernel itself.
 
 ## Why this copy exists
 
