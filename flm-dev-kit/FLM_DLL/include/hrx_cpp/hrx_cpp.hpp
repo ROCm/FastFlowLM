@@ -465,12 +465,19 @@ public:
     // instead. Clears host_dirty, so it is only correct when the range covers
     // every byte the host has written since the last flush -- the caller asserts
     // that, which is why this is not the default.
+    //
+    // Note that it clears the WHOLE dirty state after flushing only
+    // [offset, offset + len): any host write outside that range (for instance the
+    // whole-buffer flush that batch_buffer() leaves pending for a fresh buffer's
+    // zero fill) is dropped here. That is what the "every byte since the last
+    // flush" precondition protects against -- a caller that let a later host write
+    // fall outside the flushed range would lose it.
     void flush_range_now(size_t offset, size_t len) {
         if (!hbuf_ || len == 0) return;
         std::lock_guard<std::mutex> lk(buf_coh_mu());
         BufCoh& st = buf_coh()[hbuf_];
         if (offset >= size_) return;
-        if (offset + len > size_) len = size_ - offset;
+        if (len > size_ - offset) len = size_ - offset;   // offset < size_ above, so this cannot wrap
         hrx_report(hrx_buffer_flush_range(hbuf_, offset, len), "hrx_buffer_flush_range");
         st.host_dirty = false;
         st.host_all = false;

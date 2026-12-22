@@ -609,7 +609,10 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
                                       const float* sinks, bool sliding, buffer<bf16>* obo) {
     const size_t DQ = desc.DQ;
     buffer<bf16>& O = obo ? *obo : o_buf;
-    assert(O.size() >= (size_t)attn_L_pad * DQ);
+    // a bound output must hold every row the run writes; a release build would DMA
+    // out of bounds otherwise, so this is a throw, not an assert (it is per call)
+    if (O.size() < (size_t)attn_L_pad * DQ)
+        throw std::runtime_error("flint_prefill_overlay: attention output buffer too small");
     stopwatch sw;
     flint_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
@@ -678,7 +681,10 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     _ensure_mm_buffers(xbo ? 0 : (size_t)L_pad * Din, ybo ? 0 : (size_t)L_pad * Dy);
     buffer<bf16>& X = xbo ? *xbo : mm_x;
     buffer<bf16>& Y = ybo ? *ybo : mm_y;
-    assert(X.size() >= (size_t)L_pad * Din && Y.size() >= (size_t)L_pad * Dy);
+    // a bound buffer must hold every row the run reads/writes; a release build would
+    // DMA out of bounds otherwise, so this is a throw, not an assert (it is per call)
+    if (X.size() < (size_t)L_pad * Din || Y.size() < (size_t)L_pad * Dy)
+        throw std::runtime_error("flint_prefill_overlay: dequant_mm bound buffer too small");
 
     // the padding rows only have to be finite; their output rows are dropped
     stopwatch sw;

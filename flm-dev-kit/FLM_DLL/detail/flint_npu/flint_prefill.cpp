@@ -282,6 +282,10 @@ void flint_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int
 
     // FLINT_MM_CHECK=1: the same product on the host, reported per shape
     if (mm_check) {
+        // x may be device-resident (x_on_device): nothing invalidated it back to the
+        // host, so bring the rows the reference reads back first. Debug path only, so
+        // the extra D2H here never touches the measured run.
+        if (x_on_device && xb) xb->sync_range_from_device_exact(0, (size_t)L * w.K * sizeof(bf16));
         std::vector<bf16> ref((size_t)L * w.N);
         dequant_mm(ref.data(), w, x, L);
         double dot = 0, na = 0, nb = 0;

@@ -103,10 +103,14 @@ public:
     ///       Din % 512 and Dout % 512 must hold; fits() says so.
     /// \param ybo, xbo the device buffer y / x point into, when the caller has one:
     ///        the run binds it directly and that side's staging copy does not happen.
-    ///        It must span dq_rows(L) rows; rows L .. dq_rows(L) of x are zeroed here.
+    ///        It must span dq_rows(L) rows; rows L .. dq_rows(L) of x are zeroed here,
+    ///        except when x_on_device is set (see below).
     /// \param x_on_device xbo's rows are already the device's (a previous run wrote
     ///        them and nothing read them back): neither the padding fill nor the h2d
-    ///        flush is needed, so the rows never make the trip through the host.
+    ///        flush is needed, so the rows never make the trip through the host. The
+    ///        padding rows L .. dq_rows(L) are then NOT zeroed here -- they rely on
+    ///        the buffer's creation zero fill and the producing run's padding output,
+    ///        both of which are finite, which is all a dropped output row needs.
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, const dq_weight& w, int Din, int Dout,
                     int glu_piece = 0, buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr,
                     bool x_on_device = false);
