@@ -64,7 +64,12 @@ void AutoEmbeddingModel::_shared_load_model(std::string model_path, json model_i
     if (make_engine) {
         this->embedding_model_impl = make_engine(*this->lm_config, this->npu.get());
     } else {
-        this->embedding_model_impl = std::make_unique<gemma_embedding>(*this->lm_config, this->npu.get());
+        auto engine = std::make_unique<gemma_embedding>(*this->lm_config, this->npu.get());
+#ifndef FLM_USE_HRX  // HRX contexts are virtual: the NPU does not run out of them
+        this->release_engine_contexts = [engine = engine.get()] { engine->release_contexts(); };
+        this->acquire_engine_contexts = [engine = engine.get()] { engine->acquire_contexts(); };
+#endif
+        this->embedding_model_impl = std::move(engine);
     }
 
     this->q4nx = std::make_unique<Q4NX>(this->model_path);

@@ -48,6 +48,8 @@ class AutoEmbeddingModel {
 protected:
 	std::string model_path = "";
 	std::unique_ptr<embedding_model> embedding_model_impl = nullptr;
+	/// \brief set by _shared_load_model() for an engine that can give its NPU hardware contexts back and keep its weights
+	std::function<void()> release_engine_contexts, acquire_engine_contexts;
 	std::unique_ptr<Tokenizer> tokenizer = nullptr;
 	std::unique_ptr<Q4NX> q4nx = nullptr;
 	bool is_model_loaded = false;
@@ -84,6 +86,17 @@ public:
 	//************ Unique for each model *************/
 	
 	virtual void load_model(std::string model_path, json model_info, bool enable_preemption) {}
+	/// \brief give the model's NPU hardware contexts back while it is idle, keeping its weights loaded
+	/// \return false when this model cannot (it has to be unloaded to free them)
+	bool release_npu_contexts() {
+		if (!this->release_engine_contexts) return false;
+		this->release_engine_contexts();
+		return true;
+	}
+	/// \brief take the contexts again before the next embed(); throws when the NPU has none left
+	void acquire_npu_contexts() {
+		if (this->acquire_engine_contexts) this->acquire_engine_contexts();
+	}
     virtual EmbeddingResult embed(const json& request,
                                   std::function<bool()> cancelled = [] { return false; },
                                   EmbeddingPolicy policy = EmbeddingPolicy::Legacy) = 0;

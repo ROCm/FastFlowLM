@@ -45,6 +45,12 @@ public:
 
     void clear_context();
 
+    /// \brief give the NPU hardware contexts back while the model is idle; the weights stay loaded
+    void release_contexts();
+    /// \brief take the contexts again before the next encode_audio()
+    /// \note Throws when the NPU has none left; the engine then holds none.
+    void acquire_contexts();
+
 private:
     struct Impl;
     Impl* _impl;

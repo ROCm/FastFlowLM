@@ -29,20 +29,7 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
     window_attn_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "sliding_attn.xclbin"));
     mv_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mv.xclbin"));
 
-    // create all apps
-
-    this->q_proj = gemm_app_manager->create_app();
-    this->k_proj = gemm_app_manager->create_app();
-    this->v_proj = gemm_app_manager->create_app();
-    this->o_proj = gemm_app_manager->create_app();
-    this->up_gate_proj = gemm_app_manager->create_app();
-    this->down_proj = gemm_app_manager->create_app();
-
-    this->full_attn = full_attn_app_manager->create_app();
-    this->window_attn = window_attn_app_manager->create_app();
-
-    this->dense_1 = mv_app_manager->create_app();
-    this->dense_2 = mv_app_manager->create_app();
+    this->create_apps();
 
     // create all buffers
     this->input_layernorm_weights.resize(num_hidden_layers);
@@ -99,6 +86,61 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
     this->tensor_down.assign(buf_down, intermediate_size, 0);
     this->tensor_x.assign(buf_x, D, 0);
     this->tensor_attn_out.assign(buf_attn_out, DQ, 0);
+}
+
+void gemma_embedding::Impl::create_apps(){
+    this->q_proj = gemm_app_manager->create_app();
+    this->k_proj = gemm_app_manager->create_app();
+    this->v_proj = gemm_app_manager->create_app();
+    this->o_proj = gemm_app_manager->create_app();
+    this->up_gate_proj = gemm_app_manager->create_app();
+    this->down_proj = gemm_app_manager->create_app();
+
+    this->full_attn = full_attn_app_manager->create_app();
+    this->window_attn = window_attn_app_manager->create_app();
+
+    this->dense_1 = mv_app_manager->create_app();
+    this->dense_2 = mv_app_manager->create_app();
+}
+
+// The NPU has 16 hardware contexts for every process together, and an engine holds one per
+// xclbin. An idle engine can give them back and keep its weights: the buffers belong to the
+// device, not to a context. A context lives as long as anything made from it (an app's kernel,
+// a run, a runlist), so those are dropped first, by the caller.
+#ifndef FLM_USE_HRX
+static inline void release_context(npu_app_manager* manager){
+    *manager->get_context() = xrt::hw_context();
+}
+static inline void acquire_context(npu_app_manager* manager){
+    if (*manager->get_context()) return;
+    *manager->get_context() = xrt::hw_context(*manager->get_device(),
+                                              xrt::xclbin(manager->get_xclbin_name()).get_uuid());
+}
+#endif
+
+// An app is dropped by putting a new one from its manager in its place, which has no kernel yet.
+// Not a default-constructed npu_app: that one leaves its context pointer and its preemption flag
+// unset, and assigning from it reads them. embed() writes every app's sequence anew, so the new
+// apps are ready once the contexts are back.
+void gemma_embedding::Impl::release_contexts(){
+#ifndef FLM_USE_HRX
+    this->create_apps();
+    for (npu_app_manager* manager : {gemm_app_manager, full_attn_app_manager, window_attn_app_manager, mv_app_manager})
+        release_context(manager);
+#endif
+}
+
+// All four or none: nothing has run on the new apps, so a context taken here has no other holder.
+void gemma_embedding::Impl::acquire_contexts(){
+#ifndef FLM_USE_HRX
+    const auto managers = {gemm_app_manager, full_attn_app_manager, window_attn_app_manager, mv_app_manager};
+    try {
+        for (npu_app_manager* manager : managers) acquire_context(manager);
+    } catch (...) {
+        for (npu_app_manager* manager : managers) release_context(manager);
+        throw;
+    }
+#endif
 }
 
 void gemma_embedding::Impl::load_weights(Q4NX& q4nx){
@@ -263,6 +305,14 @@ void gemma_embedding::load_weights(Q4NX& q4nx){
 
 buffer<bf16> gemma_embedding::embed(std::vector<int>& tokens){
     return this->_impl->embed(tokens);
+}
+
+void gemma_embedding::release_contexts(){
+    this->_impl->release_contexts();
+}
+
+void gemma_embedding::acquire_contexts(){
+    this->_impl->acquire_contexts();
 }
 
 // The Impl owns the NPU apps, their runs and every buffer object. Each of those keeps its

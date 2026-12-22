@@ -18,7 +18,23 @@ void RestHandler::ensure_embed_model_loaded(const std::string& model_tag) {
     auto info = supported_models.get_model_info(tag).second;
     if (!is_embedding_model(info))
         throw std::invalid_argument("Model is not an embedding model: " + model_tag);
-    if (auto_embedding_engine && current_embedding_tag == tag) return;
+    // The ASR model is the one sidecar that can be holding the hardware contexts this one needs.
+    const auto with_contexts = [&](auto&& load) {
+        try {
+            return flm::residency::load_with_context_retry(load, [&] { return release_idle_sidecar(Sidecar::embedding); });
+        } catch (const std::exception& e) {
+            if (!flm::residency::hw_contexts_exhausted(e.what())) throw;
+            throw std::runtime_error("Failed to load " + tag + ": " + flm::residency::explain_load_failure(e.what()));
+        }
+    };
+    if (auto_embedding_engine && current_embedding_tag == tag) {
+        if (embedding_parked_) {
+            // release_idle_sidecar() lent this model's contexts to another load: take them back
+            with_contexts([&] { auto_embedding_engine->acquire_npu_contexts(); return 0; });
+            embedding_parked_ = false;
+        }
+        return;
+    }
     switch (downloader.is_model_downloaded(tag, false, /*fast_check=*/true)) {
         case ModelDownloader::ModelStatus::Ready:
             break;
@@ -35,10 +51,13 @@ void RestHandler::ensure_embed_model_loaded(const std::string& model_tag) {
     // construction/load leaves no engine or tag, so the next request retries.
     auto_embedding_engine.reset();
     current_embedding_tag.clear();
+    embedding_parked_ = false;
     auto* device = utils::require_npu_device(npu_device_inst, power_mode);
-    auto engine = get_auto_embedding_model(info, device);
-    engine->load_model(supported_models.get_model_path(tag), info, preemption);
-    auto_embedding_engine = std::move(engine);
+    auto_embedding_engine = with_contexts([&] {
+        auto engine = get_auto_embedding_model(info, device);
+        engine->load_model(supported_models.get_model_path(tag), info, preemption);
+        return engine;
+    });
     current_embedding_tag = tag;
 }
 

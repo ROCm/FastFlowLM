@@ -26,6 +26,16 @@ int pulls = 0;
 bool pull_succeeds = false;
 bool npu_available = true;
 std::optional<bool> preferred_pull;
+int idle_sidecars = 0;
+int released_sidecars = 0;
+}
+// rest_handler.cpp is not linked here: the ASR sidecar is a count of what is left to take contexts from.
+bool RestHandler::release_idle_sidecar(Sidecar loading) {
+    TEST_REQUIRE(loading == Sidecar::embedding);
+    if (!idle_sidecars) return false;
+    --idle_sidecars;
+    ++released_sidecars;
+    return true;
 }
 flm_rt::device* utils::require_npu_device(flm_rt::device* device, const std::string&) {
     static flm_rt::device fake_device;
@@ -57,7 +67,8 @@ void test_embedding_handler() {
     auto& registry = flm::frontend::FrontendRegistry::instance();
     registry.load_extension(FLM_TEST_EMBEDDING_MANIFEST, {});
     nlohmann::json entries;
-    for (const char* name : {"first", "second", "missing", "incompatible", "fail-load", "unsupported-load", "invalid-load"}) {
+    for (const char* name : {"first", "second", "missing", "incompatible", "fail-load", "unsupported-load", "invalid-load",
+                             "contexts-once", "contexts-never"}) {
         entries[name] = {{"1", {{"name", name}, {"model_kind", "embedding"},
             {"details", {{"family", "test-embedding"}}}, {"url", "https://example.invalid"},
             {"files", {"config.json"}}, {"flm_min_version", "1.0.0"}}}};
@@ -158,6 +169,18 @@ void test_embedding_handler() {
         TEST_REQUIRE(error.at("type") == "server_error");
         check("first", 0.5f); // Retry after releasing the old model for a failed load.
     }
+    // No NPU hardware context left: an idle sidecar gives its contexts up and the same load is tried again.
+    TEST_REQUIRE(released_sidecars == 0); // no other failure above took any
+    idle_sidecars = 2;
+    check("contexts-once:1", 0.5f);
+    TEST_REQUIRE(released_sidecars == 1 && idle_sidecars == 1);
+    // Still refused with nothing left to take: the client is told what ran out.
+    const auto exhausted = request("contexts-never:1").at("error");
+    TEST_REQUIRE(exhausted.at("code") == 500);
+    TEST_REQUIRE(exhausted.at("message").get<std::string>().find("CREATE_HWCTX") != std::string::npos);
+    TEST_REQUIRE(exhausted.at("message").get<std::string>().find("out of hardware contexts") != std::string::npos);
+    TEST_REQUIRE(released_sidecars == 2 && idle_sidecars == 0);
+    check("first", 0.5f);
     statuses["second:1"] = Status::Outdated;
     TEST_REQUIRE(request("second").contains("error"));
     check("first", 0.5f);
