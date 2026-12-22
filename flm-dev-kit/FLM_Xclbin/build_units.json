@@ -853,6 +853,12 @@
         "xclbins-MuseGlimmer_prefill_overlay"
       ]
     },
+    "MuseGlimmer/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_prefill_switches"
+      ]
+    },
     "MuseGlimmer/verify_layer": {
       "model_types": [],
       "artifacts": [

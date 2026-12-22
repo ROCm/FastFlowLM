@@ -7,7 +7,7 @@
 // Core row R (tile row 2 + R) computes 256 m x 64 n of the 512 x 128 of its column: rows 256 (R / 2) .., blocks
 // {0, 1} of the column (n 0-63) when R is even, blocks {2, 3} (n 64-127) when R is odd. The weights of
 // blocks 0 / 1 (W_E) are kept in tiles 2 and 3, those of blocks 2 / 3 (W_O) in tiles 4 and 5, each copy as
-// [block 2][k half 2][kt 16][n8 4] bfp16 tiles; row 2 reads tile 2, row 3 tile 4, row 4 tile 3, row 5 tile 5.
+// [block 2][np 2][kt 32][n 2] bfp16 tiles; row 2 reads tile 2, row 3 tile 4, row 4 tile 3, row 5 tile 5.
 // Per k slice every core dequantises one whole block into both copies of its set:
 //   R 0: block 0 -> slot 0 of tiles 2, 3   R 1: block 1 -> slot 1 of tiles 2, 3
 //   R 2: block 2 -> slot 0 of tiles 4, 5   R 3: block 3 -> slot 1 of tiles 4, 5
@@ -16,124 +16,238 @@
 // tile 4, row 4 block 1 from tile 3): W_E = [up 0 | gate 0], W_O = [up 1 | gate 1]. Rows 3 and 4 take one qw credit
 // of both tiles 3 and 4 every slice, whichever they read.
 //
-// x: the pair's 32 m8 groups of a slice arrive alternately in its two tiles (even groups in the even tile); both
-// cores read both chunks of a step (tile x credits: 2 per chunk) and stay in step through the pair barrier.
+// x: the pair's 32 m8 groups of a slice are split by k-half across its two tiles (even tile: k = 0..15, odd tile:
+// k = 16..31), each chunk carrying pair (2*s, 2*s+1) interleaved [kt 16][r 2]; both cores read own tile then partner
+// tile (avoiding bank conflicts) with full-slice fp32 accumulation (tile x credits: 2 per chunk, synced via pair_barrier).
 // y_acc: bf16 [m8 32][n8 8][64]; the output DMA sends it in 4 chunks of 8 m8 groups.
 #pragma once
 #include "dequant_mm_acc16.h"
 
 constexpr int bar_lock = 7;    // column barrier
 constexpr int barx_lock = 8;   // column barrier, second phase of row 3
+constexpr int x1_prod_lock = 9;  // x1 ping-pong buffer producer lock
+constexpr int x1_cons_lock = 10; // x1 ping-pong buffer consumer lock
 
 static constexpr int S_M8_GROUPS = 32;                  // 256 m rows per core
 static constexpr int S_Y_ROW_GROUP = 8 * 64;            // one m8 group of y_acc: 8 n8 tiles (elements)
 static constexpr int S_Y_CHUNK = 8 * S_Y_ROW_GROUP;     // one output DMA chunk: 8 m8 groups (elements)
 static constexpr int S_BLOCK = 2 * HALF_REGION;         // one dequantised block in a copy (9216 B)
 
-// one m8 x chunk ([kt 32] A tiles) against the 2 blocks of the copy into the y_acc group y8; the block b of a
-// group is its n8 tiles 4 b .. 4 b + 3. One chunk per call: two chunks in one body (pointer selects per
-// iteration) spilled (272 vs 180 bundles per 128 MMULs), and so did the k half bases derived from x0 / w inside
-// the body; x1 = x0 + 16 tiles and wh[2 b + h] = half region h of block b come in as in mac14u.
+// Full-slice (k = 0..31) 2x2 register-blocked MAC for m8-group pair (y0, y1).
+// xf holds the first k-half (own tile: k=0..15 for EVEN, k=16..31 for ODD); xs holds the second k-half
+// (partner tile). W_E stores k=0..15 then k=16..31; W_O stores k=16..31 then k=0..15, so w is one contiguous
+// 18432 B stream across all 4 np and all 32 k steps for both EVEN and ODD cores.
+// Separate __restrict y0/y1 pointers and a single hoisted wst stream eliminate the y0/y1 alias barrier
+// and repeated wst vlda.fill.512 warmups across np = 0..3.
 static __attribute__((noinline)) void
-mac_share(bf16 *__restrict y8, const uint8 *__restrict x0, const uint8 *__restrict x1, const uint8 *const *__restrict wh) {
+mac_share_2x2(bf16 *__restrict y_pair, const uint8 *__restrict xf, const uint8 *__restrict xs,
+              const uint8 *__restrict w) {
+    bf16 *__restrict y0 = y_pair;
+    bf16 *__restrict y1 = y_pair + S_Y_ROW_GROUP;
     AIE_LOOP_RANGE(2, 2)
-    for (int b = 0; b < 2; b++) {
-        bf16 *y = y8 + b * 4 * 64;
-        aie::accum<accfloat, 64> c0 = acc_ld(y), c1 = acc_ld(y + 64), c2 = acc_ld(y + 128), c3 = acc_ld(y + 192);
-        {
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)x0);
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)wh[2 * b]);
+    for (int np = 0; np < 4; np += 2) {
 #pragma clang loop unroll(full)
-            for (int k = 0; k < 16; k++) {
-                auto a = xs.pop();
-                auto b0 = ws.pop(); auto b1 = ws.pop(); auto b2 = ws.pop(); auto b3 = ws.pop();
-                c0 = mac_8x8_8x8T(a, b0, c0); c1 = mac_8x8_8x8T(a, b1, c1);
-                c2 = mac_8x8_8x8T(a, b2, c2); c3 = mac_8x8_8x8T(a, b3, c3);
-            }
-        }
-        {
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)x1);
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)wh[2 * b + 1]);
+        for (int u = 0; u < 2; u++) {
+            aie::accum<accfloat, 64> c00 = acc_ld(y0), c01 = acc_ld(y0 + 64);
+            aie::accum<accfloat, 64> c10 = acc_ld(y1), c11 = acc_ld(y1 + 64);
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> wst(
+                (const bfp16ebs8 *)(w + (np + u) * HALF_REGION));
+            {
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xst((const bfp16ebs8 *)xf);
 #pragma clang loop unroll(full)
-            for (int k = 0; k < 16; k++) {
-                auto a = xs.pop();
-                auto b0 = ws.pop(); auto b1 = ws.pop(); auto b2 = ws.pop(); auto b3 = ws.pop();
-                c0 = mac_8x8_8x8T(a, b0, c0); c1 = mac_8x8_8x8T(a, b1, c1);
-                c2 = mac_8x8_8x8T(a, b2, c2); c3 = mac_8x8_8x8T(a, b3, c3);
+                for (int k = 0; k < 16; k++) {
+                    auto a0 = xst.pop(), a1 = xst.pop();
+                    auto b0 = wst.pop(), b1 = wst.pop();
+                    c00 = mac_8x8_8x8T(a0, b0, c00);
+                    c01 = mac_8x8_8x8T(a0, b1, c01);
+                    c10 = mac_8x8_8x8T(a1, b0, c10);
+                    c11 = mac_8x8_8x8T(a1, b1, c11);
+                }
             }
+            {
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xst((const bfp16ebs8 *)xs);
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 16; k++) {
+                    auto a0 = xst.pop(), a1 = xst.pop();
+                    auto b0 = wst.pop(), b1 = wst.pop();
+                    c00 = mac_8x8_8x8T(a0, b0, c00);
+                    c01 = mac_8x8_8x8T(a0, b1, c01);
+                    c10 = mac_8x8_8x8T(a1, b0, c10);
+                    c11 = mac_8x8_8x8T(a1, b1, c11);
+                }
+            }
+            acc_st(y0, c00); acc_st(y0 + 64, c01);
+            acc_st(y1, c10); acc_st(y1 + 64, c11);
+            y0 += 128;
+            y1 += 128;
         }
-        acc_st(y, c0); acc_st(y + 64, c1); acc_st(y + 128, c2); acc_st(y + 192, c3);
     }
 }
 
-// dq_q_g into two copies
+// Pipelined nibble unzip for 16 kt-tiles: np=0 nibbles are unpacked+transposed straight to uint8 (2048 B),
+// np=1 nibbles stay packed (1024 B). Uses only crunpacksize=0 (uint4->uint8).
 static inline __attribute__((always_inline)) void
-dq_q_g2(aie::block_vector_output_buffer_stream<bfp16ebs8, 64> &wo0, aie::block_vector_output_buffer_stream<bfp16ebs8, 64> &wo1,
-        const uint4 *qs, const bf16 *__restrict tab) {
-    const aie::vector<uint8, 64> bias = aie::broadcast<uint8, 64>(0x43);
-    const aie::vector<bf16, 64> c128 = aie::broadcast<bf16, 64>(bfloat16(128.0f));
-    // not unrolled: the unrolled body's spills pushed the frame of dq_block2 past the 2 KB stack (into tab_a)
-#pragma clang loop unroll(disable)
-    for (int kt = 0; kt < 4; kt++) {
-        aie::vector<uint8, 128> p = aie::vector_cast<uint8>(aie::load_v<256>(qs + kt * 128));
+dq_unzip_unpack_16(uint8 *__restrict d_lo_u8, uint8 *__restrict d_hi, const uint4 *__restrict src) {
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(16, 16)
+    for (int t = 0; t < 16; t++) {
+        aie::vector<uint8, 128> p = aie::vector_cast<uint8>(aie::load_v<256>(src));
         auto e = aie::interleave_unzip(p.extract<64>(0), p.extract<64>(1), 4);
         auto f = aie::interleave_unzip(e.first, e.second, 4);
-        aie::vector<uint4, 128> g01 = aie::vector_cast<uint4>(f.first), g23 = aie::vector_cast<uint4>(f.second);
-        aie::vector<uint4, 64> pt[4] = {g01.extract<64>(0), g01.extract<64>(1), g23.extract<64>(0), g23.extract<64>(1)};
+        aie::store_v(d_hi, f.second);
+        aie::vector<uint4, 128> q01 = aie::vector_cast<uint4>(f.first);
+        aie::store_v(d_lo_u8,      aie::transpose(aie::unpack(q01.extract<64>(0)), 8, 8));
+        aie::store_v(d_lo_u8 + 64, aie::transpose(aie::unpack(q01.extract<64>(1)), 8, 8));
+        src += 128;
+        d_lo_u8 += 128;
+        d_hi += 64;
+    }
+}
+
+// Unpack + 8x8-transpose 32 kt-tiles of packed nibbles (2048 B -> 4096 B uint8), crunpacksize=0 only.
+static inline __attribute__((always_inline)) void
+dq_unpack_32(uint8 *__restrict d_u8, const uint8 *__restrict src) {
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(32, 32)
+    for (int t = 0; t < 32; t++) {
+        aie::vector<uint4, 128> q01 = aie::vector_cast<uint4>(aie::load_v<64>(src));
+        aie::store_v(d_u8,      aie::transpose(aie::unpack(q01.extract<64>(0)), 8, 8));
+        aie::store_v(d_u8 + 64, aie::transpose(aie::unpack(q01.extract<64>(1)), 8, 8));
+        src += 64;
+        d_u8 += 128;
+    }
+}
+
+static inline __attribute__((always_inline)) void
+dq_sm_half(bf16 *__restrict dst_lo, bf16 *__restrict dst_hi, const uint8 *__restrict sc,
+           const uint8 *__restrict mn, const aie::vector<bf16, 32> &S, const aie::vector<bf16, 32> &M) {
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(4, 4)
+    for (int g = 0; g < 4; g++) {
+        aie::accum<accfloat, 32> sa, ma;
+        sa.from_vector(aie::to_float(aie::load_v<32>(sc), 0));
+        ma.from_vector(aie::to_float(aie::load_v<32>(mn), 0));
+        aie::vector<bf16, 32> ss = aie::mul(sa.to_vector<bf16>(), S).to_vector<bf16>();
+        aie::vector<bf16, 32> mm = aie::mul(ma.to_vector<bf16>(), M).to_vector<bf16>();
+        auto v2s = aie::interleave_zip(ss, ss, 1);
+        auto v2m = aie::interleave_zip(mm, mm, 1);
+        aie::store_v(dst_lo, v2s.first);
+        aie::store_v(dst_lo + 32, v2m.first);
+        aie::store_v(dst_hi, v2s.second);
+        aie::store_v(dst_hi + 32, v2m.second);
+        sc += 32;
+        mn += 32;
+        dst_lo += 64;
+        dst_hi += 64;
+    }
+}
+
+// Dequantize + bfp16-pack 8 groups (one np half: 32 kt-tiles -> 4608 B bfp16) from transposed uint8 tiles.
+// Uses only crunpacksize=1 (uint8->uint16) + vbor(0x4300) so Peano software-pipelines cleanly.
+static __attribute__((noinline)) void
+dq_pack_8_u8(uint8 *__restrict out0, const bf16 *__restrict sm_tab, const uint8 *__restrict q_u8) {
+    // bf16(128.0f) has exact bit pattern 0x4300, so c128 and c_4300 share one 64-lane vector register.
+    const aie::vector<bf16, 64> c128 = aie::broadcast<bf16, 64>(bfloat16(128.0f));
+    const aie::vector<uint16, 32> c_4300 = aie::vector_cast<uint16>(c128.extract<32>(0));
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)out0);
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(8, 8)
+    for (int ig = 0; ig < 8; ig++) {
+        aie::vector<bf16, 32> v2s = aie::load_v<32>(sm_tab);
+        aie::vector<bf16, 32> v2m = aie::load_v<32>(sm_tab + 32);
+        auto v4s = aie::interleave_zip(v2s, v2s, 1);
+        auto v4m = aie::interleave_zip(v2m, v2m, 1);
+        auto v8s0 = aie::interleave_zip(v4s.first, v4s.first, 1);
+        auto v8s1 = aie::interleave_zip(v4s.second, v4s.second, 1);
+        auto v8m0 = aie::interleave_zip(v4m.first, v4m.first, 1);
+        auto v8m1 = aie::interleave_zip(v4m.second, v4m.second, 1);
+        aie::vector<bf16, 64> sv0 = aie::concat(v8s0.first, v8s0.second);
+        aie::vector<bf16, 64> sv1 = aie::concat(v8s1.first, v8s1.second);
+        aie::accum<accfloat, 64> b0(aie::concat(v8m0.first, v8m0.second));
+        aie::accum<accfloat, 64> b1(aie::concat(v8m1.first, v8m1.second));
+        b0 = aie::msc(b0, sv0, c128);
+        b1 = aie::msc(b1, sv1, c128);
 #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; j++) {
-            aie::vector<uint8, 64> tt = aie::transpose(aie::unpack(pt[j]), 8, 8);
-            aie::vector<bf16, 64> q = aie::vector_cast<bf16>(aie::concat(aie::interleave_zip(tt, bias, 1)));
-            aie::vector<bf16, 64> sv = aie::load_v<64>(tab + j * 64);
-            aie::accum<accfloat, 64> acc(aie::load_v<64>(tab + (4 + j) * 64));
-            acc = aie::msc(acc, sv, c128);
-            acc = aie::mac(acc, q, sv);
-            auto v = ::to_v64bfp16ebs8(acc);
-            wo0 << v;
-            wo1 << v;
+        for (int kt = 0; kt < 4; kt++) {
+            aie::vector<uint16, 64> u0 = aie::unpack(aie::load_v<64>(q_u8 + kt * 128));
+            aie::vector<bf16, 64> q0 = aie::vector_cast<bf16>(
+                aie::concat(aie::bit_or(u0.extract<32>(0), c_4300), aie::bit_or(u0.extract<32>(1), c_4300)));
+            wo << ::to_v64bfp16ebs8(aie::mac(b0, q0, sv0));
+            aie::vector<uint16, 64> u1 = aie::unpack(aie::load_v<64>(q_u8 + kt * 128 + 64));
+            aie::vector<bf16, 64> q1 = aie::vector_cast<bf16>(
+                aie::concat(aie::bit_or(u1.extract<32>(0), c_4300), aie::bit_or(u1.extract<32>(1), c_4300)));
+            wo << ::to_v64bfp16ebs8(aie::mac(b1, q1, sv1));
+        }
+        sm_tab += 64;
+        q_u8 += 512;
+    }
+}
+
+// Dequantize one whole Q4_K block (8 groups, 256 k) into [np 2][kt 32][n 2] (9216 B) in both copies.
+// When SWAP_KH is true (W_O, written by rows 2/3, read only by ODD cores), groups 4..7 (k=16..31) are emitted
+// before groups 0..3 (k=0..15) in each np so ODD cores read w sequentially from one stream.
+// out1 (9216 B) is unused until the final copy and holds all temporary buffers contiguously:
+//   out1[0..2047]:    compact x2-duplicated (S*sc, M*mn) for [np 2][g 8] (128 B/group)
+//   out1[2048..4095]: packed nibbles for np=1 (32 kt-tiles x 64 B)
+//   out1[5120..9215]: unpacked+transposed uint8 for active np half (32 kt-tiles x 128 B)
+template <bool SWAP_KH>
+static __attribute__((noinline)) void
+dq_block_copy_2x2(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__restrict blk) {
+    const uint4 *qs = (const uint4 *)(blk + 512);
+    bf16 *sm_tab = (bf16 *)out1;                      // 2048 B: [np 2][g 8][v2s(32), v2m(32)]
+    uint8 *q_hi  = out1 + 2048;                       // 2048 B: packed nibbles for np=1
+    uint8 *q_u8  = out1 + (S_BLOCK - 64 * 64);        // 4096 B: out1 + 5120 (active np half uint8)
+
+    // Phase 0: uint8->fp32->bf16 scale/min pre-pass
+    {
+        const uint8 *sc = blk;
+        const uint8 *mn = blk + 256;
+        const bf16 *pS = (const bf16 *)(blk + 512 + 4096);
+        const aie::vector<bf16, 32> S = aie::load_v<32>(pS), M = aie::load_v<32>(pS + 32);
+        if constexpr (SWAP_KH) {
+            dq_sm_half(sm_tab, sm_tab + 8 * 64, sc + 4 * 32, mn + 4 * 32, S, M);
+            dq_sm_half(sm_tab + 4 * 64, sm_tab + 12 * 64, sc, mn, S, M);
+        } else {
+            dq_sm_half(sm_tab, sm_tab + 8 * 64, sc, mn, S, M);
+            dq_sm_half(sm_tab + 4 * 64, sm_tab + 12 * 64, sc + 4 * 32, mn + 4 * 32, S, M);
         }
     }
-}
 
-// a whole Q4_K block (both k halves, 8 groups of 32 k) -> [k half 2][kt 16][n8 4] in out0 and out1; the groups
-// of the two halves are consecutive in the block (scales, mins, qs), so one pass over 8 groups
-static __attribute__((noinline)) void
-dq_block2(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__restrict blk, bf16 *__restrict tA, bf16 *__restrict tB) {
-    const uint8 *sc = blk;
-    const uint8 *mn = blk + 256;
-    const uint4 *qs = (const uint4 *)(blk + 512);
-    const bf16 *pS = (const bf16 *)(blk + 512 + 4096);
-    aie::vector<bf16, 32> S = aie::load_v<32>(pS), M = aie::load_v<32>(pS + 32);
-    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo0((bfp16ebs8 *)out0), wo1((bfp16ebs8 *)out1);
-    constexpr int QS_G = 4 * 128;
-
-    dq_tab_g(tA, sc, mn, 0, S, M);
-    bf16 *cur = tA, *nxt = tB;
-    // the last pass builds a table from the mins (inside the block) that nobody reads
-#pragma clang loop unroll(disable)
-    for (int g = 0; g < 8; g++) {
-        dq_tab_g(nxt, sc, mn, g + 1, S, M);
-        dq_q_g2(wo0, wo1, qs + g * QS_G, cur);
-        bf16 *t = cur; cur = nxt; nxt = t;
+    // Phase 1: nibble unzip; np=0 goes straight to transposed uint8 in q_u8, np=1 stays packed in q_hi
+    if constexpr (SWAP_KH) {
+        dq_unzip_unpack_16(q_u8, q_hi, qs + 16 * 128);
+        dq_unzip_unpack_16(q_u8 + 16 * 128, q_hi + 16 * 64, qs);
+    } else {
+        dq_unzip_unpack_16(q_u8, q_hi, qs);
+        dq_unzip_unpack_16(q_u8 + 16 * 128, q_hi + 16 * 64, qs + 16 * 128);
     }
-}
 
-#ifndef SHARE_DQCOPY
-#define SHARE_DQCOPY 1
-#endif
-// the same through one stream: both k halves into out0 with dq_half2, then out0 copied to out1 (64 B vectors;
-// both copies are 64 B aligned)
-static __attribute__((noinline)) void
-dq_block_copy(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__restrict blk, bf16 *__restrict tA,
-              bf16 *__restrict tB) {
-    dq_half2(out0, blk, 0, tA, tB);
-    dq_half2(out0 + HALF_REGION, blk, 1, tA, tB);
-    AIE_LOOP_RANGE(S_BLOCK / 256, S_BLOCK / 256)
-    for (int i = 0; i < S_BLOCK; i += 256) {
-        aie::vector<uint8, 64> v0 = aie::load_v<64>(out0 + i), v1 = aie::load_v<64>(out0 + i + 64);
-        aie::vector<uint8, 64> v2 = aie::load_v<64>(out0 + i + 128), v3 = aie::load_v<64>(out0 + i + 192);
-        aie::store_v(out1 + i, v0); aie::store_v(out1 + i + 64, v1);
-        aie::store_v(out1 + i + 128, v2); aie::store_v(out1 + i + 192, v3);
+    // Phase 2a: dequantize + bfp16-pack np=0 (8 groups -> out0[0..4607])
+    dq_pack_8_u8(out0, sm_tab, q_u8);
+    // Phase 2b: unpack+transpose np=1 (q_hi -> q_u8), then pack np=1 (8 groups -> out0[4608..9215])
+    dq_unpack_32(q_u8, q_hi);
+    dq_pack_8_u8(out0 + HALF_REGION, sm_tab + 8 * 64, q_u8);
+
+    // Phase 3: copy out0 -> out1 (144 aligned 64 B vectors, II=8)
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(S_BLOCK / 512, S_BLOCK / 512)
+    for (int i = 0; i < S_BLOCK; i += 512) {
+        auto v0 = aie::load_v<64>(out0 + i + 0 * 64);
+        auto v1 = aie::load_v<64>(out0 + i + 1 * 64);
+        auto v2 = aie::load_v<64>(out0 + i + 2 * 64);
+        auto v3 = aie::load_v<64>(out0 + i + 3 * 64);
+        auto v4 = aie::load_v<64>(out0 + i + 4 * 64);
+        auto v5 = aie::load_v<64>(out0 + i + 5 * 64);
+        auto v6 = aie::load_v<64>(out0 + i + 6 * 64);
+        auto v7 = aie::load_v<64>(out0 + i + 7 * 64);
+        aie::store_v(out1 + i + 0 * 64, v0);
+        aie::store_v(out1 + i + 1 * 64, v1);
+        aie::store_v(out1 + i + 2 * 64, v2);
+        aie::store_v(out1 + i + 3 * 64, v3);
+        aie::store_v(out1 + i + 4 * 64, v4);
+        aie::store_v(out1 + i + 5 * 64, v5);
+        aie::store_v(out1 + i + 6 * 64, v6);
+        aie::store_v(out1 + i + 7 * 64, v7);
     }
 }
 
@@ -448,10 +562,8 @@ dequant_mm_share(bf16 *y_acc, uint8 *x0, uint8 *x1, uint8 *xp0, uint8 *xp1, uint
     constexpr bool EVEN = R % 2 == 0;
     constexpr bool MID = R == 1 || R == 2;        // rows 3 / 4: credits of both tiles 3 and 4
     constexpr int slot = R % 2;                   // the block's place in the copies
-    bool is_x_ping = false;
     int k_slices = 1, act = 0, cnt = 0;
     const uint8 *src = qw;
-    const uint8 *wh[4] = {w, w + HALF_REGION, w + S_BLOCK, w + S_BLOCK + HALF_REGION};
     // act 6: hU / hL of this core's channels (tile 3 for rows 0 / 2, tile 4 for rows 1 / 3)
     uint8 *hx = (R == 0 ? d1 : R == 3 ? d0 : w) + CV_HX;
 
@@ -474,11 +586,7 @@ dequant_mm_share(bf16 *y_acc, uint8 *x0, uint8 *x1, uint8 *xp0, uint8 *xp1, uint
             }
         }
 #if SHARE_NODQ != 1
-#if SHARE_DQCOPY
-        dq_block_copy(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src, tab_a, tab_b);
-#else
-        dq_block2(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src, tab_a, tab_b);
-#endif
+        dq_block_copy_2x2<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src);
 #endif
         _lock_release(qw_prod_lock, 1);
         if constexpr (MID) {
@@ -488,28 +596,35 @@ dequant_mm_share(bf16 *y_acc, uint8 *x0, uint8 *x1, uint8 *xp0, uint8 *xp1, uint
         // Barrier A: every block of the slice is in both copies
         column_barrier<R>();
 
-        // step s: groups 2 s (even tile) and 2 s + 1 (odd tile), this tile's chunk first
-        for (int s = 0; s < S_M8_GROUPS / 2; s++) {
-            bf16 *y_own = y_acc + (2 * s + (EVEN ? 0 : 1)) * S_Y_ROW_GROUP;
-            bf16 *y_par = y_acc + (2 * s + (EVEN ? 1 : 0)) * S_Y_ROW_GROUP;
+        // steps s, s+1: m8-group pairs (2*s, 2*s+1) in x0/xp0 (locks 0/1) and (2*s+2, 2*s+3) in x1/xp1 (locks 9/10).
+        // Separate x0/x1 locks need only one pair_barrier per 2 steps (7/slice; column_barrier follows s=14).
+        for (int s = 0; s < S_M8_GROUPS / 2; s += 2) {
+            bf16 *y_pair0 = y_acc + (2 * s) * S_Y_ROW_GROUP;
+            bf16 *y_pair1 = y_pair0 + 2 * S_Y_ROW_GROUP;
             if (k == 0) {
                 if ((s & 3) == 0) _lock_acquire(y_prod_lock, 1);
-                zero_group_s(y_own);
-                zero_group_s(y_par);
+                zero_group_s(y_pair0);
+                zero_group_s(y_pair0 + S_Y_ROW_GROUP);
+                zero_group_s(y_pair1);
+                zero_group_s(y_pair1 + S_Y_ROW_GROUP);
             }
             _lock_acquire(x_cons_lock, 1);
             partner_acquire<EVEN>(x_cons_lock);
-            is_x_ping = !is_x_ping;
-            const uint8 *xo = is_x_ping ? x0 : x1;
-            const uint8 *xp = is_x_ping ? xp0 : xp1;
-            // both cores hold their credits of this step's chunks before either takes one of the next
-            pair_barrier<EVEN>();
 #if SHARE_NOMAC != 1
-            mac_share(y_own, xo, xo + 16 * TILE_BYTES, wh);
-            mac_share(y_par, xp, xp + 16 * TILE_BYTES, wh);
+            mac_share_2x2(y_pair0, x0, xp0, w);
 #endif
             _lock_release(x_prod_lock, 1);
             partner_release<EVEN>(x_prod_lock);
+
+            _lock_acquire(x1_cons_lock, 1);
+            partner_acquire<EVEN>(x1_cons_lock);
+#if SHARE_NOMAC != 1
+            mac_share_2x2(y_pair1, x1, xp1, w);
+#endif
+            _lock_release(x1_prod_lock, 1);
+            partner_release<EVEN>(x1_prod_lock);
+
+            if (s < S_M8_GROUPS / 2 - 2) pair_barrier<EVEN>();
         }
         // act 6: the raw rows 253-255 for the upper core of these channels (read after this barrier)
         if constexpr (R < 2)

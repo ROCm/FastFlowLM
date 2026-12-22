@@ -14,7 +14,7 @@ from layout import CT_AT, MT_AT_EVEN, MT_AT_ODD, elems
 d = 128           # head dim
 lq = 16
 lk = 16
-lk_mt = 128
+lk_mt = 64
 lq_mt = 64
 lq_ct = 32
 
@@ -47,40 +47,41 @@ MT_ODD_BD_FIRST = dict(even=16, odd=40)   # attn_memtile_odd uses 8 + 8
 
 
 def attn_core(arena, tile):
-    q_prod = aie.lock(tile, lock_id=0, init=1)
+    q_prod = aie.lock(tile, lock_id=0, init=2)
     q_cons = aie.lock(tile, lock_id=1, init=0)
     in_prod = aie.lock(tile, lock_id=2, init=2)
     in_cons = aie.lock(tile, lock_id=3, init=0)
     o_prod = aie.lock(tile, lock_id=4, init=2)
     o_cons = aie.lock(tile, lock_id=5, init=0)
     A = CT_AT
-    ids = iter(range(CT_BD_FIRST, CT_BD_FIRST + 5))
+    ids = iter(range(CT_BD_FIRST, CT_BD_FIRST + 6))
 
     @aie.mem(tile)
     def body(block):
-        aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest=block[1], chain=block[2])
-        with block[1]:
-            lock_acquire(q_prod, 1)
-            bd(arena, A["q"], lq_ct * d, bd_id=next(ids))
-            lock_release(q_cons, 1)
-            aie.next_bd(block[1])
-        with block[2]:
-            aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[3], chain=block[5])
+        aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest=block[1], chain=block[3])
+        for i, buf in enumerate(("q0", "q1")):
+            with block[1 + i]:
+                lock_acquire(q_prod, 1)
+                bd(arena, A[buf], lq_ct * d, bd_id=next(ids))
+                lock_release(q_cons, 1)
+                aie.next_bd(block[2 - i])
+        with block[3]:
+            aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[4], chain=block[6])
         for i, buf in enumerate(("in0", "in1")):
-            with block[3 + i]:
+            with block[4 + i]:
                 lock_acquire(in_prod, 1)
                 bd(arena, A[buf], lk * d, bd_id=next(ids))
                 lock_release(in_cons, 1)
-                aie.next_bd(block[4 - i])
-        with block[5]:
-            aie.dma_start(aie.DMAChannelDir.MM2S, 0, dest=block[6], chain=block[8])
+                aie.next_bd(block[5 - i])
+        with block[6]:
+            aie.dma_start(aie.DMAChannelDir.MM2S, 0, dest=block[7], chain=block[9])
         for i, buf in enumerate(("o0", "o1")):
-            with block[6 + i]:
+            with block[7 + i]:
                 lock_acquire(o_cons, 1)
                 bd(arena, A[buf], 64, bd_id=next(ids))
                 lock_release(o_prod, 1)
-                aie.next_bd(block[7 - i])
-        with block[8]:
+                aie.next_bd(block[8 - i])
+        with block[9]:
             aie.EndOp()
 
 

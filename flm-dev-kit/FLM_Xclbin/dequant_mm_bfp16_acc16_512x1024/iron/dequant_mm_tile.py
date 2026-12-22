@@ -95,9 +95,9 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
             aie.next_bd(block[2])
 
         with block[2]:
-            lock_acquire(locks["x_prod"], x_credits)
+            lock_acquire(locks.get("x1_prod", locks["x_prod"]), x_credits)
             dma_bd_compat(x_1, offset = 0, len = x_len)
-            lock_release(locks["x_cons"], x_credits)
+            lock_release(locks.get("x1_cons", locks["x_cons"]), x_credits)
             aie.next_bd(block[1])
 
         with block[3]:
@@ -194,8 +194,8 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
     for r, t in enumerate(tiles):
         qw_credits = 2 if r in (1, 2) else 1
         locks = dict(
-            # each x chunk is read by both cores of the row pair
-            x_prod = aie.lock(t.tile, lock_id = 0, init = 4),
+            # each x chunk is read by both cores of the row pair; separate x0/x1 locks allow one pair_barrier per 2 s
+            x_prod = aie.lock(t.tile, lock_id = 0, init = 2),
             x_cons = aie.lock(t.tile, lock_id = 1, init = 0),
             qw_prod = aie.lock(t.tile, lock_id = 2, init = qw_credits),
             qw_cons = aie.lock(t.tile, lock_id = 3, init = 0),
@@ -204,6 +204,8 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
             sync = aie.lock(t.tile, lock_id = 6, init = 0),
             bar = aie.lock(t.tile, lock_id = 7, init = 0),
             barx = aie.lock(t.tile, lock_id = 8, init = 0),
+            x1_prod = aie.lock(t.tile, lock_id = 9, init = 2),
+            x1_cons = aie.lock(t.tile, lock_id = 10, init = 0),
         )
         y_acc, w, x_0, x_1, qw, tab_a, tab_b = bufs[r]
         p = bufs[PARTNER[r]]
@@ -274,6 +276,12 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                     if mctx.x_bf16:
                         dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
                                       dimensions = [(m_core // 8, 8 * 128), (32, 4), (8, 128), (4, 1)])
+                    elif mctx.share:
+                        # Host sends all 32 m8-groups of one k-half: [g 32][kt 16][18 words].
+                        # Interleave pairs of m8-groups along k-half: [pair 16][kt 16][r 2][18 words (72 B)]
+                        # so chunk s (2304 B) holds pair (2*s, 2*s+1) for this tile's k-half (even: k=0..15, odd: 16..31).
+                        dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
+                                      dimensions = [(16, 2 * 288), (16, 18), (2, 288), (18, 1)])
                     else:
                         dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words)
                     lock_release(x_prod_lock, 1)

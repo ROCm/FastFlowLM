@@ -14,19 +14,26 @@
 ///       on the host (muse_glimmer_prefill_ops.hpp); the host-only engine
 ///       (MUSE_HOST=1) also runs its decode through this, one token at a time.
 ///
-///       With mm_acc16.xclbin as well (set_acc16) the four matmuls run on the acc16
-///       unit instead (muse_glimmer_acc16.hpp) and only the attention on the overlay;
-///       the norms, the attention gate and the residuals are then fused with the
+///       With mm_acc16s.xclbin (or mm_acc16.xclbin) as well (set_acc16) the four matmuls
+///       run on the acc16 unit instead (muse_glimmer_acc16.hpp); when muse_prefill.switches
+///       is loaded inside mm_acc16s's hw context (XRT), attention also runs inside that
+///       context via control-packet switching instead of swapping to the overlay's hw
+///       context. The norms, the attention gate and the residuals are fused with the
 ///       packs of the next matmul's bfp16 x (_acc16_layer).
 ///
 ///       Environment (overlay only): MUSE_MM_HOST=1 keeps the dequant_mm on the host,
 ///       MUSE_ATTN_HOST=1 the attention; MUSE_MM_CHECK=1 runs every NPU dequant_mm
 ///       on the host too and prints the cosine of the two (slow). MUSE_NO_ACC16=1
-///       keeps the matmuls on the overlay; MUSE_ACC16_MIN_L=n only from n tokens.
+///       keeps the matmuls on the overlay; MUSE_ACC16_MIN_L=n only from n tokens;
+///       MUSE_NO_ACC16_SHARE=1 uses mm_acc16.xclbin; MUSE_ACC16_RM_OUTER=1 uses
+///       rm-outer tiling; MUSE_PREFILL_NO_SWITCH=1 runs attention on the overlay's
+///       hw context; MUSE_NO_HOST_OPT=1 disables host packing/sync optimizations;
+///       MUSE_NO_OVERLAP=1 disables async host/NPU chunk pipelining.
 #pragma once
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "muse_glimmer_model_def.hpp"
@@ -96,6 +103,11 @@ private:
     ///        norm on entry, and the next layer's on exit (next_in_norm, nullptr for the last)
     void _acc16_layer(int layer, bf16* x, int L, int pos0, muse_glimmer_layer_buffers& buf,
                       const bf16* next_in_norm, uint32_t MAX_L);
+    /// \brief overlapped 2-way chunk pipeline on acc16: runs host packing/norms/RoPE/KV-sync
+    ///        and on_layer concurrently with NPU matmuls and switched attention
+    void _acc16_layer_ovl(int layer, bf16* x, int L, int pos0, muse_glimmer_layer_buffers& buf,
+                          buffer<u8>* next_proj, const bf16* next_in_norm, uint32_t MAX_L,
+                          std::optional<muse_glimmer_acc16::run_handle> pending_kvqg[2]);
 
     // MUSE_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
     enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_GLU_ADD, S_SYNC, S_COUNT };
