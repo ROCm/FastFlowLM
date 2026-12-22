@@ -32,7 +32,7 @@
                 "label": [
                     "single-turn"
                 ],
-                "footprint": 2.0
+                "footprint": 2.6
             },
             "1.5b": {
                 "supported_platforms": ["aie2p"],
@@ -64,7 +64,7 @@
                 "label": [
                     "single-turn"
                 ],
-                "footprint": 4.0
+                "footprint": 5.5
             }
         },
         "hy-mt2-flash": {

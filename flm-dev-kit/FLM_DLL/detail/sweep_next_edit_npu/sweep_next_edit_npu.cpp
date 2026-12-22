@@ -3,6 +3,8 @@
 
 #include "sweep_next_edit_npu_detail.hpp"
 
+#include <stdexcept>
+
 sweep_next_edit_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance)
 {
@@ -33,6 +35,11 @@ sweep_next_edit_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instan
     this->lm_head = layer_app_manager->create_app();
 
     this->pctx = std::make_unique<sweep_next_edit_prefill_context>(npu, &this->desc, this->config, this->MAX_L);
+    this->check = std::make_unique<sweep_next_edit_check>();
+    if (this->check->init(npu, layer_app_manager, &this->desc,
+                          utils::path_join(config.exec_path, "xclbins", config.model_name, "sne_check.switches"))) {
+        header_print("sne decode", "speculative decoding: the check pass shares the decode hardware context");
+    }
 
     // allocate all buffers
     rms_weights.resize(desc.num_hidden_layers);
@@ -82,6 +89,9 @@ void sweep_next_edit_npu::Impl::load_weights(Q4NX &q4nx)
         this->pctx->load_layer(layer_idx, q4nx, this->rope_rms_weights[layer_idx]);
     }
     this->pctx->warm_up();
+    if (this->check->ll.ready) {
+        this->check->load(q4nx);
+    }
     this->clear_context();
 }
 
@@ -98,7 +108,22 @@ void sweep_next_edit_npu::Impl::set_context_length(int L)
 {
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    // right after a check pass the next step is often another pass, which needs neither: build them when used
+    const bool lazy = this->after_check;
+    this->after_check = false;
+    if (lazy)
+    {
+        this->decode_stale = true;
+    }
+    else
+    {
+        this->_build_decode(L);
+    }
+}
 
+void sweep_next_edit_npu::Impl::_build_decode(int L)
+{
+    this->decode_stale = false;
     this->sequence->gen_layer_rtp_seq(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
     if (!this->npu->is_preemption_enabled())
@@ -115,8 +140,17 @@ void sweep_next_edit_npu::Impl::set_context_length(int L)
     this->_set_rope_rms_weights(L);
 }
 
+void sweep_next_edit_npu::Impl::_ensure_decode()
+{
+    if (this->decode_stale)
+    {
+        this->_build_decode(this->current_context_length);
+    }
+}
+
 buffer<bf16> sweep_next_edit_npu::Impl::forward(int ids)
 {
+    this->_ensure_decode();
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -152,6 +186,7 @@ buffer<bf16> sweep_next_edit_npu::Impl::prefill(std::vector<int> &ids, void *pay
 
 buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mv(std::vector<int> &ids)
 {
+    this->_ensure_decode();
     for (size_t t = 0; t < ids.size(); t++)
     {
         this->embedding->forward(ids[t], this->x);
@@ -178,6 +213,37 @@ buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mv(std::vector<int> &ids)
     this->logits.sync_from_device();
     return this->logits_valid;
 }
+bool sweep_next_edit_npu::Impl::supports_speculation() const
+{
+    return this->check && this->check->ready;
+}
+
+bool sweep_next_edit_npu::Impl::speculation_fits() const
+{
+    // the pass writes rows L0..L0+8 and reads keys up to ceil16(L0 + 9); it never grows the cache
+    const uint32_t keys = (uint32_t)(this->current_context_length + sweep_next_edit_check::ROWS + 15) / 16 * 16;
+    return this->supports_speculation() && keys <= this->MAX_L;
+}
+
+float sweep_next_edit_npu::Impl::speculation_break_even() const
+{
+    return this->desc.check_cost_at(this->current_context_length);
+}
+
+const bf16* sweep_next_edit_npu::Impl::check_rows(const std::vector<int> &ids, size_t &row_stride)
+{
+    if (ids.empty() || ids.size() > (size_t)sweep_next_edit_check::ROWS || !this->speculation_fits())
+    {
+        throw std::runtime_error("check_rows: no check pass here (check speculation_fits() first)");
+    }
+    this->check->run(ids, this->current_context_length, this->MAX_L, this->kv_caches, *this->embedding);
+    this->after_check = true;
+    // rows past the length stay in the cache until a decode writes over them: clear_context() must zero them too
+    this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(this->current_context_length + sweep_next_edit_check::ROWS));
+    row_stride = this->check->row_stride();
+    return this->check->rows();
+}
+
 buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mm(std::vector<int> &ids)
 {
     const int L_effective = ids.size();
@@ -435,6 +501,31 @@ buffer<bf16> sweep_next_edit_npu::get_v_cache(int layer_idx, int idx)
 int sweep_next_edit_npu::get_current_context_length()
 {
     return this->_impl->get_current_context_length();
+}
+
+bool sweep_next_edit_npu::supports_speculation()
+{
+    return this->_impl->supports_speculation();
+}
+
+bool sweep_next_edit_npu::speculation_fits()
+{
+    return this->_impl->speculation_fits();
+}
+
+int sweep_next_edit_npu::speculation_rows()
+{
+    return sweep_next_edit_check::ROWS;
+}
+
+float sweep_next_edit_npu::speculation_break_even()
+{
+    return this->_impl->speculation_break_even();
+}
+
+const bf16* sweep_next_edit_npu::check_rows(const std::vector<int> &ids, size_t &row_stride)
+{
+    return this->_impl->check_rows(ids, row_stride);
 }
 
 int sweep_next_edit_npu::checkpoint()

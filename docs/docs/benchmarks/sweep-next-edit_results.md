@@ -49,3 +49,28 @@ measured for the same prompts 0.10 / 0.41 / 0.74–0.89 / 3.27–3.35 s time to 
 27.7–28.1 tokens/s decoding.
 
 ---
+
+### ⚡ Speculative decoding
+
+From FLM v1.0.18, greedy requests use speculative decoding by default: FLM guesses up to 8 next tokens from text
+that appeared earlier in the prompt (a next-edit reply repeats much of the current file) and checks all of them in one
+NPU pass. Only tokens that plain greedy decoding would produce are kept, so the reply is the same, token for token.
+The tables above are plain decoding (`FLM_DISABLE_SPECULATION=1`, or FLM v1.0.17).
+
+Decoding speed (tokens/s), the same next-edit prompts, speculative / plain, on a pre-release build of this change
+(`POST /api/generate`, greedy, up to 512 reply tokens):
+
+| **Prompt length (tokens)** | **157** | **0.5k–1.4k** | **2k** | **6.6k** | **7.6k** |
+|----------------------------|--------:|--------------:|-------:|---------:|---------:|
+| 1.5B, speculative          | 53.8 | 118–157 | 108–133 | 80–102 | 69–71 |
+| 1.5B, plain                | 38.5 | 34.9–36.7 | 33.8–34.3 | 27.9–28.3 | 26.7–26.8 |
+| 0.5B, speculative          | 311 | 215–332 | 180–249 | 118–153 | 106–111 |
+| 0.5B, plain                | 83.4 | 72.4–80.6 | 68.0–71.4 | 52.6–53.3 | 50.0–50.1 |
+
+Each column is one to six prompts (the 0.5B's tokenizer makes them slightly shorter). Over all 19 prompts the median
+is 115 tokens/s for the 1.5B (plain 34.0) and 220 tokens/s for the 0.5B (plain 68.9). How much it gains depends on
+how much of the reply can be copied from the prompt: a reply that writes new code gets about the plain speed (it never
+checks guesses that are unlikely to be kept), and not measurably less. The check pass keeps a second copy of the layer weights
+in memory (1.5B about +1.5 GB, 0.5B about +0.6 GB).
+
+---
