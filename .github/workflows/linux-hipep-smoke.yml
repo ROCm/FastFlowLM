@@ -24,7 +24,6 @@ jobs:
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: XRT-portable
-    secrets: inherit
 
   test-lin-hipep:
     name: Test Linux HIPEP (smoke)
@@ -33,13 +32,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: |
             .github/actions
             .github/script
-            src/model_list.json
-            src/model_info.json
             src/test/openai_api_test
             src/test/openai_usage
             src/test/d3_video/fixtures
@@ -58,19 +56,17 @@ jobs:
           name: portable
           path: package
 
-      - name: Unpack portable package
-        id: unpack
-        run: |
-          mkdir -p flm-portable
-          tar -xzf package/*.tar.gz -C flm-portable --strip-components=1
-          FLM_BIN="$(pwd)/flm-portable/bin/flm"
-          "$FLM_BIN" --version
-          echo "flm-bin=$FLM_BIN" >> "$GITHUB_OUTPUT"
+      - name: Prepare package
+        id: package
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: package
 
       - name: Test oga-hipep on Linux
         uses: ./.github/actions/npu-test
         with:
-          flm-bin: ${{ steps.unpack.outputs.flm-bin }}
+          flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: linux-hipep-smoke
           tier: pr
           backend: oga-hipep
