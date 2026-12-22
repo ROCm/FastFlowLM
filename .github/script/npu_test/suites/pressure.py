@@ -104,7 +104,11 @@ SOAK_MIN_COUNTS = {"greedy": 30, "long": 12, "multiturn": 8, "sampled": 8,
 SOAK_MIN_SECONDS = 1800
 SOAK_MAX_SECONDS = 2700
 REQUEST_SECONDS = 300
-RSS_MAX_GROWTH_GB = 4.0   # normal KV and cache growth is about 2 GB
+# flm serve's default prefix slot cache budget is 4 GiB (kDefaultPrefixCacheMiB = 4096),
+# on top of demand-paged long-context KV/scratch buffers and transient allocator churn
+# during large snapshot replacement or partner model switches.
+RSS_MAX_GROWTH_GB = 6.0
+RSS_OVER_LIMIT_SAMPLES = 2
 MIN_FREE_GB = 2.0
 # Long prompts in words (about 1.1 tokens each), the longest well inside the context.
 LONG_WORDS = (1900, 7000, 14000)
@@ -475,6 +479,7 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
     for t in threads:
         t.start()
     last_line = 0.0
+    rss_over_limit = 0
     while any(t.is_alive() for t in threads):
         now = time.monotonic()
         if now >= started + min_seconds and all(counts[k] >= v for k, v in need.items()):
@@ -482,11 +487,15 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
         if not stop.is_set():
             rss, free = rss_kb(pid), avail_kb()
             if rss0 and rss and (rss - rss0) / 1e6 > RSS_MAX_GROWTH_GB:
-                with lock:
-                    errors.append(f"server memory grew {(rss - rss0) / 1e6:+.2f} GB, over "
-                                  f"{RSS_MAX_GROWTH_GB:g}: threads stopped")
-                stop.set()
-            elif free is not None and free < MIN_FREE_GB * 1e6:
+                rss_over_limit += 1
+                if rss_over_limit >= RSS_OVER_LIMIT_SAMPLES:
+                    with lock:
+                        errors.append(f"server memory grew {(rss - rss0) / 1e6:+.2f} GB, over "
+                                      f"{RSS_MAX_GROWTH_GB:g}: threads stopped")
+                    stop.set()
+            else:
+                rss_over_limit = 0
+            if not stop.is_set() and free is not None and free < MIN_FREE_GB * 1e6:
                 with lock:
                     errors.append(f"machine memory low ({free / 1e6:.1f} GB free, under {MIN_FREE_GB:g}): "
                                   f"threads stopped")

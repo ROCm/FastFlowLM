@@ -113,6 +113,68 @@ class ServerArgsAndSoak(unittest.TestCase):
         self.assertEqual(hammer_res[0].status, PASS)
         self.assertTrue(hammer_res[0].data["weekly_soak"])
 
+    def test_chat_hammer_rss_watchdog_allows_single_transient_spike_and_stops_sustained_growth(self):
+        fake_reply = SimpleNamespace(reasoning="", content="ok")
+
+        def slow_chat(*a, **kw):
+            pressure.time.sleep(0.002)
+            return fake_reply
+
+        def slow_hangup(*a, **kw):
+            pressure.time.sleep(0.002)
+
+        fake_session = SimpleNamespace(
+            server=_fake_server(None),
+            model=CATALOG["qwen3:0.6b"],
+            partner=None,
+            prompts={"gsm": ([{"role": "user", "content": "q"}], 64, False)},
+            max_words=lambda n: 10,
+            chat=slow_chat,
+            hangup=slow_hangup,
+        )
+        ref = {"gsm": pressure.text_of(fake_reply)}
+
+        # A single transient sample above RSS_MAX_GROWTH_GB that drops right back passes.
+        samples = [5_000_000, 11_500_000, 7_000_000, 7_000_000]
+        seen_polls = [0]
+
+        def transient_rss(_pid):
+            i = seen_polls[0]
+            seen_polls[0] += 1
+            return samples[i] if i < len(samples) else samples[-1]
+
+        with mock.patch.object(pressure, "rss_kb", side_effect=transient_rss), \
+             mock.patch.object(pressure, "avail_kb", return_value=32_000_000):
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, errors, growth = pressure._hammer(
+                    fake_session, ref, min_seconds=0.05, max_seconds=5.0,
+                    min_counts={"greedy": 1, "long": 1, "multiturn": 1, "sampled": 1,
+                                "prefill_cancel": 1, "decode_cancel": 1, "switch": 0},
+                    poll_interval=0.005,
+                )
+        self.assertGreaterEqual(seen_polls[0], 4)
+        self.assertEqual(errors, [])
+        self.assertEqual(growth, 2.0)
+
+        # Two consecutive samples above RSS_MAX_GROWTH_GB stop threads and fail.
+        sustained_rss = iter([
+            5_000_000,   # rss0
+            11_500_000,  # +6.5 GB strike 1
+            11_600_000,  # +6.6 GB strike 2 -> stop
+            11_600_000,  # final rss
+        ])
+        with mock.patch.object(pressure, "rss_kb", side_effect=lambda _pid: next(sustained_rss, 11_600_000)), \
+             mock.patch.object(pressure, "avail_kb", return_value=32_000_000):
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, errors, growth = pressure._hammer(
+                    fake_session, ref, min_seconds=30.0, max_seconds=60.0,
+                    min_counts={"greedy": 99999, "long": 99999, "multiturn": 99999, "sampled": 99999,
+                                "prefill_cancel": 99999, "decode_cancel": 99999, "switch": 0},
+                    poll_interval=0.01,
+                )
+        self.assertTrue(any("threads stopped" in e for e in errors), errors)
+        self.assertEqual(growth, 6.6)
+
 
 class NonChatProbesAndHammer(unittest.TestCase):
     def _ctx(self) -> Context:
