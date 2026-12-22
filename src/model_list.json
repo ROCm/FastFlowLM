@@ -2082,7 +2082,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-DFlash2-NPU2",
                 "size": 425047571,
-                "flm_min_version": "1.0.18",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "dflash_weight.q4nx"
