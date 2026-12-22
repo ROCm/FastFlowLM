@@ -658,7 +658,8 @@ void flint_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_elems) {
 }
 
 void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights,
-                                        const dq_weight& w, int Din, int Dout, int glu_piece) {
+                                        const dq_weight& w, int Din, int Dout, int glu_piece,
+                                        buffer<bf16>* ybo, buffer<bf16>* xbo) {
     if (L <= 0) return;
     if (!fits(Din, Dout)) {
         throw std::runtime_error("flint_prefill_overlay: dequant_mm " + std::to_string(Din) + " -> "
@@ -666,17 +667,21 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     }
     const int L_pad = dq_rows(L);
     const int Dy = glu_piece ? Dout / 2 : Dout;
-    _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dy);
+    // a side the caller gave us a device buffer for needs no staging buffer at all
+    _ensure_mm_buffers(xbo ? 0 : (size_t)L_pad * Din, ybo ? 0 : (size_t)L_pad * Dy);
+    buffer<bf16>& X = xbo ? *xbo : mm_x;
+    buffer<bf16>& Y = ybo ? *ybo : mm_y;
+    assert(X.size() >= (size_t)L_pad * Din && Y.size() >= (size_t)L_pad * Dy);
 
     // the padding rows only have to be finite; their output rows are dropped
     stopwatch sw;
-    flint_cpu::copy_rows(mm_x.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
-    std::fill(mm_x.data() + (size_t)L * Din, mm_x.data() + (size_t)L_pad * Din, (bf16)0.0f);
+    if (!xbo) flint_cpu::copy_rows(X.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
+    std::fill(X.data() + (size_t)L * Din, X.data() + (size_t)L_pad * Din, (bf16)0.0f);
     sw.lap(copy_us);
     // really not the whole allocation: it is sized for the largest call, and the
     // routed experts are the smallest. sync_to_device(elems) widens to the whole
     // buffer (buffer.hpp), so the exact form is what the comment always meant.
-    mm_x.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
+    X.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
@@ -689,16 +694,16 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
             gen_dq_seq(app.seq(), configured, {{0, L, w, glu_piece}}, (uint32_t)Din, (uint32_t)Dout, glu_piece != 0);
             it = dq_runs.emplace(key, std::move(app)).first;
         }
-        return it->second.run_for_state(mm_y, mm_x, weights);
+        return it->second.run_for_state(Y, X, weights);
     };
     sw.reset();
     run_again_on_failure("dequant_mm", run(), configured, run);
     configured = after(OP_DQ);
     sw.lap(mm_us);
 
-    mm_y.sync_range_from_device_exact(0, (size_t)L_pad * Dy * sizeof(bf16));
+    Y.sync_range_from_device_exact(0, (size_t)L_pad * Dy * sizeof(bf16));
     sw.lap(sync_us);
-    flint_cpu::copy_rows(y, (size_t)Dy, mm_y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
+    if (!ybo) flint_cpu::copy_rows(y, (size_t)Dy, Y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
     sw.lap(copy_us);
 }
 

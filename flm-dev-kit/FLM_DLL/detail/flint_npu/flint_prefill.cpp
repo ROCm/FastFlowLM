@@ -15,6 +15,12 @@ const bool time_host = std::getenv("FLINT_TIME_HOST") != nullptr;
 // FLINT_ATTN_HOST / FLINT_MM_HOST = 1: that stage on the host instead (for comparisons)
 const bool attn_forced_host = std::getenv("FLINT_ATTN_HOST") != nullptr;
 const bool mm_forced_host = std::getenv("FLINT_MM_HOST") != nullptr;
+// A projection run binds the activation buffers themselves instead of staging them
+// through the overlay's mm_x / mm_y. FLINT_DIRECT_BIND is a per-side mask, one bit
+// each for the kvq run's y and x and the o projection's y and x, so a side can be put
+// back on the staging path on its own; 0 is the old behaviour throughout.
+enum { BIND_KVQ_Y = 1, BIND_KVQ_X = 2, BIND_O_Y = 4, BIND_O_X = 8, BIND_ALL = 15 };
+const int direct_bind = std::getenv("FLINT_DIRECT_BIND") ? std::atoi(std::getenv("FLINT_DIRECT_BIND")) : BIND_ALL;
 // FLINT_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("FLINT_MM_CHECK") ? std::atoi(std::getenv("FLINT_MM_CHECK")) : 0;
 // FLINT_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
@@ -45,6 +51,8 @@ constexpr int SHARED_HALVES = 2;
 /// the batched experts' buffer sets, as overlay batch_buffer() indices: x (and the
 /// down output) 3, the up_gate output (host GLU only) 2, the GLU output 2
 enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
+// the per-forward activations the projection runs bind directly, after the batch sets
+enum { ACT_XN = SETS, ACT_KVQ, ACT_ATTN, ACT_PROJ };
 }  // namespace
 
 // =============================================================================
@@ -144,14 +152,26 @@ void flint_prefill_context::_reserve(int L) {
     capacity = L;
     const size_t D = desc.D;
     const size_t F = std::max(desc.dense_width, desc.expert_width);
-    xn.resize((size_t)L * D);
-    kvq_out.resize((size_t)L * kvq_stride(desc));
-    attn_out.resize((size_t)L * desc.DQ);
-    proj_out.resize((size_t)L * D);
     fused.resize((size_t)L * 2 * F);
     hid.resize((size_t)L * F);
     logits.resize((size_t)L * desc.num_experts);
     moe_sum.resize((size_t)L * D);
+
+    // The four a projection run reads or writes go in device buffers when the overlay
+    // is on, so it can bind them and skip the staging copies. A run spans dq_rows(L)
+    // rows, not L; create_bo_buffer zeroes, which is the padding rows' invariant.
+    if (overlay && FLINT_MM_ON_NPU && !mm_forced_host) {
+        const size_t rows = (size_t)flint_prefill_overlay::dq_rows(L);
+        xn_b = &overlay->batch_buffer(ACT_XN, rows * D);
+        kvq_b = &overlay->batch_buffer(ACT_KVQ, rows * kvq_stride(desc));
+        attn_b = &overlay->batch_buffer(ACT_ATTN, rows * desc.DQ);
+        proj_b = &overlay->batch_buffer(ACT_PROJ, rows * D);
+        return;
+    }
+    xn.resize((size_t)L * D);
+    kvq_out.resize((size_t)L * kvq_stride(desc));
+    attn_out.resize((size_t)L * desc.DQ);
+    proj_out.resize((size_t)L * D);
 }
 
 void flint_prefill_context::prewarm(int L) {
@@ -243,12 +263,20 @@ flint_prefill_overlay::dq_weight flint_prefill_context::_w(const q4k_matrix& w, 
     return d;
 }
 
-void flint_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf) {
+void flint_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf,
+                               buffer<bf16>* ybo, buffer<bf16>* xbo, int ybit, int xbit) {
     if (!mm_on_npu || !flint_prefill_overlay::fits(w.K, w.N)) {
         dequant_mm(y, w, x, L);
+        if (ybo) ybo->sync_range_to_device_exact(0, (size_t)L * w.N * sizeof(bf16));
         return;
     }
-    overlay->dequant_mm(y, x, L, *buf.proj, _w(w, buf), w.K, w.N);
+    buffer<bf16>* yb = (direct_bind & ybit) ? ybo : nullptr;
+    buffer<bf16>* xb = (direct_bind & xbit) ? xbo : nullptr;
+    overlay->dequant_mm(y, x, L, *buf.proj, _w(w, buf), w.K, w.N, 0, yb, xb);
+    // A staged copy out just wrote y on the host. A later run binds it and the device
+    // DMAs over it, so those lines have to be recorded now or their writeback lands on
+    // top of the device's result (hrx_cpp.hpp gates the h2d flush on host_dirty).
+    if (ybo && !yb) ybo->sync_range_to_device_exact(0, (size_t)L * w.N * sizeof(bf16));
 
     // FLINT_MM_CHECK=1: the same product on the host, reported per shape
     if (mm_check) {
@@ -294,10 +322,10 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     host_clock::time_point t = host_clock::now();
 
     const bf16* in_norm = reinterpret_cast<const bf16*>((const u8*)buf.rms->data() + W.input_layer_norm.offset);
-    rms_norm(xn.data(), x, in_norm, L, D, desc.rms_norm_eps);
+    rms_norm(xn_p(), x, in_norm, L, D, desc.rms_norm_eps);
     lap(stage_us[S_NORM], t);
 
-    _mm(kvq_out.data(), kvq(layer, *buf.proj), xn.data(), L, buf);
+    _mm(kvq_p(), kvq(layer, *buf.proj), xn_p(), L, buf, kvq_b, xn_b, BIND_KVQ_Y, BIND_KVQ_X);
     lap(stage_us[S_MM_ATTN], t);
 
     kv_cache_view kv;
@@ -310,30 +338,37 @@ void flint_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0
     lap(stage_us[S_SYNC], t);
     // the q / k norm weights sit behind the cos / sin table (flint_model_def.cpp)
     const bf16* rr = buf.rope_rms->data();
-    rope_store_kv(kvq_out.data(), L, desc, rope, kv, pos0, rr + desc.RoPE_DIM, rr + desc.RoPE_DIM + desc.DH,
+    rope_store_kv(kvq_p(), L, desc, rope, kv, pos0, rr + desc.RoPE_DIM, rr + desc.RoPE_DIM + desc.DH,
                   desc.has_rope(layer));
     // Nothing to clean up past our rows: the engine keeps everything at or past the
     // context length zero (flint_npu::Impl::set_context_length), so the round the
     // attention reads beyond this chunk is already zeros.
+    //
+    // RoPE just rewrote q in place. The next layer's kvq run binds this buffer and the
+    // device DMAs its result over these same lines, so the host's writes have to be
+    // recorded: hrx_cpp.hpp gates the h2d flush on host_dirty, and a write it was never
+    // told about stays in dirty cache lines that are written back on top of the device's
+    // output whenever they happen to be evicted -- wrong, and only sometimes.
+    if (kvq_b) kvq_b->sync_range_to_device_exact(0, (size_t)L * kvq_stride(desc) * sizeof(bf16));
     lap(stage_us[S_ROPE_KV], t);
     buf.kv_cache->sync_to_device();    // the decode overlay reads them next
     lap(stage_us[S_SYNC], t);
 
     // q is the last part of each k|v|q row
     const int stride = kvq_stride(desc);
-    const bf16* q = kvq_out.data() + desc.DK + desc.DV;
+    const bf16* q = kvq_p() + desc.DK + desc.DV;
     const bool sliding = desc.is_sliding(layer);
     if (attn_on_npu) {
-        overlay->attention(attn_out.data(), q, stride, *buf.kv_cache, layer, buf.sinks->data(), sliding);
+        overlay->attention(attn_p(), q, stride, *buf.kv_cache, layer, buf.sinks->data(), sliding);
     } else {
-        attention(attn_out.data(), q, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads, buf.sinks->data(),
+        attention(attn_p(), q, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads, buf.sinks->data(),
                   sliding ? (int)desc.sliding_window : 0);
     }
     lap(stage_us[S_ATTN], t);
 
-    _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L, buf);
+    _mm(proj_p(), o(layer, *buf.proj), attn_p(), L, buf, proj_b, attn_b, BIND_O_Y, BIND_O_X);
     lap(stage_us[S_MM_ATTN], t);
-    add_rows(x, proj_out.data(), (size_t)L * D);
+    add_rows(x, proj_p(), (size_t)L * D);
     lap(stage_us[S_GLU_ADD], t);
 }
 
@@ -342,13 +377,13 @@ void flint_prefill_context::_mlp(int layer, bf16* x, int L, flint_layer_buffers&
     const int D = desc.D;
     host_clock::time_point t = host_clock::now();
     const u8* rms = (const u8*)buf.rms->data();
-    rms_norm(xn.data(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
+    rms_norm(xn_p(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
     lap(stage_us[S_NORM], t);
-    _mm_glu(hid.data(), dense_up_gate(layer, *buf.proj), xn.data(), L, flint_desc::DENSE_ROWS_PER_ROUND, buf);
+    _mm_glu(hid.data(), dense_up_gate(layer, *buf.proj), xn_p(), L, flint_desc::DENSE_ROWS_PER_ROUND, buf);
     lap(stage_us[S_MM_MLP], t);
-    _mm(proj_out.data(), dense_down(layer, *buf.proj), hid.data(), L, buf);
+    _mm(proj_p(), dense_down(layer, *buf.proj), hid.data(), L, buf, proj_b, nullptr, 0, 0);
     lap(stage_us[S_MM_MLP], t);
-    add_rows(x, proj_out.data(), (size_t)L * D);
+    add_rows(x, proj_p(), (size_t)L * D);
     lap(stage_us[S_GLU_ADD], t);
 }
 
@@ -357,11 +392,11 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
     const int D = desc.D, W = desc.expert_width;
     host_clock::time_point t = host_clock::now();
     const u8* rms = (const u8*)buf.rms->data();
-    rms_norm(xn.data(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
+    rms_norm(xn_p(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
     lap(stage_us[S_NORM], t);
 
     // router on the host: fp32 logits, sigmoid, top 6
-    router_logits(logits.data(), xn.data(), reinterpret_cast<const bf16*>(rms + Wd.ffn_gate_inp.offset),
+    router_logits(logits.data(), xn_p(), reinterpret_cast<const bf16*>(rms + Wd.ffn_gate_inp.offset),
                   L, D, desc.num_experts);
     const std::vector<expert_task> tasks = route(logits.data(), L, desc.num_experts, desc.top_k, desc.router_scaling);
     lap(stage_us[S_ROUTER], t);
@@ -404,13 +439,13 @@ void flint_prefill_context::_moe(int layer, bf16* x, int L, flint_layer_buffers&
     };
     for (int h = 0; h < SHARED_HALVES; h++) {
         expert(shared_up_gate(layer, h, *buf.proj), shared_down(layer, h, *buf.proj), flint_desc::SHARED_ROWS_PER_ROUND,
-               xn.data(), L, nullptr);
+               xn_p(), L, nullptr);
     }
     for (const expert_task& task : tasks) {
         const int n = (int)task.tokens.size();
         xe.resize((size_t)n * D);
         for (int i = 0; i < n; i++) {
-            memcpy(xe.data() + (size_t)i * D, xn.data() + (size_t)task.tokens[i] * D, D * sizeof(bf16));
+            memcpy(xe.data() + (size_t)i * D, xn_p() + (size_t)task.tokens[i] * D, D * sizeof(bf16));
         }
         lap(stage_us[S_GLU_ADD], t);
         expert(expert_up_gate(layer, task.expert, *buf.proj), expert_down(layer, task.expert, *buf.proj),
@@ -580,7 +615,7 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
                 const job_t& job = jobs[gr.rows_of[r].first];
                 const int i = gr.rows_of[r].second;
                 const int tok = job.task < 0 ? i : tasks[job.task].tokens[i];
-                const __m512i* src = reinterpret_cast<const __m512i*>(xn.data() + (size_t)tok * D);
+                const __m512i* src = reinterpret_cast<const __m512i*>(xn_p() + (size_t)tok * D);
                 __m512i* dst = reinterpret_cast<__m512i*>(xd + (size_t)(job.row + i) * D);
                 for (size_t k = 0; k < D * sizeof(bf16) / 64; k++) _mm512_stream_si512(dst + k, _mm512_loadu_si512(src + k));
             }

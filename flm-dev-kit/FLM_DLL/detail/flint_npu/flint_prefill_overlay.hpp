@@ -95,8 +95,11 @@ public:
     /// \param weights the layer's prefill projection buffer, on the device
     /// \note L is padded up to dq_rows(L) with zero rows, whose outputs are dropped.
     ///       Din % 512 and Dout % 512 must hold; fits() says so.
+    /// \param ybo, xbo the device buffer y / x point into, when the caller has one:
+    ///        the run binds it directly and that side's staging copy does not happen.
+    ///        It must span dq_rows(L) rows; rows L .. dq_rows(L) of x are zeroed here.
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, const dq_weight& w, int Din, int Dout,
-                    int glu_piece = 0);
+                    int glu_piece = 0, buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr);
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix w. The run computes dq_rows(rows)
