@@ -22,9 +22,12 @@ Usage::
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import struct
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -47,7 +50,27 @@ REF_CLIP = Path(__file__).resolve().parents[3] / ".github/script/npu_test/assets
 CLONE_SILENCE_RMS = 10 ** (-75 / 20)
 # 4,000 different CJK characters (about one token each): input + instructions overflow the 4,096-position context
 CJK_4000 = "".join(chr(0x4E00 + (i * 37) % 20000) for i in range(4000))
+# long enough that the synthesis runs well past the cancel (about 40 s of speech)
+LONG_TEXT = ("The old lighthouse keeper climbed the spiral stairs every evening, counting each of the ninety steps aloud. "
+             "Down in the harbour, fishing boats rocked against their moorings while gulls argued over scraps of bait. "
+             "Far inland, a farmer checked the sky, hoping the clouds would hold their rain until the barley was in. "
+             "At the market square, a baker stacked warm loaves beside jars of honey and small wheels of goat cheese. "
+             "Meanwhile, in a quiet library, a student traced the route of an ancient trade road across a faded map.")
 REF_TEXT = "Romanticism had a large element of cultural determinism, drawn from writers such as Goethe, Fichte, and Schlegel."
+# 413 text tokens: a prompt of more than 384 positions, whose attention the talker runs on the NPU
+VERY_LONG_TEXT = LONG_TEXT + (
+    " On the hillside above the town, a shepherd whistled to two dogs that circled the flock in wide, patient arcs. "
+    "A train crossed the old stone bridge, its carriages half empty, carrying commuters who dozed against the windows. "
+    "In a workshop by the river, a carpenter planed a length of oak until the shavings curled like ribbons on the floor. "
+    "Children in bright raincoats splashed through puddles on their way home, arguing about which cloud looked like a whale. "
+    "A nurse finishing a long shift paused at the hospital door to watch the streetlights flicker on one by one. "
+    "Somewhere a radio played an old song about the sea, and a woman hanging laundry hummed along without noticing. "
+    "The postman, late as usual, apologised to every house for the delay and blamed the hill, the weather, and his bicycle. "
+    "By the time the first stars appeared, the bakery had sold its last loaf and the market stalls were folded away. "
+    "Up in the lighthouse, the keeper lit the great lamp, wrote the date in his logbook, and poured himself a cup of tea. "
+    "Its beam swept across the dark water, steady and slow, reminding the boats far out at sea exactly where the rocks were. "
+    "Nobody in the town thought much about that light anymore, yet every sailor who came home safely owed it a quiet thank you. "
+    "Tomorrow the same small routines would begin again, from the baker's first oven to the keeper's last careful step down the stairs.")
 
 
 def base(api: Api) -> str:
@@ -62,6 +85,26 @@ def post(api: Api, body: Any) -> tuple[int, dict[str, str], bytes]:
             return reply.status, {k.lower(): v for k, v in reply.headers.items()}, reply.read()
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def stream_speech(api: Api, body: Any) -> tuple[float, bytes, dict[str, Any]]:
+    """An SSE request: seconds to the first audio event, the samples, and the done event."""
+    req = urllib.request.Request(base(api) + "/v1/audio/speech", data=json.dumps(dict(body, stream_format="sse")).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    start = time.monotonic()
+    first, pcm, done = 0.0, b"", {}
+    with urllib.request.urlopen(req, timeout=api.timeout) as reply:
+        for line in reply:
+            if not line.startswith(b"data: "):
+                continue
+            event = json.loads(line[len(b"data: "):])
+            if event.get("type") == "speech.audio.delta":
+                if not pcm:
+                    first = time.monotonic() - start
+                pcm += base64.b64decode(event["audio"])
+            elif event.get("type") == "speech.audio.done":
+                done = event
+    return first, pcm, done
 
 
 def post_multipart(api: Api, fields: dict[str, Any], clip: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -297,6 +340,50 @@ def voice_clone_bad_requests_get_400(api: Api) -> None:
         expect(status == 400, f"{name}: expected HTTP 400, got {status}: {raw[:200]!r}")
         expect(error_message(raw), f"{name}: no error message: {raw[:200]!r}")
     expect(post(api, good)[0] == 200, "the server stopped serving after the malformed requests")
+
+
+@case(tier="core")
+def a_cancelled_request_gets_an_answer(api: Api) -> None:
+    """POST /api/cancel while the client waits: the speech request ends early with an error reply, not silence."""
+    needs_voices(api)
+    request_id = "tts-cancel-" + uuid.uuid4().hex
+    reply: dict[str, Any] = {}
+
+    def speak() -> None:
+        reply["result"] = post(api, speech_body(api, input=LONG_TEXT, request_id=request_id, max_new_tokens=600))
+        reply["done"] = time.monotonic()
+
+    worker = threading.Thread(target=speak, daemon=True)
+    worker.start()
+    time.sleep(2.0)
+    req = urllib.request.Request(base(api) + "/api/cancel", data=json.dumps({"request_id": request_id}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=api.timeout) as answer:
+        cancel = json.loads(answer.read())
+    cancelled_at = time.monotonic()
+    worker.join(timeout=120)
+    expect(cancel.get("cancelled") is True, f"/api/cancel answered {cancel}")
+    expect(not worker.is_alive(), "no reply within 120 s after the cancel")
+    status, _, raw = reply["result"]
+    expect(status != 200 and error_message(raw), f"expected an error reply, got {status}: {raw[:200]!r}")
+    expect(reply["done"] - cancelled_at < 15, f"the request ended {reply['done'] - cancelled_at:.1f} s after the cancel")
+    expect(post(api, speech_body(api, max_new_tokens=8))[0] == 200, "the server stopped serving after the cancel")
+
+
+@case(tier="core")
+def a_long_prompt_speaks_the_same_twice(api: Api) -> None:
+    """A prompt of more than 384 positions (its attention on the NPU): speech, the same samples twice. The note line
+    (time to first audio, sha256) compares runtimes on one machine."""
+    needs_voices(api)
+    body = speech_body(api, input=VERY_LONG_TEXT, max_new_tokens=60)
+    first, pcm, done = stream_speech(api, body)
+    again_first, again, _ = stream_speech(api, body)
+    tokens = done.get("usage", {}).get("input_tokens", 0)
+    expect(tokens >= 384, f"the prompt holds {tokens} text tokens, fewer than 384")
+    expect(rms(pcm) > 0.01, f"the audio is (nearly) silent: rms {rms(pcm):.4f}")
+    expect(again == pcm, f"the same request gave other samples the second time ({len(again)} vs {len(pcm)} bytes)")
+    print(f"note: long prompt, {tokens} text tokens, first audio {first:.2f} s / {again_first:.2f} s, "
+          f"sha256 {hashlib.sha256(pcm).hexdigest()[:16]}")
 
 
 @case(tier="core")

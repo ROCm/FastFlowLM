@@ -847,6 +847,7 @@
     "qwen3-tts:1.7b-base": {
       "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
       "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
         "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
         "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
         "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
@@ -856,6 +857,7 @@
     "qwen3-tts:1.7b-customvoice": {
       "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
       "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
         "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
         "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
         "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",

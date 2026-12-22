@@ -180,12 +180,22 @@ private:
             return;
         }
         npu_app_manager* mgr = npu->register_xclbin((dir / "prefill.xclbin").string());
+        npu_app_manager* attn_mgr = nullptr;
         std::unique_ptr<qwen3_asr_launch::switches> sw;
         std::string why;
+        const std::filesystem::path attn_xclbin = dir / "attn.xclbin";
         if (const char* e = std::getenv("QWEN3_TTS_CPU_ATTENTION"); e && std::atoi(e) != 0)
             header_print("FLM", "qwen3_tts: talker prompt attention on the host (QWEN3_TTS_CPU_ATTENTION)");
-        else if (!(sw = qwen3_asr_launch::load(mgr, (dir / "r2t2.switches").string(), why)))
-            header_print("FLM", "qwen3_tts: control-packet switches off (" << why << "), talker prompt attention on the host");
+        else if (d_.DK % 128 != 0 || d_.DQ != 2 * d_.DK)
+            header_print("FLM", "qwen3_tts: attention shape not supported by attn.xclbin, talker prompt attention on the host");
+        else if ((sw = qwen3_asr_launch::load(mgr, (dir / "r2t2.switches").string(), why)))
+            header_print("FLM", "qwen3_tts: talker prompt attention in prefill.xclbin's context (control-packet switches)");
+        else if (!std::filesystem::exists(attn_xclbin))
+            header_print("FLM", "qwen3_tts: control-packet switches off (" << why << "), attn.xclbin not found, talker prompt attention on the host");
+        else {
+            header_print("FLM", "qwen3_tts: control-packet switches off (" << why << "), talker prompt attention on attn.xclbin");
+            attn_mgr = npu->register_xclbin(attn_xclbin.string());
+        }
         qwen3_asr_prefill_npu::layout l;
         l.D = (int)d_.D;
         l.DQ = (int)d_.DQ;
@@ -197,7 +207,8 @@ private:
         l.o = lay_.o.offset;
         l.up = lay_.up.offset;
         l.down = lay_.down.offset;
-        mm_ = std::make_unique<qwen3_asr_prefill_npu>(mgr, l, proj_, nullptr, &mm_mu_, std::move(sw));
+        mm_ = std::make_unique<qwen3_asr_prefill_npu>(mgr, l, proj_, attn_mgr, &mm_mu_, std::move(sw),
+                                                      qwen3_asr_prefill_npu::ATTN_MIN_SWITCHES);
     }
 
     kv_row_layout kv_layout() const {

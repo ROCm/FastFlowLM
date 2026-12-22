@@ -999,7 +999,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             request_id = "req_" + std::to_string(counter.fetch_add(1));
         }
 
-        register_active_request(request_id, cancellation_token);
+        // POST /api/cancel names its target by the same request_id: registering it would replace the target's
+        // entry, and the cancel would cancel itself
+        if (path != "/api/cancel") register_active_request(request_id, cancellation_token);
         auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
             cancellation_token->complete();
             unregister_active_request(request_id, cancellation_token);
