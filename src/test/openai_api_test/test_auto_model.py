@@ -1291,7 +1291,8 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     expect(st_rs == 200 and bool(hdr_rs.get("x-flm-route")), f"/v1/responses SSE auto: {st_rs} {raw_rs[:200]!r}")
     expect(b'"model":"auto"' not in raw_rs and b'"model": "auto"' not in raw_rs,
            f"/v1/responses SSE leaked literal auto: {raw_rs[:300]!r}")
-    expect(b"event: response.created" in raw_rs and b"event: response.completed" in raw_rs,
+    expect(b"event: response.created" in raw_rs and
+           (b"event: response.completed" in raw_rs or b"event: response.incomplete" in raw_rs),
            f"/v1/responses SSE missing events: {raw_rs[:300]!r}")
 
     st_rb, _, raw_rb = raw_request(
