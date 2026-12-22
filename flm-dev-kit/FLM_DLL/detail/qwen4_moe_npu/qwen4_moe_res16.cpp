@@ -49,6 +49,13 @@ inline void store_bf16x16(u16* p, __m512 v) {
     _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
 }
 
+inline __m512 round_store_bf16x16(u16* p, __m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))));
+    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
+    return _mm512_castsi512_ps(_mm512_and_si512(u, _mm512_set1_epi32((int)0xFFFF0000u)));
+}
+
 inline float dot(const float* a, const float* b, int n) {
     __m512 acc = _mm512_setzero_ps();
     for (int i = 0; i < n; i += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
@@ -105,18 +112,24 @@ void hct_units(const hc_mixer& m, u16* res, int T, u8* xt, const float* cout, co
             for (uint32_t rw = 0; rw < 16; rw++) {
                 const int64_t i = (int64_t)(16 * u + rw) * HC + s;
                 u16* const r = res + i * D;
+                __m512 ss = _mm512_setzero_ps();
                 if (cout) {
                     const __m512 w = _mm512_set1_ps(2.0f * sigmoid(cinj[i]));
                     const float* o = cout + (i / HC) * D;
                     for (int d = 0; d < D; d += 16) {
-                        store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
-                        _mm512_store_ps(row + d, load_bf16x16(r + d));
+                        const __m512 rv = round_store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
+                        _mm512_store_ps(row + d, rv);
+                        ss = _mm512_fmadd_ps(rv, rv, ss);
                     }
                 } else {
-                    for (int d = 0; d < D; d += 16) _mm512_store_ps(row + d, load_bf16x16(r + d));
+                    for (int d = 0; d < D; d += 16) {
+                        const __m512 rv = load_bf16x16(r + d);
+                        _mm512_store_ps(row + d, rv);
+                        ss = _mm512_fmadd_ps(rv, rv, ss);
+                    }
                 }
                 const float* g = m.norm + (size_t)s * D;
-                const float rn = 1.0f / std::sqrt(dot(row, row, D) / D + EPS);
+                const float rn = 1.0f / std::sqrt(_mm512_reduce_add_ps(ss) / D + EPS);
                 const __m512 inv = _mm512_set1_ps(rn);
                 rinv[i] = rn;
                 for (int d = 0; d < D; d += 32) {
@@ -174,18 +187,24 @@ void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bo
     par_for((int64_t)T * HC, [&](int64_t i) {
         u16* const r = res + i * D;
         alignas(64) float row[D];
+        __m512 ss = _mm512_setzero_ps();
         if (cout) {
             const __m512 w = _mm512_set1_ps(2.0f * sigmoid(cinj[i]));
             const float* o = cout + (i / HC) * D;
             for (int d = 0; d < D; d += 16) {
-                store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
-                _mm512_store_ps(row + d, load_bf16x16(r + d));
+                const __m512 rv = round_store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
+                _mm512_store_ps(row + d, rv);
+                ss = _mm512_fmadd_ps(rv, rv, ss);
             }
         } else {
-            for (int d = 0; d < D; d += 16) _mm512_store_ps(row + d, load_bf16x16(r + d));
+            for (int d = 0; d < D; d += 16) {
+                const __m512 rv = load_bf16x16(r + d);
+                _mm512_store_ps(row + d, rv);
+                ss = _mm512_fmadd_ps(rv, rv, ss);
+            }
         }
         const float* g = m.norm + (size_t)(i % HC) * D;
-        const float rn = 1.0f / std::sqrt(dot(row, row, D) / D + EPS);
+        const float rn = 1.0f / std::sqrt(_mm512_reduce_add_ps(ss) / D + EPS);
         const __m512 inv = _mm512_set1_ps(rn);
         rinv[i] = rn;
         const uint32_t qt = (uint32_t)(i / HC), qc = (uint32_t)(i % HC) * D;
@@ -213,19 +232,20 @@ void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bo
         float* o = x + (size_t)t * D;
         __m512 ia[HC];
         for (int k = 0; k < HC; k++) ia[k] = _mm512_setzero_ps();
+        const __m512 inv_hc = _mm512_set1_ps(1.0f / HC);
         for (int s = 0; s < HC; s++) {
             const __m512 inv = _mm512_set1_ps(rinv[(size_t)t * HC + s]);
             const float* nw = m.norm + (size_t)s * D;
             for (int d = 0; d < D; d += 16) {
                 const __m512 xv = _mm512_mul_ps(_mm512_mul_ps(load_bf16x16(rt + s * D + d), inv), _mm512_loadu_ps(nw + d));
                 const __m512 prev = s ? _mm512_loadu_ps(o + d) : _mm512_setzero_ps();
-                _mm512_storeu_ps(o + d, _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev));
+                const __m512 acc = _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev);
+                _mm512_storeu_ps(o + d, s == HC - 1 ? _mm512_mul_ps(acc, inv_hc) : acc);
                 if (inj)
                     for (int k = 0; k < HC; k++)
                         ia[k] = _mm512_fmadd_ps(_mm512_loadu_ps(m.inject + (size_t)k * HCD + s * D + d), xv, ia[k]);
             }
         }
-        for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), _mm512_set1_ps(1.0f / HC)));
         if (inj)
             for (int k = 0; k < HC; k++) inj[t * HC + k] = _mm512_reduce_add_ps(ia[k]) / HC;
     });

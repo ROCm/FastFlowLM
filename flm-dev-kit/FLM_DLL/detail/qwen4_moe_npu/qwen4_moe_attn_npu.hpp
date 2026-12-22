@@ -13,14 +13,19 @@
 
 #include "qwen4_moe_host.hpp"
 
+class npu_app_manager;
 class npu_xclbin_manager;
 
 namespace q4m {
+
+struct pf_launch;
 
 class npu_attn {
 public:
     /// \brief register xclbin (throws when it cannot)
     npu_attn(npu_xclbin_manager& mgr, const std::string& xclbin);
+    /// \brief switch mode: run inside prefill_overlay's hardware context via launchlib control-packet switches
+    npu_attn(pf_launch* ll, npu_app_manager* ovl_am);
     ~npu_attn();
     npu_attn(const npu_attn&) = delete;
     npu_attn& operator=(const npu_attn&) = delete;
@@ -28,7 +33,8 @@ public:
     /// \brief o[t][QD] (t < T) = gate * softmax(q k^T / 16) v over keys 0 .. P0 + t of the bf16 caches kc, vc
     ///        ([P0 + T][KVD]); qf: [T][2 QD] (q normed and rotated | gate). false: not run (o untouched)
     ///        done (if set): called once the device's run completed, before the host reads its output
-    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, const std::function<void()>& done = {});
+    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o,
+             const std::function<void()>& done = {}, bool cold = true);
     /// \brief start a run of one register write (the next run rewrites it): the hw_context switch happens meanwhile;
     ///        run() waits for it
     void pre_switch();

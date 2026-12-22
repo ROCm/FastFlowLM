@@ -32,6 +32,7 @@ public:
     /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full. P0: the
     ///        pass's first row (head_pass)
     void begin(int P0) override;
+    void end() override;
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
     u16* hc_x(int T) override;
     u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) override;
@@ -48,6 +49,8 @@ public:
     void wait() override;
     const u16* in_take(int s, int il, int T, size_t& ld) override;
     void out_take(int s, int il, int T, float* out) override;
+    void moe_begin(int il, const float* x, int T) override;
+    bool route_npu(int il, const float* x, int T, int* top, float* topw) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
     /// \brief the attention kernel (attn_bfp16c.xclbin beside the overlay; qwen4_moe_attn_npu.hpp), on another
     ///        hw_context: the next product switches in full
@@ -59,6 +62,11 @@ public:
     ///        matrices rounded per 32 columns), from Q4M_PLE_NPU_MIN tokens (default 256). Q4M_PLE_NPU=0: on the host
     bool ple_on(int T) const override;
     void ple(const float* emb, int T, float* key, float* value) override;
+    bool gdn_on(int T) const override;
+    bool gdn(const layer_weights& L, int P0, int T, const u16* y, size_t ld,
+             float* ring, float* ssm, float* o) override;
+    bool gdn_layer(int il, const layer_weights& L, int P0, int T, const float* x,
+                   float* ring, float* ssm, float* out) override;
 
     /// \brief per product kind: runs, NPU ms and TOPS, ms with the host side; per pass of `passes`; then reset
     void print_profile(int passes);

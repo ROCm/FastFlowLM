@@ -26,7 +26,8 @@ def flow_arch(model_type):
     vision = model_type in ("VISION", "TEXT_W16")   # pre-packed bfp16 weights + bias
     x_bf16 = model_type == "VISION"                 # x in bf16, converted on the cores
     q4_0 = model_type == "SHARE_Q4_0"               # Q4_0 blocks (5120 B) with SHARE core split
-    share = model_type in ("SHARE", "SHARE_Q4_0")   # 4 cores of a column split n
+    q8_0 = model_type == "SHARE_Q8_0"               # Qwen4 Q8_0 units (2 x 4736 B/core) with SHARE core split
+    share = model_type in ("SHARE", "SHARE_Q4_0", "SHARE_Q8_0")   # 4 cores of a column split n
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -58,7 +59,7 @@ def flow_arch(model_type):
             mctx.data_ty('y_acc_half_ty', (m_core * n_core // 2,), np.dtype[bfloat16])
             mctx.data_ty('x_mem_ty', ((m_core // 8) * x_chunk_bytes // 4,), np.dtype[np.uint32])
             # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
-            qw_slice_words = 2 * w_bytes // 4 if vision else 4 * qw_block_bytes // 4
+            qw_slice_words = 2 * w_bytes // 4 if vision else (8 if q8_0 else 4) * qw_block_bytes // 4
             mctx.data_ty('qw_mem_ty', (qw_slice_words,), np.dtype[np.uint32])
             mctx.data_ty('y_mem_ty', (256, 256) if share else (m_core, 4 * n_core), np.dtype[bfloat16])
             K_div_k_ty = mctx.data_ty('K_div_k_ty', (16,), np.dtype[np.int32])
@@ -73,6 +74,7 @@ def flow_arch(model_type):
             mctx.parameter('vision', vision)
             mctx.parameter('share', share)
             mctx.parameter('q4_0', q4_0)
+            mctx.parameter('q8_0', q8_0)
             mctx.parameter('x_bf16', x_bf16)
             mctx.parameter('w_bytes', w_bytes)
 

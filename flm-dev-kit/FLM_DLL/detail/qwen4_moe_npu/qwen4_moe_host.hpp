@@ -294,6 +294,10 @@ public:
     /// \brief optional: start moe()'s first device step (the shared expert), so that the caller's routing overlaps it;
     ///        the next call must be moe() of the same il, x and T
     virtual void moe_begin(int il, const float* x, int T) { (void)il; (void)x; (void)T; }
+    /// \brief optional: compute router logits on NPU (reusing sx-packed x for shared expert) and write top/topw
+    virtual bool route_npu(int il, const float* x, int T, int* top, float* topw) {
+        (void)il; (void)x; (void)T; (void)top; (void)topw; return false;
+    }
     /// \brief lm_head of head[T][D] shared with the host: lm_begin() starts the device's part (false: no such path) and
     ///        tells the row ranges [first, second) the host computes meanwhile; lm_end() waits and puts the device's rows
     ///        into logits[T][VOCAB]
@@ -313,6 +317,22 @@ public:
     virtual bool ple_on(int T) const { (void)T; return false; }
     /// \brief key[T][HCD], value[T][D] = the PLE block's products of emb[T][PLE_DIM]
     virtual void ple(const float* emb, int T, float* key, float* value) { (void)emb; (void)T; (void)key; (void)value; }
+    /// \brief end of a prefill pass (balances begin())
+    virtual void end() {}
+    /// \brief whether gdn() runs causal conv1d + gated delta net on the NPU for T tokens
+    virtual bool gdn_on(int T) const { (void)T; return false; }
+    /// \brief NPU causal conv1d + gated delta net + rms_norm*sigmoid gating; returns false to fall back to host
+    virtual bool gdn(const layer_weights& L, int P0, int T, const u16* y, size_t ld,
+                     float* ring, float* ssm, float* o) {
+        (void)L; (void)P0; (void)T; (void)y; (void)ld; (void)ring; (void)ssm; (void)o;
+        return false;
+    }
+    /// \brief fused GDN layer: in_proj -> zero-copy NPU convb+gdn -> fused sx gating -> out_proj
+    virtual bool gdn_layer(int il, const layer_weights& L, int P0, int T, const float* x,
+                           float* ring, float* ssm, float* out) {
+        (void)il; (void)L; (void)P0; (void)T; (void)x; (void)ring; (void)ssm; (void)out;
+        return false;
+    }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

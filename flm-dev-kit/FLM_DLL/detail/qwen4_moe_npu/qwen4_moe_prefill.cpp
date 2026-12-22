@@ -16,7 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
+#include <immintrin.h>
 #include <map>
 #include <optional>
 #include <set>
@@ -32,9 +32,13 @@
 #include "npu_utils/runtime_wait.hpp"
 #include "qwen4_moe_attn_npu.hpp"
 #include "qwen4_moe_decode.hpp"
+#include "qwen4_moe_gdn_npu.hpp"
 #include "qwen4_moe_hct.hpp"
+#include "qwen4_moe_mm8s.hpp"
+#include "qwen4_moe_moe16.hpp"
 #include "qwen4_moe_overlay.hpp"
 #include "qwen4_moe_pool.hpp"
+#include "qwen4_moe_prefill_launch.hpp"
 
 namespace q4m {
 namespace {
@@ -50,6 +54,7 @@ using run_t = xrt::run;
 #endif
 
 constexpr int OP_NONE = -1;   // the array's configuration is unknown: the next run switches in full
+constexpr int OP_MM8S = 99;   // SHARE_Q8_0 (mm8s) loaded in q4m_prefill.switches
 // the configuration a run leaves for the next: its op's, but unknown where the runtime may load the overlay again
 // between two runs (HRX)
 #if defined(FLM_USE_HRX)
@@ -157,7 +162,14 @@ void to_bf16(u16* dst, size_t ld, const float* src, int n, int T, int rows) {
             return;
         }
         const float* s = src + (size_t)r * n;
-        for (int i = 0; i < n; i++) d[i] = f2bf(s[i]);
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512i u = _mm512_castps_si512(_mm512_loadu_ps(s + i));
+            u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF),
+                                                     _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
+        }
+        for (; i < n; i++) d[i] = f2bf(s[i]);
         if ((size_t)n < ld) std::memset(d + n, 0, (ld - n) * sizeof(u16));
     });
 }
@@ -167,7 +179,9 @@ void from_bf16(float* dst, int n, const u16* src, size_t ld, int T) {
     par_for(T, [&](int r) {
         const u16* s = src + (size_t)r * ld;
         float* d = dst + (size_t)r * n;
-        for (int i = 0; i < n; i++) d[i] = bf2f(s[i]);
+        int i = 0;
+        for (; i + 16 <= n; i += 16) _mm512_storeu_ps(d + i, load_bf16x16(s + i));
+        for (; i < n; i++) d[i] = bf2f(s[i]);
     });
 }
 
@@ -289,6 +303,39 @@ void pack_sx(u8* out, const float* src, uint32_t K, int T, int R) {
     });
 }
 
+/// \brief out = silu(sh_gu[T][0..SFF-1]) * sh_gu[T][SFF..2*SFF-1] packed directly in the sx layout of R rows (K=SFF=512)
+void glu_pack_sx(u8* out, const u16* sh_gu, int T, int R) {
+    const uint32_t G8 = (uint32_t)R / 8;
+    constexpr uint32_t TB = 32 * ov::SX_TILE;
+    const bool nt = pack_nt(out);
+    par_for((int)G8, [&](int g) {
+        alignas(64) u8 stg[TB];
+        for (uint32_t kb = 0; kb < (uint32_t)SFF / 256; kb++) {
+            for (uint32_t r = 0; r < 8; r++) {
+                const int t = 8 * g + (int)r;
+                u8* d = nt ? (stg + r * xq::XB_ROW8) : nullptr;
+                if (t >= T) {
+                    if (nt) {
+                        for (uint32_t k8 = 0; k8 < 32; k8++) std::memset(d + k8 * ov::SX_TILE, 0, xq::XB_ROW8);
+                    } else {
+                        for (uint32_t c = 0; c < 256; c += 8) std::memset(out + ov::sx_off(G8, (uint32_t)t, 256 * kb + c), 0, xq::XB_ROW8);
+                    }
+                    continue;
+                }
+                const u16* sg = sh_gu + (size_t)t * (2 * SFF) + 256 * kb;
+                const u16* su = sg + SFF;
+                for (uint32_t c = 0; c < 256; c += 16) {
+                    const __m512 v = _mm512_mul_ps(silu16(load_bf16x16(sg + c)), load_bf16x16(su + c));
+                    if (nt) xq::put16_f32(v, d + c / 8 * ov::SX_TILE, d + (c / 8 + 1) * ov::SX_TILE);
+                    else xq::put16_f32(v, out + ov::sx_off(G8, (uint32_t)t, 256 * kb + c), out + ov::sx_off(G8, (uint32_t)t, 256 * kb + c + 8));
+                }
+            }
+            if (nt) stream_out(out + ((size_t)kb * G8 + g) * TB, stg, TB);
+        }
+    });
+    if (nt) _mm_sfence();
+}
+
 /// \brief a run did not complete: Q4M_SUSPECT_FILE (test scripts) marks the device suspect, like the decode does
 void mark_suspect(const char* what, int st) {
     if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
@@ -298,11 +345,112 @@ void mark_suspect(const char* what, int st) {
         }
 }
 
+#if !defined(FLM_USE_HRX)
+/// \brief single-pass zero-parse TXN -> ELF writer for overlay streams (identical bytes to launch::txn::to_elf;
+///        falls back to launch::txn::to_elf on any unexpected opcode or non-shim BD patch)
+static std::vector<char> fast_to_elf(const uint32_t* w, size_t n) {
+    if (n < 4) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+    launch::txn::ElfText et;
+    et.words.reserve(n);
+    et.words.insert(et.words.end(), w, w + 4);
+    et.relocations.reserve(n / 20 + 16);
+    uint32_t bd_at[8][16] = {};
+    uint32_t ops = 0;
+    size_t i = 4;
+    auto inv_addr = [&](uint32_t addr) {
+        const uint32_t col = (addr >> 25) & 0x1Fu, row = (addr >> 20) & 0x1Fu, reg = addr & 0xFFFFFu;
+        if (row == 0 && col < 8 && reg >= 0x1D000u && reg < 0x1D200u) bd_at[col][(reg - 0x1D000u) >> 5] = 0;
+    };
+    while (i < n) {
+        const uint32_t op = w[i] & 0xFFu;
+        if (op == 0) {
+            if (i + 6 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            inv_addr(w[i + 2]);
+            et.words.insert(et.words.end(), w + i, w + i + 6);
+            ops++;
+            i += 6;
+        } else if (op == 1) {
+            if (i + 4 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const uint32_t bytes = w[i + 3];
+            if ((bytes & 3u) || bytes < 16u) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const size_t nw = bytes >> 2;
+            if (i + nw > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const uint32_t addr = w[i + 2], col = (addr >> 25) & 0x1Fu, row = (addr >> 20) & 0x1Fu, reg = addr & 0xFFFFFu;
+            if (row == 0 && col < 8 && reg >= 0x1D000u && reg < 0x1D200u && (reg & 0x1Fu) == 0 && nw >= 7) {
+                bd_at[col][(reg - 0x1D000u) >> 5] = (uint32_t)(et.words.size() + 4);
+            } else if (row == 0 && col < 8) {
+                const uint32_t end_reg = reg + (uint32_t)((nw - 4) * 4);
+                if (reg < 0x1D200u && end_reg > 0x1D000u) {
+                    for (uint32_t b = 0; b < 16; b++) {
+                        const uint32_t b0 = 0x1D000u + (b << 5);
+                        if (reg < b0 + 32u && end_reg > b0) bd_at[col][b] = 0;
+                    }
+                }
+            }
+            et.words.insert(et.words.end(), w + i, w + i + nw);
+            ops++;
+            i += nw;
+        } else if (op == 3) {
+            if (i + 7 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            inv_addr(w[i + 2]);
+            et.words.insert(et.words.end(), w + i, w + i + 7);
+            ops++;
+            i += 7;
+        } else if (op == 4) {
+            if (i + 8 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            et.words.insert(et.words.end(), w + i, w + i + 8);
+            ops++;
+            i += 8;
+        } else if (op == 6) {
+            et.words.push_back(w[i]);
+            ops++;
+            i += 1;
+        } else if (op == 0x80) {
+            if (i + 4 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            et.words.insert(et.words.end(), w + i, w + i + 4);
+            ops++;
+            i += 4;
+        } else if (op == 0x81) {
+            if (i + 12 > n) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const uint32_t addr = w[i + 6], col = (addr >> 25) & 0x1Fu, row = (addr >> 20) & 0x1Fu, reg = addr & 0xFFFFFu;
+            if (row != 0 || col >= 8 || reg < 0x1D004u || reg >= 0x1D200u || ((reg - 4u) & 0x1Fu) != 0)
+                return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const uint32_t b = (reg - 0x1D004u) >> 5;
+            const uint32_t pos = bd_at[col][b];
+            if (!pos) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            et.words[pos + 1] &= 3u;
+            et.words[pos + 2] &= 0xFFFF0000u;
+            et.relocations.push_back({4u * pos, w[i + 8] + 3u, w[i + 10]});
+            bd_at[col][b] = 0;
+            i += 12;
+        } else {
+            return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+        }
+    }
+    et.words[2] = ops;
+    et.words[3] = (uint32_t)(4 * et.words.size());
+    return launch::txn::elf_of(et);
+}
+#endif
+
 /// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call); HRX
 ///        builds its executables from the stream itself
 void use_elf_writer(npu_app& a) {
 #if !defined(FLM_USE_HRX)
-    a.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+    static const bool fast = [] { const char* e = std::getenv("Q4M_ELF_FAST"); return !e || std::atoi(e) != 0; }();
+    static const bool check = [] { const char* e = std::getenv("Q4M_SEQ_CHECK"); return e && std::atoi(e) != 0; }();
+    a.set_elf_writer([](const uint32_t* w, size_t n) {
+        if (!fast) return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+        std::vector<char> out = fast_to_elf(w, n);
+        if (check) {
+            std::vector<char> ref = launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            const bool same = out == ref;
+            static int k = 0;
+            if (!same || ++k % 40 == 1)
+                std::fprintf(stderr, "qwen4_moe prefill: fast ELF %s (%zu bytes)\n", same ? "identical" : "DIFFERS", out.size());
+        }
+        return out;
+    });
 #else
     (void)a;
 #endif
@@ -352,8 +500,18 @@ struct npu_prefill::Impl {
     std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
     // the experts' runs: their jobs change with every call, so the sequence is written each time (exp_gu2: the gate |
     // up's second run, Q4M_EXP_SPLIT; exp_dn2: the down's, Q4M_DN_SPLIT)
-    std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn, exp_dn2;
-    std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
+    std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn, exp_dn2, moe16_app, moe16_app2;
+    bool moe16_on = false;
+    bool mm8s_on = false;
+    bool sh_sx = false;
+    bool sh_inflight = false;
+    int sh_inflight_il = -1;
+    int sh_inflight_T = 0;
+    std::unique_ptr<buffer<u16>> sh_in;       // sx-packed GLU output for SH_D when sh_sx is active
+    pf_launch ll;                             // launchlib ctrlpkt switches (convb, gdn, attnc, moe inside overlay ctx)
+    std::unique_ptr<pf_array_lock> arr_lock;  // held across a prefill pass when ll.ready
+    std::unique_ptr<npu_attn> at;             // the dense attention (null: on the host)
+    std::unique_ptr<npu_gdn> gd;              // causal conv1d + gated delta net (null: on the host)
     // the switch back from the attention's hw_context (Q4M_ATTN_PRESW): a run of one RTP write (every run's header
     // writes it), started by attn(), waited for by the next run
     std::unique_ptr<npu_app> pre_app;
@@ -373,16 +531,22 @@ struct npu_prefill::Impl {
     ~Impl() {
         abandon();
         pre_wait();
+        arr_lock.reset();
     }
     // the PLE block's key | value matrices as one Q8_0 round (null: on the host), its x and y
     std::unique_ptr<buffer<u8>> ple_w;
     npu_decode::dense_units ple_u;
     std::unique_ptr<buffer<u16>> xp, yp;
+    // per-layer router matrices packed as Q8_0 rounds for NPU routing (Q4M_ROUTE_NPU=0 disables)
+    std::vector<std::unique_ptr<buffer<u8>>> route_w;
+    npu_decode::dense_units route_u;
+    std::unique_ptr<buffer<u16>> route_y;
     // mHC down transposed (hcT): hc_bf16's x is xt (hc_xt); every mixer's down rows as sx x of 256 rows, made on its
     // first use (2.36 MB each, 81 mixers), and y [256][hct::y_pitch(T)]
     bool hct_ok = false, hc_t = false;
     std::unique_ptr<buffer<u8>> xt;
     std::vector<std::unique_ptr<buffer<u16>>> hct_x;
+    std::vector<std::unique_ptr<buffer<u16>>> hct_x512;
     std::unique_ptr<buffer<u16>> yt;
 
     // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
@@ -411,6 +575,9 @@ struct npu_prefill::Impl {
     side_thread sh_worker;
     // the stepwise products' runs (start / wait): only the run itself, no pool work, so the caller's par_for goes on
     side_thread run_worker;
+    // persistent workers for building expert gate/up and down sequences + ELFs without std::async thread churn
+    side_thread exp_worker;
+    side_thread exp_worker2;
 
     /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
     void put(buffer<u16>& b, size_t ld, const float* src, int n, int T, int rows) {
@@ -678,7 +845,6 @@ struct npu_prefill::Impl {
 
     /// \brief the sx run of dense product p (Q8_0, S 1, nb | 8) over sx_rows(T) rows, the array coming from op `from`;
     ///        p PLE: the PLE block's matrices (ple_u)
-    static constexpr int PLE = npu_decode::LM + 1;
     npu_app& sx_app(int p, int T, int from, uint32_t K, uint32_t y_pitch) {
         const int rows = (int)ov::sx_rows((uint32_t)T);
         const auto key = std::make_tuple(p, rows, from, 2);
@@ -701,13 +867,94 @@ struct npu_prefill::Impl {
         return *dense_runs.emplace(key, std::move(a)).first->second;
     }
 
+    /// \brief switch the array into OP_MM8S (via warm ovl_then_mm8s or cold_mm8s) or back to OP_SX (mm8s_then_ovl)
+    void ensure_mm8s(bool want) {
+#if !defined(FLM_USE_HRX)
+        if (!mm8s_on) return;
+        if (want) {
+            if (configured != OP_MM8S) {
+                std::vector<pf_launch::hop> hops;
+                const char* sw = (configured == ov::OP_SX) ? "ovl_then_mm8s" : "cold_mm8s";
+                ll.window(am, hops, sw, false);
+                configured = OP_MM8S;
+            }
+            ll.use_mm8s = true;
+        } else {
+            if (configured == OP_MM8S) {
+                std::vector<pf_launch::hop> hops;
+                ll.window(am, hops, "mm8s_then_ovl", false);
+                configured = after(ov::OP_SX);
+            }
+            ll.use_mm8s = false;
+        }
+#else
+        (void)want;
+#endif
+    }
+
+    static constexpr int PLE = npu_decode::LM + 1;
+    static constexpr int HCT = npu_decode::LM + 2;
+    static constexpr int ROUTE = npu_decode::LM + 3;
+    npu_app& mm8s_app(int p, int T, uint32_t K, uint32_t y_pitch) {
+        const int rows = (int)ov::sx_rows((uint32_t)T);
+        const auto key = std::make_tuple(p, rows, OP_MM8S, 3);
+        auto it = dense_runs.find(key);
+        if (it != dense_runs.end()) return *it->second;
+        if (dense_runs.size() >= 256 && runq.empty()) dense_runs.clear();
+        const auto t0 = clk::now();
+        auto a = std::make_unique<npu_app>(am->create_app());
+        use_elf_writer(*a);
+        ov::sx_job j;
+        j.rows = (uint32_t)rows;
+        j.y_pitch = y_pitch;
+        j.w = p == PLE ? q8_weights(ple_u, 1) : p == ROUTE ? q8_weights(route_u, 1) : q8_weights((product)p, 1);
+        j.x_groups = (uint32_t)rows / 8;
+        q4m_mm8s::gen_mm8s_seq(a->seq(), j, K, 0);
+        gen_ms += ms_since(t0);
+        a->update_ctrl_seq();
+        seq_ms += ms_since(t0);
+        return *dense_runs.emplace(key, std::move(a)).first->second;
+    }
+
+    npu_app& hct_mm8s_app(uint32_t G) {
+        const auto key = std::make_tuple(HCT, (int)G, OP_MM8S, 3);
+        auto it = dense_runs.find(key);
+        if (it != dense_runs.end()) return *it->second;
+        if (dense_runs.size() >= 256 && runq.empty()) dense_runs.clear();
+        const auto t0 = clk::now();
+        auto a = std::make_unique<npu_app>(am->create_app());
+        use_elf_writer(*a);
+        ov::sx_job j;
+        j.rows = 512;
+        j.y_pitch = hct::S * G * 1024;
+        j.x_groups = 512 / 8;
+        j.w.fmt = ov::DQ_FMT_Q8;
+        j.w.base = 0;
+        j.w.U = 64 * G;
+        j.w.S = hct::S;
+        j.w.nc = hct::NC;
+        j.w.nb = hct::NB;
+        j.w.G = G;
+        j.w.w_ch = (size_t)G * hct::NC * hct::NB * ov::UNIT;
+        q4m_mm8s::gen_mm8s_seq(a->seq(), j, HCD, 0);
+        gen_ms += ms_since(t0);
+        a->update_ctrl_seq();
+        seq_ms += ms_since(t0);
+        return *dense_runs.emplace(key, std::move(a)).first->second;
+    }
+
     /// \brief y[sx_rows(T)][y_pitch] = product p of x[sx_rows(T)][K] in the sx layout (the buffers synced by the caller)
     void dense_sx(prof_cat cat, int p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, uint32_t y_pitch, double ops) {
+        if (mm8s_on && (ov::sx_rows((uint32_t)T) % 512 == 0)) {
+            ensure_mm8s(true);
+            run(cat, ops, OP_MM8S, [this, p, T, K, y_pitch](int) -> npu_app& { return mm8s_app(p, T, K, y_pitch); }, y, x, w);
+            return;
+        }
+        ensure_mm8s(false);
         run(cat, ops, ov::OP_SX, [this, p, T, K, y_pitch](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
     }
 
     /// \brief the hcT run of G groups (all 64 G units: the padding tokens' y is dropped), the array coming from op `from`
-    static constexpr int HCT = npu_decode::LM + 2;
     npu_app& hct_app(uint32_t G, int from) {
         const auto key = std::make_tuple(HCT, (int)G, from, 2);
         auto it = dense_runs.find(key);
@@ -738,8 +985,8 @@ struct npu_prefill::Impl {
 
     /// \brief layer il's mixer (2: the head's) down rows (times the 1 / HC the decode folds into them) as the hcT x:
     ///        bf16 q d / HC of each Q8_0 value, in the sx layout of 256 rows; made on first use
-    buffer<u16>& hct_down(int il, int mixer) {
-        std::unique_ptr<buffer<u16>>& b = hct_x.at(mixer == 2 ? 2 * NL : 2 * il + mixer);
+    buffer<u16>& hct_down(int il, int mixer, bool pad512 = false) {
+        std::unique_ptr<buffer<u16>>& b = (pad512 ? hct_x512 : hct_x).at(mixer == 2 ? 2 * NL : 2 * il + mixer);
         if (b) return *b;
         const auto t0 = clk::now();
         const weights& W = dec->host_weights();
@@ -758,32 +1005,45 @@ struct npu_prefill::Impl {
                     for (int c = 0; c < 32; c++) o[c] = (float)(int8_t)blk[512 + (32 * g + c) * 32 + r] * df;
                 }
         });
-        b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(xq_elems(HC_RANK, HCD)));
-        pack_sx(reinterpret_cast<u8*>(b->data()), f.data(), HCD, HC_RANK, HC_RANK);
+        const int hct_rows = pad512 ? 512 : HC_RANK;
+        b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(xq_elems(hct_rows, HCD)));
+        pack_sx(reinterpret_cast<u8*>(b->data()), f.data(), HCD, HC_RANK, hct_rows);
         b->sync_to_device();
         conv_ms += ms_since(t0);
         return *b;
     }
 
-    /// \brief the experts' run for the array coming from a run of its own op (its commands and kernel), made on a
-    ///        worker; the ms of the commands and of the whole returned
-    static std::future<std::pair<double, double>> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act,
-                                                              bool xbfp) {
-        return std::async(std::launch::async, [&a, &jobs, Din, act, xbfp] {
-            const auto t0 = clk::now();
-            int c = after(xbfp ? ov::OP_DQX : ov::OP_DQ);
-            gen_expert_seq(a.seq(), c, jobs, Din, act, xbfp);
-            const double gen = ms_since(t0);
-            a.update_ctrl_seq();
-            return std::make_pair(gen, ms_since(t0));
-        });
-    }
+    /// \brief RAII handle for an asynchronous expert sequence + ELF build on a persistent side_thread
+    struct exp_job {
+        side_thread& w;
+        bool armed = false;
+        std::pair<double, double> ms{0.0, 0.0};
+        void start(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act, bool xbfp) {
+            armed = true;
+            w.post([this, &a, &jobs, Din, act, xbfp] {
+                const auto t0 = clk::now();
+                int c = after(xbfp ? ov::OP_DQX : ov::OP_DQ);
+                gen_expert_seq(a.seq(), c, jobs, Din, act, xbfp);
+                const double gen = ms_since(t0);
+                a.update_ctrl_seq();
+                ms = {gen, ms_since(t0)};
+            });
+        }
+        std::pair<double, double> get() {
+            armed = false;
+            w.wait();
+            return ms;
+        }
+        ~exp_job() {
+            if (armed) try { w.wait(); } catch (...) {}
+        }
+    };
 
     /// \brief the experts' run a for the array coming from op `from`: the worker's when it was made for it, else made
     ///        again now
-    npu_app& expert_app(npu_app& a, std::future<std::pair<double, double>>& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din,
+    npu_app& expert_app(npu_app& a, exp_job& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din,
                         int act, int from, bool xbfp) {
-        if (cmds.valid()) {
+        if (cmds.armed) {
             const std::pair<double, double> ms = cmds.get();
             gen_ms += ms.first;
             seq_ms += ms.second;
@@ -816,11 +1076,13 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     // partial sums the reader adds)
     const std::pair<product, int> sx_ops[] = {{npu_decode::HCU_A, SX_HC}, {npu_decode::HCU_F, SX_HC}, {npu_decode::IN_G, SX_IN},
                                               {npu_decode::IN_A, SX_IN}, {npu_decode::O_PROJ, SX_OUT},
-                                              {npu_decode::HCD_A, SX_HCD}, {npu_decode::HCD_F, SX_HCD}};
+                                              {npu_decode::HCD_A, SX_HCD}, {npu_decode::HCD_F, SX_HCD},
+                                              {npu_decode::SH_GU, SX_IN}, {npu_decode::SH_D, SX_OUT}};
     for (const auto& [p, bit] : sx_ops) {
         const npu_decode::dense_units u = dec.units(p);
         P.sx[p] = (sx_mask() & bit) && (u.S == 1 || (bit == SX_HCD && u.S == 2)) && 8 % u.nb == 0;
     }
+    P.sh_sx = P.sx[npu_decode::SH_GU] && P.sx[npu_decode::SH_D];
     P.sx_hcd = P.sx[npu_decode::HCD_A] && P.sx[npu_decode::HCD_F];
     P.sx[npu_decode::HCD_A] = P.sx[npu_decode::HCD_F] = P.sx_hcd;
     // hcT where both mHC products are on sx and every down matrix is Q8_0 256 x HCD
@@ -831,19 +1093,63 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         for (int il = 0; ok && il < NL; il++) ok = q8(W.layer[il].hc_attn.down) && q8(W.layer[il].hc_ffn.down);
         P.hct_ok = ok;
         P.hct_x.resize(2 * NL + 1);
+        P.hct_x512.resize(2 * NL + 1);
     }
-    // the attention kernel beside the overlay, when there is one
-    if (npu_attn::on()) {
-        const size_t slash = xclbin.find_last_of("/\\");
-        const std::string attn = (slash == std::string::npos ? std::string() : xclbin.substr(0, slash + 1)) + "attn_bfp16c.xclbin";
-        if (std::FILE* f = std::fopen(attn.c_str(), "rb")) {
+    // Control-packet switch package (XRT) and companion kernels beside the overlay.
+    const size_t slash = xclbin.find_last_of("/\\");
+    const std::string dir = (slash == std::string::npos ? std::string() : xclbin.substr(0, slash + 1));
+    P.ll.ensure(P.am, dir + "q4m_prefill.switches");
+    auto file_exists = [](const std::string& path) {
+        if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
             std::fclose(f);
+            return true;
+        }
+        return false;
+    };
+    // Dense attention: launchlib switch mode when q4m_prefill.switches is loaded, else standalone attn_bfp16c.xclbin.
+    if (npu_attn::on()) {
+        if (P.ll.ready) {
             try {
-                P.at = std::make_unique<npu_attn>(mgr, attn);
+                P.at = std::make_unique<npu_attn>(&P.ll, P.am);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "qwen4_moe prefill: attention on the host (%s)\n", e.what());
+                std::fprintf(stderr, "qwen4_moe prefill: switch attention failed (%s)\n", e.what());
             }
         }
+        if (!P.at) {
+            const std::string attn = dir + "attn_bfp16c.xclbin";
+            if (file_exists(attn)) {
+                try {
+                    P.at = std::make_unique<npu_attn>(mgr, attn);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "qwen4_moe prefill: attention on the host (%s)\n", e.what());
+                }
+            }
+        }
+    }
+    // Causal conv1d + gated delta net: launchlib switch mode on XRT; HRX / no-switch stays on overlapped CPU GDN.
+    if (P.ll.ready) {
+        try {
+            P.gd = std::make_unique<npu_gdn>(&P.ll, P.am);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "qwen4_moe prefill: switch gdn failed (%s)\n", e.what());
+        }
+#if !defined(FLM_USE_HRX)
+        const char* no_moe16 = std::getenv("Q4M_PF_NO_MOE16");
+        if (!(no_moe16 && no_moe16[0] == '1') && P.ll.has("ovl_then_moe") && P.ll.has("moe_then_ovl")) {
+            P.moe16_app = std::make_unique<npu_app>(P.am->create_app());
+            P.moe16_app2 = std::make_unique<npu_app>(P.am->create_app());
+            use_elf_writer(*P.moe16_app);
+            use_elf_writer(*P.moe16_app2);
+            P.moe16_on = true;
+        }
+        const char* no_mm8s = std::getenv("Q4M_PF_NO_MM8S");
+        if (!(no_mm8s && no_mm8s[0] == '1') && P.ll.has("cold_mm8s") && P.ll.has("ovl_then_mm8s") &&
+            P.ll.has("mm8s_then_ovl") && P.ll.has("mm8s_then_convb") && P.ll.has("gdn_then_mm8s") &&
+            P.ll.has("mm8s_then_attnc") && P.ll.has("attnc_then_mm8s") && P.ll.has("mm8s_then_moe") &&
+            P.ll.has("moe_then_mm8s")) {
+            P.mm8s_on = true;
+        }
+#endif
     }
     // the PLE block's key | value rows stacked (HCD + D rows of PLE_DIM), 4 units a group (sx: nb | 8)
     const layer_weights& L = dec.host_weights().layer[PLE_LAYER];
@@ -858,6 +1164,27 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
             P.ple_w = std::make_unique<buffer<u8>>(P.am->create_bo_buffer<u8>(npu_decode::dense_bytes(P.ple_u)));
             npu_decode::pack_dense(m, 4, P.ple_w->data());
             P.ple_w->sync_to_device();
+        }
+    }
+    // Pack each layer's BF16 router[D][NE] transposed as Q8_0 [NE][D] for NPU mm8s routing (~22 MB total).
+    const bool route_npu_ok = !(std::getenv("Q4M_ROUTE_NPU") && std::atoi(std::getenv("Q4M_ROUTE_NPU")) == 0);
+    if (route_npu_ok && P.mm8s_on) {
+        const weights& W = dec.host_weights();
+        std::vector<u16> rt((size_t)NE * D);
+        std::vector<u8> rq((size_t)(NE / QROWS) * (D / QCOLS) * Q80_BYTES);
+        P.route_w.resize(NL);
+        for (int il = 0; il < NL; il++) {
+            const u16* src = W.layer[il].router;
+            if (!src) { P.route_w.clear(); break; }
+            for (int d = 0; d < D; d++)
+                for (int e = 0; e < NE; e++) rt[(size_t)e * D + d] = src[(size_t)d * NE + e];
+            q8_from_bf16(rq.data(), rt.data(), NE, D);
+            const qmat rm{qfmt::q80, NE, D, rq.data()};
+            if (il == 0) P.route_u = npu_decode::pack_dense(rm, 4, nullptr);
+            if (P.route_u.S != 1 || 8 % P.route_u.nb != 0) { P.route_w.clear(); break; }
+            P.route_w[il] = std::make_unique<buffer<u8>>(P.am->create_bo_buffer<u8>(npu_decode::dense_bytes(P.route_u)));
+            npu_decode::pack_dense(rm, 4, P.route_w[il]->data());
+            P.route_w[il]->sync_to_device();
         }
     }
 }
@@ -888,8 +1215,15 @@ void npu_prefill::ple(const float* emb, int T, float* key, float* value) {
 npu_prefill::~npu_prefill() = default;
 
 void npu_prefill::begin(int P0) {
-    p_->configured = OP_NONE;
-    p_->P0 = P0;
+    Impl& P = *p_;
+    P.configured = OP_NONE;
+    P.ll.use_mm8s = false;
+    P.P0 = P0;
+    if (P.ll.ready && !P.arr_lock) P.arr_lock = std::make_unique<pf_array_lock>();
+}
+
+void npu_prefill::end() {
+    p_->arr_lock.reset();
 }
 
 namespace {
@@ -906,6 +1240,7 @@ bool attn_presw() {
 
 void npu_prefill::attn_ahead(int T) {
     Impl& P = *p_;
+    if (P.ll.ready) return;
     if (!P.at || (T < attn_min_t() && !head_pass(P.P0, T)) || !attn_presw()) return;
     P.configured = OP_NONE;
     P.at->pre_switch();
@@ -914,6 +1249,12 @@ void npu_prefill::attn_ahead(int T) {
 bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
     Impl& P = *p_;
     if (!P.at || (T < attn_min_t() && !head_pass(P.P0, T))) return false;
+    P.pre_wait();
+    if (P.ll.ready) {
+        const bool ok = P.at->run(qf, kc, vc, P0, T, o, {}, pf_cold());
+        P.configured = ok ? (P.ll.use_mm8s ? OP_MM8S : ov::OP_SX_FRESH) : OP_NONE;
+        return ok;
+    }
     P.configured = OP_NONE;   // another hw_context runs: the overlay's next run switches in full
     if (!attn_presw()) return P.at->run(qf, kc, vc, P0, T, o);
     return P.at->run(qf, kc, vc, P0, T, o, [&P] {
@@ -929,6 +1270,55 @@ bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, in
         P.pre.emplace(P.pre_app->create_run(*P.pre_bo, *P.pre_bo, *P.pre_bo));
         P.pre->start();
     });
+}
+
+bool npu_prefill::gdn_on(int T) const {
+    return p_->gd && p_->gd->can(T);
+}
+
+bool npu_prefill::gdn(const layer_weights& L, int P0, int T, const u16* y, size_t ld,
+                      float* ring, float* ssm, float* o) {
+    Impl& P = *p_;
+    if (!P.gd || !P.gd->can(T)) return false;
+    P.pre_wait();
+    const bool ok = P.gd->run(L, P0, T, y, ld, ring, ssm, o, pf_cold());
+    P.configured = (ok && P.ll.ready) ? (P.ll.use_mm8s ? OP_MM8S : ov::OP_SX_FRESH) : OP_NONE;
+    return ok;
+}
+
+bool npu_prefill::gdn_layer(int il, const layer_weights& L, int P0, int T, const float* xin,
+                            float* ring, float* ssm, float* out) {
+    Impl& P = *p_;
+    if (!P.gd || !P.gd->can(T) || !P.sx[npu_decode::O_PROJ]) return false;
+    P.pre_wait();
+
+    // 1. in_proj into P.ya (sized for max(R_in, Lp) rows so convb reads P.ya directly with zero copy).
+    const auto tin0 = clk::now();
+    const product pin = npu_decode::IN_G;
+    const uint32_t pitch = P.y_pitch(pin);
+    const int R_in = P.rows_of(pin, T);
+    const int Lp = (T + 127) / 128 * 128;
+    buffer<u16>& x_in = P.put_x(P.xa, pin, xin, D, T, P.dqx);
+    buffer<u16>& y_in = P.ensure(P.ya, (size_t)std::max(R_in, Lp) * pitch);
+    P.proj(P_IN, pin, P.dec->dense_buffer(il), T, D, x_in, y_in, 2.0 * T * D * IN_GDN, P.dqx);
+    P.sync_from(y_in, (size_t)T * pitch);
+    P.pf[P_IN].total_ms += ms_since(tin0);
+
+    // 2. Zero-copy NPU convb + gdn, writing gated output directly into P.xa in out_proj's sx bfp16 layout.
+    const int R_out = P.rows_of(npu_decode::O_PROJ, T);
+    const uint32_t G8 = (uint32_t)R_out / 8;
+    buffer<u16>& x_out = P.ensure(P.xa, xq_elems(R_out, GVD));
+    const bool ok = P.gd->run(L, P0, T, y_in.data(), pitch, ring, ssm, nullptr, pf_cold(), &y_in, &x_out, G8);
+    P.configured = (ok && P.ll.ready) ? (P.ll.use_mm8s ? OP_MM8S : ov::OP_SX_FRESH) : OP_NONE;
+    if (!ok) return false;
+
+    // 3. out_proj directly from P.xa (already packed and synced per head group during GDN).
+    const auto tout0 = clk::now();
+    buffer<u16>& y_out = P.ensure(P.ya, (size_t)R_out * D);
+    P.dense_sx(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, GVD, x_out, y_out, D, 2.0 * T * GVD * D);
+    P.get(out, D, y_out, D, T, R_out);
+    P.pf[P_OUT].total_ms += ms_since(tout0);
+    return true;
 }
 
 void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
@@ -1012,15 +1402,23 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
     if (ht) {
         // transposed: y [256][LT] = down . xn^T, token t's partial sums at t and LT / 2 + t of each row
         const uint32_t G = hct::groups(T), LT = hct::y_pitch(T);
-        buffer<u16>& dx = P.hct_down(il, mixer);
-        buffer<u16>& yt = P.ensure(P.yt, (size_t)HC_RANK * LT);
+        const bool use_m8 = P.mm8s_on && (ov::sx_rows((uint32_t)T) % 512 == 0);
+        buffer<u16>& dx = P.hct_down(il, mixer, use_m8);
+        const int hct_rows = use_m8 ? 512 : HC_RANK;
+        buffer<u16>& yt = P.ensure(P.yt, (size_t)hct_rows * LT);
         buffer<u8>& xt = *P.xt;
         {
             const auto t1 = clk::now();
             Impl::sync_pieces(hct::bytes(T), [&](size_t o, size_t n) { xt.sync_range_to_device_exact(o, n); });
             P.sync_ms += ms_since(t1);
         }
-        P.run(P_HC, 2.0 * T * HCD * HC_RANK, ov::OP_SX, [&](int from) -> npu_app& { return P.hct_app(G, from); }, yt, dx, xt);
+        if (use_m8) {
+            P.ensure_mm8s(true);
+            P.run(P_HC, 2.0 * T * HCD * HC_RANK, OP_MM8S, [&](int) -> npu_app& { return P.hct_mm8s_app(G); }, yt, dx, xt);
+        } else {
+            P.ensure_mm8s(false);
+            P.run(P_HC, 2.0 * T * HCD * HC_RANK, ov::OP_SX, [&](int from) -> npu_app& { return P.hct_app(G, from); }, yt, dx, xt);
+        }
         P.sync_from(yt, (size_t)HC_RANK * LT);
         u8* d = reinterpret_cast<u8*>(x2.data());
         const uint32_t G8 = (uint32_t)RU / 8, HALF = LT / 2;
@@ -1201,6 +1599,96 @@ void npu_prefill::out_take(int s, int il, int T, float* out) {
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
 
+void npu_prefill::moe_begin(int il, const float* xin, int T) {
+    Impl& P = *p_;
+#if !defined(FLM_USE_HRX)
+    if (!P.moe16_on || !P.mm8s_on || (ov::sx_rows((uint32_t)T) % 512 != 0)) return;
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    if (L.host_moe.valid()) return;
+    buffer<u8>& w = P.dec->dense_buffer(il);
+    P.sh_inflight = true;
+    P.sh_inflight_il = il;
+    P.sh_inflight_T = T;
+    if (P.sh_sx) {
+        const int R_sx = (int)ov::sx_rows((uint32_t)T);
+        buffer<u16>& x = P.ensure(P.xa, xq_elems(R_sx, D));
+        buffer<u16>& sh = P.ensure(P.ya, (size_t)R_sx * (2 * SFF));
+        P.put_sx(x, xin, D, T, R_sx);
+        P.sh_worker.post([&P, &w, T, &x, &sh] {
+            P.dense_sx(P_SH, npu_decode::SH_GU, w, T, D, x, sh, 2 * SFF, 2.0 * T * D * 2 * SFF);
+        });
+        return;
+    }
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
+    buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
+    buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
+    const bool q = P.dqx_moe;
+    if (q) P.put_q(x, xin, D, T, R);
+    else P.put(x, D, xin, D, T, R);
+    P.sh_worker.post([&P, &w, T, R, q, &x, &sh, &sd] {
+        P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF, q);
+        P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D, false);
+        P.sync_from(sd, (size_t)R * D);
+    });
+#else
+    (void)il; (void)xin; (void)T;
+#endif
+}
+
+bool npu_prefill::route_npu(int il, const float* xin, int T, int* top, float* topw) {
+    Impl& P = *p_;
+#if !defined(FLM_USE_HRX)
+    if (!P.mm8s_on || !P.moe16_on || !P.sh_sx || P.route_w.empty() || !P.route_w[il]) return false;
+    const int R_sx = (int)ov::sx_rows((uint32_t)T);
+    if (R_sx % 512 != 0) return false;
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    if (L.host_moe.valid()) return false;
+
+    // 1. Pack xin ONCE into P.xa (sx layout), reused zero-copy by both router and SH_GU.
+    buffer<u16>& x = P.ensure(P.xa, xq_elems(R_sx, D));
+    buffer<u16>& ry = P.ensure(P.route_y, (size_t)R_sx * 1024u);
+    P.put_sx(x, xin, D, T, R_sx);
+    P.dense_sx(P_SH, Impl::ROUTE, *P.route_w[il], T, D, x, ry, 1024u, 2.0 * T * D * NE);
+    P.sync_from(ry, (size_t)T * 1024u);
+
+    // 2. Launch SH_GU asynchronously on sh_worker while host runs softmax + top-8 on router logits.
+    buffer<u16>& sh = P.ensure(P.ya, (size_t)R_sx * (2 * SFF));
+    buffer<u8>& w = P.dec->dense_buffer(il);
+    P.sh_inflight = true;
+    P.sh_inflight_il = il;
+    P.sh_inflight_T = T;
+    P.sh_worker.post([&P, &w, T, &x, &sh] {
+        P.dense_sx(P_SH, npu_decode::SH_GU, w, T, D, x, sh, 2 * SFF, 2.0 * T * D * 2 * SFF);
+    });
+
+    const u16* rdata = ry.data();
+    par_for(T, [&](int t) {
+        const u16* row = rdata + (size_t)t * 1024u;
+        float lg[NE];
+        for (int e = 0; e < NE; e += 16) _mm512_storeu_ps(lg + e, load_bf16x16(row + e));
+        float mx = lg[0];
+        for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
+        float p[NE];
+        for (int e = 0; e < NE; e++) p[e] = std::exp(lg[e] - mx);
+        int idx[NE];
+        for (int e = 0; e < NE; e++) idx[e] = e;
+        std::partial_sort(idx, idx + TOPK, idx + NE, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float ws = 0.0f;
+        for (int k = 0; k < TOPK; k++) ws += p[idx[k]];
+        const float inv = 1.0f / ws;
+        for (int k = 0; k < TOPK; k++) {
+            top[(size_t)t * TOPK + k] = idx[k];
+            topw[(size_t)t * TOPK + k] = p[idx[k]] * inv;
+        }
+    });
+    return true;
+#else
+    (void)il; (void)xin; (void)T; (void)top; (void)topw;
+    return false;
+#endif
+}
+
 void npu_prefill::moe(int il, const float* xin, int T, const int* top, const float* topw, const float* sgate, float* out) {
     Impl& P = *p_;
     const auto t0 = clk::now();
@@ -1217,8 +1705,10 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     // with dqx and the overlap, the shared expert's x made once the experts' commands and x are under way (they take
     // xin; Q4M_MOE_EARLY=0: first)
     static const bool early = [] { const char* e = std::getenv("Q4M_MOE_EARLY"); return !e || std::atoi(e) != 0; }();
-    const bool late_x = q && ovl && early;
-    if (!late_x) {
+    const bool sh_started = P.sh_inflight && P.sh_inflight_il == il && P.sh_inflight_T == T;
+    if (sh_started) P.sh_inflight = false;
+    const bool late_x = q && ovl && early && !sh_started;
+    if (!late_x && !sh_started) {
         if (q) P.put_q(x, xin, D, T, R);
         else P.put(x, D, xin, D, T, R);
     }
@@ -1258,6 +1748,328 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         P.moe_ms += ms_since(t0);
         return;
     }
+
+#if !defined(FLM_USE_HRX)
+    if (P.moe16_on && P.mm8s_on && (ov::sx_rows((uint32_t)T) % 512 == 0)) {
+        // Dedicated 16-channel Q4_K routed MoE app (q4m_moe) inside q4m_prefill.switches.
+        // 1. Group tokens by expert and split any expert with > 128 tokens into <= 128-row jobs.
+        std::vector<int> cnt(NE, 0), off(NE + 1, 0);
+        for (int i = 0; i < T * TOPK; i++) cnt[top[i]]++;
+        for (int e = 0; e < NE; e++) off[e + 1] = off[e] + cnt[e];
+        std::vector<int> fill(off.begin(), off.end() - 1);
+        std::vector<int> exp_tok((size_t)T * TOPK);
+        std::vector<int> exp_pos((size_t)T * TOPK);
+        for (int i = 0; i < T * TOPK; i++) {
+            const int p = fill[top[i]]++;
+            exp_tok[p] = i / TOPK;
+            exp_pos[i] = p;
+        }
+
+        struct job_meta {
+            int tok_off = 0;
+            int n_rows = 0;
+            uint32_t m16 = 2;
+            uint32_t x_word_off = 0;
+            uint32_t y0_word_off = 0;
+            uint32_t y1_word_off = 0;
+        };
+        std::vector<q4m_moe16::moe_job> jobs;
+        std::vector<job_meta> metas;
+        jobs.reserve(NE + 32);
+        metas.reserve(NE + 32);
+        std::vector<int> pos_job((size_t)T * TOPK, 0);
+        std::vector<int> pos_row((size_t)T * TOPK, 0);
+
+        uint32_t cur_x_w = 0, cur_y_w = 0;
+        constexpr int MAX_ROWS = 16 * q4m_moe16::M16_MAX;
+        for (int e = 0; e < NE; e++) {
+            int rem = cnt[e], cur = off[e];
+            while (rem > 0) {
+                const int nr = std::min(rem, MAX_ROWS);
+                const uint32_t m16 = std::min<uint32_t>((uint32_t)q4m_moe16::M16_MAX, ((uint32_t)(nr + 31) / 32u) * 2u);
+                const int jid = (int)jobs.size();
+                q4m_moe16::moe_job j;
+                j.expert_id = (uint32_t)e;
+                j.m16 = m16;
+                j.x_word_off = cur_x_w;
+                j.y0_word_off = cur_y_w;
+                j.y1_word_off = cur_y_w + q4m_moe16::Y_PAIR_WORDS_PER_M16 * m16;
+                jobs.push_back(j);
+                metas.push_back({cur, nr, m16, j.x_word_off, j.y0_word_off, j.y1_word_off});
+                for (int r = 0; r < nr; r++) {
+                    pos_job[cur + r] = jid;
+                    pos_row[cur + r] = r;
+                }
+                cur_x_w += q4m_moe16::X_WORDS_PER_M16 * m16;
+                cur_y_w += 2u * q4m_moe16::Y_PAIR_WORDS_PER_M16 * m16;
+                cur += nr;
+                rem -= nr;
+            }
+        }
+
+        buffer<u16>& xe = P.ensure(P.xe, (size_t)cur_x_w * 2u);
+        buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)cur_y_w * 2u);
+
+        // 2. Overlap sequence+ELF build (exp_worker/exp_worker2) and NPU shared expert (sh_worker) with host X packing.
+        static const int split_pct = [] { const char* e = std::getenv("Q4M_MOE16_SPLIT"); return e ? std::atoi(e) : 70; }();
+        const int nj = (int)jobs.size();
+        int na = nj;
+        uint32_t y_a_w = cur_y_w;
+        if (split_pct > 0 && split_pct < 100 && nj >= 16) {
+            uint64_t tot_m16 = 0, acc_m16 = 0;
+            for (const auto& j : jobs) tot_m16 += j.m16;
+            const uint64_t tgt = tot_m16 * (uint64_t)split_pct / 100u;
+            na = 0;
+            while (na < nj && acc_m16 < tgt) { acc_m16 += jobs[na].m16; na++; }
+            if (na <= 0 || na >= nj) { na = nj; y_a_w = cur_y_w; }
+            else y_a_w = jobs[na].y0_word_off;
+        }
+        std::vector<q4m_moe16::moe_job> jobs_a(jobs.begin(), jobs.begin() + na);
+        std::vector<q4m_moe16::moe_job> jobs_b(jobs.begin() + na, jobs.end());
+
+        double seq_gen_ms = 0.0, seq_tot_ms = 0.0;
+        uint32_t mid_m16 = (uint32_t)q4m_moe16::M16_MAX;
+        if (!jobs_b.empty()) {
+            // Find the smallest m16 present in jobs_a (gen_moe_seq iterates m16 descending, so that is cur_m16 at end of Run 1).
+            for (const auto& j : jobs_a) mid_m16 = std::min(mid_m16, j.m16);
+        }
+        P.exp_worker.post([&] {
+            const auto ts = clk::now();
+            uint32_t cur_m16 = (uint32_t)q4m_moe16::M16_MAX;
+            q4m_moe16::gen_moe_seq(P.moe16_app->seq(), jobs_a, cur_m16, false);
+            seq_gen_ms = ms_since(ts);
+            P.moe16_app->update_ctrl_seq();
+            seq_tot_ms = ms_since(ts);
+        });
+        if (!jobs_b.empty()) {
+            P.exp_worker2.post([&] {
+                uint32_t cur_m16 = mid_m16;
+                q4m_moe16::gen_moe_seq(P.moe16_app2->seq(), jobs_b, cur_m16, false);
+                P.moe16_app2->update_ctrl_seq();
+            });
+        }
+
+        buffer<u8>& w = P.dec->dense_buffer(il);
+        if (P.sh_sx) {
+            const int R_sx = (int)ov::sx_rows((uint32_t)T);
+            buffer<u16>& sh_y = P.ensure(P.ya, (size_t)R_sx * (2 * SFF));
+            buffer<u16>& sh_x = P.ensure(P.sh_in, xq_elems(R_sx, SFF));
+            buffer<u16>& sd_sx = P.ensure(P.yb, (size_t)R_sx * D);
+            if (sh_started) {
+                P.sh_worker.wait();
+            } else {
+                buffer<u16>& x_sx = P.ensure(P.xa, xq_elems(R_sx, D));
+                P.put_sx(x_sx, xin, D, T, R_sx);
+                P.dense_sx(P_SH, npu_decode::SH_GU, w, T, D, x_sx, sh_y, 2 * SFF, 2.0 * T * D * 2 * SFF);
+            }
+            P.sync_from(sh_y, (size_t)T * (2 * SFF));
+            const auto tglu = clk::now();
+            glu_pack_sx(reinterpret_cast<u8*>(sh_x.data()), sh_y.data(), T, R_sx);
+            P.conv_ms += ms_since(tglu);
+            P.sync_to(sh_x, xq_elems(R_sx, SFF));
+            P.sh_worker.post([&P, &w, T, &sh_x, &sd_sx] {
+                P.dense_sx(P_SH, npu_decode::SH_D, w, T, SFF, sh_x, sd_sx, D, 2.0 * T * SFF * D);
+                P.sync_from(sd_sx, (size_t)T * D);
+            });
+        } else {
+            if (late_x) P.put_q(x, xin, D, T, R);
+            if (!sh_started) {
+                P.sh_worker.post([&] {
+                    P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF, q);
+                    P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D, false);
+                    P.sync_from(sd, (size_t)R * D);
+                });
+            }
+        }
+
+        struct tri_guard {
+            side_thread& w1;
+            side_thread& w2;
+            side_thread& w3;
+            bool has3 = false;
+            bool done = false;
+            ~tri_guard() {
+                if (!done) {
+                    try { w1.wait(); } catch (...) {}
+                    try { w2.wait(); } catch (...) {}
+                    if (has3) try { w3.wait(); } catch (...) {}
+                }
+            }
+        } dg{P.sh_worker, P.exp_worker, P.exp_worker2, !jobs_b.empty()};
+
+        // Pack each token's bfp16 row once, then scatter into per-job [X_e, X_o] blocks with streaming stores.
+        {
+            const auto tg = clk::now();
+            constexpr uint32_t RB = D / 8 * xq::XB_ROW8;  // 2304 B = 8 ks x 32 k8 x 9 B
+            P.xrow.resize((size_t)T * RB);
+            par_for(T, [&](int t) {
+                const float* s = xin + (size_t)t * D;
+                u8* d = P.xrow.data() + (size_t)t * RB;
+                for (uint32_t c = 0; c < (uint32_t)D; c += 16)
+                    xq::put16_f32(_mm512_loadu_ps(s + c), d + c / 8 * xq::XB_ROW8, d + (c / 8 + 1) * xq::XB_ROW8);
+            });
+            u8* const xe_base = reinterpret_cast<u8*>(xe.data());
+            const bool nt = pack_nt(xe_base);
+            par_for(nj, [&](int jid) {
+                const job_meta& jm = metas[jid];
+                u8* const dst_e = xe_base + (size_t)jm.x_word_off * 4u;
+                u8* const dst_o = dst_e + (size_t)q4m_moe16::X_HALF_WORDS_PER_M16 * jm.m16 * 4u;
+                alignas(64) u8 stg_e[2304];
+                alignas(64) u8 stg_o[2304];
+                for (uint32_t ks = 0; ks < 8u; ks++) {
+                    const size_t ks_off = (size_t)ks * 32u * xq::XB_ROW8;
+                    for (uint32_t m = 0; m < jm.m16; m++) {
+                        u8* const pe = nt ? stg_e : (dst_e + (size_t)(ks * jm.m16 + m) * 2304u);
+                        u8* const po = nt ? stg_o : (dst_o + (size_t)(ks * jm.m16 + m) * 2304u);
+                        for (uint32_t r = 0; r < 8u; r++) {
+                            const int re = (int)(16u * m + r);
+                            const int ro = (int)(16u * m + 8u + r);
+                            const u8* se = (re < jm.n_rows) ? (P.xrow.data() + (size_t)exp_tok[jm.tok_off + re] * RB + ks_off) : nullptr;
+                            const u8* so = (ro < jm.n_rows) ? (P.xrow.data() + (size_t)exp_tok[jm.tok_off + ro] * RB + ks_off) : nullptr;
+                            for (uint32_t k8 = 0; k8 < 32u; k8++) {
+                                u8* de = pe + (k8 * 8u + r) * xq::XB_ROW8;
+                                u8* d_o = po + (k8 * 8u + r) * xq::XB_ROW8;
+                                if (se) std::memcpy(de, se + k8 * xq::XB_ROW8, xq::XB_ROW8);
+                                else std::memset(de, 0, xq::XB_ROW8);
+                                if (so) std::memcpy(d_o, so + k8 * xq::XB_ROW8, xq::XB_ROW8);
+                                else std::memset(d_o, 0, xq::XB_ROW8);
+                            }
+                        }
+                        if (nt) {
+                            stream_out(dst_e + (size_t)(ks * jm.m16 + m) * 2304u, stg_e, 2304u);
+                            stream_out(dst_o + (size_t)(ks * jm.m16 + m) * 2304u, stg_o, 2304u);
+                        }
+                    }
+                }
+            });
+            if (nt) _mm_sfence();
+            P.conv_ms += ms_since(tg);
+            P.sync_to(xe, (size_t)cur_x_w * 2u);
+        }
+
+        P.sh_worker.wait();
+        P.exp_worker.wait();
+        if (!jobs_b.empty()) P.exp_worker2.wait();
+        dg.done = true;
+        P.gen_ms += seq_gen_ms;
+        P.seq_ms += seq_tot_ms;
+
+        // 3. Execute q4m_moe inside q4m_prefill.switches.
+        //    From OP_MM8S: warm mm8s_then_moe directly (cold=false). From ovl: prepend cold_ovl (ovl modifies BDs/routes).
+        const bool from_m8 = (P.configured == OP_MM8S);
+        const bool need_cold = !from_m8 && pf_cold();
+        const char* to_moe = from_m8 ? "mm8s_then_moe" : "ovl_then_moe";
+        const char* back_sw = from_m8 ? "moe_then_mm8s" : "moe_then_ovl";
+        const int after_op = from_m8 ? OP_MM8S : after(ov::OP_SX);
+        const auto tn = clk::now();
+        const u16* const dn_data = dn.data();
+        const u16* const sd_data = P.yb->data();
+        double sy_ms = 0.0, comb_ms = 0.0;
+
+        auto accum_part = [&](bool init_sd, int j_lo, int j_hi) {
+            par_for(T, [&](int t) {
+                float* o = out + (size_t)t * D;
+                if (init_sd) {
+                    const u16* s = sd_data + (size_t)t * D;
+                    const __m512 sg = _mm512_set1_ps(sgate[t]);
+                    for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(sg, load_bf16x16(s + d)));
+                }
+                for (int k = 0; k < TOPK; k++) {
+                    const int p = exp_pos[(size_t)t * TOPK + k];
+                    const int jid = pos_job[p];
+                    if (jid < j_lo || jid >= j_hi) continue;
+                    const int lr = pos_row[p];
+                    const job_meta& jm = metas[jid];
+                    const __m512 wk = _mm512_set1_ps(topw[(size_t)t * TOPK + k]);
+                    const u16* y0 = dn_data + (size_t)jm.y0_word_off * 2u + (size_t)lr * 64u;
+                    const u16* y1 = dn_data + (size_t)jm.y1_word_off * 2u + (size_t)lr * 64u;
+                    const size_t g_stride = (size_t)jm.m16 * 1024u;
+                    for (uint32_t g = 0; g < 16u; g++) {
+                        const u16* b0 = y0 + (size_t)g * g_stride;
+                        const u16* b1 = y1 + (size_t)g * g_stride;
+                        float* o0 = o + (size_t)g * 64u;
+                        float* o1 = o + 1024u + (size_t)g * 64u;
+                        for (uint32_t d = 0; d < 64u; d += 16u) {
+                            _mm512_storeu_ps(o0 + d, _mm512_fmadd_ps(wk, load_bf16x16(b0 + d), _mm512_loadu_ps(o0 + d)));
+                            _mm512_storeu_ps(o1 + d, _mm512_fmadd_ps(wk, load_bf16x16(b1 + d), _mm512_loadu_ps(o1 + d)));
+                        }
+                    }
+                }
+            });
+        };
+
+        if (!jobs_b.empty()) {
+            std::vector<pf_launch::hop> hops1(1);
+            hops1[0].to = to_moe;
+            hops1[0].runs.push_back(P.moe16_app->create_run(dn, xe, P.dec->experts_gate_up(il), P.dec->experts_down(il)));
+            P.ll.window(P.am, hops1, nullptr, need_cold);
+
+            std::vector<pf_launch::hop> hops2(1);
+            hops2[0].to = nullptr;
+            hops2[0].runs.push_back(P.moe16_app2->create_run(dn, xe, P.dec->experts_gate_up(il), P.dec->experts_down(il)));
+            xrt::runlist rl2 = P.ll.submit(P.am, hops2, back_sw, false);
+
+            // Overlap Run 1's sync_from + combine behind Run 2 on the NPU!
+            const auto tsy1 = clk::now();
+            P.sync_from(dn, (size_t)y_a_w * 2u);
+            sy_ms += ms_since(tsy1);
+            const auto tc1 = clk::now();
+            accum_part(true, 0, na);
+            comb_ms += ms_since(tc1);
+
+            rl2.wait();
+            P.configured = after_op;
+            const double moe_npu_ms = ms_since(tn);
+            const double eops = 2.0 * T * TOPK * D * FF;
+            P.pf[P_EGU].runs++;
+            P.pf[P_EGU].run_ms += moe_npu_ms;
+            P.pf[P_EGU].ops += 3.0 * eops;
+
+            const auto tsy2 = clk::now();
+            P.sync_from(dn, (size_t)(cur_y_w - y_a_w) * 2u, (size_t)y_a_w * 2u);
+            sy_ms += ms_since(tsy2);
+            const auto tc2 = clk::now();
+            accum_part(false, na, nj);
+            comb_ms += ms_since(tc2);
+        } else {
+            std::vector<pf_launch::hop> hops(1);
+            hops[0].to = to_moe;
+            hops[0].runs.push_back(P.moe16_app->create_run(dn, xe, P.dec->experts_gate_up(il), P.dec->experts_down(il)));
+            P.ll.window(P.am, hops, back_sw, need_cold);
+            P.configured = after_op;
+            const double moe_npu_ms = ms_since(tn);
+            const double eops = 2.0 * T * TOPK * D * FF;
+            P.pf[P_EGU].runs++;
+            P.pf[P_EGU].run_ms += moe_npu_ms;
+            P.pf[P_EGU].ops += 3.0 * eops;
+
+            const auto tsy = clk::now();
+            P.sync_from(dn, (size_t)cur_y_w * 2u);
+            sy_ms += ms_since(tsy);
+            const auto tc = clk::now();
+            accum_part(true, 0, nj);
+            comb_ms += ms_since(tc);
+        }
+
+        P.conv_ms += comb_ms;
+        P.moe_ms += ms_since(t0);
+        if (std::getenv("Q4M_MOE16_PROF")) {
+            static struct { int n = 0; long jobs = 0, splits = 0, rows = 0, b[6] = {}; double npu = 0, sy = 0, cb = 0; } mp;
+            mp.n++;
+            mp.jobs += (long)jobs.size();
+            for (int e = 0; e < NE; e++) if (cnt[e] > MAX_ROWS) mp.splits += (cnt[e] - 1) / MAX_ROWS;
+            for (const auto& j : jobs) { mp.rows += 16L * j.m16; mp.b[j.m16 / 2]++; }
+            mp.npu += ms_since(tn); mp.sy += sy_ms; mp.cb += comb_ms;
+            if (mp.n == NL) {
+                std::fprintf(stderr,
+                    "[moe16_prof 40L] jobs=%ld splits=%ld padded_rows=%ld (m2=%ld m4=%ld m6=%ld m8=%ld m10=%ld) wall=%.1f sy=%.1f comb=%.1f ms\n",
+                    mp.jobs, mp.splits, mp.rows, mp.b[1], mp.b[2], mp.b[3], mp.b[4], mp.b[5], mp.npu, mp.sy, mp.cb);
+                mp = {};
+            }
+        }
+        return;
+    }
+#endif
 
     // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
     std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);
@@ -1328,8 +2140,9 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             jdn.resize(na);
         }
     }
-    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cgb, cdn, cdb;
-    if (!dn_late) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+    Impl::exp_job cgu{P.exp_worker}, cgb{P.exp_worker}, cdn{P.exp_worker2}, cdb{P.exp_worker2};
+    cgu.start(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q);
+    if (!dn_late) cdn.start(*P.exp_dn, jdn, FF, 0, false);
 
     buffer<u16>& xe = P.ensure(P.xe, q ? xq_elems(RE, D) : (size_t)RE * D);
     buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
@@ -1460,22 +2273,22 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
           [&](int from) -> npu_app& {
               npu_app& a = P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from, q);
               if (!jgb.empty()) {
-                  if (!cgb.valid()) cgb = Impl::expert_cmds(*P.exp_gu2, jgb, D, ov::DQ_ACT_GLU, q);
-              } else if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+                  if (!cgb.armed) cgb.start(*P.exp_gu2, jgb, D, ov::DQ_ACT_GLU, q);
+              } else if (dn_late && !cdn.armed) cdn.start(*P.exp_dn, jdn, FF, 0, false);
               return a;
           }, gu, xe, P.dec->experts_gate_up(il));
     if (!jgb.empty())
         P.run(P_EGU, 2 * eops * (1 - fa), q ? ov::OP_DQX : ov::OP_DQ,
               [&](int from) -> npu_app& {
                   npu_app& a = P.expert_app(*P.exp_gu2, cgb, jgb, D, ov::DQ_ACT_GLU, from, q);
-                  if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+                  if (dn_late && !cdn.armed) cdn.start(*P.exp_dn, jdn, FF, 0, false);
                   return a;
               }, gu, xe, P.dec->experts_gate_up(il));
     if (q) sh_down();
     P.run(P_EDN, eops * fd, ov::OP_DQ,
           [&](int from) -> npu_app& {
               npu_app& a = P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false);
-              if (!jdb.empty() && !cdb.valid()) cdb = Impl::expert_cmds(*P.exp_dn2, jdb, FF, 0, false);
+              if (!jdb.empty() && !cdb.armed) cdb.start(*P.exp_dn2, jdb, FF, 0, false);
               return a;
           }, dn, gu, P.dec->experts_down(il));
     const size_t dn_runs = P.runq.size();   // the queued runs up to the first down
@@ -1492,9 +2305,10 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             for (; k < TOPK; k++) {
                 const int sl = slot[(size_t)t * TOPK + k];
                 if (sl >= r1) break;
-                const float wk = topw[(size_t)t * TOPK + k];
+                const __m512 wk = _mm512_set1_ps(topw[(size_t)t * TOPK + k]);
                 const u16* r = dn.data() + (size_t)sl * D;
-                for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
+                for (int d = 0; d < D; d += 16)
+                    _mm512_storeu_ps(o + d, _mm512_fmadd_ps(wk, load_bf16x16(r + d), _mm512_loadu_ps(o + d)));
             }
             kdone[(size_t)t] = (uint8_t)k;
         });
@@ -1512,7 +2326,8 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             par_for(T, [&](int t) {
                 float* o = out + (size_t)t * D;
                 const u16* s = sd.data() + (size_t)t * D;
-                for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
+                const __m512 sg = _mm512_set1_ps(sgate[t]);
+                for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(sg, load_bf16x16(s + d)));
             });
             add_rows(RA);
             P.conv_ms += ms_since(tg);
@@ -1531,11 +2346,13 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         par_for(T, [&](int t) {
             float* o = out + (size_t)t * D;
             const u16* s = sd.data() + (size_t)t * D;
-            for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
+            const __m512 sg = _mm512_set1_ps(sgate[t]);
+            for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(sg, load_bf16x16(s + d)));
             for (int k = 0; k < TOPK; k++) {
-                const float wk = topw[(size_t)t * TOPK + k];
+                const __m512 wk = _mm512_set1_ps(topw[(size_t)t * TOPK + k]);
                 const u16* r = dn.data() + (size_t)slot[(size_t)t * TOPK + k] * D;
-                for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
+                for (int d = 0; d < D; d += 16)
+                    _mm512_storeu_ps(o + d, _mm512_fmadd_ps(wk, load_bf16x16(r + d), _mm512_loadu_ps(o + d)));
             }
         });
     P.conv_ms += ms_since(tg);

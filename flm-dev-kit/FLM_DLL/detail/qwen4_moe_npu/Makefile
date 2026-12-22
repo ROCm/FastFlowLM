@@ -126,7 +126,7 @@ $(TARGET): $(OBJS)
 harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
 		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp qwen4_moe_verify.cpp qwen4_moe_res16.cpp qwen4_moe_attn_npu.cpp \
-		speculate/dflash2_draft.cpp $(LDFLAGS)
+		qwen4_moe_gdn_npu.cpp qwen4_moe_pool.cpp speculate/dflash2_draft.cpp $(LDFLAGS)
 
 # tools/qwen4_q4nx_quantizer.cpp converts a GGUF or safetensors checkpoint to model.q4nx (no engine library)
 quantizer: directories
