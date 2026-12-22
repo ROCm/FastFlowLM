@@ -1,7 +1,7 @@
 name: Linux HIPEP smoke test
 
-# Manual smoke test for oga-hipep (GPU) models on the existing Linux NPU
-# runner pool ([self-hosted, linux, x64, npu, sweep]). Tracks #1611.
+# Manual smoke test for oga-hipep (GPU) models on Linux runners labelled
+# oga-hipep ([self-hosted, linux, x64, npu, oga-hipep]). Tracks #1611.
 on:
   workflow_dispatch:
     inputs:
