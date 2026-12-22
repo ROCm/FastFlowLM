@@ -278,7 +278,7 @@ list(FILTER SOURCES EXCLUDE REGEX ".*/common/core/.*\\.cpp$")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/oga/.*\\.cpp$")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/audio_input_disabled\\.cpp$")
 if(NOT FLM_ENABLE_AUDIO)
-    list(FILTER SOURCES EXCLUDE REGEX ".*/common/(audio|audio_process_utils|whisper|cohere_asr|parakeet_tdt)/.*\\.cpp$")
+    list(FILTER SOURCES EXCLUDE REGEX ".*/common/(audio|audio_process_utils|whisper|cohere_asr|parakeet_tdt|qwen3_tts)/.*\\.cpp$")
     list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_[a-z0-9_]*_audio\\.cpp$")
     list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_qwen3_asr[a-z_]*\\.cpp$")
     list(APPEND SOURCES "${CMAKE_SOURCE_DIR}/common/AutoModel/audio_input_disabled.cpp")
@@ -659,6 +659,8 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     qwen3_asr_npu
     cohere_asr_npu
     parakeet_tdt_npu
+    qwen3_tts_npu
+    sweep_next_edit_npu
     gemma_npu
     gemma_text_npu
     gemma4e_npu
@@ -685,12 +687,13 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     inkling2_npu
     minicpm5_moe_npu
     flint_npu
+    muse_glimmer_npu
     qwen4_moe_npu
     d1o_npu
 )
 
 if(NOT FLM_ENABLE_AUDIO)
-    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS qwen3_asr_npu whisper_npu cohere_asr_npu parakeet_tdt_npu)
+    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS qwen3_asr_npu whisper_npu cohere_asr_npu parakeet_tdt_npu qwen3_tts_npu)
 endif()
 
 # The d3 decision engine (--decision d3:lite). Linked where its library is vendored; elsewhere
@@ -960,7 +963,7 @@ else()
 
     file(GLOB so_libs "${FLM_ENGINE_LIB_DIR}/*.so*")
     if(NOT FLM_ENABLE_AUDIO)
-        list(FILTER so_libs EXCLUDE REGEX "/lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu|parakeet_tdt_npu)\\.so[^/]*$")
+        list(FILTER so_libs EXCLUDE REGEX "/lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu|parakeet_tdt_npu|qwen3_tts_npu)\\.so[^/]*$")
     endif()
     # Installed from the glob unless a source build supersedes one of them. The
     # name still has to reach _flm_engine_names below, so filter a copy.
@@ -1252,6 +1255,7 @@ install(FILES
 set(_flm_xclbin_excludes "")
 if(NOT FLM_ENABLE_AUDIO)
     set(_flm_xclbin_excludes PATTERN "Whisper-*" EXCLUDE PATTERN "Confucius4-R2T2-*" EXCLUDE
-        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE)
+        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE PATTERN "Qwen3-TTS-*" EXCLUDE
+        PATTERN "Qwen3-ASR-*" EXCLUDE)
 endif()
 install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}" ${_flm_xclbin_excludes})

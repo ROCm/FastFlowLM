@@ -209,6 +209,12 @@ class Plan(unittest.TestCase):
         self.assertEqual(out["action"], "none")
         self.assertIn("did not pass", out["reason"])
 
+    def test_a_failed_carry_verdict_does_not_hold_up_the_swap(self):
+        # The carried verdict's shadow job fails no run (check_jobs).
+        api = FakeApi()
+        api.jobs_by_run["100"].append({"name": ds.CARRY_VERDICT_JOB, "conclusion": "failure"})
+        self.assertEqual(plan(api)["action"], "swap")
+
     def test_summary_failed_elsewhere(self):
         api = FakeApi()
         api.jobs_by_run["100"][1]["steps"][1]["conclusion"] = "failure"

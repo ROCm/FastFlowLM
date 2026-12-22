@@ -17,7 +17,7 @@ import time
 
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
-from .plan import GPU_BACKENDS, TIERS, Plan, load_catalog
+from .plan import GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
 from .suites import SUITES, ORDER
 
 # Per model. A GPU backend's models are large (qwen3.5-oga-hipep:9b is 7.5 GB)
@@ -61,7 +61,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "one of each that it tests only when touched.")
     parser.add_argument("--asr-full", action="store_true",
                         help="Run the whole ASR evaluation set even on the pr tier, and with "
-                             "--panel asr chat-audio on plan.py's ASR_CHAT_SPEECH too.")
+                             "--panel server or http asr chat-audio on plan.py's ASR_CHAT_SPEECH too.")
     parser.add_argument("--sensitive", type=sensitivities, default=(),
                         help="Comma-separated sensitivities (os, runtime) whose cases the pr "
                              "tier runs whatever their tier: os on the Windows XRT job, "
@@ -95,19 +95,31 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "(changes.py api_modules): on the pr tier the api suite runs "
                              "every case of theirs but the manual ones, whatever its tier.")
     parser.add_argument("--one-model-families", default="",
-                        help="Comma-separated families the change touches through their frontend "
-                             "alone (changes.py one_model_families): the pr tier tests one model of "
-                             "each (PR_CHAT's pick, else the smallest), not every one; a family also "
-                             "in --families, or a draft family (plan.py API_EVERY_TOUCHED_MODEL), "
-                             "is tested in full.")
+                        help="Comma-separated families the change reaches only through code every "
+                             "model of them runs, their frontend or engine (changes.py "
+                             "one_model_families): the pr tier tests one model of each (PR_CHAT's "
+                             "pick, else the smallest), not every one; a family also in --families, "
+                             "or a draft family (plan.py API_EVERY_TOUCHED_MODEL), is tested in "
+                             "full, and one a --kernel-models pick stands for through that pick.")
+    parser.add_argument("--kernel-models", default="",
+                        help="Comma-separated models the change's kernels run on (changes.py "
+                             "kernel_models, devkit_stage.py kernel-models: for each changed kernel "
+                             "output, the smallest model that loads it): the pr tier requires each as "
+                             "it is, as --required-models, in place of its family's "
+                             "--one-model-families model; one of a family in --families, or of a "
+                             "draft family, is tested in full instead. Another tier, --models or "
+                             "--backend requires every one.")
     parser.add_argument("--families-only", action="store_true",
                         help="On the pr tier, test the touched families (--families, "
-                             "--one-model-families) and the required models alone: not one model "
-                             "of every family, nor the api suite's fixed models (changes.py "
-                             "families_only).")
-    parser.add_argument("--panel", choices=("", "server", "http"), default="",
+                             "--one-model-families) and the required models (the --kernel-models "
+                             "among them) alone: not one model of every family, nor the api "
+                             "suite's fixed models (changes.py families_only).")
+    parser.add_argument("--panel", choices=("", *PANELS), default="",
                         help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "
-                             "instead of one model of every family (changes.py panel).")
+                             "instead of one model of every family (changes.py panel). model, the "
+                             "stand-in for a model change's shared code, also runs its model in api and "
+                             "prefix_cache on both OSes in place of their fixed models, and no other "
+                             "suite's fixed models, as --families-only.")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -169,15 +181,23 @@ def pull_budget(args: argparse.Namespace) -> float | None:
 # --part: a job that runs one part of the selected suites beside another job
 # that runs the other (each portable test job in build-and-test.yml). chat:
 # the chat suite; rest: every other suite. On the whole tier (a push, the
-# merge queue, the nightly) the chat suite is about half of each job's time,
-# so that split is even. On a pull request whose chat suite runs a panel
+# nightly, a pull request or merge queue entry without a panel) the chat
+# suite is about half of each job's time, so that split is even. On a pull
+# request (or its merge queue entry) whose chat suite runs a panel
 # (--panel: four small models, about 40 s) it is not: with api in rest,
 # Test Windows XRT's rest took 11.9 min and its chat part 1.9 (20 pull
 # requests' medians: api 328 s, asr 194, chat 42). Then the chat part also
 # takes CHAT_PANEL_EXTRA, the per-model suites that need no server of the
-# panel's, so the two take about as long. The HRX jobs run no api and keep
-# the plain split. build-and-test.yml's PART_RUNS repeats this
-# (test_merge_queue.py checks they agree).
+# panel's, so the two take about as long. The stand-in panel (--panel model,
+# a model change's shared code) splits the same way: its chat part runs the
+# stand-in, the touched families and the new models in chat, and whatever
+# models the per-model suites still have (those of the touched families and
+# the new models alone: the stand-in leaves their fixed lists out), while
+# rest runs api (the stand-in, the touched families' picks, the new models)
+# and prefix_cache (the stand-in and the new models), and neither part loads
+# a model the server panel's would not (plan.py PANELS, test_plan.py).
+# The HRX jobs run no api and keep the plain split. build-and-test.yml's
+# PART_RUNS repeats this (test_merge_queue.py checks they agree).
 PARTS = ("chat", "rest")
 CHAT_PANEL_EXTRA = ("asr", "embedding", "rerank", "decision")
 
@@ -206,6 +226,17 @@ def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     return list(names)
 
 
+def with_pressure(names: list[str], part: str) -> list[str]:
+    """The suites a job runs, with pressure after the others in the chat part
+    of a portable test job (the jobs that pass --part): it hammers the models
+    a change requires (suites/pressure.py), wherever chat runs, on Linux and
+    Windows, XRT and HRX. Not in ORDER: no other job runs it, nor does
+    changes.py select it (a hand run names it: --suites pressure)."""
+    if part == "chat" and "chat" in names and "pressure" not in names:
+        return [*names, "pressure"]
+    return names
+
+
 def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
                    selected: list[str] | None = None) -> None:
     """Records why a model the change adds would go untested in this run.
@@ -218,7 +249,17 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
     With --part, names are this part's suites and selected every part's: a
     model only the other part's suites test is that job's; one none of them
     tests warns, in each part.
+
+    A --kernel-models model the package does not list warns: the changed
+    kernels chosen to run on it (no other model was chosen for them) are
+    not tested on it here, but a package can leave a model out for good
+    reason (one built without its backend or audio).
     """
+    for model in plan.unlisted_kernel_models:
+        ctx.record(Result("setup", "kernel model", WARN, model,
+                          "the change's kernels were chosen to run on this model (--kernel-models), but "
+                          "`flm list --json --filter all` does not list it on this machine, so this job "
+                          "does not test them on it"))
     planned = set(plan.planned(names))
     everywhere = set(plan.planned(selected)) if part and selected is not None else planned
     for model in plan.required:
@@ -258,9 +299,9 @@ def main(argv=None) -> int:
     names = ORDER if args.suites == "all" else [s.strip() for s in args.suites.split(",") if s.strip()]
     unknown = [n for n in names if n not in SUITES]
     if unknown:
-        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
+        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(SUITES)}")
         return 2
-    selected, names = names, part_suites(names, args.part, parts_panel(args))
+    selected, names = names, with_pressure(part_suites(names, args.part, parts_panel(args)), args.part)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())
@@ -279,10 +320,11 @@ def main(argv=None) -> int:
     one_model = [f.strip() for f in args.one_model_families.split(",") if f.strip()]
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
+    kernel = [m.strip() for m in args.kernel_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
-                asr_full=args.asr_full)
+                asr_full=args.asr_full, kernel_models=kernel)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
@@ -302,6 +344,8 @@ def main(argv=None) -> int:
                                            if plan.families else "")
           + (f", one model of: {', '.join(sorted(plan.one_model_families))}"
              if plan.one_model_families else "")
+          + (f", kernel picks: {', '.join(plan.kernel_picks) or 'none'} (of {len(kernel)} kernel models)"
+             if kernel else "")
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
           + (", merge queue live" if args.mq_live == "true" else "")
           + (", touched families only" if plan.families_only else "")
@@ -367,13 +411,15 @@ def main(argv=None) -> int:
                                       f"not pulled: verified {when}, and neither its pins nor "
                                       f"its files changed since", data={"cached": True}))
                 missing = [m for m in missing if m not in verified]
-            # The models the change adds first, with no budget: a large new
-            # model must not go untested because it is new to the runner.
+            # The models the change requires (those it adds, its kernel picks)
+            # first, with no budget: a large new model must not go untested
+            # because it is new to the runner, nor changed kernels because
+            # their pick is.
             new = [m for m in missing if m in plan.required]
             missing = [m for m in missing if m not in plan.required]
             if new:
                 limit = args.required_pull_budget * 60
-                print(f"\n== setup: download the models this change adds "
+                print(f"\n== setup: download the models this change requires "
                       f"({args.required_pull_budget:g} min for all): {', '.join(new)}", flush=True)
                 started_pull = time.monotonic()
                 ctx.pull(new, limit, limit, required=True)

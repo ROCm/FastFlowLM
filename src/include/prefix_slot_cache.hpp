@@ -79,6 +79,7 @@ struct prefix_cache_report_t {
     size_t bytes_used = 0;
     size_t bytes_budget = 0;
     std::string hint;             ///< how to make the cache serve requests like this one, when plan_heads() sees one
+    bool end_snapshots = true;    ///< false: the model saves shared heads only (PrefixSlotCache::boundary_only)
 };
 
 class PrefixSlotCache {

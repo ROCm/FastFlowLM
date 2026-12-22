@@ -829,6 +829,48 @@
         "xclbins-MiniCPM_V_Q80_vision_overlay2"
       ]
     },
+    "MuseGlimmer/dense_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_dense_decoding"
+      ]
+    },
+    "MuseGlimmer/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_lm_head8"
+      ]
+    },
+    "MuseGlimmer/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_lm_head_npu_bin"
+      ]
+    },
+    "MuseGlimmer/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_prefill_overlay"
+      ]
+    },
+    "MuseGlimmer/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_verify_layer"
+      ]
+    },
+    "MuseGlimmer/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_verify_switches"
+      ]
+    },
+    "MuseGlimmer/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MuseGlimmer_vision_switches"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [
@@ -911,14 +953,16 @@
         "QWEN3_5_2B",
         "QWEN3_5_4B",
         "QWEN3_5_4B_Q4K",
-        "QWEN3_5_9B"
+        "QWEN3_5_9B",
+        "QWEN3_5_9B_Q4K"
       ],
       "artifacts": [
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
-        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B"
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K"
       ]
     },
     "Qwen3_5/prefill_switches": {
@@ -937,6 +981,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_verify_switches"
+      ]
+    },
+    "Qwen3_5/verify_switches_9b": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_verify_switches_9b"
       ]
     },
     "Qwen3_5/vision_switches": {
@@ -1227,7 +1277,8 @@
         "QWEN3_6_35B-VISION-ATTENTION",
         "GEMMA3_4B-VISION-ATTENTION",
         "GEMMA4_E2B-VISION-ATTENTION",
-        "GEMMA4_E4B-VISION-ATTENTION"
+        "GEMMA4_E4B-VISION-ATTENTION",
+        "MUSE_GLIMMER-VISION-ATTENTION"
       ],
       "artifacts": [
         "xclbins-VisionAttention_hostAttention_whoel_array_QWEN_2_5-VISION-ATTENTION",
@@ -1240,7 +1291,8 @@
         "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION",
         "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION",
         "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E2B-VISION-ATTENTION",
-        "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION"
+        "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION",
+        "xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION"
       ]
     },
     "VisionAttention/hostWindowAttention_while_array": {
@@ -1251,6 +1303,50 @@
       "artifacts": [
         "xclbins-VisionAttention_hostWindowAttention_while_array_QWEN2_5-VISION-WINDOW",
         "xclbins-VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW"
+      ]
+    },
+    "Sweep_Next_Edit/check_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_check_decoding"
+      ]
+    },
+    "Sweep_Next_Edit/check_switches": {
+      "model_types": [
+        "SWEEP_NEXT_EDIT_1_5B",
+        "SWEEP_NEXT_EDIT_0_5B"
+      ],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
+        "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B"
+      ]
+    },
+    "Sweep_Next_Edit/decoding": {
+      "model_types": [
+        "SWEEP_NEXT_EDIT_1_5B",
+        "SWEEP_NEXT_EDIT_0_5B"
+      ],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B",
+        "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B"
+      ]
+    },
+    "Sweep_Next_Edit/prefill_attention_d64": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_prefill_attention_d64"
+      ]
+    },
+    "Sweep_Next_Edit/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_prefill_switches"
+      ]
+    },
+    "Sweep_Next_Edit/prefill_switches_0_5b": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_prefill_switches_0_5b"
       ]
     },
     "Whisper/decoder_mv_dequant_mv": {
@@ -1481,6 +1577,36 @@
         "xclbins-generic_decoding_layer_HUNYUAN_DENSE_1_8B",
         "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B",
         "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX"
+      ]
+    },
+    "qwen3_speech_decoding": {
+      "model_types": [
+        "QWEN3_ASR_1_7B_MIX",
+        "QWEN3_TTS_TALKER",
+        "QWEN3_TTS_CP"
+      ],
+      "artifacts": [
+        "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
+        "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP"
+      ]
+    },
+    "qwen3_speech_prefill_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_prefill_attention"
+      ]
+    },
+    "qwen3_speech_prefill_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_prefill_mm"
+      ]
+    },
+    "qwen3_speech_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_switches"
       ]
     },
     "generic_prefill_attention/attention_DH_128_GQA_1_2": {

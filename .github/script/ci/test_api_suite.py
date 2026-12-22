@@ -693,6 +693,64 @@ class ApiCaseSelection(unittest.TestCase):
                 {"suite": "api", "case": name, "model": "qwen3:0.6b", "tier": "full", "why": "full tier"}
                 for name in ("usage.non_stream", "usage.stream")])
 
+    def test_usage_reaches_the_server_restarted_after_a_run_all_crash(self) -> None:
+        # Issue #1590: flm serve crashed during run_all.py, the harness restarted it on a new
+        # port, and test_usage_contract.py still asked the old one.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            tests = root / "src" / "test"
+            (tests / "openai_api_test").mkdir(parents=True)
+            (tests / "openai_usage").mkdir(parents=True)
+            (tests / "openai_api_test" / "run_all.py").write_text(
+                "print('== test_connections')\n"
+                "print('PASS  test_connections.server_still_serves (0.1s)')\n"
+                "print('1 passed, 0 failed, 0 skipped')\n", encoding="utf-8")
+            (tests / "openai_api_test" / "test_auto_model.py").write_text("", encoding="utf-8")
+            (tests / "openai_usage" / "test_usage_contract.py").write_text(
+                'TIER = "core"\n'
+                "import json, sys\n"
+                "print('ARGV ' + json.dumps(sys.argv[1:]))\n"
+                "for n in (1, 2):\n"
+                "    print(f'Test {n}: usage')\n"
+                "    print(f'Test {n} PASSED')\n", encoding="utf-8")
+            results: list = []
+            server = _FakeServer(out_dir / "server-api.log")
+            server.log_path.write_text("", encoding="utf-8")
+
+            @contextmanager
+            def fake_server(name: str, args: list[str] | None = None, env: dict | None = None):
+                yield server
+
+            class _RestartingCase(_FakeCase):
+                def __init__(self, name: str) -> None:
+                    super().__init__()
+                    self.name = name
+
+                def __exit__(self, *exc) -> bool:
+                    if self.name == "openai_api_test":
+                        server.base_url = "http://127.0.0.1:63970"
+                    return False
+
+            ctx = SimpleNamespace(
+                tier="pr", label="windows-hipep-npu-runners", out_dir=out_dir, flm_bin="flm",
+                request_timeout=30.0, repo_root=root, results=results, server=fake_server,
+                record=results.append, deselected=[],
+                case=lambda suite, name, *a, **kw: _RestartingCase(name),
+                not_attempted=lambda *a, **kw: self.fail(f"unexpected not_attempted: {a}"),
+                plan=SimpleNamespace(suite=lambda name: ["qwen3:0.6b"],
+                                     model=lambda m: SimpleNamespace(always_thinks=False,
+                                                                     reasoning_budget=None)))
+            with mock.patch.object(api, "test_auto_model_rules_only"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                api.run(ctx)
+            log = (out_dir / "api-test_usage_contract-qwen3_0.6b.log").read_text(encoding="utf-8")
+            argv = json.loads(next(l for l in log.splitlines() if l.startswith("ARGV "))[5:])
+            self.assertEqual(argv[argv.index("--endpoint") + 1], "http://127.0.0.1:63970")
+            self.assertEqual([(r.case, r.status) for r in results if r.case.startswith("usage.")],
+                             [("usage.non_stream", PASS), ("usage.stream", PASS)])
+
     def _run_suite(self, run_all_source: str, modules: dict[str, str] | None = None,
                    **extra) -> tuple[SimpleNamespace, list[str]]:
         """api.run() for qwen3:0.6b on a pull request's Windows XRT job, with
@@ -1059,7 +1117,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 15)
+        self.assertEqual(len(manual), 16)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -1179,6 +1237,16 @@ class ApiModulesPlumbing(unittest.TestCase):
     detect-changes action, Build and Test's changes job and the test jobs
     that run the api suite, the npu-test action, run.py --api-modules."""
 
+    def setUp(self) -> None:
+        # As in ApiCaseSelection: no switch of the run that runs these tests
+        # leaks in. A release run sets FLM_CASE_TIERS=off for the whole
+        # workflow, which would make case_selection() pick every tier.
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CI_MQ_LIVE", "FLM_CASE_TIERS", "GITHUB_EVENT_NAME"):
+            os.environ.pop(name, None)
+
     def test_the_workflow_and_actions_hand_it_on(self) -> None:
         detect = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
         self.assertIn("  api-modules:\n", detect)
@@ -1286,6 +1354,7 @@ class ApiCaseTags(unittest.TestCase):
             "test_auto_model.default_and_null_preview_match_chat_default",
             "test_auto_model.dual_device_busy_bypass",
             "test_auto_model.pinned_named_promotion_vs_routed_deferred",
+            "test_auto_model.two_model_pinned_handoff_and_unavailable_control",
             "test_auto_model.disjoint_capabilities_return_404",
             "test_auto_model.q3_warm_r2t2_default_and_transcription",
             "test_auto_model.tool_image_history_routing",
@@ -1295,8 +1364,9 @@ class ApiCaseTags(unittest.TestCase):
 
     def test_run_all_runs_every_case_module_but_the_manual_ones(self) -> None:
         # test_backend_metadata needs a GPU server (see its docstring); test_rerank
-        # needs a reranking server, and the rerank suite runs it.
-        manual = {"test_backend_metadata", "test_rerank"}
+        # needs a reranking server, and the rerank suite runs it; test_tts needs a text-to-speech
+        # server, and the tts suite runs it.
+        manual = {"test_backend_metadata", "test_rerank", "test_tts"}
         self.assertEqual({m.__name__ for m in self.run_all.MODULES},
                          {m.__name__ for m in self.modules} - manual)
         # What the api suite reads from run_all.py's source to filter --all-tiers.

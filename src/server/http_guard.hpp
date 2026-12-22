@@ -62,7 +62,7 @@ inline bool requires_npu_access(const std::string& method, const std::string& pa
     if (method != "POST") return false;
     return path == "/api/generate" || path == "/api/chat" || path == "/api/embeddings" ||
            path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/responses" || path == "/v1/messages" ||
-           path == "/v1/audio/transcriptions" || path == "/v1/embeddings" ||
+           path == "/v1/audio/transcriptions" || path == "/v1/audio/speech" || path == "/v1/embeddings" ||
            path == "/v1/systemone" || path == "/v1/decisions" ||
            path == "/v1/rerank" || path == "/rerank" || path == "/v1/reranking" || path == "/api/rerank";
 }

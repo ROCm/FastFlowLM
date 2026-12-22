@@ -783,6 +783,16 @@ void test_report() {
     prefill(cache, e, seq(30000, 700), 0);
     rep = cache.report();
     CHECK(rep.dropped >= 1 && rep.saved.size() == 2 && rep.saved[0].slot == 3 && rep.saved[1].slot == 4);
+    CHECK(rep.end_snapshots);
+
+    // a cache that saves shared heads only says so: no request saves its own end
+    fake_engine e2;
+    PrefixSlotCache heads_only = make(e2, -1, 3);
+    heads_only.boundary_only = true;
+    heads_only.begin_report();
+    prefill(heads_only, e2, t1, 600);
+    rep = heads_only.report();
+    CHECK(!rep.end_snapshots && rep.saved.size() == 1 && rep.saved[0].boundary);
 }
 
 /// \brief a folder of its own for the spill tests, removed at the end

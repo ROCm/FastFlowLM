@@ -602,7 +602,11 @@ prompt_reuse_t AutoModel::_plan_reuse(const std::vector<int>& tokens, const std:
     const size_t dropped = std::accumulate(plan.skipped_media.begin(), plan.skipped_media.end(), size_t{0});
     if (dropped > 0) {
         header_print("FLM", "Prompt-cache hit: dropped " << plan.skipped_media[prompt_media_t::kImage] << " cached image(s) and "
-                            << plan.skipped_media[prompt_media_t::kAudio] << " cached audio clip(s) from payload");
+                            << plan.skipped_media[prompt_media_t::kAudio] << " cached audio clip(s)"
+                            << (plan.skipped_media[prompt_media_t::kVideo]
+                                    ? " and " + std::to_string(plan.skipped_media[prompt_media_t::kVideo]) + " cached video(s)"
+                                    : std::string())
+                            << " from payload");
     }
     return plan;
 }

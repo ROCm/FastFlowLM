@@ -107,27 +107,30 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 }
 
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
-// 8 Tier 0 + 18 Tier 1 + 13 Tier 2 + 30 Tier 3 + 14 Excluded = 83 baseline chat packages.
+// 92 current aie2p + HiPEP tag aliases (8/25/14/30/15); the CPU catalog drift check enforces coverage.
 constexpr std::array<std::string_view, 8> kTier0Tags = {
     "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
     "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
     "qwen3.8-flash-next-oga-hipep:125b-a6b",
 };
 
-constexpr std::array<std::string_view, 18> kTier1Tags = {
+constexpr std::array<std::string_view, 25> kTier1Tags = {
     "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
-    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
+    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b",
+    "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
     "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
     "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
     "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",
     "nemotron3.5-lightning-oga-hipep:30b-a3b", "step3.5-flash-oga-hipep:196b-a11b",
+    "flint1.1:40b-a2.5b", "minicpm-v-4.7-moe:35b-a3b", "muse-glimmer1.5:30b",
+    "muse-glimmer1.5-dflash2:30b",
 };
 
-constexpr std::array<std::string_view, 13> kTier2Tags = {
+constexpr std::array<std::string_view, 14> kTier2Tags = {
     "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b", "gemma4-mtp:e4b",
     "llama3.1:8b", "deepseek-r1:8b", "deepseek-r1-0528:8b", "qwen3:8b", "gpt-oss:20b",
     "gpt-oss-sg:20b", "qwen2.5-it-oga-hipep:14b", "qwen2.5-coder-it-oga-hipep:14b",
-    "gpt-oss-oga-hipep:120b",
+    "gpt-oss-oga-hipep:120b", "bonsai:8b",
 };
 
 constexpr std::array<std::string_view, 30> kTier3Tags = {
@@ -140,11 +143,12 @@ constexpr std::array<std::string_view, 30> kTier3Tags = {
     "minicpm-v-4.7-oga-hipep:1b",
 };
 
-constexpr std::array<std::string_view, 14> kExcludedTags = {
+constexpr std::array<std::string_view, 15> kExcludedTags = {
     "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
-    "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+    "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
 };
 
 template <size_t N>
@@ -846,6 +850,34 @@ std::pair<std::string, std::string> choose_from_eligible(
     return {pick_smallest(all_ptrs)->tag, "default-smallest"};
 }
 
+// In a mixed Core + reviewed (flm/oga-hipep) pool, first reduce the reviewed subset by
+// capability-tier ranking so a warm weaker-tier reviewed model never beats a stronger-tier
+// reviewed peer on non-Fast requests, then compare that winner against unreviewed Core
+// candidates with legacy size/warm ordering so Core packages are never demoted behind tiers.
+std::pair<std::string, std::string> choose_legacy_or_mixed(
+    const RequestSignals& signals,
+    const std::optional<DecisionAnswer>& decision,
+    bool is_hard,
+    bool is_background,
+    const std::vector<Candidate>& eligible,
+    const DeviceState& device_state) {
+    std::vector<Candidate> unscoped;
+    std::vector<Candidate> scoped;
+    for (const auto& c : eligible) {
+        if (is_capability_ranked_backend(c.backend)) scoped.push_back(c);
+        else unscoped.push_back(c);
+    }
+    if (!unscoped.empty() && scoped.size() > 1) {
+        const RequestClass req_class = classify_request(signals, decision);
+        const Candidate* best_scoped =
+            choose_capability_winner(req_class, scoped, device_state, signals.has_history);
+        std::vector<Candidate> reduced = std::move(unscoped);
+        if (best_scoped) reduced.push_back(*best_scoped);
+        return choose_from_eligible(signals, is_hard, is_background, reduced, device_state);
+    }
+    return choose_from_eligible(signals, is_hard, is_background, eligible, device_state);
+}
+
 }  // namespace
 
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
@@ -853,10 +885,16 @@ bool decision_can_change_winner(const RequestSignals& signals, const std::vector
     (void)settings;
     if (eligible.size() <= 1) return false;
     if (!pool_uses_capability_policy(eligible)) {
-        const std::string first = choose_from_eligible(signals, false, false, eligible, device_state).first;
-        if (choose_from_eligible(signals, false, true, eligible, device_state).first != first) return true;
-        if (choose_from_eligible(signals, true, false, eligible, device_state).first != first) return true;
-        if (choose_from_eligible(signals, true, true, eligible, device_state).first != first) return true;
+        const DecisionAnswer d_ef{Difficulty::Easy, 1.0, false, 1.0};
+        const DecisionAnswer d_et{Difficulty::Easy, 1.0, true, 1.0};
+        const DecisionAnswer d_mt{Difficulty::Medium, 1.0, true, 1.0};
+        const DecisionAnswer d_hf{Difficulty::Hard, 1.0, false, 1.0};
+        const DecisionAnswer d_ht{Difficulty::Hard, 1.0, true, 1.0};
+        const std::string first = choose_legacy_or_mixed(signals, d_ef, false, false, eligible, device_state).first;
+        if (choose_legacy_or_mixed(signals, d_et, false, true, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_mt, false, true, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_hf, true, false, eligible, device_state).first != first) return true;
+        if (choose_legacy_or_mixed(signals, d_ht, true, true, eligible, device_state).first != first) return true;
         return false;
     }
 
@@ -912,7 +950,7 @@ RouteResult select_route_from_eligible(const RequestSignals& signals,
             if (is_background) res.reasons.push_back("rule_background:non_streamed");
         }
 
-        auto [chosen, sub_rule] = choose_from_eligible(signals, is_hard, is_background, eligible, device_state);
+        auto [chosen, sub_rule] = choose_legacy_or_mixed(signals, decision, is_hard, is_background, eligible, device_state);
         res.ok = true;
         res.model = std::move(chosen);
         res.reasons.push_back("selected_by:" + sub_rule);

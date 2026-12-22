@@ -444,14 +444,29 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     std::vector<int> input_idx = this->get_input_idx(vision_mask, ids, (qwen3_5vl_image_payload_t*)payload);
 
     this->embed_prefetch(ids);
-    // a text prompt on the q8 table: its rows dequantized in parallel (each row as embed_forward does it);
-    // QWEN35_EMBED_SERIAL=1 keeps the per-token loop
+    // a text prompt on the q8 or bf16 table: its rows looked up in parallel per 512-row chunk so layer 0's input norm,
+    // z projection and alpha/beta overlap with embedding (embed_layer0). QWEN35_EMBED_SERIAL=1 keeps the per-token loop;
+    // QWEN35_NO_L0_OPT=1 disables the bf16 embed_layer0 path.
     static const bool embed_serial = std::getenv("QWEN35_EMBED_SERIAL") != nullptr;
+    static const bool no_l0_opt = std::getenv("QWEN35_NO_L0_OPT") != nullptr;
     const bool text_only = payload == nullptr || std::none_of(vision_mask.begin(), vision_mask.end(), [](bool v) { return v; });
     if (!this->embedding && this->embedding_q8 && text_only && !embed_serial) {
         // per 512 rows, layer 0's input norm and z projection started as each chunk is embedded (embed_layer0)
         auto embed = [&](int r0, int r1) {
             this->embedding_q8->forward_rows(ids.data() + r0, r1 - r0, hidden_states.data() + (size_t)r0 * desc.D, 8);
+        };
+        if (!pctx->embed_layer0(hidden_states, L_in, embed, rms_weights[0], proj_weights[0], alpha_proj_cpu[0],
+                                beta_proj_cpu[0], rope_rms_weights[0]))
+            embed(0, L_in);
+    } else if (this->embedding && text_only && !embed_serial && !no_l0_opt) {
+        const bf16* emb_w = this->embedding->w.data();
+        bf16* hs_ptr = hidden_states.data();
+        const int* id_ptr = ids.data();
+        const size_t D = desc.D;
+        auto embed = [hs_ptr, id_ptr, emb_w, D](int r0, int r1) {
+            #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
+            for (int l = r0; l < r1; l++)
+                std::memcpy(hs_ptr + (size_t)l * D, emb_w + (size_t)id_ptr[l] * D, D * sizeof(bf16));
         };
         if (!pctx->embed_layer0(hidden_states, L_in, embed, rms_weights[0], proj_weights[0], alpha_proj_cpu[0],
                                 beta_proj_cpu[0], rope_rms_weights[0]))
@@ -487,16 +502,36 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     static const bool no_last_trunc = std::getenv("QWEN35_NO_LAST_TRUNC") != nullptr;
     const int last_layer = desc.num_hidden_layers - 1;
     const int last_from = no_last_trunc || spec_tapped(last_layer) ? 0 : (L_in - 1) / 512 * 512;
+    // deferring a tapped layer's pack_tap into the following linear layer's ~6.5 ms conv_mm+group0 wait hides it
+    // completely without stealing cycles from the last MLP chunk; QWEN35_NO_TAP_DEFER=1 runs it inline as before
+    static const bool no_tap_defer = std::getenv("QWEN35_NO_TAP_DEFER") != nullptr;
+    std::function<void()> pending_tap;
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
+        const bool defer_tap = !no_tap_defer && spec_tapped(layer_idx)
+            && layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1);
+        bool tap_done = false;
+        auto tap_chunk = defer_tap
+            ? std::function<void(int, int, bool)>{}
+            : spec_tap_chunk_fn(layer_idx, hidden_states.data(), L_in, this->current_context_length, tap_done);
         auto ret = pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length,
                                  layer_idx + 1 < desc.num_hidden_layers ? rms_weights[layer_idx + 1].data() : nullptr,
                                  layer_idx == last_layer ? last_from : 0,
                                  layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &alpha_proj_cpu[layer_idx + 1] : nullptr,
                                  layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &beta_proj_cpu[layer_idx + 1] : nullptr,
                                  layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &rope_rms_weights[layer_idx + 1] : nullptr,
-                                 layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &proj_weights[layer_idx + 1] : nullptr);
+                                 layer_idx + 1 < desc.num_hidden_layers ? &proj_weights[layer_idx + 1] : nullptr,
+                                 tap_chunk,
+                                 pending_tap ? &pending_tap : nullptr);
+        if (pending_tap) { pending_tap(); pending_tap = {}; }
         // the drafter's taps: hidden_states holds this layer's output
-        spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
+        if (defer_tap) {
+            const bf16* hs_ptr = hidden_states.data();
+            const int l_in = L_in, pos0 = this->current_context_length;
+            pending_tap = [this, layer_idx, hs_ptr, l_in, pos0]() {
+                this->spec_taps(layer_idx, hs_ptr, l_in, pos0);
+            };
+        } else if (tap_done) spec_taps_finish(layer_idx, L_in, this->current_context_length);
+        else spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
 
         // buffer<bf16> ref;
         // aref.load_weights(ref, "layer_output");
@@ -508,8 +543,12 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
         // );
         // exit(0);
     }
+    if (pending_tap) { pending_tap(); pending_tap = {}; }
+    // the decode setup for the new length (~2.7 ms on the host) while lm_head runs, as forward() does;
+    // QWEN35_NO_LM_OVERLAP=1 runs them one after the other
+    static const bool lm_serial = std::getenv("QWEN35_NO_LM_OVERLAP") != nullptr;
     // the drafter's k / v rows of the prompt while the array holds the mm overlay
-    spec_prime(L_in, this->current_context_length);
+    spec_prime(L_in, this->current_context_length, !lm_serial);
 
     buffer<bf16> predict = hidden_states_2d[L_in - 1];
     // the lm_head weights are written and flushed once in load_weights: flushing them again (~350 MB of cache lines)
@@ -519,9 +558,6 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
 #ifdef QWEN35_DECODE_PROF
     auto vp3 = DP_NOW();
 #endif
-    // the decode setup for the new length (~2.7 ms on the host) while lm_head runs, as forward() does;
-    // QWEN35_NO_LM_OVERLAP=1 runs them one after the other
-    static const bool lm_serial = std::getenv("QWEN35_NO_LM_OVERLAP") != nullptr;
     if (lm_serial) {
         get_logits(predict);
         this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
@@ -529,6 +565,7 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
         memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
         this->x.sync_to_device();
         this->lm_head_start();
+        this->spec_prime_sync();
         this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
         this->lm_head_wait();
         this->logits.sync_from_device();
@@ -658,25 +695,29 @@ int qwen3_5vl_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
     header_print_r("FLM", "Reading state at context length " + std::to_string(length) + ", K/V rows from " + std::to_string(kv_from));
     const size_t rows = static_cast<size_t>(length - kv_from);
     for (int i = 0; i < desc.num_hidden_layers; i++) {
-        this->kv_caches[i].sync_from_device();
         if (!is_attn_layer(i)) {
+            this->kv_caches[i].sync_from_device();
             if (st->state[i].size() != this->kv_caches[i].size()) st->state[i] = buffer<bf16>(this->kv_caches[i].size());
             memcpy(st->state[i].data(), this->kv_caches[i].data(), this->kv_caches[i].size() * sizeof(bf16));
+            this->kv_caches[i].sync_to_device();
         }
         else if (rows > 0) {
             // K rows then V rows, one DK / DV row per position; the V half starts at the middle of the buffer
+            const size_t k_off = static_cast<size_t>(kv_from) * desc.DK * sizeof(bf16);
+            const size_t k_bytes = rows * desc.DK * sizeof(bf16);
+            const size_t v_off = ((this->kv_caches[i].size() / 2) + static_cast<size_t>(kv_from) * desc.DV) * sizeof(bf16);
+            const size_t v_bytes = rows * desc.DV * sizeof(bf16);
+            this->kv_caches[i].sync_range_from_device_exact(k_off, k_bytes);
+            this->kv_caches[i].sync_range_from_device_exact(v_off, v_bytes);
             if (st->kv_k[i].size() != rows * desc.DK) st->kv_k[i] = buffer<bf16>(rows * desc.DK);
             if (st->kv_v[i].size() != rows * desc.DV) st->kv_v[i] = buffer<bf16>(rows * desc.DV);
-            memcpy(st->kv_k[i].data(), this->kv_caches[i].data() + static_cast<size_t>(kv_from) * desc.DK, rows * desc.DK * sizeof(bf16));
-            memcpy(st->kv_v[i].data(), this->kv_caches[i].data() + (this->kv_caches[i].size() / 2) + static_cast<size_t>(kv_from) * desc.DV, rows * desc.DV * sizeof(bf16));
+            memcpy(st->kv_k[i].data(), this->kv_caches[i].data() + static_cast<size_t>(kv_from) * desc.DK, k_bytes);
+            memcpy(st->kv_v[i].data(), this->kv_caches[i].data() + (this->kv_caches[i].size() / 2) + static_cast<size_t>(kv_from) * desc.DV, v_bytes);
         }
         else {
             // nothing to keep: a reused state must not hold rows of its previous contents
             st->kv_k[i] = buffer<bf16>();
             st->kv_v[i] = buffer<bf16>();
-        }
-        if (!is_attn_layer(i)) {
-            this->kv_caches[i].sync_to_device();
         }
     }
     st->filled = true;
@@ -837,6 +878,12 @@ buffer<bf16> qwen3_5vl_npu::forward(int ids){
 }
 
 buffer<bf16> qwen3_5vl_npu::prefill(std::vector<int>& ids, void* payload){
+    // a few text tokens (the think preamble that starts a speculative reply) as one verify block: ~0.1 s where the
+    // prefill costs ~1 s at any length, and the block's taps continue the drafter's window
+    if (payload == nullptr && this->_impl->spec_force_fits((int)ids.size())) {
+        qwen3_5vl_array_lock array(true);
+        if (this->_impl->spec_force(ids)) return this->_impl->logits_valid;
+    }
     // warm switches need the array to themselves from the first layer to the last (qwen3_5vl_launch.hpp)
     qwen3_5vl_array_lock array(this->_impl->dll.ready || (this->_impl->pctx && this->_impl->pctx->ll.ready) ||
                                (this->_impl->qwen3_5vl_image_encoder && this->_impl->qwen3_5vl_image_encoder->vll.ready));

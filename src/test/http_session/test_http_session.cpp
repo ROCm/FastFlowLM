@@ -4,6 +4,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -1063,6 +1064,7 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     std::promise<std::shared_ptr<CancellationToken>> entered;
     auto owner = entered.get_future();
     std::atomic<bool> handed_over{false};
+    std::atomic<std::size_t> discovery_active_requests{0};
     WebServer server("127.0.0.1", 0, false);
     if (dedicated) {
         server.set_single_local_chat();
@@ -1094,11 +1096,15 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
             const json body = take_request_body(req, session);
             reply(json{{"cancelled", server.cancel_request(body.at("request_id").get<std::string>())}});
         });
-    const auto echo = [](const auto&, auto reply, auto, auto, auto) { reply("reachable"); };
+    const auto echo = [&](const auto&, auto reply, auto, auto, auto) {
+        discovery_active_requests = server.get_active_requests();
+        reply("reachable");
+    };
     server.register_handler("GET", "/v1/models", echo);
     server.register_handler("GET", "/health", echo);
     const char* siblings[] = {"/v1/responses", "/v1/messages", "/api/generate", "/v1/completions", "/api/show",
-                              "/api/pull", "/v1/decisions", "/v1/embeddings", "/v1/rerank", "/future-route"};
+                              "/api/pull", "/v1/decisions", "/v1/embeddings", "/v1/rerank", "/v1/audio/speech",
+                              "/future-route"};
     for (const auto* path : siblings) server.register_handler("POST", path, echo);
     server.start();
     net::io_context io;
@@ -1126,6 +1132,7 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
         auto peer = connect(io, server);
         send(peer, std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         require(response(peer, 200).body() == "reachable", "discovery lost while chat was running");
+        if (dedicated) require(discovery_active_requests == 1, "discovery entered the active Chat map");
     }
     if (dedicated) {
         // With no waiting space, a validated Chat must see overload. Bad
@@ -1155,6 +1162,50 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     server.stop();
 }
 
+// POST /api/cancel names its target by the request_id in its body, the field every request is tracked
+// by: the cancel reaches that request instead of replacing its entry and cancelling itself.
+void cancel_by_request_id() {
+    std::promise<void> started;
+    std::promise<bool> outcome;
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.register_handler("POST", "/work", [&](const auto&, auto reply, auto, auto, auto token) {
+        started.set_value();
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!token->cancelled() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(2ms);
+        outcome.set_value(token->cancelled());
+        reply(json{{"done", true}});
+    });
+    server.register_handler("POST", "/api/cancel", [&](const auto& request, auto reply, auto, auto session, auto) {
+        const json body = take_request_body(request, session);
+        reply(json{{"cancelled", server.cancel_request(body.at("request_id").get<std::string>())}});
+    });
+    server.start();
+    net::io_context io;
+    const auto post = [&](const char* path, const json& body) {
+        auto peer = connect(io, server);
+        const auto bytes = body.dump();
+        send(peer, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" +
+                       "Content-Type: application/json\r\nContent-Length: " + std::to_string(bytes.size()) +
+                       "\r\n\r\n" + bytes);
+        return peer;
+    };
+    const auto cancel = [&](const char* id) {
+        auto peer = post("/api/cancel", json{{"request_id", id}});
+        return json::parse(response(peer, 200).body()).at("cancelled").get<bool>();
+    };
+
+    require(!cancel("nobody"), "cancelling an unknown request_id answered cancelled: true");
+    auto work = post("/work", json{{"request_id", "job-1"}});
+    require(started.get_future().wait_for(2s) == std::future_status::ready, "the request to cancel never started");
+    require(cancel("job-1"), "cancelling a running request answered cancelled: false");
+    auto cancelled = outcome.get_future();
+    require(cancelled.wait_for(2s) == std::future_status::ready && cancelled.get(),
+            "the cancel did not reach the request it names");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
@@ -1176,7 +1227,8 @@ int main() {
              {"streaming_handoff_shutdown", [] { streaming_handoff(true); }},
              {"control_during_two_turns", control_during_two_turns},
              {"ordinary_close_cancels_before_writing", [] { ordinary_close_cancels_before_writing(false); }},
-             {"single_local_disconnect", [] { ordinary_close_cancels_before_writing(true); }}}) {
+             {"single_local_disconnect", [] { ordinary_close_cancels_before_writing(true); }},
+             {"cancel_by_request_id", cancel_by_request_id}}) {
         try {
             test();
         } catch (const std::exception& e) {

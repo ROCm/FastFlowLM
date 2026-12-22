@@ -62,14 +62,14 @@ inline void pack16u(__m512i u, uint8_t* d0, uint8_t* d1) {
     const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(bias, e), 23));
     const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_castsi512_ps(u), scale),
                                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    alignas(16) uint8_t m[16];
-    _mm_store_si128((__m128i*)m, _mm512_maskz_cvtsepi32_epi8(live, q));
-    alignas(64) uint32_t ev[16];
-    _mm512_store_si512(ev, _mm512_maskz_mov_epi32(live, e));
-    d0[0] = (uint8_t)ev[0];
-    memcpy(d0 + 1, m, 8);
-    d1[0] = (uint8_t)ev[8];
-    memcpy(d1 + 1, m + 8, 8);
+    const __m128i mv = _mm512_maskz_cvtsepi32_epi8(live, q);
+    const __m512i em = _mm512_maskz_mov_epi32(live, e);
+    d0[0] = (uint8_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(em));
+    const uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(mv);
+    memcpy(d0 + 1, &m0, 8);
+    d1[0] = (uint8_t)_mm_cvtsi128_si32(_mm512_extracti32x4_epi32(em, 2));
+    const uint64_t m1 = (uint64_t)_mm_extract_epi64(mv, 1);
+    memcpy(d1 + 1, &m1, 8);
 }
 inline void pack16(const uint16_t* src, uint8_t* d0, uint8_t* d1) {
     pack16u(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)src)), 16), d0, d1);
@@ -100,14 +100,96 @@ inline void gated_pack_row(uint8_t* dst, uint32_t r, const bf16* x, const bf16* 
     }
 }
 
+/// n (<= 8) rows of an 8-row group at dst (x_bytes(8, D)) = rms_norm(x, w), optionally doing x += add in place first,
+/// and writing bf16 normed rows to h_out when non-null; padding rows [n, 8) are zeroed in dst (and h_out).
+/// K-tiled in 256-col blocks (4 rows at a time) so dst (2.3 KB/tile) and w stay L1D-resident without 4K-alias conflicts
+/// and each dst cache line is written once; bit-exact with norm_pack_row.
+inline void norm_pack_group(uint8_t* dst, int n, bf16* x_base, const bf16* add_base, const bf16* w, bf16* h_base, uint32_t D) {
+    assert(D % 16 == 0 && n >= 0 && n <= 8);
+    const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+    float inv_rms_v[8];
+    for (int r = 0; r < n; r++) {
+        bf16* x = x_base + (size_t)r * D;
+        __m512 sum_xx = _mm512_setzero_ps();
+        if (add_base) {
+            const bf16* add = add_base + (size_t)r * D;
+            for (uint32_t i = 0; i < D; i += 16) {
+                __m512 av = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(add + i)));
+                __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + i)));
+                __m512 s = _mm512_add_ps(av, xv);
+                __m512i sb = _mm512_castps_si512(s);
+                _mm256_storeu_si256((__m256i*)(x + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(sb, 16)));
+                __m512 xt = _mm512_castsi512_ps(_mm512_and_si512(sb, hi));
+                sum_xx = _mm512_fmadd_ps(xt, xt, sum_xx);
+            }
+        } else {
+            for (uint32_t i = 0; i < D; i += 16) {
+                __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + i)));
+                sum_xx = _mm512_fmadd_ps(xv, xv, sum_xx);
+            }
+        }
+        inv_rms_v[r] = 1.0f / sqrtf(_mm512_reduce_add_ps(sum_xx) / (float)D + 1e-6f);
+    }
+    constexpr uint32_t KT = 256;
+    for (uint32_t i0 = 0; i0 < D; i0 += KT) {
+        const uint32_t i1 = std::min(D, i0 + KT);
+        for (int rb = 0; rb < n; rb += 4) {
+            const int re = std::min(n, rb + 4);
+            uint8_t* dt = dst + (size_t)(i0 / 8) * TILE_BYTES;
+            if (h_base) {
+                for (uint32_t i = i0; i < i1; i += 16, dt += 2 * TILE_BYTES) {
+                    const __m512 wv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(w + i)));
+                    for (int r = rb; r < re; r++) {
+                        const __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x_base + (size_t)r * D + i)));
+                        const __m512 yv = _mm512_mul_ps(_mm512_mul_ps(wv, xv), _mm512_set1_ps(inv_rms_v[r]));
+                        const __m512i yb = _mm512_castps_si512(yv);
+                        _mm256_storeu_si256((__m256i*)(h_base + (size_t)r * D + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(yb, 16)));
+                        pack16u(_mm512_and_si512(yb, hi), dt + r * 9, dt + TILE_BYTES + r * 9);
+                    }
+                }
+            } else {
+                for (uint32_t i = i0; i < i1; i += 16, dt += 2 * TILE_BYTES) {
+                    const __m512 wv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(w + i)));
+                    for (int r = rb; r < re; r++) {
+                        const __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x_base + (size_t)r * D + i)));
+                        const __m512 yv = _mm512_mul_ps(_mm512_mul_ps(wv, xv), _mm512_set1_ps(inv_rms_v[r]));
+                        pack16u(_mm512_and_si512(_mm512_castps_si512(yv), hi), dt + r * 9, dt + TILE_BYTES + r * 9);
+                    }
+                }
+            }
+        }
+        if (n < 8) {
+            for (uint32_t kt = i0 / 8; kt < i1 / 8; kt++)
+                memset(dst + (size_t)kt * TILE_BYTES + n * 9, 0, (size_t)(8 - n) * 9);
+        }
+    }
+    if (h_base && n < 8) memset(h_base + (size_t)n * D, 0, (size_t)(8 - n) * D * sizeof(bf16));
+}
+
+/// row r (< 8) of the 8-row group at dst (x_bytes(8, D)) = bf16(a * b) packed directly into bfp16 tiles.
+/// Bit-exact with cpu_func::_elementwise_mul + pack_group (D a multiple of 16).
+inline void mul_pack_row(uint8_t* dst, uint32_t r, const bf16* a, const bf16* b, uint32_t D) {
+    assert(D % 16 == 0);
+    const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+    uint8_t* d = dst + r * 9;
+    for (uint32_t i = 0; i < D; i += 16, d += 2 * TILE_BYTES) {
+        __m512 av = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(a + i)));
+        __m512 bv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(b + i)));
+        pack16u(_mm512_and_si512(_mm512_castps_si512(_mm512_mul_ps(av, bv)), hi), d, d + TILE_BYTES);
+    }
+}
+
 /// 8 rows of x (bf16 [8][Din], row major) -> their x_bytes(8, Din) bytes of the x operand (Din a multiple of 16)
 inline void pack_group(uint8_t* dst, const bf16* x, uint32_t Din) {
     assert(Din % 16 == 0);
-    const uint32_t kt_n = Din / 8;
-    for (uint32_t r = 0; r < 8; r++) {
-        const uint16_t* src = (const uint16_t*)x + (size_t)r * Din;
-        uint8_t* d = dst + r * 9;
-        for (uint32_t kt = 0; kt < kt_n; kt += 2, src += 16, d += 2 * TILE_BYTES) pack16(src, d, d + TILE_BYTES);
+    constexpr uint32_t KT = 256;
+    for (uint32_t i0 = 0; i0 < Din; i0 += KT) {
+        const uint32_t i1 = std::min(Din, i0 + KT);
+        for (uint32_t r = 0; r < 8; r++) {
+            const uint16_t* src = (const uint16_t*)x + (size_t)r * Din + i0;
+            uint8_t* d = dst + (size_t)(i0 / 8) * TILE_BYTES + r * 9;
+            for (uint32_t i = i0; i < i1; i += 16, src += 16, d += 2 * TILE_BYTES) pack16(src, d, d + TILE_BYTES);
+        }
     }
 }
 
@@ -138,11 +220,13 @@ struct seg { uint32_t cols; size_t base; uint32_t pitch = 0; };
 inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
     const bool glu = act == 3 || act == 5;
     if (rows % ROUND_M || Din % K_SLICE || act < 0 || act > 5 || act == 4) return false;
+    // the weight BD repeats once per k slice, and a BD repeats fewer than 64 times (npu_dma_memcpy_nd exits)
+    if (Din / K_SLICE >= 64) return false;
     if (Dout % ROUND_N && !(Dout % ROUND_N == 512 && !glu && Dout >= 3 * 512)) return false;
     return true;
 }
 
-/// rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
+/// rows a multiple of 512, Din of 256 (below 64 x 256), Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
 /// offsets in bytes (w, x) / elements (y)
 ///   act 0 none, 1 silu: y[:, n] = act(x . w[n]); several segments (act 0, every one a multiple of 1024 columns)
 ///   act 5: GLU, weights in slabs [up 512 | gate 512] (as load_linear_weights stores the up/gate projection), y =
@@ -262,15 +346,33 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
 
     const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
     const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0;
-    for (uint32_t rm = 0; rm < rounds_m; rm++) {
+    // rn-outer keeps one weight slice (~2.4-4.7 MB) hot in L3 across all rm rounds instead of streaming the full
+    // projection weight matrix rounds_m times from DRAM; QWEN35_NO_RN_OUTER=1 restores the rm-outer order
+    static const bool rn_outer = std::getenv("QWEN35_NO_RN_OUTER") == nullptr;
+    if (rn_outer && rounds_m > 1 && rounds_n > 1) {
         if (half)
-            emit(rm, [](uint32_t c) { return 2 * (c % 4); }, 1, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
+            for (uint32_t rm = 0; rm < rounds_m; rm++)
+                emit(rm, [](uint32_t c) { return 2 * (c % 4); }, 1, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
         for (uint32_t rn = 0; rn < rounds_n; rn++) {
-            if (glu)
-                emit(rm, [&](uint32_t c) { return 16 * rn + c; }, 8, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
-            else
-                emit(rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; }, 1,
-                     [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
+            for (uint32_t rm = 0; rm < rounds_m; rm++) {
+                if (glu)
+                    emit(rm, [&](uint32_t c) { return 16 * rn + c; }, 8, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
+                else
+                    emit(rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; }, 1,
+                         [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
+            }
+        }
+    } else {
+        for (uint32_t rm = 0; rm < rounds_m; rm++) {
+            if (half)
+                emit(rm, [](uint32_t c) { return 2 * (c % 4); }, 1, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
+            for (uint32_t rn = 0; rn < rounds_n; rn++) {
+                if (glu)
+                    emit(rm, [&](uint32_t c) { return 16 * rn + c; }, 8, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
+                else
+                    emit(rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; }, 1,
+                         [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
+            }
         }
     }
     for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);

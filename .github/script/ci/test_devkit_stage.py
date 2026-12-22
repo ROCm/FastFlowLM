@@ -9,6 +9,7 @@ devkit_stage.main."""
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import io
@@ -23,6 +24,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import devkit_overlay  # noqa: E402
 import devkit_stage as st  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 
@@ -135,7 +137,8 @@ class StageCase(unittest.TestCase):
         text = buf.getvalue()
         outputs = dict(line.split("=", 1) for line in text.splitlines()
                        if "=" in line and line.split("=", 1)[0] in ("staged", "suites", "hrx-suites", "families",
-                                                                    "required", "hrx-required", "count"))
+                                                                    "one-model-families", "required",
+                                                                    "hrx-required", "kernel-models", "count"))
         return code, text, outputs
 
     def manifest(self, os_name: str, runtime: str) -> ds.Manifest:
@@ -189,21 +192,29 @@ class Engines(StageCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(sorted(self.tree("lin", "hrx")), ["src/lib/hrx/libnewm_npu.so",
                                                            "src/xclbins/NewM-1B-NPU2/layer.xclbin"])
-        self.assertEqual(out["families"], "newm")
+        # The staged engine's family is tested through one model, and its
+        # staged kernels' model is a kernel model (npu_test plan.py requires
+        # one per family), as changes.py gives a pull request's.
+        self.assertEqual((out["families"], out["one-model-families"], out["kernel-models"], out["required"]),
+                         ("", "newm", "newm:1b", ""))
 
     def test_a_new_model(self):
         """newm_npu has no file in src/lib and newm:1b none in src/xclbins
         yet: allowed, as engines.json and kernel_assignment.json declare
-        them, and recorded as new; the new model is required."""
+        them, and recorded as new; the new model is required (changes.py
+        new_models), and its family, whose catalog entry the change adds,
+        tested in full (changes.py families)."""
         self.add_new_model()
-        code, text, out = self.stage(families="newm", kernels=["newm:1b"])
+        code, text, out = self.stage("--new-models", "newm:1b", "--product-families", "newm", families="newm",
+                                     kernels=["newm:1b"])
         self.assertEqual(code, 0, text)
         self.assertEqual({e.repo_path: e.new for e in self.manifest("linux", "hrx").files},
                          {"src/lib/hrx/libnewm_npu.so": True, "src/xclbins/NewM-1B-NPU2/layer.xclbin": True})
         # The unassigned file beside the new kernel is not staged.
         self.assertEqual(sorted(self.tree("win", "xrt")), ["src/lib/xrt/newm_npu.dll", "src/lib/xrt/newm_npu.lib",
                                                            "src/xclbins/NewM-1B-NPU2/layer.xclbin"])
-        self.assertEqual(out["required"], "newm:1b")
+        self.assertEqual((out["required"], out["hrx-required"], out["families"], out["one-model-families"]),
+                         ("newm:1b", "newm:1b", "newm", ""))
         self.assertIn("7 file(s) new to src/ (pending their swap)", text)
 
     def test_missing_library_stages_nothing(self):
@@ -291,8 +302,70 @@ class Kernels(StageCase):
         # Not assigned (newm:1b here), or served elsewhere: never staged.
         self.assertIn("newm:1b: no kernel_assignment.json entry", text)
         self.assertIn("smolvla:500m: not an NPU catalog model", text)
-        # The staged kernels' models are required.
-        self.assertEqual(out["required"], "qwen3:0.6b")
+        # The staged kernel runs on its model, a kernel model: npu_test
+        # plan.py requires it, so it is not required here.
+        self.assertEqual((out["kernel-models"], out["required"]), ("qwen3:0.6b", ""))
+
+    def add_shared_kernels(self) -> None:
+        """big:8b (another family, 8 GB) ships the artifact of qwen3:0.6b's
+        attn.xclbin (0.6 GB), and a layer.xclbin of its own; the dev kit
+        rebuilt both artifacts."""
+        assignment, catalog = json.loads(json.dumps(ASSIGNMENT)), json.loads(json.dumps(CATALOG))
+        assignment["models"]["big:8b"] = {"folder": "Big-8B-NPU2",
+                                          "kernels": {"attn.xclbin": "xclbins-a", "layer.xclbin": "xclbins-b"}}
+        catalog["models"]["qwen3"]["0.6b"]["size"] = 6e8
+        catalog["models"]["big"] = {"8b": {"name": "Big-8B-NPU2", "size": 8e9, "details": {"family": "big"}}}
+        self.write_json("flm-dev-kit/FLM_Xclbin/kernel_assignment.json", assignment)
+        self.write_json("src/model_list.json", catalog)
+        for rel, text in (("Big-8B-NPU2/attn.xclbin", "attn"), ("Big-8B-NPU2/layer.xclbin", "layer")):
+            self.write(f"src/xclbins/{rel}", f"old {text}")
+            self.write_xclbin(rel, f"new {text}")
+
+    def write_xclbin(self, rel: str, text: str) -> None:
+        p = self.xclbins / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def test_each_staged_output_runs_on_the_smallest_model_that_loads_it(self):
+        """xclbins-a, staged into both folders, runs on qwen3:0.6b alone;
+        xclbins-b, big:8b's own, on big:8b. One model per family would run
+        big:8b for both."""
+        self.add_shared_kernels()
+        code, text, out = self.stage(families="", kernels=["big:8b", "qwen3:0.6b"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual(sorted(self.tree("lin", "xrt")), ["src/xclbins/Big-8B-NPU2/attn.xclbin",
+                                                           "src/xclbins/Big-8B-NPU2/layer.xclbin",
+                                                           "src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin"])
+        self.assertEqual(out["kernel-models"], "big:8b,qwen3:0.6b")
+        self.assertIn("staged kernels: 2 build output(s) loaded by 2 catalog model(s), each run on the smallest "
+                      "that loads it unless a model the run tests anyway does: big:8b for xclbins-b; qwen3:0.6b for "
+                      "xclbins-a", text)
+        # big:8b's layer alone: big:8b; the shared one alone, staged into big:8b's folder only
+        # (qwen3:0.6b loads its shipped copy): big:8b as well.
+        shutil.rmtree(self.xclbins / "Qwen3-0.6B-NPU2")
+        code, text, out = self.stage(families="", kernels=["big:8b", "qwen3:0.6b"])
+        self.assertEqual((code, out["kernel-models"]), (0, "big:8b"), text)
+        # A model the run tests anyway covers the outputs it loads: big:8b, its family in full or
+        # a new model, both; qwen3:0.6b, among the product's kernel models, the shared one.
+        self.write_xclbin("Qwen3-0.6B-NPU2/attn.xclbin", "new attn")
+        for extra, kernels in ((("--product-families", "big"), ""),
+                               (("--new-models", "big:8b"), ""),
+                               (("--product-kernel-models", "qwen3:0.6b"), "big:8b,qwen3:0.6b")):
+            with self.subTest(extra=extra):
+                code, text, out = self.stage(*extra, families="", kernels=["big:8b", "qwen3:0.6b"])
+                self.assertEqual((code, out["kernel-models"]), (0, kernels), text)
+
+    def test_the_same_rule_as_changes_py(self):
+        """Committed by the swap, the staged kernels are changed src/xclbins
+        files to changes.py, which runs them on the same models."""
+        self.add_shared_kernels()
+        code, text, out = self.stage(families="", kernels=["big:8b", "qwen3:0.6b"])
+        self.assertEqual(code, 0, text)
+        files = sorted(self.tree("lin", "xrt"))
+        d = st.changes.decide(files, None, (self.repo / "src/model_list.json").read_text(encoding="utf-8"),
+                              repo=self.repo, pull_request=True)
+        d.pull_request = True
+        self.assertEqual(d.outputs()["kernel_models"], out["kernel-models"])
 
     def test_unsafe_folder(self):
         bad = json.loads(json.dumps(ASSIGNMENT))
@@ -339,14 +412,22 @@ class Selection(StageCase):
         self.assertEqual(out["suites"], "chat,prefix_cache,api,decision,asr")
         self.assertEqual(out["hrx-suites"], "chat,prefix_cache,decision,asr")
         self.assertEqual(out["families"], "d3")
-        self.assertEqual(out["required"], "d3:lite,qwen3:0.6b")
+        self.assertEqual((out["required"], out["kernel-models"]), ("d3:lite", "qwen3:0.6b"))
         # The staged engines' families choose suites too; HRX skips api.
         self.add_new_model()
         code, text, out = self.stage("--suites", "api", "--product-families", "d3", families="newm",
                                      kernels=["newm:1b"])
         self.assertEqual(code, 0, text)
-        self.assertEqual((out["suites"], out["hrx-suites"], out["families"]),
-                         ("chat,prefix_cache,api", "chat,prefix_cache", "d3,newm"))
+        self.assertEqual((out["suites"], out["hrx-suites"], out["families"], out["one-model-families"]),
+                         ("chat,prefix_cache,api", "chat,prefix_cache", "d3", "newm"))
+        # The product's one-model families and kernel models join the dev
+        # kit's; a family tested in full is in neither.
+        code, text, out = self.stage("--suites", "api", "--product-families", "d3", "--one-model-families",
+                                     "lfm3,d3", "--product-kernel-models", "qwen3:0.6b", families="newm",
+                                     kernels=["newm:1b"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out["families"], out["one-model-families"], out["kernel-models"]),
+                         ("d3", "lfm3,newm", "newm:1b,qwen3:0.6b"))
 
     def test_every_suite_stays_every_suite(self):
         code, _, out = self.stage("--suites", "all")
@@ -384,11 +465,12 @@ class Selection(StageCase):
 
     def test_jobs_that_run_a_panel_get_no_unpicked_models(self):
         """--panel: test jobs that run a panel on this pull request
-        (changes.py panel) load the panel's models only; the merge queue
-        loads the other staged engines."""
+        (changes.py panel; the stand-in, model, beside the touched families
+        too) load the panel's models only; the merge queue loads the other
+        staged engines."""
         unpicked = {"qwen3": None}
         no_suite_model = {k: {"pr": []} for k in st.SUITE_MODELS}
-        for panel, required in (("server", ""), ("http", ""), ("", "qwen3:0.6b")):
+        for panel, required in (("server", ""), ("http", ""), ("model", ""), ("", "qwen3:0.6b")):
             with self.subTest(panel=panel):
                 with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
                     code, text, out = self.stage("--panel", panel)
@@ -444,6 +526,208 @@ class Selection(StageCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(out["required"], "d3:lite,qwen3:0.6b")
         self.assertTrue(self.manifest("linux", "xrt").full_refresh)
+        # It splits nothing: the staged engines' families in full, every
+        # model required, no one-model family or kernel model.
+        self.add_new_model()
+        code, text, out = self.stage("--require-all", "--full-refresh", "--product-families", "d3",
+                                     "--one-model-families", "lfm3", "--product-kernel-models", "d3:lite",
+                                     families="newm", kernels=["newm:1b"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out["families"], out["one-model-families"], out["kernel-models"], out["required"]),
+                         ("d3,newm", "", "", "d3:lite,newm:1b,qwen3:0.6b"))
+
+    def select(self, catalog: dict, engines, families: set, kernels: list, staged: tuple = (),
+               assignment: dict | None = None, **given) -> dict:
+        """select()'s outputs for a staging that staged an engine library and
+        the kernel files staged (repo paths) for kernels, with assignment
+        (kernel_assignment.json's models); its notes in self.notes."""
+        args = argparse.Namespace(suites="none", product_families="", one_model_families="",
+                                  product_kernel_models="", new_models="", require_all=False, full_refresh=False,
+                                  runtimes="xrt,hrx", panel="")
+        vars(args).update(given)
+        files = [st.Staged("engine", "src/lib/xrt/libx.so", Path("libx.so"), "devkit-libs-lin-xrt", "libx.so")]
+        files += [st.Staged("kernel", p, Path(p), ds.XCLBINS_ARTIFACT, p[len("src/xclbins/"):]) for p in staged]
+        plan = st.Plan(files={("linux", "xrt"): files})
+        units, every = devkit_overlay.units_to_overlay(engines, families)
+        st.select(plan, catalog, engines, families, every, units, kernels, args, assignment)
+        self.notes = plan.notes
+        return plan.outputs
+
+    # PR 1551's dev-kit kernels (Build and Test run 50328288730): the 19
+    # builds devkit_xclbin_plan.py --mode changed planned (its lm_head,
+    # lm_head8, dflash2 and verify sources, the Qwen3.8 verify kernels, every
+    # build of qwen3.5:9b's changed assignment entry), staged into the slots
+    # holding one of them of the nine models devkit-xclbins gave kernels (its
+    # bench-models, PR1551_SERVED).
+    PR1551_BUILDS = (
+        "xclbins-MM_host7_mt_variant_bias_QWEN3_5_9B-VISION-MM", "xclbins-Qwen3_5_conv1d_prefill",
+        "xclbins-Qwen3_5_dflash2_layer", "xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill",
+        "xclbins-Qwen3_5_gated_attention_prefill", "xclbins-Qwen3_5_lm_head8",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B", "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B", "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B", "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K",
+        "xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_9B", "xclbins-Qwen3_5_verify_switches",
+        "xclbins-Qwen3_5_verify_switches_9b", "xclbins-Qwen3_8_gate_delta_net_verify",
+        "xclbins-Qwen3_8_gated_attention_verify",
+        "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_9B-VISION-ATTENTION",
+        "xclbins-dequant_mm_512x512x512")
+    PR1551_SERVED = ("minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b", "minicpm-v-4.7:1b", "qwen3.5:0.8b",
+                     "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.8-mtp:27b")
+
+    def test_pr_1551(self):
+        """#1551's devkit-stage: the qwen3_5vl and d3 engines staged
+        (devkit_families d3, qwen3.5, qwen3.5-dflash2), the kernels of nine
+        models, a new qwen3.5-dflash2:9b (its family in families, a catalog
+        change). The staged engines' families come out one model each, not
+        every d3 and qwen3.5 model. The staged kernels' outputs run on
+        qwen3.5:0.8b (the 0.8B lm_head, which minicpm-v-4.7:1b and
+        minicpm-ocr:1.0 ship too), qwen3.5:2b (the 2B lm_head, which
+        minicpm-v-4.7-moe:35b-a3b and qwen3.6-moe:35b-a3b ship) and
+        qwen3.8-mtp:27b (the Qwen3.8 verify kernels); the draft packages the
+        run tests in full load the 4B's and 9B's folders, and with them every
+        other output. One model per family of the nine ran the 22 GB and
+        35 GB MoE models for the 2B lm_head."""
+        catalog = devkit_overlay.npu_catalog(REPO / "src")
+        engines = st.changes.load_devkit_engines()
+        assignment = st.changes.load_assignment(
+            (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        missing = [m for m in self.PR1551_SERVED if m not in catalog or m not in assignment]
+        if missing or engines is None:
+            self.skipTest(f"the checkout's catalog, assignment or engines.json lacks #1551's models: {missing}")
+        # The entry the pull request adds: a draft package that names its base's folder.
+        catalog.setdefault("qwen3.5-dflash2:9b", {
+            "name": "Qwen3.5-9B-DFlash2-NPU2", "base_model": "qwen3.5:9b", "xclbin_folder": "Qwen3.5-9B-NPU2",
+            "size": 1104819663, "supported_platforms": ["aie2p"], "details": {"family": "qwen3.5-dflash2"}})
+        staged = tuple(sorted({f"src/xclbins/{assignment[m]['folder']}/{slot}" for m in self.PR1551_SERVED
+                               for slot, art in assignment[m]["kernels"].items() if art in self.PR1551_BUILDS}))
+        out = self.select(catalog, engines, {"d3", "qwen3.5", "qwen3.5-dflash2"}, list(self.PR1551_SERVED), staged,
+                          assignment, suites="all", product_families="qwen3.5-dflash2",
+                          new_models="qwen3.5-dflash2:9b", panel="model")
+        self.assertEqual({k: out[k] for k in ("suites", "families", "one-model-families", "required",
+                                              "hrx-required", "kernel-models")},
+                         {"suites": "all", "families": "qwen3.5-dflash2", "one-model-families": "d3,qwen3.5",
+                          "required": "qwen3.5-dflash2:9b", "hrx-required": "qwen3.5-dflash2:9b",
+                          "kernel-models": "qwen3.5:0.8b,qwen3.5:2b,qwen3.8-mtp:27b"})
+        note = next(n for n in self.notes if n.startswith("staged kernels: "))
+        self.assertIn("qwen3.5:2b for xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B;", note)
+        self.assertIn("on models the run tests anyway (qwen3.5-dflash2:4b, qwen3.5-dflash2:9b)", note)
+
+    def test_speculative_kernels_and_designs(self):
+        """On the checkout's catalog and assignment: a staged verify kernel,
+        which the base's entry assigns but only a draft package loads
+        (changes.DRAFT_ONLY_SLOTS), runs on the smallest draft package that
+        loads it (the 9B's on ornith1.5-dflash:9b), not on a base or an
+        alias that is no draft package (qwen4-lowmem:35b-a3b, ornith1.5:9b,
+        which runs the 9B's other staged kernels); the
+        Qwen3.8 MTP head, which a DFlash2 drafter replaces
+        (changes.UNDRAFTED_SLOTS), on qwen3.8-mtp:27b though the draft
+        package over it runs in full; and an artifact of several designs,
+        parakeet_tdt/dec_loop's, staged into v2's dec_loop.xclbin and
+        dec_loop_e.xclbin and v3's dec_loop_v3.xclbin, on both models
+        (changes.slot_outputs)."""
+        catalog = devkit_overlay.npu_catalog(REPO / "src")
+        engines = st.changes.load_devkit_engines()
+        assignment = st.changes.load_assignment(
+            (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        for served, staged, given, kernels in (
+                (["qwen4:35b-a3b"], ("Qwen4-35B-A3B-NPU2/verify.xclbin",), {}, "qwen4-dflash2:35b-a3b"),
+                (["qwen3.5:4b"], ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", "Qwen3.5-4B-NPU2/verify.xclbin"), {},
+                 "qwen3.5-dflash2:4b"),
+                (["qwen3.5:9b"], ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", "Qwen3.5-9B-NPU2/verify.xclbin",
+                                  "Qwen3.5-9B-NPU2/layer.xclbin"), {}, "ornith1.5-dflash:9b,ornith1.5:9b"),
+                (["lfm3:1.7b"], ("LFM3-1.7B-NPU2/dspark.xclbin", "LFM3-1.7B-NPU2/lm_head_8.xclbin",
+                                 "LFM3-1.7B-NPU2/verify.xclbin", "LFM3-1.7B-NPU2/layer.xclbin"), {},
+                 "lfm3-dspark:1.7b,lfm3:1.7b"),
+                (["qwen3.8-mtp:27b"], ("Qwen3.8-27B-NPU2/MTP_layer.xclbin", "Qwen3.8-27B-NPU2/lm_head_8.xclbin"),
+                 {"product_families": "qwen3.8-dflash2"}, "qwen3.8-mtp:27b"),
+                (["parakeet-tdt-v2:0.6b", "parakeet-tdt-v3:0.6b"],
+                 ("Parakeet-TDT-0.6B-v2-NPU2/dec_loop.xclbin", "Parakeet-TDT-0.6B-v2-NPU2/dec_loop_e.xclbin",
+                  "Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin"), {}, "parakeet-tdt-v2:0.6b,parakeet-tdt-v3:0.6b")):
+            missing = [m for m in served if m not in catalog or m not in assignment]
+            if missing or engines is None:
+                self.skipTest(f"the checkout's catalog, assignment or engines.json lacks {missing}")
+            with self.subTest(staged=staged):
+                out = self.select(catalog, engines, set(), served, tuple(f"src/xclbins/{p}" for p in staged),
+                                  assignment, **given)
+                self.assertEqual(out["kernel-models"], kernels, self.notes)
+
+    def test_a_model_of_another_family_its_drafting_engine_runs(self):
+        """A model of a family of its own with a folder and an entry of its
+        own copied from qwen3.5:9b's, whose family engines.json puts on the
+        Qwen3.5 engine (as ornith1.5's), loads its folder's verify kernels
+        no more than the 9B does (changes.kernel_loads goes by the engine's
+        families): the 9B's verify artifact staged into both folders runs on
+        the smallest draft package over the 9B's folder (ornith1.5-dflash:9b),
+        though the model downloads less, and the model's other staged kernel
+        on the model."""
+        catalog = devkit_overlay.npu_catalog(REPO / "src")
+        assignment = st.changes.load_assignment(
+            (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
+        data = json.loads((REPO / st.changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        unit = next((e for e in data["engines"].values() if "qwen3.5" in e["families"]), None)
+        if not {"qwen3.5:9b", "qwen3.5-dflash2:9b"} <= set(catalog) or "qwen3.5:9b" not in assignment or not unit:
+            self.skipTest("the checkout's catalog, assignment or engines.json lacks qwen3.5:9b's")
+        catalog["tuned:9b"] = dict(catalog["qwen3.5:9b"], name="Tuned-9B-NPU2", size=5e9, details={"family": "tuned"})
+        catalog["tuned:9b"].pop("xclbin_folder", None)
+        assignment = dict(assignment, **{"tuned:9b": dict(assignment["qwen3.5:9b"], folder="Tuned-9B-NPU2")})
+        unit["families"].append("tuned")
+        unit["models"].append("tuned:9b")
+        engines = st.changes.DevkitEngines.parse(json.dumps(data))
+        staged = tuple(f"src/xclbins/{folder}/{slot}" for folder in ("Qwen3.5-9B-NPU2", "Tuned-9B-NPU2")
+                       for slot in ("verify.xclbin", "qwen3_5_verify.switches"))
+        out = self.select(catalog, engines, set(), ["qwen3.5:9b", "tuned:9b"],
+                          staged + ("src/xclbins/Tuned-9B-NPU2/layer.xclbin",), assignment)
+        self.assertEqual(out["kernel-models"], "ornith1.5-dflash:9b,tuned:9b", self.notes)
+        note = next(n for n in self.notes if n.startswith("staged kernels: "))
+        verify = assignment["qwen3.5:9b"]["kernels"]["verify.xclbin"]
+        self.assertIn(f"ornith1.5-dflash:9b for {verify}/qwen3_5_verify.switches, {verify}/verify.xclbin;", note)
+
+    def test_a_draft_family_of_two_kinds_of_drafter_stays_in_full(self):
+        """A family whose frontend serves two kinds of drafter
+        (changes.TWO_DRAFTER_FAMILIES) is tested in full when its engine is
+        staged or its models load a staged kernel: one model would test one
+        kind. Its models, tested anyway, run the kernels they load."""
+        draft = sorted(st.changes.TWO_DRAFTER_FAMILIES)[0]
+        engines = st.changes.DevkitEngines(shared=frozenset(), engines={
+            "base_npu": {"families": ["base", draft], "models": []},
+            "other_npu": {"families": ["other"], "models": []}})
+        catalog = {"base:1b": {"name": "Base", "size": 2, "details": {"family": "base"}},
+                   "mtp:1b": {"name": "Mtp", "size": 1, "details": {"family": draft}}}
+        assignment = {"base:1b": {"folder": "Base", "kernels": {"k.xclbin": "xclbins-k", "b.xclbin": "xclbins-b"}},
+                      "mtp:1b": {"folder": "Mtp", "kernels": {"k.xclbin": "xclbins-k"}}}
+        staged = ("src/xclbins/Base/b.xclbin", "src/xclbins/Base/k.xclbin", "src/xclbins/Mtp/k.xclbin")
+        for families in ({"base", draft}, set()):
+            with self.subTest(families=families):
+                out = self.select(catalog, engines, families, ["base:1b", "mtp:1b"], staged, assignment,
+                                  one_model_families=draft)
+                self.assertEqual((out["families"], out["one-model-families"], out["kernel-models"], out["required"]),
+                                 (draft, "base" if families else "", "base:1b", ""))
+                self.assertIn("1 on models the run tests anyway (mtp:1b)", self.notes[0])
+
+    def test_an_output_that_cannot_be_told_falls_back(self):
+        """No assignment, or two entries of a folder that put different
+        artifacts in a staged slot: one model per family of the models the
+        kernels were staged for, PR_CHAT's pick when it is one of them, as
+        before, and a note says so."""
+        engines = st.changes.DevkitEngines(shared=frozenset(), engines={})
+        catalog = {m: {"name": m, "size": size, "details": {"family": m.split(":")[0]}}
+                   for m, size in (("qwen3:0.6b", 6), ("qwen3:8b", 8), ("qwen3:1.7b", 1.7), ("big:8b", 8))}
+        good = {"qwen3:8b": {"folder": "qwen3:8b", "kernels": {"a.xclbin": "xclbins-a"}},
+                "qwen3:0.6b": {"folder": "qwen3:0.6b", "kernels": {"a.xclbin": "xclbins-a"}},
+                "big:8b": {"folder": "big:8b", "kernels": {"a.xclbin": "xclbins-a"}}}
+        disagree = dict(good, other={"folder": "big:8b", "kernels": {"a.xclbin": "xclbins-z"}})
+        staged = ("src/xclbins/big:8b/a.xclbin", "src/xclbins/qwen3:0.6b/a.xclbin", "src/xclbins/qwen3:8b/a.xclbin")
+        served = ["big:8b", "qwen3:0.6b", "qwen3:8b"]
+        self.assertEqual(self.select(catalog, engines, set(), served, staged, good)["kernel-models"], "qwen3:0.6b")
+        for assignment in (None, disagree):
+            with self.subTest(assignment=assignment):
+                out = self.select(catalog, engines, set(), served, staged, assignment)
+                self.assertEqual(out["kernel-models"], "big:8b,qwen3:0.6b")
+                self.assertIn("a staged kernel's output cannot be told", "\n".join(self.notes))
+        # PR_CHAT's pick for the family, though another of the models is smaller.
+        with mock.patch.dict(st.PR_CHAT, {"qwen3": "qwen3:8b"}):
+            out = self.select(catalog, engines, set(), served + ["qwen3:1.7b"], staged, None)
+        self.assertEqual(out["kernel-models"], "big:8b,qwen3:8b")
 
     def test_nothing_to_stage(self):
         code, text, out = self.stage(families="", kernels=["smolvla:500m"])

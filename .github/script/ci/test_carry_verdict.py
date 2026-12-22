@@ -4,17 +4,20 @@
 python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
 The GitHub API is FakeApi (carry_verdict.Api, whose _get answers its
-requests from in-memory runs and the jobs of each attempt of them); git
-is real, on throwaway repositories with a bare "origin", where each run's
-merge commit is made as GitHub makes refs/pull/<n>/merge. Once main moved
-since the anchor, the delta is git's merge of main (git merge-tree
---write-tree, git 2.38): those tests skip on an older git. The workflow
-tests read build-and-test.yml, its conditions evaluated with
-test_merge_queue.py's evaluator."""
+requests from in-memory runs and the jobs of each attempt of them, and
+whose _text a job's log); JobLog tests the real Api's log download
+against a local server, and HarnessLines checks FAIL_LINE against what
+the npu_test harness prints. git is real, on throwaway repositories with
+a bare "origin", where each run's merge commit is made as GitHub makes
+refs/pull/<n>/merge. Once main moved since the anchor, the delta is
+git's merge of main (git merge-tree --write-tree, git 2.38): those tests
+skip on an older git. The workflow tests read build-and-test.yml, its
+conditions evaluated with test_merge_queue.py's evaluator."""
 
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -24,7 +27,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -35,7 +39,9 @@ import changes  # noqa: E402
 import ci_select  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 from test_devkit_swap import MERGE_TREE, NEEDS_MERGE_TREE, rmtree  # noqa: E402
-from test_merge_queue import EVENTS, context, evaluate, job, read, step, truthy, value  # noqa: E402
+from test_merge_queue import EVENTS, context, evaluate, job, permissions, read, step, truthy, value  # noqa: E402
+sys.path.insert(0, str(HERE.parent))
+from npu_test import harness  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]
 WORKFLOW = REPO_ROOT / ".github/workflows/build-and-test.yml"
@@ -78,21 +84,62 @@ def jobs(summary: str = "success", npu: bool = True) -> list:
                   else [{"name": n, "conclusion": "skipped"} for n in skipped])
 
 
+def stopped(name: str, job_id: int, conclusion: str = "cancelled") -> dict:
+    """A job the cancel of its run stopped once a runner had taken it, as
+    the API lists it: with its runner and its steps. With conclusion
+    "success", one that ran to the end, listed the same way."""
+    return {"id": job_id, "name": name, "conclusion": conclusion, "runner_name": "npu-runner",
+            "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test", "conclusion": conclusion}]}
+
+
+def logged(*lines: str, end: str = "\n") -> str:
+    """A job's log as GitHub serves it: the runner's timestamp before each
+    line (end "\r\n" for a Windows runner's)."""
+    return "".join(f"2026-12-16T10:00:{i:02d}.1234567Z {line}{end}" for i, line in enumerate(lines))
+
+
+# Lines of an NPU test job's log: cases the npu_test harness recorded, as it
+# prints them (HarnessLines checks they are its own), a known failure as a
+# WARN.
+CASE_PASS = "  PASS chat/stream-two-turns [qwen3:0.6b] (2.1s)"
+CASE_SKIP = "  SKIP chat/vision-photo [qwen3:0.6b] (0.0s): pr tier: the photo case of this family runs nightly"
+CASE_WARN = "  WARN asr/wer [whisper-v3:turbo] (12.0s): WER 0.31 above the expected 0.25"
+CASE_KNOWN = ("  WARN api/test_reasoning.think_on_nonstream [qwen3:0.6b] (3.4s): known failure until 2026-12-31 "
+              "(https://github.com/o/r/issues/1, @o): the model stopped after thinking without an answer")
+CASE_FAIL = "  FAIL api/test_tool_calls.parallel [qwen3:0.6b] (5.2s): no tool call in the reply"
+FIRST_FAIL = "FAIL api/test_tool_calls.parallel [qwen3:0.6b]"
+
+
 class FakeApi(cv.Api):
     """carry_verdict.Api whose _get answers its two requests from a list of
     runs and, by run id, the jobs of each attempt (a job's run_attempt, 1
-    when unset). The runs: those of the branch, the newest first, whatever
-    their event, workflow or age, which GitHub's filters would leave out,
-    so that find_anchor's own checks of them are tested too
+    when unset), and whose _text answers the third, a job's log, from logs
+    (job id -> its text, or the error reading it raises; GitHub has no log
+    for a job not there). The runs: those of the branch, the newest first,
+    whatever their event, workflow or age, which GitHub's filters would
+    leave out, so that find_anchor's own checks of them are tested too
     (test_what_it_asks_github checks the filters asked for). A run's jobs,
     as GitHub lists them: of its latest attempt (filter=latest, the
     default: each job's last run) or of every attempt, the oldest first
     (filter=all). Records each request as (path, params) and each call as
-    ("runs", branch) or ("jobs", run id)."""
+    ("runs", branch), ("jobs", run id) or ("log", job id)."""
 
     def __init__(self):
         super().__init__(REPO, "token")
-        self.runs, self.jobs_by_run, self.calls, self.requests = [], {}, [], []
+        self.runs, self.jobs_by_run, self.logs, self.calls, self.requests = [], {}, {}, [], []
+
+    def _text(self, path):
+        self.requests.append((path, {}))
+        job_id = path.removeprefix("actions/jobs/").removesuffix("/logs")
+        if path != f"actions/jobs/{job_id}/logs" or not job_id.isdigit():
+            raise AssertionError(f"FakeApi: no text at {path}")
+        self.calls.append(("log", int(job_id)))
+        text = self.logs.get(int(job_id))
+        if isinstance(text, Exception):
+            raise text
+        if text is None:
+            raise ds.SwapError(f"GitHub API {path}: HTTP 404")
+        return text
 
     def _get(self, path, params=None):
         params = dict(params or {})
@@ -214,7 +261,8 @@ class Case(unittest.TestCase):
     def judge(self, *extra: str, mode: str = "", event: str = "pull_request", head_repo: str = REPO,
               attempt: str = "1", run_id: int = RUN) -> tuple[dict, str]:
         """(the report output, the log) of this run: the head as it is,
-        merged into main's tip and checked out, as the changes job has it."""
+        merged into main's tip and checked out, as the carry-verdict job has
+        it."""
         merge = self.merge_ref() if event == "pull_request" else ""
         head = self.head()
         if merge:
@@ -269,6 +317,19 @@ class Anchor(Case):
         self.assertEqual(self.api.requests, [
             (f"actions/workflows/{cv.WORKFLOW}/runs",
              {"event": "pull_request", "branch": "feature", "created": ">=2026-12-09", "per_page": 100, "page": 1}),
+            ("actions/runs/100/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1})])
+        # Past a run cancelled while an NPU test job ran, the log of that
+        # job too, by its id.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        self.api.jobs_by_run["150"] = [stopped(j["name"], 1501) if j["name"] == "Test Windows XRT" else j
+                                       for j in jobs("failure")]
+        self.api.logs[1501] = logged(CASE_PASS)
+        self.api.requests.clear()
+        self.assert_carries()
+        self.assertEqual(self.api.requests[1:], [
+            ("actions/runs/150/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1}),
+            ("actions/jobs/1501/logs", {}),
             ("actions/runs/100/jobs", {"filter": "latest", "per_page": ds.JOBS_PER_PAGE, "page": 1})])
 
     def test_the_newest_earlier_run_that_passed(self):
@@ -350,6 +411,198 @@ class Anchor(Case):
         self.api.jobs_by_run["100"] = jobs("cancelled")
         self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) did not pass its summary job (not "
                              "found); run 100 (head ", "did not pass its summary job (cancelled))")
+
+    def test_a_run_cancelled_before_a_job_failed_is_passed_over(self):
+        # As GitHub lists a run a newer push cancelled: the run concluded
+        # cancelled, its test jobs cancelled, and summary, which runs
+        # whatever happens, failed on them.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        cancelled = [dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j for j in jobs("failure")]
+        self.api.jobs_by_run["150"] = cancelled
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        # A failed bench job does not count: summary only warns about it.
+        self.api.jobs_by_run["150"] = cancelled + [{"name": f"{ds.BENCH_JOB_PREFIX}bench", "conclusion": "failure"}]
+        self.assert_carries(100)
+        # Named among the runs passed over when nothing older qualifies.
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) was cancelled before any job failed "
+                             "(its summary job: failure); run 100 (head ")
+
+    def test_a_failed_carry_verdict_job_does_not_count(self):
+        # The carry-verdict job continues on error and fails no run, but can
+        # still fail outside its steps (Set up job, a lost runner), as
+        # devkit_swap.check_jobs has it: a run cancelled with it as the only
+        # failed job besides summary was cancelled before any job failed.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        cancelled = [dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j for j in jobs("failure")]
+        self.api.jobs_by_run["150"] = cancelled + [{"name": ds.CARRY_VERDICT_JOB, "conclusion": "failure"}]
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) was cancelled before any job failed "
+                             "(its summary job: failure); run 100 (head ")
+
+    def test_a_cancelled_run_in_which_a_job_failed_ends_the_search(self):
+        # The cancel came after a test job had failed (or timed out): what
+        # the run tested failed, so no older run's verdict is carried past
+        # it, cancelled or not.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        head = self.head()[:10]
+        for how in ("failure", "timed_out"):
+            with self.subTest(job=how):
+                self.api.jobs_by_run["150"] = [
+                    dict(j, conclusion=how) if j["name"] == "Test Linux XRT portable"
+                    else dict(j, conclusion="cancelled") if j["name"].startswith("Test ") else j
+                    for j in jobs("failure")]
+                self.assert_no_carry(f"run 150 (head {head}) failed its summary job (failure): no older run's")
+        # A run that concluded failure, not cancelled, ends it as before.
+        self.api.runs[-1]["conclusion"] = "failure"
+        self.api.jobs_by_run["150"] = jobs("failure")
+        self.assert_no_carry(f"run 150 (head {head}) failed its summary job (failure): no older run's")
+
+    def test_a_run_cancelled_after_its_summary_job_passed(self):
+        # The cancel landed once summary had passed, the carry-verdict job
+        # still going (summary needs every job but that one): GitHub
+        # concludes the run cancelled, but summary waited for every test job
+        # and passed, so the run's verdict is a pass. Its summary did not
+        # fail, so job_problems judges it: the anchor when an NPU test job
+        # passed.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, conclusion="cancelled")
+        late = [{"name": ds.CARRY_VERDICT_JOB, "conclusion": "cancelled"}]
+        self.api.jobs_by_run["150"] = jobs() + late
+        self.assertEqual(self.assert_carries(150)["delta"], {})
+        # Passed over when it ran no NPU test, as a draft's run is.
+        self.api.jobs_by_run["150"] = jobs(npu=False) + late
+        self.assertEqual(sorted(self.assert_carries(100)["delta"]), ["docs/notes.md"])
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {self.head()[:10]}) ran no NPU test job (a draft without "
+                             "run-npu, a verified swap, or nothing to test); run 100 (head ")
+
+    def cancelled_mid_test(self, logs: dict) -> str:
+        """Run 150 of a docs push, cancelled while its Test Linux XRT
+        portable (job 1501), Test Windows XRT (job 1502) and MSI smoke test
+        (job 1503, no NPU test) ran and before a runner took its Test
+        Windows HIPEP, its chat parts done (passed, listed with their
+        runner and steps, as the API lists a job that ran: jobs 16xx, no
+        log here): its summary failed on them. logs: job id -> its log. The
+        head, as the report names it."""
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.ran(150, summary="failure", conclusion="cancelled")
+        ids = {"Test Linux XRT portable": 1501, "Test Windows XRT": 1502, "MSI smoke test (hosted)": 1503}
+        self.api.jobs_by_run["150"] = [
+            stopped(j["name"], ids[j["name"]]) if j["name"] in ids
+            else dict(j, conclusion="cancelled") if j["name"].startswith("Test Windows HIPEP")
+            else stopped(j["name"], 1600 + k, "success") if j["name"].startswith("Test ") else j
+            for k, j in enumerate(jobs("failure"))]
+        self.api.logs.update(logs)
+        return self.head()[:10]
+
+    def test_a_case_failed_before_the_cancel_ends_the_search(self):
+        # A test job that had failed a case concludes cancelled when the
+        # cancel lands before its last suite ran: the npu_test harness fails
+        # its job only once every suite has run. What it tested failed, so
+        # no older run's verdict is carried past it. Only the logs of the
+        # NPU test jobs the cancel stopped are read, up to the first FAIL.
+        second = CASE_FAIL.replace("parallel", "required")
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_KNOWN, CASE_FAIL, second),
+                                        1502: logged(CASE_PASS, end="\r\n")})
+        report = self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled after its Test Linux XRT "
+                                      f"portable (job 1501) had failed a case ({FIRST_FAIL}): no older run's verdict "
+                                      "is carried past it)")
+        self.assertIsNone(report["anchor"])
+        self.assertEqual(self.api.calls, [("runs", "feature"), ("jobs", 150), ("log", 1501)])
+        # In a Windows job's log (CRLF), with a case name with spaces and no
+        # detail, after a log with none.
+        self.api.logs.update({1501: logged(CASE_PASS, CASE_SKIP),
+                              1502: logged(CASE_WARN, "  FAIL setup/new model [x:1] (0.0s)", end="\r\n")})
+        self.assert_no_carry(f"run 150 (head {head}) was cancelled after its Test Windows XRT (job 1502) had failed a "
+                             "case (FAIL setup/new model [x:1]): no older run's verdict is carried past it")
+
+    def test_a_cancelled_run_whose_test_jobs_failed_no_case_is_passed_over(self):
+        # PASS, SKIP and WARN lines only, a known failure among them (the
+        # harness records it as a WARN): the run was cancelled before
+        # anything failed.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_KNOWN, CASE_WARN),
+                                        1502: logged(CASE_SKIP, CASE_PASS, end="\r\n")})
+        self.assertEqual(self.assert_carries(100)["delta"]["docs/notes.md"],
+                         {"since": "changed", "is": "documentation"})
+        self.assertEqual(self.api.calls, [("runs", "feature"), ("jobs", 150), ("log", 1501), ("log", 1502),
+                                          ("jobs", 100)])
+        self.api.jobs_by_run["100"] = jobs("cancelled")
+        self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled before any job failed (its summary "
+                             "job: failure; no FAIL in the logs of the 2 NPU test job(s) it stopped); run 100 (head ")
+
+    def test_a_log_that_cannot_be_read_ends_the_search(self):
+        # Whether a case had failed is not known: GitHub has no log (it
+        # expired), the API failed, or the jobs list gave no job id.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS)})
+        self.assert_no_carry(f"(newest first: run 150 (head {head}) was cancelled, and the log of its Test Windows XRT "
+                             "(job 1502), which the cancel stopped, cannot be read to tell whether a case had failed "
+                             "(GitHub API actions/jobs/1502/logs: HTTP 404): no older run's verdict is carried past "
+                             "it)")
+        self.api.logs[1502] = ds.SwapError("GitHub API actions/jobs/1502/logs: HTTP 502")
+        self.assert_no_carry("(job 1502), which the cancel stopped, cannot be read to tell whether a case had failed "
+                             "(GitHub API actions/jobs/1502/logs: HTTP 502): no older run's")
+        self.api.logs[1502] = logged(CASE_PASS)
+        del next(j for j in self.api.jobs_by_run["150"] if j["name"] == "Test Windows XRT")["id"]
+        self.assert_no_carry("the log of its Test Windows XRT (job None), which the cancel stopped, cannot be read to "
+                             "tell whether a case had failed (the jobs list gives no id)")
+
+    def test_at_most_twenty_job_logs_are_read(self):
+        # Each run cancelled by the next push while eight NPU test jobs ran.
+        self.commit({"docs/notes.md": b"x\n"}, "docs")
+        tests = ["Test Linux XRT portable", "Test Linux XRT portable (chat)", "Test Linux HRX portable",
+                 "Test Linux HRX portable (chat)", "Test Windows XRT", "Test Windows XRT (chat)", "Test Windows HRX",
+                 "Test Windows HRX (chat)"]
+        for run_id in (101, 102, 103):
+            self.ran(run_id, summary="failure", conclusion="cancelled")
+            self.api.jobs_by_run[str(run_id)] = [j for j in jobs("failure") if not j["name"].startswith("Test ")] + [
+                stopped(name, run_id * 10 + i) for i, name in enumerate(tests)]
+            self.api.logs.update({run_id * 10 + i: logged(CASE_PASS) for i in range(len(tests))})
+        head = self.head()[:10]
+        self.assertEqual(cv.MAX_LOGS, 20)
+        self.assert_no_carry(f"run 102 (head {head}) was cancelled before any job failed (its summary job: failure; no "
+                             f"FAIL in the logs of the 8 NPU test job(s) it stopped); run 101 (head {head}) and older: "
+                             "no more than 20 job logs are read (the run's cancel stopped 8 NPU test job(s))")
+        self.assertEqual([c for c in self.api.calls if c[0] == "log"],
+                         [("log", i) for i in [*range(1030, 1038), *range(1020, 1028)]])
+        with mock.patch.object(cv, "MAX_LOGS", 24):
+            self.assert_carries(100)
+
+    def test_a_run_that_has_not_completed_ends_the_search(self):
+        # A newer run of the pull request cancels it as it starts, and the
+        # run completes once its jobs have stopped and its summary job ran,
+        # which can be after this run's judge reads it: whether it failed
+        # (here a case had) is not known yet, so no older run's verdict is
+        # carried past it, and nothing of it is read.
+        head = self.cancelled_mid_test({1501: logged(CASE_PASS, CASE_FAIL), 1502: logged(CASE_PASS)})
+        self.api.runs[-1].update(status="in_progress", conclusion=None)
+        report = self.assert_no_carry(f"(newest first: run 150 (head {head}) has not completed (in_progress; a newer "
+                                      "run is cancelling it), so whether it failed is not known yet: no older run's "
+                                      "verdict is carried past it)")
+        self.assertIsNone(report["anchor"])
+        self.assertEqual(self.api.calls, [("runs", "feature")])
+        # Once it has completed, it is judged.
+        self.api.runs[-1].update(status="completed", conclusion="cancelled")
+        self.assert_no_carry(f"run 150 (head {head}) was cancelled after its Test Linux XRT portable (job 1501) had "
+                             f"failed a case ({FIRST_FAIL})")
+        # One not of the pull request is passed over, completed or not:
+        # another pull request's on the branch, or one of a head
+        # force-pushed away.
+        self.api.runs[-1].update(status="queued", conclusion=None)
+        for w in self.api.runs[-1]["referenced_workflows"]:
+            w["ref"] = "refs/pull/8/merge"
+        self.assert_carries(100)
+        for w in self.api.runs[-1]["referenced_workflows"]:
+            w["ref"] = f"refs/pull/{PR}/merge"
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.commit({"docs/notes.md": b"y\n"}, "docs, again")
+        self.assert_carries(100)
 
     @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
     def test_a_run_that_failed_with_mains_change(self):
@@ -434,7 +687,7 @@ class Anchor(Case):
 
     def test_a_run_still_going_or_of_another_kind_is_no_anchor(self):
         self.api.runs[0]["status"] = "in_progress"
-        self.assert_no_carry("has not completed (in_progress)")
+        self.assert_no_carry("run 100 (head ", "has not completed (in_progress; a newer run is cancelling it)")
         self.api.runs[0].update(status="completed", event="workflow_dispatch")
         self.assert_no_carry("is a workflow_dispatch run")
         self.api.runs[0].update(event="pull_request", path=".github/workflows/other.yml")
@@ -455,7 +708,7 @@ class Anchor(Case):
         self.assertEqual([c for c in self.api.calls if c[0] == "jobs"], [("jobs", i) for i in range(112, 102, -1)])
 
     def test_its_merge_commit_is_fetched(self):
-        # The changes job's clone has the run's merge commit from no ref.
+        # The carry-verdict job's clone has the run's merge commit from no ref.
         other = self.tmp / "other"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True)
         self.git("push", "-q", "origin", "feature")
@@ -477,6 +730,191 @@ class Anchor(Case):
         self.assert_no_carry("run 100's merge commit 0123456789 cannot be fetched")
         self.api.runs[0]["referenced_workflows"][0]["sha"] = self.base
         self.assert_no_carry(f"run 100's merge commit {self.base[:10]} is no merge of its head")
+
+
+class HarnessLines(unittest.TestCase):
+    """FAIL_LINE against what the npu_test harness prints for each case it
+    records (harness.Context.record), as a job log has it."""
+
+    def printed(self, *results) -> list:
+        """The lines the harness prints for results, with one known
+        failure: api test_reasoning.* on qwen3:0.6b, until 2026-12-31."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        ctx = harness.Context(flm_bin="flm", label="linux-xrt-portable", tier="pr", plan=None, out_dir=tmp,
+                              request_timeout=1)
+        ctx.known = harness.KnownFailures([{"suite": "api", "case": "test_reasoning.*", "models": ["qwen3:0.6b"],
+                                            "owner": "o", "issue": "https://github.com/o/r/issues/1",
+                                            "expires": "2026-12-31", "why": "w"}], date(2026, 12, 17))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for result in results:
+                ctx.record(result)
+        return out.getvalue().splitlines()
+
+    def test_the_anchor_tests_log_what_the_harness_prints(self):
+        Result = harness.Result
+        self.assertEqual(self.printed(
+            Result("chat", "stream-two-turns", harness.PASS, "qwen3:0.6b", seconds=2.1),
+            Result("chat", "vision-photo", harness.SKIP, "qwen3:0.6b",
+                   "pr tier: the photo case of this family runs nightly"),
+            Result("asr", "wer", harness.WARN, "whisper-v3:turbo", "WER 0.31 above the expected 0.25", 12.0),
+            Result("api", "test_reasoning.think_on_nonstream", harness.FAIL, "qwen3:0.6b",
+                   "the model stopped after thinking without an answer", 3.4),
+            Result("api", "test_tool_calls.parallel", harness.FAIL, "qwen3:0.6b", "no tool call in the reply", 5.2)),
+            [CASE_PASS, CASE_SKIP, CASE_WARN, CASE_KNOWN, CASE_FAIL])
+
+    def test_a_known_failure_is_no_fail_line(self):
+        # The harness records it as a WARN, and fails nothing.
+        lines = self.printed(harness.Result("api", "test_reasoning.think_on_stream", harness.FAIL, "qwen3:0.6b",
+                                            "leaked", 1.0), harness.Result("serving", "queue", harness.PASS))
+        self.assertEqual([line.split()[0] for line in lines], ["WARN", "PASS"])
+        self.assertEqual(cv.first_failure(logged(*lines)), "")
+
+    def test_a_failed_case_is_a_fail_line(self):
+        # With or without a model and a detail, a case name with spaces or
+        # slashes, a detail over several lines.
+        Result, FAIL = harness.Result, harness.FAIL
+        for result, want in (
+                (Result("api", "test_tool_calls.parallel", FAIL, "qwen3:0.6b", "no tool call"), FIRST_FAIL),
+                (Result("setup", "new model", FAIL, "x:1", "not listed"), "FAIL setup/new model [x:1]"),
+                (Result("chat", "server-gone", FAIL, detail="could not be restarted"), "FAIL chat/server-gone"),
+                (Result("chat", "stream-two-turns", FAIL, "qwen3:0.6b"), "FAIL chat/stream-two-turns [qwen3:0.6b]"),
+                (Result("chat", "reject-model:/api/generate:no-such-model:missing", FAIL, "qwen3:0.6b", "HTTP 200"),
+                 "FAIL chat/reject-model:/api/generate:no-such-model:missing [qwen3:0.6b]"),
+                (Result("api", "test_errors.unknown_model", FAIL, "qwen3:0.6b", "status 500\nTraceback (most recent "
+                        "call last):\n  FAIL x"), "FAIL api/test_errors.unknown_model [qwen3:0.6b]")):
+            with self.subTest(want=want):
+                lines = self.printed(harness.Result("chat", "answer", harness.PASS, "qwen3:0.6b"), result)
+                for end in ("\n", "\r\n"):
+                    self.assertEqual(cv.first_failure(logged(*lines, end=end)), want)
+                self.assertEqual(cv.first_failure("\n".join(lines)), want)
+
+
+class JobLog(unittest.TestCase):
+    """Api.job_log: GitHub answers with a redirect to the log in its
+    storage, followed without the token. A local server stands in for the
+    API, urlopen for the storage."""
+
+    def serve(self, codes: list, location: str = "https://results.example/log?sig=1") -> tuple:
+        """(an Api of a local server, the path and Authorization header of
+        each request it got). The server answers each request with the
+        next of codes, a redirect with location."""
+        import http.server
+        import threading
+        seen, codes = [], list(codes)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                code = codes.pop(0)
+                self.send_response(code)
+                if code in (301, 302, 303, 307, 308):
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = mock.patch.object(ds.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return cv.Api(REPO, "secret", base=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def storage(self, *answers):
+        """urlopen as the storage: each call answers with the next of
+        answers, bytes, an exception to raise or a response (sent); the
+        requests in .asked."""
+        answers = list(answers)
+
+        def urlopen(req, timeout):
+            urlopen.asked.append((req.full_url, req.get_header("Authorization")))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(answer) if isinstance(answer, bytes) else answer
+        urlopen.asked = []
+        return mock.patch.object(cv.urllib.request, "urlopen", urlopen), urlopen
+
+    @staticmethod
+    def sent(raw: bytes) -> http.client.HTTPResponse:
+        """The storage's response as http.client reads it from a connection
+        that closes after raw (its status line, headers and body)."""
+        class Connection:
+            def makefile(self, mode):
+                return io.BytesIO(raw)
+        resp = http.client.HTTPResponse(Connection())
+        resp.begin()
+        return resp
+
+    def test_the_redirect_is_followed_without_the_token(self):
+        api, seen = self.serve([302])
+        text = logged(CASE_PASS, CASE_FAIL, end="\r\n")
+        patch, urlopen = self.storage(("\ufeff" + text).encode())
+        with patch:
+            self.assertEqual(api.job_log(1501), text)
+        self.assertEqual(seen, [(f"/repos/{REPO}/actions/jobs/1501/logs", "Bearer secret")])
+        self.assertEqual(urlopen.asked, [("https://results.example/log?sig=1", None)])
+
+    def test_a_server_error_asks_for_the_redirect_again(self):
+        # Retried as devkit_swap.Api retries, the redirect asked for again:
+        # its address expires.
+        api, seen = self.serve([302, 302])
+        busy = urllib.error.HTTPError("https://results.example/log?sig=1", 503, "busy", None, None)
+        patch, urlopen = self.storage(busy, logged(CASE_PASS).encode())
+        with patch, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(api.job_log(1501), logged(CASE_PASS))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(urlopen.asked), 2)
+
+    def test_a_download_that_broke_off_is_no_log(self):
+        # The storage closed the connection short of the Content-Length it
+        # sent (http.client's read then ends quietly) or within a chunk
+        # (IncompleteRead): part of the log, whose FAIL may be in the rest.
+        # Tried again, the redirect asked for again, then a SwapError.
+        text = logged(CASE_PASS, CASE_FAIL).encode()
+        whole = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(text), text)
+        short = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(text), text[:50])
+        chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s" % (len(text), text[:50])
+        api, seen = self.serve([302, 302])
+        patch, _ = self.storage(self.sent(short), self.sent(whole))
+        with patch, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(api.job_log(1501), text.decode())
+        self.assertEqual(len(seen), 2)
+        path = "GitHub API actions/jobs/7/logs: "
+        for raw, want in ((short, f"the download broke off after 50 of {len(text)} bytes"),
+                          (chunked, "the download broke off (IncompleteRead(")):
+            with self.subTest(want=want):
+                api, seen = self.serve([302] * 4)
+                patch, _ = self.storage(*(self.sent(raw) for _ in range(4)))
+                with patch, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ds.SwapError) as raised:
+                    api.job_log(7)
+                self.assertTrue(str(raised.exception).startswith(path + want), raised.exception)
+                self.assertEqual(len(seen), 4)
+
+    def test_what_cannot_be_read(self):
+        # An API error, no log in the storage (a job no runner took: the
+        # API redirects, and the storage answers 404), no redirect, a
+        # redirect elsewhere than https, or more than LOG_LIMIT.
+        gone = urllib.error.HTTPError("https://results.example/log?sig=1", 404, "BlobNotFound", None, None)
+        path = "GitHub API actions/jobs/7/logs: "
+        for codes, location, answer, want in (
+                ([410], "", None, "HTTP 410"),
+                ([302], "https://results.example/log?sig=1", gone, "HTTP 404"),
+                ([200], "", None, "no redirect to the file"),
+                ([302], "http://results.example/log", None, "a redirect elsewhere than https"),
+                ([302], "https://results.example/log?sig=1", b"x" * ((1 << 20) + 1), "larger than 1 MB")):
+            with self.subTest(want=want):
+                api, _ = self.serve(codes, location)
+                patch, urlopen = self.storage(answer)
+                with patch, mock.patch.object(cv, "LOG_LIMIT", 1 << 20), self.assertRaises(ds.SwapError) as raised:
+                    api.job_log(7)
+                self.assertEqual(str(raised.exception), path + want)
 
 
 class Delta(Case):
@@ -728,8 +1166,8 @@ class Switch(Case):
         self.assertIn("could not judge: --head 'xyz' is no commit id", out.getvalue())
 
     def test_mains_copy_runs_on_its_own(self):
-        # As the changes job runs it: a copy of .github/script/ci (git
-        # archive origin/main), with python3 -I (no current directory or
+        # As the carry-verdict job runs it: a copy of .github/script/ci (git
+        # archive of main's), with python3 -I (no current directory or
         # environment on sys.path).
         judge = self.tmp / "judge" / ".github" / "script" / "ci"
         shutil.copytree(HERE, judge, ignore=shutil.ignore_patterns("test_*", "fixtures", "__pycache__"))
@@ -749,35 +1187,90 @@ def names(template: str) -> list:
     return [template.replace("${{ matrix.id }}", "npu-runners")]
 
 
+def git_in(cwd: Path, hooks: Path):
+    """git in cwd, as a function: no hook, signing or line-ending
+    conversion of the user's."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c",
+                               "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c",
+                               f"core.hooksPath={hooks}", *args], cwd=cwd, capture_output=True,
+                              text=True, check=True).stdout.strip()
+    return git
+
+
 class Workflow(unittest.TestCase):
-    """The step in Build and Test's changes job: main's copy, behind
-    CI_CARRY_VERDICT, read by nothing."""
+    """Build and Test's carry-verdict job: main's copy, behind
+    CI_CARRY_VERDICT, beside the other jobs and read by none."""
 
     @classmethod
     def setUpClass(cls):
         cls.wf = read(WORKFLOW)
-        cls.changes = job(cls.wf, "changes")
-        cls.step = step(cls.changes, "Carried verdict (shadow)")
+        cls.job = job(cls.wf, "carry-verdict")
+        cls.step = step(cls.job, "Carried verdict (shadow)")
 
-    def test_the_step(self):
+    def run_step(self, work: Path, runner: Path) -> subprocess.CompletedProcess:
+        """The step's script, run as the runner runs it in work, on a push
+        (not applicable: main's copy reports at once)."""
+        script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
+        runner.mkdir()
+        (runner / "output").write_text("")
+        env = {"PATH": os.environ["PATH"], "HOME": str(runner), "RUNNER_TEMP": str(runner),
+               "GITHUB_WORKSPACE": str(work), "GITHUB_REPOSITORY": REPO, "GITHUB_SHA": "d" * 40,
+               "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(runner / "output"),
+               "GITHUB_STEP_SUMMARY": str(runner / "summary"), "EVENT": "push", "MODE": "",
+               "PR_NUMBER": "", "HEAD_SHA": "", "HEAD_REF": "", "HEAD_REPO": "", "GH_TOKEN": "token"}
+        res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=work,
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("the checkout copy ran", res.stdout + res.stderr)
+        return res
+
+    def test_the_job(self):
+        # A hosted job that reads runs, which never fails the run, and whose
+        # steps never fail it: the checkout's failure skips the report.
+        self.assertEqual(value(self.job, "runs-on", 4), "ubuntu-latest")
+        self.assertEqual(permissions(self.job, 4), {"contents": "read", "actions": "read"})
+        self.assertEqual(value(self.job, "continue-on-error", 4), "true")
+        self.assertEqual(value(self.job, "timeout-minutes", 4), "10")
+        checkout = step(self.job, "Checkout code")
+        self.assertIn("        id: checkout\n", checkout)
+        self.assertEqual(value(checkout, "continue-on-error", 8), "true")
         self.assertIn("        id: carry\n", self.step)
-        self.assertEqual(value(self.step, "if", 8), "vars.CI_CARRY_VERDICT != 'off'")
+        self.assertEqual(value(self.step, "if", 8), "steps.checkout.outcome == 'success'")
         self.assertEqual(value(self.step, "continue-on-error", 8), "true")
         self.assertEqual(value(self.step, "timeout-minutes", 8), "5")
-        self.assertRegex(self.changes, r"(?m)^      actions: read$")
+        # A hung step times out on its own, which its continue-on-error
+        # covers, before the job's timeout would fail the job. What fails
+        # the job still (Set up job, a lost runner) blocks no dev-kit swap:
+        # devkit_swap.py's check_jobs passes over it (test_devkit_swap.py).
+        self.assertEqual(value(checkout, "timeout-minutes", 8), "3")
+        self.assertLess(sum(int(value(s, "timeout-minutes", 8)) for s in (checkout, self.step)),
+                        int(value(self.job, "timeout-minutes", 4)))
+        # The run's commit as changes checks it out: the whole history,
+        # blob:none, no prebuilt binaries in the work tree.
+        changes_checkout = step(job(self.wf, "changes"), "Checkout code")
+        self.assertEqual(value(checkout, "uses", 8), value(changes_checkout, "uses", 8))
+        self.assertEqual(checkout.split("        with:\n", 1)[1].strip(),
+                         changes_checkout.split("        with:\n", 1)[1].strip())
 
     def test_the_switch(self):
-        cond = value(self.step, "if", 8)
+        # A pull request's run only (another event is not applicable),
+        # unless CI_CARRY_VERDICT is off.
+        cond = value(self.job, "if", 4)
         for event in EVENTS:
             for mode in (None, "", "shadow", "on", "off"):
                 with self.subTest(event=event, mode=mode):
                     variables = {} if mode is None else {"CI_CARRY_VERDICT": mode}
-                    self.assertEqual(truthy(evaluate(cond, context(event, variables=variables))), mode != "off")
+                    self.assertEqual(truthy(evaluate(cond, context(event, variables=variables))),
+                                     event == "pull_request" and mode != "off")
         self.assertIn('--mode "${MODE}"', self.step)
         self.assertIn("MODE: ${{ vars.CI_CARRY_VERDICT }}", self.step)
 
     def test_it_runs_mains_copy(self):
-        self.assertIn('git archive origin/main .github/script/ci | tar -x -C "${judge}"', self.step)
+        # main's tree of the scripts, not main's commit with their path (see
+        # test_it_fetches_no_prebuilt_binary).
+        self.assertIn('git archive --prefix=.github/script/ci/ origin/main:.github/script/ci | tar -x -C "${judge}"',
+                      self.step)
         self.assertIn('python3 -I "${judge}/.github/script/ci/carry_verdict.py"', self.step)
         self.assertNotRegex(self.wf, r"python3 (-\w+ )*\.github/script/ci/carry_verdict\.py")
 
@@ -786,20 +1279,13 @@ class Workflow(unittest.TestCase):
         # Run as the runner runs it, in a checkout whose own copy of the
         # script would fail: main's copy reports; a main without the script
         # reports nothing, and neither fails the step.
-        script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(rmtree, tmp)
         work, hooks = tmp / "work", tmp / "hooks"
         hooks.mkdir()
         shutil.copytree(HERE, work / ".github/script/ci", ignore=shutil.ignore_patterns("test_*", "fixtures",
                                                                                         "__pycache__"))
-
-        def git(*args):
-            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c",
-                                   "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c",
-                                   f"core.hooksPath={hooks}", *args], cwd=work, capture_output=True,
-                                  text=True, check=True).stdout.strip()
-
+        git = git_in(work, hooks)
         git("init", "-q", "-b", "main")
         git("add", "-A")
         git("commit", "-q", "-m", "main")
@@ -814,20 +1300,53 @@ class Workflow(unittest.TestCase):
                     git("commit", "-q", "-m", "no script on main")
                     git("update-ref", "refs/remotes/origin/main", "HEAD")
                 runner = tmp / f"runner-{main_has_it}"
-                runner.mkdir()
-                out = runner / "output"
-                out.write_text("")
-                env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": str(runner),
-                       "GITHUB_WORKSPACE": str(work), "GITHUB_REPOSITORY": REPO, "GITHUB_SHA": "d" * 40,
-                       "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(out),
-                       "GITHUB_STEP_SUMMARY": str(runner / "summary"), "EVENT": "push", "MODE": "",
-                       "PR_NUMBER": "", "HEAD_SHA": "", "HEAD_REF": "", "HEAD_REPO": "", "GH_TOKEN": "token"}
-                res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=work,
-                                     env=env, capture_output=True, text=True)
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                res = self.run_step(work, runner)
                 self.assertIn(want, res.stdout)
-                self.assertNotIn("the checkout copy ran", res.stdout + res.stderr)
-                self.assertEqual(out.read_text().splitlines()[:1], ["verdict=n/a"] if main_has_it else [])
+                self.assertEqual((runner / "output").read_text().splitlines()[:1],
+                                 ["verdict=n/a"] if main_has_it else [])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("tar"), "needs bash and tar")
+    def test_it_fetches_no_prebuilt_binary(self):
+        # In the job's clone (blob:none, a sparse checkout without src/lib
+        # and src/xclbins, as actions/checkout makes it) the step fetches
+        # main's copy of the scripts the pull request changed, and none of
+        # the blobs the checkout left out: git archive of main's commit
+        # would fetch them all (about 1 GB in Build and Test), for the index
+        # of the whole tree it reads attributes from.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        origin, clone, hooks = tmp / "origin", tmp / "clone", tmp / "hooks"
+        hooks.mkdir()
+        shutil.copytree(HERE, origin / ".github/script/ci", ignore=shutil.ignore_patterns("test_*", "fixtures",
+                                                                                          "__pycache__"))
+        (origin / "src/lib/xrt").mkdir(parents=True)
+        (origin / "src/lib/xrt/engine_npu.dll").write_bytes(b"\0engine\n" * 4096)
+        git = git_in(origin, hooks)
+        git("init", "-q", "-b", "main")
+        git("config", "uploadpack.allowFilter", "true")
+        git("config", "uploadpack.allowAnySHA1InWant", "true")
+        git("add", "-A")
+        git("commit", "-q", "-m", "main")
+        git("checkout", "-q", "-b", "feature")
+        (origin / ".github/script/ci/carry_verdict.py").write_text("raise SystemExit('the checkout copy ran')\n")
+        git("commit", "-q", "-am", "the pull request's copy")
+        script = git("rev-parse", "main:.github/script/ci/carry_verdict.py")
+        binary = git("rev-parse", "main:src/lib/xrt/engine_npu.dll")
+        git("-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout",
+            origin.as_uri(), str(clone))
+        git = git_in(clone, hooks)
+        git("config", "protocol.file.allow", "always")
+        git("config", "core.sparseCheckout", "true")
+        (clone / ".git/info/sparse-checkout").write_text("/*\n!/src/lib/\n!/src/xclbins/\n")
+        git("checkout", "-q", "--force", "-B", "feature", "refs/remotes/origin/feature")
+
+        def missing() -> set:
+            listed = git("rev-list", "--objects", "--missing=print", "origin/main").splitlines()
+            return {line[1:] for line in listed if line.startswith("?")}
+
+        self.assertEqual(missing(), {script, binary})
+        self.assertIn("carried verdict: not applicable: a push run", self.run_step(clone, tmp / "runner").stdout)
+        self.assertEqual(missing(), {binary})
 
     def test_its_arguments(self):
         # Every --flag the step passes is the script's, every variable it
@@ -845,15 +1364,20 @@ class Workflow(unittest.TestCase):
                                               "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_STEP_SUMMARY"}), [])
         self.assertEqual(sorted(env - used - {"GH_TOKEN"}), [])
 
-    def test_nothing_reads_it(self):
-        # Shadow: no job's selection, skip or verdict depends on it.
+    def test_nothing_waits_for_it_or_reads_it(self):
+        # Shadow, beside the other jobs: no job needs it, and no job's
+        # selection, skip or verdict (summary's) depends on it.
         self.assertEqual(self.wf.count("steps.carry."), 2)
-        outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
-        self.assertIn("carry-verdict: ${{ steps.carry.outputs.verdict }}", outputs)
-        self.assertIn("carry-run: ${{ steps.carry.outputs.run }}", outputs)
-        self.assertNotIn("outputs.carry-", self.wf)
-        mention = r"steps\.carry\b|carry[-_](verdict|run)|CI_CARRY_VERDICT"
-        self.assertNotRegex(job(self.wf, "summary"), mention)
+        outputs = self.job.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        self.assertIn("verdict: ${{ steps.carry.outputs.verdict }}", outputs)
+        self.assertIn("run: ${{ steps.carry.outputs.run }}", outputs)
+        mention = r"\bcarry-verdict\b|steps\.carry\b|carry_verdict\.py|CI_CARRY_VERDICT"
+        body = self.wf.split("\njobs:\n", 1)[1]
+        for name in re.findall(r"(?m)^  ([\w-]+):\n", body):
+            if name != "carry-verdict":
+                with self.subTest(job=name):
+                    code = [l for l in job(self.wf, name).splitlines() if not l.lstrip().startswith("#")]
+                    self.assertNotRegex("\n".join(code), mention)
         self.assertNotRegex(read(REPO_ROOT / ".github/actions/detect-changes/action.yml"), mention)
 
     def test_the_npu_test_jobs(self):

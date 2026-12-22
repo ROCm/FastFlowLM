@@ -1,0 +1,218 @@
+{
+    "q4nx_config": {
+        "row_block_size": 32,
+        "col_block_size": 256,
+        "parallel_size": 32,
+        "keep_block_in_2D": true
+    },
+    "default_tensor_type": "Q4_K",
+    "name_map": {
+        "embedding": {
+            "gguf_name": "token_embd.weight",
+            "q4nx_name": "model.embed_tokens.weight",
+            "default_tensor_type": "BF16"
+        },
+        "q_proj": {
+            "gguf_name": "blk.{bid}.attn_q.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.q_proj.weight"
+        },
+        "q_norm": {
+            "gguf_name": "blk.{bid}.attn_q_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.q_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "k_proj": {
+            "gguf_name": "blk.{bid}.attn_k.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.k_proj.weight"
+        },
+        "k_norm": {
+            "gguf_name": "blk.{bid}.attn_k_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.k_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "v_proj": {
+            "gguf_name": "blk.{bid}.attn_v.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.v_proj.weight"
+        },
+        "attn_gate": {
+            "gguf_name": "blk.{bid}.attn_gate.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.gate_proj.weight"
+        },
+        "o_proj": {
+            "gguf_name": "blk.{bid}.attn_output.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.o_proj.weight"
+        },
+        "pre_attn_norm": {
+            "gguf_name": "blk.{bid}.attn_norm.weight",
+            "q4nx_name": "model.layer.{bid}.input_layernorm.weight",
+            "default_tensor_type": "F32"
+        },
+        "post_attn_norm": {
+            "gguf_name": "blk.{bid}.post_attention_norm.weight",
+            "q4nx_name": "model.layer.{bid}.post_attention_layernorm.weight",
+            "default_tensor_type": "F32"
+        },
+        "pre_ffn_norm": {
+            "gguf_name": "blk.{bid}.ffn_norm.weight",
+            "q4nx_name": "model.layer.{bid}.pre_feedforward_layernorm.weight",
+            "default_tensor_type": "F32"
+        },
+        "post_ffn_norm": {
+            "gguf_name": "blk.{bid}.post_ffw_norm.weight",
+            "q4nx_name": "model.layer.{bid}.post_feedforward_layernorm.weight",
+            "default_tensor_type": "F32"
+        },
+        "up_proj": {
+            "gguf_name": "blk.{bid}.ffn_up.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.up_proj.weight"
+        },
+        "gate_proj": {
+            "gguf_name": "blk.{bid}.ffn_gate.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.gate_proj.weight"
+        },
+        "down_proj": {
+            "gguf_name": "blk.{bid}.ffn_down.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.down_proj.weight"
+        },
+        "model_final_norm": {
+            "gguf_name": "output_norm.weight",
+            "q4nx_name": "model.norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "lm_head": {
+            "gguf_name": "output.weight",
+            "q4nx_name": "lm_head.weight"
+        },
+
+        "v_patch_embd_t0": {
+            "gguf_name": "v.patch_embd.weight",
+            "q4nx_name": "model.vision_tower.patch_embedder.patch_embedding.weight.0",
+            "default_tensor_type": "BF16"
+        },
+        "v_patch_embd_t1": {
+            "gguf_name": "v.patch_embd.weight.1",
+            "q4nx_name": "model.vision_tower.patch_embedder.patch_embedding.weight.1",
+            "default_tensor_type": "BF16"
+        },
+        "v_pos_embd": {
+            "gguf_name": "v.position_embd.weight",
+            "q4nx_name": "model.vision_tower.patch_embedder.position_embedding_table.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_pre_ln_w": {
+            "gguf_name": "v.pre_ln.weight",
+            "q4nx_name": "model.vision_tower.ln_pre.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_pre_ln_b": {
+            "gguf_name": "v.pre_ln.bias",
+            "q4nx_name": "model.vision_tower.ln_pre.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_q_w": {
+            "gguf_name": "v.blk.{bid}.attn_q.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.q_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_q_b": {
+            "gguf_name": "v.blk.{bid}.attn_q.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.q_proj.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_k_w": {
+            "gguf_name": "v.blk.{bid}.attn_k.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.k_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_k_b": {
+            "gguf_name": "v.blk.{bid}.attn_k.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.k_proj.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_v_w": {
+            "gguf_name": "v.blk.{bid}.attn_v.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.v_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_v_b": {
+            "gguf_name": "v.blk.{bid}.attn_v.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.v_proj.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_o_w": {
+            "gguf_name": "v.blk.{bid}.attn_out.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_o_b": {
+            "gguf_name": "v.blk.{bid}.attn_out.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.attn.proj.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_ln1_w": {
+            "gguf_name": "v.blk.{bid}.ln1.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.norm1.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_ln1_b": {
+            "gguf_name": "v.blk.{bid}.ln1.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.norm1.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_ln2_w": {
+            "gguf_name": "v.blk.{bid}.ln2.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.norm2.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_ln2_b": {
+            "gguf_name": "v.blk.{bid}.ln2.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.norm2.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_fc1_w": {
+            "gguf_name": "v.blk.{bid}.ffn_up.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.mlp.fc1.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_fc1_b": {
+            "gguf_name": "v.blk.{bid}.ffn_up.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.mlp.fc1.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_fc2_w": {
+            "gguf_name": "v.blk.{bid}.ffn_down.weight",
+            "q4nx_name": "model.vision_tower.layers.{bid}.mlp.fc2.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_fc2_b": {
+            "gguf_name": "v.blk.{bid}.ffn_down.bias",
+            "q4nx_name": "model.vision_tower.layers.{bid}.mlp.fc2.bias",
+            "default_tensor_type": "BF16"
+        },
+        "v_post_ln_w": {
+            "gguf_name": "v.post_ln.weight",
+            "q4nx_name": "model.vision_tower.ln_post.weight",
+            "default_tensor_type": "BF16"
+        },
+        "v_post_ln_b": {
+            "gguf_name": "v.post_ln.bias",
+            "q4nx_name": "model.vision_tower.ln_post.bias",
+            "default_tensor_type": "BF16"
+        },
+        "mm_fc1": {
+            "gguf_name": "mm.0.weight",
+            "q4nx_name": "model.vision_adapter.fc1.weight",
+            "default_tensor_type": "BF16"
+        },
+        "mm_fc2": {
+            "gguf_name": "mm.1.weight",
+            "q4nx_name": "model.vision_adapter.fc2.weight",
+            "default_tensor_type": "BF16"
+        },
+        "mm_proj": {
+            "gguf_name": "mm.2.weight",
+            "q4nx_name": "model.vision_projection.weight",
+            "default_tensor_type": "BF16"
+        }
+    }
+}

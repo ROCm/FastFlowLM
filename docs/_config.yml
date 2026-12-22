@@ -167,16 +167,26 @@ docs_nav:
         url: "/docs/models/cohere-transcribe2/"
       - label: Parakeet-TDT
         url: "/docs/models/parakeet-tdt-v2/"
+      - label: Qwen3-ASR
+        url: "/docs/models/qwen3-asr/"
+      - label: Qwen3-TTS
+        url: "/docs/models/qwen3-tts/"
       - label: Qwen3-Reranker
         url: "/docs/models/qwen3-reranker/"
       - label: EmbeddingGemma 2
         url: "/docs/models/embeddinggemma2/"
+      - label: Sweep Next-Edit
+        url: "/docs/models/sweep-next-edit/"
       - label: Inkling
         url: "/docs/models/inkling/"
       - label: Bonsai
         url: "/docs/models/bonsai/"
       - label: Flint
         url: "/docs/models/flint/"
+      - label: Muse Glimmer
+        url: "/docs/models/muse-glimmer/"
+      - label: Ornith
+        url: "/docs/models/ornith1.5/"
   - label: Benchmarks
     children:
       - label: Overview
@@ -239,13 +249,23 @@ docs_nav:
         url: "/docs/benchmarks/r2t2_results/"
       - label: Parakeet-TDT
         url: "/docs/benchmarks/parakeet-tdt-v2_results/"
+      - label: Qwen3-ASR
+        url: "/docs/benchmarks/qwen3-asr_results/"
+      - label: Qwen3-TTS
+        url: "/docs/benchmarks/qwen3-tts_results/"
       - label: Qwen3-Reranker
         url: "/docs/benchmarks/qwen3-reranker_results/"
       - label: EmbeddingGemma 2
         url: "/docs/benchmarks/embed-gemma2_results/"
+      - label: Sweep Next-Edit
+        url: "/docs/benchmarks/sweep-next-edit_results/"
       - label: Inkling
         url: "/docs/benchmarks/inkling_results/"
       - label: Bonsai
         url: "/docs/benchmarks/bonsai_results/"
       - label: Flint
         url: "/docs/benchmarks/flint_results/"
+      - label: Muse Glimmer
+        url: "/docs/benchmarks/muse-glimmer1.5_results/"
+      - label: Ornith
+        url: "/docs/benchmarks/ornith1.5_results/"

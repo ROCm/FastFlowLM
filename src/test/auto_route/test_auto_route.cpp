@@ -581,6 +581,7 @@ void test_r2t2_direct_chat_and_auto_exclusion() {
     // Direct/default Chat gate allows completion models and R2T2, rejecting d3/Whisper/other non-chat.
     CHECK(allows_direct_chat_model(true, "qwen3.5"));
     CHECK(allows_direct_chat_model(false, "r2t2"));
+    CHECK(allows_direct_chat_model(false, "qwen3-asr"));
     CHECK(!allows_direct_chat_model(false, "d3"));
     CHECK(!allows_direct_chat_model(false, "d1"));
     CHECK(!allows_direct_chat_model(false, "whisper-v3"));
@@ -995,8 +996,8 @@ void test_wp71_capability_routing() {
     //    same-tier busy peer still bypasses in both directions; only text-only tool-free history-free
     //    D3 easy+background enters fast mode.
     {
-        auto t3_npu = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 32768, true, true, true);
-        auto t1_gpu = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, true, false);
+        auto t3_npu = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 32768, true, false, true);
+        auto t1_gpu = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, false, false);
         DeviceState dev;
         dev.warm_npu_tag = t3_npu.tag;
         dev.warm_gpu_tag = t1_gpu.tag;
@@ -1042,7 +1043,7 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(with_opt_tools, {t3_npu, t1_gpu}, dev, settings));
         CHECK(select_route(with_opt_tools, easy_bg, {t3_npu, t1_gpu}, dev, settings).model == t1_gpu.tag);
 
-        // Rule 1 (KV preservation on continuations): when has_history is true, equal-tier ties prefer warm over idle
+        // Rule 1 (residency preference on continuations): when has_history is true, equal-tier equal-window ties prefer warm over idle
         // so non-cooperating literal-"auto" clients do not hop to a cold idle peer and recompute full KV.
         auto t1_npu_cold = make_candidate("qwen3.5:9b", "npu", "9B", true, false, true, true, 32768, true, false, false);
         auto t1_gpu_warm = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, true, false);
@@ -1055,6 +1056,77 @@ void test_wp71_capability_routing() {
         cont_turn.requires_multi_turn = true;
         CHECK(select_route(fresh_turn, std::nullopt, {t1_npu_cold, t1_gpu_warm}, cont_gpu_busy, settings, "gpu_busy").model == t1_npu_cold.tag);
         CHECK(select_route(cont_turn, std::nullopt, {t1_npu_cold, t1_gpu_warm}, cont_gpu_busy, settings, "gpu_busy").model == t1_gpu_warm.tag);
+
+        // A warm weaker tier must not keep a continuation from a stronger tier,
+        // whether the stronger candidate's device is idle or busy.
+        // Same-tier context remains ahead of warm: a resident short-window model
+        // must not hide a cold long-window peer on a continuation.
+        auto cold_long = t1_npu_cold;
+        cold_long.context_length = 65536;
+        auto warm_short = t1_gpu;
+        warm_short.context_length = 32768;
+        DeviceState only_warm_short;
+        only_warm_short.warm_gpu_tag = warm_short.tag;
+        CHECK(select_route(cont_turn, std::nullopt, {warm_short, cold_long}, only_warm_short, settings).model == cold_long.tag);
+
+        // Warm idle Tier 3 must not beat a cold Tier 1 on a literal-Auto continuation,
+        // whether the Tier 1 device is idle or busy.
+        for (bool stronger_busy : {false, true}) {
+            DeviceState stronger_state;
+            stronger_state.warm_npu_tag = t3_npu.tag;
+            stronger_state.default_tag = t3_npu.tag;
+            stronger_state.npu_busy = false;
+            stronger_state.gpu_busy = stronger_busy;
+            CHECK(select_route(cont_turn, std::nullopt, {t3_npu, t1_gpu}, stronger_state,
+                               settings, stronger_busy ? "gpu_busy" : "winner_fixed").model == t1_gpu.tag);
+        }
+
+        // Mixed Core + reviewed HiPEP pool (SOL-01 three-candidate case):
+        // Within the reviewed subset, Tier 0 qwen4-oga-hipep dominates warm/default Tier 3
+        // gemma3-oga-hipep on non-Fast continuations; the reduced pool then runs legacy
+        // Core vs reviewed selection so neither is Gemma picked nor is Core demoted.
+        {
+            auto core = make_candidate("qwen4-core:35b-a3b", "npu", "35B-A3B", false, false, true, true, 131072, true);
+            core.backend = "core";
+            auto hipep_t0 = make_candidate("qwen4-oga-hipep:35b-a3b", "gpu", "35B-A3B", false, false, true, true, 131072, true);
+            auto hipep_t3 = make_candidate("gemma3-oga-hipep:4b", "gpu", "4B", true, false, false, false, 16384, true, true, true);
+            DeviceState mixed_default;
+            mixed_default.warm_gpu_tag = hipep_t3.tag;
+            mixed_default.default_tag = hipep_t3.tag;
+            const auto r_cont = select_route(cont_turn, std::nullopt, {core, hipep_t0, hipep_t3}, mixed_default, settings);
+            CHECK(r_cont.ok && r_cont.model == core.tag);
+            // Even when Core is on GPU alongside both HiPEP candidates, warm/default Tier 3 never wins continuation.
+            auto core_gpu = core;
+            core_gpu.device = "gpu";
+            const auto r_cont_gpu = select_route(cont_turn, std::nullopt, {core_gpu, hipep_t0, hipep_t3}, mixed_default, settings);
+            CHECK(r_cont_gpu.ok && r_cont_gpu.model != hipep_t3.tag);
+            // On a non-streaming turn-1 Fast decision, Tier 3 becomes the reviewed representative and sole warm wins.
+            CHECK(decision_can_change_winner(s_off, {core, hipep_t0, hipep_t3}, mixed_default, settings));
+            const auto r_fast_mixed = select_route(s_off, easy_bg, {core, hipep_t0, hipep_t3}, mixed_default, settings);
+            CHECK(r_fast_mixed.ok && r_fast_mixed.model == hipep_t3.tag);
+            // A warm/default Core candidate is never demoted behind a Tier 3 HiPEP peer.
+            DeviceState core_warm;
+            core_warm.warm_npu_tag = core.tag;
+            core_warm.default_tag = core.tag;
+            auto hipep_t3_cold = hipep_t3;
+            hipep_t3_cold.warm = false;
+            hipep_t3_cold.is_default = false;
+            const auto r_core_keep = select_route(cont_turn, std::nullopt, {core, hipep_t3_cold}, core_warm, settings);
+            CHECK(r_core_keep.ok && r_core_keep.model == core.tag);
+
+            // Distinguishing fixture for decision_can_change_winner on mixed pools (SOL-FU-05):
+            // gpt-oss-oga-hipep:120b (Tier 2) is BOTH largest and sole warm/default, so pure
+            // legacy scoring would keep it for every d3 outcome (can_change == false). With the
+            // mixed reducer, Reliable eliminates it in favor of Tier 0 qwen4-oga-hipep while
+            // Fast keeps it, so decision_can_change_winner must return true.
+            auto hipep_t2_120b = make_candidate("gpt-oss-oga-hipep:120b", "gpu", "120B", false, false, true, true, 131072, true, true, true);
+            DeviceState big_t2_warm;
+            big_t2_warm.warm_gpu_tag = hipep_t2_120b.tag;
+            big_t2_warm.default_tag = hipep_t2_120b.tag;
+            CHECK(decision_can_change_winner(s_off, {core, hipep_t0, hipep_t2_120b}, big_t2_warm, settings));
+            CHECK(select_route(s_off, easy_fg, {core, hipep_t0, hipep_t2_120b}, big_t2_warm, settings).model == core.tag);
+            CHECK(select_route(s_off, easy_bg, {core, hipep_t0, hipep_t2_120b}, big_t2_warm, settings).model == hipep_t2_120b.tag);
+        }
     }
 
     // C: Dedicated and single-turn packages are excluded from conversational Auto even on turn 1
@@ -1099,7 +1171,7 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(sig, {t3_b, t3_a}, {}, settings));
     }
 
-    // Complete 83-tag reviewed disposition check (8/18/13/30/14) + non-scoped backend isolation.
+    // Complete 92-tag disposition snapshot (8/25/14/30/15) + non-scoped backend isolation.
     {
         const std::vector<std::string_view> t0 = {
             "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
@@ -1108,17 +1180,20 @@ void test_wp71_capability_routing() {
         };
         const std::vector<std::string_view> t1 = {
             "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
-            "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
+            "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b",
+            "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
             "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
             "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
             "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",
             "nemotron3.5-lightning-oga-hipep:30b-a3b", "step3.5-flash-oga-hipep:196b-a11b",
+            "flint1.1:40b-a2.5b", "minicpm-v-4.7-moe:35b-a3b", "muse-glimmer1.5:30b",
+            "muse-glimmer1.5-dflash2:30b",
         };
         const std::vector<std::string_view> t2 = {
             "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b", "gemma4-mtp:e4b",
             "llama3.1:8b", "deepseek-r1:8b", "deepseek-r1-0528:8b", "qwen3:8b", "gpt-oss:20b",
             "gpt-oss-sg:20b", "qwen2.5-it-oga-hipep:14b", "qwen2.5-coder-it-oga-hipep:14b",
-            "gpt-oss-oga-hipep:120b",
+            "gpt-oss-oga-hipep:120b", "bonsai:8b",
         };
         const std::vector<std::string_view> t3 = {
             "nanbeige4.1:3b", "qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
@@ -1132,10 +1207,11 @@ void test_wp71_capability_routing() {
         const std::vector<std::string_view> excl = {
             "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
             "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
-            "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+            "gemma4e-flash:e4b", "minicpm-ocr:1.0",
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+            "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 8 && t1.size() == 18 && t2.size() == 13 && t3.size() == 30 && excl.size() == 14);
+        CHECK(t0.size() == 8 && t1.size() == 25 && t2.size() == 14 && t3.size() == 30 && excl.size() == 15);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };
@@ -1234,6 +1310,15 @@ void test_wp71_capability_routing() {
         const auto gpu_t3 = make_candidate("gemma3-oga-hipep:4b", "gpu", "4B", true, false, false, false, 16384);
         const auto r_dev04 = select_route(plain, hard, {core_35b, gpu_t3}, {}, settings);
         CHECK(r_dev04.ok && r_dev04.model == core_35b.tag && r_dev04.rule == "hard-largest");
+
+        // Core-only and Core-inclusive pools explicitly remain outside WP-71's reviewed tier
+        // table and do not emit agent-below-target (avoiding false warnings on unreviewed Core models).
+        RequestSignals forced_agent{.has_tools = true, .has_forced_tool_choice = true, .stream = true, .estimated_prompt_tokens = 32};
+        const auto r_core_agent_single = select_route(forced_agent, std::nullopt, {core_small}, {}, settings, "single_candidate");
+        CHECK(r_core_agent_single.ok && r_core_agent_single.model == core_small.tag && r_core_agent_single.rule == "single-candidate");
+        auto t3_tools = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 32768);
+        const auto r_core_agent_mixed = select_route(forced_agent, std::nullopt, {core_35b, t3_tools}, {}, settings);
+        CHECK(r_core_agent_mixed.ok && r_core_agent_mixed.model == core_35b.tag && r_core_agent_mixed.rule == "rules-only");
     }
 }
 

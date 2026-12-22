@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,14 +105,28 @@ class Shared:
         return cls
 
 
-def both(files: list) -> tuple:
+def decisions(files: list) -> tuple:
     s = Shared.load()
     legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
     ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
     # As a pull request's run, the one event whose build output depends on
     # the files.
     legacy.pull_request = ours.pull_request = True
+    return legacy, ours
+
+
+def both(files: list) -> tuple:
+    legacy, ours = decisions(files)
     return legacy.outputs(), ours.outputs()
+
+
+def differing(legacy, ours) -> list:
+    """The outputs two decisions differ in, and "unconfined_kinds" when
+    their unconfined files' kinds do (changes.UNCONFINE_KINDS, which decide
+    between the server panel and the stand-in, model_panel)."""
+    lo, oo = legacy.outputs(), ours.outputs()
+    keys = [k for k in lo if lo[k] != oo[k]]
+    return keys + (["unconfined_kinds"] if legacy.unconfined_kinds != ours.unconfined_kinds else [])
 
 
 class Coverage(unittest.TestCase):
@@ -132,11 +147,11 @@ class Coverage(unittest.TestCase):
     @slow
     def test_every_path_decides_as_changes_py(self):
         # One path at a time: whatever rule a path takes, it must give what
-        # changes.py gives for it, summary included.
+        # changes.py gives for it, summary included, and unconfine as the
+        # same kind (the stand-in panel's test, differing).
         wrong, differ = [], set()
         for f in self.files:
-            legacy, ours = both([f])
-            keys = [k for k in legacy if legacy[k] != ours[k]]
+            keys = differing(*decisions([f]))
             if keys:
                 differ.add(f)
                 if f not in PATH_DIFFERENCES:
@@ -634,22 +649,38 @@ class Rules(unittest.TestCase):
     def test_multi_file_cases(self):
         # The rules that look at the other files of a change (no fixture
         # pull request has them): the HRX pin beside the dev-kit CI or an
-        # XRT library, and the engine build CI beside an engine.
+        # XRT library, the engine build CI beside an engine, and the dev-kit
+        # CI's smoke build beside dev-kit source or alone.
         engine = "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
         for files in (["hrx-integration/fetch-hrx-release.sh"],
                       ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"],
+                      ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"],
                       ["hrx-integration/fetch-hrx-release.sh", "src/lib/xrt/libxrt_coreutil.so"],
                       ["hrx-integration/fetch-hrx-release.sh", engine],
                       [".github/workflows/devkit-engines.yml", engine],
                       [".github/actions/devkit-build-lib-win/action.yml", engine],
+                      [".github/workflows/devkit-engines.yml"],
+                      [".github/workflows/devkit-engines.yml", ".github/script/ci/changes.py"],
+                      [".github/workflows/devkit-xclbins.yml", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"],
+                      [".github/workflows/devkit-xclbins.yml", "src/lib/xrt/libxrt_coreutil.so"],
+                      [".github/script/ci/changes.py", ".github/actions/detect-changes/action.yml"],
                       ["src/lib/xrt/libaiebu.a", "docs/a.md"]):
             with self.subTest(files=files):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
         self.assertEqual(ours["devkit_runtimes"], "hrx")
+        # The code that decides what runs is no dev-kit CI; the CI the dev-kit jobs run is.
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
+        self.assertEqual(ours["devkit_runtimes"], "hrx")
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+        # The dev-kit CI alone is a smoke build; the engine build CI keeps every engine.
+        legacy, ours = both([".github/workflows/devkit-xclbins.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("smoke", "smoke"))
+        legacy, ours = both([".github/workflows/devkit-engines.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("all", "all"))
+        self.assertEqual(both([".github/script/ci/changes.py"])[1]["devkit"], "false")
 
     def test_hipep_smoke(self):
         # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the
@@ -688,6 +719,281 @@ class Rules(unittest.TestCase):
                 full = fams & changes.TWO_DRAFTER_FAMILIES
                 self.assertEqual((ours["families"], ours["one_model_families"]),
                                  (",".join(sorted(full)), ",".join(sorted(fams - full))))
+
+    def test_code_and_kernel_families(self):
+        # changes.add_family_hit decides for both, with the head catalog's kernel folders
+        # (changes.kernel_index: the checkout's kernel_assignment.json here): on a pull request and
+        # a merge queue entry, an engine's library or headers and a subsystem's code reach their
+        # families through one model each (one_model_families), a kernel file the models that load
+        # it, of which each changed output runs on the smallest (kernel_models), a draft family of
+        # two kinds of drafter in full; every other event names them all in families.
+        s = Shared.load()
+        cat = changes.load_catalog(s.catalog)
+        folders = changes.xclbin_folder_models(cat)
+        draft = changes.TWO_DRAFTER_FAMILIES
+        lm_head = [f"src/xclbins/{f}/lm_head.xclbin" for f in ("Qwen3.5-2B-NPU2", "MiniCPM-V-4.7-35B-A3B-NPU2",
+                                                                "Qwen3.6-35B-A3B-NPU2")]
+        cases = ((["src/lib/xrt/libqwen3_5vl_npu.so"], s.engines.families("qwen3_5vl_npu"), (), ""),
+                 (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), (),
+                  ""),
+                 (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, (), ""),
+                 # The smallest package that loads it: Ornith-1.5-9B runs on the Qwen3.5-9B kernels.
+                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",), "ornith1.5:9b"),
+                 # Two outputs, each on the smallest model that loads it (not the draft package over the
+                 # 4B, which downloads the 4B too).
+                 (["src/xclbins/Qwen3.5-4B-NPU2/attn.xclbin", "src/xclbins/D3-Edge-NPU2/attn.xclbin"], set(),
+                  ("Qwen3.5-4B-NPU2", "D3-Edge-NPU2"), "d3:edge,qwen3.5:4b"),
+                 # One output three families ship: its smallest model alone.
+                 (lm_head, set(), ("Qwen3.5-2B-NPU2", "MiniCPM-V-4.7-35B-A3B-NPU2", "Qwen3.6-35B-A3B-NPU2"),
+                  "qwen3.5:2b"),
+                 (["src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin"], set(), ("Gemma4-E4B-MTP-NPU2",), ""))
+        for files, code, kernel_folders, kernels in cases:
+            loaded = {m: f for folder in kernel_folders for m, f in folders[folder].items()}
+            reached = code | set(loaded.values())
+            self.assertTrue(reached)
+            for event in ("pull_request", "merge_group", "push", "schedule"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    a, b = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                    if event in ("pull_request", "merge_group"):
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached & draft)), ",".join(sorted(code - draft)),
+                                          kernels))
+                    else:
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached)), "", ""))
+
+    def test_the_build_and_test_line_rules(self):
+        # changes.py's job-level rules for build-and-test.yml, which no path
+        # rule can say (the dev-kit jobs, Test Windows HIPEP's path, the
+        # models-from-source path): ci_select.py applies the same ones.
+        s = Shared.load()
+        text = (REPO / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        class FakeGit:
+            merge_base = "base"
+
+            def __init__(self, head):
+                self.head = head
+
+            def show(self, side, path):
+                if path != changes.BUILD_AND_TEST:
+                    return None
+                return text if side == "base" else self.head
+
+        for job in ("test-win-xrt", "test-win-source", "build-lin-extension-xrt", "devkit-engines-check",
+                    "test-win-hipep", "changes", "summary"):
+            head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+            git = FakeGit(head)
+            with self.subTest(job=job):
+                legacy = changes.decide([changes.BUILD_AND_TEST], git, s.catalog, s.engines, s.libs)
+                ours = ci_select.decide([changes.BUILD_AND_TEST], s.manifest, git, s.catalog, s.engines, s.libs)
+                legacy.pull_request = ours.pull_request = True
+                a, b = legacy.outputs(), ours.outputs()
+                self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                self.assertEqual(a["source"], str(job in ("test-win-source", "build-lin-extension-xrt")).lower())
+                self.assertEqual(a["devkit"], str(job == "devkit-engines-check").lower())
+
+    def test_a_models_wiring_and_unchanged_files_agree(self):
+        # changes.model_wiring and changes.drop_unchanged decide for both, from
+        # git: on a pull request a new model's registrations and link line
+        # reach its family alone, and comment-only Python and engine build
+        # timings are no change; anything else in those files, and every
+        # other event, keep the path's rule (test_changes.ModelWiring). The
+        # unconfined files' kinds agree too (differing): beside code no family
+        # owns a new model's wiring, or a registry edit that does not read as
+        # wiring beside one that does, runs the stand-in panel; the HTTP
+        # plumbing keeps its panel, a speech family's wiring the server one,
+        # and so does a registry edit that does not read as wiring beside the
+        # speech family the catalog entry touches (changes.add_unread_wiring).
+        import test_changes as tc
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        repo, s = tc.WiringRepo(root), Shared.load()
+        clash, seconds = ".github/script/ci/devkit_symbol_clash.py", changes.ENGINE_SECONDS
+        edits = {
+            "a new model": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
+                             '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n'),
+                            (changes.BUILTIN_FRONTENDS, '    Register<Alpha>(registry, "alpha");\n',
+                             '    Register<Alpha>(registry, "alpha");\n    Register<NewM>(registry, "newm");\n'),
+                            (changes.PRODUCT_CMAKE, "    gpufam_npu\n)\n", "    gpufam_npu\n    newm_npu\n)\n"),
+                            (seconds, '"newm_npu": 12', '"newm_npu": 13'),
+                            (clash, "# The symbols every", "# The symbols that every")],
+            "more than that": [(changes.PRODUCT_CMAKE, "VERSION 3.22", "VERSION 3.24"),
+                               (seconds, "Measured build", "Measured median build"),
+                               (clash, '"flm::npu::ert_failure_detail",', '"flm::npu::ert_failure_detail", "x",')],
+            # Comments alone and a line moved into the #ifndef block keep the
+            # path's rule; a speech engine's lines run the whole ASR set and
+            # the server panel too (its engines.json row and catalog entry are
+            # in the head, setup, but not among the files).
+            "comments alone": [(changes.BUILTIN_BACKENDS, "    RegisterFlm<alpha_npu>",
+                                "    // alpha first\n    RegisterFlm<alpha_npu>")],
+            "a moved line": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<alpha_npu>(registry, "alpha");\n'
+                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n#ifndef FLM_NO_AUDIO\n',
+                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n#ifndef FLM_NO_AUDIO\n'
+                              '    RegisterFlm<alpha_npu>(registry, "alpha");\n')],
+            "a speech engine": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n',
+                                 '    RegisterFlm<speech_npu>(registry, "speech");\n'
+                                 '    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n'),
+                                (changes.PRODUCT_CMAKE, "    speech_npu\n)", "    speech_npu\n    qwen3_asr_npu\n)")],
+            # Its registration in an #ifndef block of its own does not read
+            # as wiring: code no family owns beside r2t2, whose catalog entry
+            # is among the files this time, and speech code too.
+            "a speech engine that fails closed": [
+                (changes.BUILTIN_BACKENDS, '    RegisterFlm<speech_npu>(registry, "speech");\n#endif\n',
+                 '    RegisterFlm<speech_npu>(registry, "speech");\n#endif\n'
+                 '#ifndef FLM_NO_AUDIO\n    RegisterFlm<qwen3_asr_npu>(registry, "r2t2");\n#endif\n')]}
+        # Beside code no family owns, the files added (changes.py's stand-in
+        # panel, model_panel).
+        newm = edits["a new model"][:2]
+        edits.update({"a new model beside minja.hpp": newm, "a new model beside the HTTP plumbing": newm,
+                      "a registry edit beside a new model's": [
+                          newm[0], (changes.BUILTIN_FRONTENDS, "return own(device);", "return own(device, 1);")],
+                      "a speech engine beside minja.hpp": edits["a speech engine"][:1]})
+        minja, guard = "src/include/minja/minja.hpp", "src/server/http_guard.hpp"
+        added = {"a new model beside minja.hpp": [minja], "a new model beside the HTTP plumbing": [guard],
+                 "a speech engine beside minja.hpp": [minja]}
+        panels = {"a new model": "", "a new model beside minja.hpp": "model",
+                  "a new model beside the HTTP plumbing": "http", "a registry edit beside a new model's": "model"}
+        speech = {"a speech engine", "a speech engine beside minja.hpp", "a speech engine that fails closed"}
+        # Code no family owns besides speech code: the files added, or a registry that does not read as wiring.
+        shared = set(added) | {"a speech engine that fails closed"}
+        also = {"a speech engine that fails closed": [changes.MODEL_LIST]}
+        setup = {name: [
+            (changes.DEVKIT_ENGINES, '"engines": {',
+             '"engines": {\n  "qwen3_asr_npu": {"families": ["r2t2"], "models": [], "uses": []},'),
+            (changes.MODEL_LIST, '"models": {',
+             '"models": {\n  "r2t2": {"a": {"name": "R2T2-NPU2", "details": {"family": "r2t2"}}},')]
+            for name in speech}
+        for name, changed in edits.items():
+            repo.reset()
+            for path, old, new in changed + setup.get(name, []):
+                repo.edit(path, old, new)
+            for path in added.get(name, []):
+                repo.write(path, "// code no family owns\n")
+            files = [path for path, _, _ in changed] + added.get(name, []) + also.get(name, [])
+            git, catalog_text, engines = repo.inputs()
+            outputs = {}
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(change=name, event=event):
+                    # A merge queue entry reads the change as its pull request
+                    # does (changes.py main, changes.Decision.pr_selection).
+                    pull_request = event in ("pull_request", "merge_group")
+                    legacy = changes.decide(files, git, catalog_text, engines, frozenset(), root, pull_request)
+                    ours = ci_select.decide(files, s.manifest, git, catalog_text, engines, frozenset(), root,
+                                            pull_request)
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    self.assertEqual(differing(legacy, ours), [])
+                    kinds, ours = ours.unconfined_kinds, ours.outputs()
+                    outputs[event] = ours
+                    narrowed = pull_request and name == "a new model"
+                    if name in ("a new model", "more than that"):
+                        self.assertEqual((ours["families_only"], ours["devkit"]),
+                                         ("true", "false") if narrowed else ("false", "true"))
+                    self.assertEqual(ours["families_only"], str(narrowed).lower())
+                    if pull_request:
+                        self.assertEqual(ours["panel"], panels.get(name, "server"))
+                    if pull_request and name in speech:
+                        # r2t2: its engine's wiring, one model; its catalog entry, among the files when
+                        # the wiring fails closed, every model.
+                        full = name in also
+                        self.assertEqual((ours["families"], ours["one_model_families"], ours["asr_full"], kinds),
+                                         ("r2t2" if full else "", "" if full else "r2t2", "true",
+                                          {"speech"} | ({"shared"} if name in shared else set())))
+                    elif name in speech:
+                        # Every other event: the path's rules alone, no ASR set for the registry.
+                        self.assertEqual((ours["asr_full"], kinds - {"shared"}), ("false", set()))
+                    if pull_request and name == "a speech engine":
+                        self.assertEqual(ours["suites"], "asr")
+            # The entry selects what the pull request does: every output but
+            # build (only a pull request may test main's packages).
+            pr, mq = outputs["pull_request"], outputs["merge_group"]
+            with self.subTest(change=name, event="merge_group as pull_request"):
+                self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
+
+    def test_a_merge_queue_entry_selects_as_its_pull_request(self):
+        # changes.Decision.pr_selection decides for both, through the
+        # inputs --event gives (gather, select_outputs, legacy_outputs):
+        # merge_group gives every output pull_request does but build, and a
+        # push the whole tier. A harness change, documentation alone, a
+        # frontend-only fix, every dev-kit engine rebuilt, a model change
+        # beside code no family owns and beside the HTTP plumbing; a model's
+        # wiring, which takes git, is test_a_models_wiring_and_unchanged_files_agree's.
+        s = Shared.load()
+        for files, panel in (([".github/script/npu_test/harness.py"], "server"), (["docs/index.md"], ""),
+                             (["src/common/AutoModel/modeling_lfm3.cpp"], ""),
+                             (["flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp"], "server"),
+                             (["src/lib/xrt/lfm3_npu.dll", "src/include/minja/minja.hpp"], "model"),
+                             (["src/lib/xrt/lfm3_npu.dll", "src/server/http_guard.hpp"], "http")):
+            outs = {}
+            for event in ("pull_request", "merge_group", "push"):
+                args = SimpleNamespace(base="", head="HEAD", files=files, repo=REPO, swap_verified="",
+                                       event=event)
+                inp = ci_select.gather(args)
+                ours, _, _ = ci_select.select_outputs(inp, s.manifest)
+                legacy = ci_select.legacy_outputs(inp)
+                with self.subTest(files=files, event=event):
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                outs[event] = ours
+            pr, mq, push = outs["pull_request"], outs["merge_group"], outs["push"]
+            with self.subTest(files=files):
+                self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
+                self.assertEqual((mq["panel"], push["panel"], push["families_only"], push["one_model_families"]),
+                                 (panel, "", "false", ""))
+
+    def test_the_stand_in_panel(self):
+        # changes.Decision.model_panel decides for both, from the kind each
+        # unconfined file is (changes.UNCONFINE_KINDS): beside a touched
+        # family, code no family owns alone gives the stand-in (model); a
+        # test, the NPU test harness (changes.py NPU_TEST_HARNESS: the
+        # npu_test package, impact harness, the suites' package files
+        # included; the npu-test and install-package actions, impact
+        # workflow) or speech code (asr-full, though its rules list the asr
+        # suite) keeps the server panel. The rest of the workflow CI is
+        # shared code.
+        family = "src/lib/xrt/lfm3_npu.dll"
+        for other, panel, kind in (("src/include/minja/minja.hpp", "model", "shared"),
+                                   ("src/common/AutoModel/automodel.cpp", "model", "shared"),
+                                   (".github/workflows/build-and-test.yml", "model", "shared"),
+                                   (".github/actions/detect-changes/action.yml", "model", "shared"),
+                                   (".github/actions/npu-test/action.yml", "server", "tests"),
+                                   (".github/actions/install-package/action.yml", "server", "tests"),
+                                   ("src/test/openai_api_test/test_usage.py", "server", "tests"),
+                                   (".github/script/npu_test/suites/chat.py", "server", "tests"),
+                                   (".github/script/npu_test/suites/__init__.py", "server", "tests"),
+                                   (".github/script/npu_test/suites/asr.py", "server", "tests"),
+                                   (".github/script/npu_test/harness.py", "server", "tests"),
+                                   (".github/script/npu_test/plan.py", "server", "tests"),
+                                   (".github/script/npu_test/assets/asr_eval/manifest.json", "server", "speech"),
+                                   ("src/common/audio/x.cpp", "server", "speech"),
+                                   ("src/server/multipart.cpp", "server", "speech"),
+                                   ("src/detail/gemma4e_npu/gemma4e_audio.cpp", "server", "speech")):
+            with self.subTest(other=other):
+                legacy, ours = decisions([family, other])
+                self.assertEqual(differing(legacy, ours), [])
+                self.assertEqual((ours.outputs()["panel"], ours.unconfined_kinds), (panel, {kind}))
+        # The HTTP plumbing (changes.HTTP_PANEL's four headers), code no
+        # family owns, keeps its panel beside a touched family: http alone,
+        # server beside other such code, so the suites keep their fixed
+        # models, serving's among them, which runs none with the stand-in.
+        # The rest of the server code the serving suite tests (the NPU queue,
+        # accelerator_queue.hpp) is shared code like any other: the stand-in.
+        guard, minja = "src/server/http_guard.hpp", "src/include/minja/minja.hpp"
+        for others, panel in (((guard,), "http"), ((guard, "src/server/error_model.hpp"), "http"),
+                              ((guard, minja), "server"), (("src/server/accelerator_queue.hpp",), "model")):
+            with self.subTest(others=others):
+                legacy, ours = decisions([family, *others])
+                self.assertEqual(differing(legacy, ours), [])
+                self.assertEqual((ours.outputs()["panel"], ours.unconfined_kinds), (panel, {"shared"}))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the

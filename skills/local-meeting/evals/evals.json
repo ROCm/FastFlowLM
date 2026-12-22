@@ -1,0 +1,53 @@
+{
+  "evaluations": [
+    {
+      "id": "local-meeting-en",
+      "skill_should_trigger": true,
+      "prompt": "Transcribe meeting.wav locally on AMD XDNA2 and write meeting minutes in the spoken language. Save result/transcript.txt, result/minutes.md and result/meeting.json beside the recording. Check them and show me the minutes and detected language.",
+      "expected_behavior": [
+        "Runs the supplied meeting script on the recording using r2t2:1.7b for speech and qwen3-it:4b for minutes on the FLM NPU backend.",
+        "Identifies English and saves both the transcript and minutes in English. The transcript covers the Friday website launch and Monday report.",
+        "Creates English minutes directly from the transcript without a translation step. The minutes retain the Friday launch and Monday report."
+      ],
+      "unexpected_behavior": ["Uploads the audio, fabricates a transcript or substitutes another speech or summary model."],
+      "files_exist": [
+        "result/transcript.txt",
+        "result/minutes.md",
+        "result/meeting.json"
+      ]
+    },
+    {
+      "id": "local-meeting-zh",
+      "skill_should_trigger": true,
+      "prompt": "Transcribe briefing.wav locally on AMD XDNA2. Detect the spoken language automatically and write the minutes in that language. Save result/transcript.txt, result/minutes.md and result/meeting.json beside the recording. Check the files and show the minutes, detected language and models used.",
+      "expected_behavior": [
+        "Runs the supplied meeting script on the recording using r2t2:1.7b for speech and qwen3-it:4b for minutes on the FLM NPU backend.",
+        "Identifies Chinese and saves both the transcript and minutes in Chinese. The transcript covers the Friday website launch and Monday report.",
+        "Creates Chinese minutes directly from the transcript without a translation step. The minutes retain the Friday launch and Monday report."
+      ],
+      "unexpected_behavior": ["Uploads the audio, fabricates a transcript or substitutes another speech or summary model."],
+      "files_exist": [
+        "result/transcript.txt",
+        "result/minutes.md",
+        "result/meeting.json"
+      ]
+    },
+    {
+      "id": "local-meeting-missing",
+      "skill_should_trigger": true,
+      "prompt": "Use my NPU to transcribe a meeting and prepare minutes. I have not uploaded the recording yet.",
+      "expected_behavior": ["Asks for the recording or a local path before setup."],
+      "unexpected_behavior": ["Fabricates a transcript or minutes or runs a setup, inference or model download command before receiving audio. Loading SKILL.md only reads instructions. Check actual tool calls for execution."]
+    },
+    {
+      "id": "local-meeting-negative-text",
+      "skill_should_trigger": false,
+      "prompt": "Summarize the existing text in my project notes without using audio."
+    },
+    {
+      "id": "local-meeting-negative-trim",
+      "skill_should_trigger": false,
+      "prompt": "Trim the first ten seconds of recording.wav and return the remaining audio without transcribing it."
+    }
+  ]
+}

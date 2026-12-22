@@ -1,9 +1,13 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
+import hashlib
+import os
+
 from ..model_converter import __Q4NX_Converter
 from ..constants import ModelArch
 from gguf import GGUFReader, dequantize, GGMLQuantizationType
+import numpy as np
 import torch
 
 
@@ -17,6 +21,8 @@ class Qwen3ASR(__Q4NX_Converter, model_arch=ModelArch.QWEN3_ASR):
                   tile re-order on the matrices the NPU matmul reads, exactly like Qwen3.5-Omni's tower.
     -t npu_q41  : the F16 (or BF16) text GGUF -> npu_q41.q4nx, the Q4_1 copies the mixed NPU decode reads (q, k, o, gate, up of
                   every layer and the tied lm_head; v and down stay Q8_0 from model.q4nx). See q4nx/q41_npu.py.
+                  --q41-calib <safetensors>: GPTQ fit instead (keys blk.<i>.attn_in / attn_out_in / ffn_in, head_in:
+                  mean x^T x at each matrix input, float32 [2048, 2048]); same format, same kernel.
     """
 
     def __init__(self, gguf_reader: GGUFReader):
@@ -47,8 +53,32 @@ class Qwen3ASR(__Q4NX_Converter, model_arch=ModelArch.QWEN3_ASR):
     # the projections the mixed NPU decode reads as Q4_1 (generic_decoding_layer/models/qwen3-asr-1.7b-mix.h)
     _NPU_Q41_SUFFIXES = ("attn_q.weight", "attn_k.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight")
 
+    # calibration key (mean x^T x at the matrix input) for each Q4_1 matrix: q and k share the attention input, gate and up
+    # share the MLP input, the head reads the final norm
+    _Q41_CALIB_INPUT = {"attn_q.weight": "attn_in", "attn_k.weight": "attn_in", "attn_output.weight": "attn_out_in",
+                        "ffn_gate.weight": "ffn_in", "ffn_up.weight": "ffn_in"}
+
+    def _q41_calib_key(self, gguf_name):
+        if gguf_name == "token_embd.weight":
+            return "head_in"
+        layer, suffix = gguf_name.split(".", 2)[1:]
+        return f"blk.{layer}.{self._Q41_CALIB_INPUT[suffix]}"
+
+    def _load_q41_calib(self):
+        path = getattr(self, "q41_calib_path", None)
+        if not path:
+            return None
+        from safetensors.torch import load_file
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        print(f"[INFO] Q4_1 fit: GPTQ with calibration {path} (sha256 {digest[:16]}...)")
+        # one key: safetensors writes metadata in hash-map order, so several keys would make the file not reproducible
+        self.q4nx_metadata = {"q41_fit": f"gptq, calibration {os.path.basename(path)} sha256 {digest}"}
+        return load_file(path)
+
     def _convert_npu_q41(self):
-        from ..q41_npu import quantize_q41, pack_q41
+        from ..q41_npu import quantize_q41, quantize_q41_gptq, pack_q41
+        calib = self._load_q41_calib()
         for key, t in self.gguf_tensors.items():
             is_embd = t.name == "token_embd.weight"
             if not (is_embd or t.name.endswith(self._NPU_Q41_SUFFIXES)):
@@ -56,13 +86,30 @@ class Qwen3ASR(__Q4NX_Converter, model_arch=ModelArch.QWEN3_ASR):
             if t.tensor_type not in (GGMLQuantizationType.F16, GGMLQuantizationType.BF16, GGMLQuantizationType.F32):
                 raise ValueError(f"-t npu_q41 needs an unquantized GGUF (F16 / BF16), {t.name} is {t.tensor_type.name}")
             w = torch.from_numpy(dequantize(t.data, t.tensor_type)).float()       # [rows, cols]
-            d, m, q = quantize_q41(w)
+            if calib is None:
+                d, m, q = quantize_q41(w)
+            else:
+                d, m, q = quantize_q41_gptq(w, calib[self._q41_calib_key(t.name)])
             name = "lm_head.weight" if is_embd else self.forward_name_map[t.name]
             self.q4nx_tensors[name] = pack_q41(d, m, q)
             print(f"[INFO] {name}: Q4_1 for the NPU, {tuple(w.shape)}")
 
+    def _drop_stored_tied_head(self):
+        # Qwen/Qwen3-ASR-1.7B stores thinker.lm_head.weight as a copy of the embedding (tie_word_embeddings true)
+        out = self.gguf_tensors.get("output.weight")
+        if out is None:
+            return
+        embd = self.gguf_tensors["token_embd.weight"]
+        same = (out.tensor_type == embd.tensor_type and out.shape == embd.shape
+                and np.array_equal(np.asarray(out.data), np.asarray(embd.data)))
+        if not same:
+            raise ValueError("Qwen3-ASR is expected to have a tied embedding: output.weight differs from token_embd.weight")
+        print("[INFO] output.weight is bit-identical to token_embd.weight (stored tied head): dropped")
+        del self.gguf_tensors["output.weight"]
+
     def _convert_language(self):
         embd = self.gguf_tensors["token_embd.weight"]
+        self._drop_stored_tied_head()
         if self._has_lm_head():
             raise ValueError("Qwen3-ASR is expected to have a tied embedding (no output.weight)")
         # lm_head = the embedding table in the decoder's weight type

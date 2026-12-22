@@ -11,6 +11,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace flm::oga {
 
@@ -27,6 +28,10 @@ struct HipEpRuntimeRelease {
     /// \brief minimum glibc (major.minor) for a Linux auto-install of this archive. Unset skips the
     ///        check. Windows does not read it. HIPEP_PKG_ROOT and a package already on disk skip it too.
     std::optional<std::string> minimum_glibc;
+    /// \brief hipgpu.dll versions that automatic discovery passes over while another package
+    ///        qualifies, unless a model's minimum asks for that version or later. Only Windows
+    ///        reads it. A download that fails still falls back to one; HIPEP_PKG_ROOT is not checked.
+    std::vector<FileVersion> skipped_ep_versions;
 };
 
 /// \brief test-only overrides for the private installer

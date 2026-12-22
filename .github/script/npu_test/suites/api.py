@@ -31,8 +31,12 @@ DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
 # A model with a larger plan.REASONING_BUDGETS entry gets the longer one: Step
 # 3.5 Flash at 4096 tokens takes 34 minutes on one STX Halo and about 80 on the
 # CI's, which decodes it at 10 tokens/s rather than 23 (hipep_machines.py gives
-# a job that tests such a model the time for it).
-RUN_ALL_TIMEOUT = 30 * 60
+# a job that tests such a model the time for it). The pr tier's whole contract
+# on the large models a staged Qwen3.5 kernel requires (ci/devkit_stage.py)
+# took, on the XRT runners (#1551): qwen3.5:9b 22 minutes on both OSes,
+# qwen3.6-moe:35b-a3b 18 and minicpm-v-4.7-moe:35b-a3b 19 on Linux, the latter
+# past 30 on Windows, and qwen3.8-mtp:27b more than 24 on Linux.
+RUN_ALL_TIMEOUT = 60 * 60
 LONG_REASONING_RUN_ALL_TIMEOUT = 120 * 60
 AUTO_MODEL_TIMEOUT = 10 * 60
 USAGE_TIMEOUT = 10 * 60
@@ -50,8 +54,9 @@ AUTO_MODEL_EMPTY_CASES = ("q2_enabled_discovery_and_isolation", "validation_orde
 AUTO_MODEL_EXCLUDED = frozenset({
     "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
     "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
-    "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0",
     "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+    "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
 })
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
@@ -77,10 +82,11 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 # Which cases a job runs. Every case in src/test/openai_api_test names a tier
 # (flm_api.TIERS): core runs on every package a pull request tests, variant
-# on the primary package only once the merge queue tests the others
-# (CI_MQ_LIVE=true; until then on every package, as before), full only on the
-# nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
-# to the OS and a Linux HRX job those sensitive to the runtime. The nightly's
+# on the primary package only once the merge queue is live (CI_MQ_LIVE=true,
+# on a pull request and its merge queue entry alike: the nightly tests the
+# others; until then on every package, as before), full only on the nightly.
+# Whatever the tier, a Windows XRT job also runs the cases sensitive to the
+# OS and a Linux HRX job those sensitive to the runtime. The nightly's
 # Windows XRT job runs every case on NIGHTLY_WINDOWS_FULL_API only: its
 # other models run their core and OS-sensitive cases there, and every case
 # in the nightly's Linux XRT job.
@@ -245,7 +251,8 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     sensitive = job_sensitivities(ctx, label)
     # A broad change caps the api picks of most touched families (plan.py
     # API_BROAD_FAMILIES): such a model runs the response shape module and the
-    # changed ones; the full contract stays on the OS pick and the server panel.
+    # changed ones; the full contract stays on the OS pick (the stand-in on
+    # both OSes with plan.py's stand-in panel, "model") and the server panel.
     plan = getattr(ctx, "plan", None)
     capped = plan.api_capped() if model and plan is not None and hasattr(plan, "api_capped") else set()
     only_modules = list(API_CAPPED_MODULES) if model in capped else None
@@ -569,7 +576,11 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     if case.status != PASS:
         return
 
-    common = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
+    def common() -> list[str]:
+        # Read at each use: a crash during run_all.py restarts flm serve on a
+        # new port before test_usage_contract.py runs.
+        return [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
+
     info = ctx.plan.model(model)
     always_thinks = ["--always-thinks"] if info.always_thinks else []
     if info.reasoning_budget:
@@ -612,7 +623,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
                               "their own sensitivities") as case:
         parser = RunAllParser(ctx, model, server)
         timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
-        out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
+        out = run_script(ctx, run_all, common() + always_thinks + selection.args(), model, timeout,
                          on_line=parser.feed, server_log=server.log_path,
                          extra_env=device_load_env(ctx, model))
         case.data.update(out.data())
@@ -637,7 +648,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     with ctx.case(NAME, "openai_usage", model, server, tier="core",
                   os_reviewed="runs test_usage_contract.py as a process; usage is host "
                               "logic") as case:
-        out = run_script(ctx, usage, common, model, USAGE_TIMEOUT)
+        out = run_script(ctx, usage, common(), model, USAGE_TIMEOUT)
         case.data.update(out.data())
         check_usage(ctx, model, out)
         expect(server.alive(), f"flm serve exited during test_usage_contract.py "

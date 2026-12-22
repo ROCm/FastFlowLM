@@ -47,21 +47,22 @@ constexpr std::string_view kMarkerSchema = "flm-hipep-install/v1";
 constexpr std::string_view kMarkerOwner = "FastFlowLM";
 constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
-/// \note Linux packages carry no file version, so no minimum EP version is set. The Windows
-///       installer pins the same hip-ep release; the version below names the install folder
-///       (flm-0.5.5), so an installed flm-0.5.4 stays in use as it is.
+/// \note Linux packages carry no file version, so no minimum EP version is set. The version below
+///       names the install folder (flm-0.5.6), so an installed flm-0.5.5 stays in use as it is.
+///       The Windows installer pins its own release and is not changed here.
 const HipEpRuntimeRelease& BuiltInRelease() {
     static const HipEpRuntimeRelease release{
-        "0.5.5",
-        "hipep_0.5.5_linux.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.5/hipep_0.5.5_linux.zip",
-        552517890ULL,
-        1529625975ULL,
-        "d72f91190b0dc624205a7a2e1e1fb2889a428faf4de365b1911605e4852ca80e",
+        "0.5.6",
+        "hipep_0.5.6_linux.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.6/hipep_0.5.6_linux.zip",
+        1020572745ULL,
+        2260243441ULL,
+        "aa9748ad633bfb852b3299bfbeac252b496030fcb3f7c2bbe1b4c3e95d429044",
         std::nullopt,
         // glibc of ubuntu-latest (Ubuntu 26.04), the host that builds the pinned archive.
         // Lower this in the same change that pins a zip built on an older distribution.
         "2.43",
+        {},
     };
     return release;
 }

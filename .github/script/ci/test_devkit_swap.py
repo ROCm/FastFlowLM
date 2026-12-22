@@ -426,6 +426,17 @@ class Fetch(SwapCase):
         code, out, err = self.fetch()
         self.assertEqual(code, 0, out + err)
 
+    def test_a_failed_carry_verdict_alone_does_not_block_the_swap(self):
+        # The carried verdict's shadow job fails no run: a lost runner under
+        # it (failure) or the job's timeout (cancelled) does not count either.
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                jobs = self.api.jobs_by_run[RUN] + [{"name": ds.CARRY_VERDICT_JOB, "conclusion": conclusion}]
+                self.assertEqual(ds.check_jobs(jobs)[0], [])
+        self.api.jobs_by_run[RUN].append({"name": ds.CARRY_VERDICT_JOB, "conclusion": "failure"})
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, out + err)
+
     def test_bench_hard_gate_failure_is_refused(self):
         # A model failing the accuracy hard gate fails summary's Dev-kit checks.
         self.api.jobs_by_run[RUN].append({"name": "devkit-bench / Report", "conclusion": "failure"})
@@ -604,6 +615,12 @@ class Verify(SwapCase):
         ok, why = self.verify()
         self.assertFalse(ok)
         self.assertIn("summary job did not pass (failure): Dev-kit checks", why)
+
+    def test_a_failed_carry_verdict_in_the_run_does_not_count(self):
+        self.swapped()
+        self.api.jobs_by_run[RUN].append({"name": ds.CARRY_VERDICT_JOB, "conclusion": "failure"})
+        ok, why = self.verify()
+        self.assertTrue(ok, why)
 
     def test_fork(self):
         self.swapped()
@@ -1742,6 +1759,31 @@ class Wiring(unittest.TestCase):
         self.assertIn('exactly one job named "Test Windows HRX"', joined)
         self.assertIn(f'a step named "{ds.PENDING_STEP}"', joined)
         self.assertIn("must run devkit_swap.py check", joined)
+
+    def test_the_shadow_job_check_jobs_passes_over(self):
+        # CARRY_VERDICT_JOB is the name the jobs API lists for the job: its
+        # id, as it has no name of its own. It continues on error, so its
+        # failure fails no run.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        rel = dc.BUILD_WORKFLOW
+        (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+        text = (dc.REPO_ROOT / rel).read_text(encoding="utf-8")
+        key = f"\n  {ds.CARRY_VERDICT_JOB}:\n"
+        block = re.search(rf"(?ms)^  {re.escape(ds.CARRY_VERDICT_JOB)}:\n.*?(?=^  [\w-]+:\n)", text).group(0)
+        self.assertEqual(text.count(key), 1)
+        self.assertEqual(block.count("\n    continue-on-error: true\n"), 1)
+        broken = {"renamed": text.replace(key, f"\n  {ds.CARRY_VERDICT_JOB}-shadow:\n"),
+                  "named": text.replace(key, f"{key}    name: Carried verdict\n"),
+                  "fails the run": text.replace(block, block.replace("\n    continue-on-error: true\n", "\n"))}
+        for case, new in broken.items():
+            with self.subTest(case=case):
+                (tmp / rel).write_text(new, encoding="utf-8")
+                errors: list = []
+                dc.check_swap_wiring(tmp, errors)
+                self.assertEqual(errors, [f"{rel}: the {ds.CARRY_VERDICT_JOB} job must exist, keep its id as its "
+                                          f"name and continue on error (devkit_swap.py CARRY_VERDICT_JOB: "
+                                          "check_jobs passes over its failure; delete that with the job)"])
 
     def test_pending_without_expect_staged(self):
         tmp = Path(tempfile.mkdtemp())

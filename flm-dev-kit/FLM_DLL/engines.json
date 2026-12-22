@@ -263,6 +263,17 @@
       ],
       "uses": []
     },
+    "muse_glimmer_npu": {
+      "families": [
+        "muse-glimmer1.5",
+        "muse-glimmer1.5-dflash2"
+      ],
+      "models": [
+        "muse-glimmer1.5:30b",
+        "muse-glimmer1.5-dflash2:30b"
+      ],
+      "uses": []
+    },
     "qwen4_moe_npu": {
       "families": [
         "qwen4",
@@ -375,14 +386,19 @@
     "qwen3_5vl_npu": {
       "families": [
         "qwen3.5",
-        "qwen3.5-dflash2"
+        "qwen3.5-dflash2",
+        "ornith1.5",
+        "ornith1.5-dflash"
       ],
       "models": [
         "qwen3.5:0.8b",
         "qwen3.5:2b",
         "qwen3.5:4b",
         "qwen3.5:9b",
-        "qwen3.5-dflash2:4b"
+        "qwen3.5-dflash2:4b",
+        "qwen3.5-dflash2:9b",
+        "ornith1.5:9b",
+        "ornith1.5-dflash:9b"
       ],
       "uses": []
     },
@@ -408,10 +424,12 @@
     },
     "qwen3_asr_npu": {
       "families": [
-        "r2t2"
+        "r2t2",
+        "qwen3-asr"
       ],
       "models": [
-        "r2t2:1.7b"
+        "r2t2:1.7b",
+        "qwen3-asr:1.7b"
       ],
       "uses": []
     },
@@ -442,6 +460,18 @@
       ],
       "uses": []
     },
+    "qwen3_tts_npu": {
+      "families": [
+        "qwen3-tts"
+      ],
+      "models": [
+        "qwen3-tts:1.7b-base",
+        "qwen3-tts:1.7b-customvoice"
+      ],
+      "uses": [
+        "qwen3_asr_npu"
+      ]
+    },
     "qwen3vl_flash": {
       "families": [
         "qwen3vl-flash"
@@ -460,6 +490,16 @@
       ],
       "models": [
         "qwen3vl-it:4b"
+      ],
+      "uses": []
+    },
+    "sweep_next_edit_npu": {
+      "families": [
+        "sweep-next-edit"
+      ],
+      "models": [
+        "sweep-next-edit:0.5b",
+        "sweep-next-edit:1.5b"
       ],
       "uses": []
     },

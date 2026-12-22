@@ -606,22 +606,83 @@ namespace cpu_func {
     void _rope_rms_batch(buffer<bf16>& tensor, int D, std::vector<int>& input_idx, int L_effective, int num_heads, bf16* rms_weights, int RoPE_DIM, int DH, const f32* inv_freq, int threads = max_prefill_thread){
         const int heads = num_heads;
         const int half_rope = RoPE_DIM / 2;
+        const bool fuse_head = (DH <= 256 && (DH % 16) == 0 && (half_rope % 16) == 0);
 
         #pragma omp parallel for num_threads(threads) schedule(static)
         for (int ll = 0; ll < L_effective; ll++){
-            // Compute thread-local sin/cos values
-            std::vector<float> local_cos(RoPE_DIM / 2);
-            std::vector<float> local_sin(RoPE_DIM / 2);
-            int idxs[3] = { input_idx[ll * 3 + 0], input_idx[ll * 3 + 1], input_idx[ll * 3 + 2] };
-            int idx_round_3 = 0;
-            for (int j = 0; j < half_rope; j++){
-                float angle = inv_freq[j] * idxs[idx_round_3];
-                local_cos[j] = cosf(angle);
-                local_sin[j] = sinf(angle);
-                idx_round_3 = (idx_round_3 + 1) % 3;
+            // Thread-local sin/cos on the stack (heap fallback only for unusually large RoPE_DIM)
+            alignas(64) float cos_stack[128];
+            alignas(64) float sin_stack[128];
+            std::vector<float> cos_heap, sin_heap;
+            float* local_cos = cos_stack;
+            float* local_sin = sin_stack;
+            if (half_rope > 128) {
+                cos_heap.resize(half_rope);
+                sin_heap.resize(half_rope);
+                local_cos = cos_heap.data();
+                local_sin = sin_heap.data();
+            }
+            const int i0 = input_idx[ll * 3 + 0];
+            const int i1 = input_idx[ll * 3 + 1];
+            const int i2 = input_idx[ll * 3 + 2];
+            if (i0 == i1 && i1 == i2) {
+                const float pos = static_cast<float>(i0);
+                for (int j = 0; j < half_rope; j++) {
+                    const float angle = inv_freq[j] * pos;
+                    local_cos[j] = cosf(angle);
+                    local_sin[j] = sinf(angle);
+                }
+            } else {
+                const int idxs[3] = { i0, i1, i2 };
+                int idx_round_3 = 0;
+                for (int j = 0; j < half_rope; j++) {
+                    const float angle = inv_freq[j] * idxs[idx_round_3];
+                    local_cos[j] = cosf(angle);
+                    local_sin[j] = sinf(angle);
+                    if (++idx_round_3 == 3) idx_round_3 = 0;
+                }
             }
 
             bf16* x_token = tensor.data() + (size_t)ll * D;
+            if (fuse_head) {
+                const int nvec = DH / 16;
+                const int rvec = half_rope / 16;
+                const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+                __m512 xv[16];
+                for (int h = 0; h < heads; h++) {
+                    bf16* x_head = x_token + h * DH;
+                    __m512 sum_xx_vec = _mm512_setzero_ps();
+                    for (int v = 0; v < nvec; v++) {
+                        xv[v] = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x_head + v * 16)));
+                        sum_xx_vec = _mm512_fmadd_ps(xv[v], xv[v], sum_xx_vec);
+                    }
+                    const __m512 inv_rms_vec = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(sum_xx_vec) / (f32)DH + 1e-6f));
+                    for (int v = 0; v < rvec; v++) {
+                        const int li = v * 16;
+                        const int ri = (v + rvec) * 16;
+                        __m512 wL = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(rms_weights + li)));
+                        __m512 wR = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(rms_weights + ri)));
+                        __m512 yL = _mm512_mul_ps(_mm512_mul_ps(xv[v], wL), inv_rms_vec);
+                        __m512 yR = _mm512_mul_ps(_mm512_mul_ps(xv[v + rvec], wR), inv_rms_vec);
+                        // Truncate to bf16 bit-exact with separate rms_norm + rope passes
+                        __m512 Lv = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(yL), hi));
+                        __m512 Rv = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(yR), hi));
+                        __m512 C = _mm512_loadu_ps(local_cos + li);
+                        __m512 S = _mm512_loadu_ps(local_sin + li);
+                        __m512 newL = _mm512_sub_ps(_mm512_mul_ps(Lv, C), _mm512_mul_ps(Rv, S));
+                        __m512 newR = _mm512_add_ps(_mm512_mul_ps(Lv, S), _mm512_mul_ps(Rv, C));
+                        _mm256_storeu_si256((__m256i*)(x_head + li), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(newL), 16)));
+                        _mm256_storeu_si256((__m256i*)(x_head + ri), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(newR), 16)));
+                    }
+                    for (int v = 2 * rvec; v < nvec; v++) {
+                        const int i = v * 16;
+                        __m512 w = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(rms_weights + i)));
+                        __m512 y = _mm512_mul_ps(_mm512_mul_ps(xv[v], w), inv_rms_vec);
+                        _mm256_storeu_si256((__m256i*)(x_head + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(y), 16)));
+                    }
+                }
+                continue;
+            }
             for (int h = 0; h < heads; h++){
                 bf16* x_head = x_token + h * DH;
                 // inline rms_norm on single head
@@ -658,8 +719,8 @@ namespace cpu_func {
                     __m256i right_bf16 = _mm256_loadu_si256((__m256i*)(x_right + i));
                     __m512  Lv = bf16o_fp32_512(left_bf16);
                     __m512  Rv = bf16o_fp32_512(right_bf16);
-                    __m512 C = _mm512_loadu_ps(local_cos.data() + i);
-                    __m512 S = _mm512_loadu_ps(local_sin.data() + i);
+                    __m512 C = _mm512_loadu_ps(local_cos + i);
+                    __m512 S = _mm512_loadu_ps(local_sin + i);
                     __m512 newL = _mm512_sub_ps(_mm512_mul_ps(Lv, C), _mm512_mul_ps(Rv, S));
                     __m512 newR = _mm512_add_ps(_mm512_mul_ps(Lv, S), _mm512_mul_ps(Rv, C));
                     _mm256_storeu_si256((__m256i*)(x_left  + i), f32o_bf16_512(newL));

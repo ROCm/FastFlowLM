@@ -107,8 +107,8 @@ rules:
   # The manifest selector in shadow: its answer is read by no job yet.
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
-  # The carried verdict in shadow: the changes job runs main's copy, never
-  # the pull request's, and no job reads its answer.
+  # The carried verdict in shadow: Build and Test's carry-verdict job runs
+  # main's copy, never the pull request's, and no job reads its answer.
   - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
@@ -122,9 +122,11 @@ rules:
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
              ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
-             ".github/workflows/mq-sweep.yml",
+             ".github/workflows/{mq-sweep,test-models-comment}.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
+  - {paths: ["skills/**", ".github/script/skill-{test,package}/**", ".gitattributes",
+             ".github/workflows/{amd-skills-evals,package-skills}.yml"], impact: outside}
   # The oga-hipep bench: Test Windows HIPEP runs it on the full tier only
   # (its "Bench" step), so no job of a pull request does, and it is no part
   # of the harness the suites run on; ci/test_hipep_bench.py tests it. Not
@@ -172,6 +174,7 @@ rules:
   - {paths: [".github/script/npu_test/suites/api.py"], impact: suite, suites: [api]}
   - {paths: [".github/script/npu_test/suites/embedding.py"], impact: suite, suites: [embedding]}
   - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: [".github/script/npu_test/suites/tts.py"], impact: suite, suites: [tts], families: [qwen3-tts]}
   - {paths: [".github/script/npu_test/suites/decision.py", ".github/script/npu_test/assets/d3_goldens*.jsonl"],
      impact: suite, suites: [decision]}
   # The shutdown suite runs on Test Windows HIPEP only (also: hipep).
@@ -196,6 +199,7 @@ rules:
   # The src/test programs: the NPU suites read a few (NPU_TEST_INPUTS),
   # cpu-tests.yml builds and runs the rest.
   - {paths: ["src/test/openai_api_test/test_rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: ["src/test/openai_api_test/test_tts.py"], impact: suite, suites: [tts], families: [qwen3-tts]}
   - {paths: ["src/test/{openai_api_test,openai_usage}/**"], impact: suite, suites: [api]}
   - {paths: ["src/test/d3_video/fixtures/**"], impact: family, families: [d3]}
   - {paths: ["src/test/{model_extension_gemma4e,model_extension_consumer}/**"], impact: suite, suites: [chat]}
@@ -210,6 +214,8 @@ rules:
   - {paths: ["src/server/multipart.{cpp,hpp}"], impact: asr}
   # The rerank endpoint dispatches to the Qwen3 reranker alone (changes.py SUBSYSTEMS).
   - {paths: ["src/server/rerank_handler.cpp"], impact: family, families: [qwen3-reranker]}
+  # /v1/audio/speech dispatches to Qwen3-TTS alone (changes.py SUBSYSTEMS).
+  - {paths: ["src/server/speech_handler.cpp"], impact: family, families: [qwen3-tts]}
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**"], impact: server}
 
   # Speech-only code (changes.py ASR_ONLY): the whole ASR set.
@@ -226,6 +232,7 @@ rules:
   # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
+  - {paths: ["src/{common,include}/qwen3_tts/**"], impact: family, families: [qwen3-tts]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,
      families: [embed-gemma]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_embedding_gemma2.*"], impact: family,
@@ -298,20 +305,24 @@ also:
              "src/{common,include}/AutoModel/**", "src/{common,include}/{chat,tokenizer,image}/**",
              "src/include/{minja,onnxruntime-genai,utils,route,nlohmann,core}/**",
              "src/include/{causal_lm,model_list,program_args,base64,model_residency,build_features}.hpp",
-             "src/include/{wstream_buf,harmony_filter,inkling_filter,prompt_cache,prefix_slot_cache}.hpp",
+             "src/include/{wstream_buf,harmony_filter,inkling_filter,muse_filter,prompt_cache,prefix_slot_cache}.hpp",
              "src/include/{update,device_load}.hpp", "src/common/utils.cpp", "src/{CMakeLists.txt,CMakePresets.json}",
              "src/lib/*", "third_party/**", ".github/workflows/win-build.yml",
              ".github/actions/{win-build,install-package,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
              ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**"],
-     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py"], add: [hipep]}
+     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py",
+              "src/test/openai_api_test/test_tts.py"], add: [hipep]}
   # The harness at any depth, bar the suites, assets and tools (the suites
   # Test Windows HIPEP runs are named above).
   - {paths: [".github/script/npu_test/**"], unless: [".github/script/npu_test/{suites,assets,tools}/**"],
      add: [hipep]}
   # What the models-from-source and model-extension jobs build or load
   # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
+  # build-and-test.yml only when a job on their path changed (ci_select.py
+  # applies changes.bat_source_change); not detect-changes, which computes
+  # the output and builds nothing of theirs.
   - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
              "src/cmake/{FastFlowLMModelExtension*,FlmAudioCodecs.cmake,FlmImageCodecs.cmake}",
              "src/{CMakeLists.txt,CMakePresets.json}", "src/include/models/gemma4e/**",
@@ -320,8 +331,8 @@ also:
              "src/common/AutoEmbeddingModel/model_extension*", "src/src/main.cpp",
              "src/include/{program_args,utils/vm_args}.hpp",
              "src/lib/{xrt,hrx}/{,lib}{q4_npu_eXpress,mha,aiebu,aiebu_static}.{so,dll,lib,a}", "third_party/**",
-             ".github/workflows/{build-and-test,lin-build,win-build,model-extension-build}.yml",
-             ".github/actions/{lin-build,win-build,win-msi,npu-test,detect-changes}/**",
+             ".github/workflows/{lin-build,win-build,model-extension-build}.yml",
+             ".github/actions/{lin-build,win-build,win-msi,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [source]}
   # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
   # files whose changed lines are read for audio wording (ASR_SHARED).
@@ -334,13 +345,16 @@ also:
              ".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
      add: [asr-full]}
   - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
-  # The CI that decides and runs the dev-kit jobs: every dev-kit area
-  # (DEVKIT_CI); the part of it that builds the engines (ENGINE_BUILD_CI).
-  # build-and-test.yml only when its dev-kit view changed (ci_select.py
+  # The CI the dev-kit jobs run: every dev-kit area, a smoke build without
+  # dev-kit source (DEVKIT_CI, devkit_smoke); not the code that only decides
+  # what runs (DECIDERS: changes.py, reuse_main.py, the detect-changes
+  # action); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when one of its dev-kit jobs changed (ci_select.py
   # calls changes.bat_devkit_change; a path rule cannot say which job).
   - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
-             ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
-     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
+             ".github/actions/devkit*/**", ".github/script/ci/**"],
+     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**",
+              ".github/script/ci/{changes,reuse_main}.py"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
              ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
@@ -428,10 +442,11 @@ quarantine: []
 # required, 2026-12-15). They are in the deleted merge queue runbook,
 # under "Exit criteria (P6c to P6d)":
 #   git show e13fd2442:.github/ci/MERGE_QUEUE.md
-# Roll back (--body false) when, in any week up to delete_by, the queue
-# removes more than 2 entries for a failure in a Windows or Linux HRX job
-# (either part) that had passed in the pull request's run: a variant case
-# the pull request no longer runs there. Tag the case sensitive=("os",)
+# Roll back (--body false) when, in any week up to delete_by, the nightly
+# fails more than 2 variant cases in a Windows or Linux HRX job (either
+# part) that a merged pull request broke: cases neither the pull request
+# nor its merge queue entry (which selects as the pull request does) runs
+# there any more. Tag the case sensitive=("os",)
 # where it is Windows-specific or sensitive=("runtime",) where it is
 # HRX-specific, then set it to "true" again.
 switches:
@@ -477,9 +492,10 @@ switches:
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
     owner: zaneni6
   # A pull request no package is built from tests main's packages (changes
-  # build: false; build-and-test.yml "Find main's packages"); "off" builds
-  # its own, as before. Merged on 2026-12-15 with the variable off; turned
-  # on with the canary #1432 (passed: run 49448963274).
+  # build: false, as main's copy judges it; build-and-test.yml "Judge the
+  # build from main's copy" and "Find main's packages"); "off" builds its
+  # own, as before, and judges nothing. Merged on 2026-12-15 with the
+  # variable off; turned on with the canary #1432 (passed: run 49448963274).
   CI_REUSE_MAIN_PACKAGES:
     values: ["off", "on"]
     default: "off"
@@ -488,7 +504,7 @@ switches:
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
     owner: zaneni6
-  # The carried verdict's shadow run in Build and Test's changes job
+  # The carried verdict's shadow run in Build and Test's carry-verdict job
   # (carry_verdict.py: would a pull request's run carry an earlier run's
   # verdict). "off" skips it; the "on" mode, which skips what a carried run
   # need not test again, is a later change, made on the shadow data.
@@ -508,9 +524,10 @@ switches:
     observe_until: null
     delete_by: null
     # Not a dual path until the merge queue goes live: "false" keeps today's
-    # pull request coverage. What "true" changes is in build-and-test.yml
-    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Only a pull request reads it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    # pull request and merge queue coverage. What "true" changes is in
+    # build-and-test.yml ("Merge queue" at the top); test_merge_queue.py
+    # holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
@@ -528,6 +545,41 @@ switches:
     delete_by: "2027-01-14"
     note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
     owner: zaneni6
+  # A pull request main's copy of changes.py judges CI only (npu false:
+  # build-and-test.yml "Judge the NPU tests from main's copy") builds no
+  # package and runs no NPU test job; nor does its merge queue entry, which
+  # main's copy judges there too (CI_MQ_JUDGE, below).
+  # Rollback: gh variable set CI_ONLY_NPU -R ROCm/FastFlowLM --body run.
+  CI_ONLY_NPU:
+    values: ["skip", "run"]
+    default: "skip"
+    legacy: "run"
+    activated: "2026-12-18"
+    observe_until: "2027-01-01"
+    delete_by: "2027-01-15"
+    note: "skip or unset: a pull request whose change can alter neither the packages the NPU test jobs test nor how they test them, as main's copy of changes.py judges it (npu false), builds no package and runs no NPU test job; its merge queue entry runs them only while CI_MQ_JUDGE is off, and every other event as before. run: such a pull request runs them too, as before"
+    owner: zaneni6
+  # A merge queue entry main's copy of changes.py judges CI or NPU test code
+  # only (npu false with --queue-judge: build-and-test.yml "Judge the NPU
+  # tests from main's copy", on merge_group) builds no package and runs no
+  # NPU test job, and its summary passes as for documentation; anything
+  # else runs its pull request's selection, as before. NPU test code counts
+  # only once the GitHub API shows its pull request's own run tested it on
+  # the NPU (a draft's run tests none), and the nightly tests it against
+  # main's newer code; a change to the CI that steers the NPU jobs first
+  # reaches one on the next pull request or entry that runs NPU tests. The
+  # dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_MQ_JUDGE -R ROCm/FastFlowLM --body off.
+  CI_MQ_JUDGE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-19"
+    observe_until: "2027-01-02"
+    delete_by: "2027-01-16"
+    note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts) that its pull request's own run tested on the NPU (read from the GitHub API), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:
@@ -538,3 +590,4 @@ variables:
   AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
   CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"
+  SKILLGAUGE_ANTHROPIC_MODEL: "selects the model used for SkillGauge behavioral evaluations"

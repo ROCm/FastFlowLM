@@ -33,7 +33,8 @@ and Test for that pull request (or a dev-kit full refresh dispatched on its
 branch, see below), completed, that every job of it passed (check_jobs: one
 by one, not the run's conclusion, so that the one failure a staged run
 always has, summary's PENDING_STEP saying the swap is pending, is allowed,
-and so is a failed bench job, which summary only warns about; any other
+and so is a failed bench job, which summary only warns about, and a failed
+carry-verdict job, which decides nothing and fails no run; any other
 failed job or summary step is not), that the product test job of
 every system and runtime the run staged files into passed, that the pull
 request is not from a fork, and that main gained no commit touching the
@@ -173,8 +174,8 @@ TEST_JOBS = {
 # The other parts of a product test job split into parts (build-and-test.yml
 # runs each one's chat part, run.py --part, as a job of its own): they test
 # the same package, so the staged files count as tested only when they pass
-# too. A run
-# from before the split has no such job; its absence does not count.
+# too. A run from before the split has no such job; its absence does not
+# count.
 # devkit_check.py checks that the workflow names these jobs too.
 TEST_JOB_PARTS = {
     ("linux", "xrt"): ("Test Linux XRT portable (chat)",),
@@ -200,6 +201,14 @@ BUILD_JOB_PREFIXES = ("devkit-engines / ", "devkit-xclbins / ")
 # Dev-kit checks only warns about them) except a model failing the accuracy
 # hard gate, which fails that summary step and so the run.
 BENCH_JOB_PREFIX = "devkit-bench / "
+# The carried verdict's shadow job in Build and Test: it decides nothing,
+# and it and its steps continue on error, so it fails no run. What still
+# fails the job (Set up job, a lost runner) does not count here either.
+# devkit_check.py checks that the job keeps this id as its name and
+# continues on error. It goes with the job (CI_CARRY_VERDICT's delete_by).
+# The script's file name stays out of this file: changes.py's build_closure
+# follows every script/ci file a build input names, comments included.
+CARRY_VERDICT_JOB = "carry-verdict"
 
 BINARY_ROOTS = ("src/lib/", "src/xclbins/")
 # What a change on main since the run's base must not touch: the dev-kit
@@ -765,10 +774,12 @@ def check_jobs(jobs: list) -> tuple[list[str], dict]:
     """(why the run's jobs do not allow a swap, (os, runtime) -> the
     conclusion of its product test job). Every job must have passed or been
     skipped, one by one, except the summary job (the required check), which
-    may have failed at PENDING_STEP alone: that is the swap fetch makes, and
-    the bench jobs (BENCH_JOB_PREFIX), which summary only warns about unless
-    a model failed the accuracy hard gate (then its Dev-kit checks step
-    failed, which counts). The staging job must have passed."""
+    may have failed at PENDING_STEP alone: that is the swap fetch makes, the
+    bench jobs (BENCH_JOB_PREFIX), which summary only warns about unless a
+    model failed the accuracy hard gate (then its Dev-kit checks step
+    failed, which counts), and the carried verdict's shadow job
+    (CARRY_VERDICT_JOB), which fails no run. The staging job must have
+    passed."""
     why = []
     by_name = {j.get("name"): j for j in jobs if isinstance(j, dict)}
     summary = by_name.get(SUMMARY_JOB)
@@ -780,7 +791,7 @@ def check_jobs(jobs: list) -> tuple[list[str], dict]:
             why.append(f"its {SUMMARY_JOB} job did not pass ({summary.get('conclusion')}): "
                        f"{', '.join(other[:5]) or 'see the run'}")
     bad = sorted(f"{j.get('name')} ({j.get('conclusion')})" for j in jobs
-                 if isinstance(j, dict) and j.get("name") != SUMMARY_JOB
+                 if isinstance(j, dict) and j.get("name") not in (SUMMARY_JOB, CARRY_VERDICT_JOB)
                  and not str(j.get("name")).startswith(BENCH_JOB_PREFIX)
                  and j.get("conclusion") not in ("success", "skipped", "neutral"))
     if bad:

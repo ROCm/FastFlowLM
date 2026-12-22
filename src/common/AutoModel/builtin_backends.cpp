@@ -19,6 +19,7 @@
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
 #include "models/flint/flm/aie2p/flint_npu.hpp"
+#include "models/muse_glimmer/flm/aie2p/muse_glimmer_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
 #include "models/lfm2/flm/aie2p/lfm2_npu.hpp"
@@ -46,6 +47,7 @@
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
 #include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
+#include "models/sweep_next_edit/flm/aie2p/sweep_next_edit_npu.hpp"
 
 #if defined(FLM_MINICPM_V_FAKE_ENGINE)
 #include "AutoModel/minicpm_v_q80_fake_engine.hpp"
@@ -95,6 +97,8 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
+    RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5");         // Qwen3.5-9B architecture, its own weights
+    RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5-dflash");  // the same engine; the draft package turns the DFlash drafter on
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
@@ -111,6 +115,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
+    RegisterFlm<qwen3_asr_npu>(registry, "qwen3-asr");   // the same engine and kernels: Qwen3-ASR-1.7B, of which r2t2 is a fine-tune
 #endif
     RegisterFlm<gemma_npu>(registry, "gemma3");
     RegisterFlm<gemma_text_npu>(registry, "gemma3-text");
@@ -131,11 +136,14 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
     RegisterFlm<flint_npu>(registry, "flint1.1");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
     RegisterFlm<bonsai_npu>(registry, "bonsai");
     RegisterFlm<phi4_npu>(registry, "phi4");
+    RegisterFlm<sweep_next_edit_npu>(registry, "sweep-next-edit");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,

@@ -47,6 +47,7 @@
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
+#include "AutoModel/modeling_muse_glimmer.hpp"
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
@@ -323,6 +324,67 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
     return true;
 }
 
+/// @brief Check the shape of an inline video (Muse Glimmer): a base64 data URL of a video container, or a list of
+///        inline images (its frames). The model decodes it; this only refuses what can never be one.
+/// @note Frames are checked as images are (and, like them, left as bare base64).
+static bool validate_inline_video(json& video, ImageReader& reader, std::string& why) {
+    json* frames = nullptr;
+    if (video.is_array()) frames = &video;
+    else if (video.is_object() && video.contains("frames") && video.at("frames").is_array() && video.size() == 1)
+        frames = &video.at("frames");
+    if (frames) {
+        if (frames->empty()) {
+            why = "a video given as frames needs at least one frame";
+            return false;
+        }
+        for (size_t i = 0; i < frames->size(); ++i) {
+            auto& frame = (*frames)[i];
+            if (!frame.is_string()) {
+                why = "frames[" + std::to_string(i) + "] must be an inline image string";
+                return false;
+            }
+            if (!validate_inline_image(frame.get_ref<std::string&>(), reader, why)) {
+                why = "frames[" + std::to_string(i) + "]: " + why;
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!video.is_string()) {
+        why = "a video is a data:video/...;base64 URL or a list of inline images (its frames)";
+        return false;
+    }
+    const std::string& url = video.get_ref<const std::string&>();
+    if (starts_with_ci(url, "http://") || starts_with_ci(url, "https://")) {
+        why = "remote video URLs are not supported; send the video inline as a base64 data URL "
+              "(data:video/mp4;base64,...)";
+        return false;
+    }
+    const size_t comma = url.find(',');
+    if (!starts_with_ci(url, "data:") || comma == std::string::npos) {
+        why = "send the video inline as a base64 data URL (data:video/mp4;base64,...)";
+        return false;
+    }
+    std::string header = url.substr(5, comma - 5);
+    std::transform(header.begin(), header.end(), header.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string media_type = header.substr(0, header.find(';'));
+    if (media_type != "video/mp4" && media_type != "video/webm" && media_type != "video/quicktime" &&
+        media_type != "video/x-matroska" && media_type != "image/gif") {
+        why = "video data URLs take video/mp4, video/webm, video/quicktime, video/x-matroska or image/gif";
+        return false;
+    }
+    if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {
+        why = "data URL must be base64-encoded (data:video/...;base64,...)";
+        return false;
+    }
+    if (comma + 1 == url.size()) {
+        why = "the video data is empty";
+        return false;
+    }
+    return true;
+}
+
 /// @brief Check what the audio readers can decode, independent of the model's resample rate or channels.
 /// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
 ///       and probed on every turn before the model is loaded.
@@ -411,6 +473,42 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
                         return invalid(path + ".input_audio.data", "'input_audio.data' must be a string");
                     if (!validate_inline_audio(data->get_ref<const std::string&>(), why))
                         return invalid(path + ".input_audio.data", why);
+                } else if (*type == "video_url") {
+                    if (!is_user)
+                        return invalid(path + ".video_url", "videos are only supported in user messages");
+                    auto video = part.find("video_url");
+                    if (video == part.end() || !video->is_object())
+                        return invalid(path + ".video_url", "'video_url' must be an object");
+                    auto url = video->find("url");
+                    auto frames = video->find("frames");
+                    if ((url == video->end()) == (frames == video->end()))
+                        return invalid(path + ".video_url", "'video_url' takes exactly one of 'url' or 'frames'");
+                    if (url != video->end()) {
+                        if (!url->is_string())
+                            return invalid(path + ".video_url.url", "'video_url.url' must be a string");
+                        if (!validate_inline_video(*url, image_reader, why))
+                            return invalid(path + ".video_url.url", why);
+                    } else {
+                        if (!frames->is_array())
+                            return invalid(path + ".video_url.frames", "'video_url.frames' must be an array of inline images");
+                        if (!validate_inline_video(*frames, image_reader, why))
+                            return invalid(path + ".video_url.frames", why);
+                    }
+                }
+            }
+        }
+        if (auto values = message.find("videos"); values != message.end()) {
+            // An explicit empty array or null is not media, as for images and audios below.
+            if (values->is_null() || (values->is_array() && values->empty())) {
+                message.erase(values);
+            } else {
+                const std::string path = message_param + ".videos";
+                if (!values->is_array()) return invalid(path, "must be an array of inline videos");
+                if (!is_user) return invalid(path, "videos are only supported in user messages");
+                for (size_t i = 0; i < values->size(); ++i) {
+                    std::string why;
+                    if (!validate_inline_video((*values)[i], image_reader, why))
+                        return invalid(path + "[" + std::to_string(i) + "]", why);
                 }
             }
         }
@@ -471,6 +569,7 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
         std::string merged_text;
         nlohmann::ordered_json::array_t merged_images;
         nlohmann::ordered_json::array_t merged_audio;
+        nlohmann::ordered_json::array_t merged_videos;
 
         if (message["content"].is_string()) {
             // Simple format: just text
@@ -518,6 +617,13 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                 else if (*type == "input_audio") {
                     merged_audio.push_back(contentItem.at("input_audio").at("data"));
                 }
+                else if (*type == "video_url") {
+                    // a data URL, or {"frames": [images]}; only models with video input read them (see
+                    // prepare_chat_messages_for_model)
+                    const auto& video = contentItem.at("video_url");
+                    if (video.contains("url")) merged_videos.push_back(video.at("url"));
+                    else merged_videos.push_back({ {"frames", video.at("frames")} });
+                }
             }
         }
 
@@ -536,6 +642,9 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
         }
         if (!merged_audio.empty()) {
             new_message["audios"] = merged_audio;
+        }
+        if (!merged_videos.empty()) {
+            new_message["videos"] = merged_videos;
         }
         
 
@@ -608,7 +717,7 @@ static bool continue_request_from_openai(const json& request, const json& messag
 ///@return the message for the client, empty when the message can be continued
 static std::string continue_final_message_error(const json& messages) {
     const json& last = messages.back();
-    if (last.contains("images") || last.contains("audios")) {
+    if (last.contains("images") || last.contains("audios") || last.contains("videos")) {
         return "continue_final_message requires the final assistant message to be text only";
     }
     const std::string text = last.value("content", std::string());
@@ -700,6 +809,17 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         flm::catalog::is_rerank_model(supported_models.get_model_info(default_model_tag).second);
     reranking_enabled = rerank_only;
     if (rerank_only) ensure_rerank_model_loaded(default_model_tag);
+    const bool tts_only = supported_models.is_model_supported(default_model_tag) &&
+        flm::is_tts_family(supported_models.get_model_info(default_model_tag).second
+                               .value("details", json::object()).value("family", std::string()));
+    if (tts_only || !args.tts_tag.empty()) {
+        try {
+            ensure_tts_model_loaded(tts_only ? default_model_tag : args.tts_tag);
+        } catch (const std::exception& e) {
+            header_print("ERROR", "Failed to load the text-to-speech model: " << e.what());
+            exit(EXIT_FAILURE);
+        }
+    }
     // Initialize chat bot with default model
 #ifndef FLM_NO_AUDIO
     if (this->asr) {
@@ -724,7 +844,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
     }
 
-    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
+    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only && !tts_only) {
         if (!supported_models.is_model_supported(default_model_tag)) {
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
@@ -1036,6 +1156,11 @@ std::optional<json> RestHandler::generation_model_error(const std::string& model
                                {"type", "invalid_request_error"},
                                {"param", "model"}, {"code", 400}}}};
     }
+    if (flm::is_tts_family(supported_models.get_model_info(tag).second.value("details", json::object()).value("family", std::string()))) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a text-to-speech model, not a generation model; use POST /v1/audio/speech."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
     return std::nullopt;
 }
 
@@ -1122,7 +1247,7 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
     std::string ensure_tag = model_tag;
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
-    const bool sidecar_r2t2 = asr_family == "r2t2";
+    const bool sidecar_r2t2 = flm::is_qwen3_asr_family(asr_family);
     switch (downloader.is_model_downloaded(ensure_tag, false, /*fast_check=*/true)) {
         case ModelDownloader::ModelStatus::Ready:
             break;
@@ -2105,7 +2230,7 @@ std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& r
 
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error);
+                                          std::string& error, bool is_muse = false);
 
 namespace {
 struct ChatPreflight {
@@ -2115,8 +2240,115 @@ struct ChatPreflight {
     bool continue_final = false;
 };
 
+// Lightweight JSON-only media shape check for literal-auto preflight: avoids decoding images,
+// reading --allow-raw-path files on the HTTP I/O thread, or rejecting valid audio on
+// FLM_ENABLE_AUDIO=OFF builds, while still turning structurally malformed media into 400
+// ahead of an empty-pool 404.
+std::optional<chat_error> validate_auto_media_shape(const json& messages) {
+    auto invalid = [](std::string param, std::string why) -> chat_error {
+        return {400, "invalid_request_error", param + ": " + why, std::move(param), std::nullopt};
+    };
+    for (size_t m = 0; m < messages.size(); ++m) {
+        const auto& msg = messages[m];
+        if (!msg.is_object()) continue;
+        const std::string msg_param = "messages[" + std::to_string(m) + "]";
+        const std::string role = (msg.contains("role") && msg["role"].is_string())
+            ? msg["role"].get<std::string>() : std::string();
+        const bool is_user = (role == "user");
+        const bool accepts_image_parts = is_user || (role == "tool");
+        const auto content = msg.find("content");
+        if (content != msg.end() && content->is_array()) {
+            for (size_t c = 0; c < content->size(); ++c) {
+                const auto& part = (*content)[c];
+                if (!part.is_object()) continue;
+                const auto type = part.find("type");
+                if (type == part.end() || !type->is_string()) continue;
+                const std::string path = msg_param + ".content[" + std::to_string(c) + "]";
+                if (*type == "text") {
+                    if (!part.contains("text") || !part.at("text").is_string())
+                        return invalid(path + ".text", "'text' must be a string");
+                } else if (*type == "image_url") {
+                    if (!accepts_image_parts)
+                        return invalid(path + ".image_url", "images are only supported in user or tool messages");
+                    const auto image = part.find("image_url");
+                    if (image == part.end() || !image->is_object())
+                        return invalid(path + ".image_url", "'image_url' must be an object");
+                    const auto url = image->find("url");
+                    if (url == image->end() || !url->is_string() || url->get_ref<const std::string&>().empty())
+                        return invalid(path + ".image_url.url", "'image_url.url' is missing or not a string");
+                } else if (*type == "image_raw") {
+                    const std::string param = path + ".image_raw";
+                    if (role == "tool")
+                        return invalid(param, "tool images must use an inline image_url part");
+                    if (!is_user)
+                        return invalid(param, "images are only supported in user messages");
+                    const auto raw = part.find("image_raw");
+                    if (raw == part.end() || !raw->is_object())
+                        return invalid(param, "image_raw: must be an object");
+                    auto req_str = [&](const char* key, const char* expected) {
+                        return raw->contains(key) && raw->at(key).is_string() &&
+                               raw->at(key).get_ref<const std::string&>() == expected;
+                    };
+                    if (!req_str("pixel_format", "RGB8"))
+                        return invalid(param, "image_raw: 'pixel_format' must be \"RGB8\"");
+                    if (!req_str("layout", "THWC"))
+                        return invalid(param, "image_raw: 'layout' must be \"THWC\"");
+                    if (!req_str("dtype", "uint8"))
+                        return invalid(param, "image_raw: 'dtype' must be \"uint8\"");
+                    if (!raw->contains("shape") || !raw->at("shape").is_array() || raw->at("shape").size() != 4)
+                        return invalid(param, "image_raw: 'shape' must be [T, H, W, 3]");
+                    for (size_t i = 0; i < 4; ++i) {
+                        const auto& d = raw->at("shape")[i];
+                        if (!d.is_number_integer() || d.get<long long>() <= 0 || (i == 3 && d.get<long long>() != 3))
+                            return invalid(param, "image_raw: 'shape' must be positive [T, H, W, 3]");
+                    }
+                    const bool has_data = raw->contains("data") && raw->at("data").is_string() &&
+                                          !raw->at("data").get_ref<const std::string&>().empty();
+                    const bool has_path = raw->contains("path") && raw->at("path").is_string() &&
+                                          !raw->at("path").get_ref<const std::string&>().empty();
+                    if (has_data == has_path)
+                        return invalid(param, "image_raw: provide exactly one of 'data' or 'path'");
+                } else if (*type == "input_audio") {
+                    const auto input = part.find("input_audio");
+                    if (input == part.end() || !input->is_object())
+                        return invalid(path + ".input_audio", "'input_audio' must be an object");
+                    const auto data = input->find("data");
+                    if (data == input->end() || !data->is_string() || data->get_ref<const std::string&>().empty())
+                        return invalid(path + ".input_audio.data", "'input_audio.data' must be a string");
+                } else if (*type == "video_url") {
+                    if (!is_user)
+                        return invalid(path + ".video_url", "videos are only supported in user messages");
+                    const auto video = part.find("video_url");
+                    if (video == part.end() || !video->is_object())
+                        return invalid(path + ".video_url", "'video_url' must be an object");
+                    const auto url = video->find("url");
+                    const auto frames = video->find("frames");
+                    const bool has_url = url != video->end() && url->is_string() && !url->get_ref<const std::string&>().empty();
+                    const bool has_frames = frames != video->end() && frames->is_array() && !frames->empty();
+                    if (has_url == has_frames)
+                        return invalid(path + ".video_url", "'video_url' takes exactly one of 'url' or 'frames'");
+                }
+            }
+        }
+        for (const char* key : {"images", "audios"}) {
+            const auto values = msg.find(key);
+            if (values == msg.end() || values->is_null() || (values->is_array() && values->empty())) continue;
+            const std::string path = msg_param + "." + key;
+            if (!values->is_array()) return invalid(path, "must be an array of inline media strings");
+            if (std::string_view(key) == "images" && !is_user)
+                return invalid(path, "images are only supported in user messages");
+            for (size_t i = 0; i < values->size(); ++i) {
+                if (!(*values)[i].is_string())
+                    return invalid(path + "[" + std::to_string(i) + "]", "must be an inline media string");
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // Shared OpenAI Chat Completions structural validation (used by Chat, auto prepare, and /v1/route).
-std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& out, bool routing = false) {
+std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& out,
+                                                bool routing = false, bool auto_media = false) {
     if (!request.is_object()) {
         return chat_error{400, "invalid_request_error", "The request body must be a JSON object.", "", std::nullopt};
     }
@@ -2136,11 +2368,15 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
                           "messages", std::nullopt};
     }
     const auto& rows = request.at("messages");
-    if (routing && std::any_of(rows.begin(), rows.end(), [](const json& m) {
+    const bool has_tool_media = std::any_of(rows.begin(), rows.end(), [](const json& m) {
         return m.is_object() && m.contains("role") && m["role"] == "tool" &&
                (m.contains("images") || (m.contains("content") && m["content"].is_array()));
-    })) {
-        // Preview and auto selection must not mask bad history with a no-candidate error.
+    });
+    if (routing && auto_media) {
+        if (auto e = validate_auto_media_shape(rows)) return e;
+    }
+    if (routing && has_tool_media) {
+        // Preview and auto selection must not mask bad tool history with a no-candidate error.
         auto messages = request.at("messages");
         if (auto e = validate_chat_media(messages)) return e;
         if (auto e = flm::chat::order_parallel_tool_results(messages, {}, true))
@@ -2174,7 +2410,8 @@ static bool model_reads_template_think(const AutoModel* model) {
 // model class passes it as enable_think): the nested switch is validated and applied
 // for them. LFM3 and its DSpark variant render `<think></think>` when it is false.
 bool family_reads_template_think(std::string_view family) {
-    return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
+    return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "ornith1.5" ||
+           family == "ornith1.5-dflash" ||
            family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2" ||
            family == "lfm3" || family == "lfm3-dspark";
 }
@@ -2186,9 +2423,10 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const bool is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
     const bool is_gpt_oss = (family == "gpt-oss");
     const bool is_hy_memory = (family == "hy-memory");
+    const bool is_muse = (family == "muse-glimmer1.5" || family == "muse-glimmer1.5-dflash2");
     std::optional<std::string> resolved_effort;
     if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                       error_message)) {
+                                       error_message, is_muse)) {
         error_param = effort_param;
         return false;
     }
@@ -2235,6 +2473,15 @@ bool prepare_chat_messages_for_model(
         error_message = "'messages' must contain at least one non-empty message";
         error_param = "messages";
         return false;
+    }
+    if (dynamic_cast<MuseGlimmer*>(&model) == nullptr) {
+        for (size_t m = 0; m < out_messages.size(); ++m) {
+            if (out_messages[m].contains("videos")) {
+                error_message = "this model does not take video input";
+                error_param = "messages";
+                return false;
+            }
+        }
     }
     if (active_tool_reasoning) {
         flm::chat::apply_active_tool_reasoning(out_messages, original_messages, original_indices);
@@ -2305,9 +2552,11 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         const bool is_inkling = dynamic_cast<Inkling2*>(&renderer) != nullptr;
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(&renderer) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(&renderer) != nullptr;
+        const bool is_muse = dynamic_cast<MuseGlimmer*>(&renderer) != nullptr;
         std::optional<std::string> resolved_effort;
         std::string err_msg;
-        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg)) {
+        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg,
+                                           is_muse)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
             return fit;
         }
@@ -2626,7 +2875,7 @@ bool RestHandler::prepare_auto_chat_route(
     }
 
     ChatPreflight preflight;
-    if (auto err = preflight_openai_chat(body, preflight, true)) {
+    if (auto err = preflight_openai_chat(body, preflight, /*routing=*/true, /*auto_media=*/true)) {
         done(openai_error_json(*err), false);
         return false;
     }
@@ -2654,8 +2903,12 @@ void RestHandler::handle_openai_route(const json& raw_request,
                                       std::shared_ptr<CancellationToken> cancellation_token) {
     try {
         json request = raw_request;
+        // Only exact model "auto" runs semantic routing/d3; omitted, null, and "model-faker"
+        // preview the current default resident model using Chat's model resolution rules.
+        const bool is_auto_preview = request.is_object() && has_value(request, "model") &&
+            request.at("model").is_string() && request.at("model").get_ref<const std::string&>() == "auto";
         ChatPreflight preflight;
-        if (auto err = preflight_openai_chat(request, preflight, true)) {
+        if (auto err = preflight_openai_chat(request, preflight, /*routing=*/true, /*auto_media=*/is_auto_preview)) {
             send_response(openai_error_json(*err));
             return;
         }
@@ -2672,11 +2925,6 @@ void RestHandler::handle_openai_route(const json& raw_request,
                 {"decision_model", decision_tag.empty() ? json(nullptr) : json(decision_tag)},
             };
         };
-
-        // Only exact model "auto" runs semantic routing/d3; omitted, null, and "model-faker"
-        // preview the current default resident model using Chat's model resolution rules.
-        const bool is_auto_preview = has_value(request, "model") &&
-            request.at("model").get_ref<const std::string&>() == "auto";
         if (!is_auto_preview) {
             auto locked_current_chat_tag = [this]() {
                 std::lock_guard lock(model_info_mutex);
@@ -2955,12 +3203,13 @@ void RestHandler::handle_openai_chat_completion(json request,
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
 /// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
+///       Muse Glimmer gets the seven levels verbatim (its frontend maps them onto low..xhigh);
 ///       gpt-oss cannot turn reasoning off, so "none" gets its lowest level, "low";
 ///       Hy-Memory also takes its own "no_think"; every other model receives the four
 ///       canonical FLM levels.
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error) {
+                                          std::string& error, bool is_muse) {
     resolved_effort.reset();
     std::optional<std::string> canonical;
     if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
@@ -2974,7 +3223,7 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
     if (!canonical.has_value()) {
         return true;
     }
-    if (is_inkling) {
+    if (is_inkling || is_muse) {
         resolved_effort = request.at("reasoning_effort").get<std::string>();
         return true;
     }
@@ -3032,7 +3281,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     for (const auto& message : *msgs) {
         if (!message.is_object() || !message.contains("role") || !message.at("role").is_string())
             return make_error(400, "Expected a chat message with a role", "messages");
-        if (has_value(message, "images") || has_value(message, "audios"))
+        if (has_value(message, "images") || has_value(message, "audios") || has_value(message, "videos"))
             return make_error(400, "Only text content can be previewed", "messages");
         if (has_value(message, "tool_calls")) {
             const auto& calls = message.at("tool_calls");
@@ -3187,12 +3436,14 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         bool pre_is_inkling = false;
         bool pre_is_gpt_oss = false;
         bool pre_is_hy_memory = false;
+        bool pre_is_muse = false;
         bool pre_reads_template_think = false;
         if (model == "model-faker") {
             auto* current = chat_models[last_chat] ? chat_models[last_chat]->engine.get() : nullptr;
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
+            pre_is_muse = dynamic_cast<MuseGlimmer*>(current) != nullptr;
             pre_reads_template_think = model_reads_template_think(current);
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
@@ -3201,6 +3452,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
+            pre_is_muse = (family == "muse-glimmer1.5" || family == "muse-glimmer1.5-dflash2");
             pre_reads_template_think = family_reads_template_think(family);
             if (thinking_budget > 0) {
                 bool supported = false;
@@ -3218,7 +3470,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::optional<std::string> resolved_effort;
         std::string effort_error;
         if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
-                                           effort_error)) {
+                                           effort_error, pre_is_muse)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -3352,8 +3604,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         const bool is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
+        const bool is_muse = dynamic_cast<MuseGlimmer*>(auto_chat_engine.get()) != nullptr;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                           effort_error)) {
+                                           effort_error, is_muse)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -3383,6 +3636,18 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             if (effort == "off") {
                 constraint_request.allow_reasoning = false;
             }
+        }
+        // Muse Glimmer's is too (low / medium / high / xhigh): the same, the way llama-server takes it
+        if (is_muse && !resolved_effort.has_value() && request.contains("chat_template_kwargs") &&
+            request["chat_template_kwargs"].is_object() && request["chat_template_kwargs"].contains("reasoning_effort")) {
+            const json& value = request["chat_template_kwargs"]["reasoning_effort"];
+            const std::string effort = value.is_string() ? value.get<std::string>() : std::string();
+            if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
+                bad_request("chat_template_kwargs.reasoning_effort must be 'low', 'medium', 'high' or 'xhigh'",
+                            "chat_template_kwargs.reasoning_effort");
+                return;
+            }
+            resolved_effort = effort;
         }
 
         // FLM_MINICPM_V_BATCH: this request shares the model with other batched ones. Everything it does with the
@@ -4078,6 +4343,10 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
                 bad_request("'" + at(i) + "' must contain at least one non-empty message", "batch_messages");
                 return;
             }
+            if (std::any_of(messages.begin(), messages.end(), [](const json& m) { return m.contains("videos"); })) {
+                bad_request(at(i) + ": video input is not supported with batch_messages", "batch_messages");
+                return;
+            }
             for (const auto& frames : raw_rgb8) {
                 raw_frames += (size_t)frames->frames;
                 raw_bytes += frames->data.size();
@@ -4247,7 +4516,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             if (max_loaded_models == 2) asr_chunk = asr_sidecar_prefill_chunk;
         } else if (!model.empty() && supported_models.is_model_supported(supported_models.rectify_model_tag(model))) {
             auto [asr_tag, asr_info] = this->supported_models.get_model_info(model);
-            if (asr_info.contains("details") && asr_info["details"].value("family", "") == "r2t2") {
+            if (asr_info.contains("details") && flm::is_qwen3_asr_family(asr_info["details"].value("family", ""))) {
                 std::string refusal;
                 auto* chat = ensure_model_loaded(model, "", &refusal);
                 if (!chat) throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);

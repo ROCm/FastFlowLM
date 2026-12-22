@@ -66,8 +66,9 @@ static bool set_pruned_head(qd::drafter& dr, const std::string& dir) {
     for (int id; in >> id;) ids.push_back(id);
     const auto b = read_bin<uint16_t>(dir + "/lm_head.bf16");
     auto t = clk::now();
+    const int D = dr.dims().D;
     dr.set_vocab(ids, [&](int id, float* dst) {
-        for (int k = 0; k < qd::D; k++) { const uint32_t u = (uint32_t)b[(size_t)id * qd::D + k] << 16; std::memcpy(&dst[k], &u, 4); }
+        for (int k = 0; k < D; k++) { const uint32_t u = (uint32_t)b[(size_t)id * D + k] << 16; std::memcpy(&dst[k], &u, 4); }
     }, true);
     std::printf("pruned head: %zu ids from %s (Q4_K), %.2f s\n", ids.size(), f, since(t));
     return true;
@@ -76,14 +77,15 @@ static bool set_pruned_head(qd::drafter& dr, const std::string& dir) {
 /// the full tied head on the host (fp32 copy of the bf16 rows)
 struct full_head {
     std::vector<float> w;
-    explicit full_head(const std::string& dir) {
+    int D;
+    full_head(const std::string& dir, int d) : D(d) {
         const auto b = read_bin<uint16_t>(dir + "/lm_head.bf16");
         w.resize(b.size());
 #pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < (int64_t)b.size(); i++) { const uint32_t u = (uint32_t)b[(size_t)i] << 16; std::memcpy(&w[(size_t)i], &u, 4); }
     }
     void operator()(const float* hn, int T, float* out) const {
-        constexpr int V = qd::VOCAB, D = qd::D;
+        constexpr int V = qd::VOCAB;
 #pragma omp parallel for schedule(static)
         for (int c = 0; c < V; c++)
             for (int r = 0; r < T; r++) {
@@ -107,17 +109,17 @@ static void print_npu(const qd::npu_matmul* npu, double n) {
 
 static int check(char** argv) {
     const std::string pkg = argv[2], dir = argv[3], name = argv[4];
-    constexpr int D = qd::D, NT = qd::NTAP;
     qd::drafter dr;
     auto t = clk::now();
     dr.load(pkg);
+    const int D = dr.dims().D, NT = dr.dims().NTAP;
     set_pruned_head(dr, dir);
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
     const auto taps = read_bin<float>(dir + "/" + name + ".taps.f32");
     const auto emb = read_bin<float>(dir + "/" + name + ".emb.f32");
     const auto mask = read_bin<float>(dir + "/mask_emb.f32");
-    const full_head lm(dir);
+    const full_head lm(dir, D);
     nlohmann::json ref;
     { std::ifstream f(dir + "/" + name + ".ref.json"); f >> ref; }
     std::vector<int> anchors;
@@ -179,10 +181,11 @@ static int check(char** argv) {
 
 static int long_ctx(int argc, char** argv) {
     const std::string pkg = argv[2], dir = argv[3], name = argc > 4 ? argv[4] : "math_01";
-    constexpr int V = qd::VOCAB, D = qd::D, NT = qd::NTAP, NMAX = 3300;
+    constexpr int V = qd::VOCAB, NMAX = 3300;
     qd::drafter h, n;
     h.load(pkg);
     n.load(pkg);
+    const int D = h.dims().D, NT = h.dims().NTAP;
     auto npu = attach_npu(n);
     if (!npu) { std::fprintf(stderr, "long: set DFLASH2_NPU\n"); return 2; }
     const auto rt = read_bin<float>(dir + "/" + name + ".taps.f32"), re = read_bin<float>(dir + "/" + name + ".emb.f32"), rm = read_bin<float>(dir + "/mask_emb.f32");
@@ -241,9 +244,9 @@ static int long_ctx(int argc, char** argv) {
 static int bench(int argc, char** argv) {
     const std::string pkg = argv[2], dir = argv[3], name = argv[4];
     const int N = argc > 5 ? std::atoi(argv[5]) : 20;
-    constexpr int D = qd::D, NT = qd::NTAP;
     qd::drafter dr;
     dr.load(pkg);
+    const int D = dr.dims().D, NT = dr.dims().NTAP;
     const bool pruned = set_pruned_head(dr, dir);
     auto npu = attach_npu(dr);
     const auto taps = read_bin<float>(dir + "/" + name + ".taps.f32");

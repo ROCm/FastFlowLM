@@ -141,6 +141,17 @@ void brief_print_message_request(nlohmann::json request) {
                             contentItem["input_audio"]["data"] = utf8_truncate_middle(audio_base64, 10, 10);
                         }
                     }
+                    else if (contentItem.contains("type") && contentItem["type"] == "video_url" &&
+                             contentItem["video_url"].is_object()) {
+                        auto& video = contentItem["video_url"];
+                        if (video.contains("url") && video["url"].is_string()) {
+                            std::string video_url = video["url"].get<std::string>();
+                            if (video_url.size() > 20) video["url"] = utf8_truncate_middle(video_url, 10, 10);
+                        }
+                        if (video.contains("frames") && video["frames"].is_array()) {
+                            video["frames"] = std::to_string(video["frames"].size()) + " frame(s)";
+                        }
+                    }
                 }
             }
             // Handle legacy "images" array
@@ -999,8 +1010,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             request_id = "req_" + std::to_string(counter.fetch_add(1));
         }
 
-        // /api/cancel identifies the target, not the control request. Do not
-        // replace a running producer's token with the request cancelling it.
+        // POST /api/cancel uses request_id to name its target; registering it
+        // would replace the producer's token. A dedicated server tracks only Chat.
         if (path != "/api/cancel" && (!single_local_chat_ || is_chat))
             register_active_request(request_id, cancellation_token);
         auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
@@ -1031,7 +1042,19 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             staged.version(res_ptr->version());
             // A handler that owns its status (System One: 422 {"detail": ...}) wraps its reply as
             // {"__http_status": code, "__http_body": body}.
-            if (response_data.is_object() && response_data.contains("__http_status")) {
+            if (response_data.is_object() && response_data.contains("__http_body_bytes")) {
+                // A binary body (POST /v1/audio/speech): {"__http_body_bytes": bytes, "__content_type": type,
+                // "__http_headers": {name: value}}; the bytes are never dumped as JSON.
+                staged.result(http::status::ok);
+                staged.body() = response_data["__http_body_bytes"].get<std::string>();
+                staged.set(http::field::content_type, response_data.value("__content_type", std::string("application/octet-stream")));
+                if (response_data.contains("__http_headers")) {
+                    for (const auto& [name, value] : response_data["__http_headers"].items())
+                        staged.set(name, value.get<std::string>());
+                }
+                staged.prepare_payload();
+            }
+            else if (response_data.is_object() && response_data.contains("__http_status")) {
                 staged.result(static_cast<http::status>(response_data["__http_status"].get<int>()));
                 staged.body() = flm::error_model::dump_json(response_data["__http_body"]);
                 staged.set(http::field::content_type, "application/json");

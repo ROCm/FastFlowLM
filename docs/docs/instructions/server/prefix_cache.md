@@ -37,7 +37,7 @@ The other supported models gain the same way. Measured on shorter prompts (about
 
 | | Prefix cache |
 |---|---|
-| Models | **Qwen:** `qwen3.5:0.8b` / `2b` / `4b` / `9b`, `qwen3.5-dflash2:4b`, `qwen3.6-moe:35b-a3b`, `qwen3:0.6b` / `1.7b` / `4b` / `8b`, `qwen3-it:4b`, `qwen3-tk:4b`, `qwen2.5-it:3b`, `qwen3vl-it:4b`, `qwen2.5vl-it:3b`, `qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b` (the shared start only, see below)<br>**Llama and DeepSeek:** `llama3.2:1b` / `3b`, `llama3.1:8b`, `deepseek-r1:8b`, `deepseek-r1-0528:8b`<br>**Phi and Nanbeige:** `phi4-mini-it:4b`, `nanbeige4.1:3b`<br>**LFM:** `lfm2:1.2b`, `lfm2:2.6b`, `lfm2-trans:2.6b`, `lfm2.5-it:1.2b`, `lfm2.5-tk:1.2b`, `lfm3:1.7b`, `lfm3-dspark:1.7b`<br>**gpt-oss:** `gpt-oss:20b`, `gpt-oss-sg:20b`<br>**Gemma:** `gemma3:1b`, `gemma3:4b`, `medgemma:4b`, `medgemma1.5:4b`, `translategemma:4b`, `gemma4-it:e2b` / `e4b` / `12b`, `gemma4-mtp:e4b`, `nemotron3.5-bolt:e4b`<br>**MiniCPM:** `minicpm-v-4.7:1b`, `minicpm-v-4.7-moe:35b-a3b` |
+| Models | **Qwen:** `qwen3.5:0.8b` / `2b` / `4b` / `9b`, `qwen3.5-dflash2:4b` / `9b`, `qwen3.6-moe:35b-a3b`, `qwen3:0.6b` / `1.7b` / `4b` / `8b`, `qwen3-it:4b`, `qwen3-tk:4b`, `qwen2.5-it:3b`, `qwen3vl-it:4b`, `qwen2.5vl-it:3b`, `qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b` (the shared start only, see below)<br>**Ornith:** `ornith1.5:9b`, `ornith1.5-dflash:9b`<br>**Llama and DeepSeek:** `llama3.2:1b` / `3b`, `llama3.1:8b`, `deepseek-r1:8b`, `deepseek-r1-0528:8b`<br>**Phi and Nanbeige:** `phi4-mini-it:4b`, `nanbeige4.1:3b`<br>**LFM:** `lfm2:1.2b`, `lfm2:2.6b`, `lfm2-trans:2.6b`, `lfm2.5-it:1.2b`, `lfm2.5-tk:1.2b`, `lfm3:1.7b`, `lfm3-dspark:1.7b`<br>**gpt-oss:** `gpt-oss:20b`, `gpt-oss-sg:20b`<br>**Gemma:** `gemma3:1b`, `gemma3:4b`, `medgemma:4b`, `medgemma1.5:4b`, `translategemma:4b`, `gemma4-it:e2b` / `e4b` / `12b`, `gemma4-mtp:e4b`, `nemotron3.5-bolt:e4b`<br>**MiniCPM:** `minicpm-v-4.7:1b`, `minicpm-v-4.7-moe:35b-a3b` |
 | Endpoint | `POST /v1/chat/completions` of `flm serve` (what Hermes, Open WebUI and most agents use), streaming or not |
 | Not covered | `flm run` (CLI mode) and the Ollama endpoints `/api/chat` and `/api/generate`, which keep the older single-checkpoint reuse. A request on an Ollama endpoint also empties the prefix cache, so a client that mixes both APIs loses its cached prompts. |
 
@@ -121,7 +121,7 @@ A saved prompt costs a fixed amount per model plus an amount per token:
 | Model | Per saved token | Fixed per saved prompt | One 15k-token conversation |
 |---|---|---|---|
 | `qwen3.5:0.8b` / `2b` | 12 KiB | 18 MiB | about 195 MiB |
-| `qwen3.5:4b` / `9b`, `qwen3.5-dflash2:4b` | 32 KiB | 49 MiB | about 511 MiB |
+| `qwen3.5:4b` / `9b`, `qwen3.5-dflash2:4b` / `9b` | 32 KiB | 49 MiB | about 511 MiB |
 | `qwen3.6-moe:35b-a3b` | 20 KiB | 61 MiB | about 350 MiB |
 
 The other models:
@@ -223,7 +223,7 @@ The server log shows each decision:
 [FLM]  Prefix cache: dropping slot 134, the least recently used end snapshot (1097 tokens)
 ```
 
-Each `/v1/chat/completions` response also carries what the cache did for it in `usage.flm_prefix_cache` (an FLM extension that OpenAI clients ignore): `lookup` (`hit` or `miss`), the `slot` and `slot_type` it resumed from (`boundary` is a shared start, `end` a whole earlier prompt) and `matched_tokens`, or the `miss_reason`; the snapshots it `saved` and `dropped`, how full the cache is, and a `hint` when the cache could serve requests like it better.
+Each `/v1/chat/completions` response also carries what the cache did for it in `usage.flm_prefix_cache` (an FLM extension that OpenAI clients ignore): `lookup` (`hit` or `miss`), the `slot` and `slot_type` it resumed from (`boundary` is a shared start, `end` a whole earlier prompt) and `matched_tokens`, or the `miss_reason`; the snapshots it `saved` and `dropped`, how full the cache is, and a `hint` when the cache could serve requests like it better. Models that save the shared start only (`qwen3.8-mtp:27b`, `qwen3.8-dflash2:27b`) add `"end_snapshots": false`.
 
 ---
 

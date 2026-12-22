@@ -51,12 +51,20 @@ class ModelArch(IntEnum):
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
     FLINT = auto()
+    QWEN3_TTS = auto()
+    MUSE_GLIMMER = auto()
+    SWEEP_NEXT_EDIT = auto()
+    QWEN35_DFLASH2 = auto()
+    MUSE_GLIMMER_DFLASH2 = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
     # Confucius4-R2T2 (Qwen3-ASR): Youdao's GGUF reports architecture qwen3vl and a meaningless general.name, so select it
     # with -f qwen3-asr. It must stay ahead of the "qwen3" entries: -f matching is by prefix.
     ModelArch.QWEN3_ASR: ["qwen3-asr", "qwen3asr", "confucius4-r2t2", "r2t2"],
+    # Qwen3-TTS: a GGUF made with load_safetensor_to_gguf.py (HF names); select it with -f qwen3-tts. Also ahead of "qwen3".
+    ModelArch.QWEN3_TTS: ["qwen3-tts", "qwen3tts", "qwen3_tts"],
+    ModelArch.SWEEP_NEXT_EDIT: ["sweep-next-edit"],
     # Qwen3.8 reports general.architecture = "qwen35", so it is recognised by
     # general.basename ("Qwen3.8") instead -- keep it ahead of the "qwen3" entry,
     # which "qwen3.8" also prefix-matches.
@@ -127,6 +135,13 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
     # RecursiveSI Flint 1.1 reports general.architecture = "flint".
     ModelArch.FLINT: ["flint"],
+    # Meta Muse Glimmer 1.5 reports general.architecture = "muse-glimmer"; its mmproj (arch "clip")
+    # resolves through general.basename "Muse-Glimmer-1.5".
+    ModelArch.MUSE_GLIMMER: ["muse-glimmer", "muse_glimmer"],
+    # Read from the HF safetensors by convert_qwen35_dflash2.py, never detected from a GGUF.
+    ModelArch.QWEN35_DFLASH2: [],
+    # Read by convert_muse_glimmer_dflash2.py (QAT GGUF or HF safetensors), never auto-detected.
+    ModelArch.MUSE_GLIMMER_DFLASH2: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -161,6 +176,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.DFLASH: "dflash.json",
     ModelArch.QWEN38_DFLASH2: "qwen3.8_dflash2.json",
     ModelArch.QWEN3_ASR: "qwen3_asr.json",
+    ModelArch.SWEEP_NEXT_EDIT: "sweep_next_edit.json",
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
@@ -173,4 +189,8 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
     ModelArch.FLINT: "flint.json",
+    ModelArch.QWEN3_TTS: "qwen3_tts.json",
+    ModelArch.MUSE_GLIMMER: "muse_glimmer.json",
+    ModelArch.QWEN35_DFLASH2: "qwen3.5_dflash2.json",
+    ModelArch.MUSE_GLIMMER_DFLASH2: "muse_glimmer_dflash2.json",
 }

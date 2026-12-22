@@ -29,7 +29,7 @@
 
   <Package Name="FLM"
            Manufacturer="FastFlowLM"
-           Version="1.0.17"
+           Version="1.0.18"
            UpgradeCode="5A5B2872-1E63-4934-9F57-088554CF4959"
            Language="1033"
            Scope="perMachine"
@@ -214,6 +214,9 @@
       <Component Id="Comp_flint_npu.dll" Guid="*">
         <File Id="File_flint_npu.dll" Source="$(SourceDir)\flint_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_muse_glimmer_npu.dll" Guid="*">
+        <File Id="File_muse_glimmer_npu.dll" Source="$(SourceDir)\muse_glimmer_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
         <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />
       </Component>
@@ -234,6 +237,12 @@
       </Component>
       <Component Id="Comp_parakeet_tdt_npu.dll" Guid="*">
         <File Id="File_parakeet_tdt_npu.dll" Source="$(SourceDir)\parakeet_tdt_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_qwen3_tts_npu.dll" Guid="*">
+        <File Id="File_qwen3_tts_npu.dll" Source="$(SourceDir)\qwen3_tts_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_sweep_next_edit_npu.dll" Guid="*">
+        <File Id="File_sweep_next_edit_npu.dll" Source="$(SourceDir)\sweep_next_edit_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_nanbeige_npu.dll" Guid="*">
         <File Id="File_nanbeige_npu.dll" Source="$(SourceDir)\nanbeige_npu.dll" KeyPath="yes" />

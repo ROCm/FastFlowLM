@@ -93,9 +93,9 @@ BUILD_UNITS = f"{XCLBIN}build_units.json"
 RTP_LOCK = f"{XCLBIN}rtp_addresses.lock.txt"
 
 # The families flm bench and the chat benches cannot measure: embedding,
-# ASR, reranking and the decision models.
-NOT_BENCHED = {"embed-gemma", "embed-gemma2", "whisper-v3", "whisper", "cohere-transcribe2", "r2t2", "d3", "d1",
-               "qwen3-reranker", "parakeet-tdt-v2", "parakeet-tdt-v3"}
+# ASR, reranking, text to speech and the decision models.
+NOT_BENCHED = {"embed-gemma", "embed-gemma2", "whisper-v3", "whisper", "cohere-transcribe2", "r2t2", "qwen3-asr", "d3", "d1",
+               "qwen3-reranker", "parakeet-tdt-v2", "parakeet-tdt-v3", "qwen3-tts"}
 MODEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 # include/models/<x> directories whose name is no engine's: x -> (engine,

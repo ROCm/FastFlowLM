@@ -930,6 +930,64 @@ json minicpm_arguments(const json& schema, const json& sent) {
     return sequence(std::move(pairs));
 }
 
+/// \brief The arguments of a Muse call: <atem:parameter name="k">v</atem:parameter>\n for each
+/// \note Muse Glimmer's template writes a string raw, any text but the close tag, and
+///       anything else as JSON. Declared properties come in their order, each optional
+///       one free to be left out, and a string keeps its minLength/maxLength; a schema
+///       without declared properties takes any keys.
+/// \param schema the parameters schema, normalized for xgrammar
+/// \param sent the schema as the request sent it, where a string still has its bounds
+json muse_arguments(const json& schema, const json& sent) {
+    static const std::string OPEN = "<atem:parameter name=\"";
+    static const std::string CLOSE = "</atem:parameter>\n";
+    const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
+                          !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+    if (!declared) {
+        // the key and the raw value in one: the value runs to the close tag
+        return {{"type", "star"}, {"content", tag(OPEN, any_text(), CLOSE)}};
+    }
+    const json none;
+    const json& sent_properties =
+        sent.is_object() && sent.contains("properties") && sent["properties"].is_object() ? sent["properties"] : none;
+    std::set<std::string> required;
+    for (const auto& name : schema.value("required", json::array())) {
+        if (name.is_string()) required.insert(name.get<std::string>());
+    }
+    std::vector<json> pairs;
+    for (const auto& [name, property] : schema["properties"].items()) {
+        json value;
+        const bool string_enum = property.is_object() && property.contains("enum") && property["enum"].is_array() &&
+                                 !property["enum"].empty() &&
+                                 std::all_of(property["enum"].begin(), property["enum"].end(),
+                                             [](const json& v) { return v.is_string(); });
+        if (string_enum) {
+            std::vector<json> options;
+            for (const auto& option : property["enum"]) {
+                options.push_back(const_string(option.get<std::string>()));
+            }
+            value = sequence({const_string(OPEN + name + "\">"), {{"type", "or"}, {"elements", std::move(options)}},
+                              const_string(CLOSE)});
+        } else if (glm_raw_value(property, schema)) {
+            std::optional<std::pair<int64_t, int64_t>> bounds;
+            if (sent_properties.contains(name) && sent_properties[name].is_object()) {
+                bounds = string_length_bounds(sent_properties[name]);
+            }
+            // a bounded value may hold no "</", as in GLM, so it cannot run into the close tag
+            value = tag(OPEN + name + "\">", bounds ? glm_bounded_string(bounds->first, bounds->second) : any_text(),
+                        CLOSE);
+        } else {
+            // a $ref in the property points into the schema it came from
+            json sub = property;
+            for (const char* defs : {"$defs", "definitions"}) {
+                if (schema.contains(defs) && !sub.contains(defs)) sub[defs] = schema[defs];
+            }
+            value = tag(OPEN + name + "\">", schema_content(sub), CLOSE);
+        }
+        pairs.push_back(required.count(name) ? std::move(value) : optional_format(std::move(value)));
+    }
+    return sequence(std::move(pairs));
+}
+
 // ---------------------------------------------------------------- per format tool tags
 
 /// \brief Where the request's grammar dictates the text, see decode_constraint::penalty_free()
@@ -993,6 +1051,7 @@ tool_syntax tool_tags(const chat_format_spec& spec, const std::vector<tool_def>&
             case chat_format_kind::CONTENT_ONLY:
             case chat_format_kind::HARMONY:
             case chat_format_kind::INKLING:
+            case chat_format_kind::MUSE:
                 break;
         }
     }
@@ -1144,20 +1203,87 @@ json inkling_format(const chat_constraint_request& request, const std::vector<to
     return sequence({const_string(MESSAGE), json{{"type", "or"}, {"elements", options}}});
 }
 
+json muse_format(const chat_constraint_request& request, const std::vector<tool_def>& tools, penalty_spans* spans) {
+    // messages addressed to a recipient, each opened by "<|start|>assistant to=R<|message|>";
+    // the prompt ends with the first "<|start|>assistant". Reasoning and commentary end
+    // with <|eom|> and the turn goes on, the answer and the turn's last call with <|eot|>
+    const std::string SEPARATOR = "<|start|>assistant";
+    const std::string EOM = "<|eom|>";
+    const std::string EOT = "<|eot|>";
+
+    std::vector<json> call_tags;
+    const bool want_tools = request.tool_choice == chat_tool_choice::REQUIRED ||
+                            request.tool_choice == chat_tool_choice::FUNCTION ||
+                            (request.tool_choice == chat_tool_choice::AUTO && !has_response_format(request));
+    if (want_tools) {
+        for (const auto& tool : tools) {
+            // as the template writes a call: the header names it, the invoke again
+            call_tags.push_back(tag(" to=" + tool.name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" +
+                                        tool.name + "\">\n",
+                                    muse_arguments(tool.parameters, tool.declared),
+                                    json::array({"</atem:invoke>\n</atem:function_calls>" + EOM,
+                                                 "</atem:invoke>\n</atem:function_calls>" + EOT})));
+        }
+        if (spans) {
+            spans->begins.push_back("<atem:function_calls>");
+            spans->ends.push_back("</atem:function_calls>");
+        }
+    }
+    // a forced call is the whole reply: no commentary in front of it
+    const bool forced = request.tool_choice == chat_tool_choice::FUNCTION;
+    std::vector<json> message_tags;
+    message_tags.push_back(tag(" to=self<|message|>", any_text(), EOM));
+    if (!forced) {
+        message_tags.push_back(tag(" to=commentary<|message|>", any_text(), EOM));
+    }
+    if (request.tool_choice == chat_tool_choice::AUTO || request.tool_choice == chat_tool_choice::NONE) {
+        json answer = has_response_format(request) ? schema_content(response_schema(request)) : any_text();
+        message_tags.push_back(tag(" to=user<|message|>", answer, EOT));
+        if (spans && has_response_format(request)) {
+            spans->begins.push_back(" to=user<|message|>");
+            spans->ends.push_back(EOT);
+        }
+    }
+
+    if (call_tags.empty()) {
+        return {{"type", "tags_with_separator"}, {"tags", message_tags}, {"separator", SEPARATOR}, {"at_least_one", true}};
+    }
+    const bool must_call = request.tool_choice != chat_tool_choice::AUTO;
+    if (request.parallel_tool_calls && !must_call) {
+        std::vector<json> all = call_tags;
+        all.insert(all.end(), message_tags.begin(), message_tags.end());
+        return {{"type", "tags_with_separator"}, {"tags", all}, {"separator", SEPARATOR}, {"at_least_one", true}};
+    }
+    // reasoning/commentary messages, then the call(s), which end the turn
+    const bool one_call = !request.parallel_tool_calls || request.tool_choice == chat_tool_choice::FUNCTION;
+    json calls = {{"type", "tags_with_separator"}, {"tags", call_tags}, {"separator", SEPARATOR},
+                  {"at_least_one", true}, {"stop_after_first", one_call}};
+    // and gets one reasoning message, which the call follows
+    json messages = {{"type", "tags_with_separator"}, {"tags", message_tags}, {"separator", SEPARATOR},
+                     {"at_least_one", true}, {"stop_after_first", forced}};
+    json messages_then_calls = sequence({messages, const_string(SEPARATOR), calls});
+    std::vector<json> options = {calls, messages_then_calls};
+    if (!must_call) {
+        options.insert(options.begin(), messages);
+    }
+    return {{"type", "or"}, {"elements", options}};
+}
+
 /// \brief Stop tokens the grammar matches as text
 /// \note xgrammar never lets a stop token stand for text, so these stay out of the
 ///       stop list although the model's eos list has them (gpt-oss ends a call with <|call|>)
 const std::set<std::string>& text_markers(const chat_format_spec& spec) {
     static const std::set<std::string> harmony = {"<|call|>", "<|return|>", "<|end|>"};
+    static const std::set<std::string> muse = {"<|eot|>"};
     static const std::set<std::string> none;
-    return spec.kind == chat_format_kind::HARMONY ? harmony : none;
+    return spec.kind == chat_format_kind::HARMONY ? harmony : spec.kind == chat_format_kind::MUSE ? muse : none;
 }
 
 /// \brief What to drop from the prefill before feeding it to the grammar
 std::string prefill_skip(const chat_format_spec& spec) {
-    // the harmony prefill opens with the role of the "<|start|>assistant" header,
-    // which the grammar does not cover
-    return spec.kind == chat_format_kind::HARMONY ? "assistant" : "";
+    // the harmony and muse prefills open with the role of the "<|start|>assistant"
+    // header, which the grammar does not cover
+    return spec.kind == chat_format_kind::HARMONY || spec.kind == chat_format_kind::MUSE ? "assistant" : "";
 }
 
 // ---------------------------------------------------------------- penalty-free spans
@@ -1449,6 +1575,8 @@ static json structural_tag(const chat_format_spec& spec, const chat_constraint_r
         format = harmony_format(request, tools, spans);
     } else if (spec.kind == chat_format_kind::INKLING) {
         format = inkling_format(request, tools, spans);
+    } else if (spec.kind == chat_format_kind::MUSE) {
+        format = muse_format(request, tools, spans);
     } else if (tool_grammar) {
         if (!spec.has_tools()) {
             throw std::invalid_argument(std::string("this model's chat format (") + chat_format_name(spec.kind) +

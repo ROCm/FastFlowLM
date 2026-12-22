@@ -27,9 +27,11 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--backend oga-hipep` | Test this GPU backend's models instead of the NPU models: one per family, every one on the `full` tier |
 | `--max-model-gb GB` | Skip the models larger than this (catalog size), which the runner's memory cannot hold, `--required-models` too (default 0, no limit) |
 | `--families a,b` | Families a change touches; the pr tier tests all their models (with `--backend`, the model of each family it tests only when touched) |
+| `--one-model-families a,b` | Families a change reaches only through code every model of them runs, their frontend or engine (`changes.py` `one_model_families`): the pr tier tests one model of each (`PR_CHAT`'s pick, else the smallest), not every one |
+| `--kernel-models a,b` | Models a change's kernels run on (`changes.py` `kernel_models`, or `devkit_stage.py`'s for the kernels it stages: for each changed kernel output, the smallest model that loads it, unless a model the run tests anyway does): the pr tier requires each as it is, as `--required-models`, in place of its family's `--one-model-families` model (one of a family in `--families` runs in full); another tier, `--models` and `--backend` require every one |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
-| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs a panel sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead |
+| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails the nightly instead, as its merge queue entry runs the same panel (`changes.py` gives the stand-in panel, `model`, only without it) |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
@@ -51,10 +53,13 @@ The models a change adds or republishes (`--required-models`, from
 the oga-hipep entries with weights no runner has yet) are pulled first and outside
 that budget, with 7 hours for all of them (`--required-pull-budget MINUTES`),
 so a new model is tested however large it is; one left undownloaded is a
-failure. Build and Test gives its test jobs 600 minutes when a change adds
-one. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
+failure. The kernel picks (`--kernel-models`) are required models too (one
+the package does not list is a `setup`/`kernel model` warning). Build
+and Test gives its test jobs 600 minutes when a change adds one, or has
+kernel models. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
 not a failure: a HIPEP machine without that limit tests it. A model whose
-reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`)
+reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`,
+`muse-glimmer1.5`)
 gets 120 minutes for its `run_all.py` rather than 30, and a Test Windows HIPEP
 job that tests one two hours more (`hipep_machines.py`'s `minutes`).
 
@@ -82,7 +87,7 @@ warnings and skips do not fail a run.
 | Tier | Runs on | Covers |
 |---|---|---|
 | `install` | an installed .deb or MSI | one chat model, Whisper on two clips, embeddings, `d3:lite` |
-| `pr` | pull requests, pushes, release tags | one model per engine family, every model of a touched family, the feature suites, a subset of the ASR set |
+| `pr` | pull requests, pushes, release tags | one model per engine family, every model of a family the change touches in full, one of a family it reaches only through its frontend or engine, the models its changed kernels run on, the feature suites, a subset of the ASR set |
 | `full` | nightly | every catalog model, the whole ASR set (on a transcription model whose rates `expected.json` does not hold, 41 of its 84 clips, and the long-form one on Cohere and Parakeet: `suites/asr.py` `EXPECTED_RATES_FAMILIES`), every d3 size |
 
 Which models each suite runs at each tier is in `plan.py`, in one place.
@@ -118,13 +123,50 @@ that names the models (below) tests only those. Such a run gives `api` the
 backend's models in place of its NPU list, so the OpenAI contract tests, tool
 calls included, run on the GPU too.
 
-On a pull request, `.github/script/ci/changes.py` also picks the suites: only
+On a pull request and its merge queue entry, which selects as the pull
+request does, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
-when any changed file is shared code. A broad change, one whose `api` picks
-span more than `API_BROAD_FAMILIES` (8) touched families, keeps the whole
-`api` contract on the picks among the OS pick, the server panel and the models
+when any changed file is shared code. It also picks their models
+(`families_only`, `panel`): a change confined to its families tests them and
+the models it adds alone; one that reaches beyond them runs a panel of small
+models in `chat` instead of one model of every family (`plan.py` `PANELS`),
+the other suites keeping their lists (`asr_chat` its panel one,
+`PANEL_ASR_CHAT`: `gemma4-it:e2b`); and a model change whose reach beyond
+its families is code no family owns alone (a new model's pull request that
+also fixes `src/include/minja/minja.hpp`, say) runs the stand-in panel,
+`model`: `qwen3:0.6b` in `chat`, `api` and `prefix_cache` on both OSes in
+place of the panel and those suites' lists (so the `api` cases gated on it
+run on both), beside its families and new models (in `prefix_cache` the new
+models only, as with any panel), and no other suite's fixed models,
+`serving`'s included. With the HTTP plumbing
+among that code (`changes.py` `HTTP_PANEL`'s four headers) the change keeps
+the `http` panel, or `server` beside other code no family owns, and the
+suites their fixed models; the rest of the server code `serving` tests (the
+NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
+change, and no `serving` case. A push to main the queue did not test and
+the nightly keep the whole tier; the nightly's `full` tier is the only run
+that tests every family whatever changed. On a pull request and in the merge
+queue alike, a family the change reaches only through code every model of it
+runs, its frontend or engine (`one_model_families`), runs one model,
+`PR_CHAT`'s pick, else its smallest; one it reaches through kernels runs the
+models the change's kernels need instead, as required models
+(`kernel_models`: for each changed kernel output, a changed
+`src/xclbins/<folder>/<slot>` or a dev-kit build the pull request stages, the
+smallest model that loads it, unless a model the run tests anyway does; the
+Qwen3.5-2B `lm_head` that `qwen3.5:2b`, `minicpm-v-4.7-moe:35b-a3b` and
+`qwen3.6-moe:35b-a3b` ship runs on `qwen3.5:2b`, a change to
+`Qwen3.5-4B-NPU2`'s `lm_head` on `qwen3.5:4b`, and one to its verify kernel,
+which only a draft package loads, on that package, `qwen3.5-dflash2:4b`:
+`changes.py` `kernel_loads`; a build that fills slots of several names, one
+design each, is an output per design: `slot_outputs`). The other models that
+load a changed kernel are the nightly's. A family the change touches in full
+(its catalog entries, say) and a draft family (`plan.py`
+`API_EVERY_TOUCHED_MODEL`) still run every model.
+A broad change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
+touched families, keeps the whole `api` contract on the picks among the OS
+pick, the server panel and the models
 it adds (at least `API_BROAD_MIN_FULL`, 4, topped up in family order, so a
 `families_only` change to frontends outside the panel keeps some too) and on
 the draft families' models; every other pick runs only `test_response_shape`
@@ -149,6 +191,41 @@ A manual run of Build and Test can name the models to test, for example
 every package then runs only those, and one whose catalog lacks them runs
 nothing. Add `-f fresh-hip-ep=true` to have Test Windows HIPEP install hip-ep
 from scratch, instead of reusing the runner's copy.
+
+A pull request can name the models its tests run, with a line in its
+description:
+
+    Test models: qwen3.5-dflash2:9b, qwen3.5:2b
+
+Its runs, and its merge queue entry's, then test exactly those models of
+`src/model_list.json` and the ones the change adds or gives new weights, in
+the suites the change reaches: each test job passes them as `--models` and
+`--required-models`, so a chat model runs `chat`, `prefix_cache` and `api`
+(not on HRX), an audio model `asr` too, a decision model `decision`, an
+oga-hipep model Test Windows HIPEP's suites, and nothing else loads: no
+family, panel, kernel pick, smoke model or job's own model. A job none of
+whose models the list names tests nothing and passes (the model-extension
+jobs always do: their model is the extension's own, in no catalog). The
+builds, the dev-kit staging and the swap are as without the line, so the
+listed models run on the staged binaries. `.github/script/ci/changes.py`
+("The Test models line") still works out the usual selection, and the
+changes job's summary and a comment on the pull request
+(`test-models-comment.yml`, with devkit-stage's staged kernels, suites and
+engines) list what of it no listed model covers (a family, an edited
+catalog entry, a changed or staged kernel output, a dev-kit engine, a panel,
+a selected suite's own models, Test Windows HIPEP, the models-from-source
+jobs) with the smallest model that would, and the listed models no job
+loads (no suite of their kind runs). The line counts in any markdown
+decoration (a bullet, a quote, bold, code), and not in an HTML comment or a
+code block (fenced, or indented four spaces after a blank line, as above:
+in a list too, so start the line within three spaces of the bullet's
+text); a model the catalog lacks fails the run, naming the closest ones.
+The description is read when a run starts and an edit of it starts none, so
+after editing the line re-run the pull request's checks with Re-run all
+jobs (Re-run failed jobs keeps the changes job, and the list it read): the
+merge queue fails an entry whose list differs from the one its pull
+request's last run tested ("the test list changed after the last PR run;
+re-run the PR").
 
 ## HIPEP bench
 
@@ -266,7 +343,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 
 | Suite | Checks |
 |---|---|
-| `chat` | Per engine family: a known answer, a streamed two-turn conversation, a non-streamed reply and its usage; for vision models, the colour of a generated test image, and a resent two-turn conversation whose turn-1 image is swapped for a same-size one (the answer must name the new colour; with the original image it must still name the old one) |
+| `chat` | Per engine family: a known answer, streamed, and a two-turn conversation whose first turn is not streamed (its usage checked) and whose second is; for vision models, a resent two-turn conversation whose turn-1 image is swapped for a same-size one (the answer must name the new colour; with the original image it must still name the old one), then the colour of each generated test image sent alone, unless that conversation passed with the original image's answer coming from the cache of that image sent alone |
 | `serving` | Queue full (503), concurrent requests, client disconnect releasing the NPU, cancel, model switching, unknown model, `/v1/models` |
 | `prefix_cache` | Multi-slot KV cache (`--prefix-slots 2`): a hit when a conversation returns, LRU eviction, cached and cold replies agree |
 | `api` | `src/test/openai_api_test` (tools, logprobs, response_format, reasoning, sampling, continue_final_message, errors) and `src/test/openai_usage` |
@@ -274,6 +351,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `rerank` | Each reranking model served alone: `src/test/openai_api_test/test_rerank.py` (reply shape, `top_n`, `return_documents`, route aliases, scores independent of the other documents, relevance order, HTTP 400s). A pull request runs it only when it touches or adds a reranking family, or changes the suite or its test script |
 | `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
+| `pressure` | The chat part of each portable test job (`--part chat`, Linux and Windows, XRT and HRX) runs it after the others; no other job does, and `--suites pressure` runs it by hand. It hammers the models a change requires (its `Test models:` line, new models; not kernel picks), at most 2 a job, the rest a `not-hammered` warning; the nightly hammers `gemma4-it:e4b` and `qwen3.5:4b`. Per model: `reference` (greedy answers to fixed prompts, a think prompt and an image if the model has them, streamed equal to unstreamed), `perf` (median of 3 short and 3 ~2K-token prompts: TTFT, decode and prefill speed; a light reading, not a benchmark), `hammer` (4 threads for 300 s or more, at most 600, until each kind of request reached its count: greedy, long prompts near the context, multi-turn, sampled, requests hung up during prefill and decode, switches to a small partner model (`qwen3:0.6b`, else `llama3.2:1b`) and back; any error, or server memory growing over 4 GB or free memory under 2 GB, fails it) and `reference-after` (the same answers again). The run's summary sets Windows beside Linux per model and runtime: a warning, never a failure, when a greedy answer starts differently (within its first 16 characters), or on the same CPU when TTFT, decode or prefill differ by more than 25% (`ci/merge_reports.py`); answers parting later are listed: the host numerics differ between the OSes, so a near tie goes one way on each |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable). `/bye` on every model; below the full tier the two Ctrl+C exits, which end in one process-wide handler, on the smallest model only |
 
 ## Layout

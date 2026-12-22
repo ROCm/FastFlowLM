@@ -17,6 +17,7 @@
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
 #include "parakeet_tdt/modeling_parakeet_tdt.hpp"
+#include "qwen3_tts/modeling_qwen3_tts.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
@@ -165,6 +166,10 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    /// \brief POST /v1/audio/speech on the served text-to-speech model (speech_handler.cpp)
+    void handle_openai_audio_speech(const json& request, std::function<void(const json&)> send_response,
+                                    StreamResponseCallback send_streaming_response,
+                                    std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
     /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2/v3:...):
     ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
@@ -262,6 +267,7 @@ private:
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_rerank_model_loaded(const std::string& model_tag);
+    void ensure_tts_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -308,7 +314,11 @@ private:
     /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:... or parakeet-tdt-v3:...): answers every transcription
     std::unique_ptr<ParakeetASR> parakeet_asr_engine;
     std::string parakeet_asr_tag;
+    /// \brief the text-to-speech model (flm serve <tts tag>, or --tts <tag> beside the chat model)
+    std::unique_ptr<Qwen3TTS> tts_engine;
 #endif
+    std::string tts_tag;
+    std::mutex tts_mutex;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;

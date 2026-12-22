@@ -86,6 +86,35 @@ void qwen4_moe_npu::Impl::drop_backends(const std::string& why) {
     this->dec.reset();
 }
 
+bool qwen4_moe_npu::Impl::rebuild_backends(const std::string& why) {
+    if (this->rebuilds_left < 0) {
+        const char* e = std::getenv("Q4M_NPU_REBUILDS");
+        this->rebuilds_left = e ? std::max(0, std::atoi(e)) : 2;
+    }
+    if (this->rebuilds_left == 0 || !this->dec) {
+        this->drop_backends(why);
+        return false;
+    }
+    this->rebuilds_left--;
+    header_print_r("WARNING", "qwen4_moe: an NPU run did not complete (" + why + "): making the NPU backends again");
+    this->drop_backends("");
+    this->make_backends();   // the host takes over when they cannot be made (it says why)
+    if (!this->dec) return false;
+    if (this->df && !this->df_broken) {
+        try {
+            const std::string xb = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "verify.xclbin");
+            this->ver = std::make_unique<npu_verify8>(*this->npu, xb, *this->dec, this->model.w());
+            this->model.set_verify_backend(this->ver.get());
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", std::string("qwen4_moe: the verify is not on the NPU (") + e.what() + "): decoding one token at a time");
+            this->model.set_verify_backend(nullptr);
+            this->ver.reset();
+            this->df_broken = true;
+        }
+    }
+    return true;
+}
+
 void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::vector<u16>& rows, int next) {
     this->compute.call([this, ids, n, pos, &rows, next] {
         const int P0 = this->model.position();
@@ -99,42 +128,51 @@ void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::
             for (int t = 0; t < n; t++)
                 if (ids[t] == IMAGE_ID) this->seq_rows.insert(this->seq_rows.end(), e, e + D);
         }
-        // the taps of the run's last TAP_WINDOW tokens (the drafter's window) go to `taps`; the head before them leaves none
+        // the run of n tokens at the current position: the taps of its last TAP_WINDOW tokens (the drafter's window) go
+        // to `taps`; the head before them leaves none
         static_assert(TAP_WINDOW <= PREFILL_CHUNK, "a tapped run is one pass: the sink is per pass");
         struct sink_off {
             q4m::model& m;
             ~sink_off() { m.set_tap_sink(nullptr); }
         } off{this->model};
-        try {
-            const int* tid = ids;
-            const int* tpos = pos;
-            const u16* trows = this->seq_rows.data() + rows0;
-            int tn = n;
+        auto pass = [this](const int* ids, int n, const int* pos, const u16* rows, int next) {
             if (this->df && !this->df_broken && n > TAP_WINDOW) {
                 const int h = n - TAP_WINDOW;
-                this->model.run(ids, h, nullptr, {pos, trows, -1});
-                tid += h;
-                tn -= h;
-                if (tpos) tpos += (size_t)h * 3;
-                trows += (size_t)std::count(ids, ids + h, IMAGE_ID) * D;
+                this->model.run(ids, h, nullptr, {pos, rows, -1});
+                rows += (size_t)std::count(ids, ids + h, IMAGE_ID) * D;
+                ids += h;
+                n -= h;
+                if (pos) pos += (size_t)h * 3;
             }
-            float* sink = this->tap_sink_for(tn);
+            float* sink = this->tap_sink_for(n);
             this->model.set_tap_sink(sink);
-            this->model.run(tid, tn, this->logits_f32.data(), {tpos, trows, next});
-            if (sink) this->taps_hi += tn;
+            this->model.run(ids, n, this->logits_f32.data(), {pos, rows, next});
+            if (sink) this->taps_hi += n;
+        };
+        try {
+            pass(ids, n, pos, this->seq_rows.data() + rows0, next);
         } catch (const npu_error& e) {
-            this->model.set_tap_sink(nullptr);
-            this->forget_drafter_context(0);
-            // the pass's caches are part-written: the host runs the context and these tokens again, at their positions
+            // the pass's caches are part-written: the context and these tokens run again, at their positions, on new
+            // backends (on the host once no more can be made), the drafter's window tapped as for a new prompt
             std::vector<int> all(this->model.tokens().begin(), this->model.tokens().begin() + P0);
             all.insert(all.end(), ids, ids + n);
             std::vector<int> all_pos(this->model.positions(), this->model.positions() + (size_t)P0 * 3);
             for (int t = 0; t < n; t++)
                 for (int k = 0; k < 3; k++) all_pos.push_back(pos ? pos[t * 3 + k] : next0 + t);
-            this->drop_backends(e.what());
-            this->model.reset();
-            this->model.run(all.data(), (int)all.size(), this->logits_f32.data(), {all_pos.data(), this->seq_rows.data(), next});
+            this->rebuild_backends(e.what());
+            for (;;) {
+                this->model.set_tap_sink(nullptr);
+                this->model.reset();
+                this->forget_drafter_context(0);
+                try {
+                    pass(all.data(), (int)all.size(), all_pos.data(), this->seq_rows.data(), next);
+                    break;
+                } catch (const npu_error& again) {
+                    this->rebuild_backends(again.what());   // each call uses up a rebuild: the host ends the loop
+                }
+            }
         }
+        if (this->dec) this->rebuilds_left = -1;   // the pass completed on the NPU: the rebuilds are all back
     });
 }
 
@@ -414,8 +452,7 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         t2 = clk::now();
     } catch (const npu_error& e) {
         // the draft's lm_head shares the verify's device run: as a verify that failed
-        this->df_broken = true;
-        this->drop_backends(e.what());
+        if (!this->rebuild_backends(e.what())) this->df_broken = true;
         this->sc.declines++;
         return;
     } catch (const std::exception& e) {
@@ -433,11 +470,11 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         this->model.set_tap_sink(nullptr);
         this->model.lm_head(this->spec_head.data(), BLOCK, this->spec_logits.data());
     } catch (const npu_error& e) {
-        // nothing of the block is kept; the decode goes on on the host without speculation
+        // nothing of the block is kept; the decode goes on on new backends (on the host without speculation once no
+        // more can be made)
         this->model.set_tap_sink(nullptr);
         this->model.spec_cancel();
-        this->df_broken = true;
-        this->drop_backends(e.what());
+        if (!this->rebuild_backends(e.what())) this->df_broken = true;
         this->sc.declines++;
         return;
     } catch (...) {
@@ -446,6 +483,7 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         throw;
     }
     const auto t3 = clk::now();
+    this->rebuilds_left = -1;   // the block completed on the NPU: the rebuilds are all back
     // row j's token (argmax, or the chooser's) against draft j + 1: the agreeing prefix plus the first differing token
     // Q4M_ARGMAX_PAR=0: each row's argmax on this thread, when its turn comes
     static const bool am_par = !std::getenv("Q4M_ARGMAX_PAR") || std::atoi(std::getenv("Q4M_ARGMAX_PAR")) != 0;

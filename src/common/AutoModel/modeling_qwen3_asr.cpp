@@ -1,5 +1,5 @@
 /// \file modeling_qwen3_asr.cpp
-/// \brief Qwen3_ASR class: Confucius4-R2T2 speech recognition (see modeling_qwen3_asr.hpp)
+/// \brief Qwen3_ASR class: Confucius4-R2T2 and Qwen3-ASR speech recognition (see modeling_qwen3_asr.hpp)
 
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "metrices.hpp"
@@ -8,20 +8,20 @@
 #include <memory>
 #include <sstream>
 
-bool qwen3_asr_split_answer(const std::string& answer, std::string& language, std::string& text) {
+bool qwen3_asr_split_answer(const std::string& answer, std::string& language, std::string& text, bool cut_at_bar) {
     static const std::string marker = "<asr_text>";
     const size_t at = answer.find(marker);
     if (at == std::string::npos) {
         language.clear();
         text = answer;
-        const size_t bar0 = text.find('|');
+        const size_t bar0 = cut_at_bar ? text.find('|') : std::string::npos;
         if (bar0 != std::string::npos) text.resize(bar0);
         return false;
     }
     const std::string header = answer.substr(0, at);        // "language Chinese" / "language None"
     text = answer.substr(at + marker.size());
     // a streaming-trained model may end its text with a "|" marker (the reference keeps the part before it)
-    const size_t bar = text.find('|');
+    const size_t bar = cut_at_bar ? text.find('|') : std::string::npos;
     if (bar != std::string::npos) text.resize(bar);
     language.clear();
     const std::string key = "language ";
@@ -36,6 +36,7 @@ Qwen3_ASR::Qwen3_ASR(flm_rt::device* npu_device_inst) : AutoModel(npu_device_ins
 
 void Qwen3_ASR::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
+    this->streaming_trained_ = model_info.value("details", json::object()).value("family", std::string()) != "qwen3-asr";
     this->setup_tokenizer(model_path);
     this->sampler.reset();
 

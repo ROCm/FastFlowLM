@@ -1,0 +1,10 @@
+[
+  {
+    "cases": [
+      "local-translate-languages"
+    ],
+    "url": "https://raw.githubusercontent.com/ROCm/FastFlowLM/ca3f7395440a307bf0f928d8c01d059150bcd45c/skills/local-translate/evals/files/spanish/input.txt",
+    "bytes": 36,
+    "sha256": "8c8dabdba054f82d1247ed2add47536cd9c5be61609be6a2c202739810132b1f"
+  }
+]
