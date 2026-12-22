@@ -850,8 +850,14 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
 }
 
 void RestHandler::load_both_models(const std::string& default_tag, const std::string& second_tag) {
-    // The default model goes last: it stays the one for requests that name no model.
-    for (const auto& tag : {second_tag, default_tag}) {
+    // The GPU model first, in either argument order: only the second load is checked against the free
+    // memory, and the NPU model's peak is the smaller one.
+    const auto device_of = [&](const std::string& tag) {
+        const auto info = supported_models.get_model_info(tag).second;
+        return flm::backend::device_for_backend(flm::backend::resolve_model_backend(info, backend).backend);
+    };
+    const bool default_on_gpu = device_of(default_tag) == "gpu";
+    for (const auto& tag : {default_on_gpu ? default_tag : second_tag, default_on_gpu ? second_tag : default_tag}) {
         std::string refusal;
         if (!ensure_model_loaded(tag, "", &refusal, true, nullptr, true, /*keep_peer=*/true))
             throw std::runtime_error("cannot serve " + default_tag + " and " + second_tag + " together: " + refusal);
@@ -865,6 +871,7 @@ void RestHandler::load_both_models(const std::string& default_tag, const std::st
         ready += (ready.empty() ? "" : ", ") + chat->tag + " on the " + (chat->parallel_target == Target::npu ? "NPU" : "GPU") +
                  " (" + chat->selection.backend + ")";
     }
+    last_chat = default_on_gpu ? 1 : 0; // requests that name no model start with the first one given
     header_print("FLM", "Both models are loaded and serve requests in parallel: " << ready);
 }
 

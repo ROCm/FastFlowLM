@@ -385,7 +385,9 @@ def check_overlap(ep, long, short, server_log=None, **options):
     if server_log and body["stream"]:  # the decode trace covers streamed turns only
         windows = {m: t for m, _, cancelled, t in producer_turns(server_log, offset) if not cancelled}
         x_us, y_us = windows[long[0]], windows[short[0]]
-        assert any(y_us[0] < t < y_us[-1] for t in x_us), "the devices did not generate at the same time"
+        # Four tokens can fit between two of the other device's; a longer turn has some of them inside.
+        inside = any(y_us[0] < t < y_us[-1] for t in x_us) or y.output <= 4
+        assert inside and x_us[0] < y_us[0] and y_us[-1] < x_us[-1], "the devices did not generate at the same time"
     return x, y
 
 

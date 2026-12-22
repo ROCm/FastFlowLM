@@ -1152,6 +1152,11 @@ static int run_flm(int argc, char* argv[]) {
                 npu_device = resolve_model_load(parsed_args.model_tag, availble_models, parsed_args.backend)
                                  .prepare_device(nullptr, parsed_args.power_mode);
             }
+            // `flm serve <gpu> <npu>`: a missing NPU ends the start here, before the GPU model is downloaded.
+            if (!npu_device && !parsed_args.second_model_tag.empty()) {
+                npu_device = resolve_model_load(parsed_args.second_model_tag, availble_models, parsed_args.backend)
+                                 .prepare_device(nullptr, parsed_args.power_mode);
+            }
         }
         if (parsed_args.command == "bench") {
             // Like run and serve: fetch the model (from HF, or ModelScope with --modelscope) if it is not on disk yet.

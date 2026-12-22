@@ -265,7 +265,7 @@ Name two chat models, one that runs on the NPU and one that runs on the GPU, in 
 flm serve qwen3.5:4b qwen3.5-oga-hipep:9b
 ```
 
-The server checks that the two can stay loaded together, downloads what is not installed yet, loads both, and only then answers requests. If they cannot stay loaded together (both on one device, a pair, `--ctx-len` or `--prefix-*` setting that was not measured, or not enough free memory), `flm serve` exits with the reason instead of serving one of them. A request that names no model goes to the first one. `GET /api/ps` lists both models with their `device`. The first start of a GPU model may also install the hip-ep runtime (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu)).
+The server checks that the two can stay loaded together, downloads what is not installed yet, loads both, and only then answers requests. If they cannot stay loaded together (both on one device, a pair, `--ctx-len` or `--prefix-*` setting that was not measured, or not enough free memory), `flm serve` exits with the reason instead of serving one of them. A request that names no model goes to the model used last, which at first is the first one. `GET /api/ps` lists both models with their `device`. The first start of a GPU model may also install the hip-ep runtime (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu)).
 
 Requests that name the two models then run at the same time, over `/v1/chat/completions`, `/v1/messages` and `/v1/responses` in any combination. For example, one app can use the NPU model through the Anthropic API while another uses the GPU model through the OpenAI API.
 
