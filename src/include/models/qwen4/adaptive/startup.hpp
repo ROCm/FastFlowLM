@@ -22,7 +22,7 @@ inline void check_adaptive_options(const program_args_t& args, std::string_view 
         throw std::runtime_error("adaptive_moe.json requires serve --model-dir <folder> --family qwen4 "
                                  "with the adaptive-moe backend");
     if (args.max_loaded_models != 1 || args.auto_model || !args.auto_models.empty() ||
-        args.asr || args.embed || !args.decision.empty() || !args.model_extensions.empty())
+        args.asr || args.embed || !args.tts_tag.empty() || !args.decision.empty() || !args.model_extensions.empty())
         throw std::runtime_error("adaptive-moe requires a single model without Auto, auxiliaries or extensions");
     if (args.dry_run || args.force_redownload || args.update || args.check_updates)
         throw std::runtime_error("adaptive-moe uses a read-only local package, not a pull or update");
