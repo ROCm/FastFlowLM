@@ -27,15 +27,25 @@ struct Package {
 struct Source : Disk {
     static inline bool stuck = false;
     static inline int readers = 0;
+    std::array<size_t, 2> shards{};
+    std::array<uint64_t, 2> offsets{};
     Source(const std::shared_ptr<const Package>& files, uint32_t wait, uint32_t drain) {
         TEST_REQUIRE(wait == 20 && drain == 30 && files->validations);
         ++files->opens;
         ++readers;
     }
     ~Source() { --readers; }
-    View take(size_t i, std::stop_token stop) const {
+    void submit(size_t i, size_t shard, uint64_t offset, size_t n) {
+        Disk::submit(i, shard, offset, n);
+        shards.at(i) = shard;
+        offsets.at(i) = offset;
+    }
+    View take(size_t i, std::stop_token stop) {
         if (stuck) throw std::runtime_error("late read");
-        return Disk::take(i, stop);
+        const auto bytes = Disk::take(i, stop);
+        if (auto& witness = Calls::active->d1io; witness)
+            witness->read(shards[i], offsets[i], Bytes(page).first(bytes.size()));
+        return bytes;
     }
     bool cancel_and_drain() noexcept { return !stuck; }
 };
@@ -190,6 +200,7 @@ struct Lease {
     static inline Lease* live = nullptr;
     bool drained = false, released = true;
     int checks = 0, releases = 0;
+    mutable Stage checked_stage = Stage::Load;
 
     explicit Lease(Layout layout, std::stop_source monitor = {}) : hard(std::move(monitor)), binding{
         kPlans, layout, 3, calls.api(), calls.transfers(),
@@ -202,6 +213,7 @@ struct Lease {
     }
     GenerationBinding bind(const Initialization&, uint64_t, std::stop_token) const { return binding; }
     HeldSample observe(Stage stage) const {
+        checked_stage = stage;
         HeldSample sample{{binding.reservation.phase(stage).identity, 101, {}}, {}, 101};
         sample.room.available.fill(available);
         sample.visible = binding.reservation.charge(stage);
@@ -560,12 +572,22 @@ void integration() {
         config.repeat_last_n = 0;
         config.has_rng_seed = true;
         Sampler sampler(kTextRows, config);
-        std::vector<int> ids(34, 4);
+        TEST_REQUIRE(device.binding.layout == Layout::D1io && device.binding.retained.empty() &&
+                     device.binding.reservation.retained_bytes() == 0);
+        const auto& witness = device.calls.d1io.emplace(directory);
+        std::vector<int> ids(d1io_reference::kPrompt.begin(), d1io_reference::kPrompt.end());
         backend.begin({ids, 2}, {});
         auto first = engine.prefill(ids);
-        TEST_REQUIRE(first.size() == kTextRows && sampler.sample(first) == 0 && engine.checkpoint() == 34);
-        auto second = engine.forward(0);
-        TEST_REQUIRE(float(second[0]) == 2.f && sampler.sample(second) == 0);
+        TEST_REQUIRE(first.size() == kTextRows && engine.checkpoint() == 34 && device.checked_stage == Stage::Prefill);
+        const auto first_id = sampler.sample(first);
+        TEST_REQUIRE(first_id == witness.expected_sample(1));
+        auto second = engine.forward(first_id);
+        const auto second_id = sampler.sample(second);
+        TEST_REQUIRE(second_id == witness.expected_sample(2) && second_id != first_id);
+        TEST_REQUIRE(engine.get_current_context_length() == 35 && device.calls.zeroes == 1 &&
+                     device.checked_stage == Stage::Decode);
+        witness.finish();
+        device.calls.d1io.reset();
         backend.finish();
         device.outstanding = true;
         RequireThrows<TextRefused>([&] { backend.begin({ids, 2}, {}); });
@@ -635,10 +657,12 @@ template class flm::qwen4::adaptive::HipepGeneration<Lease>;
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--headers") {
-        RunTest(integration, "one leased decoder to FLM sampler, replay, stale package, hard stop and three quarantines");
+        RunTest(integration, "D1io zero retention: 33+1 prefill, sampled decode, serial projection addresses, "
+                             "replay, stale package, hard stop and three quarantines");
         return 0;
     }
     if (argc != 1) return 2;
+    RunTest(d1io_reference::bad_routes, "D1io rejects reordered pairs, swapped scores, gate/up swaps and stale slots");
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
     RunTest(before_payload, "initialization and independent authentication allowance before payload reads");

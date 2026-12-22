@@ -4,11 +4,12 @@
 
 #include "models/qwen4/adaptive/hipep_decoder.hpp"
 #include "models/qwen4/adaptive/sequence.hpp"
-#include "header_input.hpp"
+#include "d1io_reference.hpp"
 
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <optional>
 
 namespace executor_fixture {
 using namespace flm::qwen4::adaptive;
@@ -26,10 +27,19 @@ struct Disk {
     bool cancel_and_drain() noexcept { return true; }
 };
 
-// Only read back initialized router and head sentinels, not arithmetic results.
+// The optional D1io witness carries address tags and a scalar through the
+// substituted ABI. Without it this fixture still uses the original sentinels.
 struct Calls {
-    struct Handle { size_t count; int64_t rows; uint64_t weight_mask; };
+    struct Handle {
+        size_t count;
+        int64_t rows;
+        uint64_t weight_mask;
+        std::array<uint64_t, 3> stride{};
+        int64_t slots = 0;
+        bool token = false, combine = false;
+    };
     std::deque<Handle> codes;
+    std::optional<d1io_reference::Witness> d1io;
     int selected = 0, copies = 0, fences = 0, zeroes = 0, fails = 0;
     int steps = 0, projections = 0, routes = 0, routed = 0, heads = 0;
     uint64_t expert_bytes = 0;
@@ -68,6 +78,7 @@ struct Calls {
                 std::memcpy(dst, src, n);
             } else if (p >= kBank && p <= kBank + (1ULL << 30) - n) {
                 if (c.steps) c.expert_bytes += n;
+                if (c.d1io) c.d1io->upload(p, View(static_cast<const std::byte*>(src), n));
             } else TEST_REQUIRE(p >= kBackbone && p <= kBank - n);
         } else if (kind == hipMemcpyDeviceToHost) {
             TEST_REQUIRE(dst == c.bridge && n <= kReadBytes && c.in_arena(src, n));
@@ -83,14 +94,23 @@ struct Calls {
         uint64_t weights = 0;
         for (size_t i = 0; i < n; ++i)
             if (t[i].role == HIPEP_BACKEND_ROLE_WEIGHT) weights |= uint64_t{1} << i;
-        active->codes.push_back({n, n == 10 ? t[1].ne[1] : n == 26 ? t[1].ne[2] : 1, weights});
+        const bool combine = n == 4 && std::string_view(t[3].op) == "DSV4_HC_POST";
+        const auto rows = n == 26 || combine ? t[1].ne[2] : (n == 10 || n == 16 || n == 39) ? t[1].ne[1] : 1;
+        Handle handle{n, rows, weights};
+        if (n == 26) {
+            handle.stride = {t[0].nb[2], t[4].nb[2], t[7].nb[2]};
+            handle.slots = t[0].ne[2];
+        }
+        handle.token = n == 3 && t[2].ne[0] == 2048;
+        handle.combine = combine;
+        active->codes.push_back(handle);
         *status = HIPEP_BACKEND_STATUS_READY;
         return reinterpret_cast<hipep_backend_code*>(&active->codes.back());
     }
     static int run(hipep_backend_code* code, void* const* args, void* stream) {
         TEST_REQUIRE(!stream);
         auto& c = *active;
-        const auto [count, rows, mask] = *reinterpret_cast<Handle*>(code);
+        const auto& [count, rows, mask, stride, slots, token, combine] = *reinterpret_cast<Handle*>(code);
         if (count == 2) {
             TEST_REQUIRE(reinterpret_cast<uintptr_t>(args[0]) == kBank);
             ++c.projections;
@@ -106,6 +126,10 @@ struct Calls {
             TEST_REQUIRE(rows >= 1 && rows <= 33);
             TEST_REQUIRE(c.in_arena(args[4], 32 * rows) && c.in_arena(args[9], 32 * rows));
             ++c.routes;
+            if (c.d1io) {
+                c.d1io->router(rows, args[4], args[9]);
+                return 0;
+            }
             for (int i = 0; i < rows * 8; ++i) {
                 const int32_t id = 255 - i % 8;
                 constexpr float weight = 0.125f;
@@ -116,13 +140,39 @@ struct Calls {
         if (count == 26) {
             ++c.routed;
             if (c.fails == c.routed) return 1;
+            if (c.d1io) {
+                TEST_REQUIRE(rows >= 1 && rows <= 33 && c.in_arena(args[2], 32 * rows) &&
+                             c.in_arena(args[9], 32 * rows) && c.in_arena(args[25], 8192 * rows));
+                const d1io_reference::Planes planes{{reinterpret_cast<uintptr_t>(args[0]),
+                                                      reinterpret_cast<uintptr_t>(args[4]),
+                                                      reinterpret_cast<uintptr_t>(args[7])}, stride, slots};
+                c.d1io->routed(rows, planes, args[2], args[9], args[25]);
+            }
+        }
+        if (c.d1io) {
+            if (token) {
+                TEST_REQUIRE(c.in_arena(args[0], 1152));
+                c.d1io->token(args[0]);
+            } else if (count == 39) {
+                TEST_REQUIRE(rows >= 1 && rows <= 33 && c.in_arena(args[8], 4 * rows) &&
+                             c.in_arena(args[18], 8 * rows));
+                c.d1io->positions(rows, args[8], args[18]);
+            } else if (count == 16) {
+                TEST_REQUIRE(rows >= 1 && rows <= 33 && c.in_arena(args[15], 8192 * rows));
+                c.d1io->shared(args);
+            } else if (combine) {
+                TEST_REQUIRE(rows >= 1 && rows <= 33 && c.in_arena(args[3], 32768 * rows));
+                c.d1io->combine(args);
+            }
         }
         if (count == 17) {
             TEST_REQUIRE(c.in_arena(args[16], kStoredRows * sizeof(float)));
             ++c.heads;
             std::memset(args[16], 0, kStoredRows * sizeof(float));
-            const float marker = static_cast<float>(c.heads);
-            std::memcpy(args[16], &marker, sizeof(marker));
+            const auto id = c.d1io ? c.d1io->head(args[0]) : 0;
+            const float marker = c.d1io ? 1.0f : static_cast<float>(c.heads);
+            TEST_REQUIRE(id >= 0 && id < kTextRows);
+            std::memcpy(static_cast<std::byte*>(args[16]) + id * sizeof(float), &marker, sizeof(marker));
         }
         return 0;
     }
