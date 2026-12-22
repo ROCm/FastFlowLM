@@ -40,6 +40,10 @@ inline std::string ImageBytesFromFile(const std::string& path) {
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (bytes.size() < 8)
         throw ModelRequestError(400, false, "image file is empty: " + path, "invalid_request_error");
+    // The server checks an image when the request arrives; a file from the command line is checked here.
+    std::string why;
+    if (!ImageReader().validate_image_bytes(bytes, why))
+        throw ModelRequestError(400, false, "cannot use image " + path + ": " + why, "invalid_request_error");
     return OgaReadableImage(std::move(bytes));
 }
 
