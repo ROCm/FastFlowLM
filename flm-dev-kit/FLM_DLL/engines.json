@@ -18,6 +18,15 @@
       ],
       "uses": []
     },
+    "bonsai27b_npu": {
+      "families": [
+        "bonsai-2.5"
+      ],
+      "models": [
+        "bonsai2.5:27b"
+      ],
+      "uses": []
+    },
     "cohere_asr_npu": {
       "families": [
         "cohere-transcribe2"
