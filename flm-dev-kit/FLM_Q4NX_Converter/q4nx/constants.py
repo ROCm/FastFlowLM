@@ -50,6 +50,7 @@ class ModelArch(IntEnum):
     EMBEDDING_GEMMA2 = auto()
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
+    BONSAI_2_5_27B = auto()
     FLINT = auto()
     QWEN3_TTS = auto()
     MUSE_GLIMMER = auto()
@@ -134,6 +135,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.GEMMA4_MTP: [],
     # Bonsai-8B (prism-ml, 1-bit Q1_0) reports general.architecture = "qwen3": only reached with -f bonsai-8b.
     ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
+    # Ternary Bonsai 2.5 27B (prism-ml, 2-bit PQ2_0 + Hadamard) reports general.architecture = "qwen35".
+    ModelArch.BONSAI_2_5_27B: ["bonsai-2.5-27b", "bonsai_2_5_27b", "bonsai2.5-27b", "ternary-bonsai-2.5-27b"],
     # RecursiveSI Flint 1.1 reports general.architecture = "flint".
     ModelArch.FLINT: ["flint"],
     # Meta Muse Glimmer 1.5 reports general.architecture = "muse-glimmer"; its mmproj (arch "clip")
@@ -191,6 +194,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.EMBEDDING_GEMMA2: "embedding_gemma2.json",
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
+    ModelArch.BONSAI_2_5_27B: "bonsai_2_5_27b.json",
     ModelArch.FLINT: "flint.json",
     ModelArch.QWEN3_TTS: "qwen3_tts.json",
     ModelArch.MUSE_GLIMMER: "muse_glimmer.json",

@@ -902,6 +902,40 @@
                 "footprint": 5.1
             }
         },
+        "bonsai2.5": {
+            "27b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Bonsai-2.5-27B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Bonsai-2.5-27B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Bonsai-2.5-27B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Bonsai-2.5-27B-NPU2",
+                "modified_at": "2026-12-21T00:00:00Z",
+                "size": 7268597576,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 32768,
+                "max_prefill_len": 2048,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "details": {
+                    "family": "bonsai-2.5",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "27B",
+                    "quantization_level": "PQ2_0"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 9.2
+            }
+        },
         "qwen3vl-it": {
             "4b": {
                 "tools": true,

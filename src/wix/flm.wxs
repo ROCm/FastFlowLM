@@ -253,6 +253,9 @@
       <Component Id="Comp_bonsai_npu.dll" Guid="*">
         <File Id="File_bonsai_npu.dll" Source="$(SourceDir)\bonsai_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_bonsai27b_npu.dll" Guid="*">
+        <File Id="File_bonsai27b_npu.dll" Source="$(SourceDir)\bonsai27b_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_gemma4e_npu.dll" Guid="*">
         <File Id="File_gemma4e_npu.dll" Source="$(SourceDir)\gemma4e_npu.dll" KeyPath="yes" />
       </Component>
