@@ -318,15 +318,17 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
         }
         for (uint32_t i = 0; i < 4; i++) {
             // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
-            // (share: the groups 2 j + i % 2 of the row pair i / 2's 32)
+            // (share: all 32 groups of row pair i / 2, k-half i % 2: 16 tiles per group)
             if (share && x_hid) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4) + (i % 2) * 256;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4)
+                                      + (i % 2) * (4 * 8192);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {slices, 16, 8, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 512, 8192, 1});
+                    {0, 0, 0, x_word}, {slices, 32, 4, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 256, 8192, 1});
             } else if (share) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words
+                                      + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+                    {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             } else if (x_hid) {
                 // per k slice the region of the core row's 128 rows: per group the 4 quarters' 8 tiles
                 const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i) * slices * (HID_REGION_BYTES / 4);
@@ -459,9 +461,10 @@ inline void gen_mm_conv(npu_sequence* seq, const uint32_t rows, const uint32_t v
                     {0, 0, 0, y_elem}, {1, 1, 256, 256}, {0, 0, Dout, 1}, -1, 0, true);
             }
             for (uint32_t i = 0; i < 4; i++) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words
+                                      + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+                    {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             }
             // the taps after the weights on the same channel, one slice of 4 blocks (block r = 4 shifted copies of
             // row r: no zero strides); at most one round's taps queued behind its weights

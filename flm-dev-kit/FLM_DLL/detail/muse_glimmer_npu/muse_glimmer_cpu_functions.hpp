@@ -10,6 +10,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 #include "muse_glimmer_prefill_ops.hpp"
 
@@ -34,10 +35,32 @@ inline void store_bf16(bf16* p, __m512 v) {
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi32_epi16(bf16_bits(v)));
 }
 
+/// \brief horizontal sum of 8 doubles (portable across MSVC and GCC)
+inline double hsum_pd(__m512d v) {
+    const __m256d lo = _mm512_castpd512_pd256(v);
+    const __m256d hi = _mm512_extractf64x4_pd(v, 1);
+    const __m256d s4 = _mm256_add_pd(lo, hi);
+    const __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1));
+    return _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+}
+
 /// \brief 1 / sqrt(mean(x^2) + eps) of one bf16 row, accumulated in double
 inline float rms_scale(const bf16* xr, int D, float eps) {
+    static const bool no_host_opt = std::getenv("MUSE_NO_HOST_OPT") != nullptr;
     double ss = 0.0;
-    for (int d = 0; d < D; d++) ss += (double)(float)xr[d] * (float)xr[d];
+    if (!no_host_opt && (D & 15) == 0) {
+        __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();
+        for (int d = 0; d < D; d += 16) {
+            const __m512 xf = load_bfloat16_to_m512(xr + d);
+            const __m512d lo = _mm512_cvtps_pd(_mm512_castps512_ps256(xf));
+            const __m512d hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(xf, 1));
+            acc0 = _mm512_fmadd_pd(lo, lo, acc0);
+            acc1 = _mm512_fmadd_pd(hi, hi, acc1);
+        }
+        ss = hsum_pd(_mm512_add_pd(acc0, acc1));
+    } else {
+        for (int d = 0; d < D; d++) ss += (double)(float)xr[d] * (float)xr[d];
+    }
     return 1.0f / std::sqrt((float)(ss / D) + eps);
 }
 
