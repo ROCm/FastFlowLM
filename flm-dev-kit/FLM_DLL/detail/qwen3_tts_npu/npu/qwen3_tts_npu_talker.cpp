@@ -196,8 +196,8 @@ private:
             try {
                 attn_mgr = npu->register_xclbin(attn_xclbin.string());
                 header_print("FLM", "qwen3_tts: control-packet switches off (" << why << "), talker prompt attention on attn.xclbin");
-            } catch (const std::exception& e) {
-                header_print("FLM", "qwen3_tts: attn.xclbin did not load (" << e.what() << "), talker prompt attention on the host");
+            } catch (const std::exception& ex) {
+                header_print("FLM", "qwen3_tts: attn.xclbin did not register (" << ex.what() << "), talker prompt attention on the host");
             }
         }
         qwen3_asr_prefill_npu::layout l;
@@ -211,15 +211,10 @@ private:
         l.o = lay_.o.offset;
         l.up = lay_.up.offset;
         l.down = lay_.down.offset;
-        // attn.xclbin starts at the switches' 384 rows (not ASR's 1024): the same prompts take the NPU path, so the bytes match XRT
+        // attn.xclbin starts at the switches' 384 rows, not ASR's 1024: the same prompts take the NPU path on both, so the samples
+        // match XRT. Deliberate, same output over speed: below 1024 rows its two context switches per layer cost more than the host.
         const int64_t min_rows = qwen3_asr_prefill_npu::ATTN_MIN_SWITCHES;
-        try {
-            mm_ = std::make_unique<qwen3_asr_prefill_npu>(mgr, l, proj_, attn_mgr, &mm_mu_, std::move(sw), min_rows);
-        } catch (const std::exception& e) {
-            if (!attn_mgr) throw;
-            header_print("FLM", "qwen3_tts: attn.xclbin's app failed (" << e.what() << "), talker prompt attention on the host");
-            mm_ = std::make_unique<qwen3_asr_prefill_npu>(mgr, l, proj_, nullptr, &mm_mu_, nullptr, min_rows);
-        }
+        mm_ = std::make_unique<qwen3_asr_prefill_npu>(mgr, l, proj_, attn_mgr, &mm_mu_, std::move(sw), min_rows);
     }
 
     kv_row_layout kv_layout() const {

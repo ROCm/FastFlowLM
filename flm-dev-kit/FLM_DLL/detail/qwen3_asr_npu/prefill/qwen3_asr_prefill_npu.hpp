@@ -37,7 +37,7 @@ public:
         int D = 0, DQ = 0, DK = 0, I = 0;      // hidden, q heads x head_dim, kv heads x head_dim, intermediate
         size_t k = 0, v = 0, q = 0, o = 0, up = 0, down = 0;   // byte offsets of the weights in a layer's buffer
     };
-    /// the prompt rows from which the attention runs on the NPU on the switches (see attn_min_work_)
+    /// the prompt rows from which the attention runs on the NPU on the switches, and on the TTS talker's attn.xclbin (see attn_min_work_)
     static constexpr int64_t ATTN_MIN_SWITCHES = 384;
     /// \param mgr the app manager of prefill.xclbin
     /// \param weights the decode layer's weight buffers, one per layer (read in place)
