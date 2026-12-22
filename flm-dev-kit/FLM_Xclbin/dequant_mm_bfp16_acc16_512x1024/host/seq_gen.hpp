@@ -76,12 +76,16 @@ inline size_t hid_tile_offset(uint32_t g8, uint32_t kt, uint32_t channels) {
 // 64 n each); memtile c returns rows 256 (c % 2) .. of the round x the 256 columns of core columns 2 (c / 2) ..
 // GLU: core (row pair, column c, h) holds 32 up + 32 gate channels, so 32 hidden channels of every 64 columns
 inline uint32_t glu_col_share(uint32_t ch) { return 64 * (ch / 32) + ch % 32; }
-// act 5: the same bytes as hid_bytes in regions of 256 KB, one per 256 rows and 256 channel k slice:
-// [channel block 8 (32 each)][m8 group 32][1 KB], the group's 4 tiles at the start of its 1 KB
-static constexpr uint32_t HID_REGION_BYTES_S = 256 * 1024;
+// act 5: compact 72 KB regions, one per 256 rows and 256 channel k slice: [channel block 8 (32 each)][m8 group 32][288 B],
+// followed by a shared 92 KB scratch tail (184 unused memtile rows drained by a second S2MM BD)
+static constexpr uint32_t HID_REGION_BYTES_S = 72 * 1024;
+static constexpr uint32_t HID_SCRATCH_WORDS_S = 23552;
+inline size_t hid_bytes_s(size_t rows, uint32_t channels) {
+    return rows / 256 * (channels / K_SLICE) * HID_REGION_BYTES_S + (size_t)HID_SCRATCH_WORDS_S * 4;
+}
 inline size_t hid_tile_offset_share(uint32_t g8, uint32_t kt, uint32_t channels) {
     const size_t region = (size_t)(g8 / 32) * (channels / K_SLICE) + kt / 32;
-    return region * HID_REGION_BYTES_S + (kt % 32 / 4) * 32768 + (g8 % 32) * 1024 + (kt % 4) * TILE_BYTES;
+    return region * HID_REGION_BYTES_S + (kt % 32 / 4) * 9216 + (g8 % 32) * 288 + (kt % 4) * TILE_BYTES;
 }
 
 // rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
@@ -132,6 +136,7 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
     auto emit = [&](uint32_t rm, auto pair, uint32_t pair_step, auto col) {
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
+        const npu_bd_id y2_bd = npu_bd_id(3 + bd_offset);
         for (uint32_t c = 0; c < 8; c++) {
             if (w16) {
                 // the 128-row group of the column's pairs (GLU: acc16_pack_w16_glu put up pair p and gate pair p + 8
@@ -153,12 +158,15 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
                 // memtile c: rows 256 (c % 2) .., the columns of core columns 2 a, 2 a + 1 (a = c / 2)
                 const uint32_t a = c / 2, ycol = col(2 * a) + 256 * (a % 2);
                 if (act == 5) {
-                    // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: per row the 4
-                    // cores' 128 B to their 32 KB channel blocks
+                    // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: first 72 rows hold
+                    // the 4 cores' compact 9216 B bfp16 tiles; the remaining 184 rows drain into the shared scratch tail
                     const uint32_t region = (2 * rm + c % 2) * (Dout / 512) + ycol / 512;
                     const uint32_t y_word = (uint32_t)(y_offset / 2) + region * (HID_REGION_BYTES_S / 4) + (a % 2) * (HID_REGION_BYTES_S / 8);
+                    const uint32_t s_word = (uint32_t)(y_offset / 2) + (rows / 256) * (Dout / 512) * (HID_REGION_BYTES_S / 4);
                     seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
-                        {0, 0, 0, y_word}, {1, 256, 4, 32}, {0, 32, 8192, 1}, -1, 0, true);
+                        {0, 0, 0, y_word}, {1, 72, 4, 32}, {0, 32, HID_REGION_BYTES_S / 32, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y2_bd, it_channel_0,
+                        {0, 0, 0, s_word}, {1, 1, 1, HID_SCRATCH_WORDS_S}, {0, 0, 0, 1}, -1, 0, true);
                 } else {
                     const uint32_t y_elem = (uint32_t)y_offset + (ROUND_M * rm + 256 * (c % 2)) * y_pitch + ycol;
                     seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
@@ -179,15 +187,13 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
         }
         for (uint32_t i = 0; i < 4; i++) {
             // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
-            // (share: all 32 groups of row pair i / 2, k-half i % 2: 16 tiles per group)
+            // (share Way 1: all 32 groups of row pair i / 2, split by k half i % 2)
             if (share && x_hid) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4)
-                                      + (i % 2) * (4 * 8192);
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4) + (i % 2) * (HID_REGION_BYTES_S / 8);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {slices, 32, 4, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 256, 8192, 1});
+                    {0, 0, 0, x_word}, {slices, 32, 4, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 4 * TILE_BYTES / 4, HID_REGION_BYTES_S / 32, 1});
             } else if (share) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words
-                                      + (i % 2) * (16 * TILE_BYTES / 4);
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
                     {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             } else if (x_hid) {
@@ -203,7 +209,10 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
         }
         // the previous round's output is complete before its BD ids come round again
         if (round > 0)
-            for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            for (uint32_t c = 0; c < 8; c++) {
+                seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+                if (share && act == 5) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            }
         round++;
     };
 
@@ -220,7 +229,10 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
                      [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
         }
     }
-    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    for (uint32_t c = 0; c < 8; c++) {
+        seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        if (share && act == 5) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    }
     seq->cmds2seq();
 }
 
@@ -279,8 +291,7 @@ inline void gen_dequant_mm_conv(npu_sequence* seq, const uint32_t rows, const ui
                     {0, 0, 0, y_elem}, {1, 1, 256, 256}, {0, 0, Dout, 1}, -1, 0, true);
             }
             for (uint32_t i = 0; i < 4; i++) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words
-                                      + (i % 2) * (16 * TILE_BYTES / 4);
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
                     {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             }

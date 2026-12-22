@@ -109,7 +109,7 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
     npu_app up = mm->create_app(), down = mm->create_app();
     acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5, 0, 0, false, w16, g_share);
     acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true, w16, g_share);
-    buffer<uint8_t> hb = up.create_bo_buffer<uint8_t>(acc16::hid_bytes(L, H));
+    buffer<uint8_t> hb = up.create_bo_buffer<uint8_t>(g_share ? acc16::hid_bytes_s(L, H) : acc16::hid_bytes(L, H));
     buffer<uint8_t> xb = up.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = up.create_bo_buffer<uint8_t>(wq.size());
     buffer<uint8_t> w2b = down.create_bo_buffer<uint8_t>(w2q.size());
@@ -186,7 +186,7 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
         std::vector<npu_app> ups, downs;
         for (uint32_t c = 0; c < C; c++) { ups.push_back(mm->create_app()); downs.push_back(mm->create_app()); }
         for (uint32_t c = 0; c < C; c++) {
-            const size_t hoff = (size_t)c * acc16::hid_bytes(R, H);
+            const size_t hoff = g_share ? 0 : (size_t)c * acc16::hid_bytes(R, H);
             acc16::gen_dequant_mm_acc16(ups[c].seq(), R, Din, Dout, 0, hoff / 2, 5, (size_t)c * acc16::x_bytes(R, Din), 0, false, w16, g_share);
             acc16::gen_dequant_mm_acc16(downs[c].seq(), R, H, Dn, 0, (size_t)c * R * Dn, 0, hoff, 0, true, w16, g_share);
         }

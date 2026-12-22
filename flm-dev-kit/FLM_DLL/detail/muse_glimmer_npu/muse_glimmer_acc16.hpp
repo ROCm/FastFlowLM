@@ -53,10 +53,15 @@ inline size_t x_bytes(size_t rows, uint32_t Din) { return rows * Din / 8 * 9; }
 
 // GLU into bfp16 x (act 5):
 //   TEXT:  128 KB per (128 rows, 256-channel k slice), 4 quarters of 32 KB
-//   SHARE: 256 KB per (256 rows, 256-channel k slice), 8 quarters of 32 KB (same total size)
+//   SHARE: 72 KB per (256 rows, 256-channel k slice), 8 compact 9 KB quarters (first 72 of 256 S2MM rows),
+//          plus a 92 KB scratch tail (184 unused S2MM rows) shared across rounds
 static constexpr uint32_t HID_REGION_BYTES   = 128 * 1024;
-static constexpr uint32_t HID_REGION_BYTES_S = 256 * 1024;
-inline size_t hid_bytes(size_t rows, uint32_t channels) { return rows / 128 * (channels / K_SLICE) * HID_REGION_BYTES; }
+static constexpr uint32_t HID_REGION_BYTES_S = 72 * 1024;
+static constexpr uint32_t HID_SCRATCH_WORDS_S = 184 * 4 * 32;  // 92 KB unused S2MM rows of one compact act 5 round
+inline size_t hid_bytes(size_t rows, uint32_t channels, bool share = false) {
+    return share ? rows / 256 * (channels / K_SLICE) * HID_REGION_BYTES_S + HID_SCRATCH_WORDS_S * 4
+                 : rows / 128 * (channels / K_SLICE) * HID_REGION_BYTES;
+}
 
 /// 16 fp32 bit patterns with zero low halves (bf16 << 16) -> two bfp16 blocks (9 B each) at d0 and d1. Per 8 values
 /// the largest biased exponent e, mantissas round(v x 2^(133 - e)) saturated to int8 (round to nearest even); a block
@@ -107,12 +112,13 @@ inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
 inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout, const size_t y_base,
                    uint32_t y_pitch, const size_t w_offset, const int act, const uint32_t glu_piece = 0,
                    const bool x_hid = false, const uint32_t k0 = 0, uint32_t k_slices = 0, const bool share = false,
-                   const uint32_t rm0 = 0) {
+                   const uint32_t rm0 = 0, const uint32_t hid_rows = 0) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const uint32_t slices_all = Din / K_SLICE;
     if (k_slices == 0) k_slices = slices_all - k0;
     if (y_pitch == 0) y_pitch = Dout;
     const bool glu = act == 5, half = Dout % ROUND_N == 512;
+    const uint32_t total_hid_rows = hid_rows ? hid_rows : (rm0 * ROUND_M + rows);
     assert(supports(rows, Din, Dout, act));
     assert(!glu || glu_piece == 256 || glu_piece == 512);
     assert(k0 + k_slices <= slices_all && k_slices >= 1 && k_slices <= 2 * MAX_ITER);
@@ -138,7 +144,7 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
         const uint32_t grm = rm0 + rm;
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
-        const npu_bd_id x_bd2 = npu_bd_id(3 + bd_offset), w_bd2 = npu_bd_id(4 + bd_offset);
+        const npu_bd_id x_bd2 = npu_bd_id(3 + bd_offset), w_bd2 = npu_bd_id(4 + bd_offset), y2_bd = npu_bd_id(5 + bd_offset);
         auto emit_w = [&](uint32_t c, npu_bd_id bd, uint32_t ks0, uint32_t ks_len) {
             // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
             const uint32_t w_word = (uint32_t)(w_offset / 4) + pair(c) * pair_all_k + ks0 * pair_words;
@@ -150,9 +156,10 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
             if (share) {
                 if (x_hid) {
                     const uint32_t x_word = ((2 * grm + i / 2) * slices_all + ks0) * (HID_REGION_BYTES_S / 4)
-                                          + (i % 2) * (4 * 8192);
+                                          + (i % 2) * (HID_REGION_BYTES_S / 8);
                     seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], bd, it_channel_0,
-                        {0, 0, 0, x_word}, {ks_len, 32, 4, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 256, 8192, 1});
+                        {0, 0, 0, x_word}, {ks_len, 32, 4, 4 * TILE_BYTES / 4},
+                        {HID_REGION_BYTES_S / 4, 4 * TILE_BYTES / 4, HID_REGION_BYTES_S / 32, 1});
                 } else {
                     const uint32_t x_word = (64 * grm + 32 * (i / 2)) * x_row8_words
                                           + ks0 * (32 * TILE_BYTES / 4) + (i % 2) * (16 * TILE_BYTES / 4);
@@ -179,8 +186,12 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
                     const uint32_t region = (2 * grm + c % 2) * (Dout / 512) + ycol / 512;
                     const uint32_t y_word = (uint32_t)(y_base / 2) + region * (HID_REGION_BYTES_S / 4)
                                           + (a % 2) * (HID_REGION_BYTES_S / 8);
+                    const uint32_t s_word = (uint32_t)(y_base / 2)
+                                          + (total_hid_rows / 256) * (Dout / 512) * (HID_REGION_BYTES_S / 4);
                     seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
-                        {0, 0, 0, y_word}, {1, 256, 4, 32}, {0, 32, 8192, 1}, -1, 0, true);
+                        {0, 0, 0, y_word}, {1, 72, 4, 32}, {0, 32, HID_REGION_BYTES_S / 32, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y2_bd, it_channel_0,
+                        {0, 0, 0, s_word}, {1, 1, 1, HID_SCRATCH_WORDS_S}, {0, 0, 0, 1}, -1, 0, true);
                 } else {
                     const uint32_t row = ROUND_M * grm + 256 * (c % 2);
                     seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
@@ -208,7 +219,10 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
         }
         // the previous round's output is complete before its BD ids come round again
         if (round > 0)
-            for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            for (uint32_t c = 0; c < 8; c++) {
+                seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+                if (share && glu) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            }
         round++;
     };
 
@@ -243,7 +257,10 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
             for (uint32_t rn = 0; rn < rounds_n; rn++) emit_rn(rm, rn);
         }
     }
-    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    for (uint32_t c = 0; c < 8; c++) {
+        seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        if (share && glu) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    }
     seq->cmds2seq();
 }
 

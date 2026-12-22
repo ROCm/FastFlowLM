@@ -54,6 +54,7 @@ def flow_arch(model_type):
             mctx.data_ty('qw_ty', (qw_block_bytes,), np.dtype[np.uint8])
             mctx.data_ty('w_ty', (w_bytes,), np.dtype[np.uint8])
             mctx.data_ty('y_acc_ty', (m_core * n_core,), np.dtype[bfloat16])
+            mctx.data_ty('y_acc_half_ty', (m_core * n_core // 2,), np.dtype[bfloat16])
             mctx.data_ty('x_mem_ty', ((m_core // 8) * x_chunk_bytes // 4,), np.dtype[np.uint32])
             # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
             qw_slice_words = 2 * w_bytes // 4 if vision else 4 * qw_block_bytes // 4
@@ -86,9 +87,10 @@ def flow_arch(model_type):
                 args = [mctx.y_acc_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty,
                         mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.tab_ty, mctx.tab_ty]
             if share:
-                # y_acc, x, x, x partner, x partner, qw, qw other, w read, w copy, w copy, K_div_k, act, tab, tab
-                args = [mctx.y_acc_ty, mctx.x_ty, mctx.x_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty,
-                        mctx.w_ty, mctx.w_ty, mctx.w_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.tab_ty, mctx.tab_ty]
+                # y_acc0, y_acc1, x, x, x partner, x partner, qw, qw other, w read, w copy, w copy, K_div_k, act, tab, tab
+                args = [mctx.y_acc_half_ty, mctx.y_acc_half_ty, mctx.x_ty, mctx.x_ty, mctx.x_ty, mctx.x_ty,
+                        mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.w_ty, mctx.K_div_k_ty, mctx.K_div_k_ty,
+                        mctx.tab_ty, mctx.tab_ty]
                 for r in range(4):
                     mctx.func(f"dequant_mm_r{r}", args)
             else:

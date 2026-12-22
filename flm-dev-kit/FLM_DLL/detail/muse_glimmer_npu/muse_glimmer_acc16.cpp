@@ -248,7 +248,7 @@ void muse_glimmer_acc16::prepare(int L_, int pos0) {
         // the x operands' padding rows stay zero (finite) from here on; the host only writes rows [off, off + L)
         xd = buf_owner.create_bo_buffer<u8>(muse_acc16::x_bytes(R, D));
         xq = buf_owner.create_bo_buffer<u8>(muse_acc16::x_bytes(R, DQ));
-        hid = buf_owner.create_bo_buffer<u8>(muse_acc16::hid_bytes(R, F));
+        hid = buf_owner.create_bo_buffer<u8>(muse_acc16::hid_bytes(R, F, share));
         ykvqg = buf_owner.create_bo_buffer<bf16>((size_t)R * desc.kvqg_stride());
         yd0 = buf_owner.create_bo_buffer<bf16>((size_t)R * D);
         if (split_down) yd1 = buf_owner.create_bo_buffer<bf16>((size_t)R * D);
@@ -299,9 +299,9 @@ void muse_glimmer_acc16::prepare(int L_, int pos0) {
                 muse_acc16::gen_mm(r->o_p[1].seq(), og1 * muse_acc16::ROUND_M, DQ, D, 0, 0, W.attn_output.offset, 0, 0,
                                    false, 0, 0, share, og0);
                 muse_acc16::gen_mm(r->glu_p[0].seq(), og0 * muse_acc16::ROUND_M, D, 2 * F, 0, 0, W.ffn_up.offset, 5,
-                                   muse_glimmer_desc::UP_GATE_SLAB, false, 0, 0, share, 0);
+                                   muse_glimmer_desc::UP_GATE_SLAB, false, 0, 0, share, 0, R);
                 muse_acc16::gen_mm(r->glu_p[1].seq(), og1 * muse_acc16::ROUND_M, D, 2 * F, 0, 0, W.ffn_up.offset, 5,
-                                   muse_glimmer_desc::UP_GATE_SLAB, false, 0, 0, share, og0);
+                                   muse_glimmer_desc::UP_GATE_SLAB, false, 0, 0, share, og0, R);
                 muse_acc16::gen_mm(r->down0_p[0].seq(), kd0 * muse_acc16::ROUND_M, F, D, 0, 0, W.ffn_down.offset, 0, 0,
                                    true, 0, 0, share, 0);
                 muse_acc16::gen_mm(r->down0_p[1].seq(), kd1 * muse_acc16::ROUND_M, F, D, 0, 0, W.ffn_down.offset, 0, 0,
