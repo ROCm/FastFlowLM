@@ -1,0 +1,75 @@
+name: Linux HIPEP smoke test
+
+# Manual smoke test for oga-hipep (GPU) models on the existing Linux NPU
+# runner pool ([self-hosted, linux, x64, npu, sweep]). Tracks #1611.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Comma-separated oga-hipep model tag(s) to test
+        type: string
+        default: gemma3-oga-hipep:4b
+      suites:
+        description: Comma-separated npu_test suites (e.g. chat, api)
+        type: string
+        default: chat
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    name: Build Linux XRT portable
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-portable
+
+  test-lin-hipep:
+    name: Test Linux HIPEP (smoke)
+    needs: [build]
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+            src/test/openai_api_test
+            src/test/openai_usage
+            src/test/d3_video/fixtures
+
+      - name: Inspect runner GPU and ROCm environment
+        run: |
+          uname -a
+          cat /etc/os-release || true
+          ldd --version | head -n 1 || true
+          ls -la /dev/kfd /dev/dri 2>&1 || true
+          ldconfig -p | grep -E 'libamdhip64|libhipblaslt' || true
+
+      - name: Download Linux XRT portable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: package
+
+      - name: Prepare package
+        id: package
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: package
+
+      - name: Test oga-hipep on Linux
+        uses: ./.github/actions/npu-test
+        with:
+          flm-bin: ${{ steps.package.outputs.flm-bin }}
+          label: linux-hipep-smoke
+          tier: pr
+          backend: oga-hipep
+          suites: ${{ inputs.suites }}
+          models: ${{ inputs.model }}
+          max-model-gb: "32"
