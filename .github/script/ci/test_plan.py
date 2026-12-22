@@ -19,7 +19,12 @@ from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOU
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
-from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, PRESSURE_MAX_MODELS, PRESSURE_PARTNERS, SUITE_MODELS, is_chat  # noqa: E402
+from npu_test.plan import (ASR_CHAT_SPEECH, PANEL_ASR_CHAT,  # noqa: E402
+                            PRESSURE_MAX_MODELS, PRESSURE_NIGHTLY_NONCHAT_ROTATION,
+                            PRESSURE_NIGHTLY_ROTATION, PRESSURE_NONCHAT_MAX_MODELS,
+                            PRESSURE_PARTNERS, PRESSURE_PR_FALLBACK,
+                            PRESSURE_WEEKLY_SOAK_DAY, SUITE_MODELS,
+                            is_chat, is_pressure_nonchat, pressure_nonchat_kind)
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -98,6 +103,38 @@ class Tables(unittest.TestCase):
                 self.assertIn("gemma4-it:12b", p.planned(["chat", "asr"]))
                 panel = Plan(models, "pr", [], host_os=host, panel="server")
                 self.assertNotIn("gemma4-it:12b", panel.planned(["chat", "asr"]))
+
+    def test_pressure_rotation_and_fallback_are_in_the_catalog(self):
+        """Every nightly pressure rotation model and PR fallback model must be
+        an NPU catalog entry of the right kind, covering UTC weekdays 0..6."""
+        cat = real_catalog()
+        models = runner_catalog(cat)
+        self.assertEqual(set(PRESSURE_NIGHTLY_ROTATION), set(range(7)))
+        self.assertEqual(set(PRESSURE_NIGHTLY_NONCHAT_ROTATION), set(range(7)))
+        for day in range(7):
+            chat_ids = PRESSURE_NIGHTLY_ROTATION[day]
+            nonchat_ids = PRESSURE_NIGHTLY_NONCHAT_ROTATION[day]
+            if day == PRESSURE_WEEKLY_SOAK_DAY:
+                self.assertEqual(len(chat_ids), 1)
+                self.assertEqual(nonchat_ids, ())
+            else:
+                self.assertEqual(len(chat_ids), 2)
+                self.assertEqual(len(nonchat_ids), 1)
+            for mid in chat_ids:
+                with self.subTest(day=day, chat=mid):
+                    self.assertIn(mid, cat)
+                    self.assertFalse(changes.runs_on_gpu(mid, cat[mid]))
+                    self.assertTrue(is_chat(models[mid]))
+            for mid in nonchat_ids:
+                with self.subTest(day=day, nonchat=mid):
+                    self.assertIn(mid, cat)
+                    self.assertFalse(changes.runs_on_gpu(mid, cat[mid]))
+                    self.assertTrue(is_pressure_nonchat(models[mid]))
+        for mid in PRESSURE_PR_FALLBACK:
+            with self.subTest(fallback=mid):
+                self.assertIn(mid, cat)
+                self.assertFalse(changes.runs_on_gpu(mid, cat[mid]))
+                self.assertTrue(is_chat(models[mid]))
 
 
 def plan(tier="pr", families=(), **kw) -> Plan:
@@ -1383,8 +1420,8 @@ class Whisper(unittest.TestCase):
 
 
 class Pressure(unittest.TestCase):
-    """suites/pressure.py: the models a change requires (a Test models line,
-    new models), at most PRESSURE_MAX_MODELS a job; the nightly's own list."""
+    """suites/pressure.py: PR auto-pick (required -> touched -> shared fallback),
+    nightly UTC weekday rotation + Sunday weekly soak, and non-chat pressure."""
 
     def setUp(self):
         self.cat = runner_catalog(real_catalog())
@@ -1395,16 +1432,63 @@ class Pressure(unittest.TestCase):
         self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "qwen3:0.6b")
         self.assertEqual(p.planned(["pressure"]), ["gemma4-it:e2b", "qwen3:0.6b"])
 
-    def test_no_required_model_hammers_nothing_on_a_pull_request(self):
+    def test_missing_test_models_auto_picks_touched_chat_models(self):
         for kw in ({}, {"panel": "server"}, {"families_only": True}):
             with self.subTest(**kw):
-                self.assertEqual(Plan(self.cat, "pr", ["qwen3"], **kw).pressure(), [])
-        self.assertEqual(Plan(self.cat, "install", [], required=["gemma4-it:e2b"]).pressure(), [])
+                p = Plan(self.cat, "pr", ["qwen3"], **kw)
+                self.assertEqual(p.pressure(), ["qwen3:0.6b"])
+        # Kernel picks come ahead of touched families; capped at PRESSURE_MAX_MODELS.
+        p = Plan(self.cat, "pr", ["qwen3", "llama3.2", "gemma4e"], kernel_models=["qwen3.5:4b"])
+        self.assertEqual(p.pressure()[0], "qwen3.5:4b")
+        self.assertEqual(len(p.pressure()), PRESSURE_MAX_MODELS)
+        self.assertTrue(p.pressure_left_out())
+        # Install tier and GPU backend never hammer anything.
+        self.assertEqual(Plan(self.cat, "install", ["qwen3"], required=["gemma4-it:e2b"]).pressure(), [])
+        self.assertEqual(Plan(self.cat, "pr", ["qwen3"], backend="oga-hipep").pressure(), [])
 
-    def test_kernel_picks_and_non_chat_models_are_not_hammered(self):
-        embed = next(m.id for m in self.cat.values() if not is_chat(m))
-        p = Plan(self.cat, "pr", ["qwen3"], required=[embed])
+    def test_shared_change_without_touched_family_falls_back_to_small_chat_model(self):
+        for kw in ({}, {"panel": "server"}):
+            with self.subTest(**kw):
+                self.assertEqual(Plan(self.cat, "pr", [], **kw).pressure(), list(PRESSURE_PR_FALLBACK))
+        # Stand-in model panel and families_only do not add the fallback (StandInPanel invariants).
+        for kw in ({"families_only": True}, {"panel": "model"}):
+            with self.subTest(**kw):
+                self.assertEqual(Plan(self.cat, "pr", [], **kw).pressure(), [])
+
+    def test_nonchat_models_route_to_pressure_nonchat(self):
+        embed = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "embedding")
+        whisper = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "asr")
+        rerank = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "rerank")
+        tts = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "tts")
+        # Explicit non-chat model with no touched chat family runs non-chat pressure only (no chat fallback).
+        p = Plan(self.cat, "pr", [], required=[embed])
         self.assertEqual(p.pressure(), [])
+        self.assertEqual(p.pressure_nonchat(), [embed])
+        self.assertEqual(p.suite("pressure"), [embed])
+        self.assertEqual(p.planned(["pressure"]), [embed])
+        # Explicit non-chat + touched chat family runs both.
+        p_both = Plan(self.cat, "pr", ["qwen3"], required=[embed])
+        self.assertEqual(p_both.pressure(), ["qwen3:0.6b"])
+        self.assertEqual(p_both.pressure_nonchat(), [embed])
+        self.assertEqual(p_both.suite("pressure"), ["qwen3:0.6b", embed])
+        # Non-chat only --models suppresses chat fallback even when families are touched.
+        p_only = Plan(self.cat, "pr", ["qwen3"], required=[whisper], only_models=[whisper])
+        self.assertEqual(p_only.pressure(), [])
+        self.assertEqual(p_only.pressure_nonchat(), [whisper])
+        # Cap at PRESSURE_NONCHAT_MAX_MODELS with overflow in pressure_nonchat_left_out().
+        three = [embed, whisper, rerank]
+        p_cap = Plan(self.cat, "pr", [], required=three)
+        self.assertEqual(PRESSURE_NONCHAT_MAX_MODELS, 2)
+        self.assertEqual(p_cap.pressure_nonchat(), three[:2])
+        self.assertEqual(p_cap.pressure_nonchat_left_out(), three[2:])
+        # Touched TTS family auto-picks TTS for non-chat pressure.
+        p_tts = Plan(self.cat, "pr", [self.cat[tts].family])
+        self.assertEqual(p_tts.pressure(), [])
+        self.assertTrue(p_tts.pressure_nonchat())
+        self.assertEqual(pressure_nonchat_kind(self.cat[p_tts.pressure_nonchat()[0]]), "tts")
+        # Install tier and GPU backend skip non-chat pressure too.
+        self.assertEqual(Plan(self.cat, "install", [], required=[embed]).pressure_nonchat(), [])
+        self.assertEqual(Plan(self.cat, "pr", [], required=[embed], backend="oga-hipep").pressure_nonchat(), [])
 
     def test_at_most_two_a_job_the_rest_warn(self):
         three = ["gemma4-it:e2b", "qwen3.5:4b", "llama3.2:1b"]
@@ -1414,14 +1498,24 @@ class Pressure(unittest.TestCase):
         self.assertEqual(p.pressure_left_out(), three[2:])
         self.assertEqual(p.suite("pressure"), three[:2])
 
-    def test_the_nightly_hammers_its_list(self):
-        p = Plan(self.cat, "full", [])
-        self.assertEqual(p.pressure(), SUITE_MODELS["pressure"]["full"])
-        self.assertEqual(p.pressure_left_out(), [])
-        self.assertEqual([p.pressure_partner(m) for m in p.pressure()], ["qwen3:0.6b", "qwen3:0.6b"])
+    def test_the_nightly_rotates_by_weekday_and_soaks_on_sunday(self):
+        for day in range(7):
+            with self.subTest(day=day):
+                p = Plan(self.cat, "full", [], pressure_day=day)
+                self.assertEqual(p.pressure(), list(PRESSURE_NIGHTLY_ROTATION[day]))
+                self.assertEqual(p.pressure_left_out(), [])
+                self.assertEqual(p.pressure_nonchat(), list(PRESSURE_NIGHTLY_NONCHAT_ROTATION[day]))
+                self.assertEqual(p.pressure_nonchat_left_out(), [])
+                self.assertEqual(p.pressure_is_weekly_soak(), day == PRESSURE_WEEKLY_SOAK_DAY)
+                self.assertEqual([p.pressure_partner(m) for m in p.pressure()],
+                                 ["qwen3:0.6b"] * len(p.pressure()))
+        with self.assertRaises(ValueError):
+            Plan(self.cat, "full", [], pressure_day=7)
+        with self.assertRaises(ValueError):
+            Plan(self.cat, "full", [], pressure_day=-1)
 
     def test_the_partner_is_another_model(self):
-        p = Plan(self.cat, "full", [])
+        p = Plan(self.cat, "full", [], pressure_day=0)
         self.assertEqual(p.pressure_partner("qwen3:0.6b"), "llama3.2:1b")
         p.unavailable = {"qwen3:0.6b", "llama3.2:1b"}
         self.assertEqual(p.pressure_partner("gemma4-it:e2b"), "")
@@ -1431,10 +1525,21 @@ class Pressure(unittest.TestCase):
             self.assertIn(model_id, self.cat)
             self.assertTrue(is_chat(self.cat[model_id]))
 
-    def test_only_the_chat_part_runs_it(self):
+    def test_only_the_chat_part_or_nonchat_only_rest_runs_it(self):
         from npu_test.run import with_pressure
         self.assertEqual(with_pressure(["chat", "asr"], "chat"), ["chat", "asr", "pressure"])
+        self.assertEqual(with_pressure(["asr"], "chat"), ["asr", "pressure"])
         self.assertEqual(with_pressure(["serving", "api"], "rest"), ["serving", "api"])
+        # When chat part exists, rest does not duplicate pressure even if rest has non-chat suites.
+        self.assertEqual(with_pressure(["serving", "asr"], "rest", ["chat", "serving", "asr"], ""),
+                         ["serving", "asr"])
+        # When only non-chat suites are selected (so chat part is empty), rest runs pressure.
+        self.assertEqual(with_pressure(["asr"], "rest", ["asr"], ""), ["asr", "pressure"])
+        self.assertEqual(with_pressure(["tts"], "rest", ["tts"], ""), ["tts", "pressure"])
+        self.assertEqual(with_pressure(["embedding", "rerank"], "rest", ["embedding", "rerank"], ""),
+                         ["embedding", "rerank", "pressure"])
+        # With a panel + api, CHAT_PANEL_EXTRA puts asr in chat, so rest does not run pressure.
+        self.assertEqual(with_pressure(["api"], "rest", ["api", "asr"], "server"), ["api"])
         self.assertEqual(with_pressure(["chat"], ""), ["chat"])
         self.assertEqual(with_pressure([], "chat"), [])
         self.assertEqual(with_pressure(["chat", "pressure"], "chat"), ["chat", "pressure"])
