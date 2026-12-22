@@ -216,6 +216,11 @@ public:
     Whisper(flm_rt::device* npu_device_inst);
 
     void load_model(std::string model_path, nlohmann::ordered_json model_inf, bool enable_preemption = false);
+    /// \brief give the model's NPU hardware contexts back while it is idle, keeping its weights loaded
+    /// \return false when it cannot (it has to be unloaded to free them)
+    bool release_npu_contexts();
+    /// \brief take the contexts again before the next generate(); throws when the NPU has none left
+    void acquire_npu_contexts();
     //void toggle_enable_think() override;
     bool load_audio(std::string& audio_path);
     bool load_audio(std::vector<uint8_t>& audio_data);

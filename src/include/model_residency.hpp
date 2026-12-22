@@ -3,7 +3,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <new>
+#include <string>
 #include <string_view>
 
 namespace flm::residency {
@@ -190,5 +192,41 @@ auto load_with_peer_retry(Load load, bool has_evictable_peer, Evict evict) {
     }
     evict();
     return load();
+}
+
+// An NPU has a fixed number of hardware contexts for the whole device, every process together
+// (16 on XDNA2: hwctx_limit in the amdxdna driver), and each NPU kernel file (.xclbin) an engine
+// opens holds one for as long as the engine lives. A chat model takes 4 to 11 of them, Whisper 5,
+// embed-gemma 4, so a chat model with both sidecars can ask for more than there are. The firmware
+// then refuses the next context and XRT reports only the failed ioctl, which is what is matched:
+// "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22): Invalid argument".
+// The same ioctl fails in other ways that no other model giving way can cure (no memory -12, no
+// device -19, a bad address -14, not supported -95), so the error number is matched too. The
+// driver has no number of its own for a full device: -22 is also its answer to a bad argument,
+// which a kernel file that has loaded before does not send.
+constexpr bool hw_contexts_exhausted(std::string_view what) {
+    return what.find("CREATE_HWCTX") != std::string_view::npos && what.find("err=-22") != std::string_view::npos;
+}
+
+// The reason of a failed load, with the likely cause spelled out when it is the one above.
+inline std::string explain_load_failure(std::string_view what) {
+    std::string reason(what);
+    if (hw_contexts_exhausted(what))
+        reason += " (most likely the NPU is out of hardware contexts: the models loaded together, here or in"
+                  " another process that uses the NPU, need more than the device has)";
+    return reason;
+}
+
+// A load that fails for want of hardware contexts is tried again each time release() gives some
+// back. release() unloads one idle engine and returns true, or returns false when none is left.
+// As above, the failed attempt has unwound, and freed its own contexts, before release() runs.
+template<class Load, class Release>
+auto load_with_context_retry(Load load, Release release) {
+    for (;;) {
+        try { return load(); }
+        catch (const std::exception& e) {
+            if (!hw_contexts_exhausted(e.what()) || !release()) throw;
+        }
+    }
 }
 }  // namespace flm::residency

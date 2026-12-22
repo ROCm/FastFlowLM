@@ -819,6 +819,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     // Initialize chat bot with default model
 #ifndef FLM_NO_AUDIO
     if (this->asr) {
+        asr_tag_ = args.asr_tag;
         ensure_asr_model_loaded(args.asr_tag);
     }
 #else
@@ -1215,10 +1216,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const bool peer_evictable = chat_models[peer] && !keep_peer &&
             check_slot_eviction(*chat_models[peer], std::chrono::steady_clock::now()).action != flm::residency::EvictionAction::Block;
         try {
-            record->engine = flm::residency::load_with_peer_retry(load, peer_evictable, [&] {
-                header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
-                evict_chat(peer);
-            });
+            // the peer is asked for again per try: a retry after a sidecar gave up its contexts may find it gone
+            record->engine = flm::residency::load_with_context_retry([&] {
+                return flm::residency::load_with_peer_retry(load, peer_evictable && chat_models[peer], [&] {
+                    header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
+                    evict_chat(peer);
+                });
+            }, [&] { return release_idle_sidecar(Sidecar::none); });
         } catch (const std::bad_alloc&) {
             if (chat_models[peer] && !keep_peer && !peer_evictable) {
                 const auto live_peer = make_slot_snapshot(chat_models[peer].get(), std::chrono::steady_clock::now());
@@ -1307,10 +1311,47 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         header_print("ERROR", "Failed to load model: " + std::string(e.what()));
     } catch (const std::exception& e) {
         // The reason reaches the client too: embedders often do not show this console.
-        if (refusal) *refusal = flm::error_model::load_failed_message(model_tag, e.what());
-        header_print("ERROR", "Failed to load model: " + std::string(e.what()));
+        const std::string reason = flm::residency::explain_load_failure(e.what());
+        if (refusal) *refusal = flm::error_model::load_failed_message(model_tag, reason);
+        header_print("ERROR", "Failed to load model: " + reason);
     }
     return nullptr;
+}
+
+bool RestHandler::release_idle_sidecar(Sidecar loading) {
+    static constexpr const char* why = ": the NPU is out of hardware contexts; it loads again at its next request";
+    static constexpr const char* lends = " lends its NPU hardware contexts to another model; its weights stay loaded";
+    if (loading != Sidecar::embedding) {
+        std::lock_guard lock(embedding_mutex);
+        if (auto_embedding_engine && !embedding_parked_) {
+            if (auto_embedding_engine->release_npu_contexts()) {
+                header_print("INFO", "Idle " << current_embedding_tag << lends);
+                embedding_parked_ = true;
+                return true;
+            }
+            header_print("INFO", "Unloading idle " << current_embedding_tag << why);
+            auto_embedding_engine.reset();
+            current_embedding_tag.clear();
+            return true;
+        }
+    }
+#ifndef FLM_NO_AUDIO
+    // r2t2 (asr_sidecar_engine) is a chat-kind engine with a peer slot of its own: it stays.
+    if (loading != Sidecar::asr && !asr_parked_ && (whisper_engine || cohere_asr_engine || parakeet_asr_engine)) {
+        if (whisper_engine && whisper_engine->release_npu_contexts()) {
+            header_print("INFO", "Idle " << asr_tag_ << lends);
+            asr_parked_ = true;
+            return true;
+        }
+        header_print("INFO", "Unloading idle " << asr_tag_ << why);
+        whisper_engine.reset();
+        cohere_asr_engine.reset();
+        parakeet_asr_engine.reset();
+        asr_released_ = true;
+        return true;
+    }
+#endif
+    return false;
 }
 
 // Validate selection before loading can release the current engine. A known
@@ -1427,9 +1468,19 @@ std::vector<std::string> validate_auto_model_config(const model_list& models, co
 
 ///@brief Ensure the asr model is loaded
 ///@param model_tag the model tag
-void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
+///@param exit_on_failure end the server when the model does not load (start-up); false: throw (a request)
+void RestHandler::ensure_asr_model_loaded(const std::string& model_tag, bool exit_on_failure) {
 #ifndef FLM_NO_AUDIO
     std::string ensure_tag = model_tag;
+    // A request gets the reason as an exception; at start-up a server never runs without the model it was asked for.
+    const auto failed = [exit_on_failure](const std::exception& e) {
+        const std::string message = "Failed to load ASR model: " + flm::residency::explain_load_failure(e.what());
+        if (!exit_on_failure) throw std::runtime_error(message);
+        header_print("ERROR", message);
+        exit(EXIT_FAILURE);
+    };
+    // The embedding model is the one sidecar that can be holding the hardware contexts this one needs.
+    const auto release = [this] { return release_idle_sidecar(Sidecar::asr); };
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
     const bool sidecar_r2t2 = flm::is_qwen3_asr_family(asr_family);
@@ -1452,14 +1503,17 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
             auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
             auto* device = utils::require_npu_device(npu_device_inst, power_mode);
             const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
-            this->cohere_asr_engine = std::make_unique<CohereASR>(device, this->preemption);
-            this->cohere_asr_engine->load_model(this->supported_models.get_model_path(tag),
-                                                utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+            const std::string model_path = this->supported_models.get_model_path(tag);
+            const std::string xclbin_path = utils::path_join(utils::find_xclbin_path(), "xclbins", folder);
+            this->cohere_asr_engine = flm::residency::load_with_context_retry([&] {
+                auto engine = std::make_unique<CohereASR>(device, this->preemption);
+                engine->load_model(model_path, xclbin_path);
+                return engine;
+            }, release);
             this->cohere_asr_tag = tag;
         }
         catch (const std::exception& e) {
-            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
-            exit(EXIT_FAILURE);
+            failed(e);
         }
         return;
     }
@@ -1470,14 +1524,17 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
             auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
             auto* device = utils::require_npu_device(npu_device_inst, power_mode);
             const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
-            this->parakeet_asr_engine = std::make_unique<ParakeetASR>(device, this->preemption);
-            this->parakeet_asr_engine->load_model(this->supported_models.get_model_path(tag),
-                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder), asr_family);
+            const std::string model_path = this->supported_models.get_model_path(tag);
+            const std::string xclbin_path = utils::path_join(utils::find_xclbin_path(), "xclbins", folder);
+            this->parakeet_asr_engine = flm::residency::load_with_context_retry([&] {
+                auto engine = std::make_unique<ParakeetASR>(device, this->preemption);
+                engine->load_model(model_path, xclbin_path, asr_family);
+                return engine;
+            }, release);
             this->parakeet_asr_tag = tag;
         }
         catch (const std::exception& e) {
-            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
-            exit(EXIT_FAILURE);
+            failed(e);
         }
         return;
     }
@@ -1501,18 +1558,22 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         return;
     }
     auto* device = utils::require_npu_device(npu_device_inst, power_mode);
-    this->whisper_engine = std::make_unique<Whisper>(device);
     auto [new_ensure_tag, whisper_model_info] = this->supported_models.get_model_info(ensure_tag);
     std::string whisper_model_path = this->supported_models.get_model_path(new_ensure_tag);
+    const json& whisper_info = whisper_model_info;
     try {
-        this->whisper_engine->load_model(whisper_model_path, whisper_model_info, this->preemption);
+        this->whisper_engine = flm::residency::load_with_context_retry([&] {
+            auto engine = std::make_unique<Whisper>(device);
+            engine->load_model(whisper_model_path, whisper_info, this->preemption);
+            return engine;
+        }, release);
     }
     catch (const std::exception& e) {
-        header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
-        exit(EXIT_FAILURE);
+        failed(e);
     }
 #else
     (void)model_tag;
+    (void)exit_on_failure;
     throw std::runtime_error(flm::kNoAudioMessage);
 #endif
 }
@@ -5036,6 +5097,28 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
+        // release_idle_sidecar() gave the sidecar's hardware contexts to another load, or unloaded it. It comes back
+        // for a request it answers, and only for that: one that names a model that transcribes by itself (r2t2) is
+        // not held up by, or refused for, a Whisper it does not use.
+        const auto take_back_sidecar = [&] {
+            if (asr_parked_) {
+                try {
+                    flm::residency::load_with_context_retry([&] { whisper_engine->acquire_npu_contexts(); return 0; },
+                                                            [&] { return release_idle_sidecar(Sidecar::asr); });
+                } catch (const std::exception& e) {
+                    throw std::runtime_error("Failed to load ASR model: " + flm::residency::explain_load_failure(e.what()));
+                }
+                asr_parked_ = false;
+            } else if (asr_released_) {
+                ensure_asr_model_loaded(asr_tag_, /*exit_on_failure=*/false);
+                asr_released_ = false;
+            }
+        };
+        // Cohere and Parakeet answer every transcription, so they come back now. Whisper waits until the model that
+        // answers is known, below.
+        const bool whisper_away = asr_parked_ || (asr_released_ && flm::is_whisper_family(
+            this->supported_models.get_model_info(asr_tag_).second.value("details", json::object()).value("family", std::string())));
+        if (!whisper_away) take_back_sidecar();
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
             handle_engine_transcription(*this->cohere_asr_engine, this->cohere_asr_tag, request, response_format, stream,
@@ -5072,6 +5155,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                 asr_chunk = chat->prefill_chunk;
             }
         }
+        if (!self_asr) take_back_sidecar();
         std::string audio_context;
         std::string language_name;
         double duration = 0.0;

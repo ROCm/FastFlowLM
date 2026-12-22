@@ -163,6 +163,45 @@ int main() {
     catch (const std::bad_alloc&) { failed = true; }
     if (!(failed && tries == 2 && evictions == 1)) return 7;
 
+
+    // Hardware contexts: the Linux/XRT text of a refused context, and nothing else, starts a retry.
+    const std::string refused = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22): Invalid argument";
+    if (!hw_contexts_exhausted(refused) || hw_contexts_exhausted("std::bad_alloc") || hw_contexts_exhausted("")) return 30;
+    // the same ioctl failing for another reason is not a full device: nothing is unloaded for it
+    const std::string no_device = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-19): No such device";
+    const std::string no_memory = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-12): Cannot allocate memory";
+    if (hw_contexts_exhausted(no_device) || hw_contexts_exhausted(no_memory)) return 31;
+    if (explain_load_failure(no_device) != no_device) return 32;
+    if (explain_load_failure("bad package") != "bad package") return 33;
+    if (explain_load_failure(refused).find(refused) != 0 ||
+        explain_load_failure(refused).find("out of hardware contexts") == std::string::npos) return 34;
+    // Two idle sidecars: the load succeeds once both are gone, and each is released once.
+    int idle = 2, released = 0;
+    tries = 0;
+    auto release = [&] { if (!idle) return false; --idle; ++released; return true; };
+    auto needs_both = [&] { ++tries; if (idle) throw std::runtime_error(refused); return 9; };
+    if (load_with_context_retry(needs_both, release) != 9 || tries != 3 || released != 2) return 35;
+    // Nothing left to release: the refusal reaches the caller as it was.
+    tries = released = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::runtime_error(refused); }, release); }
+    catch (const std::runtime_error& e) { failed = e.what() == refused; }
+    if (!failed || tries != 1 || released) return 36;
+    // Any other failure releases nothing.
+    idle = 2;
+    tries = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::logic_error("bad package"); }, release); }
+    catch (const std::logic_error&) { failed = true; }
+    if (!failed || tries != 1 || released || idle != 2) return 37;
+    tries = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::runtime_error(no_device); }, release); }
+    catch (const std::runtime_error& e) { failed = e.what() == no_device; }
+    if (!failed || tries != 1 || released || idle != 2) return 38;
+    // A load that fits releases nothing.
+    if (load_with_context_retry([] { return 3; }, release) != 3 || released) return 39;
+
     // Unified production plan_load_eviction() checks (shared by ensure_model_loaded and collect_route_snapshot).
     {
         const SlotSnapshot empty_slot{};

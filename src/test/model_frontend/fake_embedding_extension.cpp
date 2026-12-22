@@ -19,6 +19,14 @@ static int Load(void *object, const flm_embedding_load_context_v1 *context,
     if (EndsWith(path, "fail-load")) return FLM_MODEL_EXTENSION_STATUS_ERROR;
     if (EndsWith(path, "unsupported-load")) return FLM_MODEL_EXTENSION_STATUS_UNSUPPORTED;
     if (EndsWith(path, "invalid-load")) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    /* The NPU has no hardware context left, in XRT's words: "contexts-once" is refused the first
+       time and fits the next, "contexts-never" is refused every time. */
+    static int refused_once = 0;
+    if (EndsWith(path, "contexts-never") || (EndsWith(path, "contexts-once") && !refused_once++)) {
+        static const char refused[] = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22): Invalid argument";
+        if (error && error->set_error) error->set_error(error->context, refused, sizeof(refused) - 1);
+        return FLM_MODEL_EXTENSION_STATUS_ERROR;
+    }
     ((float *)object)[2] = EndsWith(path, "second") ? 2.0f : 0.5f;
     (void)context->model_info_json;
     (void)error;

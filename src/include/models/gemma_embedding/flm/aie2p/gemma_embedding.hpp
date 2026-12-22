@@ -27,6 +27,9 @@ public:
     /// \param npu_instance the npu instance
     gemma_embedding(LM_Config config, npu_xclbin_manager *npu_instance);
     ~gemma_embedding();
+    // The destructor frees _impl: a copy would free it a second time.
+    gemma_embedding(const gemma_embedding&) = delete;
+    gemma_embedding& operator=(const gemma_embedding&) = delete;
 
     /// \brief load the weights
     /// \param q4nx the q4nx
@@ -36,6 +39,12 @@ public:
     /// \param tokens the tokens
     /// \return the output tensor
     buffer<bf16> embed(std::vector<int>& tokens) override;
+
+    /// \brief give the NPU hardware contexts back while the model is idle; the weights stay loaded
+    void release_contexts();
+    /// \brief take the contexts again before the next embed()
+    /// \note Throws when the NPU has none left; the engine then holds none.
+    void acquire_contexts();
 
 private:
     struct Impl;

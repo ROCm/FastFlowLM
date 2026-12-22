@@ -27,6 +27,9 @@ struct whisper_npu::Impl{
 
     int get_current_context_length();
 
+    void release_contexts();
+    void acquire_contexts();
+
     Whisper_Config config;
     npu_xclbin_manager *npu;
     int current_context_length;

@@ -320,8 +320,17 @@ private:
                              const std::shared_ptr<CancellationToken>& cancellation_token,
                              std::function<void(AutoRouteOutcome, bool)> on_complete,
                              bool needs_manual_thinking_budget = false);
-    void ensure_asr_model_loaded(const std::string& model_tag);
+    /// \param exit_on_failure a model that does not load ends the server (start-up); false: it throws (a request)
+    void ensure_asr_model_loaded(const std::string& model_tag, bool exit_on_failure = true);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    /// \brief the NPU sidecar a load is for; release_idle_sidecar() leaves that one alone
+    enum class Sidecar { none, asr, embedding };
+    /// \brief take the hardware contexts of one idle NPU sidecar (the embedding model, then the ASR model) for
+    ///        a load that the NPU refused for want of them
+    /// \return false when no sidecar has any left to give
+    /// \note An engine that can give its contexts back keeps its weights and takes the contexts again at its
+    ///       next request; any other is unloaded and loads again then. Callers hold the exclusive turn.
+    bool release_idle_sidecar(Sidecar loading);
     void ensure_rerank_model_loaded(const std::string& model_tag);
     void ensure_tts_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
@@ -376,8 +385,15 @@ private:
 #endif
     std::string tts_tag;
     std::mutex tts_mutex;
+    /// \brief the --asr tag, and what release_idle_sidecar() did to that model: took its NPU contexts and left it
+    ///        loaded (the next transcription takes them back), or unloaded it (the next transcription loads it again)
+    std::string asr_tag_;
+    bool asr_parked_ = false;
+    bool asr_released_ = false;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
+    /// \brief the embedding model is loaded but release_idle_sidecar() took its NPU contexts (the next request takes them back)
+    bool embedding_parked_ = false;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
     /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
