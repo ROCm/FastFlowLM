@@ -1175,7 +1175,6 @@ void messages_and_responses_auto_route_headers() {
     require(std::string(r_reply["Access-Control-Expose-Headers"]).find("x-flm-warning") == std::string::npos,
             "/v1/responses leaked x-flm-warning in CORS expose");
     require(json::parse(r_reply.body()).at("model") == "qwen3.5:4b", "/v1/responses did not rewrite model");
-    require(json::parse(r_reply.body()).at("model") == "qwen3.5:4b", "/v1/responses did not rewrite model");
     server.stop();
 }
 

@@ -1184,9 +1184,17 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     })
     expect(st_zh == 200, f"/v1/route CJK failed: {st_zh} {body_zh}")
     expect(isinstance(body_zh.get("warnings"), list), f"/v1/route missing warnings array: {body_zh}")
+    # When a public-diagnostic Qwen3 resident is warm, evaluate_auto_route replaces the
+    # byte heuristic with that resident's tokenizer count (1 token per "\u4e2d" + 4 per message)
+    # while keeping prompt_tokens_exact=False. The 4500 floor applies to the cold byte heuristic.
+    warm_qwen3_diag = any(
+        (name or "").startswith(("qwen3:", "qwen3-it:", "qwen3-tk:", "deepseek-r1-0528:"))
+        for name in ps_models(api)
+    )
     if not body_zh["signals"].get("prompt_tokens_exact"):
-        expect(body_zh["signals"]["estimated_prompt_tokens"] >= 4500,
-               f"CJK cold estimate still undercounting: {body_zh['signals']}")
+        floor = 3000 if warm_qwen3_diag else 4500
+        expect(body_zh["signals"]["estimated_prompt_tokens"] >= floor,
+               f"CJK estimate below expected floor {floor} (warm_qwen3_diag={warm_qwen3_diag}): {body_zh['signals']}")
 
     # 2. Anthropic /v1/messages non-stream + stream with model="auto".
     st_m, hdr_m, raw_m = raw_request(
