@@ -586,7 +586,10 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
             }
             _mm_sfence();
         });
-        xs[g]->sync_to_device((size_t)gr.rows * D);
+        // The buffer is sized for the largest group this chunk could need and never
+        // shrinks, so sync_to_device(elems) -- which widens to the whole allocation --
+        // had the driver walk roughly twice the live bytes. Only these rows exist.
+        xs[g]->sync_range_to_device_exact(0, (size_t)gr.rows * D * sizeof(bf16));
         lap(stage_us[S_GATHER], t);
     };
     // host GLU per row (FLINT_HOST_GLU); a shared half's up|gate pieces are wider
@@ -609,7 +612,9 @@ void flint_prefill_context::_moe_batched(int layer, int L, const std::vector<exp
     // token's routed rows of this group, weighted, in task order
     auto scatter = [&](int g) {
         const group_t& gr = groups[g];
-        xs[g]->sync_from_device((size_t)gr.rows * D);
+        // the down run wrote exactly these rows; invalidating the whole allocation
+        // walked the padding too (see gather)
+        xs[g]->sync_range_from_device_exact(0, (size_t)gr.rows * D * sizeof(bf16));
         const bf16* yd = xs[g]->data();
         prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
             for (int64_t l = l0; l < l1; l++) {
