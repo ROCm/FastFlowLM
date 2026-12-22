@@ -316,23 +316,10 @@ def _client_disconnect(ctx, server, model: str, case) -> None:
 
 
 def _api_cancel(ctx, client, model: str, case) -> None:
-    # Off until the server bug is fixed: handle_request registers every request
-    # under the request_id in its body, /api/cancel included, so a cancel by id
-    # cancels itself and never reaches its target (src/server/server.cpp,
-    # process_task). Delete this line to turn the case back on.
-    skip("disabled: /api/cancel cancels itself rather than the request it names (server bug)")
     # /api/cancel finds a request by the request_id of its JSON body
     # (WebServer::handle_request registers it), which an OpenAI chat body
     # may carry like any other field.
     reply = client.post_json("/api/cancel", {"request_id": _request_id("none")}, timeout=30)
-    if reply.get("cancelled") is True:
-        # Known server bug: handle_request registers every request under the
-        # request_id in its body, /api/cancel included, so the cancel request
-        # replaces the target's entry and then cancels itself
-        # (src/server/server.cpp, process_task). A cancel by id never reaches
-        # its target until that is fixed; this turns back into a failure then.
-        warn("known server bug: /api/cancel cancels itself rather than the request "
-             "it names (server.cpp registers the cancel request under that request_id)")
     expect(reply.get("cancelled") is False, f"cancelling an unknown id answered {reply}")
 
     expect(_wait_idle(client, IDLE_TIMEOUT), "NPU still busy before the case started")
