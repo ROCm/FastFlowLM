@@ -230,9 +230,16 @@ def _warm_named_npu(client, model: str, case) -> None:
                      completion_tokens=reply.usage.get("completion_tokens"), resident=resident)
     expect(served == model and reply.finish_reason in ("stop", "length") and reply.content.strip(),
            f"invalid warm reply from {served}: {reply.finish_reason}, {reply.content[:120]!r}")
+    # Messages and Responses run on the same loaded engine (that turns overlap is test_http_session's to show).
+    for path, body in (
+            ("/v1/messages", {"max_tokens": SHORT_TOKENS, "messages": [{"role": "user", "content": ANSWERS[0][0]}]}),
+            ("/v1/responses", {"max_output_tokens": SHORT_TOKENS, "input": ANSWERS[0][0]})):
+        served = client.post_json(path, {"model": model, **body}, timeout=120)
+        expect(served.get("model") == model and served["usage"]["output_tokens"] > 0,
+               f"invalid warm reply on {path}: {str(served)[:200]}")
     after = client.get_json("/api/ps")["models"]
     expect([(entry["name"], entry["details"].get("device")) for entry in after] == expected,
-           "warm Chat changed the resident model or device")
+           "a warm turn changed the resident model or device")
 
 
 def _queue_full(ctx, client, model: str, case) -> None:

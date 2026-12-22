@@ -7,7 +7,7 @@
  *  \version 0.9.24
  */
 #include "rest_handler.hpp"
-#include "model_residency.hpp"
+#include "dual_serve.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
 #include "openai_generation_params.hpp"
@@ -766,6 +766,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         this->prefill_chunk_len_arg = -1;
     }
     max_loaded_models = args.max_loaded_models;
+    residency_settings_ = flm::residency::requested_settings(args);
     this->prefix_cache_mb = args.prefix_cache_mb;
     this->prefix_slots = args.prefix_slots;
     this->prefix_min_gain = args.prefix_min_gain;
@@ -840,10 +841,38 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
         }
-        if (!ensure_model_loaded(default_model_tag)) {
+        if (!args.second_model_tag.empty()) {
+            load_both_models(default_model_tag, args.second_model_tag);
+        } else if (!ensure_model_loaded(default_model_tag)) {
             header_print("Error", "Failed to load default model: " + default_model_tag);
         }
     }
+}
+
+void RestHandler::load_both_models(const std::string& default_tag, const std::string& second_tag) {
+    // The GPU model first, in either argument order: only the second load is checked against the free
+    // memory, and the NPU model's peak is the smaller one.
+    const auto device_of = [&](const std::string& tag) {
+        const auto info = supported_models.get_model_info(tag).second;
+        return flm::backend::device_for_backend(flm::backend::resolve_model_backend(info, backend).backend);
+    };
+    const bool default_on_gpu = device_of(default_tag) == "gpu";
+    for (const auto& tag : {default_on_gpu ? default_tag : second_tag, default_on_gpu ? second_tag : default_tag}) {
+        std::string refusal;
+        if (!ensure_model_loaded(tag, "", &refusal, true, nullptr, true, /*keep_peer=*/true))
+            throw std::runtime_error("cannot serve " + default_tag + " and " + second_tag + " together: " + refusal);
+    }
+    std::string ready;
+    for (const auto& chat : chat_models) {
+        // An engine that came up on another backend than its catalog entry names gets no device of its own.
+        if (!chat || !chat->calibrated || chat->parallel_target == Target::exclusive)
+            throw std::runtime_error("cannot serve " + default_tag + " and " + second_tag + " together: " +
+                                     (chat ? chat->tag + " runs on '" + chat->engine->backend_id() + "'" : "both use one device"));
+        ready += (ready.empty() ? "" : ", ") + chat->tag + " on the " + (chat->parallel_target == Target::npu ? "NPU" : "GPU") +
+                 " (" + chat->selection.backend + ")";
+    }
+    last_chat = default_on_gpu ? 1 : 0; // requests that name no model start with the first one given
+    header_print("FLM", "Both models are loaded and serve requests in parallel: " << ready);
 }
 
 ///@brief RestHandler destructor
@@ -885,7 +914,8 @@ void RestHandler::evict_chat(std::size_t index) {
 
 RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& model_tag,
                                       const std::string& request_backend, std::string* refusal,
-                                      bool allow_pull, int* refusal_status, bool promote_default) {
+                                      bool allow_pull, int* refusal_status, bool promote_default,
+                                      bool keep_peer) {
     if (auto error = generation_model_error(model_tag)) {
         header_print("ERROR", (*error)["error"]["message"].get<std::string>());
         return nullptr;
@@ -971,28 +1001,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
         const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
-        const long long default_ctx = plan.info.value("default_context_length", 0LL);
-        const flm::residency::SettingsEligibility elig{
-            .max_loaded_models = max_loaded_models,
-            .builtin_frontend = provider == flm::backend::kBuiltinProviderId,
-            .builtin_backend = plan.selection.provider == flm::backend::kBuiltinProviderId,
-            .has_device = !flm::backend::device_for_backend(plan.selection.backend).empty(),
-            .effective_ctx = effective_ctx,
-            .default_ctx = default_ctx,
-            .prefix_slots = prefix_slots,
-            .prefix_cache_mb = prefix_cache_mb,
-            .prefix_min_gain = prefix_min_gain,
-            .prefix_min_boundary = prefix_min_boundary,
-            .prefill_chunk_len_arg = prefill_chunk_len_arg,
-        };
-        std::uint64_t peak = 0;
-        if (flm::residency::settings_calibrated(elig)) {
-            const auto estimates = plan.info.find("residency_peak_mib");
-            if (estimates != plan.info.end() && estimates->is_object()) {
-                const auto it = estimates->find(plan.selection.backend);
-                if (it != estimates->end() && it->is_number_unsigned()) peak = it->get<std::uint64_t>();
-            }
-        }
+        const std::uint64_t peak = flm::residency::calibrated_peak_mib(plan.info, plan.selection, provider, residency_settings_, ctx_length);
         const std::string incoming_group = plan.info.value("residency_group", std::string());
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
@@ -1017,6 +1026,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             const bool peer_ok = chat_models[peer]->calibrated &&
                                  flm::residency::peers_compatible(incoming_group, chat_models[peer]->residency_group);
             if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
+                if (keep_peer) throw std::runtime_error("no room next to " + chat_models[peer]->tag + ": " + reason);
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
             }
@@ -1031,7 +1041,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             report_load_time(start);
             return engine;
         };
-        record->engine = flm::residency::load_with_peer_retry(load, !!chat_models[peer], [&] {
+        record->engine = flm::residency::load_with_peer_retry(load, chat_models[peer] && !keep_peer, [&] {
             header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
             evict_chat(peer);
         });
@@ -2141,9 +2151,10 @@ void RestHandler::handle_create(const json& request,
     send_response(error_response);
 }
 
-RestHandler::Target RestHandler::warm_chat_target(const json& request) {
-    const auto model = request.find("model"), requested_backend = request.find("backend");
-    if (max_loaded_models != 2 || model == request.end() || !model->is_string() || *model == "model-faker" ||
+RestHandler::Target RestHandler::warm_chat_target(const json& request, bool backend_field) {
+    if (max_loaded_models != 2 || !request.is_object()) return Target::exclusive;
+    const auto model = request.find("model"), requested_backend = backend_field ? request.find("backend") : request.end();
+    if (model == request.end() || !model->is_string() || *model == "model-faker" ||
         (requested_backend != request.end() && !requested_backend->is_null() && !requested_backend->is_string()))
         return Target::exclusive;
     // run_chat_batch takes its model through ensure_model_loaded, which is for an exclusive turn
@@ -2158,7 +2169,7 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
         const std::string family = info.contains("details") && info["details"].is_object()
             ? info["details"].value("family", std::string()) : std::string();
         if (!flm::route::allows_direct_chat_model(caps.completion, family)) return Target::exclusive;
-        const auto override = value_or(request, "backend", std::string());
+        const auto override = backend_field ? value_or(request, "backend", std::string()) : std::string();
         const auto selection = flm::backend::resolve_model_backend(info, override.empty() ? backend : override);
         if (selection.backend == record->selection.backend && selection.provider == record->selection.provider)
             return record->parallel_target;
@@ -3284,7 +3295,8 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
 }
 
 void RestHandler::handle_anthropic_messages(const json& request, std::function<void(const json&)> send,
-                                            StreamResponseCallback stream, std::shared_ptr<CancellationToken> cancel) {
+                                            StreamResponseCallback stream, std::shared_ptr<CancellationToken> cancel,
+                                            Target target) {
     try {
         auto converted = flm::anthropic::convert(request);
         if (!converted.first_image.empty()) {
@@ -3301,7 +3313,7 @@ void RestHandler::handle_anthropic_messages(const json& request, std::function<v
         converted.chat["stream"] = true; // capture block order in JSON as well as SSE
         flm::anthropic::sink sink(send, std::move(stream), wire_stream, converted.show_local_thinking);
         run_chat_turn(converted.chat, sink, std::move(cancel), /*discard_failed_stream_tail=*/true,
-                      "reasoning_effort", converted.thinking_budget, true);
+                      "reasoning_effort", converted.thinking_budget, true, target);
     } catch (const flm::anthropic::request_error& e) {
         send(flm::error_model::make_error(400, e.what()));
     }
@@ -3310,11 +3322,11 @@ void RestHandler::handle_anthropic_messages(const json& request, std::function<v
 void RestHandler::handle_openai_responses(const json& request,
                                          std::function<void(const json&)> send_response,
                                          StreamResponseCallback send_streaming_response,
-                                         std::shared_ptr<CancellationToken> cancellation_token) {
+                                         std::shared_ptr<CancellationToken> cancellation_token, Target target) {
     flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
     try {
         run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token,
-                      /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true);
+                      /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true, target);
     } catch (const flm::responses::request_error& e) {
         sink.on_error({400, "invalid_request_error", e.what(), e.param, std::nullopt});
     }

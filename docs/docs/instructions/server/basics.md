@@ -11,13 +11,35 @@ This page explains the key concepts behind **Local LLM Servers**, including Fast
 
 ## Keeping two chat models loaded
 
-With `flm serve --max-loaded-models 2`, explicitly name the NPU or GPU chat
-model in each request. A request that omits `model` goes to the most recently
-used resident model. Once both models are warm, two `POST /v1/chat/completions`
-requests that explicitly name models on different devices can generate at the
-same time, streamed or not. Requests on the same device queue in order. A model
-switch, an omitted model, or another inference endpoint waits for exclusive
-access. The default `--max-loaded-models 1` keeps turns serial.
+`flm serve <npu_model> <gpu_model>` (in either order) loads both models before it
+answers the first request, and exits with the reason if they cannot stay loaded
+together:
+
+```shell
+flm serve qwen3.5:4b qwen3.5-oga-hipep:9b
+curl http://127.0.0.1:52625/api/ps   # both models, with details.device "npu" and "gpu"
+```
+
+With `flm serve --max-loaded-models 2` and at most one model tag, requests load
+the models instead.
+
+Explicitly name the NPU or GPU chat model in each request. A request that omits
+`model` goes to the most recently used resident model; at first that is the
+first model on the command line. Once both models are warm, two requests that
+explicitly name models on different devices can generate at the same time,
+streamed or not. Each can be a `POST /v1/chat/completions`, `/v1/messages` or
+`/v1/responses` request, so these two run together:
+
+```shell
+curl http://127.0.0.1:52625/v1/messages -H "Content-Type: application/json" \
+  -d '{"model": "qwen3.5:4b", "max_tokens": 200, "messages": [{"role": "user", "content": "Hello"}]}'
+curl http://127.0.0.1:52625/v1/responses -H "Content-Type: application/json" \
+  -d '{"model": "qwen3.5-oga-hipep:9b", "input": "Hello"}'
+```
+
+Requests on the same device queue in order. A model switch, an omitted model, or
+another inference endpoint waits for exclusive access. The default
+`--max-loaded-models 1` keeps turns serial.
 `GET /api/ps` shows what is currently loaded;
 `GET /v1/models` is the catalog, not the resident set.
 On the legacy `GET /api/npu/status`, `active_requests` counts turns that hold
@@ -31,7 +53,8 @@ and on Linux. The peaks were measured on Windows, and the Linux path was
 checked on one host, a Ryzen AI MAX+ 395 with the GPU model in VRAM. An
 uncalibrated package, a larger context, explicit
 cache/prefill overrides, an unknown memory reading or insufficient shared host
-memory makes the server switch one model at a time instead. A new model on the
+memory makes the server switch one model at a time instead; `flm serve` with two
+models does not start in those cases. A new model on the
 same device replaces its predecessor. Eviction releases only the engine and its
 in-memory conversation state: a later request cold-loads an installed, compatible
 package without downloading it. There is no idle timeout or SSD snapshot.

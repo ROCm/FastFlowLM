@@ -304,7 +304,7 @@ also:
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**",
              "src/{common,include}/AutoModel/**", "src/{common,include}/{chat,tokenizer,image}/**",
              "src/include/{minja,onnxruntime-genai,utils,route,nlohmann,core}/**",
-             "src/include/{causal_lm,model_list,program_args,base64,model_residency,build_features}.hpp",
+             "src/include/{causal_lm,model_list,program_args,base64,model_residency,dual_serve,build_features}.hpp",
              "src/include/{wstream_buf,harmony_filter,inkling_filter,muse_filter,prompt_cache,prefix_slot_cache}.hpp",
              "src/include/{update,device_load}.hpp", "src/common/utils.cpp", "src/{CMakeLists.txt,CMakePresets.json}",
              "src/lib/*", "third_party/**", ".github/workflows/win-build.yml",
