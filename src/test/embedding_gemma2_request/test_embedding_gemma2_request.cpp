@@ -282,6 +282,28 @@ void test_media_errors() {
     model.embed({{"input", {{"content", json::array({text_part("text")})}}}});
     TEST_REQUIRE(model.last.ids.size() == 6 && model.last.spans.empty());
 }
+
+// ImageReader::webp_to_png, which feeds the OGA image processors (oga_image_bytes.hpp): they read no WebP on Linux
+void test_webp_to_png() {
+    ImageReader reader;
+    // 64x64, one color; the same file as RED_WEBP in openai_api_test/test_images.py
+    const std::string webp = base64::from_base64("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ9Y/+B4CE8P+9FtH/1A8A");
+    image_data_t want, got;
+    TEST_REQUIRE(reader.load_image_bytes(webp, want));
+    std::string data = webp;
+    TEST_REQUIRE(reader.webp_to_png(data));
+    TEST_REQUIRE(data.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0);
+    TEST_REQUIRE(reader.load_image_bytes(data, got));
+    TEST_REQUIRE(got.width == want.width && got.height == want.height);
+    TEST_REQUIRE(std::memcmp(got.pixels.data(), want.pixels.data(), size_t(want.width) * want.height * 3) == 0);
+    // a PNG, and anything that is not a WebP, passes through unchanged
+    const std::string png = data;
+    TEST_REQUIRE(reader.webp_to_png(data) && data == png);
+    std::string other = "not an image";
+    TEST_REQUIRE(reader.webp_to_png(other) && other == "not an image");
+    std::string broken = webp.substr(0, 30);
+    TEST_REQUIRE(!reader.webp_to_png(broken));
+}
 }  // namespace
 
 SafeTensors::~SafeTensors() = default;
@@ -313,5 +335,6 @@ int main() {
     RunTest(test_text, "text: task prefixes, dimensions and the token limit");
     RunTest(test_media, "interleaved images and audio, spans and processor sizes");
     RunTest(test_media_errors, "media errors before inference");
+    RunTest(test_webp_to_png, "a WebP becomes a PNG of the same pixels");
     return FailureCount() == 0 ? 0 : 1;
 }
