@@ -350,20 +350,37 @@ def a_cancelled_request_gets_an_answer(api: Api) -> None:
     reply: dict[str, Any] = {}
 
     def speak() -> None:
-        reply["result"] = post(api, speech_body(api, input=LONG_TEXT, request_id=request_id, max_new_tokens=600))
+        try:
+            reply["result"] = post(api, speech_body(api, input=LONG_TEXT, request_id=request_id, max_new_tokens=600))
+        except Exception as e:  # a reset or timeout: raised below, not hidden behind a missing result
+            reply["error"] = e
         reply["done"] = time.monotonic()
+
+    def cancel_it() -> dict[str, Any]:
+        req = urllib.request.Request(base(api) + "/api/cancel", data=json.dumps({"request_id": request_id}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=api.timeout) as answer:
+            return json.loads(answer.read())
 
     worker = threading.Thread(target=speak, daemon=True)
     worker.start()
     time.sleep(2.0)
-    req = urllib.request.Request(base(api) + "/api/cancel", data=json.dumps({"request_id": request_id}).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=api.timeout) as answer:
-        cancel = json.loads(answer.read())
-    cancelled_at = time.monotonic()
-    worker.join(timeout=120)
+    cancel: dict[str, Any] = {}
+    try:
+        cancel = cancel_it()
+    finally:
+        cancelled_at = time.monotonic()
+        if not cancel:
+            # the cancel call failed: try once more so the synthesis does not hold the NPU for the next cases
+            try:
+                cancel_it()
+            except Exception:
+                pass
+        worker.join(timeout=120)
     expect(cancel.get("cancelled") is True, f"/api/cancel answered {cancel}")
     expect(not worker.is_alive(), "no reply within 120 s after the cancel")
+    if "error" in reply:
+        raise reply["error"]
     status, _, raw = reply["result"]
     expect(status != 200 and error_message(raw), f"expected an error reply, got {status}: {raw[:200]!r}")
     expect(reply["done"] - cancelled_at < 15, f"the request ended {reply['done'] - cancelled_at:.1f} s after the cancel")
