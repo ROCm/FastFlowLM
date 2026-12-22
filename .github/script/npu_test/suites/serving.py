@@ -230,7 +230,7 @@ def _warm_named_npu(client, model: str, case) -> None:
                      completion_tokens=reply.usage.get("completion_tokens"), resident=resident)
     expect(served == model and reply.finish_reason in ("stop", "length") and reply.content.strip(),
            f"invalid warm reply from {served}: {reply.finish_reason}, {reply.content[:120]!r}")
-    # Messages and Responses take the warm device by the same rule as Chat.
+    # Messages and Responses run on the same loaded engine (that turns overlap is test_http_session's to show).
     for path, body in (
             ("/v1/messages", {"max_tokens": SHORT_TOKENS, "messages": [{"role": "user", "content": ANSWERS[0][0]}]}),
             ("/v1/responses", {"max_output_tokens": SHORT_TOKENS, "input": ANSWERS[0][0]})):
