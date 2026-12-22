@@ -1253,9 +1253,10 @@ as `qwen3-asr:1.7b`). Talker decode: `layer.xclbin` (`QWEN3_TTS_TALKER`, the `QW
 head, 15 heads), in its own hardware context. The prompt prefill's projections run on `prefill.xclbin`, and prompts of
 about 384 rows or more run their attention inside its hardware context through `r2t2.switches`, with the host code of
 `qwen3-asr:1.7b`; where the switches do not load (HRX), the same rows run their attention on `attn.xclbin` in its own
-hardware context (same bytes). The host keeps the norms, RoPE and shorter attention. Without `prefill.xclbin`, or with
-`QWEN3_TTS_CPU_PREFILL=1`, the prompt runs as decode steps. The codec decoder runs on the host. `QWEN3_TTS_TALKER=cpu`
-and `QWEN3_TTS_CP=cpu` run those parts on the host.
+hardware context (same samples); if `attn.xclbin` is missing or does not register, the host runs that attention. The
+host keeps the norms, RoPE and shorter attention. Without `prefill.xclbin`, or with `QWEN3_TTS_CPU_PREFILL=1`, the
+prompt runs as decode steps. The codec decoder runs on the host. `QWEN3_TTS_TALKER=cpu` and `QWEN3_TTS_CP=cpu` run
+those parts on the host.
 
 #### `qwen3-tts:1.7b-base` → `Qwen3-TTS-12Hz-1.7B-NPU2`
 
