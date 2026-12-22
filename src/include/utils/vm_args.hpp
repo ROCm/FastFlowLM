@@ -330,6 +330,11 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         if (vm.count("tts_text") && parsed_args.command != "tts") {
             std::cerr << "Error: unexpected argument '" << parsed_args.tts_text << "' after the model tag" << std::endl;
+            if (parsed_args.command == "serve" && !vm.count("version") &&
+                (positional_auto || parsed_args.tts_text == "auto")) {
+                std::cerr << "Hint: 'flm serve auto' cannot be combined with a positional model tag; "
+                             "use 'flm serve --auto-model <tag>' instead." << std::endl;
+            }
             return false;
         }
         if (!parsed_args.tts_tag.empty() && (parsed_args.command != "serve" || vm.count("version"))) {
