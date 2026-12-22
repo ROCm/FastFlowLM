@@ -980,3 +980,45 @@ Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if 
 - The first answer after a cold start decodes more slowly (about 11 tokens/s) while the experts are read from disk.
 - On a 24 GB RAM laptop (Ryzen AI 7 350, Krackan Point, Linux), launch with `-c 8192`: the process pins 3.8 GiB for the NPU plus ~1.1 GiB of host memory and peaks at ~16.8 GiB RSS during 8k prefill (mostly reclaimable file cache, leaving >13 GiB available). Decode reaches 13.5–14.2 tokens/s at 1k–8k (~8% below Strix Halo on v1.0.16), but prefill is ~2.4x slower (~148–160 vs ~352–373 tokens/s; an 8k prompt takes ~53 s) because the CPU experts saturate dual-channel memory bandwidth. Competing load on all 8 CPU cores cuts decode to ~6–8 tokens/s. See [Qwen4 benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/).
 - Sampling defaults, image input and the multi-token prediction head (not included) are as on `qwen4:35b-a3b`.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), low-memory package with a DFlash 2 draft
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same low-memory model as [`qwen4-lowmem:35b-a3b`](#-model-card-qwen4-35b-a3b-low-memory-package) (4.0 GB pinned for the NPU, 2–3-bit routed experts on the CPU), decoded with the [DFlash 2 draft](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2). The draft writes a block of 7 tokens in one pass; the NPU checks all 8 positions' dense projections, shared expert and LM head in one 8-row pass while the CPU evaluates only the unique routed experts hit across the 8 positions
+- **Speed:** 2.3x the decode speed of `qwen4-lowmem:35b-a3b` on average over a 6-prompt non-thinking mix (28.9 against 12.6 tokens/s on a Ryzen AI 9 HX 370, Linux, v1.0.18) and 1.9x with thinking on (25.2 against 13.0 tokens/s), from 1.0x on open prose (protected by the adaptive guard) to 3.2x on code and JSON ([benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen4-lowmem:35b-a3b`
+- **Packages:** two downloads. The main weights are the `qwen4-lowmem:35b-a3b` package (`Qwen4-35B-A3B-lowmem-NPU2`); the draft is the same [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB) used by `qwen4-dflash2:35b-a3b`. `flm pull qwen4-lowmem-dflash2:35b-a3b` downloads whichever is missing
+- **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.6 GB of memory (same 4.0 GB pinned for the NPU)
+- **Max Context Length:** 128k tokens, as `qwen4-lowmem:35b-a3b`
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **FastFlowLM:** 1.0.18 or later
+- **CPU:** AVX-512 VNNI (every Ryzen AI 300 series and Ryzen AI MAX processor)
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen4-lowmem-dflash2:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen4-lowmem-dflash2:35b-a3b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen4-lowmem-dflash2:35b-a3b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function, decoding about twice as fast as with `qwen4-lowmem:35b-a3b`.
+
+📝 **Note:**
+
+- Speculative verification, the adaptive guard (`FLM_DFLASH_GUARD=0`), prefix cache draft-state save/restore, `FLM_DISABLE_SPECULATION=1`, reasoning effort and image-resize options (`-r`) work as on `qwen4-dflash2:35b-a3b`.
+- Because both the routed experts and the 0.5B draft run on the CPU, competing CPU load slows decoding down, as on `qwen4-lowmem:35b-a3b`. On a 24 GB RAM laptop, launch with `-c 8192`.
+- `flm remove qwen4-lowmem-dflash2:35b-a3b` removes only the draft package; `qwen4-lowmem:35b-a3b` stays installed.

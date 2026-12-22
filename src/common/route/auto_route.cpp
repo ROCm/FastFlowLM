@@ -107,11 +107,11 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 }
 
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
-// 92 current aie2p + HiPEP tag aliases (8/25/14/30/15); the CPU catalog drift check enforces coverage.
-constexpr std::array<std::string_view, 8> kTier0Tags = {
+// 93 current aie2p + HiPEP tag aliases (9/25/14/30/15); the CPU catalog drift check enforces coverage.
+constexpr std::array<std::string_view, 9> kTier0Tags = {
     "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
-    "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
-    "qwen3.8-flash-next-oga-hipep:125b-a6b",
+    "qwen4-dflash2:35b-a3b", "qwen4-lowmem-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b",
+    "qwen3.8-oga-hipep:27b", "qwen3.8-flash-next-oga-hipep:125b-a6b",
 };
 
 constexpr std::array<std::string_view, 25> kTier1Tags = {
