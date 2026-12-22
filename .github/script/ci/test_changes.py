@@ -2017,9 +2017,11 @@ class KernelModels(unittest.TestCase):
                              ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", {"qwen3.5-dflash2:9b", "ornith1.5-dflash:9b"}),
                              ("Qwen3.5-9B-NPU2/layer.xclbin",
                               {"qwen3.5:9b", "qwen3.5-dflash2:9b", "ornith1.5:9b", "ornith1.5-dflash:9b"}),
-                             ("Qwen4-35B-A3B-NPU2/verify.xclbin", {"qwen4-dflash2:35b-a3b"}),
+                             ("Qwen4-35B-A3B-NPU2/verify.xclbin",
+                              {"qwen4-dflash2:35b-a3b", "qwen4-lowmem-dflash2:35b-a3b"}),
                              ("Qwen4-35B-A3B-NPU2/decode.xclbin",
-                              {"qwen4:35b-a3b", "qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"}),
+                              {"qwen4:35b-a3b", "qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b",
+                               "qwen4-lowmem-dflash2:35b-a3b"}),
                              ("Inkling-2-Mini-NPU2/dflash2.xclbin", {"inkling-2-dflash2:mini"}),
                              ("LFM3-1.7B-NPU2/dspark.xclbin", {"lfm3-dspark:1.7b"}),
                              ("LFM3-1.7B-NPU2/lm_head_8.xclbin", {"lfm3-dspark:1.7b"}),
@@ -2049,7 +2051,7 @@ class KernelModels(unittest.TestCase):
                 (("Parakeet-TDT-0.6B-v3-NPU2/dec_loop_v3.xclbin",), "parakeet-tdt-v3:0.6b"),
                 (("Inkling-2-Mini-NPU2/dflash2.xclbin", "LFM3-1.7B-NPU2/dspark.xclbin"),
                  "inkling-2-dflash2:mini,lfm3-dspark:1.7b"),
-                (("Qwen4-35B-A3B-NPU2/verify.xclbin",), "qwen4-dflash2:35b-a3b"),
+                (("Qwen4-35B-A3B-NPU2/verify.xclbin",), "qwen4-lowmem-dflash2:35b-a3b"),
                 (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/qwen3_5_verify.switches"), "ornith1.5-dflash:9b"),
                 (("Qwen3.5-9B-NPU2/verify.xclbin", "Qwen3.5-9B-NPU2/layer.xclbin"),
                  "ornith1.5-dflash:9b,ornith1.5:9b"),
@@ -3395,7 +3397,7 @@ class DevKitBench(unittest.TestCase):
         self.assertEqual(out["devkit_bench"], "true")
         self.assertEqual(out["devkit_bench_shared"], "true")
         self.assertEqual(set(json.loads(out["devkit_bench_models"])),
-                         {"qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"})
+                         {"qwen4-lowmem:35b-a3b", "qwen4-lowmem-dflash2:35b-a3b"})
 
     def test_engine_serving_no_family_does_not_bench(self):
         # qwen3_5_omni serves no catalog family: nothing staged, nothing to bench.
