@@ -122,7 +122,7 @@ rules:
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
              ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
-             ".github/workflows/{mq-sweep,test-models-comment}.yml",
+             ".github/workflows/{mq-sweep,linux-hipep-smoke,test-models-comment}.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
   - {paths: ["skills/**", ".github/script/skill-{test,package}/**", ".gitattributes",

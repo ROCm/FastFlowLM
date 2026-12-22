@@ -41,12 +41,11 @@ hosted Windows build of the CPU tests), "build" for vendored headers and
 for a hunk whose changed lines are all #pragma warning, #pragma comment(lib)
 or __declspec/attribute spellings (MSVC only compiles them), else "npu".
 
-FLM_ENABLE_OGA_HIPEP is on in the Windows XRT build (win-build) and in the
-Linux XRT .deb (debian/rules) but not its portable build, and off with
-HRX: on win-xrt, unknown on lin-xrt, off on the HRX variants. A hit on a
-line win-xrt compiles only with it on (evaluated: a pseudo-variant,
-win-xrt without it, is carried beside the four) also asks for the HIPEP
-job.
+FLM_ENABLE_OGA_HIPEP is on in the XRT builds (win-build, lin-build
+XRT-portable and debian/rules) and off with HRX: on win-xrt and lin-xrt,
+off on the HRX variants. A hit on a line win-xrt compiles only with it on
+(evaluated: a pseudo-variant, win-xrt without it, is carried beside the
+four) also asks for the HIPEP job.
 
 A macro #defined only inside Windows-only code and then tested by an #if
 (a derived macro) counts as Windows for the rest of the file
@@ -73,7 +72,7 @@ NO_HIPEP = "win-xrt/no-hipep"
 EVAL = VARIANTS + (NO_HIPEP,)
 EVAL_ALL = frozenset(EVAL)
 ENV = {v: {"WIN": v.startswith("win-"), "HRX": v.endswith("-hrx"),
-           "HIPEP": True if v == "win-xrt" else (U if v == "lin-xrt" else False)} for v in VARIANTS}
+           "HIPEP": not v.endswith("-hrx")} for v in VARIANTS}
 ENV[NO_HIPEP] = {"WIN": True, "HRX": False, "HIPEP": False}
 
 # The macros a C/C++ condition may test, and what each is on a variant.
@@ -87,9 +86,9 @@ OS_WIN = frozenset({"_WIN32", "_WIN64", "WIN32", "_WINDOWS", "__WINDOWS__", "__M
 OS_LINUX = frozenset({"__linux__", "__linux", "linux", "__gnu_linux__", "__unix__", "__unix", "unix",
                       "_POSIX_VERSION", "__GLIBC__", "_LP64", "__LP64__"})
 NO_BUILD = frozenset({"__APPLE__", "__MACH__", "__EMSCRIPTEN__", "__FreeBSD__"})
-# The CMake option the XRT builds turn on: win-build always, the Linux
-# .deb (debian/rules) but not the portable build; the HRX build stops with
-# FATAL_ERROR when it is set (ENV "HIPEP").
+# The CMake option the XRT builds turn on (win-build, lin-build XRT-portable,
+# and debian/rules); the HRX build stops with FATAL_ERROR when it is set
+# (ENV "HIPEP").
 OGA_HIPEP = "FLM_ENABLE_OGA_HIPEP"
 WIN_HEADERS = (r"windows\.h|winsock2?\.h|ws2tcpip\.h|io\.h|direct\.h|process\.h|conio\.h|shlobj\.h"
                r"|tlhelp32\.h|psapi\.h|dxcore\.h|dxgi\.h|d3d12\.h|wbemidl\.h|comdef\.h|shellapi\.h"
