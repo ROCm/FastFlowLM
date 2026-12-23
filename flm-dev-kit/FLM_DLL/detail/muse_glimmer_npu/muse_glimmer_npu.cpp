@@ -56,10 +56,16 @@ muse_glimmer_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         const std::string overlay_xclbin = utils::path_join(xclbin_dir, "prefill_overlay.xclbin");
         if (std::filesystem::exists(overlay_xclbin)) {
             pctx->set_overlay(std::make_unique<muse_glimmer_prefill_overlay>(npu, overlay_xclbin, desc));
-            // the prefill matmuls on the acc16 unit, its own context (muse_glimmer_acc16.hpp)
+            // the prefill matmuls on the acc16 unit (SHARE preferred, with switched attention when available)
+            const std::string acc16s_xclbin = utils::path_join(xclbin_dir, "mm_acc16s.xclbin");
             const std::string acc16_xclbin = utils::path_join(xclbin_dir, "mm_acc16.xclbin");
-            if (std::filesystem::exists(acc16_xclbin) && std::getenv("MUSE_NO_ACC16") == nullptr) {
-                pctx->set_acc16(std::make_unique<muse_glimmer_acc16>(npu, acc16_xclbin, desc));
+            if (std::getenv("MUSE_NO_ACC16") == nullptr) {
+                const bool want_share = std::getenv("MUSE_NO_ACC16_SHARE") == nullptr && std::filesystem::exists(acc16s_xclbin);
+                if (want_share) {
+                    pctx->set_acc16(std::make_unique<muse_glimmer_acc16>(npu, acc16s_xclbin, desc, true, xclbin_dir));
+                } else if (std::filesystem::exists(acc16_xclbin)) {
+                    pctx->set_acc16(std::make_unique<muse_glimmer_acc16>(npu, acc16_xclbin, desc, false, xclbin_dir));
+                }
             }
         } else {
             header_print("WARNING", "muse_glimmer_npu: no " << overlay_xclbin << ", prefill on the host");

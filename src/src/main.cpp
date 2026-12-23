@@ -9,6 +9,7 @@
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "runner.hpp"
 #include "server.hpp"
+#include "dual_serve.hpp"
 #include "model_list.hpp"
 #include "build_features.hpp"
 #include "AutoModel/model_backend.hpp"
@@ -32,6 +33,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <tuple>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -978,6 +980,18 @@ static int run_flm(int argc, char* argv[]) {
                 return 1;
             }
         }
+        if (!parsed_args.second_model_tag.empty()) {
+            try {
+                std::tie(parsed_args.model_tag, parsed_args.second_model_tag) = flm::residency::validate_dual_serve_models(
+                    availble_models, parsed_args, [&](const nlohmann::json& info) {
+                        return frontend_registry.generation_provider(info.at("details").at("family").get<std::string>(),
+                                                                     info.value("frontend_provider", std::string()));
+                    });
+            } catch (const std::exception& e) {
+                header_print("ERROR", "Cannot serve these two models together: " << e.what());
+                return 1;
+            }
+        }
         if (parsed_args.command == "serve" && parsed_args.auto_model) {
             try {
                 const int effective_ctx = parsed_args.ctx_length != -1 ? std::max(parsed_args.ctx_length, 512) : -1;
@@ -1007,10 +1021,11 @@ static int run_flm(int argc, char* argv[]) {
         rlim_t asr_size = 0;
         rlim_t embedding_size = 0;
 
-        if (parsed_args.model_tag != "model-faker" && !parsed_args.model_tag.empty()) {
-            auto [resolved_tag, model_info] = availble_models.get_model_info(parsed_args.model_tag);
+        for (const auto& tag : {parsed_args.model_tag, parsed_args.second_model_tag}) {
+            if (tag == "model-faker" || tag.empty()) continue;
+            auto [resolved_tag, model_info] = availble_models.get_model_info(tag);
             if (model_info.contains("size")) {
-                model_size = model_info["size"].get<uint64_t>();
+                model_size += model_info["size"].get<uint64_t>();
             }
         }
         if (parsed_args.asr) {
@@ -1135,6 +1150,11 @@ static int run_flm(int argc, char* argv[]) {
             const auto info = availble_models.get_model_info(parsed_args.model_tag).second;
             if (!is_embedding_model(info) && !flm::catalog::is_rerank_model(info) && !tts_model) {
                 npu_device = resolve_model_load(parsed_args.model_tag, availble_models, parsed_args.backend)
+                                 .prepare_device(nullptr, parsed_args.power_mode);
+            }
+            // `flm serve <gpu> <npu>`: a missing NPU ends the start here, before the GPU model is downloaded.
+            if (!npu_device && !parsed_args.second_model_tag.empty()) {
+                npu_device = resolve_model_load(parsed_args.second_model_tag, availble_models, parsed_args.backend)
                                  .prepare_device(nullptr, parsed_args.power_mode);
             }
         }

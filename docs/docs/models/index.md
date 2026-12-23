@@ -17,7 +17,7 @@ has_children: true
 
 - [LLaMA](llama/)
 - [DeepSeek](deepseek/)
-- [Qwen](qwen/) (`qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` FLM v1.0.16 or later; `qwen3.5-dflash2:9b` v1.0.17 or later)
+- [Qwen](qwen/) (`qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` FLM v1.0.16 or later; `qwen3.5-dflash2:9b` v1.0.17 or later; `qwen4-lowmem-dflash2:35b-a3b` v1.0.18 or later)
 - [Gemma](gemma/)
 - [Gemma 4 MTP](gemma4-mtp/) (FLM v1.0.16 or later)
 - [MedGemma](medgemma/)

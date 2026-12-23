@@ -8,9 +8,11 @@
 #include <math.h>
 #include "overlay_layout.h"
 
+#if !defined(MUSE_ATTN_ONLY)
 namespace dq {
 #include "dequant_mm_o.cc"
 }
+#endif
 
 namespace at {
 #include "attn.cc"

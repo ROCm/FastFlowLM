@@ -1,6 +1,6 @@
 /// \file test_cli_switches.cpp
-/// \brief --think, --tools, --auto-model and --timestamps on the command line: what parse_options accepts and
-///        refuses; the timed segment lines flm run --timestamps prints; and how /input sorts a file (audio, UTF-8 text)
+/// \brief --think, --tools, --auto-model, --timestamps and serve's second model tag on the command line: what
+///        parse_options accepts and refuses; the timed segment lines flm run --timestamps prints; and how /input sorts a file (audio, UTF-8 text)
 /// \note parse_options needs Boost program_options, so this test builds only where Boost is installed (CI installs it).
 #include "program_args.hpp"
 #include "utils/vm_args.hpp"
@@ -18,7 +18,7 @@
 namespace {
 
 /// \brief run parse_options on these words, as if typed on the command line (the first word is the program name)
-bool parse(std::initializer_list<const char*> words, program_args_t& out) {
+bool parse(const std::vector<const char*>& words, program_args_t& out) {
     std::vector<std::string> storage(words.begin(), words.end());
     std::vector<char*> argv;
     for (auto& word : storage) argv.push_back(word.data());
@@ -164,7 +164,7 @@ void test_auto_model_flags() {
         TEST_REQUIRE(args.model_tag == "auto");
     }
     // Positional 'auto' cannot be paired with a second positional model tag (use '--auto-model <tag>' instead).
-    for (const auto& words : std::initializer_list<std::initializer_list<const char*>>{
+    for (const auto& words : std::vector<std::vector<const char*>>{
              {"flm", "serve", "auto", "qwen3:0.6b"},
              {"flm", "serve", "qwen3:0.6b", "auto"}}) {
         std::ostringstream err_buf;
@@ -181,6 +181,72 @@ void test_auto_model_flags() {
         TEST_REQUIRE(args.auto_model);
         TEST_REQUIRE(args.model_tag == "qwen3:0.6b");
     }
+}
+
+void test_serve_takes_two_models() {
+    constexpr const char* npu = "qwen3.5:4b";
+    constexpr const char* gpu = "qwen3.5-oga-hipep:9b";
+    const auto both = [](const std::vector<const char*>& words) {
+        program_args_t args;
+        TEST_REQUIRE(parse(words, args));
+        TEST_REQUIRE(args.command == "serve" && args.max_loaded_models == 2);
+        TEST_REQUIRE(args.model_tag == "qwen3.5:4b" && args.second_model_tag == "qwen3.5-oga-hipep:9b");
+        TEST_REQUIRE(args.tts_text.empty());
+        return args;
+    };
+    both({"flm", "serve", npu, gpu});
+    both({"flm", "serve", npu, gpu, "--max-loaded-models", "2"});
+    TEST_REQUIRE(both({"flm", "serve", "--port", "8000", npu, gpu}).port == 8000);
+    TEST_REQUIRE(both({"flm", "serve", npu, "-p", "8000", gpu}).port == 8000);
+    TEST_REQUIRE(both({"flm", "serve", npu, gpu, "--port", "8000"}).port == 8000);
+    TEST_REQUIRE(both({"flm", "serve", npu, "--modelscope", "1", gpu}).modelscope);
+    TEST_REQUIRE(both({"flm", "serve", npu, gpu, "--modelscope"}).modelscope);
+    const auto flags = both({"flm", "serve", npu, "-c", "8192", "--host", "0.0.0.0", "--cors", "0", gpu, "--cors-origins",
+                             "http://nas:3000", "--q-len", "4", "--socket", "20", "--pmode", "balanced",
+                             "--kv-spill-dir", "spill"});
+    TEST_REQUIRE(flags.ctx_length == 8192 && flags.host == "0.0.0.0" && !flags.cors && flags.max_npu_queue == 4);
+    const auto beside = both({"flm", "serve", npu, gpu, "--embed", "embed-gemma:300m", "--asr", "whisper-v3:turbo",
+                              "--tts", "qwen3-tts:1.7b-customvoice", "--decision", "d3:mini", "--auto-model",
+                              "--auto-models", "qwen3.5:4b,qwen3.5-oga-hipep:9b"});
+    TEST_REQUIRE(beside.embed && beside.asr && beside.auto_model && beside.decision == "d3:mini");
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", gpu, npu}, args));
+        TEST_REQUIRE(args.model_tag == gpu && args.second_model_tag == npu);
+    }
+    for (const auto& words : std::vector<std::vector<const char*>>{
+             {"flm", "serve", npu, gpu, "--max-loaded-models", "1"},
+             {"flm", "serve", npu, gpu, "--model-dir", "./pkg", "--family", "qwen3"},
+             {"flm", "serve", npu, gpu, "llama3.2:1b"},
+             {"flm", "serve", "auto", gpu}, {"flm", "serve", npu, "auto"},
+             {"flm", "serve", "model-faker", gpu}, {"flm", "serve", npu, "model-faker"},
+             {"flm", "serve", "", gpu}, {"flm", "serve", npu, ""}}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse(words, args));
+    }
+    for (const char* flag : {"--help", "--version"}) {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", npu, gpu, flag}, args));
+        TEST_REQUIRE(args.command == flag + 2);
+    }
+    // One model, or none, is what it was.
+    for (const auto& words : std::vector<std::vector<const char*>>{{"flm", "serve", npu}, {"flm", "serve"}}) {
+        program_args_t args;
+        TEST_REQUIRE(parse(words, args));
+        TEST_REQUIRE(args.max_loaded_models == 1 && args.second_model_tag.empty());
+    }
+}
+
+void test_a_third_word_is_refused_elsewhere() {
+    for (const char* cmd : {"run", "pull", "check", "bench", "list", "remove", "validate", "uninstall", "port"}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", cmd, "qwen3.5:4b", "qwen3.5-oga-hipep:9b"}, args));
+    }
+    program_args_t args;
+    TEST_REQUIRE(parse({"flm", "tts", "qwen3-tts:1.7b-customvoice", "Hello there."}, args));
+    TEST_REQUIRE(args.tts_text == "Hello there." && args.second_model_tag.empty() && args.max_loaded_models == 1);
+    program_args_t no_text;
+    TEST_REQUIRE(!parse({"flm", "tts", "qwen3-tts:1.7b-customvoice", ""}, no_text));
 }
 
 void test_timestamps_flag() {
@@ -290,6 +356,8 @@ int main() {
     RunTest(test_on_and_off_are_taken_into_the_overrides, "--think on and --tools off become the overrides");
     RunTest(test_without_the_flags_the_template_decides, "without the flags the template decides");
     RunTest(test_auto_model_flags, "--auto-model and --auto-models parse and validation");
+    RunTest(test_serve_takes_two_models, "serve takes a second model tag wherever the flags stand");
+    RunTest(test_a_third_word_is_refused_elsewhere, "a second model tag is refused where it means nothing");
     RunTest(test_timestamps_flag, "--timestamps is off by default and only taken by run");
     RunTest(test_segment_clock_and_line, "segment lines use openai-whisper's MM:SS.mmm clock");
     RunTest(test_plain_text_drops_only_the_time_stamps, "the plain text drops only the timestamps");

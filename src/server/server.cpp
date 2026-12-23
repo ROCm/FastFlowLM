@@ -936,7 +936,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
     const auto route_proto = flm::error_model::protocol_for_path(path);
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
-    const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_chat_completions = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_chat = is_chat_completions || ((key == "POST /v1/messages" || key == "POST /v1/responses") && classify_chat_);
     const bool is_auto_routable =
         (key == "POST /v1/chat/completions" || key == "POST /v1/messages" || key == "POST /v1/responses") && prepare_chat_;
     const bool is_route_preview = key == "POST /v1/route";
@@ -1152,7 +1153,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     auto admit_task = [this, process_task = std::move(process_task), route_proto, res_ptr, session,
-                       is_chat, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
+                       is_chat, is_chat_completions, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
         if (!running || cancellation_token->cancelled()) {
             cancellation_token->complete();
             session->close_connection();
@@ -1161,12 +1162,12 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         // Keep the turn executor alive across pending admissions and handoffs during stop().
         auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
         AcceleratorRequestCoordinator::Admission admission;
-        if (is_chat && batch_chat_) {
+        if (is_chat_completions && batch_chat_) {
             auto batch_executor = net::prefer(batch_workers_->get_executor(), net::execution::outstanding_work.tracked);
             admission = npu_request_coordinator_.admit_shared(cancellation_token.get(), [this, session] {
                 return batch_chat_(session->chat_request.body);
             }, [this, session] {
-                return classify_chat_(session->chat_request.body);
+                return classify_chat_(session->chat_request.body, true);
             }, [executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
                 auto run = [task = std::move(task), target, shared, request_use = std::move(request_use)] {
                     task(target, true, shared);
@@ -1175,8 +1176,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 else net::post(executor, std::move(run));
             });
         } else {
-            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
-                return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat, is_chat_completions] {
+                return is_chat ? classify_chat_(session->chat_request.body, is_chat_completions) : Target::exclusive;
             }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
                 net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
                     task(target, true, false);

@@ -1171,12 +1171,12 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(sig, {t3_b, t3_a}, {}, settings));
     }
 
-    // Complete 92-tag disposition snapshot (8/25/14/30/15) + non-scoped backend isolation.
+    // Complete 93-tag disposition snapshot (9/25/14/30/15) + non-scoped backend isolation.
     {
         const std::vector<std::string_view> t0 = {
             "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
-            "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
-            "qwen3.8-flash-next-oga-hipep:125b-a6b",
+            "qwen4-dflash2:35b-a3b", "qwen4-lowmem-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b",
+            "qwen3.8-oga-hipep:27b", "qwen3.8-flash-next-oga-hipep:125b-a6b",
         };
         const std::vector<std::string_view> t1 = {
             "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
@@ -1211,7 +1211,7 @@ void test_wp71_capability_routing() {
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
             "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 8 && t1.size() == 25 && t2.size() == 14 && t3.size() == 30 && excl.size() == 15);
+        CHECK(t0.size() == 9 && t1.size() == 25 && t2.size() == 14 && t3.size() == 30 && excl.size() == 15);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };

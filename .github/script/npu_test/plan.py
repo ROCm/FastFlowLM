@@ -71,6 +71,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 TIERS = ("install", "pr", "full")
 
@@ -178,6 +179,29 @@ def is_decision(model: "Model") -> bool:
     """Whether the decision suite tests this model: d3, d1 and any other
     model the catalog labels a decision model."""
     return DECISION_LABEL in model.labels or model.family in {"d3", "d1"}
+
+
+# Non-chat families that suites/pressure.py covers with a light 2-3 minute
+# concurrent pressure loop (ASR, embedding, rerank, TTS).
+PRESSURE_NONCHAT_FAMILIES = TRANSCRIBE_FAMILIES | EMBEDDING_FAMILIES | RERANK_FAMILIES | TTS_FAMILIES
+
+
+def pressure_nonchat_kind(model: "Model") -> str:
+    """Non-chat pressure category for model: 'asr', 'embedding', 'rerank', 'tts', or ''."""
+    if model.family in TRANSCRIBE_FAMILIES:
+        return "asr"
+    if model.family in EMBEDDING_FAMILIES:
+        return "embedding"
+    if model.family in RERANK_FAMILIES:
+        return "rerank"
+    if model.family in TTS_FAMILIES:
+        return "tts"
+    return ""
+
+
+def is_pressure_nonchat(model: "Model") -> bool:
+    """Whether suites/pressure.py runs its light non-chat pressure loop on model."""
+    return bool(pressure_nonchat_kind(model))
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
 # that asks for one (--backend) tests its models.
@@ -294,20 +318,52 @@ SUITE_MODELS = {
         "pr": ["whisper-v3:turbo"],
         "full": None,  # every model of TRANSCRIBE_FAMILIES
     },
-    # suites/pressure.py, 5 to 10 minutes a model (Plan.pressure): on a pull
-    # request only the chat models the change requires; nightly these too.
+    # suites/pressure.py (Plan.pressure / Plan.pressure_nonchat):
+    # - pr: explicit Test models / new models, else touched chat models (up to
+    #   PRESSURE_MAX_MODELS), else PRESSURE_PR_FALLBACK on shared-code changes;
+    #   touched/explicit non-chat models (ASR/embed/rerank/TTS) run a 2-3 min loop.
+    # - full (nightly): rotates by UTC weekday (PRESSURE_NIGHTLY_ROTATION +
+    #   PRESSURE_NIGHTLY_NONCHAT_ROTATION), with Sunday a 30-45 min weekly soak.
     "pressure": {
         "install": [],
         "pr": [],
-        "full": ["gemma4-it:e4b", "qwen3.5:4b"],
+        "full": None,
     },
 }
 
-# The pressure suite hammers at most this many models a job (the Test models
-# line's first), and switches each to the first of PRESSURE_PARTNERS that is
-# not the model itself: small models every runner keeps.
+# The pressure suite hammers at most this many chat models a job (the Test models
+# line's first, or touched families' picks), and switches each to the first of
+# PRESSURE_PARTNERS that is not the model itself: small models every runner keeps.
 PRESSURE_MAX_MODELS = 2
+PRESSURE_NONCHAT_MAX_MODELS = 2
 PRESSURE_PARTNERS = ("qwen3:0.6b", "llama3.2:1b")
+# Fallback chat model hammered on shared server/runtime/launchlib PRs that touch
+# no specific family and name no Test models line.
+PRESSURE_PR_FALLBACK = ("qwen3:0.6b",)
+
+# Nightly (full tier) pressure schedule by UTC weekday (0=Mon .. 6=Sun).
+# Mon-Sat rotate across diverse chat architectures (dense, VLM, MoE, DFlash2)
+# plus one non-chat model (ASR, embedding, rerank, TTS). Sunday runs a longer
+# 30-45 min weekly soak on one representative model per OS x runtime.
+PRESSURE_WEEKLY_SOAK_DAY = 6
+PRESSURE_NIGHTLY_ROTATION: dict[int, tuple[str, ...]] = {
+    0: ("qwen3.5:9b", "gemma4-it:e4b"),
+    1: ("gemma4-it:26b-a4b", "lfm3:1.7b"),
+    2: ("qwen3.5-dflash2:9b", "minicpm5:15b-a2.5b"),
+    3: ("muse-glimmer1.5:30b", "nemotron3.5-bolt-dflash:e4b"),
+    4: ("ornith1.5-dflash:9b", "hy-memory:30b-a3b"),
+    5: ("inkling-2-dflash2:mini", "gemma4-it:12b"),
+    6: ("qwen3.5-dflash2:9b",),
+}
+PRESSURE_NIGHTLY_NONCHAT_ROTATION: dict[int, tuple[str, ...]] = {
+    0: ("whisper-v3:turbo",),
+    1: ("embed-gemma:300m",),
+    2: ("qwen3-reranker:8b",),
+    3: ("qwen3-tts:1.7b-customvoice",),
+    4: ("parakeet-tdt-v3:0.6b",),
+    5: ("cohere-transcribe2:nano",),
+    6: (),
+}
 
 # The api suite on the pr tier: one of its two models per OS, instead of both
 # OSes repeating both (about 6 minutes per XRT job). Most api tests run with
@@ -524,13 +580,17 @@ class Plan:
                  required: list[str] | None = None, host_os: str = "",
                  families_only: bool = False, panel: str = "",
                  one_model_families: list[str] | None = None, asr_full: bool = False,
-                 kernel_models: list[str] | None = None):
+                 kernel_models: list[str] | None = None,
+                 pressure_day: int | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
             raise ValueError(f"unknown GPU backend {backend!r}")
+        if pressure_day is not None and not (0 <= pressure_day <= 6):
+            raise ValueError(f"pressure_day must be 0..6 (Mon..Sun), got {pressure_day!r}")
         self.catalog = catalog
         self.tier = tier
+        self.pressure_day = datetime.now(timezone.utc).weekday() if pressure_day is None else pressure_day
         # --one-model-families (changes.py one_model_families, on a pull
         # request and its merge queue entry; devkit_stage.py's when it stages
         # the dev kit): families the change reaches only through code every
@@ -753,21 +813,76 @@ class Plan:
         picked += self._touched(is_chat)
         return self._known(picked)
 
+    def _pressure_touched(self, predicate) -> list[str]:
+        """Representative models for touched code (kernel picks first, then one
+        per touched family via _pick)."""
+        out = [m for m in self.kernel_picks if m in self.catalog and predicate(self.catalog[m])]
+        for family in sorted(self.touched_families):
+            members = [m for m in self.catalog.values()
+                       if m.family == family and predicate(m) and self.backend_serves(m.id)]
+            if members:
+                out.append(self._pick(family, members))
+        return out
+
+    def _pressure_nonchat_all(self) -> list[str]:
+        if self.backend or self.tier == "install":
+            return []
+        explicit = [m for m in self.given if m in self.catalog and is_pressure_nonchat(self.catalog[m])]
+        if self.only_models:
+            explicit += [m for m in self.only_models if m in self.catalog and is_pressure_nonchat(self.catalog[m])]
+        if self.tier == "full":
+            listed = list(PRESSURE_NIGHTLY_NONCHAT_ROTATION.get(self.pressure_day, ()))
+            return self._known(explicit + listed)
+        if explicit:
+            return self._known(explicit)
+        if self.only_models:
+            return []
+        return self._known(self._pressure_touched(is_pressure_nonchat))
+
+    def pressure_nonchat(self) -> list[str]:
+        """Non-chat models (ASR, embedding, rerank, TTS) for the light pressure loop."""
+        return self._pressure_nonchat_all()[:PRESSURE_NONCHAT_MAX_MODELS]
+
+    def pressure_nonchat_left_out(self) -> list[str]:
+        """Non-chat models pressure_nonchat() leaves out for its cap."""
+        return self._pressure_nonchat_all()[PRESSURE_NONCHAT_MAX_MODELS:]
+
+    def pressure_is_weekly_soak(self) -> bool:
+        """Whether this run uses the Sunday weekly longer soak (30-45 min)."""
+        return not self.backend and self.tier == "full" and self.pressure_day == PRESSURE_WEEKLY_SOAK_DAY
+
     def _pressure_all(self) -> list[str]:
         if self.backend or self.tier == "install":
             return []
-        # The models the change adds or its Test models line names, not the
-        # kernel picks (each kernel's smallest model, a pressure run of which
-        # says little), then the tier's own.
-        listed = [] if self.families_only or self.panel == "model" else SUITE_MODELS["pressure"][self.tier]
-        return self._known([m for m in self.given if m in self.catalog and is_chat(self.catalog[m])] + listed)
+        explicit = [m for m in self.given if m in self.catalog and is_chat(self.catalog[m])]
+        if self.only_models:
+            explicit += [m for m in self.only_models if m in self.catalog and is_chat(self.catalog[m])]
+        if self.tier == "full":
+            listed = list(PRESSURE_NIGHTLY_ROTATION.get(self.pressure_day, ()))
+            return self._known(explicit + listed)
+        if explicit:
+            return self._known(explicit)
+        if self.only_models:
+            return []
+        # Fall back to representative touched chat models (kernel picks first,
+        # then one per touched family) so PRs without a Test models line still
+        # get pressure coverage.
+        touched = self._known(self._pressure_touched(is_chat))
+        if touched:
+            return touched
+        # Shared server/runtime/launchlib changes with no touched family and no
+        # non-chat pressure target hammer one small fallback model (never with
+        # families_only or the model stand-in panel, preserving StandInPanel).
+        if not self.families_only and self.panel != "model" and not self.pressure_nonchat():
+            return self._known(PRESSURE_PR_FALLBACK)
+        return []
 
     def pressure(self) -> list[str]:
-        """The models the pressure suite hammers (SUITE_MODELS, PRESSURE_MAX_MODELS)."""
+        """The chat models the pressure suite hammers (up to PRESSURE_MAX_MODELS)."""
         return self._pressure_all()[:PRESSURE_MAX_MODELS]
 
     def pressure_left_out(self) -> list[str]:
-        """The models pressure() leaves out for its cap."""
+        """The chat models pressure() leaves out for its cap."""
         return self._pressure_all()[PRESSURE_MAX_MODELS:]
 
     def pressure_partner(self, model_id: str) -> str:
@@ -778,7 +893,7 @@ class Plan:
     def suite(self, name: str) -> list[str]:
         """Models for a suite with a fixed list in SUITE_MODELS."""
         if name == "pressure":
-            return self.pressure()
+            return list(dict.fromkeys(self.pressure() + self.pressure_nonchat()))
         if self.backend and name in BACKEND_SUITES:
             return self.chat()
         table = SUITE_MODELS[name]
@@ -856,6 +971,7 @@ class Plan:
             elif name == "pressure":
                 models = self.pressure()
                 ids += models + [p for p in map(self.pressure_partner, models) if p]
+                ids += self.pressure_nonchat()
             elif name in SUITE_MODELS:
                 ids += self.suite(name)
         return list(dict.fromkeys(ids))

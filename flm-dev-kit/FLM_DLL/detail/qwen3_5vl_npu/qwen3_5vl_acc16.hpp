@@ -100,6 +100,40 @@ inline void gated_pack_row(uint8_t* dst, uint32_t r, const bf16* x, const bf16* 
     }
 }
 
+/// n (<= 8) rows of an 8-row group at dst = gated norm of x (stride xs) and gate (stride gs), heads of hd values normed
+/// with w (fp32 [hd]); padding rows [n, 8) are zeroed inline. Head-outer tiling keeps w and the head's dst (1152 B for
+/// hd=128) L1D-resident across all n rows and uses inv_rms multiply instead of per-vector divide.
+inline void gated_pack_group(uint8_t* dst, int n, const bf16* x_base, size_t xs, const bf16* gate_base, size_t gs,
+                             const float* w, uint32_t Din, uint32_t hd) {
+    assert(hd % 16 == 0 && hd <= 256 && Din % hd == 0 && n >= 0 && n <= 8);
+    const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+    __m512 wv[16], xv[16];
+    for (uint32_t i = 0; i < hd / 16; i++) wv[i] = _mm512_loadu_ps(w + 16 * i);
+    for (uint32_t h0 = 0; h0 < Din; h0 += hd) {
+        uint8_t* dh = dst + (size_t)(h0 / 8) * TILE_BYTES;
+        for (int r = 0; r < n; r++) {
+            const uint16_t* xr = (const uint16_t*)(x_base + (size_t)r * xs) + h0;
+            const uint16_t* gr = (const uint16_t*)(gate_base + (size_t)r * gs) + h0;
+            __m512 s = _mm512_setzero_ps();
+            for (uint32_t i = 0; i < hd / 16; i++) {
+                xv[i] = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(xr + 16 * i)));
+                s = _mm512_fmadd_ps(xv[i], xv[i], s);
+            }
+            const __m512 inv_rms = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(s) / (float)hd + 1e-6f));
+            uint8_t* d = dh + r * 9;
+            for (uint32_t i = 0; i < hd / 16; i++, d += 2 * TILE_BYTES) {
+                const __m512 y = _mm512_mul_ps(_mm512_mul_ps(wv[i], xv[i]), inv_rms);
+                const __m512 g = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(gr + 16 * i)));
+                pack16u(_mm512_and_si512(_mm512_castps_si512(_mm512_mul_ps(y, g)), hi), d, d + TILE_BYTES);
+            }
+        }
+        if (n < 8) {
+            for (uint32_t kt = 0; kt < hd / 8; kt++)
+                memset(dh + (size_t)kt * TILE_BYTES + n * 9, 0, (size_t)(8 - n) * 9);
+        }
+    }
+}
+
 /// n (<= 8) rows of an 8-row group at dst (x_bytes(8, D)) = rms_norm(x, w), optionally doing x += add in place first,
 /// and writing bf16 normed rows to h_out when non-null; padding rows [n, 8) are zeroed in dst (and h_out).
 /// K-tiled in 256-col blocks (4 rows at a time) so dst (2.3 KB/tile) and w stay L1D-resident without 4K-alias conflicts
@@ -179,6 +213,32 @@ inline void mul_pack_row(uint8_t* dst, uint32_t r, const bf16* a, const bf16* b,
     }
 }
 
+/// n (<= 8) rows of an 8-row group at dst (x_bytes(8, D)) = bf16(a * b) packed directly into bfp16 tiles;
+/// K-tiled in 256-col blocks (4 rows at a time) to avoid 4K-alias conflicts, padding rows [n, 8) zeroed inline.
+inline void mul_pack_group(uint8_t* dst, int n, const bf16* a_base, const bf16* b_base, uint32_t D) {
+    assert(D % 16 == 0 && n >= 0 && n <= 8);
+    const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+    constexpr uint32_t KT = 256;
+    for (uint32_t i0 = 0; i0 < D; i0 += KT) {
+        const uint32_t i1 = std::min(D, i0 + KT);
+        for (int rb = 0; rb < n; rb += 4) {
+            const int re = std::min(n, rb + 4);
+            uint8_t* dt = dst + (size_t)(i0 / 8) * TILE_BYTES;
+            for (uint32_t i = i0; i < i1; i += 16, dt += 2 * TILE_BYTES) {
+                for (int r = rb; r < re; r++) {
+                    const __m512 av = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(a_base + (size_t)r * D + i)));
+                    const __m512 bv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(b_base + (size_t)r * D + i)));
+                    pack16u(_mm512_and_si512(_mm512_castps_si512(_mm512_mul_ps(av, bv)), hi), dt + r * 9, dt + TILE_BYTES + r * 9);
+                }
+            }
+        }
+        if (n < 8) {
+            for (uint32_t kt = i0 / 8; kt < i1 / 8; kt++)
+                memset(dst + (size_t)kt * TILE_BYTES + n * 9, 0, (size_t)(8 - n) * 9);
+        }
+    }
+}
+
 /// 8 rows of x (bf16 [8][Din], row major) -> their x_bytes(8, Din) bytes of the x operand (Din a multiple of 16)
 inline void pack_group(uint8_t* dst, const bf16* x, uint32_t Din) {
     assert(Din % 16 == 0);
@@ -208,9 +268,13 @@ inline size_t hid_bytes(size_t rows, uint32_t channels) { return rows / 128 * (c
 
 // mm_acc16s.xclbin (the unit's MODEL_TYPE SHARE build): the 4 cores of a column split the n of its 128 (256 m x 64 n
 // each) and share their dequantized blocks; memtile c returns rows 256 (c % 2) .. of the round x the 256 columns of
-// core columns 2 (c / 2) .. Its act 5 output fills the same hid_bytes in regions of 256 KB, one per 256 rows and 256
-// channel k slice: [channel block 8 (32 each)][m8 group 32][1 KB], the group's 4 tiles at the start of its 1 KB.
-static constexpr uint32_t HID_REGION_BYTES_S = 256 * 1024;
+// core columns 2 (c / 2) .. Its act 5 output writes compact 72 KB regions, one per 256 rows and 256 channel k slice:
+// [channel block 8 (32 each)][m8 group 32][288 B], followed by a shared 92 KB scratch tail for the 184 unused memtile rows.
+static constexpr uint32_t HID_REGION_BYTES_S = 72 * 1024;
+static constexpr uint32_t HID_SCRATCH_WORDS_S = 23552;
+inline size_t hid_bytes_s(size_t rows, uint32_t channels) {
+    return rows / 256 * (channels / K_SLICE) * HID_REGION_BYTES_S + (size_t)HID_SCRATCH_WORDS_S * 4;
+}
 
 /// one output segment: `cols` output columns (a multiple of 1024) written at element `base` of y with row pitch
 /// `pitch` (0: cols)
@@ -276,6 +340,7 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
     auto emit = [&](uint32_t rm, auto pair, uint32_t pair_step, auto col) {
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
+        const npu_bd_id y2_bd = npu_bd_id(3 + bd_offset);
         for (uint32_t c = 0; c < 8; c++) {
             // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
             const uint32_t w_word = (uint32_t)(w_offset / 4) + pair(c) * pair_all_k;
@@ -286,12 +351,15 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
                 // memtile c: rows 256 (c % 2) .., the columns of core columns 2 a, 2 a + 1 (a = c / 2)
                 const uint32_t a = c / 2, ycol = col(2 * a) + 256 * (a % 2);
                 if (act == 5) {
-                    // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: per row the 4
-                    // cores' 128 B to their 32 KB channel blocks
+                    // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: first 72 rows hold
+                    // the 4 cores' compact 9216 B bfp16 tiles; the remaining 184 rows drain into the shared scratch tail
                     const uint32_t region = (2 * rm + c % 2) * (Dout / 512) + ycol / 512;
                     const uint32_t y_word = (uint32_t)(segs[0].base / 2) + region * (HID_REGION_BYTES_S / 4) + (a % 2) * (HID_REGION_BYTES_S / 8);
+                    const uint32_t s_word = (uint32_t)(segs[0].base / 2) + (rows / 256) * (Dout / 512) * (HID_REGION_BYTES_S / 4);
                     seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
-                        {0, 0, 0, y_word}, {1, 256, 4, 32}, {0, 32, 8192, 1}, -1, 0, true);
+                        {0, 0, 0, y_word}, {1, 72, 4, 32}, {0, 32, HID_REGION_BYTES_S / 32, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y2_bd, it_channel_0,
+                        {0, 0, 0, s_word}, {1, 1, 1, HID_SCRATCH_WORDS_S}, {0, 0, 0, 1}, -1, 0, true);
                 } else {
                     const uint32_t row = ROUND_M * rm + 256 * (c % 2);
                     uint32_t c0;
@@ -318,15 +386,15 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
         }
         for (uint32_t i = 0; i < 4; i++) {
             // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
-            // (share: the groups 2 j + i % 2 of the row pair i / 2's 32)
+            // (share Way 1: all 32 groups of row pair i / 2, split by k half i % 2)
             if (share && x_hid) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4) + (i % 2) * 256;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4) + (i % 2) * (HID_REGION_BYTES_S / 8);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {slices, 16, 8, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 512, 8192, 1});
+                    {0, 0, 0, x_word}, {slices, 32, 4, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 4 * TILE_BYTES / 4, HID_REGION_BYTES_S / 32, 1});
             } else if (share) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+                    {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             } else if (x_hid) {
                 // per k slice the region of the core row's 128 rows: per group the 4 quarters' 8 tiles
                 const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i) * slices * (HID_REGION_BYTES / 4);
@@ -340,7 +408,10 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
         }
         // the previous round's output is complete before its BD ids come round again
         if (round > 0)
-            for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            for (uint32_t c = 0; c < 8; c++) {
+                seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+                if (share && act == 5) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            }
         round++;
     };
 
@@ -375,7 +446,10 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
             }
         }
     }
-    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    for (uint32_t c = 0; c < 8; c++) {
+        seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        if (share && act == 5) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    }
     seq->cmds2seq();
 }
 
@@ -459,9 +533,9 @@ inline void gen_mm_conv(npu_sequence* seq, const uint32_t rows, const uint32_t v
                     {0, 0, 0, y_elem}, {1, 1, 256, 256}, {0, 0, Dout, 1}, -1, 0, true);
             }
             for (uint32_t i = 0; i < 4; i++) {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2)) * x_row8_words + (i % 2) * (16 * TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+                    {0, 0, 0, x_word}, {1, slices, 32, 16 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             }
             // the taps after the weights on the same channel, one slice of 4 blocks (block r = 4 shifted copies of
             // row r: no zero strides); at most one round's taps queued behind its weights

@@ -630,7 +630,7 @@ class Selection(StageCase):
         assignment = st.changes.load_assignment(
             (REPO / st.changes.KERNEL_ASSIGNMENT).read_text(encoding="utf-8")) or {}
         for served, staged, given, kernels in (
-                (["qwen4:35b-a3b"], ("Qwen4-35B-A3B-NPU2/verify.xclbin",), {}, "qwen4-dflash2:35b-a3b"),
+                (["qwen4:35b-a3b"], ("Qwen4-35B-A3B-NPU2/verify.xclbin",), {}, "qwen4-lowmem-dflash2:35b-a3b"),
                 (["qwen3.5:4b"], ("Qwen3.5-4B-NPU2/qwen3_5_verify.switches", "Qwen3.5-4B-NPU2/verify.xclbin"), {},
                  "qwen3.5-dflash2:4b"),
                 (["qwen3.5:9b"], ("Qwen3.5-9B-NPU2/qwen3_5_verify.switches", "Qwen3.5-9B-NPU2/verify.xclbin",

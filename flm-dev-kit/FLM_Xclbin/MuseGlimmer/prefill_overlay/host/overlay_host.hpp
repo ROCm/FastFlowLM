@@ -364,33 +364,39 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
                          const int MAX_L, const int WINDOW_SIZE, const int lc, const int DH, const int Heads,
                          const int KV_Heads, const int Num_of_d_in_KV_cache, const int KV_CACHE_SIZE,
                          bool is_sliding_window = false, const float* sinks = nullptr) {
-    // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share one K / V
-    // stream from shim 4h + 3, so their two heads must share a KV head
+    // 4 CUs of 2 columns, each CU handles 4 adjacent Q heads per call; CUs 2h, 2h + 1
+    // (columns 4h .. 4h + 3) share one K / V stream from shim 4h + 3 (8 Q heads per KV head)
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     assert(L_wanted % (lc * 8) == 0);
     const int q_per_kv = Heads / KV_Heads;
     const int using_window_size = is_sliding_window ? WINDOW_SIZE : MAX_L;
     const int Q_chunks = L_wanted / (lc * 8);
     const int num_cu = 4;
-    assert(Heads % num_cu == 0 && q_per_kv % 2 == 0 && Heads / num_cu <= AT_SINK_WORDS);
+    const int heads_per_cu = 4;
+    const int head_rounds = Heads / (num_cu * heads_per_cu);
+    assert(Heads % (num_cu * heads_per_cu) == 0 && q_per_kv % (2 * heads_per_cu) == 0
+           && head_rounds * heads_per_cu <= AT_SINK_WORDS);
 
     seq->clear_cmds();
     const bool switched = configured != OP_ATTN;
     if (switched) gen_switch(seq, OP_ATTN, configured);
     configured = OP_ATTN;
-    // call h of column c's cores runs head h * 4 + c / 2 (CU c / 2); no sinks: -inf
+    // call h of column c's cores (CU cu = c / 2) runs heads h * 16 + cu * 4 + {0..3}; no sinks: -inf
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < ATTN_COLS; c++)
-            for (int h = 0; h < Heads / num_cu; h++)
-                write_reg(seq, r + 2, c, RTP_ADDR + 4 * (RTP_AT_SINK + h),
-                          std::bit_cast<uint32_t>(sinks ? sinks[h * num_cu + c / 2] : -0x1.FEp127f));
-    // one attn() call per head round
-    gen_dispatch(seq, OP_ATTN, Heads / num_cu, switched, ATTN_COLS,
+            for (int h = 0; h < head_rounds; h++) {
+                const int h0 = h * (num_cu * heads_per_cu) + (c / 2) * heads_per_cu;
+                for (int k = 0; k < heads_per_cu; k++)
+                    write_reg(seq, r + 2, c, RTP_ADDR + 4 * (RTP_AT_SINK + heads_per_cu * h + k),
+                              std::bit_cast<uint32_t>(sinks ? sinks[h0 + k] : -0x1.FEp127f));
+            }
+    // one attn() call per head round (4 Q heads per CU per call)
+    gen_dispatch(seq, OP_ATTN, head_rounds, switched, ATTN_COLS,
                  {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, (uint32_t)Q_chunks},
                   {RTP_AT_WINDOW, (uint32_t)using_window_size}});
 
     const int data_per_round = lc * 8;
-    for (int head = 0; head < Heads / num_cu; head++) {
+    for (int head = 0; head < head_rounds; head++) {
         for (int round = 0; round < Q_chunks; round++) {
             int Lq_current = L_begin + round * data_per_round;
             // what the kernel reads: whole blocks from the 128 boundary at or before the
@@ -399,23 +405,24 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
             int kv_length = (Lq_current + 2 * data_per_round - 1 - kv_begin) / data_per_round * data_per_round;
             int bd_offset = (round % 2) * 8;
             for (int cu = 0; cu < num_cu; cu++) {
-                int head_offset = head * num_cu + cu;
+                int head_offset = head * (num_cu * heads_per_cu) + cu * heads_per_cu;
                 for (int col = 0; col < 2; col++) {
                     size_t y_offset = head_offset * DH + (round * data_per_round + col * lc * 4) * DH * Heads;
                     seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                        {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)4 * lc, (uint32_t)DH},
-                        {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, true);
+                        {0, 0, 0, (uint32_t)y_offset}, {1, (uint32_t)heads_per_cu, (uint32_t)4 * lc, (uint32_t)DH},
+                        {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, true);
                 }
                 size_t q_offset = head_offset * DH + round * data_per_round * DH * Heads;
                 seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
-                    {0, 0, 0, (uint32_t)q_offset}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
+                    {0, 0, 0, (uint32_t)q_offset}, {1, (uint32_t)heads_per_cu, (uint32_t)lc * 4, (uint32_t)DH},
+                    {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, false);
                 seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
+                    {1, (uint32_t)heads_per_cu, (uint32_t)lc * 4, (uint32_t)DH},
+                    {0, (uint32_t)DH, (uint32_t)DH * Heads, 1}, -1, 0, false);
             }
             for (int half = 0; half < num_cu / 2; half++) {
-                int kv_head_offset = (head * num_cu + 2 * half) / q_per_kv;
+                int kv_head_offset = (head * (num_cu * heads_per_cu) + 2 * half * heads_per_cu) / q_per_kv;
                 int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
                 int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
                 size_t k_offset = (size_t)kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache

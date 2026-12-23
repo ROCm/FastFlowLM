@@ -265,4 +265,9 @@ buffer<bf16> gemma_embedding::embed(std::vector<int>& tokens){
     return this->_impl->embed(tokens);
 }
 
-gemma_embedding::~gemma_embedding() = default;
+// The Impl owns the NPU apps, their runs and every buffer object. Each of those keeps its
+// hardware context alive, so an Impl left behind holds the model's four contexts (of the
+// device's 16) and its weights for as long as the process lives.
+gemma_embedding::~gemma_embedding(){
+    delete this->_impl;
+}

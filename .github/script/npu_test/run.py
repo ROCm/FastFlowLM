@@ -145,6 +145,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--asr-expected-key", default="",
                         help="Row of asr_eval/expected.json to check WER against, "
                              "e.g. linux-hrx (default: none, core checks only).")
+    parser.add_argument("--pressure-day", type=int, default=None, choices=range(7),
+                        help="Override UTC weekday (0=Mon..6=Sun) for nightly pressure rotation "
+                             "and Sunday weekly soak (default: today's UTC weekday).")
     parser.add_argument("--output-dir", default="npu-test-results")
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--pull-budget", type=float, default=None, metavar="MINUTES",
@@ -226,13 +229,25 @@ def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     return list(names)
 
 
-def with_pressure(names: list[str], part: str) -> list[str]:
+PRESSURE_NONCHAT_SUITES = {"asr", "embedding", "rerank", "tts"}
+
+
+def with_pressure(names: list[str], part: str, selected: list[str] | None = None,
+                  panel: str = "") -> list[str]:
     """The suites a job runs, with pressure after the others in the chat part
-    of a portable test job (the jobs that pass --part): it hammers the models
-    a change requires (suites/pressure.py), wherever chat runs, on Linux and
-    Windows, XRT and HRX. Not in ORDER: no other job runs it, nor does
-    changes.py select it (a hand run names it: --suites pressure)."""
-    if part == "chat" and "chat" in names and "pressure" not in names:
+    of a portable test job (the jobs that pass --part): it hammers the chat
+    and non-chat models a change requires or touches (suites/pressure.py), on
+    Linux and Windows, XRT and HRX. When a change selects only non-chat suites
+    (so the chat part does not run), the rest part runs pressure instead. Not
+    in ORDER: no other job runs it, nor does changes.py select it (a hand run
+    names it: --suites pressure)."""
+    if "pressure" in names:
+        return names
+    if part == "chat" and ("chat" in names or any(s in PRESSURE_NONCHAT_SUITES for s in names)):
+        return [*names, "pressure"]
+    if (part == "rest" and selected is not None
+            and not part_suites(selected, "chat", panel)
+            and any(s in PRESSURE_NONCHAT_SUITES for s in names)):
         return [*names, "pressure"]
     return names
 
@@ -301,7 +316,8 @@ def main(argv=None) -> int:
     if unknown:
         print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(SUITES)}")
         return 2
-    selected, names = names, with_pressure(part_suites(names, args.part, parts_panel(args)), args.part)
+    panel = parts_panel(args)
+    selected, names = names, with_pressure(part_suites(names, args.part, panel), args.part, names, panel)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())
@@ -324,7 +340,7 @@ def main(argv=None) -> int:
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
-                asr_full=args.asr_full, kernel_models=kernel)
+                asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,

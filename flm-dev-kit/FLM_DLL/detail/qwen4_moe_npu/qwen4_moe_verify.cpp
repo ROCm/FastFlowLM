@@ -32,6 +32,7 @@
 #include "npu_utils/runtime_wait.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_pool.hpp"
+#include "qwen4_moe_vnni.hpp"
 
 namespace q4m {
 namespace {
@@ -188,6 +189,10 @@ struct npu_verify8::Impl {
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
     long pst_runs = 0, pst_restarts = 0, phases = 0;
+
+    // Host-MoE verify8 scratch (allocated once in ctor only when any layer has host_moe)
+    std::unique_ptr<vnni::HostMoeVerify8Work> hm_work;
+    std::vector<float> hm_gu, hm_h, hm_sd;
 
     // run: issue to the y's sentinels (the host's headers and issue included); iss / rd: the host's issue and y read
     struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0, iss_ms = 0, rd_ms = 0; } pf[P_N];
@@ -638,12 +643,24 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     P.capture(dec.dense_buffer(NL), *P.dummy, *P.dummy, a);
     P.d_io = a[0];
     P.d_head = a[1];
+    bool any_host_moe = false;
     for (int il = 0; il < NL; il++) {
-        P.capture(dec.dense_buffer(il), dec.experts_gate_up(il), dec.experts_down(il), a);
+        const bool hm = w.layer[il].host_moe.valid();
+        any_host_moe = any_host_moe || hm;
+        P.capture(dec.dense_buffer(il),
+                  hm ? *P.dummy : dec.experts_gate_up(il),
+                  hm ? *P.dummy : dec.experts_down(il), a);
         if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
         P.d_lbo.push_back(a[1]);
-        P.d_gu.push_back(a[2]);
-        P.d_dn.push_back(a[3]);
+        P.d_gu.push_back(hm ? 0 : a[2]);
+        P.d_dn.push_back(hm ? 0 : a[3]);
+    }
+    if (any_host_moe) {
+        P.hm_work = std::make_unique<vnni::HostMoeVerify8Work>();
+        P.hm_work->slot_out.resize((size_t)MAX_T * TOPK * D);
+        P.hm_gu.resize((size_t)MAX_T * 2 * SFF);
+        P.hm_h.resize((size_t)MAX_T * SFF);
+        P.hm_sd.resize((size_t)MAX_T * D);
     }
     if (P.hc_split) {
         P.capture(*P.hcbuf, *P.dummy, *P.dummy, a);
@@ -835,6 +852,54 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
     Impl& P = *p_;
     if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
     const auto t0 = clk::now();
+    // Host-MoE (qwen4-lowmem): routed experts are zero-copy mmap'd IQ/Q2/Q3 weights run on CPU via the persistent
+    // sleeping q4m::pool() (never OpenMP, avoiding team resizes across layers on Linux and Windows),
+    // overlapped with the NPU shared-expert gate/up and down projections.
+    const vnni::LayerHostMoe& hm = P.w->layer[il].host_moe;
+    if (hm.valid()) {
+        if (!P.hm_work) {
+            P.hm_work = std::make_unique<vnni::HostMoeVerify8Work>();
+            P.hm_work->slot_out.resize((size_t)MAX_T * TOPK * D);
+            P.hm_gu.resize((size_t)MAX_T * 2 * SFF);
+            P.hm_h.resize((size_t)MAX_T * SFF);
+            P.hm_sd.resize((size_t)MAX_T * D);
+        }
+        // Overlap input quantization + unique-expert grouping with the in-flight NPU shgu phase
+        Impl::pphase shgu_p;
+        clk::time_point shgu_t0;
+        const bool had_sh = (P.sh_il == il);
+        if (had_sh) {
+            P.sh_il = -1;
+            shgu_p = std::move(P.sh_p);
+            shgu_t0 = P.sh_t0;
+        } else {
+            shgu_t0 = clk::now();
+            shgu_p = P.dense_issue(P.shgu, P.d_lbo[il], x, D, T);
+            P.pf[P_SH].iss_ms += Impl::ms_since(shgu_t0);
+        }
+        vnni::prepare_host_moe_verify8(*P.hm_work, x, top, hm, T, D, TOPK);
+        P.finish(shgu_p, P_SH, (double)CH * P.shgu.w_ch, shgu_t0);
+        float* gu = P.hm_gu.data();
+        float* h = P.hm_h.data();
+        float* sd = P.hm_sd.data();
+        P.dense_read(P.shgu, T, gu, 2 * SFF);
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < SFF; i++) h[(size_t)t * SFF + i] = silu(gu[(size_t)t * 2 * SFF + i]) * gu[(size_t)t * 2 * SFF + SFF + i];
+        // Issue NPU shd asynchronously and evaluate all CPU routed experts concurrently
+        const auto ts = clk::now();
+        const Impl::pphase pd = P.dense_issue(P.shd, P.d_lbo[il], h, SFF, T);
+        P.pf[P_SH].iss_ms += Impl::ms_since(ts);
+        const auto te = clk::now();
+        vnni::eval_host_moe_verify8(*P.hm_work, hm, D, FF);
+        const double exp_ms = Impl::ms_since(te);
+        P.finish(pd, P_SH, (double)CH * P.shd.w_ch, ts);
+        P.dense_read(P.shd, T, sd, D);
+        vnni::reduce_host_moe_verify8(out, P.hm_work->slot_out.data(), topw, sd, sgate, T, D, TOPK);
+        P.pf[P_EXP].calls++;
+        P.pf[P_EXP].run_ms += exp_ms;
+        P.pf[P_EXP].total_ms += Impl::ms_since(t0);
+        return;
+    }
     // Q4M_VPIPE=0: each phase waits for the host's work on the one before; else the next wave runs while the host reads one
     static const bool pipe = !std::getenv("Q4M_VPIPE") || std::atoi(std::getenv("Q4M_VPIPE")) != 0;
     u8* b = P.io->data();

@@ -26,6 +26,7 @@ class Qwen3_Reranker;
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
 #include "program_args.hpp"
+#include "model_residency.hpp"
 
 
 #include "model_downloader.hpp"
@@ -150,7 +151,8 @@ public:
     void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
-    Target warm_chat_target(const json& request);
+    /// `backend_field`: whether the request's protocol has the `backend` field; if not, it must not choose the device.
+    Target warm_chat_target(const json& request, bool backend_field);
     /// \brief FLM_MINICPM_V_BATCH: slots asked for (>= 2 turns the batch path on)
     static int minicpm_v_batch_slots();
     /// \brief FLM_MINICPM_V_BATCH: the device a chat may share with other batched chats, or none (it then takes an
@@ -169,6 +171,7 @@ public:
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token,
+                                   Target target = Target::exclusive,
                                    bool auto_routed = false,
                                    std::function<void()> on_before_begin = nullptr,
                                    bool wire_stream = false,
@@ -177,6 +180,7 @@ public:
     void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
                                 StreamResponseCallback send_streaming_response,
                                 std::shared_ptr<CancellationToken> cancellation_token,
+                                Target target = Target::exclusive,
                                 bool auto_routed = false,
                                 std::function<void()> on_before_begin = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
@@ -244,10 +248,13 @@ private:
         std::mutex batch_mutex;
         std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
     };
+    /// \param keep_peer fail instead of unloading the other device's model to make room (`flm serve A B`)
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
                              bool allow_pull = true, int* refusal_status = nullptr,
-                             bool promote_default = true);
+                             bool promote_default = true, bool keep_peer = false);
+    /// \brief `flm serve A B`: load both, or throw the reason one of them cannot stay loaded
+    void load_both_models(const std::string& default_tag, const std::string& second_tag);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
     std::optional<json> generation_model_error(const std::string& model_tag, bool supports_auto_hint = false);
@@ -317,6 +324,7 @@ private:
     std::array<std::unique_ptr<ChatModel>, 2> chat_models;
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
+    flm::residency::SettingsEligibility residency_settings_;
     std::unique_ptr<AutoDecisionModel> decision_engine;
 #ifndef FLM_NO_AUDIO
     std::unique_ptr<Whisper> whisper_engine;

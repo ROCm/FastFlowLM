@@ -17,7 +17,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Qwen3.5](qwen3.5_results/) (`qwen3.5-dflash2:4b` v1.0.15 or later, `qwen3.5-dflash2:9b` v1.0.17 or later)
 - [Qwen3.6](qwen3.6_results/)
 - [Qwen3.8](qwen3.8_results/)
-- [Qwen4](qwen4_results/) (FLM v1.0.15 or later; `qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` v1.0.16 or later)
+- [Qwen4](qwen4_results/) (FLM v1.0.15 or later; `qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` v1.0.16 or later; `qwen4-lowmem-dflash2:35b-a3b` v1.0.18 or later)
 - [gpt-oss](gpt-oss_results/)
 - [Decision 3.0 (d3)](d3_results/)
 - [Decision d1 (d1, d1-omni)](d1_results/) (FLM v1.0.16 or later; `d1:2b`, `d1-omni:600m` and `d1:3b` 1.0.17)

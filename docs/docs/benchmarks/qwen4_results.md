@@ -11,7 +11,7 @@ This section reports the performance of Qwen4 on NPU with FastFlowLM (FLM).
 
 > **Note:** 
 > - Decoding, prefill and image results are based on FastFlowLM v1.0.17, which speeds up Qwen4-35B-A3B prefill again (1.2x to 1.3x over v1.0.16 on the same Linux machine; 2k prompt: 884 → 1180 tokens/s), brings Windows prefill level with Linux (1.3x to 1.6x over the earlier v1.0.17 build on the same Windows runner; 2k prompt: 789 → 1169 tokens/s) and runs the vision tower faster (image TTFT 1.7x to 2.3x lower than with the v1.0.16 vision code, see the image table). The DFlash 2 table was measured with v1.0.16.
-> - Qwen4-35B-A3B-lowmem (`qwen4-lowmem:35b-a3b`, routed experts on the CPU) and `qwen4-dflash2:35b-a3b` need v1.0.16, the first release that supports them.
+> - Qwen4-35B-A3B-lowmem (`qwen4-lowmem:35b-a3b`, routed experts on the CPU) and `qwen4-dflash2:35b-a3b` need v1.0.16, the first release that supports them. `qwen4-lowmem-dflash2:35b-a3b` (low-memory package with the same DFlash 2 draft) needs v1.0.18 or later.
 > - Under FLM's default NPU power mode (Performance)  
 > - Decoding runs the step's matrix work (the 8 routed experts and the shared expert, the dense projections and the LM head) on the NPU.
 > - Newer versions may deliver improved performance.
@@ -56,6 +56,24 @@ Two Strix Halo machines, both running v1.0.17; performance is comparable to othe
 | **Mean** | **14.80** | **40.0** | **2.70x** | |
 
 One speculative step (the draft plus the NPU check of 8 positions) takes about 127 ms, against about 68 ms for a plain token. A step pays off once it commits about 2 tokens; when the draft predicts worse than that, the adaptive guard decodes plainly, so no answer runs below the plain speed. Over a wider mix of 27 prompts (math, code, chat, writing, Chinese and Japanese, translation, tools, thinking off, long documents) the mean is 28.5 against 14.8 TPS, 1.14x to 3.7x per prompt.
+
+#### Low-memory package with DFlash 2 (`qwen4-lowmem-dflash2:35b-a3b`, v1.0.18)
+
+`qwen4-lowmem-dflash2:35b-a3b` pairs [`qwen4-lowmem:35b-a3b`](https://fastflowlm.com/docs/models/qwen/#-model-card-qwen4-35b-a3b-low-memory-package-with-a-dflash-2-draft) with the same 405 MiB DFlash 2 draft package (`Qwen4-35B-A3B-DFlash2-NPU2`), keeping NPU pinned memory at 4.0 GB while adding ~0.6 GiB of host RSS. During verification, the NPU checks all 8 positions' dense projections, shared expert and LM head in one pass while the CPU evaluates only the unique routed experts hit across the 8 tokens in parallel.
+
+Measured on an AMD Ryzen™ AI 9 HX 370 (Strix Point, 32 GB DRAM, Linux, FLM v1.0.18, greedy, 256 new tokens, Performance power mode):
+
+| **Prompt (thinking off)** | **`qwen4-lowmem:35b-a3b`** | **`qwen4-lowmem-dflash2:35b-a3b`** | **Speedup** |
+|---|--------:|--------:|--------:|
+| Coding (BST) | 12.6 | 32.4 | 2.57x |
+| Math word problem | 12.6 | 31.1 | 2.47x |
+| Structured JSON | 12.6 | 40.1 | 3.18x |
+| Technical Q&A | 12.6 | 16.2 | 1.29x |
+| Creative prose | 12.6 | 12.5 | 1.00x |
+| Code refactoring | 12.6 | 40.8 | 3.24x |
+| **Mean** | **12.6** | **28.9** | **2.29x** |
+
+With thinking on over the same 6 prompts, pure decode averages 25.2 vs 13.0 TPS (1.94x; 16.1 to 39.8 TPS per prompt). On `flm bench` (`-c 4096`), prefill matches `qwen4-lowmem:35b-a3b` (283–296 vs 285–302 TPS at 1k–4k) while decode rises from 12.9–13.3 to 23.1–23.9 TPS (1.74x–1.85x), with peak RSS 14.8 vs 14.2 GiB.
 
 ---
 
