@@ -39,11 +39,51 @@ void vocabulary() {
     const double expected = 5.0 + std::log1p((kTextRows - 1) * std::exp(-15.0));
     TEST_REQUIRE(std::abs(stats.log_norm - expected) < 1e-5);
 
-    // Preserve the normal FLM bf16 narrowing and its lowest-ID tie break.
+    // The F32 winner already has the lowest ID: keep the normal bf16 narrowing.
     raw[248046] = 5.001f;
     write_sampling_logits(raw, row);
     TEST_REQUIRE(static_cast<float>(row[248046]) == 5.0f && text.sample(row) == 248046);
     TEST_REQUIRE(raw[248046] == 5.001f && raw[kTextRows] == 1000.0f);
+}
+
+void rounded_peak() {
+    sampler_config config;
+    config.top_k = 1;
+    config.has_rng_seed = true;
+    config.repeat_last_n = 0;
+    Sampler text(kTextRows, config);
+    buffer<bf16> row(kTextRows);
+    std::vector<float> raw(kStoredRows, -30.0f);
+    const auto pick = [&] {
+        write_sampling_logits(raw, row);
+        return text.sample(row);
+    };
+    // WP-73 width 33, first sample: both round to 18.375, but F32 has one winner.
+    raw[1] = 18.41814613342285f;
+    raw[104145] = 18.436691284179688f;
+    raw[11855] = 13.961788177490234f;
+    TEST_REQUIRE(float(bf16{raw[1]}) == 18.375f && float(bf16{raw[104145]}) == 18.375f);
+    TEST_REQUIRE(pick() == 104145);
+    // Only the winner moves, by one step. Everything else keeps its rounding.
+    TEST_REQUIRE(float(row[104145]) == 18.5f);
+    for (int i = 0; i < kTextRows; ++i)
+        if (i != 104145) TEST_REQUIRE(float(row[i]) == float(bf16{raw[i]}));
+
+    // No change if rounding already leaves the F32 winner first, including an
+    // exact F32 tie (lowest ID) and a rounded tie with a higher ID.
+    raw[1] = raw[104145];
+    TEST_REQUIRE(pick() == 1 && float(row[1]) == 18.375f && float(row[104145]) == 18.375f);
+    raw[104145] = 18.41814613342285f;
+    TEST_REQUIRE(pick() == 1 && float(row[1]) == 18.375f && float(row[104145]) == 18.375f);
+
+    // Towards zero is up for negative logits, and BF16 has no step past its maximum.
+    std::fill(raw.begin(), raw.end(), -30.0f);
+    raw[3] = -18.436691284179688f;
+    raw[7] = -18.41814613342285f;
+    TEST_REQUIRE(pick() == 7 && float(row[7]) == -18.25f && float(row[3]) == -18.375f);
+    raw[3] = std::bit_cast<float>(0x7f7f0000U);
+    raw[7] = std::bit_cast<float>(0x7f7f7fffU);
+    TEST_REQUIRE(pick() == 3 && float(row[7]) == raw[3]);
 }
 
 void invalid() {
@@ -78,6 +118,7 @@ void last_token() {
 
 int main() {
     RunTest(vocabulary, "real FLM sampler: no padded logits in argmax or logprobs; BF16 ties preserved");
+    RunTest(rounded_peak, "BF16 rounding does not replace a unique F32 winner with a lower token ID");
     RunTest(invalid, "invalid readback and BF16 overflow refused before publishing a partial row");
     RunTest(last_token, "head binds only the last consumed token's four residual streams");
 }
