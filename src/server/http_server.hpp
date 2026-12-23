@@ -141,9 +141,10 @@ public:
     unsigned short listening_port() const { return port; }
     void set_io_threads(size_t num_threads) { io_thread_count_ = num_threads; }
     void set_npu_queue_length(size_t q_len) { npu_request_coordinator_.set_capacity(q_len); }
-    void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
-        classify_chat_ = std::move(classify);
-    }
+    /// The device a chat request (Chat Completions, Messages or Responses) may take on its own.
+    /// `backend_field`: whether its protocol has the `backend` field; the other two ignore or refuse it.
+    using ChatClassifier = std::function<AcceleratorRequestCoordinator::Target(const json& body, bool backend_field)>;
+    void set_chat_classifier(ChatClassifier classify) { classify_chat_ = std::move(classify); }
     /// \brief FLM_MINICPM_V_BATCH: chats that may share the NPU with each other (a batch) get a shared lease and run
     ///        on their own pool of `threads`, which holds `slots` requests at once; the rest keep exclusive turns
     void set_chat_batch(std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> classify,
@@ -253,7 +254,7 @@ private:
     std::map<HttpSession*, std::weak_ptr<HttpSession>> sessions_;
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
-    std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
+    ChatClassifier classify_chat_;
     std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> batch_chat_;
     ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members

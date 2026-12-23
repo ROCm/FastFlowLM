@@ -26,6 +26,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "  run <model_tag>     - Run the model interactively" << std::endl;
     std::cout << "  tts <model_tag> \"<text>\" - Speak a text into a WAV file (a text-to-speech model)" << std::endl;
     std::cout << "  serve <model_tag>   - Start the  server" << std::endl;
+    std::cout << "  serve <npu_model_tag> <gpu_model_tag> - Start the server with both models loaded" << std::endl;
     std::cout << "  pull <model_tag>    - Download model files if not present" << std::endl;
     std::cout << "  remove <model_tag>  - Remove a model" << std::endl;
 #if defined(FLM_ENABLE_OGA_HIPEP)
@@ -45,6 +46,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm run llama3.2:1b --asr whisper:medium --timestamps" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
+    std::cout << "\tflm serve qwen3.5:4b qwen3.5-oga-hipep:9b" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm check llama3.2:1b" << std::endl;
@@ -206,7 +208,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
             "Set the maximum number of socket connections allowed (for serve command)")
             ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
-             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2); two model tags imply 2")
             ("allow-request-half-close", po::bool_switch(&parsed_args.allow_request_half_close),
              "Serve: let a client finish reading a reply after closing its sending half (default: cancel on EOF)")
             ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
@@ -239,14 +241,14 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         po::positional_options_description pos_desc;
         pos_desc.add("command", 1);
         pos_desc.add("model_tag", 1);
-        pos_desc.add("tts_text", 1);
+        pos_desc.add("argument", 1);
 
         // Define hidden options for positional arguments
         po::options_description hidden("Hidden options");
         hidden.add_options()
             ("command", po::value<std::string>(&parsed_args.command), "Command to execute")
             ("model_tag", po::value<std::string>(&parsed_args.model_tag), "Model tag")
-            ("tts_text", po::value<std::string>(&parsed_args.tts_text), "Text to speak (tts)");
+            ("argument", po::value<std::string>(), "Text to speak (tts), or a second model tag (serve)");
 
         // Combine all options
         po::options_description all_options;
@@ -318,9 +320,28 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             }
         }
 
-        if (vm.count("tts_text") && parsed_args.command != "tts") {
-            std::cerr << "Error: unexpected argument '" << parsed_args.tts_text << "' after the model tag" << std::endl;
-            return false;
+        if (vm.count("argument")) {
+            const auto& argument = vm["argument"].as<std::string>();
+            if (parsed_args.command == "tts") {
+                parsed_args.tts_text = argument;
+            } else if (parsed_args.command == "serve") {
+                for (const auto& tag : {parsed_args.model_tag, argument}) {
+                    if (tag.empty() || tag == "auto" || tag == "model-faker") {
+                        std::cerr << "Error: serve takes two model tags, one for the NPU and one for the GPU; '" << tag
+                                  << "' is not one" << std::endl;
+                        return false;
+                    }
+                }
+                if (vm["max-loaded-models"].defaulted()) parsed_args.max_loaded_models = 2;
+                if (parsed_args.max_loaded_models != 2) {
+                    std::cerr << "Error: serve with two model tags keeps both loaded; leave out --max-loaded-models 1" << std::endl;
+                    return false;
+                }
+                parsed_args.second_model_tag = argument;
+            } else {
+                std::cerr << "Error: unexpected argument '" << argument << "' after the model tag" << std::endl;
+                return false;
+            }
         }
         if (!parsed_args.tts_tag.empty() && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --tts is only supported with serve; use `flm tts <tag> \"<text>\"` to speak a text" << std::endl;

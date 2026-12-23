@@ -116,7 +116,8 @@ target_compile_definitions(muse_glimmer_npu PUBLIC
     DISABLE_ABI_CHECK=1
     USEAVX2=1
     USEAVX512=1
-    _WIN32    
+    NOMINMAX
+    _WIN32
     __WINDOWS__
     _ENABLE_EXTENDED_ALIGNED_STORAGE
 )

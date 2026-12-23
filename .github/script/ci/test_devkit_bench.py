@@ -734,7 +734,7 @@ class BenchSelect(unittest.TestCase):
         s = devkit_bench_select.select(["flm-dev-kit/FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_decode.cpp"],
                                        devkit_bench_select.Sources(None, REPO))
         self.assertTrue(s.known)
-        self.assertEqual(set(s.bench), {"qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"})
+        self.assertEqual(set(s.bench), {"qwen4-lowmem:35b-a3b", "qwen4-lowmem-dflash2:35b-a3b"})
 
     def test_the_repositorys_headers_and_family_files_have_owners(self):
         engines = select_models.changes.DevkitEngines.parse(

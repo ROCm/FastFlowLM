@@ -17,6 +17,7 @@ struct program_args_t {
     // common commands
     std::string command = "version";
     std::string model_tag = "model-faker";
+    std::string second_model_tag; // serve <model_tag> <second_model_tag>: keep both loaded, one on the NPU and one on the GPU
     std::string power_mode = "performance";
     bool preemption = false;
     bool asr = false;

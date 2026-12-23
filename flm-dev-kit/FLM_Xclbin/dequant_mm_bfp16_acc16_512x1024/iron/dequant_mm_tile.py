@@ -27,6 +27,18 @@ Y_ACC_ADDR = 12544       # bf16 [m8 16][n8 16][64] = 32 KB -> 45312
 W_ADDR = 45312           # 4 half regions [kt 16][n8 4] of bfp16 tiles = 18432 B -> 63744
 TAB_B_ADDR = 63744       # the other table of the ping-pong pair -> 64768
 HX_ADDR = 64768          # SHARE: act 6 conv history hand-over (hU / hL), addressed by the kernel -> 65536
+# SHARE: split y_acc into two 16 KB halves so x_0 (BG0), x_1 (BG1), qw (BG2), and w (89% BG3) live in
+# separate 16 KB bank-groups with zero bank-group contention between active x read, next x DMA, qw DMA, and w read.
+S_TAB_A_ADDR = 2048      # 1 KB -> 3072 (BG0)
+S_X0_ADDR = 3072         # 2304 B -> 5376 (BG0)
+# K_DIV_K_ADDR = 5376, RTP_ACT_ADDR = 5440 -> 5504 (BG0, unchanged host RTP addresses)
+S_Y0_ADDR = 5504         # 16 KB -> 21888 (BG0 + BG1)
+S_X1_ADDR = 21888        # 2304 B -> 24192 (BG1)
+S_Y1_ADDR = 24192        # 16 KB -> 40576 (BG1 + BG2)
+S_QW_ADDR = 40576        # 4736 B -> 45312 (BG2)
+S_TAB_B_ADDR = 45312     # 1 KB -> 46336 (BG2)
+S_HX_ADDR = 46336        # 768 B -> 47104 (BG2, CV_HX = -768 from S_W_ADDR)
+S_W_ADDR = 47104         # 18432 B -> 65536 (BG2 2 KB + BG3 16 KB)
 # VISION: no qw / dequant tables, bf16 x chunks (4 KB); the RTPs stay where the text build has them
 V_BTAB_ADDR = 2048       # the biases in the y_acc lane order, bf16 [16][64] = 2 KB -> 4096
 V_X0_ADDR = 5504         # one m8 x 256 k chunk of bf16 = 4096 B -> 9600
@@ -53,6 +65,17 @@ def _pinned_buffers(mctx, ct, row, col):
         btab = pinned(mctx.btab_ty, "btab", V_BTAB_ADDR)
         _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
         return y_acc, w, x_0, x_1, btab, None, None
+    if mctx.share:
+        y_acc0 = pinned(mctx.y_acc_half_ty, "y_acc0", S_Y0_ADDR)
+        y_acc1 = pinned(mctx.y_acc_half_ty, "y_acc1", S_Y1_ADDR)
+        w = pinned(mctx.w_ty, "w", S_W_ADDR)
+        x_0 = pinned(mctx.x_ty, "x_0", S_X0_ADDR)
+        x_1 = pinned(mctx.x_ty, "x_1", S_X1_ADDR)
+        qw = pinned(mctx.qw_ty, "qw", S_QW_ADDR)
+        tab_a = pinned(mctx.tab_ty, "tab_a", S_TAB_A_ADDR)
+        tab_b = pinned(mctx.tab_ty, "tab_b", S_TAB_B_ADDR)
+        _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
+        return (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
     y_acc = pinned(mctx.y_acc_ty, "y_acc", Y_ACC_ADDR)
     w = pinned(mctx.w_ty, "w", W_ADDR)
     x_0 = pinned(mctx.x_ty, "x_0", X0_ADDR)
@@ -80,9 +103,11 @@ def _core_locks(ct, vision):
     )
 
 
-def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = None):
+def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = None, y_acc1 = None):
     x_len = mctx.x_chunk_bytes
     y_chunk = mctx.y_chunk
+    x1_prod = locks.get("x1_prod", locks["x_prod"])
+    x1_cons = locks.get("x1_cons", locks["x_cons"])
 
     @aie.mem(ct)
     def mem_body(block):
@@ -95,9 +120,9 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
             aie.next_bd(block[2])
 
         with block[2]:
-            lock_acquire(locks["x_prod"], x_credits)
+            lock_acquire(x1_prod, x_credits)
             dma_bd_compat(x_1, offset = 0, len = x_len)
-            lock_release(locks["x_cons"], x_credits)
+            lock_release(x1_cons, x_credits)
             aie.next_bd(block[1])
 
         with block[3]:
@@ -116,7 +141,10 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
         for c in range(4):
             with block[6 + c]:
                 lock_acquire(locks["y_cons"], 1)
-                dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                if y_acc1 is not None:
+                    dma_bd_compat(y_acc if c < 2 else y_acc1, offset = (c % 2) * y_chunk, len = y_chunk)
+                else:
+                    dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
                 lock_release(locks["y_prod"], 1)
                 aie.next_bd(block[6 + (c + 1) % 4])
 
@@ -185,17 +213,19 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
     READ[r], dequantises into the copies of tiles DST[r], shares its x chunks with tile PARTNER[r]; rows 3 / 4
     also hold a qw credit of each other's tile."""
     READ = (0, 2, 1, 3)
-    DST = ((0, 1), (0, 1), (2, 3), (2, 3))
+    # Local-first: every core dequantises into its own tile's w copy (zero DM bank conflicts), then copies to partner.
+    DST = ((0, 1), (1, 0), (2, 3), (3, 2))
     PARTNER = (1, 0, 3, 2)
     QW_OTHER = (0, 2, 1, 3)
-    bufs = [_pinned_buffers(mctx, t.tile, t.row, t.col) for t in tiles]   # y_acc, w, x_0, x_1, qw, tab_a, tab_b
+    bufs = [_pinned_buffers(mctx, t.tile, t.row, t.col) for t in tiles]   # (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
     for t in tiles:
-        aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = HX_ADDR)
+        aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = S_HX_ADDR)
     for r, t in enumerate(tiles):
         qw_credits = 2 if r in (1, 2) else 1
         locks = dict(
-            # each x chunk is read by both cores of the row pair
-            x_prod = aie.lock(t.tile, lock_id = 0, init = 4),
+            # separate ping (x_0: locks 0/1) and pong (x_1: locks 9/10) lock pairs; each core acquires its own x_cons
+            # and syncs with its partner via sync (lock 6) before releasing the previous buffer's x_prod
+            x_prod = aie.lock(t.tile, lock_id = 0, init = 1),
             x_cons = aie.lock(t.tile, lock_id = 1, init = 0),
             qw_prod = aie.lock(t.tile, lock_id = 2, init = qw_credits),
             qw_cons = aie.lock(t.tile, lock_id = 3, init = 0),
@@ -204,14 +234,16 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
             sync = aie.lock(t.tile, lock_id = 6, init = 0),
             bar = aie.lock(t.tile, lock_id = 7, init = 0),
             barx = aie.lock(t.tile, lock_id = 8, init = 0),
+            x1_prod = aie.lock(t.tile, lock_id = 9, init = 1),
+            x1_cons = aie.lock(t.tile, lock_id = 10, init = 0),
         )
-        y_acc, w, x_0, x_1, qw, tab_a, tab_b = bufs[r]
+        (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b = bufs[r]
         p = bufs[PARTNER[r]]
-        args = (y_acc, x_0, x_1, p[2], p[3], qw, bufs[QW_OTHER[r]][4], bufs[READ[r]][1],
+        args = (y_acc0, y_acc1, x_0, x_1, p[2], p[3], qw, bufs[QW_OTHER[r]][4], bufs[READ[r]][1],
                 bufs[DST[r][0]][1], bufs[DST[r][1]][1],
                 mctx.buffers[f"K_div_k_{t.row}_{t.col}"], mctx.buffers[f"rtp_act_{t.row}_{t.col}"], tab_a, tab_b)
         _share_core(t.tile, r, getattr(mctx, f"dequant_mm_r{r}"), args)
-        _core_dma(t.tile, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 2, qw_credits = qw_credits)
+        _core_dma(t.tile, locks, y_acc0, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = qw_credits, y_acc1 = y_acc1)
 
 
 def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool):
@@ -274,6 +306,11 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                     if mctx.x_bf16:
                         dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
                                       dimensions = [(m_core // 8, 8 * 128), (32, 4), (8, 128), (4, 1)])
+                    elif mctx.share:
+                        # Way 1: each MemTile holds all 32 m8 groups of one k half (16 kt); send 16 m-pairs
+                        # [pair 16][kt 16][m2 2][18 words] so each 2304 B core chunk feeds a 2m x 2n MAC.
+                        dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
+                                      dimensions = [(16, 2 * 16 * 18), (16, 18), (2, 16 * 18), (18, 1)])
                     else:
                         dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words)
                     lock_release(x_prod_lock, 1)

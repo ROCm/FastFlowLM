@@ -32,6 +32,7 @@ extern "C" {
         const bool switched = rtp_v[RTP_SWITCHED] != 0;
         int* rtp_i = (int*)rtp;
 
+#if !defined(MUSE_ATTN_ONLY)
         if (op == OP_DQ) {
             // dequant_mm keeps its ping / pong flags local: each call starts at ping,
             // which is where a switch leaves the DMA chains too.
@@ -58,20 +59,28 @@ extern "C" {
                     rtp_i + RTP_DQ_K_DIV_K, rtp_i + RTP_DQ_ACT);
 #endif
             }
-        } else if (op == OP_ATTN) {
+        } else
+#endif
+        if (op == OP_ATTN) {
             if (switched) {
+                at::is_q_ping = false;
                 at::is_in_ping = false;
                 at::is_o_ping = false;
             }
             for (int c = 0; c < calls; c++) {
                 at::attn(
                     at_byte<bfloat16>(arena, CT_AT_O0), at_byte<bfloat16>(arena, CT_AT_O1),
-                    at_byte<bfloat16>(arena, CT_AT_Q),
+                    at_byte<bfloat16>(arena, CT_AT_Q0), at_byte<bfloat16>(arena, CT_AT_Q1),
+                    at_byte<uint8>(arena, CT_AT_QB),
                     at_byte<bfloat16>(arena, CT_AT_IN0), at_byte<bfloat16>(arena, CT_AT_IN1),
-                    at_byte<bfloat16>(arena, CT_AT_S), at_byte<bfloat16>(arena, CT_AT_M),
-                    at_byte<float>(arena, CT_AT_Y),
+                    at_byte<bfloat16>(arena, CT_AT_S0), at_byte<bfloat16>(arena, CT_AT_S1),
+                    at_byte<bfloat16>(arena, CT_AT_S2), at_byte<bfloat16>(arena, CT_AT_S3),
+                    at_byte<bfloat16>(arena, CT_AT_M0), at_byte<bfloat16>(arena, CT_AT_M1),
+                    at_byte<bfloat16>(arena, CT_AT_M2), at_byte<bfloat16>(arena, CT_AT_M3),
+                    at_byte<float>(arena, CT_AT_Y0), at_byte<float>(arena, CT_AT_Y1),
+                    at_byte<float>(arena, CT_AT_Y2), at_byte<float>(arena, CT_AT_Y3),
                     rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,
-                    (float*)(rtp_i + RTP_AT_SINK + c),
+                    (float*)(rtp_i + RTP_AT_SINK + 4 * c),
                     row, col & 1);
             }
         }

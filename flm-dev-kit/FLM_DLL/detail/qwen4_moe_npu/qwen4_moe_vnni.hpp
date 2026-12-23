@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1585,6 +1586,324 @@ inline void eval_host_moe_single_range(
                 for (int i = 0; i < nr; ++i) out[r0 + i] = acc[i];
             }
         });
+    }
+}
+
+/// Row-sliced up+gate+SiLU helper for verify8 Host-MoE: evaluates rows `[r0, r1)` of expert `eid`
+/// across `M_TOK` tokens, writing directly into disjoint `h_f32[slot_ids[m]][r]`.
+template <int M_TOK>
+inline void eval_host_expert_upgate_rows_m(
+    const LayerHostMoe& exps,
+    int eid,
+    const QuantXGroup64I8* const x64_ptrs[M_TOK],
+    const QuantXQ8K* const x8k_ptrs[M_TOK],
+    const int* slot_ids,
+    float (*h_f32)[MAX_INTER],
+    int D,
+    int r0,
+    int r1
+) {
+    const uint8_t* u_base = exps.up_raw + static_cast<size_t>(eid) * exps.up_exp_bytes;
+    const uint8_t* g_base = exps.gate_raw + static_cast<size_t>(eid) * exps.gate_exp_bytes;
+    if (exps.up_fmt == exps.gate_fmt) {
+        for (int r = r0; r < r1; ++r) {
+            float u_m[M_TOK], g_m[M_TOK];
+            eval_any_dual_row_m<M_TOK>(exps.up_fmt, u_m, g_m,
+                u_base + static_cast<size_t>(r) * exps.up_row_bytes,
+                g_base + static_cast<size_t>(r) * exps.gate_row_bytes,
+                x64_ptrs, x8k_ptrs, D);
+            for (int m = 0; m < M_TOK; ++m) h_f32[slot_ids[m]][r] = u_m[m] * silu_f32(g_m[m]);
+        }
+    } else {
+        for (int r = r0; r < r1; ++r) {
+            float u_m[M_TOK], g_m[M_TOK];
+            eval_any_row_m<M_TOK>(exps.up_fmt, u_m, u_base + static_cast<size_t>(r) * exps.up_row_bytes, x64_ptrs, x8k_ptrs, D);
+            eval_any_row_m<M_TOK>(exps.gate_fmt, g_m, g_base + static_cast<size_t>(r) * exps.gate_row_bytes, x64_ptrs, x8k_ptrs, D);
+            for (int m = 0; m < M_TOK; ++m) h_f32[slot_ids[m]][r] = u_m[m] * silu_f32(g_m[m]);
+        }
+    }
+}
+
+/// Row-sliced down-projection helper for verify8 Host-MoE: evaluates rows `[r0, r1)` of expert `eid`
+/// across `M_TOK` pre-quantized intermediate slots, writing directly into `slot_out[slot_ids[m] * D + r]`.
+template <int M_TOK>
+inline void eval_host_expert_down_rows_m(
+    const LayerHostMoe& exps,
+    int eid,
+    const QuantXInterI8* const hq64_ptrs[M_TOK],
+    const QuantXQ8KInter* const hq8k_ptrs[M_TOK],
+    const int* slot_ids,
+    float* slot_out,
+    int D,
+    int inter,
+    int r0,
+    int r1
+) {
+    const uint8_t* d_base = exps.down_raw + static_cast<size_t>(eid) * exps.dn_exp_bytes;
+    if (exps.down_uses_q8k()) {
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            float d0_m[M_TOK], d1_m[M_TOK];
+            eval_iq_dual_row_m<M_TOK>(exps.down_fmt, d0_m, d1_m,
+                d_base + static_cast<size_t>(r) * exps.dn_row_bytes,
+                d_base + static_cast<size_t>(r + 1) * exps.dn_row_bytes,
+                hq8k_ptrs, inter);
+            for (int m = 0; m < M_TOK; ++m) {
+                float* dst = slot_out + static_cast<size_t>(slot_ids[m]) * D;
+                dst[r]     = d0_m[m];
+                dst[r + 1] = d1_m[m];
+            }
+        }
+        if (r < r1) {
+            float d_m[M_TOK];
+            eval_iq_row_m<M_TOK>(exps.down_fmt, d_m, d_base + static_cast<size_t>(r) * exps.dn_row_bytes, hq8k_ptrs, inter);
+            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+        }
+    } else if (exps.down_fmt == MoeWeightFmt::Q2_A32) {
+        const auto* db = reinterpret_cast<const Q2A32SuperBlock*>(d_base);
+        const size_t i_sbs = static_cast<size_t>(inter / 256);
+        for (int r = r0; r < r1; ++r) {
+            float d_m[M_TOK];
+            eval_q2_a32_row_vnni<M_TOK>(d_m, db + static_cast<size_t>(r) * i_sbs, hq64_ptrs, inter);
+            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+        }
+    } else {
+        const auto* db = reinterpret_cast<const Q3A32SuperBlock*>(d_base);
+        const size_t i_sbs = static_cast<size_t>(inter / 256);
+        for (int r = r0; r < r1; ++r) {
+            float d_m[M_TOK];
+            eval_q3_a32_row_vnni<M_TOK>(d_m, db + static_cast<size_t>(r) * i_sbs, hq64_ptrs, inter);
+            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+        }
+    }
+}
+
+/// Reusable scratch for DFlash2 verify8 Host-MoE (`T <= 8`, `topk <= 8`).
+/// Allocated once inside `npu_verify8::Impl` when any layer uses Host-MoE so verify incurs zero
+/// per-layer heap allocations and keeps worker stack frames tiny (< 1 KB, safe on Windows).
+struct HostMoeVerify8Work {
+    static constexpr int MAX_T = 8;
+    static constexpr int MAX_TOPK = 8;
+    static constexpr int MAX_PAIRS = MAX_T * MAX_TOPK;
+
+    struct Task {
+        int eid = 0;
+        int count = 0;
+        int tok_idx[MAX_T] = {};
+        int slot_idx[MAX_T] = {};
+    };
+
+    alignas(64) HostMoeQuantIn xq[MAX_T];
+    Task tasks[MAX_PAIRS];
+    int n_tasks = 0;
+    alignas(64) float h_f32[MAX_PAIRS][MAX_INTER];
+    alignas(64) QuantXInterI8 hq64[MAX_PAIRS];
+    alignas(64) QuantXQ8KInter hq8k[MAX_PAIRS];
+    std::vector<float> slot_out;  // MAX_PAIRS * D, resized once at init
+};
+
+/// Quantize verify inputs `x[T, D]` and group `(t, k)` pairs by unique expert id, sorted heaviest-first.
+/// Runs on the caller thread overlapped with the in-flight NPU shared-expert gate/up projection.
+inline void prepare_host_moe_verify8(
+    HostMoeVerify8Work& w,
+    const float* x,
+    const int* topk_ids,
+    const LayerHostMoe& exps,
+    int T,
+    int D,
+    int topk
+) {
+    w.n_tasks = 0;
+    if (T <= 0 || topk <= 0 || !exps.valid()) return;
+    for (int t = 0; t < T; ++t) {
+        w.xq[t].quantize_for(x + static_cast<size_t>(t) * D, D, exps);
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < topk; ++k) {
+            const int slot = t * topk + k;
+            const int eid = topk_ids[slot];
+            int ti = -1;
+            for (int i = 0; i < w.n_tasks; ++i) {
+                if (w.tasks[i].eid == eid && w.tasks[i].count < HostMoeVerify8Work::MAX_T) {
+                    ti = i;
+                    break;
+                }
+            }
+            if (ti < 0) {
+                ti = w.n_tasks++;
+                w.tasks[ti].eid = eid;
+                w.tasks[ti].count = 0;
+            }
+            const int m = w.tasks[ti].count++;
+            w.tasks[ti].tok_idx[m] = t;
+            w.tasks[ti].slot_idx[m] = slot;
+        }
+    }
+    // Heaviest experts first for balanced dynamic work-stealing; tie-break by eid for deterministic schedule
+    std::sort(w.tasks, w.tasks + w.n_tasks, [](const HostMoeVerify8Work::Task& a, const HostMoeVerify8Work::Task& b) {
+        return a.count != b.count ? a.count > b.count : a.eid < b.eid;
+    });
+}
+
+/// Evaluate all grouped unique experts for verify8 (`T <= 8`) on the persistent sleeping `q4m::pool()`
+/// (logical cores, pinned physical-core-first on Windows, capped by `FLM_QWEN4_MOE_THREADS` if set).
+/// Two-phase row-sliced dynamic work-stealing:
+///   Phase 1: parallel over `(expert, inter_row_slice)` for up+gate+SiLU, with the final slice of each
+///            expert quantizing its `count` intermediate slots in-cache (zero extra barrier).
+///   Phase 2: parallel over `(expert, out_row_slice)` for down-projection.
+/// Each expert weight row is read once across all tokens hitting it; slices eliminate heavy-expert stragglers
+/// while leaving OpenMP prefill's physical-core thread count untouched.
+inline void eval_host_moe_verify8(
+    HostMoeVerify8Work& w,
+    const LayerHostMoe& exps,
+    int D,
+    int inter
+) {
+    if (w.n_tasks <= 0 || !exps.valid()) return;
+    q4m::host_pool& pool = q4m::pool();
+    static const int max_w = [&] {
+        int n = pool.threads();
+        if (const char* env = std::getenv("FLM_QWEN4_MOE_THREADS")) {
+            const int v = std::atoi(env);
+            if (v > 0) n = std::min(n, v);
+        }
+        return std::max(1, n);
+    }();
+    float* const slot_out = w.slot_out.data();
+    const bool dn_iq = exps.down_uses_q8k();
+
+    constexpr int INTER_BLK = 128;
+    constexpr int OUT_BLK = 256;
+    const int n_inter_blks = (inter + INTER_BLK - 1) / INTER_BLK;
+    const int n_out_blks = (D + OUT_BLK - 1) / OUT_BLK;
+    const int total_p1 = w.n_tasks * n_inter_blks;
+    const int total_p2 = w.n_tasks * n_out_blks;
+
+    std::atomic<int> rem[HostMoeVerify8Work::MAX_PAIRS];
+    for (int i = 0; i < w.n_tasks; ++i) rem[i].store(n_inter_blks, std::memory_order_relaxed);
+
+    const int n_workers = std::min(max_w, std::max(total_p1, total_p2));
+    std::atomic<int> next_p1{0};
+    std::atomic<int> p1_pending{n_workers};
+    std::atomic<int> next_p2{0};
+
+    pool.run(static_cast<int64_t>(n_workers), [&](int64_t, int64_t, int) {
+        // Phase 1: up + gate + SiLU (+ in-cache quantize on each expert's final slice)
+        for (;;) {
+            const int blk = next_p1.fetch_add(1, std::memory_order_relaxed);
+            if (blk >= total_p1) break;
+            const int ti = blk / n_inter_blks;
+            const int ib = blk - ti * n_inter_blks;
+            const int r0 = ib * INTER_BLK;
+            const int r1 = std::min(r0 + INTER_BLK, inter);
+            const auto& task = w.tasks[ti];
+            const QuantXGroup64I8* x64_ptrs[HostMoeVerify8Work::MAX_T];
+            const QuantXQ8K* x8k_ptrs[HostMoeVerify8Work::MAX_T];
+            for (int m = 0; m < task.count; ++m) {
+                const int t = task.tok_idx[m];
+                x64_ptrs[m] = &w.xq[t].q64;
+                x8k_ptrs[m] = &w.xq[t].q8k;
+            }
+            switch (task.count) {
+                case 1: eval_host_expert_upgate_rows_m<1>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 2: eval_host_expert_upgate_rows_m<2>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 3: eval_host_expert_upgate_rows_m<3>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 4: eval_host_expert_upgate_rows_m<4>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 5: eval_host_expert_upgate_rows_m<5>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 6: eval_host_expert_upgate_rows_m<6>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                case 7: eval_host_expert_upgate_rows_m<7>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+                default: eval_host_expert_upgate_rows_m<8>(exps, task.eid, x64_ptrs, x8k_ptrs, task.slot_idx, w.h_f32, D, r0, r1); break;
+            }
+            if (rem[ti].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                for (int m = 0; m < task.count; ++m) {
+                    const int s = task.slot_idx[m];
+                    if (dn_iq) w.hq8k[s].quantize(w.h_f32[s], inter);
+                    else       w.hq64[s].quantize(w.h_f32[s], inter);
+                }
+            }
+        }
+
+        // Single-shot barrier between Phase 1 and Phase 2 (avoids a second pool sleep/wake per layer)
+        if (p1_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            p1_pending.notify_all();
+        } else {
+            for (int spin = 0; spin < 512; ++spin) {
+                if (p1_pending.load(std::memory_order_acquire) == 0) break;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                _mm_pause();
+#endif
+            }
+            for (int left; (left = p1_pending.load(std::memory_order_acquire)) != 0;) {
+                p1_pending.wait(left, std::memory_order_acquire);
+            }
+        }
+
+        // Phase 2: down projection
+        for (;;) {
+            const int blk = next_p2.fetch_add(1, std::memory_order_relaxed);
+            if (blk >= total_p2) break;
+            const int ti = blk / n_out_blks;
+            const int ob = blk - ti * n_out_blks;
+            const int r0 = ob * OUT_BLK;
+            const int r1 = std::min(r0 + OUT_BLK, D);
+            const auto& task = w.tasks[ti];
+            const QuantXInterI8* hq64_ptrs[HostMoeVerify8Work::MAX_T];
+            const QuantXQ8KInter* hq8k_ptrs[HostMoeVerify8Work::MAX_T];
+            for (int m = 0; m < task.count; ++m) {
+                const int s = task.slot_idx[m];
+                hq64_ptrs[m] = &w.hq64[s];
+                hq8k_ptrs[m] = &w.hq8k[s];
+            }
+            switch (task.count) {
+                case 1: eval_host_expert_down_rows_m<1>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 2: eval_host_expert_down_rows_m<2>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 3: eval_host_expert_down_rows_m<3>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 4: eval_host_expert_down_rows_m<4>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 5: eval_host_expert_down_rows_m<5>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 6: eval_host_expert_down_rows_m<6>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                case 7: eval_host_expert_down_rows_m<7>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+                default: eval_host_expert_down_rows_m<8>(exps, task.eid, hq64_ptrs, hq8k_ptrs, task.slot_idx, slot_out, D, inter, r0, r1); break;
+            }
+        }
+    });
+}
+
+/// Deterministic reduction for verify8 Host-MoE:
+/// `out[t, d] = sgate[t] * sd[t, d] + sum_{k=0..topk-1} topk_weights[t, k] * slot_out[(t * topk + k) * D + d]`.
+inline void reduce_host_moe_verify8(
+    float* out,
+    const float* slot_out,
+    const float* topk_weights,
+    const float* sd,
+    const float* sgate,
+    int T,
+    int D,
+    int topk
+) {
+    for (int t = 0; t < T; ++t) {
+        float* dst = out + static_cast<size_t>(t) * D;
+        const float* s_row = sd + static_cast<size_t>(t) * D;
+        const float sg = sgate[t];
+        int d = 0;
+#if defined(__AVX512F__)
+        const __m512 vsg = _mm512_set1_ps(sg);
+        for (; d + 15 < D; d += 16) {
+            __m512 acc = _mm512_mul_ps(vsg, _mm512_loadu_ps(s_row + d));
+            for (int k = 0; k < topk; ++k) {
+                const __m512 vw = _mm512_set1_ps(topk_weights[t * topk + k]);
+                const float* src = slot_out + static_cast<size_t>(t * topk + k) * D + d;
+                acc = _mm512_fmadd_ps(vw, _mm512_loadu_ps(src), acc);
+            }
+            _mm512_storeu_ps(dst + d, acc);
+        }
+#endif
+        for (; d < D; ++d) {
+            float acc = sg * s_row[d];
+            for (int k = 0; k < topk; ++k) {
+                acc += topk_weights[t * topk + k] * slot_out[static_cast<size_t>(t * topk + k) * D + d];
+            }
+            dst[d] = acc;
+        }
     }
 }
 

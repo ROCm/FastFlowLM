@@ -21,9 +21,16 @@ AIEOPT_DIR ?= $(shell realpath $(dir $(shell which aie-opt))/..)
 
 WARNING_FLAGS = -Wno-parentheses -Wno-attributes -Wno-macro-redefined
 CHESSCCWRAP2P_FLAGS = aie2p $(AIETOOLS_CHECK)-I ${AIETOOLS_DIR}/include -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-PEANOWRAP2P_FLAGS = -O2 -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG \
+ATTN_ONLY ?= 0
+ifeq ($(ATTN_ONLY),1)
+PEANO_OPT := -O2
+KERNEL_INCLUDES += -DMUSE_ATTN_ONLY
+else
+PEANO_OPT := -Os
+endif
+PEANOWRAP2P_FLAGS = ${PEANO_OPT} -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG \
 	-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -I ${AIEOPT_DIR}/include
-KERNEL_INCLUDES = -DNPU2 -I. -I${HOME_DIR}/kernel -I${HOME_DIR}/kernel/dq -I${HOME_DIR}/kernel/attn
+KERNEL_INCLUDES += -DNPU2 -I. -I${HOME_DIR}/kernel -I${HOME_DIR}/kernel/dq -I${HOME_DIR}/kernel/attn
 
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS := --no-compile-host --xchesscc --xbridge

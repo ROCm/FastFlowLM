@@ -1178,8 +1178,8 @@ BENCH_CI = re.compile(
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
 # scan; auto-label.yml, on new issues and pull requests; release.yml, which
 # calls Build and Test, never the other way; signing-test.yml, which signs
-# the latest release's files), or by hand (the engine test harnesses under
-# src/test, the developer scripts).
+# the latest release's files; linux-hipep-smoke.yml, manual Linux HIPEP smoke),
+# or by hand (the engine test harnesses under src/test, the developer scripts).
 # src/test is all of it but NPU_TEST_INPUTS, which a Build and Test job reads.
 # Workflows, actions and script/ci files are also outside when they are not
 # in build_and_test_closure, so a new standalone workflow and its script need
@@ -1192,7 +1192,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
-    r"|build-container|release|signing-test|ci-alert|mq-sweep|test-models-comment)\.yml$"
+    r"|build-container|release|signing-test|ci-alert|mq-sweep|linux-hipep-smoke|test-models-comment)\.yml$"
     # ci_alert.py runs only in ci-alert.yml; build-and-test.yml names it in a
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
@@ -1795,7 +1795,7 @@ HIPEP_SHARED = re.compile(
     r"|src/(common|include)/AutoModel/(?!modeling_)"
     r"|src/(common|include)/(chat|tokenizer|image)/"
     r"|src/include/(minja|onnxruntime-genai|utils)/"
-    r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
+    r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|dual_serve|build_features"
     r"|wstream_buf|harmony_filter|inkling_filter|muse_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
     r"|src/include/(route|nlohmann|core)/"
     r"|src/common/utils\.cpp$"

@@ -22,8 +22,19 @@ STACK = 4096          # bytes; attention used 3 KB, dequant_mm 2 KB
 CT_DQ_E = dict(x0=0, x1=4096, y_acc=8192, qw0=40960, qw1=45696, y0=50432, y1=50944, ws=51456)
 # dequant_mm odd core (rows 3, 5): w slice 1 and the converted x chunks of both cores
 CT_DQ_O = dict(x0=0, x1=4096, y_acc=8192, ws=40960, xce=50176, xco=54784, y0=59392, y1=59904)
-# attention (every core)
-CT_AT = dict(q=0, s=8192, y=12288, m=20480, in0=28672, o0=32768, in1=45056, o1=49152)
+# attention (every core): H = 4 Q heads share each K/V stream, BFP16 QK, lk_mt = 64.
+# q0/q1 alias y0/y1: Q heads 0..3 are packed into qb (4 x 2304 B) before y0..y3 are zeroed;
+# q_prod stays held while y0/y1 are live and is released after heads 0..1 emit output.
+# Exact fit: 60,672 B == CT_ARENA_BYTES, all offsets 64 B aligned.
+CT_AT = dict(
+    y0=0, y1=8192, y2=16384, y3=24576,
+    q0=0, q1=8192,
+    qb=32768,
+    s0=41984, s1=44032, s2=46080, s3=48128,
+    in0=50176, in1=54272,
+    m0=58368, m1=58880, m2=59392, m3=59904,
+    o0=60416, o1=60544,
+)
 CT_ARENA_BYTES = 60672
 
 # ---- mem tile arena (byte offsets) ---------------------------------------------

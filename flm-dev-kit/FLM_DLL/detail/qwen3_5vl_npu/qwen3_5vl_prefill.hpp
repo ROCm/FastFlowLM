@@ -201,11 +201,7 @@ struct qwen3_5vl_common_buffers{
         for (int g = g0; g < g1; g++) {
             uint8_t* d = dst.data() + g * gb;
             const int n = std::min(r1 - 8 * g, 8);
-            for (int r = 0; r < n; r++)
-                qwen3_5vl_acc16::mul_pack_row(d, r, a + (size_t)(8 * g + r) * D, b + (size_t)(8 * g + r) * D, D);
-            for (int r = n; r < 8; r++)
-                for (uint32_t kt = 0; kt < D / 8; kt++)
-                    memset(d + kt * qwen3_5vl_acc16::TILE_BYTES + r * 9, 0, 9);
+            qwen3_5vl_acc16::mul_pack_group(d, n, a + (size_t)(8 * g) * D, b + (size_t)(8 * g) * D, D);
         }
     }
     /// acc16: rows [0, L) of f(row, out) -> mixq, f writing row's D values to out (the padding rows are zero), flushed
@@ -244,11 +240,8 @@ struct qwen3_5vl_common_buffers{
         for (int g = g0; g < g1; g++) {
             uint8_t* d = dst.data() + g * gb + (size_t)c0 / 8 * qwen3_5vl_acc16::TILE_BYTES;
             const int n = std::min(r1 - 8 * g, 8);
-            for (int r = 0; r < n; r++)
-                qwen3_5vl_acc16::gated_pack_row(d, r, x + (size_t)(8 * g + r) * xs, gate + (size_t)(8 * g + r) * D + c0,
-                                                wf, c1 - c0, hd);
-            for (int r = n; r < 8; r++)
-                for (uint32_t kt = 0; kt < (c1 - c0) / 8; kt++) memset(d + kt * qwen3_5vl_acc16::TILE_BYTES + r * 9, 0, 9);
+            qwen3_5vl_acc16::gated_pack_group(d, n, x + (size_t)(8 * g) * xs, xs, gate + (size_t)(8 * g) * D + c0, D,
+                                              wf, c1 - c0, hd);
         }
     }
     void flush_pack(buffer<u8>& dst, int L, uint32_t D) {
@@ -1983,7 +1976,9 @@ struct qwen3_5vl_mlp_prefill_context{
                     const size_t c = up_chunk.size();
                     up_chunk.push_back(mgr->create_app());
                     down_chunk.push_back(mgr->create_app());
-                    const size_t hid_off = c * 4 * (inter / qwen3_5vl_acc16::K_SLICE) * qwen3_5vl_acc16::HID_REGION_BYTES;
+                    // up_chunk[c] and down_chunk[c] are queued strictly in pairs on the single NPU queue, so each
+                    // chunk can reuse offset 0 of hidq (keeping the ~6.9 MB intermediate hot in L3 across chunks).
+                    const size_t hid_off = sh ? 0 : c * 4 * (inter / qwen3_5vl_acc16::K_SLICE) * qwen3_5vl_acc16::HID_REGION_BYTES;
                     qwen3_5vl_acc16::gen_mm(up_chunk[c].seq(), R, desc->D, {{2 * inter, hid_off / 2}}, desc->get_upgate_offset(), 5,
                                             qwen3_5vl_acc16::x_bytes(c * R, desc->D), false, sh);
                     qwen3_5vl_acc16::gen_mm(down_chunk[c].seq(), R, inter, {{desc->D, c * R * desc->D}}, desc->get_down_offset(), 0,
@@ -1992,7 +1987,7 @@ struct qwen3_5vl_mlp_prefill_context{
             }
             L_old = L_padded;
             if (!bo_reuse || L_padded > bo_cap_L) {
-                const size_t n = qwen3_5vl_acc16::hid_bytes(L_padded, inter);
+                const size_t n = sh ? qwen3_5vl_acc16::hid_bytes_s(L_padded, inter) : qwen3_5vl_acc16::hid_bytes(L_padded, inter);
                 hidq = this->upgate_proj.create_bo_buffer<u8>(n);
                 // the host never touches hidq again: write the memset's dirty lines back before the array fills it
                 memset(hidq.data(), 0, n);

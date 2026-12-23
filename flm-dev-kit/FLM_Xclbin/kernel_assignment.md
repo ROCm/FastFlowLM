@@ -793,10 +793,14 @@ causal flash attention (sliding window or full, 4 query heads per round); the ho
 RoPE and the output gate in between. Without `prefill_overlay.xclbin` the prompt is prefilled on the
 host. The final norm and the Q4_K lm_head (202,752 padded rows) run on `lm_head.xclbin`, 32 cores, in
 their own hardware context; the embedding and the logit soft cap run on the host (without
-`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16.xclbin` in the folder (the Qwen3.5
-`dequant_mm_bfp16_acc16_512x1024` build, its own hardware context) the prompt's k|v|q|gate, o, up|gate +
-SwiGLU and down projections run on it, reading the decode Q4_K weights in place, and the overlay keeps the
-attention; `MUSE_NO_ACC16=1` turns it off.
+`lm_head.xclbin`, the lm_head runs on the host too). With `mm_acc16s.xclbin` (the Qwen3.5
+`dequant_mm_bfp16_acc16_512x1024` SHARE build, falling back to `mm_acc16.xclbin` with `MUSE_NO_ACC16_SHARE=1`
+or if absent) the prompt's k|v|q|gate, o, up|gate + SwiGLU and down projections run on it, reading the decode
+Q4_K weights in place; `MUSE_NO_ACC16=1` turns it off. `muse_prefill.switches` is not a kernel: it packs the
+aie2p-launchlib control-packet switches that run the overlay's 32-core attention inside the hardware context
+of `mm_acc16s.xclbin` (eliminating the two context switches per layer between matmul and attention;
+`MUSE_PREFILL_NO_SWITCH=1` turns it off and falls back to `prefill_overlay.xclbin`, which also handles HRX,
+preemption, and short tail chunks).
 
 Images and video go through the engine's own vision tower (50 ViT layers, 1,536 wide, head dim 96), set up
 on the first image. Its linears (patch embedding, q|k|v, o, fc1 + GELU, fc2, the 6,144 -> 4,096 -> 4,096
@@ -823,6 +827,8 @@ both; see its README). The XRT engine only.
 | `layer.xclbin` | `xclbins-MuseGlimmer_dense_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MuseGlimmer_lm_head_npu_bin` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `muse_prefill.switches` | `xclbins-MuseGlimmer_prefill_switches` | Peano |
 | `muse_verify.switches` | `xclbins-MuseGlimmer_verify_switches` | Peano |
 | `muse_vision.switches` | `xclbins-MuseGlimmer_vision_switches` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MuseGlimmer_prefill_overlay` | Peano |
@@ -844,7 +850,7 @@ and MLP on `vision_gemm.xclbin` (`bfp16_gemm`, GLU and GELU builds) and its atte
 `Qwen4/vision_switches`, which also packs `q4m_vis.switches`, the control-packet switches that run the attention
 in the GEMM's hardware context (see `Qwen4/vision_switches/README.md`). Without them the engine falls back to
 `vision_mm.xclbin` and `vision_attn.xclbin` (`Q4M_VIS_VG=0`, `Q4M_VIS_VA2=0`).
-Speculative decoding (`qwen4-dflash2:35b-a3b`, which uses this folder) adds `verify.xclbin`: the matmuls of
+Speculative decoding (`qwen4-dflash2:35b-a3b` and `qwen4-lowmem-dflash2:35b-a3b`, which use this folder) adds `verify.xclbin`: the matmuls of
 a block of 8 tokens (Q8_0 and Q4_K, the routed experts of the 8 rows at once), on the decode's buffers.
 A prefill's dense attention (the tokens before the first sparse selection, 256 or more) runs on Qwen3.5's
 chunked bfp16 gated-attention kernel (dh 256, 16 query heads over 2 kv heads); the gate stays on the host.

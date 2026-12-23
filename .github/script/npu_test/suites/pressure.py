@@ -1,10 +1,12 @@
-"""Pressure: one model hammered by four clients for 5 to 10 minutes, with a
-short performance reading, so a model or perf pull request needs no separate
+"""Pressure: concurrent stability, memory leak and determinism checks on Linux
+and Windows, XRT and HRX, so a model or perf pull request needs no separate
 pressure run.
 
-Per model (plan.py Plan.pressure: on a pull request the chat models its Test
-models line names or it adds, at most PRESSURE_MAX_MODELS; nightly a few fixed
-ones), on one server with the default settings:
+Chat models (plan.py Plan.pressure: on a pull request the chat models its Test
+models line names or it adds, else up to PRESSURE_MAX_MODELS touched chat
+models or a small fallback on shared changes; nightly a rotating weekday
+architecture set, or a single model on Sunday for a 30-45 minute weekly soak),
+on one server with the default settings:
 
   reference        greedy prompts (GSM8K, code, with think on when the model
                    has a switch, a picture for a vision model), each plain and
@@ -16,24 +18,35 @@ ones), on one server with the default settings:
                    server reports them. Never fails: merge_reports.py warns when
                    Windows and Linux on the same machine kind and runtime differ
                    by more than PERF_GAP.
-  hammer           four threads until each kind of request reaches MIN_COUNTS,
-                   at least MIN_SECONDS (time-dependent faults: an HRX semaphore
-                   fault came after 1.7 to 10 minutes), at most MAX_SECONDS: the
-                   short greedy prompts (must match the reference); long prompts
-                   at three lengths up to near the context, a multi-turn and a
-                   sampled one; prefill hang-ups (dropped after 0.05-0.6 s) then
-                   a short request; decode hang-ups (after 5-40 chunks), and a
-                   switch to a small model (PRESSURE_PARTNERS) and back. Fails on
-                   a changed greedy answer, an HTTP error other than 503 (queue
-                   full), a request over REQUEST_SECONDS, a dead server, a kind
-                   still at 0, server memory growth over RSS_MAX_GROWTH_GB or the
-                   machine under MIN_FREE_GB free (the threads stop at once: a
-                   leak must not take a shared runner down). A kind below its
-                   minimum but above 0 warns.
+  hammer           four threads until each kind of request reaches MIN_COUNTS
+                   (SOAK_MIN_COUNTS on Sunday's weekly soak), at least
+                   MIN_SECONDS (SOAK_MIN_SECONDS on Sunday), at most MAX_SECONDS
+                   (SOAK_MAX_SECONDS on Sunday): the short greedy prompts (must
+                   match the reference); long prompts at three lengths up to
+                   near the context, a multi-turn and a sampled one; prefill
+                   hang-ups (dropped after 0.05-0.6 s) then a short request;
+                   decode hang-ups (after 5-40 chunks), and a switch to a small
+                   model (PRESSURE_PARTNERS) and back. Fails on a changed greedy
+                   answer, an HTTP error other than 503 (queue full), a request
+                   over REQUEST_SECONDS, a dead server, a kind still at 0,
+                   server memory growth over RSS_MAX_GROWTH_GB or the machine
+                   under MIN_FREE_GB free (the threads stop at once: a leak must
+                   not take a shared runner down). A kind below its minimum but
+                   above 0 warns.
   reference-after  the reference again: it must not have changed.
 
-It runs in the chat part of the portable test jobs (run.py with_pressure), on
-Linux and Windows, XRT and HRX; by hand: run.py --suites pressure.
+Non-chat models (plan.py Plan.pressure_nonchat: ASR, embedding, rerank and TTS
+models named/added/touched on a PR, plus one rotating model Mon-Sat nightly):
+
+  nonchat-reference        baseline deterministic responses for the model kind.
+  nonchat-hammer           three threads for NONCHAT_MIN_SECONDS to
+                           NONCHAT_MAX_SECONDS (2 to 3 minutes) checking
+                           determinism, HTTP errors, server liveness and memory
+                           growth (NONCHAT_RSS_MAX_GROWTH_GB / MIN_FREE_GB).
+  nonchat-reference-after  the baseline again: it must not have changed.
+
+It runs in the portable test jobs (run.py with_pressure), on Linux and Windows,
+XRT and HRX; by hand: run.py --suites pressure.
 """
 
 from __future__ import annotations
@@ -42,6 +55,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import statistics
@@ -49,12 +63,15 @@ import subprocess
 import threading
 import time
 
+from . import asr as asr_suite
+from . import embedding as embedding_suite
 from ..client import HttpError
-from ..harness import WARN, Result, ServerGone, expect, warn
+from ..harness import WARN, Result, ServerGone, expect, skip, warn
+from ..plan import pressure_nonchat_kind
 from ..server import ServerError
 
 NAME = "pressure"
-DESCRIPTION = "4 clients for 5-10 min per Test models model: answers stable, no leak, a light perf reading"
+DESCRIPTION = "Concurrent stability, leak and determinism pressure (chat 5-10 min / Sun 30-45 min soak; non-chat 2-3 min)"
 
 GREEDY = {"temperature": 0, "top_k": 1, "top_p": 1.0}
 SAMPLED = {"temperature": 0.8, "top_p": 0.95}
@@ -79,8 +96,19 @@ MIN_COUNTS = {"greedy": 8, "long": 3, "multiturn": 2, "sampled": 2, "prefill_can
               "switch": 2}
 MIN_SECONDS = 300
 MAX_SECONDS = 600
+# Sunday weekly soak (plan.pressure_is_weekly_soak()): 30 to 45 minutes on one
+# representative model per OS x runtime to catch slow leaks and drift that a
+# 5-10 minute run cannot reach.
+SOAK_MIN_COUNTS = {"greedy": 30, "long": 12, "multiturn": 8, "sampled": 8,
+                   "prefill_cancel": 25, "decode_cancel": 25, "switch": 8}
+SOAK_MIN_SECONDS = 1800
+SOAK_MAX_SECONDS = 2700
 REQUEST_SECONDS = 300
-RSS_MAX_GROWTH_GB = 4.0   # normal KV and cache growth is about 2 GB
+# flm serve's default prefix slot cache budget is 4 GiB (kDefaultPrefixCacheMiB = 4096),
+# on top of demand-paged long-context KV/scratch buffers and transient allocator churn
+# during large snapshot replacement or partner model switches.
+RSS_MAX_GROWTH_GB = 6.0
+RSS_OVER_LIMIT_SAMPLES = 2
 MIN_FREE_GB = 2.0
 # Long prompts in words (about 1.1 tokens each), the longest well inside the context.
 LONG_WORDS = (1900, 7000, 14000)
@@ -90,6 +118,36 @@ PERF_RUNS = 3
 # Windows vs Linux, same model, runtime and machine kind (merge_reports.py).
 PERF_GAP = 0.25
 
+# Light concurrent pressure for non-chat models (ASR, embedding, rerank, TTS):
+# 3 threads for 2 to 3 minutes, memory watchdog, and determinism checks.
+NONCHAT_MIN_SECONDS = 120
+NONCHAT_MAX_SECONDS = 180
+NONCHAT_THREADS = 3
+NONCHAT_MIN_REQUESTS = 12
+NONCHAT_REQUEST_SECONDS = 180
+NONCHAT_RSS_MAX_GROWTH_GB = 2.0
+ASR_CLIPS = ("asr_eval/en-short-00.mp3", "asr_eval/en-short-01.mp3")
+EMBED_INPUTS = (
+    embedding_suite.SINGLE_INPUT,
+    list(embedding_suite.BATCH_INPUTS),
+)
+RERANK_QUERY = "What accelerates matrix multiplication on local hardware?"
+RERANK_DOCS = [
+    "The NPU accelerates matrix multiplication for local language models.",
+    "She poured the tea into a chipped porcelain cup.",
+    "Quantized weights reduce memory bandwidth during inference.",
+]
+RERANK_SCORE_TOLERANCE = 1e-3
+TTS_TEXTS = (
+    "The quick brown fox jumps over the lazy dog.",
+    "Seven old mills stood beside the stone river.",
+)
+TTS_SEED = 7
+TTS_MAX_NEW_TOKENS = 40
+TTS_REF_CLIP = "asr_eval/en-short-00.mp3"
+TTS_REF_TEXT = ("Romanticism had a large element of cultural determinism, "
+                "drawn from writers such as Goethe, Fichte, and Schlegel.")
+
 
 def run(ctx) -> None:
     models = ctx.plan.pressure()
@@ -97,19 +155,27 @@ def run(ctx) -> None:
         ctx.record(Result(NAME, "not-hammered", WARN, model_id,
                           f"at most {len(models)} models a job: name it first on the Test models line, "
                           f"or run the suite by hand"))
-    if not models:
-        return
-    try:
-        with ctx.server(NAME) as server:
-            for index, model_id in enumerate(models):
-                try:
-                    _model_cases(ctx, server, ctx.plan.model(model_id), ctx.plan.pressure_partner(model_id))
-                except ServerGone as exc:
-                    ctx.not_attempted(NAME, models[index + 1:], str(exc))
-                    raise
-    except ServerError as exc:
-        ctx.not_attempted(NAME, models, f"server did not start: {exc}")
-        raise
+    nonchat = ctx.plan.pressure_nonchat()
+    for model_id in ctx.plan.pressure_nonchat_left_out():
+        ctx.record(Result(NAME, "not-hammered", WARN, model_id,
+                          f"at most {len(nonchat)} non-chat models a job: name it first on the Test models line, "
+                          f"or run the suite by hand"))
+    weekly_soak = ctx.plan.pressure_is_weekly_soak()
+    if models:
+        try:
+            with ctx.server(NAME) as server:
+                for index, model_id in enumerate(models):
+                    try:
+                        _model_cases(ctx, server, ctx.plan.model(model_id), ctx.plan.pressure_partner(model_id),
+                                     weekly_soak=weekly_soak)
+                    except ServerGone as exc:
+                        ctx.not_attempted(NAME, models[index + 1:], str(exc))
+                        raise
+        except ServerError as exc:
+            ctx.not_attempted(NAME, models, f"server did not start: {exc}")
+            raise
+    if nonchat:
+        _run_nonchat(ctx, nonchat)
 
 
 def text_of(reply) -> str:
@@ -255,9 +321,12 @@ def digest(texts: dict) -> dict:
     return {k: hashlib.sha1(v.encode("utf-8")).hexdigest()[:12] for k, v in texts.items()}
 
 
-def _model_cases(ctx, server, model, partner: str) -> None:
+def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False) -> None:
     session = _Run(ctx, server, model, partner)
     where = dict(host(), runtime="hrx" if "hrx" in ctx.label else "xrt")
+    min_counts = SOAK_MIN_COUNTS if weekly_soak else MIN_COUNTS
+    min_seconds = SOAK_MIN_SECONDS if weekly_soak else MIN_SECONDS
+    max_seconds = SOAK_MAX_SECONDS if weekly_soak else MAX_SECONDS
     ref: dict = {}
     with ctx.case(NAME, "reference", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
         ref, problems = session.reference()
@@ -295,14 +364,15 @@ def _model_cases(ctx, server, model, partner: str) -> None:
 
     stopped = False
     with ctx.case(NAME, "hammer", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
-        counts, errors, growth = _hammer(session, ref)
-        case.data.update(counts=counts, rss_growth_gb=growth)
+        counts, errors, growth = _hammer(session, ref, min_seconds=min_seconds, max_seconds=max_seconds,
+                                         min_counts=min_counts)
+        case.data.update(counts=counts, rss_growth_gb=growth, weekly_soak=weekly_soak)
         stopped = any("threads stopped" in e for e in errors)
         expect(server.alive(), "flm serve died under the hammer")
         expect(not errors, f"{len(errors)} errors: " + "; ".join(errors[:5]))
-        need = {k: v for k, v in MIN_COUNTS.items() if k != "switch" or partner}
+        need = {k: v for k, v in min_counts.items() if k != "switch" or partner}
         expect(all(counts[k] for k in need), "no request of " + ", ".join(k for k in need if not counts[k])
-               + f" in {MAX_SECONDS} s")
+               + f" in {max_seconds} s")
         short = [f"{k} {counts[k]} of {v}" for k, v in need.items() if counts[k] < v]
         if short:
             warn("below the minimum in the time cap: " + ", ".join(short))
@@ -317,19 +387,21 @@ def _model_cases(ctx, server, model, partner: str) -> None:
             f"{k} {again.get(k, '')[-60:]!r} (was {ref[k][-60:]!r})" for k in changed))
 
 
-def _hammer(session: _Run, ref: dict) -> tuple[dict, list[str], float | None]:
+def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_seconds: float = MAX_SECONDS,
+            min_counts: dict | None = None, poll_interval: float = 5.0) -> tuple[dict, list[str], float | None]:
     """The four threads; (counts, errors, server memory growth in GB)."""
+    target_counts = MIN_COUNTS if min_counts is None else min_counts
     pid = session.server.proc.pid if session.server.proc else None
     rss0 = rss_kb(pid)
     started = time.monotonic()
-    end = started + MAX_SECONDS
+    end = started + max_seconds
     lock = threading.Lock()
-    counts = dict.fromkeys(MIN_COUNTS, 0)
+    counts = dict.fromkeys(target_counts, 0)
     counts["busy"] = 0
     errors: list[str] = []
     stop = threading.Event()
     short = sorted(k for k, v in session.prompts.items() if v[1] <= THINK_TOKENS)
-    need = {k: v for k, v in MIN_COUNTS.items() if k != "switch" or session.partner}
+    need = {k: v for k, v in target_counts.items() if k != "switch" or session.partner}
 
     def done() -> bool:
         return stop.is_set() or time.monotonic() >= end or len(errors) >= 20
@@ -407,18 +479,23 @@ def _hammer(session: _Run, ref: dict) -> tuple[dict, list[str], float | None]:
     for t in threads:
         t.start()
     last_line = 0.0
+    rss_over_limit = 0
     while any(t.is_alive() for t in threads):
         now = time.monotonic()
-        if now >= started + MIN_SECONDS and all(counts[k] >= v for k, v in need.items()):
+        if now >= started + min_seconds and all(counts[k] >= v for k, v in need.items()):
             stop.set()
         if not stop.is_set():
             rss, free = rss_kb(pid), avail_kb()
             if rss0 and rss and (rss - rss0) / 1e6 > RSS_MAX_GROWTH_GB:
-                with lock:
-                    errors.append(f"server memory grew {(rss - rss0) / 1e6:+.2f} GB, over "
-                                  f"{RSS_MAX_GROWTH_GB:g}: threads stopped")
-                stop.set()
-            elif free is not None and free < MIN_FREE_GB * 1e6:
+                rss_over_limit += 1
+                if rss_over_limit >= RSS_OVER_LIMIT_SAMPLES:
+                    with lock:
+                        errors.append(f"server memory grew {(rss - rss0) / 1e6:+.2f} GB, over "
+                                      f"{RSS_MAX_GROWTH_GB:g}: threads stopped")
+                    stop.set()
+            else:
+                rss_over_limit = 0
+            if not stop.is_set() and free is not None and free < MIN_FREE_GB * 1e6:
                 with lock:
                     errors.append(f"machine memory low ({free / 1e6:.1f} GB free, under {MIN_FREE_GB:g}): "
                                   f"threads stopped")
@@ -430,11 +507,301 @@ def _hammer(session: _Run, ref: dict) -> tuple[dict, list[str], float | None]:
         if now > end + 2 * REQUEST_SECONDS:
             errors.append("threads did not finish")
             break
-        time.sleep(5)
+        time.sleep(poll_interval)
     rss = rss_kb(pid)
     growth = round((rss - rss0) / 1e6, 2) if rss0 and rss else None
     if growth is not None and growth > RSS_MAX_GROWTH_GB and not any("threads stopped" in e for e in errors):
         errors.append(f"server memory grew {growth:+.2f} GB, over {RSS_MAX_GROWTH_GB:g} (a leak?)")
     print(f"  [pressure] {session.model.id}: {counts} in {time.monotonic() - started:.0f}s, "
+          f"memory growth {growth} GB", flush=True)
+    return counts, errors, growth
+
+
+# -- non-chat pressure (ASR, embedding, rerank, TTS) --------------------------
+
+def nonchat_server_args(model) -> list[str]:
+    """Server arguments matching suites/{asr,embedding,rerank,tts}.py."""
+    kind = pressure_nonchat_kind(model)
+    if kind == "asr":
+        return ["-a", "1"] if model.family == "whisper-v3" else ["-a", model.id]
+    if kind == "embedding":
+        return ["-e", "1"]
+    return [model.id]
+
+
+class _NonChatRun:
+    """One non-chat model on its server: deterministic probes and comparisons."""
+
+    def __init__(self, ctx, server, model):
+        self.ctx = ctx
+        self.server = server
+        self.model = model
+        self.kind = pressure_nonchat_kind(model)
+        self.tts_clone = False
+        if self.kind == "asr":
+            self.clips = [(path.name, path.read_bytes()) for path in (ctx.asset(p) for p in ASR_CLIPS)]
+            self.input_count = len(self.clips)
+        elif self.kind == "embedding":
+            self.input_count = len(EMBED_INPUTS)
+        elif self.kind == "rerank":
+            self.queries = [
+                (RERANK_QUERY, list(RERANK_DOCS)),
+                (RERANK_QUERY, list(reversed(RERANK_DOCS))),
+            ]
+            self.input_count = len(self.queries)
+        elif self.kind == "tts":
+            self.input_count = len(TTS_TEXTS)
+            self._ref_audio_b64: str | None = None
+        else:
+            raise ValueError(f"not a non-chat pressure model: {model.id} ({model.family})")
+
+    def _tts_ref_audio(self) -> str:
+        if self._ref_audio_b64 is None:
+            self._ref_audio_b64 = base64.b64encode(self.ctx.asset(TTS_REF_CLIP).read_bytes()).decode("ascii")
+        return self._ref_audio_b64
+
+    def _tts_request(self, text: str, *, clone: bool) -> bytes:
+        payload = {
+            "model": self.model.id,
+            "input": text,
+            "seed": TTS_SEED,
+            "max_new_tokens": TTS_MAX_NEW_TOKENS,
+            "response_format": "wav",
+        }
+        if clone:
+            payload["ref_audio"] = self._tts_ref_audio()
+            payload["ref_text"] = TTS_REF_TEXT
+        else:
+            payload["voice"] = "ryan"
+        _, raw = self.server.client.post_raw(
+            "/v1/audio/speech", json.dumps(payload).encode("utf-8"),
+            "application/json", timeout=NONCHAT_REQUEST_SECONDS,
+        )
+        expect(len(raw) >= 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE",
+               f"not a WAV response ({len(raw)} bytes, head={raw[:16]!r})")
+        return raw
+
+    def probe(self, index: int):
+        """Send one deterministic request for input `index` and return its comparable value."""
+        client = self.server.client
+        if self.kind == "asr":
+            name, data = self.clips[index % len(self.clips)]
+            _, raw = client.post_multipart(
+                "/v1/audio/transcriptions", {"model": self.model.id},
+                {"file": (name, data, "audio/mpeg")}, timeout=NONCHAT_REQUEST_SECONDS,
+            )
+            try:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                body = None
+            expect(isinstance(body, dict) and "error" not in body,
+                   f"bad transcription reply: {raw[:160]!r}")
+            text = (body.get("text") or "").strip()
+            expect(bool(text), f"empty transcript for {name}")
+            return text
+
+        if self.kind == "embedding":
+            inp = EMBED_INPUTS[index % len(EMBED_INPUTS)]
+            body = client.post_json("/v1/embeddings", {"model": self.model.id, "input": inp},
+                                    timeout=NONCHAT_REQUEST_SECONDS)
+            data = body.get("data") if isinstance(body, dict) else None
+            expect(isinstance(data, list) and data, f"no embedding data in reply: {str(body)[:160]}")
+            vectors = []
+            for i, item in enumerate(data):
+                vec = item.get("embedding")
+                expect(isinstance(vec, list) and vec, f"data[{i}] has no embedding vector")
+                expect(all(isinstance(x, (int, float)) and math.isfinite(x) for x in vec),
+                       f"data[{i}] has non-finite embedding value")
+                expect(item.get("index") == i, f"data[{i}] has index {item.get('index')!r}")
+                vectors.append(vec)
+            return vectors
+
+        if self.kind == "rerank":
+            query, docs = self.queries[index % len(self.queries)]
+            body = client.post_json("/v1/rerank", {"model": self.model.id, "query": query, "documents": docs},
+                                    timeout=NONCHAT_REQUEST_SECONDS)
+            results = body.get("results") if isinstance(body, dict) else None
+            expect(isinstance(results, list) and len(results) == len(docs),
+                   f"unexpected rerank results: {str(body)[:160]}")
+            scored = []
+            for item in results:
+                idx = item.get("index")
+                score = item.get("relevance_score")
+                expect(isinstance(idx, int) and isinstance(score, (int, float)) and math.isfinite(score),
+                       f"bad rerank entry: {item!r}")
+                scored.append((idx, float(score)))
+            return scored
+
+        # tts
+        text = TTS_TEXTS[index % len(TTS_TEXTS)]
+        try:
+            raw = self._tts_request(text, clone=self.tts_clone)
+        except HttpError as exc:
+            if not self.tts_clone and exc.status == 400 and ("ref_audio" in exc.body or "clone" in exc.body.lower()):
+                raw = self._tts_request(text, clone=True)
+                self.tts_clone = True
+            else:
+                raise
+        return (len(raw), hashlib.sha1(raw).hexdigest())
+
+    def compare(self, ref, got) -> str | None:
+        """None if `got` matches `ref`, else a short description of the drift."""
+        if self.kind == "asr":
+            ok, detail = asr_suite.same_text(ref, got)
+            return None if ok else f"transcript drifted ({detail}): {got[-80:]!r} vs {ref[-80:]!r}"
+        if self.kind == "embedding":
+            if len(ref) != len(got):
+                return f"vector count {len(got)} != {len(ref)}"
+            for i, (a, b) in enumerate(zip(ref, got)):
+                if len(a) != len(b):
+                    return f"vector[{i}] dim {len(b)} != {len(a)}"
+                sim = embedding_suite.cosine(a, b)
+                if sim < embedding_suite.MIN_DETERMINISTIC_COSINE:
+                    return f"vector[{i}] cosine {sim:.6f} < {embedding_suite.MIN_DETERMINISTIC_COSINE}"
+            return None
+        if self.kind == "rerank":
+            if [i for i, _ in ref] != [i for i, _ in got]:
+                return f"rerank order {[i for i, _ in got]} != {[i for i, _ in ref]}"
+            for (idx, sa), (_, sb) in zip(ref, got):
+                if abs(sa - sb) > RERANK_SCORE_TOLERANCE:
+                    return f"rerank doc {idx} score {sb:.6f} != {sa:.6f}"
+            return None
+        # tts: (byte_len, sha1)
+        if ref != got:
+            return f"wav digest {got} != {ref}"
+        return None
+
+
+def _run_nonchat(ctx, nonchat: list[str]) -> None:
+    for index, model_id in enumerate(nonchat):
+        model = ctx.plan.model(model_id)
+        args = nonchat_server_args(model)
+        try:
+            with ctx.server(f"{NAME}-{pressure_nonchat_kind(model)}", args) as server:
+                _nonchat_cases(ctx, server, model)
+        except ServerGone as exc:
+            ctx.not_attempted(NAME, nonchat[index + 1:], str(exc))
+            raise
+        except ServerError as exc:
+            ctx.not_attempted(NAME, nonchat[index:], f"server did not start: {exc}")
+            raise
+
+
+def _nonchat_cases(ctx, server, model) -> None:
+    session = _NonChatRun(ctx, server, model)
+    where = dict(host(), runtime="hrx" if "hrx" in ctx.label else "xrt")
+    ref: list = []
+    with ctx.case(NAME, "nonchat-reference", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
+        try:
+            ref = [session.probe(i) for i in range(session.input_count)]
+        except HttpError as exc:
+            if session.kind == "tts" and exc.status == 400 and ("ref_audio" in exc.body or "clone" in exc.body.lower()):
+                skip(f"{model.id}: voice-clone TTS not supported on /v1/audio/speech yet")
+            raise
+        case.data.update(where, kind=session.kind, inputs=len(ref))
+    if not ref:
+        return
+
+    stopped = False
+    with ctx.case(NAME, "nonchat-hammer", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
+        counts, errors, growth = _nonchat_hammer(session, ref)
+        case.data.update(kind=session.kind, counts=counts, rss_growth_gb=growth)
+        stopped = any("threads stopped" in e for e in errors)
+        expect(server.alive(), "flm serve died under non-chat pressure")
+        expect(not errors, f"{len(errors)} errors: " + "; ".join(errors[:5]))
+        expect(counts["ok"] > 0, f"no successful {session.kind} request in {NONCHAT_MAX_SECONDS} s")
+        if counts["ok"] < NONCHAT_MIN_REQUESTS:
+            warn(f"below the minimum in the time cap: ok {counts['ok']} of {NONCHAT_MIN_REQUESTS}")
+    if stopped or not server.alive():
+        return
+
+    with ctx.case(NAME, "nonchat-reference-after", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
+        problems = []
+        for i, expected in enumerate(ref):
+            again = session.probe(i)
+            diff = session.compare(expected, again)
+            if diff:
+                problems.append(f"input[{i}]: {diff}")
+        expect(not problems, "changed after non-chat pressure: " + "; ".join(problems))
+
+
+def _nonchat_hammer(session: _NonChatRun, ref: list, *, min_seconds: float = NONCHAT_MIN_SECONDS,
+                    max_seconds: float = NONCHAT_MAX_SECONDS, threads: int = NONCHAT_THREADS,
+                    min_requests: int = NONCHAT_MIN_REQUESTS,
+                    rss_max_growth_gb: float = NONCHAT_RSS_MAX_GROWTH_GB,
+                    poll_interval: float = 5.0) -> tuple[dict, list[str], float | None]:
+    """Concurrent non-chat pressure loop; (counts, errors, server memory growth in GB)."""
+    pid = session.server.proc.pid if session.server.proc else None
+    rss0 = rss_kb(pid)
+    started = time.monotonic()
+    end = started + max_seconds
+    lock = threading.Lock()
+    counts = {"ok": 0, "busy": 0}
+    errors: list[str] = []
+    stop = threading.Event()
+
+    def done() -> bool:
+        return stop.is_set() or time.monotonic() >= end or len(errors) >= 20
+
+    def worker(seed: int) -> None:
+        r = random.Random(seed)
+        while not done():
+            t = time.monotonic()
+            idx = r.randrange(len(ref))
+            try:
+                got = session.probe(idx)
+                diff = session.compare(ref[idx], got)
+                if diff:
+                    with lock:
+                        errors.append(f"{session.kind}[{idx}]: {diff}")
+                with lock:
+                    counts["ok"] += 1
+            except HttpError as exc:
+                if exc.status == 503:
+                    with lock:
+                        counts["busy"] += 1
+                    time.sleep(0.5)
+                else:
+                    with lock:
+                        errors.append(f"{session.kind}[{idx}]: HTTP {exc.status} {str(exc)[:120]}")
+            except Exception as exc:  # noqa: BLE001 - every failure is an error to report
+                with lock:
+                    errors.append(f"{session.kind}[{idx}]: {type(exc).__name__}: {str(exc)[:120]} "
+                                  f"after {time.monotonic() - t:.0f}s")
+
+    workers = [threading.Thread(target=worker, args=(200 + i,), daemon=True) for i in range(threads)]
+    for w in workers:
+        w.start()
+    last_line = 0.0
+    while any(w.is_alive() for w in workers):
+        now = time.monotonic()
+        if now >= started + min_seconds and counts["ok"] >= min_requests:
+            stop.set()
+        if not stop.is_set():
+            rss, free = rss_kb(pid), avail_kb()
+            if rss0 and rss and (rss - rss0) / 1e6 > rss_max_growth_gb:
+                with lock:
+                    errors.append(f"server memory grew {(rss - rss0) / 1e6:+.2f} GB, over "
+                                  f"{rss_max_growth_gb:g}: threads stopped")
+                stop.set()
+            elif free is not None and free < MIN_FREE_GB * 1e6:
+                with lock:
+                    errors.append(f"machine memory low ({free / 1e6:.1f} GB free, under {MIN_FREE_GB:g}): "
+                                  f"threads stopped")
+                stop.set()
+            if now - last_line >= 30:
+                last_line = now
+                print(f"  [pressure:{session.kind}] {session.model.id} {now - started:.0f}s {counts} "
+                      f"errors {len(errors)} rss {rss} kB"
+                      + ("" if free is None else f" free {free / 1e6:.1f} GB"), flush=True)
+        if now > end + 2 * NONCHAT_REQUEST_SECONDS:
+            errors.append("threads did not finish")
+            break
+        time.sleep(poll_interval)
+    rss = rss_kb(pid)
+    growth = round((rss - rss0) / 1e6, 2) if rss0 and rss else None
+    if growth is not None and growth > rss_max_growth_gb and not any("threads stopped" in e for e in errors):
+        errors.append(f"server memory grew {growth:+.2f} GB, over {rss_max_growth_gb:g} (a leak?)")
+    print(f"  [pressure:{session.kind}] {session.model.id}: {counts} in {time.monotonic() - started:.0f}s, "
           f"memory growth {growth} GB", flush=True)
     return counts, errors, growth

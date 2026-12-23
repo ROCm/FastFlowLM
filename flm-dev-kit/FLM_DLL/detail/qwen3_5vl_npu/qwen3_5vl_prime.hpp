@@ -155,7 +155,13 @@ struct qwen3_5vl_prime {
                 const int ntiles = d_loc / 8;
                 #pragma omp parallel num_threads(a::PACK_THREADS)
                 {
-                    std::vector<float> row_f((size_t)d_loc);
+                    alignas(64) float row_stack[8192];
+                    std::vector<float> row_heap;
+                    float* row_f = row_stack;
+                    if (d_loc > 8192) {
+                        row_heap.resize((size_t)d_loc);
+                        row_f = row_heap.data();
+                    }
                     const __m512i hi_mask = _mm512_set1_epi32((int)0xFFFF0000u);
                     #pragma omp for schedule(static)
                     for (int gi = g0; gi < g1; gi++) {
@@ -174,14 +180,14 @@ struct qwen3_5vl_prime {
                                         16));
                                     v = _mm512_add_ps(v, vp);
                                 }
-                                _mm512_storeu_ps(row_f.data() + i, v);
+                                _mm512_storeu_ps(row_f + i, v);
                                 sxx = _mm512_fmadd_ps(v, v, sxx);
                             }
                             const float inv = 1.0f / std::sqrt(_mm512_reduce_add_ps(sxx) / (float)d_loc + 1e-6f);
                             const __m512 vinv = _mm512_set1_ps(inv);
                             uint8_t* d = gdst + (size_t)r * 9;
                             for (int i = 0; i < d_loc; i += 16, d += 2 * a::TILE_BYTES) {
-                                __m512 y = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(row_f.data() + i), vinv),
+                                __m512 y = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(row_f + i), vinv),
                                                          _mm512_loadu_ps(hw + i));
                                 a::pack16u(_mm512_and_si512(_mm512_castps_si512(y), hi_mask), d, d + a::TILE_BYTES);
                             }
@@ -235,23 +241,24 @@ struct qwen3_5vl_prime {
             tick("norm pack");
             kv_app(ykv, hq, w);
         } else {
-            // per 512 rows: fc of every chunk (all K parts) queued; a chunk's norm on the host while the array runs the
-            // next chunk's fc or the previous chunk's k / v, then its k / v queued
-            const int R = (int)a::ROUND_M, chunks = (n + R - 1) / R;
+            // per 512-row chunk: fc of every chunk (all K parts) queued; a chunk's norm on the host while the array
+            // runs the next chunk's fc or the previous chunk's k / v, then its k / v queued
+            const int R = (int)a::ROUND_M, nch = (n + R - 1) / R;
             std::vector<run_t> fc_runs, kv_runs;
-            fc_runs.reserve((size_t)chunks * P);
-            kv_runs.reserve((size_t)chunks);
-            for (int c = 0; c < chunks; c++) {
+            fc_runs.reserve((size_t)nch * P);
+            kv_runs.reserve((size_t)nch);
+            for (int c = 0; c < nch; c++) {
                 for (int p = 0; p < P; p++) {
                     fc_runs.push_back(fc_chunk[(size_t)c * P + p].create_run(yfc, xq, w));
                     fc_runs.back().start();
                 }
             }
-            for (int c = 0; c < chunks; c++) {
+            for (int c = 0; c < nch; c++) {
                 const int r0 = c * R, r1 = std::min(n, r0 + R);
                 for (int p = 0; p < P; p++) {
                     flm::npu::wait_for_completion(fc_runs[(size_t)c * P + p], "prime_fc");
-                    yfc.sync_range_from_device_exact(((size_t)p * cap_rows + r0) * D * sizeof(bf16), (size_t)(r1 - r0) * D * sizeof(bf16));
+                    yfc.sync_range_from_device_exact(((size_t)p * cap_rows + r0) * D * sizeof(bf16),
+                                                     (size_t)(r1 - r0) * D * sizeof(bf16));
                 }
                 norm_pack(r0 / 8, (r1 + 7) / 8);
                 kv_runs.push_back(kv_chunk[c].create_run(ykv, hq, w));
