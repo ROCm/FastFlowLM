@@ -213,7 +213,8 @@
         "lfm2:2.6b",
         "lfm2-trans:2.6b",
         "lfm2.5-it:1.2b",
-        "lfm2.5-tk:1.2b"
+        "lfm2.5-tk:1.2b",
+        "lfm2.5-tk:2.6b"
       ],
       "uses": []
     },

@@ -45,7 +45,7 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
     size_t kv_cache_size = desc.get_kv_cache_size(MAX_L);
 
     lm_head_weights = lm_head.create_bo_buffer<u8>(desc.get_lm_head_w_size());
-    logits = lm_head.create_bo_buffer<bf16>(desc.vocab_size);
+    logits = lm_head.create_bo_buffer<bf16>(desc.vocab_padded);
     final_rms_weight = lm_head.create_bo_buffer<bf16>(D);
 
     for (uint32_t i = 0; i < num_hidden_layers; i++){
@@ -141,7 +141,12 @@ buffer<bf16> lfm2_npu::Impl::forward(int ids){
 
     flm::npu::wait_for_completion(lm_head_run, "lm_head_run");
     this->logits.sync_from_device();
-    return this->logits;
+    return this->word_logits();
+}
+
+buffer<bf16> lfm2_npu::Impl::word_logits(){
+    // a padded lm_head also writes rows past the vocabulary: never sample those
+    return buffer<bf16>(this->logits.data(), desc.vocab_size);
 }
 
 buffer<bf16> lfm2_npu::Impl::prefill(std::vector<int>& ids, void* payload){
@@ -240,7 +245,7 @@ buffer<bf16> lfm2_npu::Impl::get_v_cache(int layer_idx, int idx){
 buffer<bf16> lfm2_npu::Impl::get_logits(buffer<bf16>& x){
     this->lm_head(this->logits, this->lm_head_weights, this->x, this->final_rms_weight);
     logits.sync_from_device();
-    return this->logits;
+    return this->word_logits();
 }
 
 void lfm2_npu::Impl::clear_context(){

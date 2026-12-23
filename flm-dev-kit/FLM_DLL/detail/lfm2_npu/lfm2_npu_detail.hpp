@@ -31,6 +31,8 @@ struct lfm2_npu::Impl{
     buffer<bf16> get_k_cache(int layer_idx, int idx);
     buffer<bf16> get_v_cache(int layer_idx, int idx);
     buffer<bf16> get_logits(buffer<bf16>& x);
+    /// @brief view of `logits` without the padded rows.
+    buffer<bf16> word_logits();
 
     int get_current_context_length();
     int checkpoint();

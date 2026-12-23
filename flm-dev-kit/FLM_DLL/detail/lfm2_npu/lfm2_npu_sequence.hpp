@@ -37,7 +37,7 @@ struct lfm2_npu_sequence{
     uint32_t DV;
     uint32_t DQ;
     uint32_t MAX_L;
-    uint32_t vocab_size;
+    uint32_t vocab_padded;  // rows of the lm_head matrix and of its logits
 
     uint32_t HIDDEN_SIZE;
     uint32_t kv_cache_size;
