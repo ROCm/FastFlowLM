@@ -4103,6 +4103,8 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: >-
           python3 .github/script/ci/devkit_swap.py pending --manifests devkit-stage-manifests --expect-staged
-          --head "${HEAD_SHA}" --run "${GITHUB_RUN_ID}" --base "${BASE_SHA}" --summary "${GITHUB_STEP_SUMMARY}"
+          --head "${HEAD_SHA}" --run "${GITHUB_RUN_ID}" --base "${BASE_SHA}" --head-repo "${HEAD_REPO}"
+          --summary "${GITHUB_STEP_SUMMARY}"
