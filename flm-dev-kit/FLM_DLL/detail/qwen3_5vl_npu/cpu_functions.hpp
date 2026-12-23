@@ -622,25 +622,16 @@ namespace cpu_func {
                 local_cos = cos_heap.data();
                 local_sin = sin_heap.data();
             }
-            const int i0 = input_idx[ll * 3 + 0];
-            const int i1 = input_idx[ll * 3 + 1];
-            const int i2 = input_idx[ll * 3 + 2];
-            if (i0 == i1 && i1 == i2) {
-                const float pos = static_cast<float>(i0);
-                for (int j = 0; j < half_rope; j++) {
-                    const float angle = inv_freq[j] * pos;
-                    local_cos[j] = cosf(angle);
-                    local_sin[j] = sinf(angle);
-                }
-            } else {
-                const int idxs[3] = { i0, i1, i2 };
-                int idx_round_3 = 0;
-                for (int j = 0; j < half_rope; j++) {
-                    const float angle = inv_freq[j] * idxs[idx_round_3];
-                    local_cos[j] = cosf(angle);
-                    local_sin[j] = sinf(angle);
-                    if (++idx_round_3 == 3) idx_round_3 = 0;
-                }
+            // Keep the round-robin index form so GCC emits scalar sincosf rather than
+            // auto-vectorized libmvec _ZGVeN16v_cosf/_sinf (which can differ by 1+ ULP
+            // and diverge greedy reasoning on qwen3.5:2b, issue #1634).
+            const int idxs[3] = { input_idx[ll * 3 + 0], input_idx[ll * 3 + 1], input_idx[ll * 3 + 2] };
+            int idx_round_3 = 0;
+            for (int j = 0; j < half_rope; j++) {
+                const float angle = inv_freq[j] * idxs[idx_round_3];
+                local_cos[j] = cosf(angle);
+                local_sin[j] = sinf(angle);
+                if (++idx_round_3 == 3) idx_round_3 = 0;
             }
 
             bf16* x_token = tensor.data() + (size_t)ll * D;
