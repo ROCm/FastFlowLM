@@ -10,6 +10,7 @@
 #include "models/qwen4/adaptive/text_chat.hpp"
 
 #include <atomic>
+#include <bit>
 
 namespace flm::qwen4::adaptive {
 
@@ -176,6 +177,15 @@ public:
         if (!stop.stop_possible() || !configure) throw std::logic_error("missing Qwen4 request handoff");
         return insert_impl(meta, input, [stop] { return stop.stop_requested(); }, stop, configure);
     }
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+    std::pair<size_t, std::string> consumed_input() const override {
+        if (!pending_) throw std::logic_error("no admitted Qwen4 turn");
+        const auto ids = service().sequence_.history();
+        static_assert(std::endian::native == std::endian::little);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(ids.data());
+        return {ids.size(), picosha2::hash256_hex_string(bytes, bytes + ids.size_bytes())};
+    }
+#endif
 
 private:
     bool insert_impl(chat_meta_info_t& meta, lm_uniform_input_t& input, Cancelled cancelled,

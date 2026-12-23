@@ -830,6 +830,10 @@ static int run_flm(int argc, char* argv[]) {
         on_marker = flm::qwen4::adaptive::register_windows_provider;
 #endif
         adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "", on_marker);
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+        if (adaptive && flm::qwen4::adaptive::strix_experiment_enabled() && parsed_args.host != "127.0.0.1")
+            throw std::invalid_argument("the isolated Strix experiment requires --host 127.0.0.1");
+#endif
     } catch (const std::exception& error) {
         header_print("ERROR", "--model-dir: " << error.what());
         return 1;
@@ -925,6 +929,9 @@ static int run_flm(int argc, char* argv[]) {
 
     // Set process priority to high for better performance
 #ifdef _WIN32
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+    if (!(adaptive && flm::qwen4::adaptive::strix_experiment_enabled()))
+#endif
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
 
@@ -1200,6 +1207,12 @@ static int run_flm(int argc, char* argv[]) {
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+            if (adaptive && flm::qwen4::adaptive::strix_experiment_enabled()) {
+                flm::qwen4::adaptive::wait_for_strix_stop();
+                return 0; // WebServer stops workers and destroys the generation on unwind.
+            }
+#endif
             header_print("FLM", "Press Ctrl+C to stop.");
             {
                 std::unique_lock<std::mutex> lock(mtx);
@@ -1308,5 +1321,9 @@ int main(int argc, char* argv[]) {
     // run_flm released what it held; ExitProcess would hang in hip-ep's DLL teardown.
     flm::oga::EndProcessIfHipEpLoaded(static_cast<unsigned int>(code));
 #endif
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+    return flm::qwen4::adaptive::finish_strix_experiment(code);
+#else
     return code;
+#endif
 }

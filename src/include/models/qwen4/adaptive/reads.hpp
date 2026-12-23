@@ -161,7 +161,12 @@ private:
                 const auto& [span, source, host] = d.copies[i];
                 const auto bytes = data.subspan(span.file_offset - r.offset, span.bytes);
                 if (host) std::copy(bytes.begin(), bytes.end(), retained_.begin() + *host);
-                const auto rc = work.transfer(span.device_offset, bytes);
+                const auto rc = [&] {
+                    if constexpr (requires { work.transfer(span, bytes); })
+                        return work.transfer(span, bytes);
+                    else
+                        return work.transfer(span.device_offset, bytes);
+                }();
                 if (rc != Drain::Complete) return rc;
             }
             return Drain::Complete;

@@ -8,6 +8,73 @@
 
 namespace flm::qwen4::adaptive {
 
+/// Owned buffers shared by the qualified lease and the isolated Strix build.
+/// Allocation does not imply driver headroom, and release never retries a free.
+class WindowsPayload {
+public:
+    template<class Reservation>
+    DecoderBinding<Reservation> bind(TextPlans plans, Layout layout, int ordinal, HipepApi ep, HipCopyApi hip,
+                                    auto allocate, size_t arena_bytes, size_t retained_bytes,
+                                    const Reservation& reservation, uint32_t read_ms, uint32_t drain_ms,
+                                    std::stop_token hard, const auto& check) {
+        const auto make = [&](size_t i, size_t bytes) {
+            check();
+            if (allocate(&device_[i], bytes) != hipSuccess || !device_[i]) {
+                if (device_[i]) uncertain_ = true;
+                throw std::runtime_error("Qwen4 device allocation failed");
+            }
+            return DeviceRange(device_[i], bytes);
+        };
+        const auto fixed = make(0, WeightPlan::bytes(layout));
+        const auto bank = make(1, 1ULL << 30);
+        if (fixed.overlaps(bank)) alias();
+        const auto arena = make(2, arena_bytes);
+        if (fixed.overlaps(arena) || bank.overlaps(arena)) alias();
+        check();
+        staging_ = std::make_unique_for_overwrite<std::byte[]>(kReadBytes);
+        output_ = std::make_unique_for_overwrite<float[]>(kStoredRows);
+        if (retained_bytes) retained_ = std::make_unique_for_overwrite<std::byte[]>(retained_bytes);
+        check();
+        return {plans, layout, ordinal, ep, hip, fixed, bank,
+                {static_cast<std::byte*>(arena.at(0, arena.size())), arena.size()}, {staging_.get(), kReadBytes},
+                {retained_.get(), retained_bytes}, {output_.get(), kStoredRows}, reservation, read_ms, drain_ms, hard};
+    }
+
+    bool quiescent(HipCopyApi hip, int ordinal) const noexcept {
+        return !uncertain_ && hip.select && hip.fence && hip.select(ordinal) == hipSuccess && hip.fence() == hipSuccess;
+    }
+
+    bool release(HipCopyApi hip, decltype(&hipFree) free, int ordinal) noexcept {
+        if (uncertain_) return false;
+        if (std::ranges::any_of(device_, [](void* p) { return p != nullptr; })) {
+            if (!free || !quiescent(hip, ordinal)) return false;
+            for (auto it = device_.rbegin(); it != device_.rend(); ++it) {
+                if (!*it) continue;
+                if (free(*it) != hipSuccess) {
+                    uncertain_ = true;
+                    return false;
+                }
+                *it = nullptr;
+            }
+        }
+        staging_.reset();
+        retained_.reset();
+        output_.reset();
+        return true;
+    }
+
+private:
+    [[noreturn]] void alias() {
+        uncertain_ = true;
+        throw std::runtime_error("aliased Qwen4 device allocations");
+    }
+
+    std::array<void*, 3> device_{};
+    std::unique_ptr<std::byte[]> staging_, retained_;
+    std::unique_ptr<float[]> output_;
+    bool uncertain_ = false;
+};
+
 /// The monitor/retire callbacks retain the qualified modules and context.
 /// Never resolve a DLL or construct an unmonitored session from a model folder.
 class WindowsLease {
@@ -53,62 +120,19 @@ public:
         check();
         if (ep.version() != HIPEP_BACKEND_ABI_VERSION || hip.select(profile.device) != hipSuccess)
             throw std::runtime_error("cannot select qualified Qwen4 HIP EP device");
-        const auto allocate = [&](size_t i, size_t bytes) {
-            check();
-            if (session_.allocate(&device_[i], bytes) != hipSuccess || !device_[i]) {
-                if (device_[i]) uncertain_ = true;
-                throw std::runtime_error("Qwen4 device allocation failed");
-            }
-            return DeviceRange(device_[i], bytes);
-        };
-        const auto fixed = allocate(0, WeightPlan::bytes(profile.layout));
-        const auto bank = allocate(1, 1ULL << 30);
-        if (fixed.overlaps(bank)) {
-            uncertain_ = true;
-            throw std::runtime_error("aliased Qwen4 device allocations");
-        }
-        const auto arena = allocate(2, reservation_.arena_bytes());
-        if (fixed.overlaps(arena) || bank.overlaps(arena)) {
-            uncertain_ = true;
-            throw std::runtime_error("aliased Qwen4 device allocations");
-        }
-        check();
-        staging_ = std::make_unique_for_overwrite<std::byte[]>(kReadBytes);
-        output_ = std::make_unique_for_overwrite<float[]>(kStoredRows);
-        const size_t bytes = reservation_.retained_bytes();
-        if (bytes) retained_ = std::make_unique_for_overwrite<std::byte[]>(bytes);
-        check();
-        return {profile.plans, profile.layout, profile.device, ep, hip, fixed, bank,
-                {static_cast<std::byte*>(arena.at(0, arena.size())), arena.size()},
-                {staging_.get(), kReadBytes}, {retained_.get(), bytes}, {output_.get(), kStoredRows},
-                reservation_, read_ms_, drain_ms_, hard_};
+        return payload_.bind(profile.plans, profile.layout, profile.device, ep, hip, session_.allocate,
+                             reservation_.arena_bytes(), reservation_.retained_bytes(), reservation_,
+                             read_ms_, drain_ms_, hard_, check);
     }
 
     bool quiescent() const noexcept {
-        const auto& hip = session_.hip;
-        return !uncertain_ && hip.select && hip.fence &&
-               hip.select(reservation_.profile().device) == hipSuccess && hip.fence() == hipSuccess;
+        return payload_.quiescent(session_.hip, reservation_.profile().device);
     }
 
     bool release() noexcept {
         if (retired_) return true;
-        if (uncertain_ || !session_.retire) return false;
-        if (std::ranges::any_of(device_, [](void* p) { return p != nullptr; })) {
-            if (!session_.free || !quiescent()) return false;
-            for (auto it = device_.rbegin(); it != device_.rend(); ++it) {
-                if (!*it) continue;
-                // A failed free may have released storage. Never resubmit it
-                // or permit a second generation to spend its charge.
-                if (session_.free(*it) != hipSuccess) {
-                    uncertain_ = true;
-                    return false;
-                }
-                *it = nullptr;
-            }
-        }
-        staging_.reset();
-        retained_.reset();
-        output_.reset();
+        if (uncertain_ || !session_.retire ||
+            !payload_.release(session_.hip, session_.free, reservation_.profile().device)) return false;
         try { retired_ = session_.retire(); }
         catch (...) { uncertain_ = true; }
         return retired_;
@@ -119,9 +143,7 @@ private:
     const std::stop_token hard_;
     const uint32_t read_ms_, drain_ms_;
     const Session session_;
-    std::array<void*, 3> device_{};
-    std::unique_ptr<std::byte[]> staging_, retained_;
-    std::unique_ptr<float[]> output_;
+    WindowsPayload payload_;
     bool attempted_ = false, retired_ = false, uncertain_ = false;
 };
 

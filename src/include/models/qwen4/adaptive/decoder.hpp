@@ -11,8 +11,9 @@ namespace flm::qwen4::adaptive {
 /// One admitted generation and one owner. Work supplies the prepared weights
 /// and plans; run() receives only the external non-weight slots and the two
 /// demand-loaded IQ4 windows. It must not retain host arguments, even on error.
-/// An uncertain device completion quarantines the entire generation.
-template<class Transport, class Work>
+/// An uncertain device completion quarantines the entire generation. A
+/// comparison can substitute the storage policy without changing execution.
+template<class Transport, class Work, class Storage = RoutedStorage<Transport>>
 class SerialDecoder {
     using Bytes = std::span<std::byte>;
     using View = std::span<const std::byte>;
@@ -87,6 +88,13 @@ private:
         }
         Drain transfer(uint64_t offset, View src) const {
             return checked([&] { return owner.work_.expert(offset, src); });
+        }
+        Drain transfer(const Binding& binding, View src) const {
+            const auto result = transfer(binding.device_offset, src);
+            if constexpr (requires { owner.work_.observe_expert(binding); }) {
+                if (result == Drain::Complete) owner.work_.observe_expert(binding);
+            }
+            return result;
         }
 
         Drain embed(Split kind, Bytes dst) const {
@@ -240,7 +248,7 @@ private:
     Work& work_;
     DecoderState state_;
     Frame frame_;
-    RoutedStorage<Transport> storage_;
+    Storage storage_;
     std::vector<uint16_t> mask_;
     size_t next_ = 0;
     bool locked_ = false;

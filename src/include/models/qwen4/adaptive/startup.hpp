@@ -13,6 +13,11 @@ namespace flm::qwen4::adaptive {
 #ifdef FLM_ENABLE_ADAPTIVE_MOE
 void register_windows_provider();
 #endif
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+bool strix_experiment_enabled();
+void wait_for_strix_stop();
+int finish_strix_experiment(int code);
+#endif
 
 /// The CLI checks the positional argument before replacing it with a local tag.
 /// Check all other options again at the actual server boundary.
