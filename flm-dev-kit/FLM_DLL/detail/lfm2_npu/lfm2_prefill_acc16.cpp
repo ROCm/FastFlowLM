@@ -351,7 +351,7 @@ void prefill_context::prefill(const std::vector<int>& ids, int L_begin, const lf
             if (desc->is_attn_layer(i)) _attention(i, p, mm, rope_rms_weights[i], kv_caches[i]);
             else _convolution(i, p, mm, rope_rms_weights[i], kv_caches[i]);
             mm.out(y, x, weights[i]);
-            _tick(OUT);
+            _tick(OUT_PROJ);
             _sync_y(p, D);
             _add_norm(p, true, rms_weights[i].data() + D);      // the post-mixer norm
 

@@ -52,7 +52,7 @@ private:
         npu_app qkv, conv_in, out, upgate, down;
     };
 
-    enum part { EMBED, NORM, QKV, ROPE_KV, ATTN, CONV_IN, CONV, OUT, UPGATE, DOWN, SYNC, PARTS };
+    enum part { EMBED, NORM, QKV, ROPE_KV, ATTN, CONV_IN, CONV, OUT_PROJ, UPGATE, DOWN, SYNC, PARTS };
 
     piece _cut(int pos0, int remaining) const;
     mm_apps& _apps(uint32_t R);
