@@ -31,9 +31,9 @@
 #endif
 #include "typedef.hpp"
 
-// The decode and lm_head programs load control-packet switches as ELF modules (xrt::elf / xrt::module / xrt::ext::kernel), which the
-// HRX shim does not provide (as d3's switches): on HRX decode and lm_head stay on the host.
-#if !defined(FLM_USE_HRX)
+// Decode and lm_head switch windows (xrt::elf / xrt::module / xrt::ext::kernel)
+// stay XRT-only; on HRX decode uses the standalone decode xclbin and lm_head
+// stays on the host (Phase 5A).
 class inkling2_verify8;
 class inkling2_fused {
     friend class inkling2_verify8;
@@ -85,18 +85,31 @@ public:
     ///        with the decode.xclbin in use, FLM_Xclbin/Inkling2/decode_switches). One run per token only (the pipe);
     ///        false if they do not load (the host's lm_head then)
     bool enable_lm_head(npu_xclbin_manager* npu, const std::string& switches);
+    /// \brief whether the lm_head runs on the NPU (XRT switches); HRX Phase 5A: host lm_head only
+#if !defined(FLM_USE_HRX)
     bool lm_on_npu() const { return this->lmh != nullptr; }
     /// \brief with the lm_head on the NPU, after run_token: the token's logits[VOCAB]
     void logits(float* out) { this->lmh->finish(out); }
     std::unique_ptr<inkling2_lm_head> lmh;
+#else
+    bool lm_on_npu() const { return false; }
+    void logits(float* out) { (void)out; }
+#endif
     /// \brief the token's applications ran: the next position
     void end_token() { this->pos++; }
     int position() const { return this->pos; }
+    int max_length() const { return this->max_len; }
+    bool plane4() const { return this->p4; }
 
     // ---- the io layout (byte offsets) and its host copy after the last run, for tests
     size_t H1 = 0, H3 = 0, PY = 0, AH = 0, OH = 0, OY = 0, ST = 0, R_HDR = 0, E_HDR = 0, RY = 0, TY = 0, EY = 0, MH = 0,
            MHX = 0, MZ = 0, FIN = 0, XC = 0, XZ = 0, XF = 0, MSG = 0, BANK = 0, BM = 0;
     size_t BP[inkling2_host::NPASS - 1] = {};
+    size_t P4_SINK = 0;   // scratch for discarded plane4 DMA bytes (8 x 512 B)
+    // Spaced O output slots: per half (4 heads) a 512 B gap before each O so the
+    // merged pad(94)+O(192) S2MM BD lands its pad in the gap without clobbering
+    // the previous head's O. Header words stay at the start of each half.
+    static constexpr size_t O_FIRST = 512, O_STEP = 1536, OHU = O_FIRST + 4 * O_STEP;
     std::vector<size_t> BA, BF;
     static constexpr size_t CB = (size_t)24 * 8 * 96 * 4, RES = (size_t)inkling2_host::D * 4;
     // a loop pass's mix output per query (out mode 3): fp32 x, then bf16 x / rms(x)
@@ -115,6 +128,9 @@ public:
     int n_run = 0;
     double t_create = 0;   // of t_run: create_run (the sequence's module setup)
     double t_pre = 0;      // the next position's sequence build and create_run, while a run is on the device
+    double t_cmds = 0;     // of t_seq: cmds2seq (the rest is prepare/add_steps)
+    double t_start = 0;    // of t_run: run.start (HRX: dirty-buffer h2d flush + dispatch + stream flush)
+    double t_wait = 0;     // of t_run: wait_run (device execution)
     double t_by[128] = {};   // run time by step mask (& 127)
     int n_by[128] = {};
 
@@ -178,6 +194,7 @@ private:
     const inkling2_host::weights& w;
     std::vector<layer_src> src;
     int max_len;
+    bool p4 = false;      // FLM_TQ4=1 FLM_TQ4_PLANE4=1: packed plane4 KV regions
     int pos = 0;
     int pos0 = 0;   // the position of load_state / store_state: the host model has the state up to here
     npu_app_manager* mgr;
@@ -185,7 +202,7 @@ private:
     npu_app apps[2];
     int cur = 0;
     npu_app& app() { return this->apps[this->cur]; }
-    std::optional<xrt::run> next_run;
+    std::optional<flm_rt::run> next_run;
     int next_pos = -1;
     bool run_token_pipe();
 #if !defined(FLM_USE_HRX)
@@ -205,6 +222,3 @@ private:
     size_t RSS = 0, RSG = 0, SW0 = 0;
     int gidx[inkling2_host::NSLOT], sidx[inkling2_host::NSLOT];
 };
-#else
-class inkling2_fused {};   // never made on HRX (inkling2_npu::Impl::make_fused)
-#endif   // !FLM_USE_HRX

@@ -17,8 +17,6 @@
 #include <stdexcept>
 #include <thread>
 
-#if !defined(FLM_USE_HRX)   // see inkling2_fused.hpp
-
 using namespace inkling2_host;
 
 namespace {
@@ -54,6 +52,7 @@ inkling2_lm_head::inkling2_lm_head(npu_xclbin_manager* npu, const std::string& x
     this->run_ = this->app.create_run(this->y, this->wb, this->x);
 }
 
+#if !defined(FLM_USE_HRX)
 inkling2_lm_head::inkling2_lm_head(npu_xclbin_manager* npu, npu_app_manager* mgr, const weights& w, buffer<uint8_t>* xsrc,
                                    size_t x_off)
     : xsrc(xsrc), x_off(x_off) {
@@ -61,6 +60,7 @@ inkling2_lm_head::inkling2_lm_head(npu_xclbin_manager* npu, npu_app_manager* mgr
     this->mgr = mgr;
     this->init(npu, w);
 }
+#endif
 
 void inkling2_lm_head::init(npu_xclbin_manager* npu, const weights& w) {
     const qmat& q = w.lm_head;
@@ -136,24 +136,40 @@ void inkling2_lm_head::gen_seq() {
 
 bool inkling2_lm_head::run(const uint16_t* xv, float* logits) {
     using clk = std::chrono::steady_clock;
+#if defined(FLM_USE_HRX)
+    // One HRX stream: keep the host->device x flush, the dispatch and the y readback in one window.
+    std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
+#endif
     const auto t0 = clk::now();
     memcpy(this->x.data(), xv, D * sizeof(uint16_t));
     this->x.sync_to_device();
     const auto ts = clk::now();
     this->run_.start();
     ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
-    try { st = this->run_.wait(std::chrono::milliseconds(5000)); } catch (const std::exception& e) { std::fprintf(stderr, "inkling2 lm_head: wait: %s\n", e.what()); }
+    try {
+#if defined(FLM_USE_HRX)
+        st = this->run_.wait();
+#else
+        st = this->run_.wait(std::chrono::milliseconds(5000));
+#endif
+    } catch (const std::exception& e) { std::fprintf(stderr, "inkling2 lm_head: wait: %s\n", e.what()); }
     if (st != ERT_CMD_STATE_COMPLETED) {
-        // a stalled array: keep the context past the driver's job timeout before anything tears it down
         if (FILE* f = getenv("INKLING2_SUSPECT_FILE") ? fopen(getenv("INKLING2_SUSPECT_FILE"), "w") : nullptr) {
             std::fprintf(f, "inkling2 lm_head run state %d\n", (int)st);
             fclose(f);
         }
+#if !defined(FLM_USE_HRX)
+        // XRT: a stalled array: keep the context past the driver's job timeout before anything tears it down
         std::fprintf(stderr, "inkling2 lm_head: RUN DID NOT COMPLETE (state %d): holding the context 90 s\n", (int)st);
         std::this_thread::sleep_for(std::chrono::seconds(90));
         // freeing a run still in progress aborts the process (XRT): give it up and build a new one
         flm::npu::release_failed_run(this->run_);
         this->run_ = this->app.create_run(this->y, this->wb, this->x);
+#else
+        // HRX: the wait already returned the driver's DEADLINE_EXCEEDED; holding the context does not recover it,
+        // so fall back to the host lm_head immediately
+        std::fprintf(stderr, "inkling2 lm_head: RUN DID NOT COMPLETE (state %d); lm_head falls back to the host\n", (int)st);
+#endif
         return false;
     }
     const auto td = clk::now();
@@ -168,5 +184,3 @@ bool inkling2_lm_head::run(const uint16_t* xv, float* logits) {
     this->n_run++;
     return true;
 }
-
-#endif   // !FLM_USE_HRX

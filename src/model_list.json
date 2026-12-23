@@ -488,6 +488,7 @@
                 "size": 17273146180,
                 "flm_min_version": "1.0.14",
                 "default_context_length": 65536,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "files": [
                     "config.json",
@@ -536,6 +537,7 @@
                 "asr": false,
                 "tools": true,
                 "default_context_length": 65536,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "details": {
                     "format": "NPU2",

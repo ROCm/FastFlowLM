@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <stdexcept>
 #include <fstream>
 #include <chrono>
 #include <cstdint>
@@ -490,26 +491,40 @@ class npu_sequence{
             }
             else{
                 //https://github.com/Xilinx/mlir-aie/blob/2c7887524141d929f919649e3f247cbd1e8b7ae2/lib/Dialect/AIEX/IR/AIEXDialect.cpp#L171
-                constexpr int step_bits = 20; 
-                constexpr int wrap_bits = 10; 
-                
-                if(size[3] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_3 out ouf range");
-                }
-                if(stride[3] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_3 out of range");
-                }
-                if(size[2] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_2 out ouf range");
-                }
-                if(stride[2] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_2 out of range");
-                }
-                if(size[1] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_1 out ouf range");
-                }
-                if(stride[1] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_1 out of range");
+                // Sizes and the encoded (stride - 1) values go into 10- and
+                // 20-bit fields of the BD. An oversized value is written
+                // masked, i.e. silently wrapped, and the DMA then moves the
+                // wrong range -- a hang or corruption far from here. Fail at
+                // build time instead. Only the non-linear form uses the
+                // fields; a linear BD carries its whole length in
+                // buffer_length.
+                // The size fields are stored raw in 10 bits; 0 is the
+                // hardware's full 1024 wrap (GateDeltaNet_prefill sends a
+                // 1024-wide dimension and relies on it), so 1024 is legal and
+                // anything above it wraps to a small value.
+                constexpr uint32_t dim_size_max   = 1024;     // 10-bit wrap, 0 == 1024
+                constexpr uint32_t dim_stride_max = 0xFFFFF;  // 20 bits, stride - 1
+                for (int i = 1; i <= 3; i++) {
+                    if (size[i] > dim_size_max) {
+                        throw std::runtime_error(
+                            "npu_dma_memcpy_nd: size[" + std::to_string(i) +
+                            "] = " + std::to_string(size[i]) + " on tile (" +
+                            std::to_string(col) + "," + std::to_string(row) +
+                            ") channel " + std::to_string((int)it_channel) +
+                            " bd " + std::to_string((int)bd_id) +
+                            " does not fit the 10-bit BD dim field (max " +
+                            std::to_string(dim_size_max) + ")");
+                    }
+                    if (size[i] != 1 && stride[i] > dim_stride_max + 1) {
+                        throw std::runtime_error(
+                            "npu_dma_memcpy_nd: stride[" + std::to_string(i) +
+                            "] = " + std::to_string(stride[i]) + " on tile (" +
+                            std::to_string(col) + "," + std::to_string(row) +
+                            ") channel " + std::to_string((int)it_channel) +
+                            " bd " + std::to_string((int)bd_id) +
+                            " does not fit the 20-bit BD stride field (max " +
+                            std::to_string(dim_stride_max + 1) + ")");
+                    }
                 }
                 // inverse of human's order
                 cmd->dim0_size = size[3];
@@ -1241,26 +1256,40 @@ class npu_sequence{
             }
             else{
                 //https://github.com/Xilinx/mlir-aie/blob/2c7887524141d929f919649e3f247cbd1e8b7ae2/lib/Dialect/AIEX/IR/AIEXDialect.cpp#L171
-                constexpr int step_bits = 20; 
-                constexpr int wrap_bits = 10; 
-                
-                if(size[3] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_3 out ouf range");
-                }
-                if(stride[3] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_3 out of range");
-                }
-                if(size[2] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_2 out ouf range");
-                }
-                if(stride[2] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_2 out of range");
-                }
-                if(size[1] > (1<< wrap_bits)){
-                    header_print("ERROR", ": step_1 out ouf range");
-                }
-                if(stride[1] > (1<< step_bits)){
-                    header_print("ERROR", ": stride_1 out of range");
+                // Sizes and the encoded (stride - 1) values go into 10- and
+                // 20-bit fields of the BD. An oversized value is written
+                // masked, i.e. silently wrapped, and the DMA then moves the
+                // wrong range -- a hang or corruption far from here. Fail at
+                // build time instead. Only the non-linear form uses the
+                // fields; a linear BD carries its whole length in
+                // buffer_length.
+                // The size fields are stored raw in 10 bits; 0 is the
+                // hardware's full 1024 wrap (GateDeltaNet_prefill sends a
+                // 1024-wide dimension and relies on it), so 1024 is legal and
+                // anything above it wraps to a small value.
+                constexpr uint32_t dim_size_max   = 1024;     // 10-bit wrap, 0 == 1024
+                constexpr uint32_t dim_stride_max = 0xFFFFF;  // 20 bits, stride - 1
+                for (int i = 1; i <= 3; i++) {
+                    if (size[i] > dim_size_max) {
+                        throw std::runtime_error(
+                            "npu_dma_memcpy_nd: size[" + std::to_string(i) +
+                            "] = " + std::to_string(size[i]) + " on tile (" +
+                            std::to_string(col) + "," + std::to_string(row) +
+                            ") channel " + std::to_string((int)it_channel) +
+                            " bd " + std::to_string((int)bd_id) +
+                            " does not fit the 10-bit BD dim field (max " +
+                            std::to_string(dim_size_max) + ")");
+                    }
+                    if (size[i] != 1 && stride[i] > dim_stride_max + 1) {
+                        throw std::runtime_error(
+                            "npu_dma_memcpy_nd: stride[" + std::to_string(i) +
+                            "] = " + std::to_string(stride[i]) + " on tile (" +
+                            std::to_string(col) + "," + std::to_string(row) +
+                            ") channel " + std::to_string((int)it_channel) +
+                            " bd " + std::to_string((int)bd_id) +
+                            " does not fit the 20-bit BD stride field (max " +
+                            std::to_string(dim_stride_max + 1) + ")");
+                    }
                 }
                 // inverse of human's order
                 cmd->dim0_size = size[3];

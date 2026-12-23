@@ -21,7 +21,6 @@
 
 #include "inkling2_fused.hpp"
 
-#if !defined(FLM_USE_HRX)
 class inkling2_verify8 {
 public:
     static constexpr int NB = 8;
@@ -43,7 +42,7 @@ public:
 
     // ---- io layout (byte offsets), for tests
     size_t HRT = 0, ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, CUV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
-    size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
+    size_t PHV = 0, MHV = 0, AHV = 0, XB = 0, P4_SINKV = 0;
     // loop passes: per row the A mix's raw outputs (3 x CQ), the F mix's (CQ), the pass output (BANK), the 48 messages
     // of 12 layers x 4; the messages' / completion's headers; the first attention mix's block and the messages' queries
     size_t XZV = 0, XCV = 0, XFV = 0, BANKV = 0, MSGV = 0, MXV = 0, BM = 0;
@@ -148,11 +147,12 @@ private:
     bool run_seg(int j, int stages);
     void host_attn_ctrl(int j);
     void host_ffn_ctrl(int j);
-    void sync_range(size_t at, size_t n) { this->io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, n, at); }
+    void sync_range(size_t at, size_t n) { this->io.sync_range_to_device_exact(at, n); }
     void hdr_mix(size_t at, const mix_cfg& C, int t, int rep);
     void add_A(int j);
     void add_proj(int j);
     void add_attn(int j);
+    void add_attn_p4(int j);
     void add_oproj(int j);
     void add_F(int j);
     void add_experts(int j, int R);
@@ -173,7 +173,7 @@ private:
     } hs;
     void add_Z();
     struct prep_t {
-        xrt::run run;
+        flm_rt::run run;
         std::vector<std::pair<size_t, size_t>> want;
         double tseq = 0, tcreate = 0;
         int j = -1, stages = 0;
@@ -209,6 +209,7 @@ private:
     std::vector<float> tapc;                // [3][NB][D]: the taps of visits 5, 23, 41
 
     inkling2_fused& F;
+    bool p4 = false;
     npu_app_manager* mgr;
     npu_app app;
     buffer<uint8_t> io, vw;
@@ -222,6 +223,3 @@ private:
     npu_sequence* seq = nullptr;
     std::chrono::steady_clock::time_point t_build;
 };
-#else
-class inkling2_verify8 {};
-#endif

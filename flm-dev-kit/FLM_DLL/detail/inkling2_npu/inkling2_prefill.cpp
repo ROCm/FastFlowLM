@@ -110,6 +110,24 @@ size_t group_copy(u8* dst, const qmat& w, int glu = 0) {
     return (size_t)groups * nc * NPU_GROUP * Q4K_BYTES;
 }
 
+/// \brief start a run and throw on a failed start (HRX start returns the ERT state; XRT start throws)
+void start_run(flm_rt::run& r, const char* what) {
+#if defined(FLM_USE_HRX)
+    flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(r.start()), what);
+#else
+    try {
+        r.start();
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(what) + " failed to start: " + e.what());
+    }
+#endif
+}
+
+/// \brief wait for a run and throw unless it completed (works with both wait() signatures)
+void wait_run(flm_rt::run& r, const char* what) {
+    flm::npu::wait_for_completion(r, what);
+}
+
 }  // namespace
 
 inkling2_prefill::inkling2_prefill(npu_xclbin_manager* npu, const std::string& xclbin)
@@ -156,6 +174,7 @@ void inkling2_prefill::prewarm(int T) {
         for (int i = 1; i < 3; i++) this->reserve(Ln.ax[i], bfp::bytes(cov, DIN) / 2);
         this->reserve(Ln.att_o, Le * QD);
         this->reserve(Ln.att_q, at::q_pack_size((int)(Le / at::ROUND)));
+        // 2 * Le * NKV * KV_ROW bf16 units (864 MiB at Le = 393216); Le is size_t so the product cannot overflow int
         this->reserve(Ln.att_kv, 2 * Le * NKV * at::KV_ROW);
         this->reserve(Ln.att_tab, at::TAB_SIZE);
     }
@@ -168,7 +187,11 @@ void inkling2_prefill::prewarm(int T) {
 
 void inkling2_prefill::reserve(buffer<bf16>& b, size_t n) {
     if (b.size() >= n) return;
+    // HRX buffer allocation/release is stream-ordered on the shared runtime stream; serialize it with the NPU
+    // runs (the split halves pack and resize their lane buffers while the other half runs attention).
+    std::lock_guard<inkling2_npu_mutex> npu_lock(this->npu_mu);
     std::lock_guard<std::mutex> lock(this->alloc_mu);
+    if (b.size() >= n) return;
     b = this->npu->create_bo_buffer<bf16>(n);
 }
 
@@ -284,7 +307,7 @@ bool inkling2_prefill::attn_in(int il, const float* xq, const float* xk, const f
     this->t[13] += since(ts);
     {
         const clk::time_point treq = clk::now();   // DIAG
-        std::lock_guard<std::mutex> lock(this->npu_mu);
+        std::lock_guard<inkling2_npu_mutex> lock(this->npu_mu);
         clk::time_point tn = clk::now();
         struct ntrace {   // DIAG: INKLING2_HALF_TRACE
             int il; const char* kind; clk::time_point a, b;
@@ -299,12 +322,12 @@ bool inkling2_prefill::attn_in(int il, const float* xq, const float* xk, const f
             npu_app& a = this->app(T, DIN, D, np);
             runs.push_back(a.create_run(bound_arg{&Ln.ay, (size_t)cov * y0 * sizeof(u16)}, Ln.ax[i],
                                         bound_arg{&B.w, mm::q4k_bytes((size_t)parts[i].row0 * D)}));
-            runs.back().start();
+            start_run(runs.back(), "inkling2 prefill attn_in start");
             this->npu_s[one ? 0 : 1] += since(tsub);
             this->npu_sn[one ? 0 : 1]++;
             y0 += np;
         }
-        for (flm_rt::run& r : runs) r.wait();
+        for (flm_rt::run& r : runs) wait_run(r, "inkling2 prefill attn_in wait");
         this->npu_t[one ? 0 : 1] += since(tn);
         this->npu_n[one ? 0 : 1]++;
     }
@@ -365,7 +388,7 @@ bool inkling2_prefill::attn_out(int il, const float* O, int T, float* y, bf16_ro
     this->t[13] += since(ts);
     {
         const clk::time_point treq = clk::now();   // DIAG
-        std::lock_guard<std::mutex> lock(this->npu_mu);
+        std::lock_guard<inkling2_npu_mutex> lock(this->npu_mu);
         clk::time_point tn = clk::now();
         struct ntrace {   // DIAG: INKLING2_HALF_TRACE
             int il; const char* kind; clk::time_point a, b;
@@ -373,10 +396,10 @@ bool inkling2_prefill::attn_out(int il, const float* O, int T, float* y, bf16_ro
         } ntr{il, "out", treq, tn};
         npu_app& a = this->app(T, DIN_O, QD, NPAD_D);
         flm_rt::run r = a.create_run(Ln.ay, Ln.ax[0], bound_arg{&B.w, B.o});
-        r.start();
+        start_run(r, "inkling2 prefill attn_out start");
         this->npu_s[2] += since(tn);
         this->npu_sn[2]++;
-        r.wait();
+        wait_run(r, "inkling2 prefill attn_out wait");
         this->npu_t[2] += since(tn);
         this->npu_n[2]++;
     }
@@ -439,7 +462,11 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     static const int trace_il = [] { const char* e = std::getenv("INKLING2_EXP_TRACE"); return e ? std::atoi(e) : -1; }();
     std::vector<std::pair<std::string, double>> tr;
     auto mark = [&](std::string n) { if ((il == trace_il || trace_il == -2)) tr.push_back({n, std::chrono::duration<double, std::milli>(clk::now() - t0).count()}); };
+#if defined(FLM_USE_HRX)
+    const bool serial = true;   // one HRX stream: every dispatch start() is immediately followed by wait()
+#else
     static const bool serial = std::getenv("INKLING2_EXP_SERIAL") != nullptr;
+#endif
     // INKLING2_EXP_CHAIN=1: gate_up writes situ(gate, up) as the down's bfp16 x on the NPU and the down follows it in
     // the same queue. Off by default: the kernel epilogue adds ~10% to gate_up and the host loses its overlap
     // (pf_2k 502 vs 517 tok/s); by default the host activates gate_up's bf16 output while the next group runs
@@ -532,8 +559,11 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         mark("packed gu" + std::to_string(g));
         built_gu[g].get();
         clk::time_point tsub = clk::now();
+#if defined(FLM_USE_HRX)
+        std::unique_lock<std::recursive_mutex> stream_lock(hrx::stream_mu());
+#endif
         gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.w);
-        gu[g].start();
+        start_run(gu[g], "inkling2 prefill expert gate_up start");
         this->npu_s[5] += since(tsub);
         this->npu_sn[5]++;
         mark("started gu" + std::to_string(g));
@@ -541,16 +571,19 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         this->runs++;
         this->t[3] += since(t);
         if (serial) {
-            gu[g].wait();
+            wait_run(gu[g], "inkling2 prefill expert gate_up wait");
             mark("ran gu" + std::to_string(g));
             this->t[16] += since(t);
         }
+#if defined(FLM_USE_HRX)
+        stream_lock.unlock();
+#endif
         if (chain) {
             // the down reads what the gate_up run writes: queued behind it, no host step
             t = clk::now();
             built_dn[g].get();
             dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
-            dn[g].start();
+            start_run(dn[g], "inkling2 prefill expert down start");
             this->runs++;
             this->t[4] += since(t);
         }
@@ -566,7 +599,14 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     auto start_dn = [&](int g) {
         clk::time_point t = clk::now();
         mark("wait gu" + std::to_string(g));
-        gu[g].wait();
+#if defined(FLM_USE_HRX)
+        {
+            std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
+            wait_run(gu[g], "inkling2 prefill expert gate_up wait");
+        }
+#else
+        wait_run(gu[g], "inkling2 prefill expert gate_up wait");
+#endif
         mark("done gu" + std::to_string(g));
         this->t[5] += since(t);
         const auto [r0, r1] = range(g);
@@ -594,17 +634,23 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         }
         this->ea.sync_range_to_device_exact(bfp::bytes(r0, DIN_DOWN), bfp::bytes(r1 - r0, DIN_DOWN));
         clk::time_point tsub = clk::now();
-        dn[g].start();
+#if defined(FLM_USE_HRX)
+        std::unique_lock<std::recursive_mutex> stream_lock(hrx::stream_mu());
+#endif
+        start_run(dn[g], "inkling2 prefill expert down start");
         this->npu_s[6] += since(tsub);
         this->npu_sn[6]++;
         mark("started dn" + std::to_string(g));
         this->runs++;
         this->t[4] += since(t);
         if (serial) {
-            dn[g].wait();
+            wait_run(dn[g], "inkling2 prefill expert down wait");
             mark("ran dn" + std::to_string(g));
             this->t[17] += since(t);
         }
+#if defined(FLM_USE_HRX)
+        stream_lock.unlock();
+#endif
     };
     // out[t] = the weighted sum of its TOPK down rows, read as bf16 where the NPU wrote them, one group at a time
     std::vector<uint32_t> dev_row((size_t)T * TOPK);
@@ -645,7 +691,14 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     auto finish = [&](int g) {
         clk::time_point t = clk::now();
         mark("wait dn" + std::to_string(g));
-        dn[g].wait();
+#if defined(FLM_USE_HRX)
+        {
+            std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
+            wait_run(dn[g], "inkling2 prefill expert down wait");
+        }
+#else
+        wait_run(dn[g], "inkling2 prefill expert down wait");
+#endif
         mark("done dn" + std::to_string(g));
         this->t[6] += since(t);
         const auto [r0, r1] = range(g);
@@ -786,6 +839,20 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
                                  const float* rel_bias, const u16* Kc, const u16* Vc, int ring, int window,
                                  const float* K, const float* V, const float* G, const bf16_rows* Gb, float* O,
                                  const std::function<void()>& packed) {
+    return this->attention_impl(il, p0, T, Q, R, sinks, rel_bias, Kc, Vc, nullptr, -1, ring, window, K, V, G, Gb, O, packed);
+}
+
+bool inkling2_prefill::attention_plane4(int il, int slot, int p0, int T, const float* Q, const float* R, const float* sinks,
+                                        const float* rel_bias, const kv_access& kv, int ring, int window, const float* K,
+                                        const float* V, const float* G, const bf16_rows* Gb, float* O,
+                                        const std::function<void()>& packed) {
+    return this->attention_impl(il, p0, T, Q, R, sinks, rel_bias, nullptr, nullptr, &kv, slot, ring, window, K, V, G, Gb, O, packed);
+}
+
+bool inkling2_prefill::attention_impl(int il, int p0, int T, const float* Q, const float* R, const float* sinks,
+                                      const float* rel_bias, const u16* Kc, const u16* Vc, const kv_access* kv_src, int slot,
+                                      int ring, int window, const float* K, const float* V, const float* G,
+                                      const bf16_rows* Gb, float* O, const std::function<void()>& packed) {
     namespace at = inkling2_attn;
     if (!this->att_mgr || T < this->min_T) return false;
     clk::time_point t0 = clk::now();
@@ -795,10 +862,11 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
     const int Lb = q0 / at::ROUND * at::ROUND, Le = (q0 + T + at::ROUND - 1) / at::ROUND * at::ROUND;
     const int rounds = (Le - Lb) / at::ROUND;
     const size_t half = (size_t)Le * NKV * at::KV_ROW;   // u16 units of the K (or V) tiles
+    const size_t kv_elems = 2 * half;                    // ~864 MiB at Le = 393216, below BO_MAX 2040 MiB
     lane_buf& Ln = this->lane();
     this->reserve(Ln.att_o, (size_t)(Le - Lb) * QD);
     this->reserve(Ln.att_q, at::q_pack_size(rounds));
-    this->reserve(Ln.att_kv, 2 * half);
+    this->reserve(Ln.att_kv, kv_elems);
     this->reserve(Ln.att_tab, at::TAB_SIZE);
     uint8_t* kv = (uint8_t*)raw(Ln.att_kv);
     // head-major bfp16 tiles of 16 keys, so the shim reads each kv window as one contiguous run
@@ -812,9 +880,14 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
             float* vr = v + i * DH;
             if (r < q0) {
                 const int p = F + r;
-                const size_t row = (size_t)(ring ? p % ring : p) * KVD + h * DH;
-                from_bf16(kr, Kc + row, DH);
-                from_bf16(vr, Vc + row, DH);
+                if (kv_src && kv_src->plane4()) {
+                    kv_src->read_head_f32(slot, p, false, h, kr);
+                    kv_src->read_head_f32(slot, p, true, h, vr);
+                } else {
+                    const size_t row = (size_t)(ring ? p % ring : p) * KVD + h * DH;
+                    from_bf16(kr, Kc + row, DH);
+                    from_bf16(vr, Vc + row, DH);
+                }
             } else if (r < q0 + T) {
                 memcpy(kr, K + (size_t)(r - q0) * KVD + h * DH, DH * sizeof(float));
                 memcpy(vr, V + (size_t)(r - q0) * KVD + h * DH, DH * sizeof(float));
@@ -837,14 +910,14 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
                    in ? R + ((size_t)t * NH + h) * NREL : zero, in ? sinks[(size_t)t * NH + h] : 0.0f);
     }
     at::pack_table(Ln.att_tab.data(), rel_bias);
-    Ln.att_kv.sync_range_to_device_exact(0, 2 * half * sizeof(u16));
+    Ln.att_kv.sync_range_to_device_exact(0, kv_elems * sizeof(u16));
     Ln.att_q.sync_range_to_device_exact(0, at::q_pack_size(rounds) * sizeof(u16));
     Ln.att_tab.sync_range_to_device_exact(0, at::TAB_SIZE * sizeof(u16));
     if (packed) packed();   // the cache is free: the next half's attention packs while this one runs
     this->t[10] += since(t0);
     {
         const clk::time_point treq = clk::now();   // DIAG
-        std::lock_guard<std::mutex> lock(this->npu_mu);
+        std::lock_guard<inkling2_npu_mutex> lock(this->npu_mu);
         clk::time_point tg = clk::now();
         struct ntrace {   // DIAG: INKLING2_HALF_TRACE
             int il; const char* kind; clk::time_point a, b;

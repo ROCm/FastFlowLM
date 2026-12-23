@@ -13,18 +13,19 @@
 #include <string>
 
 #include "inkling2_host.hpp"
+#include "npu_utils/flm_runtime.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "typedef.hpp"
 
-// The decode and lm_head programs load control-packet switches as ELF modules (xrt::elf / xrt::module / xrt::ext::kernel), which the
-// HRX shim does not provide (as d3's switches): on HRX decode and lm_head stay on the host.
-#if !defined(FLM_USE_HRX)
+// On HRX the standalone xclbin runs as its own npu_app/hw_context (no control-packet switches, no ELF/aiebu):
+// the XRT guest constructor and guest_run() below stay XRT-only.
 class inkling2_lm_head {
 public:
     static constexpr int M_PER_ROUND = 1024;
     static constexpr int ROWS = (inkling2_host::VOCAB_PAD + M_PER_ROUND - 1) / M_PER_ROUND * M_PER_ROUND;   // 201728
 
     inkling2_lm_head(npu_xclbin_manager* npu, const std::string& xclbin, const inkling2_host::weights& w);
+#if !defined(FLM_USE_HRX)
     /// \brief a guest in another app's hardware context (control-packet switches, see inkling2_launch.hpp): runs made
     ///        by `mgr` (the base xclbin's manager), x read at byte offset x_off of `xsrc` (2 D bf16; the second half
     ///        is not used without the kernel's norm)
@@ -32,6 +33,7 @@ public:
                      buffer<uint8_t>* xsrc, size_t x_off);
     /// \brief a guest's run for a window (not started)
     xrt::run guest_run() { return this->app.create_run(this->y, this->wb, *this->xsrc); }
+#endif
     /// \brief after a guest's run completed: logits[VOCAB] = softcap(y)
     void finish(float* logits);
     /// \brief logits[VOCAB] = softcap(lm_head . x) of a final-normed token x (bf16[D]); false if the run did not
@@ -53,8 +55,7 @@ private:
     size_t x_off = 0;
     npu_app_manager* mgr = nullptr;
     npu_app app;
-    xrt::run run_;
+    flm_rt::run run_;
     buffer<uint16_t> y, x;
     buffer<uint8_t> wb;
 };
-#endif   // !FLM_USE_HRX
