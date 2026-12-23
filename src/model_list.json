@@ -941,6 +941,7 @@
         "gemma4-it": {
             "e2b": {
                 "tools": true,
+                "active_tool_reasoning": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E2B-IT-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
@@ -981,6 +982,7 @@
             },
             "e4b": {
                 "tools": true,
+                "active_tool_reasoning": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E4B-IT-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2/resolve/flm_1.0.16",

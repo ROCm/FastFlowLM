@@ -252,7 +252,7 @@ def collect_stream(stream):
 
 ### Sending a tool result
 
-You can append the returned assistant `message` to `messages`, followed by the tool result. On `qwen3.5-oga-hipep:9b` (GPU), a string `reasoning_content` on that tool-call message is part of the prompt while the model is answering the **same user question**. No extra option is needed. Once there is a new user question the old note drops out. `think` controls the reply being generated, not the history you send.
+You can append the returned assistant `message` to `messages`, followed by the tool result. On `qwen3.5-oga-hipep:9b` (GPU), `gemma4-it:e2b` and `gemma4-it:e4b`, a string `reasoning_content` on that tool-call message is part of the prompt while the model is answering the **same user question**. No extra option is needed. Once there is a new user question the old note drops out. `think` controls the reply being generated, not the history you send.
 
 ```python
 # After collect_stream(), append the assistant message once, then one result per call.
@@ -262,7 +262,7 @@ for call in message["tool_calls"]:
 reply = client.chat.completions.create(model="qwen3.5-oga-hipep:9b", messages=messages)
 ```
 
-**Compatibility:** earlier releases stripped the field even during a tool call. Clients that echo whole messages may now use more prompt tokens and reach the context limit sooner. Omit `reasoning_content` if you do not want to include it. Other packages retain their existing behavior.
+**Compatibility:** earlier releases stripped the field even during a tool call. Clients that echo whole messages may now use more prompt tokens and reach the context limit sooner. Omit `reasoning_content` if you do not want to include it. Other packages retain their existing behavior: they drop it.
 
 ### 📊 Usage in streams
 

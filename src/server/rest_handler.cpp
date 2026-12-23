@@ -1101,7 +1101,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         record->calibrated = peak && id == plan.selection.backend;
         record->residency_group = incoming_group;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
-        record->active_tool_reasoning = record->active_tool_reasoning && id == flm::backend::kOgaHipepBackendId && dynamic_cast<Qwen3_5VL*>(record->engine.get());
+        record->active_tool_reasoning = record->active_tool_reasoning && id == plan.selection.backend;
         auto& details = record->ps_entry["details"];
         if (!id.empty()) details["backend"] = id;
         if (auto d = flm::backend::device_for_backend(id); !d.empty()) {
