@@ -825,16 +825,18 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     bool adaptive = false;
+    void (*supervised_wait)() = nullptr; // set only by the supervised Strix experiment
     try {
         const auto* configured = std::getenv("FLM_BACKEND");
         void (*on_marker)() = nullptr;
-#ifdef FLM_ENABLE_ADAPTIVE_MOE
+#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
+        on_marker = flm::qwen4::adaptive::strix::register_provider;
+#elif defined(FLM_ENABLE_ADAPTIVE_MOE)
         on_marker = flm::qwen4::adaptive::register_windows_provider;
 #endif
         adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "", on_marker);
 #ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-        if (adaptive && flm::qwen4::adaptive::strix_experiment_enabled() && parsed_args.host != "127.0.0.1")
-            throw std::invalid_argument("the isolated Strix experiment requires --host 127.0.0.1");
+        if (adaptive) supervised_wait = flm::qwen4::adaptive::strix::supervised_wait(parsed_args.host);
 #endif
     } catch (const std::exception& error) {
         header_print("ERROR", "--model-dir: " << error.what());
@@ -931,10 +933,7 @@ static int run_flm(int argc, char* argv[]) {
 
     // Set process priority to high for better performance
 #ifdef _WIN32
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-    if (!(adaptive && flm::qwen4::adaptive::strix_experiment_enabled()))
-#endif
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    if (!supervised_wait) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
 
     if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench" || parsed_args.command == "tts") {
@@ -1227,12 +1226,10 @@ static int run_flm(int argc, char* argv[]) {
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-            if (adaptive && flm::qwen4::adaptive::strix_experiment_enabled()) {
-                flm::qwen4::adaptive::wait_for_strix_stop();
+            if (supervised_wait) {
+                supervised_wait();
                 return 0; // WebServer stops workers and destroys the generation on unwind.
             }
-#endif
             header_print("FLM", "Press Ctrl+C to stop.");
             {
                 std::unique_lock<std::mutex> lock(mtx);
@@ -1342,7 +1339,7 @@ int main(int argc, char* argv[]) {
     flm::oga::EndProcessIfHipEpLoaded(static_cast<unsigned int>(code));
 #endif
 #ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-    return flm::qwen4::adaptive::finish_strix_experiment(code);
+    return flm::qwen4::adaptive::strix::finish(code);
 #else
     return code;
 #endif

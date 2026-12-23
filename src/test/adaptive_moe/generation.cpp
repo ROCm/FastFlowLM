@@ -1,6 +1,5 @@
 /// \file generation.cpp
 /// \brief From a single pinned header fixture through the engine ABI. No real DLLs or I/O.
-#define FLM_ADAPTIVE_STRIX_EXPERIMENT
 #include "models/qwen4/adaptive/generation.hpp"
 #include "models/qwen4/adaptive/windows_lease.hpp"
 #include "executor_fixture.hpp"
@@ -264,6 +263,13 @@ struct IsolatedLease : Lease {
     Assessment assess(Stage) const { return {Condition::Normal, Refusal::None, {}, 0, 0}; }
 };
 using Isolated = HipepGeneration<IsolatedLease, Package, Source, IsolatedLease::View, FixturePlan>;
+
+// A product reservation must go through open() and its admission checks.
+template<class T>
+concept OpensIsolated = requires(std::shared_ptr<Package> files, std::unique_ptr<IsolatedLease> (*acquire)()) {
+    T::open_isolated(files, "fixture", std::stop_token{}, acquire);
+};
+static_assert(OpensIsolated<Isolated> && !OpensIsolated<Instance>);
 
 // Synthetic monitor only. All ten limits are independent even when they
 // refer to the same UMA pages. No device or driver queries in the observer.

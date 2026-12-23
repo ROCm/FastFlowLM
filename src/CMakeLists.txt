@@ -312,17 +312,25 @@ endif()
 
 add_executable(flm ${SOURCES} ${HEADERS})
 if(FLM_ENABLE_ADAPTIVE_MOE)
-    set(_adaptive_provider common/models/qwen4/adaptive/provider.cpp)
-    target_sources(flm PRIVATE "${_adaptive_provider}")
-    target_compile_definitions(flm PRIVATE FLM_ENABLE_ADAPTIVE_MOE)
+    set(_adaptive_sources common/models/qwen4/adaptive/provider.cpp)
     if(FLM_ADAPTIVE_STRIX_EXPERIMENT)
-        target_compile_definitions(flm PRIVATE FLM_ADAPTIVE_STRIX_EXPERIMENT)
+        list(APPEND _adaptive_sources common/models/qwen4/adaptive/strix_experiment.cpp)
     endif()
-    # Only this TU consumes the SDK. No HIP import library or startup DLL dependency.
-    set_source_files_properties("${_adaptive_provider}" PROPERTIES
+    target_sources(flm PRIVATE ${_adaptive_sources})
+    target_compile_definitions(flm PRIVATE FLM_ENABLE_ADAPTIVE_MOE)
+    # Only these TUs consume the SDK. No HIP import library or startup DLL dependency.
+    set_source_files_properties(${_adaptive_sources} PROPERTIES
         INCLUDE_DIRECTORIES "${FLM_HIPEP_INCLUDE_DIR};${FLM_HIP_INCLUDE_DIR}"
         COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__;FLM_ADAPTIVE_MANIFEST_SHA256=\"${FLM_ADAPTIVE_MANIFEST_SHA256}\""
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
+    if(FLM_ADAPTIVE_STRIX_EXPERIMENT)
+        # Append last: the call above replaces a source's whole definition list.
+        set_property(SOURCE
+            "${CMAKE_SOURCE_DIR}/src/main.cpp"
+            "${CMAKE_SOURCE_DIR}/server/rest_handler.cpp"
+            common/models/qwen4/adaptive/strix_experiment.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS FLM_ADAPTIVE_STRIX_EXPERIMENT)
+    endif()
 endif()
 if(WIN32)
     target_link_libraries(flm PRIVATE pdh)

@@ -211,7 +211,6 @@ public:
         return prepare(std::move(owner), b, std::move(folder), std::move(plan), stop, check);
     }
 
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
     // The local supervised Q31 executable has no production reservation.
     // It still claims the same lifetime owner before touching the device.
     static std::unique_ptr<HipepGeneration> open_isolated(Files files, Path folder, std::stop_token hard,
@@ -229,7 +228,6 @@ public:
             throw std::invalid_argument("invalid isolated Qwen4 binding");
         return prepare(std::move(owner), b, std::move(folder), std::move(plan), hard, check);
     }
-#endif
 
     /// One bounded attempt by the teardown owner, never a retry of a turn.
     /// No release until both readers and device users have independently drained.

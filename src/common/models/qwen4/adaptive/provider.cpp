@@ -1,13 +1,8 @@
 /// \file provider.cpp
 /// \brief Opt-in Windows Qwen4 local provider. Registration never loads HIP.
-#include "AutoModel/model_frontend.hpp"
 #include "models/qwen4/adaptive/frontend.hpp"
 #include "models/qwen4/adaptive/host_room.hpp"
 #include "models/qwen4/adaptive/windows_lease.hpp"
-
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-#include "strix_experiment.hpp"
-#endif
 
 namespace flm::qwen4::adaptive {
 namespace {
@@ -63,7 +58,7 @@ struct WindowsFactory {
 
 // Single-threaded startup, only after seeing the reserved marker. Keep the
 // ordinary model catalog, extensions and Qwen4 provider selection unchanged.
-void register_windows_provider() {
+void install_package_reader() {
     auto& formats = catalog::local_package_formats();
     auto it = std::ranges::find(formats, catalog::kAdaptiveMoeMarker, &catalog::LocalPackageFormat::marker);
     if (it == formats.end() || it->read || !it->reserved || it->backend != backend::kAdaptiveMoeBackendId)
@@ -71,38 +66,10 @@ void register_windows_provider() {
     it->read = [](const std::filesystem::path& folder, const std::string& platform) {
         return CatalogReader{inventory(folder)}(folder, platform);
     };
-    constexpr auto id = backend::kAdaptiveMoeProviderId;
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-    if (const char* event = std::getenv("FLM_WP73_NATIVE_EVENT"); event && *event) {
-        strix::stop = std::make_unique<strix::Stop>(event);
-        backend::BackendRegistry::instance().register_provider("qwen4", backend::kAdaptiveMoeBackendId, id,
-            [](const backend::BackendContext& ctx) { return strix::load(ctx, inventory); },
-            TextBackend<strix::Generation>::traits());
-        frontend::FrontendRegistry::instance().register_frontend("qwen4", [](void* device) {
-            if (device) throw std::invalid_argument("unexpected NPU on local Qwen4 frontend");
-            return frontend::own_frontend(std::make_unique<strix::Frontend>());
-        }, id);
-        return;
-    }
-#endif
-    backend::BackendRegistry::instance().register_provider("qwen4", backend::kAdaptiveMoeBackendId, id,
-                                                           WindowsFactory{}, TextBackend<Generation>::traits());
-    frontend::FrontendRegistry::instance().register_frontend("qwen4", [](void* device) {
-        if (device) throw std::invalid_argument("unexpected NPU on local Qwen4 frontend");
-        return frontend::own_frontend(std::make_unique<Frontend>());
-    }, id);
 }
 
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-bool strix_experiment_enabled() { return static_cast<bool>(strix::stop); }
-void wait_for_strix_stop() { strix::stop->wait(); }
-int finish_strix_experiment(int code) {
-    if (!strix::stop) return code;
-    if (strix::Generation::quarantined() && !strix::Generation::try_retire()) {
-        strix::receipt("retirement-unconfirmed");
-        return code ? code : 1;
-    }
-    return code;
+void register_windows_provider() {
+    install_package_reader();
+    Frontend::register_pair(WindowsFactory{});
 }
-#endif
 } // namespace flm::qwen4::adaptive

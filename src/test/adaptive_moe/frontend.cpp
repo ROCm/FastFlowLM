@@ -273,6 +273,26 @@ void turns(AutoModel& model, Script& s) {
     std::cout << "PASS 2047+1 in four FLM chunks, one head; excess budget and unsupported requests preserve the resident\n";
 }
 
+void consumed_ids(AutoModel& model, Script& s) {
+    auto& frontend = dynamic_cast<Frontend&>(model);
+    const auto refused = [&] { RequireThrows<std::logic_error>([&] { frontend.consumed_ids(); }); };
+    auto ask = question("Hello", 2);
+    std::stop_source stop;
+    chat_meta_info_t meta;
+    refused();
+    s.answers = {model.encode_text("2").at(0), eos};
+    TEST_REQUIRE(frontend.insert_text(meta, ask, stop.get_token(), [] {}));
+    TEST_REQUIRE(s.consumed.size() == 24 && std::ranges::equal(frontend.consumed_ids(), s.consumed));
+    std::ostringstream out;
+    TEST_REQUIRE(model.generate(meta, 2, out) == "2");
+    refused();
+    stop.request_stop();
+    chat_meta_info_t cancelled;
+    TEST_REQUIRE(!frontend.insert_text(cancelled, ask, stop.get_token(), [] {}));
+    refused();
+    std::cout << "PASS consumed IDs equal the decoder's input, refused before, after and without an admitted turn\n";
+}
+
 void cancel(AutoModel& model, Script& s) {
     auto& frontend = dynamic_cast<TextChat&>(model);
     auto ask = question("Hello", 3);
@@ -593,7 +613,7 @@ int main(int argc, char** argv) try {
     registry.register_backend("demo", "flm", [](const auto&) -> std::unique_ptr<flm::backend::ModelBackend> {
         throw std::runtime_error("unexpected fallback");
     });
-    registry.register_provider("qwen4", "adaptive-moe", "flm-adaptive-hip", [&](const auto& ctx) {
+    Frontend::register_pair([&](const auto& ctx) {
         TEST_REQUIRE(!ctx.npu && !ctx.device && !ctx.config && !ctx.tokenizer_config);
         TEST_REQUIRE(ctx.model_path == folder && ctx.frontend_provider == "flm-adaptive-hip");
         Files files;
@@ -605,12 +625,10 @@ int main(int argc, char** argv) try {
             TEST_REQUIRE(files == held);
             return std::make_unique<Generation>(Generation{std::move(held), folder, script});
         });
-    }, TextBackend<Generation>::traits());
+    });
     auto& frontends = flm::frontend::FrontendRegistry::instance();
-    frontends.register_frontend("qwen4", [](void* device) {
-        TEST_REQUIRE(!device);
-        return flm::frontend::own_frontend(std::make_unique<Frontend>());
-    }, "flm-adaptive-hip");
+    TEST_REQUIRE(registry.has_provider("qwen4", "adaptive-moe", "flm-adaptive-hip"));
+    RequireThrows<std::invalid_argument>([&] { frontends.create("qwen4", &script, "flm-adaptive-hip"); });
     json info;
     auto models = model_list::for_single_local(registry.backend_ids(), registry.provider_inventory());
     program_args_t args;
@@ -657,6 +675,7 @@ int main(int argc, char** argv) try {
     TEST_REQUIRE(model->configure_parameter("reasoning_effort", std::string("off")));
     std::cout << "PASS paired registries, seven early denials before file open, one prepare, no path tokenizer\n";
     turns(*model, script);
+    consumed_ids(*model, script);
     cancel(*model, script);
     replay_guard(*model, script);
     stops(*model, script);

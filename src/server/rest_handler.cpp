@@ -3881,13 +3881,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             if (local) {
                 const bool inserted = local->insert_text(meta_info, uniformed_input, cancellation_token->stop_token(), configure);
 #ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-                if (inserted && flm::qwen4::adaptive::strix_experiment_enabled()) {
-                    const auto [tokens, sha] = local->consumed_input();
-                    const auto line = json{{"request_id", value_or(request, "request_id", std::string{})},
-                                           {"tokens", tokens}, {"ids_sha256", sha}}.dump();
-                    std::fprintf(stderr, "WP73_INPUT %s\n", line.c_str());
-                    std::fflush(stderr);
-                }
+                if (inserted) flm::qwen4::adaptive::strix::log_input(*local, value_or(request, "request_id", std::string{}));
 #endif
                 return inserted;
             }

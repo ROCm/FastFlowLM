@@ -1,22 +1,23 @@
-/// \file strix_experiment.hpp
+/// \file strix_experiment.cpp
 /// \brief One supervised real-weight WP-73 server experiment, not product admission.
-#pragma once
-
 #include "models/qwen4/adaptive/frontend.hpp"
 #include "models/qwen4/adaptive/windows_lease.hpp"
 
+#include <bit>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <variant>
 
 namespace flm::qwen4::adaptive::strix {
+namespace {
 
-inline void receipt(const char* phase) noexcept {
+void receipt(const char* phase) noexcept {
     std::fprintf(stderr, "WP73_STRIX %s\n", phase);
     std::fflush(stderr);
 }
 
-inline std::wstring setting(const wchar_t* name) {
+std::wstring setting(const wchar_t* name) {
     const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
     if (!needed) return {};
     std::wstring value(needed, L'\0');
@@ -61,12 +62,12 @@ public:
     }
 };
 
-inline std::unique_ptr<Stop> stop;
+std::unique_ptr<Stop> stop;
 
 using Path = std::filesystem::path;
-inline constexpr auto hip_image = L"amdhip64_7.dll", blas_image = L"hipblaslt.dll",
-                      ep_image = L"hipep_backend.dll", kernel_image = L"custom_kernels_gfx1150.dll";
-inline constexpr std::string_view hip_sha = "b558d1e23023e925c69b3a398f1d9a95e9c268bd347b7e596fbd08f013e84593",
+constexpr auto hip_image = L"amdhip64_7.dll", blas_image = L"hipblaslt.dll",
+               ep_image = L"hipep_backend.dll", kernel_image = L"custom_kernels_gfx1150.dll";
+constexpr std::string_view hip_sha = "b558d1e23023e925c69b3a398f1d9a95e9c268bd347b7e596fbd08f013e84593",
     blas_sha = "fe21b2c9d53c159dc45cacdbbec64ba807b55636124a09bb0fe44c14b980dcd6",
     ep_sha = "834c225580c02a10c6e50894698799c78b299aa93ec90f9e397bbed95dbf6df9",
     kernel_sha = "356c2fd60e7b55e4b3b2f3933f14fcdbbe747ee1a0c9c0db35baab4e207f124a";
@@ -131,7 +132,7 @@ Fn symbol(HMODULE module, const char* name) {
 }
 
 using Binding = DecoderBinding<std::monostate>;
-inline constexpr TextPlans plans{1, 2, 3, 4, TextPlans::max_rows};
+constexpr TextPlans plans{1, 2, 3, 4, TextPlans::max_rows};
 
 class Lease {
     const Path sdk_, backend_dir_, cache_;
@@ -256,10 +257,11 @@ private:
 using Generation = HipepGeneration<Lease, PackageFiles, DirectReads, Binding>;
 using Frontend = TextFrontend<Generation>;
 
-inline auto load(const backend::BackendContext& ctx, auto&& inventory) {
+auto load(const backend::BackendContext& ctx) {
     return Frontend::prepare(ctx, [&] {
         receipt("auth-begin");
-        auto files = std::make_shared<PackageFiles>(ctx.model_path, inventory(ctx.model_path), stop->token());
+        const auto pins = PackageFiles::pinned_inventory(ctx.model_path, FLM_ADAPTIVE_MANIFEST_SHA256);
+        auto files = std::make_shared<PackageFiles>(ctx.model_path, pins, stop->token());
         receipt("authenticated");
         return files;
     }, [&](std::shared_ptr<const PackageFiles> files) {
@@ -272,6 +274,43 @@ inline auto load(const backend::BackendContext& ctx, auto&& inventory) {
         lease->ready();
         return gen;
     });
+}
+} // namespace
+
+void register_provider() {
+    const char* event = std::getenv("FLM_WP73_NATIVE_EVENT");
+    if (!event || !*event) return register_windows_provider();
+    install_package_reader();
+    stop = std::make_unique<Stop>(event);
+    Frontend::register_pair(load);
+}
+
+auto supervised_wait(std::string_view host) -> void (*)() {
+    if (!stop) return nullptr;
+    if (host != "127.0.0.1")
+        throw std::invalid_argument("the isolated Strix experiment requires --host 127.0.0.1");
+    return [] { stop->wait(); };
+}
+
+// The count and SHA-256 of the consumed IDs as little-endian int32, never the text.
+void log_input(const TextChat& chat, const std::string& request_id) {
+    const auto* frontend = dynamic_cast<const Frontend*>(&chat);
+    if (!frontend) return;
+    const auto ids = frontend->consumed_ids();
+    static_assert(std::endian::native == std::endian::little);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(ids.data());
+    const auto line = json{{"request_id", request_id}, {"tokens", ids.size()},
+                           {"ids_sha256", picosha2::hash256_hex_string(bytes, bytes + ids.size_bytes())}}.dump();
+    std::fprintf(stderr, "WP73_INPUT %s\n", line.c_str());
+    std::fflush(stderr);
+}
+
+int finish(int code) {
+    if (Generation::quarantined() && !Generation::try_retire()) {
+        receipt("retirement-unconfirmed");
+        return code ? code : 1;
+    }
+    return code;
 }
 
 } // namespace flm::qwen4::adaptive::strix
