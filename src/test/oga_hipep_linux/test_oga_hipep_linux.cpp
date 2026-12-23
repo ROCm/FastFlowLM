@@ -554,9 +554,9 @@ void TestGlibcTooOldDoesNotDownload() {
         REQUIRE(Contains(text, std::string("reports glibc '") + host + "'"));
         REQUIRE(Contains(text, "The download was not started"));
         REQUIRE(Contains(text, "HIPEP_PKG_ROOT"));
-        REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+        REQUIRE(Contains(text, "supports Ubuntu 24.04 or later"));
         REQUIRE(Contains(text, "built for this host"));
-        REQUIRE(Contains(text, "Ubuntu 24.04, Ubuntu 25.10 or Debian 13"));
+        REQUIRE(Contains(text, "Ubuntu 22.04 or Debian 12"));
         // The archive is what does not load here, so the generic "unzip it yourself" advice must not appear.
         REQUIRE(!Contains(text, "yourself"));
         REQUIRE(!downloaded);
@@ -592,7 +592,7 @@ void TestOtherInstallFailuresKeepTheUnzipAdvice() {
         [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
     REQUIRE(Contains(text, "failed to download hip-ep"));
     REQUIRE(Contains(text, "Or unzip hipep-test.zip yourself and set HIPEP_PKG_ROOT to its root."));
-    REQUIRE(!Contains(text, "supports Ubuntu 26.04"));
+    REQUIRE(!Contains(text, "supports Ubuntu 24.04"));
 }
 
 /// \brief the glibc minimum of the built-in release parses. A typo such as "2,43" would refuse every host, and
@@ -668,7 +668,7 @@ void TestRealHostGlibc() {
     REQUIRE(Contains(text, "needs glibc 99.0"));
     REQUIRE(Contains(text, "reports glibc '"));
     REQUIRE(Contains(text, "The download was not started"));
-    REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+    REQUIRE(Contains(text, "supports Ubuntu 24.04 or later"));
     REQUIRE(Contains(text, "built for this host"));
     REQUIRE(!Contains(text, "yourself"));
     REQUIRE(!refuse_downloaded);
