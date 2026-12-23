@@ -120,14 +120,17 @@ void test_probe() {
     CHECK(qwen3_5.accepts_consecutive_user);
 
     // Gemma 3 needs the roles to alternate
-    const auto gemma3 = model_template(read_template("gemma3.jinja")).probe();
-    CHECK(!gemma3.renders_developer);
-    CHECK(!gemma3.accepts_later_system);
-    CHECK(!gemma3.accepts_consecutive_user);
+    const auto gemma3 = model_template(read_template("gemma3.jinja"));
+    const auto gemma3_roles = gemma3.probe();
+    CHECK(!gemma3_roles.renders_developer);
+    CHECK(!gemma3_roles.accepts_later_system);
+    CHECK(!gemma3_roles.accepts_consecutive_user);
+    CHECK(!gemma3_roles.accepts_tool_role);
 
     const auto gemma4 = model_template(read_template("gemma4.jinja")).probe();
     CHECK(!gemma4.renders_developer);
     CHECK(gemma4.accepts_consecutive_user);
+    CHECK(gemma4.accepts_tool_role);
 
     const auto gpt_oss = model_template(GPT_OSS_SHAPE).probe();
     CHECK(gpt_oss.renders_developer);
@@ -409,6 +412,31 @@ void test_models() {
                                      msg("system", RULE), msg("user", "What is the secret word?")}))
               .find("<start_of_turn>user\n<system-reminder>\n" + RULE + "\n</system-reminder>\n\nWhat is the secret word?") !=
           std::string::npos);
+
+    // on Gemma 3 a tool result followed by a user message (or another tool result) must merge into one user turn;
+    // otherwise minja's polyfill_tool_responses turns each tool message into a user message and Gemma 3 rejects the
+    // consecutive user roles (#1643)
+    const json tool_call_msg = {
+        {"role", "assistant"},
+        {"content", nullptr},
+        {"tool_calls", json::array({{{"id", "c1"},
+                                     {"type", "function"},
+                                     {"function", {{"name", "status"}, {"arguments", "{}"}}}}})},
+    };
+    const json tool_ok = {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "OK"}};
+    const json tool_then_user = json::array({msg("user", "Check status."), tool_call_msg, tool_ok,
+                                             msg("user", "Reply with OK.")});
+    const std::string g3_tool_user = gemma3.prompt(tool_then_user);
+    CHECK(g3_tool_user.find("\"content\": \"OK\"") != std::string::npos);
+    CHECK(g3_tool_user.find("Reply with OK.") != std::string::npos);
+    CHECK(g3_tool_user.find("\"content\": \"OK\"") < g3_tool_user.find("Reply with OK."));
+
+    const json tool_two = {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "DONE"}};
+    const std::string g3_two_tools = gemma3.prompt(json::array({msg("user", "Check both."), tool_call_msg,
+                                                                tool_ok, tool_two}));
+    CHECK(g3_two_tools.find("\"content\": \"OK\"") != std::string::npos);
+    CHECK(g3_two_tools.find("\"content\": \"DONE\"") != std::string::npos);
+    CHECK(g3_two_tools.find("\"content\": \"OK\"") < g3_two_tools.find("\"content\": \"DONE\""));
 
     // a conversation that only grows renders a growing prompt: the earlier turns render the same each time,
     // including one with a later instruction (nothing is moved to the system message at the top)
