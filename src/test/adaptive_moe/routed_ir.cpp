@@ -108,7 +108,11 @@ void bad_views() {
     fields = first_layer();
     fields[0].type = 15; // HIP kernel enum for IQ2_S, NOT the GGUF wire code.
     reject(fields);
-    RequireThrows([&] { RoutedRegion(Layout::D1io, 40, last_layer(), input); });
+    RequireThrows<std::invalid_argument>([&] { RoutedRegion(static_cast<Layout>(99), 0, first_layer(), input); });
+    for (int layer : {-1, 40}) {
+        RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, layer, last_layer(), input); });
+        RequireThrows<std::invalid_argument>([&] { RoutedPlanes(Layout::Cio, layer, last_layer()); });
+    }
 }
 
 void swapped_ranges() {

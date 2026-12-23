@@ -7,6 +7,7 @@
 #include "models/qwen4/adaptive/hipep_mixer.hpp"
 #include "models/qwen4/adaptive/hipep_ple.hpp"
 #include "models/qwen4/adaptive/hipep_recurrent.hpp"
+#include "models/qwen4/adaptive/layout.hpp"
 
 #include <map>
 #include <stop_token>
@@ -89,8 +90,7 @@ class HipepProgram {
 public:
     HipepProgram(HipepApi api, Layout layout, TextPlans plans, std::stop_token stop)
         : layout_(layout), plans_(plans), run_(api.run) {
-        if (!plans.valid() || (layout != Layout::D1io && layout != Layout::Cio) || !api.context ||
-            !api.version || !api.supports || !api.find || !api.compile || !api.run)
+        if (!plans.valid() || !api.context || !api.version || !api.supports || !api.find || !api.compile || !api.run)
             throw std::invalid_argument("incomplete Qwen4 HIP EP preparation");
         check_stop(stop);
         if (api.version() != HIPEP_BACKEND_ABI_VERSION)
@@ -117,9 +117,10 @@ public:
             add(Split::GdnOutput, n, lower_gdn_output(n));
             add(Split::Router, n, lower_router(n));
             add(Split::Shared, n, lower_shared_join(n));
-            add(Split::Routed, n, lower_routed(layout, 0, n));
-            add(Split::Routed, n, lower_routed(layout, 8, n), 8);
-            if (layout == Layout::Cio) add(Split::Routed, n, lower_routed(layout, 39, n), 39);
+            for (auto group : layout_.groups()) {
+                const int layer = static_cast<int>(group);
+                add(Split::Routed, n, lower_routed(layout, layer, n), layer);
+            }
         }
     }
     HipepProgram(const HipepProgram&) = delete;
@@ -141,18 +142,14 @@ public:
         if (kind == Split::FfnMix) kind = Split::AttentionMix;
         const bool single = kind == Split::Head || kind == Split::Token || kind == Split::Ple;
         const auto rows = single ? 1 : step.input().size();
-        int group = 0;
-        if (kind == Split::Routed) {
-            if (layer < 0 || layer >= 40) throw std::invalid_argument("invalid routed layer");
-            group = layer < 8 ? 0 : layout_ == Layout::Cio && layer >= 36 ? 39 : 8;
-        }
+        const int group = kind == Split::Routed ? static_cast<int>(layout_.group(layer)) : 0;
         if (kind == Split::Attention && data.size() == 39 && (data[19] != data[20] || data[23] != data[24]))
             throw std::invalid_argument("invalid Qwen4 KV donation");
         return invoke(codes_.at({kind, group, rows}), data);
     }
 
 private:
-    const Layout layout_;
+    const RoutedLayout layout_;
     const TextPlans plans_;
     const decltype(&hipep_backend_run) run_;
     std::map<Key, Code> codes_;

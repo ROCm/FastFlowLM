@@ -4,6 +4,7 @@
 
 #include "models/qwen4/adaptive/admission.hpp"
 #include "models/qwen4/adaptive/execution.hpp"
+#include "models/qwen4/adaptive/layout.hpp"
 #include "models/qwen4/adaptive/routed_ir.hpp"
 
 #include <algorithm>
@@ -82,27 +83,27 @@ class FixedBank {
         int slot = -1;
         bool hit = false;
     };
-    using Mapping = std::array<Assignment, 256>;
+    using Mapping = std::array<Assignment, kExpertsPerLayer>;
 
     // Pin all hits first, including those appearing after the first miss.
     Mapping assign(const std::vector<Entry>& bank, int layer, std::span<const int> order,
                    Phase phase, bool optional, Condition pressure) const {
         Mapping result{};
         if (order.empty() || bank.empty()) return result;
-        std::bitset<256> wanted;
+        std::bitset<kExpertsPerLayer> wanted;
         for (const auto id : order) wanted.set(id);
         // Prefer a decode hit for one model traversal, not forever. A mandatory
         // execution miss can still displace it when the entire class is hot.
         const auto recent = [&](const Entry& entry) {
-            return entry.last_decode && ticket_ - entry.last_decode < 40;
+            return entry.last_decode && ticket_ - entry.last_decode < kRoutedLayers;
         };
         size_t missing = order.size();
         std::vector<int> victims;
         victims.reserve(bank.size());
         for (size_t i = 0; i < bank.size(); ++i) {
             const auto& entry = bank[i];
-            const int id = entry.key - layer * 256;
-            if (id >= 0 && id < 256 && wanted.test(id)) {
+            const int id = entry.key - layer * kExpertsPerLayer;
+            if (id >= 0 && id < kExpertsPerLayer && wanted.test(id)) {
                 result[id] = {static_cast<int>(i), true};
                 --missing;
             } else if (!optional || (pressure == Condition::Normal &&
@@ -122,9 +123,8 @@ class FixedBank {
     }
 
 public:
-    FixedBank(Layout layout, uint32_t retention_slots) : layout_(layout) {
-        if ((layout != Layout::D1io && layout != Layout::Cio) ||
-            retention_slots > (layout == Layout::Cio ? 36u : 40u) * 256)
+    FixedBank(Layout layout, size_t retention_slots) : layout_(layout) {
+        if (retention_slots > layout_.max_retention_slots())
             throw std::invalid_argument("invalid fixed Qwen4 bank");
         host_.resize(retention_slots);
     }
@@ -138,33 +138,32 @@ public:
         if (pending_ || poisoned_ || ticket_ == std::numeric_limits<uint64_t>::max())
             throw std::logic_error("Qwen4 bank unavailable");
         if ((pressure != Condition::Normal && pressure != Condition::Pressure) ||
-            (phase != Phase::Decode && phase != Phase::Prefill) || layer < 0 || layer >= 40 ||
+            (phase != Phase::Decode && phase != Phase::Prefill) ||
             input.empty() || input.size() % 8 || input.size() > 2048 * 8 ||
             (phase == Phase::Decode && input.size() != 8))
             throw std::invalid_argument("inadmissible Qwen4 dispatch");
 
-        std::bitset<256> seen;
-        std::vector<int> order;
+        const auto* bank = hot_bank(layer);
+        std::bitset<kExpertsPerLayer> seen;
+        std::vector<int> bank_order;
         for (const auto& pick : input) {
-            if (pick.expert < 0 || pick.expert >= 256) throw std::invalid_argument("invalid expert ID");
-            if (!seen.test(pick.expert)) order.push_back(pick.expert);
+            if (pick.expert < 0 || pick.expert >= kExpertsPerLayer) throw std::invalid_argument("invalid expert ID");
+            if (bank && !seen.test(pick.expert)) bank_order.push_back(pick.expert);
             seen.set(pick.expert);
         }
-        const bool resident = layout_ == Layout::Cio && layer >= 36;
         const bool decode = phase == Phase::Decode;
-        const auto slots = resident ? Mapping{} : assign(device(layer), layer, order, phase, false, pressure);
+        const auto slots = bank ? assign(*bank, layer, bank_order, phase, false, pressure) : Mapping{};
         std::vector<Route> routes;
         routes.reserve(input.size());
         for (const auto& [expert, coefficient] : input)
-            routes.push_back({expert, resident ? expert : slots[expert].slot, coefficient});
-        Dispatch next{ticket_ + 1, RoutedRegion(layout_, layer, weights, routes), {}};
+            routes.push_back({expert, bank ? slots[expert].slot : expert, coefficient});
+        Dispatch next{ticket_ + 1, RoutedRegion(layout_.id, layer, weights, routes), {}};
         std::vector<int> misses;
-        if (!resident)
-            for (const int id : order)
-                if (!slots[id].hit) misses.push_back(id);
+        for (const int id : bank_order)
+            if (!slots[id].hit) misses.push_back(id);
         const auto ddr = assign(host_, layer, misses, phase, true, pressure);
-        for (size_t i = 0; i < order.size() && !resident; ++i) {
-            const auto id = order[i];
+        for (size_t i = 0; i < bank_order.size(); ++i) {
+            const auto id = bank_order[i];
             if (slots[id].hit) continue;
             const auto& entry = ddr[id];
             uint64_t offset = 0;
@@ -192,26 +191,32 @@ public:
             return; // retain all outstanding claims until teardown
         }
         const auto update = [&](std::vector<Entry>& bank, const Mapping& assignments) {
-            for (int id = 0; id < 256; ++id) {
+            for (int id = 0; id < kExpertsPerLayer; ++id) {
                 const auto [slot, hit] = assignments[id];
                 if (slot < 0) continue;
                 auto& entry = bank[slot];
                 if (outcome == Drain::Complete)
-                    entry = {layer_ * 256 + id, ticket, decode_ ? ticket : hit ? entry.last_decode : 0};
+                    entry = {layer_ * kExpertsPerLayer + id, ticket, decode_ ? ticket : hit ? entry.last_decode : 0};
                 else if (!hit)
                     entry = {}; // a cancelled fill may have overwritten the old binding
             }
         };
-        update(device(layer_), slots_);
-        update(host_, ddr_);
+        if (auto* bank = hot_bank(layer_)) {
+            update(*bank, slots_);
+            update(host_, ddr_);
+        }
         pending_.reset();
     }
 
 private:
-    std::vector<Entry>& device(int layer) { return layer < 8 ? early_ : late_; }
+    std::vector<Entry>* hot_bank(int layer) {
+        const auto group = layout_.group(layer);
+        if (group == RoutedGroup::Resident) return nullptr;
+        return group == RoutedGroup::Early ? &early_ : &late_;
+    }
 
-    Layout layout_;
-    std::vector<Entry> early_{256}, late_{kLateSlots}, host_;
+    RoutedLayout layout_;
+    std::vector<Entry> early_{kExpertsPerLayer}, late_{kLateSlots}, host_;
     std::optional<Dispatch> pending_;
     uint64_t ticket_ = 0;
     int layer_ = 0;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "models/qwen4/adaptive/backend.hpp"
+#include "models/qwen4/adaptive/layout.hpp"
 #include "models/qwen4/adaptive/reads.hpp"
 #include "models/qwen4/adaptive/state.hpp"
 #include "models/qwen4/adaptive/weight_plan.hpp"
@@ -106,7 +107,7 @@ class FixedReservation {
     // Necessary payload floors only. Allocator rounding, compiler, driver,
     // pinned staging, metadata and other peaks still need real upper bounds.
     static void check_fixed(const FixedProfile& p) {
-        const auto device = WeightPlan::bytes(p.layout) + (1ULL << 30) + arena(p.plans.rows);
+        const auto device = WeightPlan::bytes(p.layout) + kHotBankBytes + arena(p.plans.rows);
         if (!p.shared || !p.nonlocal || *p.shared > device || *p.nonlocal > device)
             throw TextRefused(critical(Refusal::UnknownBound));
         constexpr uint64_t ring = kReadSlots * kReadBytes;
@@ -145,10 +146,9 @@ public:
     /// combine headroom from different counters or spend a future release.
     static FixedReservation prepare(const FixedProfile& p, const std::array<Headroom, 3>& before,
                                     uint64_t now, uint32_t ceiling) {
+        const RoutedLayout layout(p.layout);
         if (!p.plans.valid() || p.device < 0 || !p.age_ms ||
-            (p.layout != Layout::D1io && p.layout != Layout::Cio) ||
-            p.max_compile_calls > 5 + p.plans.rows * (p.layout == Layout::Cio ? 14u : 13u) ||
-            ceiling > (p.layout == Layout::Cio ? 36u : 40u) * 256)
+            p.max_compile_calls > layout.compile_budget(p.plans.rows) || ceiling > layout.max_retention_slots())
             throw std::invalid_argument("invalid Qwen4 fixed profile");
         const auto& [load, prefill, decode] = p.phases;
         if (!load.identity || !prefill.identity || !decode.identity || load.identity == prefill.identity ||
@@ -193,7 +193,7 @@ public:
         return postdates(initialization_ms) && profile_.plans == b.plans &&
                profile_.layout == b.layout && profile_.device == b.device &&
                profile_.max_compile_calls == b.ep.max_compile_calls &&
-               b.fixed.size() == WeightPlan::bytes(b.layout) && b.bank.size() == (1ULL << 30) &&
+               b.fixed.size() == WeightPlan::bytes(b.layout) && b.bank.size() == kHotBankBytes &&
                b.arena.size() == arena_bytes() && b.staging.size() == kReadBytes &&
                b.retained.size() == retained_bytes() && b.output.size() == kStoredRows;
     }

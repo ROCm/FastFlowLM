@@ -22,6 +22,39 @@ auto picks(int rows, int first = 0) {
     return result;
 }
 
+void layout_boundaries() {
+    RequireThrows<std::invalid_argument>([] { FixedBank bad(static_cast<Layout>(99), 0); });
+    const auto input = picks(1, 42);
+    constexpr int groups[][3] = {{0, 0, 0}, {7, 0, 0}, {8, 8, 8}, {35, 8, 8}, {36, 8, 39}, {39, 8, 39}};
+    for (auto layout : {Layout::D1io, Layout::Cio}) {
+        const RoutedLayout spec(layout);
+        TEST_REQUIRE(spec.compile_budget(33) == (layout == Layout::Cio ? 467 : 434));
+        const auto limit = layout == Layout::Cio ? 9216u : 10240u;
+        FixedBank bank(layout, limit);
+        RequireThrows<std::invalid_argument>([&] { FixedBank bad(layout, limit + 1); });
+        for (int layer : {-1, 40})
+            RequireThrows<std::invalid_argument>([&] {
+                bank.begin(layer, weights(0), input, Phase::Decode, Condition::Normal);
+            });
+        for (const auto& [layer, d1io, cio] : groups) {
+            const int expected = layout == Layout::Cio ? cio : d1io;
+            TEST_REQUIRE(static_cast<int>(spec.group(layer)) == expected);
+            const auto& d = bank.begin(layer, routed_weights(layer), input, Phase::Decode, Condition::Normal);
+            if (expected == 39) {
+                TEST_REQUIRE(d.copies.empty() && d.region.bindings().empty());
+                for (size_t i = 0; i < input.size(); ++i) TEST_REQUIRE(d.region.ids()[i] == input[i].expert);
+            } else {
+                TEST_REQUIRE(d.copies.size() == 24);
+                const auto& gate = d.copies.front().span;
+                TEST_REQUIRE(gate.bytes == (expected == 0 ? 335872 : 401408));
+                const auto base = expected == 0 ? 0 : 274726912;
+                TEST_REQUIRE(gate.device_offset == base + d.region.ids().front() * gate.bytes);
+            }
+            bank.finish(d.ticket, Drain::Complete);
+        }
+    }
+}
+
 void sources() {
     FixedBank bank(Layout::D1io, 8);
     const auto& first = bank.begin(0, weights(0), picks(1), Phase::Decode, Condition::Normal);
@@ -117,6 +150,7 @@ void wrong_hit() {
 } // namespace
 
 int main() {
+    RunTest(layout_boundaries, "D1io and Cio retention limits, cold plane offsets and resident IDs");
     RunTest(sources, "bound slots, retained DDR, direct file misses and protected decode reuse");
     RunTest(cold_ranges, "aligned bounded cold reads preserve ordered Top-8 math, zero retention");
     RunTest(lifetime, "single owner, pressure, cancellation, late completion and quarantine");

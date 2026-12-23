@@ -170,6 +170,7 @@ void charges() {
 
 void boundaries() {
     const auto locked = index(Resource::Locked), commit = index(Resource::SystemCommit);
+    RequireThrows<std::invalid_argument>([] { Budget(static_cast<Layout>(99)).reserve(); });
     for (const auto layout : {Layout::D1io, Layout::Cio}) {
         Budget b(layout);
         const auto ceiling = (layout == Layout::Cio ? 36u : 40u) * 256;
@@ -178,10 +179,14 @@ void boundaries() {
         RequireThrows<std::invalid_argument>([&] { b.reserve(ceiling + 1); });
         b.profile.phases[0].bounds[locked]->per_slot = UINT64_MAX;
         TEST_REQUIRE(!b.reserve(ceiling).retained_bytes());
-        b.profile.max_compile_calls = layout == Layout::Cio ? 467 : 434;
-        TEST_REQUIRE(!b.reserve(ceiling).retained_bytes());
-        ++b.profile.max_compile_calls;
-        RequireThrows<std::invalid_argument>([&] { b.reserve(); });
+        constexpr size_t budgets[][3] = {{1, 18, 19}, {33, 434, 467}};
+        for (const auto& [rows, d1io, cio] : budgets) {
+            b.profile.plans.rows = rows;
+            b.profile.max_compile_calls = layout == Layout::Cio ? cio : d1io;
+            TEST_REQUIRE(!b.reserve(ceiling).retained_bytes());
+            ++b.profile.max_compile_calls;
+            RequireThrows<std::invalid_argument>([&] { b.reserve(); });
+        }
         b.profile.max_compile_calls = 0;
         b.profile.plans.tail = b.profile.plans.decode;
         RequireThrows<std::invalid_argument>([&] { b.reserve(); });

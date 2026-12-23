@@ -7,6 +7,7 @@
 #include "models/qwen4/adaptive/hipep_ir.hpp"
 #include "models/qwen4/adaptive/hipep_mixer.hpp"
 #include "models/qwen4/adaptive/hipep_recurrent.hpp"
+#include "models/qwen4/adaptive/layout.hpp"
 #include "models/qwen4/adaptive/weight_load.hpp"
 
 #include <map>
@@ -25,10 +26,8 @@ public:
     using Key = std::pair<Split, int>;
 
     static constexpr uint64_t bytes(Layout layout) {
-        if (layout != Layout::D1io && layout != Layout::Cio)
-            throw std::invalid_argument("unknown Qwen4 weight layout");
         // Includes 60 half-alignment gaps for 128-byte recurrent vectors.
-        return 1859185152ULL + 60 * 128 + sizeof(gdn_l2_scale) + (layout == Layout::Cio ? 1283457024 : 0);
+        return 1859185152ULL + 60 * 128 + sizeof(gdn_l2_scale) + RoutedLayout(layout).resident_bytes();
     }
 
     WeightPlan(const GgufDirectory& directory, Layout layout) : layout_(layout) {
@@ -71,7 +70,7 @@ public:
                     const size_t p = role == "gate" ? 0 : role == "up" ? 1 : 2;
                     const auto& w = group[p];
                     check(w.name == prefix + "ffn_" + role + "_exps.weight" && w.type == t.type &&
-                          t.ne[2] == planes.slots && size == w.bytes / 256 * planes.slots);
+                          t.ne[2] == planes.slots && size == w.bytes / kExpertsPerLayer * planes.slots);
                     const auto offset = planes.resident ? allocate(w) : planes.offsets[p];
                     slots.push_back({i, !planes.resident, offset, size});
                     continue;
@@ -117,7 +116,7 @@ public:
             }
         };
 
-        for (int layer = 0; layer < 40; ++layer) {
+        for (int layer = 0; layer < kRoutedLayers; ++layer) {
             const auto expected = routed_weights(layer);
             for (size_t p = 0; p < expected.size(); ++p) {
                 const auto& w = take(expected[p].name);
@@ -173,7 +172,7 @@ public:
 
 private:
     Layout layout_;
-    std::array<Weights, 40> experts_;
+    std::array<Weights, kRoutedLayers> experts_;
     std::map<Key, std::vector<Operand>> operands_;
     std::vector<WeightLoad> loads_;
 };

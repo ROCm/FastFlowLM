@@ -101,7 +101,7 @@ public:
             if (device.overlaps(retained) || device.overlaps(std::as_bytes(output)))
                 throw std::invalid_argument("Qwen4 host buffers alias device memory");
         }
-        if (fixed.size() != WeightPlan::bytes(work_.plan.layout()) || bank.size() != (1ULL << 30) ||
+        if (fixed.size() != WeightPlan::bytes(work_.plan.layout()) || bank.size() != kHotBankBytes ||
             overlaps_storage(retained.data(), retained.size(), output.data(), output.size_bytes()) ||
             fixed.overlaps(bank) || fixed.overlaps(state) || bank.overlaps(state) || output.size() != kStoredRows)
             throw std::invalid_argument("wrong or aliased Qwen4 decoder resources");

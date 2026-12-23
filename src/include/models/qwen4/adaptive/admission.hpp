@@ -2,7 +2,7 @@
 /// \brief Compare one independently bounded phase with a fresh headroom sample.
 #pragma once
 
-#include "models/qwen4/adaptive/routed_ir.hpp"
+#include "models/qwen4/adaptive/layout.hpp"
 
 #include <algorithm>
 #include <array>

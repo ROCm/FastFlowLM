@@ -26,7 +26,7 @@ public:
             return DeviceRange(device_[i], bytes);
         };
         const auto fixed = make(0, WeightPlan::bytes(layout));
-        const auto bank = make(1, 1ULL << 30);
+        const auto bank = make(1, kHotBankBytes);
         if (fixed.overlaps(bank)) alias();
         const auto arena = make(2, arena_bytes);
         if (fixed.overlaps(arena) || bank.overlaps(arena)) alias();

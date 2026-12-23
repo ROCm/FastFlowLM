@@ -37,7 +37,7 @@ public:
                std::stop_token stop, auto&& consume) {
         if (locked_) throw std::logic_error("Qwen4 reader busy or not drained");
         submitted_ = 0;
-        if (shard > 1 || batch.size() > 3 * 256 ||
+        if (shard > 1 || batch.size() > 3 * kExpertsPerLayer ||
             (pressure != Condition::Normal && pressure != Condition::Pressure))
             throw std::invalid_argument("invalid Qwen4 read batch");
         const auto limit = io_.size(shard);
@@ -125,10 +125,9 @@ inline Drain read_window(auto& queue, const Iq4Window& window, std::span<std::by
 /// alone is not a published expert: the routed graph must drain as well.
 template<class Transport>
 class RoutedStorage {
-    static uint32_t slots(size_t bytes) {
-        if (bytes % kHostSlotBytes || bytes / kHostSlotBytes > 40 * 256)
-            throw std::invalid_argument("invalid Qwen4 retained bank length");
-        return static_cast<uint32_t>(bytes / kHostSlotBytes);
+    static size_t slots(size_t bytes) {
+        if (bytes % kHostSlotBytes) throw std::invalid_argument("invalid Qwen4 retained bank length");
+        return bytes / kHostSlotBytes;
     }
 
 public:

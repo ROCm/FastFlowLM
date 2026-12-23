@@ -206,7 +206,7 @@ inline auto routed_graph(const Weights& weights, int slots, int64_t rows) {
         t.flags = 0;
         t.role = HIPEP_BACKEND_ROLE_WEIGHT;
         t.type = w.type;
-        t.nb[2] = w.bytes / 256; // one packed expert
+        t.nb[2] = w.bytes / kExpertsPerLayer; // one packed expert
         t.nb[1] = t.nb[2] / w.ne[1];
         t.nb[0] = t.nb[1] / (w.ne[0] / 256); // one IQ block, not one scalar
         t.nb[3] = t.nb[2] * slots;

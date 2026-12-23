@@ -2,25 +2,19 @@
 /// \brief FLM's routed FFN region for the two-shard Qwen4-35B-A3B UD-IQ2_M package.
 #pragma once
 
+#include "models/qwen4/adaptive/layout.hpp"
+
 #include <array>
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace flm::qwen4::adaptive {
-
-enum class Layout { D1io, Cio };
-
-inline constexpr uint64_t kBlocks = 2048 * 512 / 256;
-inline constexpr uint64_t kEarlyBytes = 256 * kBlocks * (82 + 82 + 98);
-// One retained host slot must also accommodate the larger, late codec class.
-inline constexpr uint64_t kHostSlotBytes = kBlocks * (98 + 98 + 110);
-inline constexpr int kLateSlots = ((1ULL << 30) - kEarlyBytes) / kHostSlotBytes;
-static_assert(kLateSlots >= 256);
 
 /// Contiguous GGUF data. Offsets include the data base in the source shard.
 /// The directory reader, not this region, is responsible for package identity.
@@ -37,40 +31,43 @@ using Weights = std::array<Weight, 3>; // gate, up, down
 /// 0..7, 10..15, 8, 9, 16..39 for both the gate/up pairs and the down group.
 /// A class, an aligned range and even valid adjacency do not identify a layer.
 inline Weights routed_weights(int layer) {
-    if (layer < 0 || layer >= 40) throw std::invalid_argument("invalid Qwen4 routed layer");
-    constexpr uint64_t iq2 = 256 * kBlocks * 82, iq3xxs = 256 * kBlocks * 98, iq3s = 256 * kBlocks * 110;
-    constexpr uint64_t pairs = 359859296, late_pairs = pairs + 8 * 2 * iq2;
-    constexpr uint64_t downs = late_pairs + 32 * 2 * iq3xxs, late_downs = downs + 8 * iq3xxs;
-    static_assert(late_downs + 32 * iq3s == 12825330784ULL);
+    constexpr int late_layers = kRoutedLayers - kEarlyLayers;
+    constexpr uint64_t pairs = 359859296, late_pairs = pairs + kEarlyLayers * 2 * kIq2PlaneBytes;
+    constexpr uint64_t downs = late_pairs + late_layers * 2 * kIq3xxsPlaneBytes;
+    constexpr uint64_t late_downs = downs + kEarlyLayers * kIq3xxsPlaneBytes;
+    static_assert(late_downs + late_layers * kIq3sPlaneBytes == 12825330784ULL);
     constexpr int first_late[] = {6, 7, 0, 1, 2, 3, 4, 5};
-    const bool early = layer < 8;
-    const int rank = early ? layer : layer < 16 ? first_late[layer - 8] : layer - 8;
-    const auto pair_bytes = early ? iq2 : iq3xxs;
-    const auto down_bytes = early ? iq3xxs : iq3s;
+    const bool early = early_layer(layer);
+    int rank = early ? layer : layer - kEarlyLayers;
+    if (!early && rank < std::ssize(first_late)) rank = first_late[rank];
+    const auto pair_bytes = early ? kIq2PlaneBytes : kIq3xxsPlaneBytes;
+    const auto down_bytes = early ? kIq3xxsPlaneBytes : kIq3sPlaneBytes;
     const auto gate = (early ? pairs : late_pairs) + rank * 2 * pair_bytes;
     const auto down = (early ? downs : late_downs) + rank * down_bytes;
     const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
     // GGUF codes, not private kernel type numbers.
-    return {{{prefix + "gate_exps.weight", early ? 22 : 18, {2048, 512, 256}, gate, pair_bytes},
-             {prefix + "up_exps.weight", early ? 22 : 18, {2048, 512, 256}, gate + pair_bytes, pair_bytes},
-             {prefix + "down_exps.weight", early ? 18 : 21, {512, 2048, 256}, down, down_bytes}}};
+    return {{{prefix + "gate_exps.weight", early ? 22 : 18, {2048, 512, kExpertsPerLayer}, gate, pair_bytes},
+             {prefix + "up_exps.weight", early ? 22 : 18, {2048, 512, kExpertsPerLayer}, gate + pair_bytes, pair_bytes},
+             {prefix + "down_exps.weight", early ? 18 : 21, {512, 2048, kExpertsPerLayer}, down, down_bytes}}};
 }
 
 /// The graph and the individual expert transfers must use identical strides.
 /// Complete Cio layers live outside this bank and use their original IDs.
 struct RoutedPlanes {
-    bool resident;
-    int slots;
+    const bool resident;
+    const int slots;
     std::array<uint64_t, 3> offsets{};
 
     RoutedPlanes(Layout layout, int layer, const Weights& weights)
-        : resident(layout == Layout::Cio && layer >= 36), slots(resident || layer < 8 ? 256 : kLateSlots) {
-        if ((layout != Layout::D1io && layout != Layout::Cio) || layer < 0 || layer >= 40)
-            throw std::invalid_argument("invalid Qwen4 routed plane class");
-        uint64_t next = layer < 8 || resident ? 0 : kEarlyBytes;
+        : RoutedPlanes(RoutedLayout(layout).group(layer), weights) {}
+
+private:
+    RoutedPlanes(RoutedGroup group, const Weights& weights)
+        : resident(group == RoutedGroup::Resident), slots(group == RoutedGroup::Late ? kLateSlots : kExpertsPerLayer) {
+        uint64_t next = group == RoutedGroup::Late ? kEarlyBytes : 0;
         for (size_t p = 0; p < offsets.size(); ++p) {
             offsets[p] = next;
-            next += slots * (weights[p].bytes / 256);
+            next += slots * (weights[p].bytes / kExpertsPerLayer);
         }
     }
 };
@@ -101,16 +98,16 @@ public:
         for (size_t p = 0; p < weights_.size(); ++p)
             if (weights[p] != weights_[p]) throw std::invalid_argument("invalid Qwen4 projection: " + weights_[p].name);
 
-        std::array<int32_t, 256> assigned;
+        std::array<int32_t, kExpertsPerLayer> assigned;
         assigned.fill(-1);
         std::bitset<kLateSlots> occupied;
         ids_.reserve(routes.size());
         coefficients_.reserve(routes.size());
         while (!routes.empty()) {
-            std::bitset<256> seen;
+            std::bitset<kExpertsPerLayer> seen;
             double sum = 0;
             for (const auto& [expert, slot, coefficient] : routes.first(8)) {
-                if (expert < 0 || expert >= 256 || seen[expert] || slot < 0 || slot >= slots_ ||
+                if (expert < 0 || expert >= kExpertsPerLayer || seen[expert] || slot < 0 || slot >= slots_ ||
                     (resident && slot != expert) || !std::isfinite(coefficient) ||
                     coefficient < 0 || coefficient > 1)
                     throw std::invalid_argument("invalid Qwen4 Top-8 decision");
@@ -122,7 +119,7 @@ public:
                     occupied.set(slot);
                     if (!resident) {
                         for (size_t p = 0; p < weights_.size(); ++p) {
-                            const auto bytes = weights_[p].bytes / 256;
+                            const auto bytes = weights_[p].bytes / kExpertsPerLayer;
                             bindings_.push_back({weights_[p].offset + expert * bytes,
                                                  planes[p] + slot * bytes, bytes});
                         }

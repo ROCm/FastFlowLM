@@ -215,7 +215,7 @@ public:
         ep_ = {nullptr, symbol<decltype(&hipep_backend_abi_version)>(ep, "hipep_backend_abi_version"),
                symbol<decltype(&hipep_backend_supports)>(ep, "hipep_backend_supports"),
                symbol<decltype(&hipep_backend_find)>(ep, "hipep_backend_find"), compile, run,
-               5 + 13 * plans.rows};
+               RoutedLayout(Layout::D1io).compile_budget(plans.rows)};
         if (ep_.version() != HIPEP_BACKEND_ABI_VERSION) throw std::runtime_error("unexpected Strix EP ABI");
         const auto utf8 = cache_.u8string();
         ep_.context = symbol<decltype(&hipep_backend_open)>(ep, "hipep_backend_open")(

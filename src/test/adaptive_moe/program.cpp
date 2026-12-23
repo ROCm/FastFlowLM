@@ -14,7 +14,7 @@ using Context = hipep_backend_ctx;
 using Code = hipep_backend_code;
 
 struct Probe {
-    struct Entry { size_t count; int64_t rows, slots; };
+    struct Entry { size_t count; int64_t rows, slots; int32_t gate_type; };
     std::deque<Entry> handles;
     size_t finds = 0, builds = 0, nodes = 0;
     size_t first_miss = 0;
@@ -35,7 +35,7 @@ struct Probe {
     static Code* make(Probe& p, const Desc* d) {
         const auto* t = d->tensors;
         const auto n = d->n_tensors;
-        p.handles.push_back({n, n == 26 ? t[1].ne[2] : 1, n == 26 ? t[0].ne[2] : 0});
+        p.handles.push_back({n, n == 26 ? t[1].ne[2] : 1, n == 26 ? t[0].ne[2] : 0, t[0].type});
         return reinterpret_cast<Code*>(&p.handles.back());
     }
     static Code* find(Context* ctx, const Desc* d, int* status_out) {
@@ -78,18 +78,18 @@ void cached_only() {
     TEST_REQUIRE(api.max_compile_calls == 1);
 }
 
-void coverage() {
+void coverage(bool cached) {
     Probe::runs.clear();
     for (auto layout : {Layout::D1io, Layout::Cio}) {
         Probe probe;
         const bool resident = layout == Layout::Cio;
-        if (resident) probe.status = HIPEP_BACKEND_STATUS_READY;
-        const size_t required = 5 + 33 * (resident ? 14 : 13);
+        const size_t required = resident ? 467 : 434;
+        if (cached) probe.status = HIPEP_BACKEND_STATUS_READY;
         auto api = probe.api();
-        if (!resident) api.max_compile_calls = required;
+        api.max_compile_calls = cached ? 0 : required;
         HipepProgram program(api, layout, kPlans, {});
         TEST_REQUIRE(probe.finds == required && probe.handles.size() == required);
-        TEST_REQUIRE(probe.builds == (resident ? 0 : required) && probe.nodes > required);
+        TEST_REQUIRE(probe.builds == (cached ? 0 : required) && probe.nodes > required);
         const auto nodes = probe.nodes;
         std::array<int32_t, 34> ids{};
         std::array<int, 26> values{};
@@ -101,13 +101,16 @@ void coverage() {
                 TEST_REQUIRE(program.run(Split::Routed, layer, step, data) == Drain::Complete);
                 const auto& last = Probe::runs.back();
                 TEST_REQUIRE(last.rows == n && last.count == 26);
+                TEST_REQUIRE(last.gate_type == (layer < 8 ? 22 : 18));
                 TEST_REQUIRE(last.slots == (layer < 8 || (resident && layer >= 36) ? 256 : 637));
             }
         }
         const TextStep decode{Phase::Decode, 14, ids, 33, false, true};
+        for (int layer : {-1, 40})
+            RequireThrows<std::invalid_argument>([&] { program.run(Split::Routed, layer, decode, data); });
         TEST_REQUIRE(program.run(Split::Routed, 8, decode, data) == Drain::Complete);
         TEST_REQUIRE(Probe::runs.back().rows == 1);
-        TEST_REQUIRE(probe.finds == required && probe.nodes == nodes && probe.builds == (resident ? 0 : required));
+        TEST_REQUIRE(probe.finds == required && probe.nodes == nodes && probe.builds == (cached ? 0 : required));
     }
     TEST_REQUIRE(Probe::runs.size() == 398);
 }
@@ -124,6 +127,9 @@ void admission() {
     bad = p.api();
     bad.run = nullptr;
     RequireThrows<std::invalid_argument>([&] { load(bad); });
+    RequireThrows<std::invalid_argument>([&] {
+        HipepProgram bad_layout(p.api(), static_cast<Layout>(99), kPlans, {});
+    });
     TEST_REQUIRE(!p.finds && !p.nodes);
     p.denied = 1;
     RequireThrows<std::runtime_error>([&] { load(p.api()); });
@@ -174,7 +180,8 @@ void quarantine() {
 
 int main() {
     RunTest(cached_only, "late cache miss refuses without allowance; hits do not consume the single permitted compile");
-    RunTest(coverage, "all 1..33 exact handles, both layouts, synchronous misses, warm finds and no loop JIT");
+    RunTest([] { coverage(false); }, "all 1..33 exact handles, both layouts, synchronous misses and no loop JIT");
+    RunTest([] { coverage(true); }, "all 1..33 exact handles, both layouts, warm finds and no loop JIT");
     RunTest(admission, "reject ABI, unsupported node, non-ready status, missing call and cancelled preparation");
     RunTest(quarantine, "reject missing arguments and wrong plan before run; quarantine nonzero ABI status");
 }
