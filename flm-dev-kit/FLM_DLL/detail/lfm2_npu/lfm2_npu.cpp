@@ -71,7 +71,7 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
     this->pctx->set_kv_layout(this->K03_offset, this->K47_offset, this->V03_offset, this->V47_offset);
 
     this->set_context_length(0);
-    this->embedding = std::make_unique<Embedding>(desc.vocab_size, D);
+    this->embedding = std::make_unique<lfm2_embedding>(desc.vocab_size, D);
 
     this->sequence->gen_lm_head_seq(this->lm_head.seq());
 
@@ -79,7 +79,7 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
 }
 
 void lfm2_npu::Impl::load_weights(Q4NX& q4nx){
-    this->embedding->init_weights(&q4nx, "model.token_embd");
+    this->embedding->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "model.token_embd");
     this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
 
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
@@ -189,6 +189,7 @@ buffer<bf16> lfm2_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
     lfm2_prefill_shape shape = this->pctx->setup(L_effective, this->current_context_length);
 
     // embedding
+    this->embedding->prefetch(ids);
     for (int i = 0; i < L_effective; i++){
         this->embedding->forward(ids[i], this->pctx->residual_row(i));
     }

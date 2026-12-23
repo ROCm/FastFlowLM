@@ -6,6 +6,7 @@
 #include "models/lfm2/lfm2_npu.hpp"
 #include "lfm2_model_def.hpp"
 #include "lfm2_prefill.hpp"
+#include "lfm2_embedding.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm2_npu::Impl{
@@ -86,7 +87,7 @@ struct lfm2_npu::Impl{
     std::vector<buffer<bf16>> kv_caches;
 
     buffer<bf16> x;
-    std::unique_ptr<Embedding> embedding;
+    std::unique_ptr<lfm2_embedding> embedding;
 
     buffer<bf16> final_rms_weight;
     buffer<bf16> logits;
