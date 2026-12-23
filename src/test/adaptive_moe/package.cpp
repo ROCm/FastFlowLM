@@ -203,8 +203,9 @@ void startup() {
     for (auto flag : {&program_args_t::preemption, &program_args_t::asr, &program_args_t::embed,
                       &program_args_t::auto_model, &program_args_t::dry_run, &program_args_t::force_redownload,
                       &program_args_t::update, &program_args_t::check_updates}) deny(flag, true);
-    for (auto field : {&program_args_t::decision, &program_args_t::tts_tag, &program_args_t::auto_models,
-                       &program_args_t::raw_path_dir, &program_args_t::kv_spill_dir, &program_args_t::xclbin_folder})
+    for (auto field : {&program_args_t::decision, &program_args_t::tts_tag, &program_args_t::second_model_tag,
+                       &program_args_t::auto_models, &program_args_t::raw_path_dir, &program_args_t::kv_spill_dir,
+                       &program_args_t::xclbin_folder})
         deny(field, "not-opened");
     deny(&program_args_t::model_extensions, std::vector<std::string>{"not-opened.json"});
     deny(&program_args_t::command, "run");
