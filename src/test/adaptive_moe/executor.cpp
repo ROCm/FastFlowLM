@@ -26,6 +26,23 @@ void fault() {
     TEST_REQUIRE(separate[0] == std::byte{77}); // no borrowed pointer can still be in use
 }
 
+void router_fence() {
+    std::vector<std::byte> staging(kReadBytes);
+    std::array<std::byte, 64> device{};
+    for (bool fail : {false, true}) {
+        Calls calls(staging);
+        calls.arena = device;
+        std::stop_source stop;
+        calls.stop_on_sync = &stop;
+        calls.fail_sync = fail;
+        HipTransfers io(calls.transfers(), 3, staging);
+        std::array<Pick, 8> picks{};
+        const auto rc = download_router(io, View(device).first(32), View(device).last(32), picks, stop.get_token());
+        TEST_REQUIRE(rc == (fail ? Drain::Uncertain : Drain::Cancelled));
+        TEST_REQUIRE(stop.stop_requested() && calls.downloads == 1 && calls.fences == 1);
+    }
+}
+
 void alias() {
     std::vector<std::byte> host(kReadBytes + 16);
     Calls calls(host);
@@ -58,6 +75,7 @@ void integration() {
     std::vector<std::byte> bridge(kReadBytes);
     std::vector<float> logits(kStoredRows);
     for (auto layout : {Layout::D1io, Layout::Cio}) {
+        WeightPlan plan(directory, layout);
         Calls calls(bridge);
         calls.arena = arena->data;
         ReadQueue<Disk> queue;
@@ -67,14 +85,14 @@ void integration() {
         std::vector<float> shared(kHostSlotBytes / sizeof(float) + kStoredRows - 1);
         const auto retained = std::as_writable_bytes(std::span(shared)).first(kHostSlotBytes);
         RequireThrows<std::invalid_argument>([&] {
-            HipepDecoder bad(kPlans, layout, directory, queue, io, fixed, bank, arena->data,
+            HipepDecoder bad(kPlans, plan, queue, io, fixed, bank, arena->data,
                              retained, std::span(shared).last(kStoredRows));
         });
         RequireThrows<std::invalid_argument>([&] {
-            HipepDecoder bad(kPlans, layout, directory, queue, io, fixed, bank, arena->data,
+            HipepDecoder bad(kPlans, plan, queue, io, fixed, bank, arena->data,
                              Bytes(arena->data).last(kHostSlotBytes), logits);
         });
-        HipepDecoder decoder(kPlans, layout, directory, queue, io, fixed, bank, arena->data, Bytes{}, logits);
+        HipepDecoder decoder(kPlans, std::move(plan), queue, io, fixed, bank, arena->data, Bytes{}, logits);
         TextSequence journal(kPlans);
         const auto run = [&](const TextStep& s) { return decoder.run(s, Condition::Normal, {}); };
         const std::array<int32_t, 34> prompt{};
@@ -115,6 +133,7 @@ int main(int argc, char** argv) {
     }
     if (argc != 1) return 2;
     RunTest(fault, "uncertain HIP transfer keeps independent staging and never publishes readback");
+    RunTest(router_fence, "stop at ID fence skips coefficients and preserves uncertain completion");
     RunTest(alias, "reject partial or complete borrow of transfer staging before submission");
     RunTest(spans, "opaque aligned device ranges, bounds, aliases and overflow");
 }

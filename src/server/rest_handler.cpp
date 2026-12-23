@@ -218,6 +218,17 @@ json ModelLoadFailedResponse(const std::string& model, const std::string& refusa
     return openai_error_json(model_load_failed_error(model, refusal));
 }
 
+json AdaptiveMoeBackendError() {
+    return flm::error_model::make_error(400, "adaptive-moe requires a dedicated local server", "backend");
+}
+
+std::optional<json> ordinary_backend_error(const std::string& request_backend, const std::string& model,
+                                           bool has_default) {
+    if (request_backend != flm::backend::kAdaptiveMoeBackendId) return std::nullopt;
+    if (model == "model-faker" && !has_default) return ModelLoadFailedResponse(model, {});
+    return AdaptiveMoeBackendError();
+}
+
 // Keep Ollama's string-valued error body while setting the HTTP status.
 json OllamaErrorResponse(const json& response) {
     const auto& error = response.at("error");
@@ -1551,6 +1562,10 @@ void RestHandler::handle_generate(const json& request,
             send_response(OllamaErrorResponse(*error));
             return;
         }
+        if (auto error = ordinary_backend_error(request_backend, model, chat_models[last_chat] != nullptr)) {
+            send_response(OllamaErrorResponse(*error));
+            return;
+        }
         std::string refusal;
         auto* chat = ensure_model_loaded(model, request_backend, &refusal);
         if (!chat) {
@@ -1695,6 +1710,10 @@ void RestHandler::handle_chat(const json& request,
 
         auto load_start_time = time_utils::now();
         if (auto error = generation_model_error(model)) {
+            send_response(OllamaErrorResponse(*error));
+            return;
+        }
+        if (auto error = ordinary_backend_error(request_backend, model, chat_models[last_chat] != nullptr)) {
             send_response(OllamaErrorResponse(*error));
             return;
         }
@@ -3196,7 +3215,7 @@ void RestHandler::handle_openai_chat_completion(json request,
     // a warm default where the sentinel would otherwise skip resolution.
     if (!supported_models.single_local() && has_value(request, "backend") &&
         request.at("backend") == flm::backend::kAdaptiveMoeBackendId) {
-        send_response(flm::error_model::make_error(400, "adaptive-moe requires a dedicated local server", "backend"));
+        send_response(AdaptiveMoeBackendError());
         return;
     }
     std::function<void()> on_before_begin;
@@ -4698,6 +4717,10 @@ void RestHandler::handle_openai_completion(const json& request,
         bool stream = value_or(request, "stream", false);
         // direct return if model not supported
         if (auto error = chat_model_error(model)) {
+            send_response(*error);
+            return;
+        }
+        if (auto error = ordinary_backend_error(request_backend, model, chat_models[last_chat] != nullptr)) {
             send_response(*error);
             return;
         }

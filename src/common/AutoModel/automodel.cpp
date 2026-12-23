@@ -1385,13 +1385,8 @@ int AutoModel::get_current_context_length() {
 
 /// \brief Set the sampler
 /// \param sampler_config the sampler config
-/// \note The function will set the sampler
-/// \note The function will reset the sampler
-/// \note The function will set the sampler config
+/// \note If construction throws, clear_context() still needs the previous sampler.
 void AutoModel::set_sampler(sampler_config& sampler_config) {
-    if (this->sampler != nullptr) {
-        this->sampler.reset();
-    }
     this->sampler = std::make_unique<Sampler>(this->lm_config->get("vocab_size"), sampler_config);
     this->loaded_sampler_config = sampler_config;
 }

@@ -288,6 +288,13 @@ class Facets(unittest.TestCase):
                          "an also: glob in .github/ci/manifest.yml matches other paths than the changes.py "
                          "table it replaces (a prefix regex wants ** at the end of the glob)")
 
+    def test_hipep_for_shared_adaptive_headers(self):
+        for name, expected in (("startup.hpp", "true"), ("text_chat.hpp", "true"), ("text_prompt.hpp", "true"),
+                               ("text_assets.hpp", "false"), ("startup.hpp.bak", "false")):
+            with self.subTest(name=name):
+                legacy, ours = both([f"src/include/models/qwen4/adaptive/{name}"])
+                self.assertEqual((legacy["hipep"], ours["hipep"]), (expected, expected))
+
     def test_the_prefix_cases(self):
         # The ones a whole-name glob missed: changes.py reads them as prefixes.
         for path in (".github/script/npu_test/lib/x.py", "src/detail/gemma4e_npu/gemma4e_audio/x.cpp",

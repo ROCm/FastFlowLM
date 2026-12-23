@@ -19,6 +19,7 @@ struct Initialization {
     PhaseEnvelope application; // identity of the intended TextPlans generation
     Resources<uint64_t> runtime;
     uint64_t age_ms = 0;
+    Layout layout = Layout::D1io;
     std::stop_token hard_stop;
 
     struct Sample {

@@ -1,5 +1,6 @@
 /// \file generation.cpp
 /// \brief From a single pinned header fixture through the engine ABI. No real DLLs or I/O.
+#define FLM_ADAPTIVE_STRIX_EXPERIMENT
 #include "models/qwen4/adaptive/generation.hpp"
 #include "models/qwen4/adaptive/windows_lease.hpp"
 #include "executor_fixture.hpp"
@@ -12,18 +13,32 @@ using namespace executor_fixture;
 
 struct Package {
     const GgufDirectory* dir = nullptr;
-    mutable int validations = 0, opens = 0;
-    bool stale = false;
+    mutable int validations = 0, opens = 0, directories = 0;
+    bool stale = false, bad_directory = false;
+    std::stop_source* stop_on_read = nullptr;
     void check_current(const std::filesystem::path& path) const {
         TEST_REQUIRE(path == "fixture");
         ++validations;
         if (stale) throw std::runtime_error("changed fixture");
     }
-    const GgufDirectory& directory(std::stop_token stop) const {
-        TEST_REQUIRE(!stop.stop_requested() && dir);
-        return *dir;
+    const GgufDirectory* directory(std::stop_token stop) const {
+        ++directories;
+        if (bad_directory) throw std::invalid_argument("bad fixture directory");
+        if (stop_on_read) stop_on_read->request_stop();
+        if (stop.stop_requested()) throw std::runtime_error("fixture directory cancelled");
+        return dir;
     }
 };
+
+// Header-free admission tests must stop before constructing a decoder.
+struct FixturePlan {
+    std::optional<WeightPlan> plan;
+    FixturePlan(const GgufDirectory* dir, Layout layout) {
+        if (dir) plan.emplace(*dir, layout);
+    }
+    operator WeightPlan() && { return std::move(plan).value(); }
+};
+
 struct Source : Disk {
     static inline bool stuck = false;
     static inline int readers = 0;
@@ -235,7 +250,15 @@ struct Lease {
     ~Lease() { live = nullptr; }
 };
 
-using Instance = HipepGeneration<Lease, Package, Source>;
+using Instance = HipepGeneration<Lease, Package, Source, GenerationBinding, FixturePlan>;
+
+struct IsolatedLease : Lease {
+    struct View : GenerationBinding {};
+    using Lease::Lease;
+    View bind(std::stop_token) const { return {binding}; }
+    Assessment assess(Stage) const { return {Condition::Normal, Refusal::None, {}, 0, 0}; }
+};
+using Isolated = HipepGeneration<IsolatedLease, Package, Source, IsolatedLease::View, FixturePlan>;
 
 // Synthetic monitor only. All ten limits are independent even when they
 // refer to the same UMA pages. No device or driver queries in the observer.
@@ -248,7 +271,7 @@ struct Start {
     bool halt = false, lose_monitor = false;
 
     explicit Start(std::stop_source monitor = {})
-        : hard(std::move(monitor)), first{phase(kPlans.generation), {}, 10, hard.get_token()} {
+        : hard(std::move(monitor)), first{phase(kPlans.generation), {}, 10, Layout::D1io, hard.get_token()} {
         first.runtime.fill(7);
         sample.room.available.fill(45); // 10 + 20 + 5 + 3 + 7, no soft cushion
     }
@@ -266,10 +289,11 @@ struct Start {
 // Real owner, synthetic device address space. No allocations on a GPU.
 void windows_lease() {
     for (auto layout : {Layout::D1io, Layout::Cio}) {
-        for (int fault = 0; fault <= 6; ++fault) {
+        for (int fault = 0; fault <= 7; ++fault) {
             Budget b(layout);
             const auto reserved = b.reserve(1);
             Start start;
+            start.first.layout = fault == 7 ? (layout == Layout::Cio ? Layout::D1io : Layout::Cio) : layout;
             Calls calls({});
             static std::vector<size_t> amounts;
             static std::vector<uintptr_t> freed;
@@ -300,7 +324,7 @@ void windows_lease() {
                 },
                 [&] { return ++retired > (fault == 6 ? 1 : 0); }});
             const auto bind = [&] { return lease.bind(start.first, fault == 1 ? 99 : 95, {}); };
-            if (fault == 1) RequireThrows<std::invalid_argument>(bind);
+            if (fault == 1 || fault == 7) RequireThrows<std::invalid_argument>(bind);
             else if (fault == 2) RequireThrows<std::runtime_error>(bind);
             else if (fault == 5) TEST_REQUIRE(refusal(bind).reason == Refusal::MissingSample);
             else {
@@ -310,7 +334,7 @@ void windows_lease() {
                 TEST_REQUIRE(view.retained.size() == kHostSlotBytes && view.output.size() == kStoredRows);
                 RequireThrows<std::logic_error>(bind);
             }
-            if (fault == 1 || fault == 5) TEST_REQUIRE(amounts.empty());
+            if (fault == 1 || fault == 5 || fault == 7) TEST_REQUIRE(amounts.empty());
             if (fault == 3) {
                 calls.fail_sync = true;
                 TEST_REQUIRE(!lease.release() && freed.empty() && !retired);
@@ -355,6 +379,48 @@ void before_payload() {
     auth.identity = 80;
     s.hard.request_stop();
     TEST_REQUIRE(refusal(load).reason == Refusal::HardStop);
+}
+
+void invalid_directory(bool isolated) {
+    auto package = std::make_shared<Package>();
+    package->bad_directory = true;
+    Start s;
+    int calls = 0;
+    RequireThrows<std::invalid_argument>([&] {
+        if (isolated) {
+            Isolated::open_isolated(package, "fixture", s.hard.get_token(), [&] {
+                ++calls;
+                return std::make_unique<IsolatedLease>(Layout::D1io, s.hard);
+            });
+        } else {
+            s.open([&](std::stop_token) {
+                ++calls;
+                return std::make_unique<Lease>(Layout::D1io, s.hard);
+            }, package);
+        }
+    });
+    TEST_REQUIRE(package->directories == 1 && !calls && !package->opens && !Lease::live);
+}
+
+void directory_interruption() {
+    Start s;
+    auto package = std::make_shared<Package>();
+    int calls = 0;
+    auto acquire = [&](std::stop_token) { ++calls; return std::unique_ptr<Lease>(); };
+    const auto result = refusal([&] {
+        Instance::open(s.first, [&] {
+            if (package->directories) s.sample.room.available[0] = 44;
+            return s.sample;
+        }, acquire, package, "fixture", {});
+    });
+    TEST_REQUIRE(result.reason == Refusal::Insufficient && package->directories == 1 && !calls);
+    s = Start{};
+    std::stop_source request;
+    package->stop_on_read = &request;
+    RequireThrows<TextCancelled>([&] { s.open(acquire, package, request.get_token()); });
+    package->stop_on_read = &s.hard;
+    TEST_REQUIRE(refusal([&] { s.open(acquire, package); }).reason == Refusal::HardStop);
+    TEST_REQUIRE(!calls && !package->opens);
 }
 
 void before_acquire() {
@@ -411,7 +477,7 @@ void before_acquire() {
         if (halt) TEST_REQUIRE(refusal(run).reason == Refusal::HardStop);
         else RequireThrows<TextCancelled>(run);
     }
-    TEST_REQUIRE(!calls && !package->opens && !Lease::live && !Instance::try_retire());
+    TEST_REQUIRE(!calls && !package->directories && !package->opens && !Lease::live && !Instance::try_retire());
     // A different monitor or generation cannot take over the admitted work.
     s = Start{};
     RequireThrows<std::invalid_argument>([&] {
@@ -504,6 +570,7 @@ void retirement() {
 
 auto open_fixture(std::unique_ptr<Lease> lease, const std::shared_ptr<Package>& package, std::stop_token stop) {
     Start s(lease ? lease->hard : std::stop_source{});
+    if (lease) s.first.layout = lease->binding.layout;
     return s.open([&](std::stop_token) { return std::move(lease); }, package, stop);
 }
 
@@ -554,10 +621,50 @@ void denied() {
     TEST_REQUIRE(!package->opens && !Lease::live);
 }
 
+void router_stop(const GgufDirectory& directory) {
+    enum class Stop { Hard, Request, Uncertain };
+    for (auto mode : {Stop::Hard, Stop::Request, Stop::Uncertain}) {
+        auto package = std::make_shared<Package>();
+        package->dir = &directory;
+        std::stop_source request;
+        auto lease = std::make_unique<Lease>(Layout::D1io);
+        auto& calls = lease->calls;
+        calls.stop_on_ids = mode == Stop::Request ? &request : &lease->hard;
+        calls.fail_ids = mode == Stop::Uncertain;
+        {
+            TextBackend<Instance> backend(open_fixture(std::move(lease), package, {}));
+            std::vector<int> ids{42};
+            backend.begin({ids, 1}, request.get_token());
+            auto prefill = [&] { backend.engine().prefill(ids); };
+            if (mode == Stop::Request) RequireThrows<TextCancelled>(prefill);
+            else if (mode == Stop::Hard) TEST_REQUIRE(refusal(prefill).reason == Refusal::HardStop);
+            else RequireThrows<std::runtime_error>(prefill);
+            TEST_REQUIRE(backend.poisoned() == calls.fail_ids);
+            TEST_REQUIRE(calls.routes == 1 && calls.downloads == 1 && !calls.routed && !calls.heads);
+        }
+        if (mode == Stop::Uncertain) {
+            TEST_REQUIRE(Instance::quarantined() && Lease::live && !Lease::live->releases);
+            Lease::live->drained = true;
+            TEST_REQUIRE(Instance::try_retire());
+        }
+        TEST_REQUIRE(!Lease::live && !Source::readers);
+    }
+}
+
 void integration() {
     auto directory = header_input::read();
+    router_stop(directory);
     auto package = std::make_shared<Package>();
     package->dir = &directory;
+    {
+        Start s;
+        s.first.layout = static_cast<Layout>(99);
+        int calls = 0;
+        RequireThrows<std::invalid_argument>([&] {
+            s.open([&](std::stop_token) { ++calls; return std::unique_ptr<Lease>(); }, package);
+        });
+        TEST_REQUIRE(package->directories == 1 && !calls && !package->opens);
+    }
     auto lease = std::make_unique<Lease>(Layout::D1io);
     auto open = [&] { return open_fixture(std::move(lease), package, {}); };
     auto& device = *lease;
@@ -566,7 +673,7 @@ void integration() {
         occupied(package);
         TEST_REQUIRE(!Instance::try_retire());
         causal_lm& engine = backend.engine();
-        TEST_REQUIRE(package->opens == 1 && device.calls.projections == 41);
+        TEST_REQUIRE(package->directories == 2 && package->opens == 1 && device.calls.projections == 41);
         sampler_config config;
         config.top_k = 1;
         config.repeat_last_n = 0;
@@ -666,6 +773,9 @@ int main(int argc, char** argv) {
     RunTest(charges, "D1io/Cio fixed bytes, tightest phase, shared UMA and pending vs observed charges");
     RunTest(boundaries, "full retention bounds, saturation, later permanent deficits before allocation");
     RunTest(before_payload, "initialization and independent authentication allowance before payload reads");
+    RunTest([] { invalid_directory(false); }, "bad GGUF directory before device acquisition");
+    RunTest([] { invalid_directory(true); }, "bad GGUF directory before isolated device acquisition");
+    RunTest(directory_interruption, "recheck headroom and stops after directory validation, before acquisition");
     RunTest(before_acquire, "preflight before acquisition: package, ten independent bounds, stops and monitor handoff");
     RunTest(windows_lease, "Windows lease: two layouts, stale/incomplete room, partial allocation, fence/free/retire");
     RunTest(denied, "reject mismatched compile allowance, bad lease, telemetry or uncovered phases before IO");

@@ -32,7 +32,8 @@ using GenerationBinding = DecoderBinding<FixedReservation>;
 /// Lease owns the module, context, allocations, monitor and reservation.
 /// quiescent() must prove all device users drained. release() must be
 /// restartable and retain outstanding charges until teardown is confirmed.
-template<class Lease, class Package = PackageFiles, class Transport = DirectReads, class Binding = GenerationBinding>
+template<class Lease, class Package = PackageFiles, class Transport = DirectReads, class Binding = GenerationBinding,
+         class Plan = WeightPlan>
 class HipepGeneration {
     using Files = std::shared_ptr<const Package>;
     using Path = std::filesystem::path;
@@ -105,10 +106,10 @@ class HipepGeneration {
         std::stop_token token() const { return source_.get_token(); }
     };
 
-    HipepGeneration(Owner owner, const Binding& binding, Path folder, std::stop_token stop)
+    HipepGeneration(Owner owner, const Binding& binding, Path folder, Plan&& plan)
         : owner_(std::move(owner)), binding_(binding), folder_(std::move(folder)),
           io_(binding_.hip, binding_.device, binding_.staging),
-          decoder_(binding_.plans, binding_.layout, owner_->files->directory(stop), *owner_->reads, io_,
+          decoder_(binding_.plans, std::move(plan), *owner_->reads, io_,
                    binding_.fixed, binding_.bank, binding_.arena, binding_.retained, binding_.output) {}
 
     // Set the latch before entering code that could throw after a submission.
@@ -130,7 +131,22 @@ class HipepGeneration {
         return owner;
     }
 
-    static std::unique_ptr<HipepGeneration> prepare(Owner owner, const Binding& b, Path folder,
+    static Plan preflight(const Package& files, const Path& folder, Layout layout,
+                          std::stop_token stop, const auto& check) {
+        check();
+        try {
+            Plan plan(files.directory(stop), layout);
+            files.check_current(folder);
+            check();
+            return plan;
+        } catch (const std::runtime_error&) {
+            // The directory reader sees only the combined stop token.
+            check();
+            throw;
+        }
+    }
+
+    static std::unique_ptr<HipepGeneration> prepare(Owner owner, const Binding& b, Path folder, Plan&& plan,
                                                      std::stop_token stop, const auto& check) {
         FixedReservation::require_all([&](Stage stage) { return sample(*owner->lease, b, stage); });
         owner->files->check_current(folder);
@@ -139,7 +155,7 @@ class HipepGeneration {
         // No HIP submission in the constructor. From here on, even a throw
         // during preparation is covered by the final owner's destructor.
         std::unique_ptr<HipepGeneration> result(
-            new HipepGeneration(std::move(owner), b, std::move(folder), stop));
+            new HipepGeneration(std::move(owner), b, std::move(folder), std::move(plan)));
         const auto pressure = admit(*result->owner_->lease, result->binding_, Stage::Load);
         const auto rc = result->tracked([&] {
             return result->decoder_.prepare(result->binding_.ep, pressure, stop);
@@ -164,10 +180,17 @@ public:
         Stops stops(request, initial.hard_stop);
         const auto stop = stops.token();
         check();
-        const Initialization::Sample before = observe();
-        check();
-        initial.require(before);
-        check();
+        const auto admitted_at = [&] {
+            const Initialization::Sample sample = observe();
+            check();
+            initial.require(sample);
+            check();
+            return sample.now_ms;
+        };
+        admitted_at();
+        auto plan = preflight(*owner->files, folder, initial.layout, stop, check);
+        // Header verification can outlive the first sample's freshness bound.
+        const auto before = admitted_at();
         try {
             owner->lease = acquire(stop);
         } catch (const TextCancelled&) {
@@ -180,12 +203,12 @@ public:
         if (!owner->lease) throw std::invalid_argument("missing Qwen4 lease");
         // The exclusive hold already owns the session. Even a partial device
         // allocation in bind() now passes through release/quarantine.
-        const auto b = owner->lease->bind(initial, before.now_ms, stop);
+        const auto b = owner->lease->bind(initial, before, stop);
         check();
         if (b.hard_stop != initial.hard_stop || b.plans.generation != initial.application.identity ||
-            !b.reservation.matches(b, before.now_ms))
+            b.layout != initial.layout || !b.reservation.matches(b, before))
             throw std::invalid_argument("invalid Qwen4 reservation binding");
-        return prepare(std::move(owner), b, std::move(folder), stop, check);
+        return prepare(std::move(owner), b, std::move(folder), std::move(plan), stop, check);
     }
 
 #ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
@@ -197,13 +220,14 @@ public:
         const auto check = [&] { check_text_stop({}, halted(hard)); };
         check();
         auto owner = claim(std::move(files), folder);
+        auto plan = preflight(*owner->files, folder, Layout::D1io, hard, check);
         owner->lease = acquire();
         if (!owner->lease) throw std::invalid_argument("missing isolated Qwen4 lease");
         check();
         const auto b = owner->lease->bind(hard);
         if (b.hard_stop != hard || b.layout != Layout::D1io || !b.retained.empty())
             throw std::invalid_argument("invalid isolated Qwen4 binding");
-        return prepare(std::move(owner), b, std::move(folder), hard, check);
+        return prepare(std::move(owner), b, std::move(folder), std::move(plan), hard, check);
     }
 #endif
 

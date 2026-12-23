@@ -280,6 +280,35 @@ def _check_ollama_err(status: int, body: Any, want_status: int, where: str) -> N
     expect(isinstance(err, str) and bool(err), f"{where}: expected Ollama string error, got {body!r:.200}")
 
 
+@case(tier="variant", os_reviewed=OS_REVIEWED)
+def adaptive_moe_on_ordinary_server(api: Api) -> None:
+    """Reject the dedicated backend after model validation, even for a requested stream."""
+    status, _, health = _raw_request(api, "GET", "/health")
+    expect(status == 200 and "model" in health, f"/health: {status} {health}")
+    default = ("model", "No model is loaded") if health["model"] is None else ("backend", "adaptive-moe")
+    for path, prompt in (("/v1/completions", {"prompt": "hi"}), ("/api/chat", {"messages": user("hi")}),
+                         ("/api/generate", {"prompt": "hi"})):
+        for fields, want, param, reason in (
+            ({"model": api.model}, 400, "backend", "adaptive-moe"),
+            ({"model": "no-such-model:1b"}, 404, "model", "no-such-model:1b"),
+            ({}, 400, *default),
+            ({"model": "model-faker"}, 400, *default),
+        ):
+            for stream in (False, True):
+                body = {**prompt, **fields, "backend": "adaptive-moe", "stream": stream}
+                status, headers, reply = _raw_request(api, "POST", path, json.dumps(body).encode())
+                where = f"{path} {fields} stream={stream}"
+                expect(headers["content-type"].split(";")[0] == "application/json", where)
+                if path.startswith("/api/"):
+                    _check_ollama_err(status, reply, want, where)
+                    message = reply["error"]
+                else:
+                    _check_openai_err(status, reply, want, "invalid_request_error", where)
+                    expect(reply["error"]["param"] == param, f"{where}: {reply}")
+                    message = reply["error"]["message"]
+                expect(reason in message, f"{where}: {message!r} lacks {reason!r}")
+
+
 @case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def shape_follows_route(api: Api) -> None:
     """Server-layer and guard errors use OpenAI on /v1/*, Ollama on /api/*, and {detail} on System One."""

@@ -62,7 +62,8 @@ struct Probe {
         ++transfers;
         return Drain::Complete;
     }
-    Drain read_router(View ids, View weights_in, std::span<Pick> result) {
+    Drain read_router(View ids, View weights_in, std::span<Pick> result, std::stop_token token) {
+        TEST_REQUIRE(!token.stop_requested());
         TEST_REQUIRE(ids.data() == indices && weights_in.data() == coefficients);
         TEST_REQUIRE(ids.size() == weights_in.size() && ids.size() == result.size() * 4);
         for (size_t i = 0; i < result.size(); ++i)

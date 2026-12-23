@@ -40,13 +40,16 @@ struct Calls {
     };
     std::deque<Handle> codes;
     std::optional<d1io_reference::Witness> d1io;
-    int selected = 0, copies = 0, fences = 0, zeroes = 0, fails = 0;
+    int selected = 0, copies = 0, downloads = 0, fences = 0, zeroes = 0, fails = 0;
     int steps = 0, projections = 0, routes = 0, routed = 0, heads = 0;
     uint64_t expert_bytes = 0;
     const void* bridge = nullptr;
     Bytes arena{};
     bool fail_sync = false;
     std::stop_source* stop_on_sync = nullptr;
+    const void* router_ids = nullptr;
+    std::stop_source* stop_on_ids = nullptr;
+    bool fail_ids = false;
     static inline Calls* active = nullptr;
 
     bool in_arena(const void* ptr, size_t n) const {
@@ -82,6 +85,11 @@ struct Calls {
             } else TEST_REQUIRE(p >= kBackbone && p <= kBank - n);
         } else if (kind == hipMemcpyDeviceToHost) {
             TEST_REQUIRE(dst == c.bridge && n <= kReadBytes && c.in_arena(src, n));
+            ++c.downloads;
+            if (src == c.router_ids && c.stop_on_ids) {
+                c.stop_on_sync = c.stop_on_ids;
+                c.fail_sync = c.fail_ids;
+            }
             std::memcpy(dst, src, n);
         } else {
             TEST_REQUIRE(kind == hipMemcpyDeviceToDevice && src != dst);
@@ -125,6 +133,7 @@ struct Calls {
         if (count == 10) {
             TEST_REQUIRE(rows >= 1 && rows <= 33);
             TEST_REQUIRE(c.in_arena(args[4], 32 * rows) && c.in_arena(args[9], 32 * rows));
+            c.router_ids = args[4];
             ++c.routes;
             if (c.d1io) {
                 c.d1io->router(rows, args[4], args[9]);

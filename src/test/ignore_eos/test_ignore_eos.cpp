@@ -58,6 +58,7 @@ private:
 class sample_probe : public AutoModel {
 public:
     sample_probe() : AutoModel(nullptr, "ignore-eos-test") { this->bos_token_id = -1; }
+    using AutoModel::lm_config;
 
     std::string generate(chat_meta_info_t&, int, std::ostream&, std::function<bool()>) override {
         return {};
@@ -148,6 +149,31 @@ public:
 private:
     std::vector<int> expected_;
 };
+
+void check_sampler_restore() try {
+    sample_probe model;
+    model.lm_config = std::make_unique<LM_Config>();
+    model.lm_config->_json_config["vocab_size"] = 2;
+    sampler_config config;
+    config.top_k = 1;
+    config.pre_penalty = 2.0f;
+    model.set_sampler(config);
+    chat_meta_info_t meta;
+    const std::vector<float> logits{2.0f, 1.0f};
+    const auto draw = [&] { return model.row(logits, meta, 0, false); };
+    if (draw() != 0) throw std::runtime_error("expected token 0 before restore");
+
+    model.lm_config->_json_config["vocab_size"] = "invalid";
+    try {
+        model.restore_request_settings();
+        throw std::runtime_error("accepted a non-numeric vocabulary size");
+    } catch (const nlohmann::json::type_error&) {
+    }
+    if (draw() != 1) throw std::runtime_error("failed restore lost the penalty for token 0");
+} catch (const std::exception& e) {
+    std::printf("FAIL: sampler restore: %s\n", e.what());
+    failures++;
+}
 
 void check_draft_rows() {
     constexpr int vocab = 8;
@@ -418,6 +444,7 @@ int main() {
         failures++;
     }
 
+    check_sampler_restore();
     check_rows();
     check_draft_rows();
     check_gemma_tool_draft();

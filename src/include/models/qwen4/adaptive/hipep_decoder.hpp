@@ -9,6 +9,24 @@
 
 namespace flm::qwen4::adaptive {
 
+inline Drain download_router(HipTransfers& io, std::span<const std::byte> ids,
+                             std::span<const std::byte> coefficients, std::span<Pick> picks, std::stop_token stop) {
+    std::array<int32_t, 8 * TextPlans::max_rows> experts;
+    std::array<float, 8 * TextPlans::max_rows> scores;
+    if (picks.empty() || picks.size() % 8 || picks.size() > experts.size() ||
+        ids.size() != picks.size() * sizeof(int32_t) || coefficients.size() != picks.size() * sizeof(float))
+        throw std::invalid_argument("wrong Qwen4 Top-8 readback size");
+    if (stop.stop_requested()) return Drain::Cancelled;
+    auto rc = io.download(std::as_writable_bytes(std::span(experts).first(picks.size())), ids.data());
+    if (rc != Drain::Complete) return rc;
+    if (stop.stop_requested()) return Drain::Cancelled;
+    rc = io.download(std::as_writable_bytes(std::span(scores).first(picks.size())), coefficients.data());
+    if (rc != Drain::Complete) return rc;
+    if (stop.stop_requested()) return Drain::Cancelled;
+    for (size_t i = 0; i < picks.size(); ++i) picks[i] = {experts[i], scores[i]};
+    return Drain::Complete;
+}
+
 /// The owner supplies one immutable generation: leased files, admitted HIP
 /// resources and an independently verified context for the same device.
 /// No registration, library load, allocator or implicit initialization here.
@@ -59,18 +77,8 @@ class HipepDecoder {
             return program->run(kind, layer, step, data);
         }
 
-        Drain read_router(View ids, View coefficients, std::span<Pick> picks) {
-            std::array<int32_t, 8 * TextPlans::max_rows> experts;
-            std::array<float, 8 * TextPlans::max_rows> scores;
-            if (picks.empty() || picks.size() > experts.size() || ids.size() != picks.size() * sizeof(int32_t) ||
-                coefficients.size() != picks.size() * sizeof(float))
-                throw std::invalid_argument("wrong Qwen4 Top-8 readback size");
-            auto rc = io.download(std::as_writable_bytes(std::span(experts).first(picks.size())), ids.data());
-            if (rc != Drain::Complete) return rc;
-            rc = io.download(std::as_writable_bytes(std::span(scores).first(picks.size())), coefficients.data());
-            if (rc != Drain::Complete) return rc;
-            for (size_t i = 0; i < picks.size(); ++i) picks[i] = {experts[i], scores[i]};
-            return Drain::Complete;
+        Drain read_router(View ids, View coefficients, std::span<Pick> picks, std::stop_token stop) {
+            return download_router(io, ids, coefficients, picks, stop);
         }
 
         Drain read_logits(View src) {
@@ -80,11 +88,11 @@ class HipepDecoder {
     };
 
 public:
-    HipepDecoder(TextPlans plans, Layout layout, const GgufDirectory& directory,
+    HipepDecoder(TextPlans plans, WeightPlan plan,
                  ReadQueue<Transport>& queue, HipTransfers& io, DeviceRange fixed, DeviceRange bank,
                  Bytes arena, Bytes retained, std::span<float> output)
-        : plans_(plans), queue_(queue), work_{io, WeightPlan(directory, layout), fixed, bank, output, {}},
-          decoder_(plans, layout, queue, work_, arena, retained) {
+        : plans_(plans), queue_(queue), work_{io, std::move(plan), fixed, bank, output, {}},
+          decoder_(plans, work_.plan.layout(), queue, work_, arena, retained) {
         const DeviceRange state(arena.data(), arena.size());
         io.check_separate(retained);
         io.check_separate(std::as_bytes(output));
@@ -93,7 +101,7 @@ public:
             if (device.overlaps(retained) || device.overlaps(std::as_bytes(output)))
                 throw std::invalid_argument("Qwen4 host buffers alias device memory");
         }
-        if (fixed.size() != WeightPlan::bytes(layout) || bank.size() != (1ULL << 30) ||
+        if (fixed.size() != WeightPlan::bytes(work_.plan.layout()) || bank.size() != (1ULL << 30) ||
             overlaps_storage(retained.data(), retained.size(), output.data(), output.size_bytes()) ||
             fixed.overlaps(bank) || fixed.overlaps(state) || bank.overlaps(state) || output.size() != kStoredRows)
             throw std::invalid_argument("wrong or aliased Qwen4 decoder resources");

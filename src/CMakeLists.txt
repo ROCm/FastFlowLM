@@ -353,6 +353,8 @@ if(FLM_ENABLE_CORE)
     # FLM_CORELIB_LINK_STATIC is what tells our own code the symbols are linked
     # in and must be bound directly instead of through LoadLibrary/dlopen.
     target_compile_definitions(flm_core PUBLIC
+        # Keep backend_contract.hpp's inline device mapping identical to flm's.
+        $<$<BOOL:${FLM_ENABLE_ADAPTIVE_MOE}>:FLM_ENABLE_ADAPTIVE_MOE>
         FLM_ENABLE_CORE=1 RYZENAI_CORELIB_STATIC=1 FLM_CORELIB_LINK_STATIC=1)
     # CMAKE_DL_LIBS is -ldl on Linux and empty on Windows: corelib_api.cpp still
     # compiles its dlopen path in a statically linked build, so the symbols have

@@ -220,7 +220,7 @@ private:
             std::array<Pick, 8 * TextPlans::max_rows> picks;
             const auto selected = std::span(picks).first(rows * 8);
             rc = checked([&] {
-                return owner.work_.read_router(f.ids.first(rows * 32), f.coefficients.first(rows * 32), selected);
+                return owner.work_.read_router(f.ids.first(rows * 32), f.coefficients.first(rows * 32), selected, stop);
             });
             if (rc != Drain::Complete) return rc;
             rc = owner.storage_.run(layer, owner.work_.weights(layer), selected, step.phase, pressure, stop, *this);

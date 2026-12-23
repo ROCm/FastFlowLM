@@ -104,6 +104,7 @@ public:
         const auto& ep = session_.ep;
         const auto& hip = session_.hip;
         if (!reservation_.postdates(checked_ms) || first.application.identity != profile.plans.generation ||
+            first.layout != profile.layout ||
             first.hard_stop != hard_ || !read_ms_ || !drain_ms_ || read_ms_ == INFINITE || drain_ms_ == INFINITE ||
             !ep.context || !ep.version || !ep.supports || !ep.find || !ep.compile || !ep.run ||
             ep.max_compile_calls != profile.max_compile_calls || !hip.select || !hip.fence || !hip.copy ||
