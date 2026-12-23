@@ -279,16 +279,17 @@ Then send requests naming the NPU or GPU model (for example `qwen3.5:4b` and `qw
 
 ---
 
-### 🧭 Automatic Model Routing (`--auto-model`, `--auto-models`) (Experimental)
+### 🧭 Automatic Model Routing (`flm serve auto`, `--auto-model`, `--auto-models`) (Experimental)
 
-Opt into capability-based automatic model routing on `POST /v1/chat/completions` (`model: "auto"`) and enable the side-effect-free `POST /v1/route` preview endpoint:
+Opt into capability-based automatic model routing on `POST /v1/chat/completions`, `POST /v1/messages`, and `POST /v1/responses` (`model: "auto"`), and enable the side-effect-free `POST /v1/route` preview endpoint:
 
 ```shell
+flm serve auto
 flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model
-flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b"
+flm serve auto --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b"
 ```
 
-Both flags are serve-only, and `--auto-models` requires `--auto-model`. Cooperating multi-turn clients should reuse the canonical `model` tag returned on turn one. See [Automatic Model Routing](server/auto_model_routing.md) for capability tiers, `d3` classification, equal-tier load tie-breaking, and response headers.
+`flm serve auto` is shorthand for `flm serve --auto-model`. Both flags are serve-only, and `--auto-models` requires `--auto-model` (or `flm serve auto`). Cooperating multi-turn clients should reuse the canonical `model` tag returned on turn one. See [Automatic Model Routing](server/auto_model_routing.md) for capability tiers, 3-tier warning/error behavior, `d3` classification, equal-tier load tie-breaking, and response headers.
 
 ---
 
