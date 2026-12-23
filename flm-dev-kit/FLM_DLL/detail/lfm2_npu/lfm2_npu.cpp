@@ -29,7 +29,12 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
         this->layers_run = layer_app_manager->create_runlist();
     }
 
-    this->pctx = std::make_unique<lfm2_prefill_context>(npu, &this->desc, this->sequence.get(), config, this->MAX_L);
+    if (lfm2_acc16::available(config)){
+        this->acc16 = std::make_unique<lfm2_acc16::prefill_context>(npu, &this->desc, config, this->MAX_L);
+    }
+    else{
+        this->_make_pctx();
+    }
 
     // allocate all buffers
     const uint32_t D = desc.D;
@@ -68,7 +73,7 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
     this->K47_offset = sequence->get_k47_offset();
     this->V03_offset = sequence->get_v03_offset();
     this->V47_offset = sequence->get_v47_offset();
-    this->pctx->set_kv_layout(this->K03_offset, this->K47_offset, this->V03_offset, this->V47_offset);
+    this->_set_prefill_layout();
 
     this->set_context_length(0);
     this->embedding = std::make_unique<lfm2_embedding>(desc.vocab_size, D);
@@ -76,6 +81,21 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
     this->sequence->gen_lm_head_seq(this->lm_head.seq());
 
     this->lm_head_run = this->lm_head.create_run(this->logits, this->lm_head_weights, this->x, this->final_rms_weight);
+}
+
+void lfm2_npu::Impl::_make_pctx(){
+    this->pctx = std::make_unique<lfm2_prefill_context>(npu, &this->desc, this->sequence.get(), config, this->MAX_L);
+}
+
+void lfm2_npu::Impl::_set_prefill_layout(){
+    if (this->acc16){
+        this->acc16->set_max_length(MAX_L);
+        this->acc16->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
+    }
+    else{
+        this->pctx->set_max_length(MAX_L);
+        this->pctx->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
+    }
 }
 
 void lfm2_npu::Impl::load_weights(Q4NX& q4nx){
@@ -87,6 +107,12 @@ void lfm2_npu::Impl::load_weights(Q4NX& q4nx){
             this->proj_weights[layer_idx],
             this->rms_weights[layer_idx],
             this->rope_rms_weights[layer_idx]);
+        if (this->acc16 && !this->acc16->load_layer_weights(layer_idx, q4nx)){
+            header_print("FLM", "Weights do not fit the acc16 matmul, prefilling the old way");
+            this->acc16.reset();
+            this->_make_pctx();
+            this->_set_prefill_layout();
+        }
     }
 
     this->clear_context();
@@ -186,24 +212,30 @@ buffer<bf16> lfm2_npu::Impl::_prefill_with_mv(std::vector<int>& ids){
 
 buffer<bf16> lfm2_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
     int L_effective = ids.size();
-    lfm2_prefill_shape shape = this->pctx->setup(L_effective, this->current_context_length);
-
-    // embedding
-    this->embedding->prefetch(ids);
-    for (int i = 0; i < L_effective; i++){
-        this->embedding->forward(ids[i], this->pctx->residual_row(i));
+    if (this->acc16){
+        this->acc16->prefill(ids, this->current_context_length, *this->embedding,
+            this->rms_weights, this->rope_rms_weights, this->kv_caches, this->x);
     }
+    else{
+        lfm2_prefill_shape shape = this->pctx->setup(L_effective, this->current_context_length);
 
-    for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
-        this->pctx->forward(layer_idx, shape,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->rope_rms_weights[layer_idx],
-            this->kv_caches[layer_idx]);
+        // embedding
+        this->embedding->prefetch(ids);
+        for (int i = 0; i < L_effective; i++){
+            this->embedding->forward(ids[i], this->pctx->residual_row(i));
+        }
+
+        for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
+            this->pctx->forward(layer_idx, shape,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->rope_rms_weights[layer_idx],
+                this->kv_caches[layer_idx]);
+        }
+
+        buffer<bf16> predict = this->pctx->residual_row(L_effective - 1);
+        memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     }
-
-    buffer<bf16> predict = this->pctx->residual_row(L_effective - 1);
-    memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->final_rms_weight.sync_to_device();
     this->lm_head_weights.sync_to_device();
@@ -338,8 +370,7 @@ void lfm2_npu::Impl::update_max_length(uint32_t MAX_L){
         this->kv_caches[i].sync_to_device(); // after the copy: the device must see the migrated rows
     }
     // both the cache layout and MAX_L are baked into the cached mha sequence
-    this->pctx->set_max_length(MAX_L);
-    this->pctx->set_kv_layout(this->K03_offset, this->K47_offset, this->V03_offset, this->V47_offset);
+    this->_set_prefill_layout();
     this->set_context_length(this->current_context_length); // regenerate sequence
     this->is_checkpoint_valid = false; // invalidate checkpoint since the underlying buffer has changed
 }

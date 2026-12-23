@@ -6,6 +6,7 @@
 #include "models/lfm2/lfm2_npu.hpp"
 #include "lfm2_model_def.hpp"
 #include "lfm2_prefill.hpp"
+#include "lfm2_prefill_acc16.hpp"
 #include "lfm2_embedding.hpp"
 #include "utils/kv_rows_state.hpp"
 
@@ -63,8 +64,11 @@ struct lfm2_npu::Impl{
 
     /// @brief model dimensions, weight descriptors and weight loading
     lfm2_desc desc;
-    /// @brief everything the mm-based prefill path needs
+    /// @brief everything the mm-based prefill path needs; exactly one of the two exists
     std::unique_ptr<lfm2_prefill_context> pctx;
+    std::unique_ptr<lfm2_acc16::prefill_context> acc16;     // models with mm_acc16s.xclbin
+    void _make_pctx();
+    void _set_prefill_layout();
 
     inline bool is_attn_layer(uint32_t layer_idx) const { return desc.is_attn_layer(layer_idx); }
 

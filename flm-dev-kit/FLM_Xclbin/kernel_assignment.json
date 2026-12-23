@@ -764,7 +764,8 @@
         "conv.xclbin": "xclbins-LiquidAI_conv1d",
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
         "layer.xclbin": "xclbins-LiquidAI_lfm_npu_bin_LFM_2_5_2_6B",
-        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE"
       }
     },
     "lfm3:1.7b": {
