@@ -114,6 +114,13 @@ private:
     // text owners with this generation until the paired frontend takes them.
     const auto& package() const { return owner_->package(); }
 
+    // Called at the sampling point for a successful, nonempty engine result.
+    std::span<const float> sampling_logits() const {
+        require(Turn::Output);
+        check_text_stop(stop_, owner_->hard_stopped());
+        return owner_->logits().first(kTextRows);
+    }
+
     // There can be a gap between insert and the first write to the sink.
     // Recheck the remaining work before publishing the pending sample.
     void before_output(bool decode) const {

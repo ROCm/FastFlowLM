@@ -643,6 +643,14 @@ std::vector<int> AutoModel::_encode_prompt(const chat_meta_info_t& meta, const l
 }
 
 bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled, void* payload, int first_len_run, std::optional<int> requested_max_new_tokens, bool sample_next) {
+    return this->_shared_insert(meta_info, tokens, std::move(is_cancelled), payload, first_len_run,
+                                requested_max_new_tokens, sample_next, {});
+}
+
+bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens,
+                              std::function<bool()> is_cancelled, void* payload, int first_len_run,
+                              std::optional<int> requested_max_new_tokens, bool sample_next,
+                              const BorrowFloatLogits& borrow_logits) {
     // taken first, so a request that throws below cannot leave it for the next one; a prefill-only head pass
     // (_prefix_insert) leaves the plan to the pass that reads the rest of the prompt
     const std::optional<size_t> planned_skip = sample_next ? std::exchange(this->planned_skip_, std::nullopt) : std::nullopt;
@@ -742,7 +750,7 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
     }
     this->profiler_list[SAMPLING_TIME].start();
     const auto prof_sample_start = flm_prof::now();
-    this->last_token = this->_sample(y, meta_info);
+    this->last_token = this->_sample(y, meta_info, 0, borrow_logits);
     flm_prof::since("app.prefill_sample", prof_sample_start);
     meta_info.insert_sample_pending = true;
     this->profiler_list[SAMPLING_TIME].stop(1);
@@ -1057,7 +1065,8 @@ bool AutoModel::_eos_masked(const chat_meta_info_t& meta_info, int ahead) const 
     return meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens;
 }
 
-int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead) {
+template <typename Row>
+int AutoModel::_sample_logits(Row& logits, chat_meta_info_t& meta_info, int ahead) {
     if (!this->sampler ||
         logits.size() < static_cast<std::size_t>(this->sampler->in_features)) {
         throw std::runtime_error(
@@ -1065,20 +1074,36 @@ int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ah
     }
     sample_logprobs_t raw;
     raw.top_n = meta_info.logprobs_top_n;
+    const auto at = [&logits](size_t i) { return static_cast<float>(logits[i]); };
     const int token = this->_sample_masked(
         logits.size(),
-        [&logits](size_t i) { return static_cast<float>(logits[i]); },
+        at,
         [this, &logits](const std::vector<uint32_t>* mask, sample_logprobs_t* lp) {
-            return this->sampler->sample(logits, mask, lp);
+            if constexpr (std::is_same_v<Row, std::span<const float>>) {
+                return this->sampler->sample(logits.data(), mask, lp);
+            } else {
+                return this->sampler->sample(logits, mask, lp);
+            }
         },
         meta_info, this->_eos_masked(meta_info, ahead),
         meta_info.logprobs_top_n >= 0 ? &raw : nullptr);
     // The chosen token's logprob is read here rather than in the sampler: the
     // fallback in _sample_masked() may have replaced what the sampler picked.
     meta_info.last_sample_logged = meta_info.logprobs_top_n >= 0 &&
-        this->_record_logprob(meta_info, token, static_cast<float>(logits[token]), raw);
+        this->_record_logprob(meta_info, token, at(token), raw);
     meta_info.insert_sample_pending = false;
     return token;
+}
+
+int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead) {
+    return this->_sample_logits(logits, meta_info, ahead);
+}
+
+int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead,
+                       const BorrowFloatLogits& borrow_logits) {
+    if (!borrow_logits || !logits.size()) return this->_sample(logits, meta_info, ahead);
+    auto row = borrow_logits();
+    return this->_sample_logits(row, meta_info, ahead);
 }
 
 std::vector<int> AutoModel::_sample_draft(const bf16* rows, int vocab, const int* drafts, int n_drafts,
@@ -1185,12 +1210,19 @@ std::shared_ptr<decode_constraint> AutoModel::make_constraint(const chat_constra
 }
 
 std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
-    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), {});
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), {}, {});
 }
 
 std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
                                        std::function<bool()> is_cancelled,
                                        const std::function<std::vector<int>(int, int)>& decode_batch) {
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), decode_batch, {});
+}
+
+std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                       std::function<bool()> is_cancelled,
+                                       const std::function<std::vector<int>(int, int)>& decode_batch,
+                                       const BorrowFloatLogits& borrow_logits) {
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -1275,7 +1307,7 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             this->profiler_list[DECODING_TIME].stop(1);
 
             this->profiler_list[SAMPLING_TIME].start();
-            sampled_token = this->_sample(y, meta_info);
+            sampled_token = this->_sample(y, meta_info, 0, borrow_logits);
             this->profiler_list[SAMPLING_TIME].stop(1);
         }
         this->total_tokens++;

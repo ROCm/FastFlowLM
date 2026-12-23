@@ -31,6 +31,7 @@ constexpr int eos = 248046;
 
 struct Script {
     std::deque<int> answers;
+    std::vector<std::pair<int, float>> last_scores;
     std::vector<int> consumed;
     size_t runs = 0, heads = 0, replay = 0, decodes = 0;
     std::stop_source* cancel = nullptr;
@@ -80,8 +81,12 @@ struct Generation {
             TEST_REQUIRE(!script.answers.empty());
             std::ranges::fill(row, -10.f);
             row.back() = 1000.f; // storage-only padding
-            row[248068] = 100.f; // masked by the closed reasoning block
-            row.at(script.answers.front()) = 10.f;
+            if (script.answers.size() == 1 && !script.last_scores.empty()) {
+                for (auto [id, score] : script.last_scores) row.at(id) = score;
+            } else {
+                row[248068] = 100.f; // masked by the closed reasoning block
+                row.at(script.answers.front()) = 10.f;
+            }
             script.answers.pop_front();
             ++script.heads;
         }
@@ -293,6 +298,46 @@ void consumed_ids(AutoModel& model, Script& s) {
     std::cout << "PASS consumed IDs equal the decoder's input, refused before, after and without an admitted turn\n";
 }
 
+void rounding(AutoModel& model, Script& s) {
+    auto& frontend = dynamic_cast<TextChat&>(model);
+    std::stop_source stop;
+    const auto blue = model.token_text(104145);
+    const auto quote = model.token_text(1);
+    s.last_scores = {{1, 18.41814613342285f}, {104145, 18.436691284179688f}};
+    auto sample = [&](int count, auto configure) {
+        model.clear_context();
+        auto ask = question("Hello", count);
+        chat_meta_info_t meta;
+        s.answers.assign(count, 104145);
+        TEST_REQUIRE(frontend.insert_text(meta, ask, stop.get_token(), [&] {
+            model.restore_request_settings();
+            configure();
+        }));
+        std::ostringstream out;
+        model.generate(meta, count, out, [] { return false; });
+        TEST_REQUIRE(s.answers.empty() && meta.generated_tokens == count);
+        return out.str();
+    };
+    TEST_REQUIRE(sample(1, [&] { model.set_temperature(0); }) == blue);
+    TEST_REQUIRE(sample(2, [&] { model.set_topk(1); }) == blue + blue);
+    TEST_REQUIRE(sample(2, [&] {
+        model.set_topk(1);
+        model.set_additive_penalties(0.05f, std::nullopt);
+    }) == blue + quote);
+    TEST_REQUIRE(sample(1, [&] {
+        model.set_seed(42);
+        model.set_topk(2);
+        model.set_topp(1);
+        model.set_temperature(0.1f);
+    }) == quote);
+    s.last_scores.emplace_back(248068, 19.f);
+    TEST_REQUIRE(sample(1, [&] { model.set_topk(1); }) == blue);
+    s.last_scores.clear();
+    model.restore_request_settings();
+    model.clear_context();
+    std::cout << "PASS F32 prefill and decode, presence penalty, seeded draw and masked peak\n";
+}
+
 void cancel(AutoModel& model, Script& s) {
     auto& frontend = dynamic_cast<TextChat&>(model);
     auto ask = question("Hello", 3);
@@ -326,13 +371,23 @@ void cancel(AutoModel& model, Script& s) {
     TEST_REQUIRE(model.generate(late, 3, out, [&] { return !out.str().empty(); }).empty());
     TEST_REQUIRE(late.stop_reason == CANCEL_DETECTED && out.str() == "2" && s.decodes == decodes);
     TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
+
+    chat_meta_info_t after_head;
+    std::ostringstream decoded;
+    s.answers = {token, token};
+    TEST_REQUIRE(model.insert(after_head, ask));
+    TEST_REQUIRE(model.generate(after_head, 3, decoded, [&] { return s.decodes > decodes; }).empty());
+    TEST_REQUIRE(s.answers.empty() && s.decodes == decodes + 1 && after_head.stop_reason == CANCEL_DETECTED);
+    TEST_REQUIRE(after_head.generated_tokens == 1 && decoded.str() == "2");
+    TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
+
     chat_meta_info_t next;
     next.restore_allowed = true;
     s.answers = {eos};
     model.generate_with_prompt(next, ask, 3, out);
     TEST_REQUIRE(next.stop_reason == EOT_DETECTED && next.generated_tokens == 1 && !next.cached_prompt_tokens);
     TEST_REQUIRE(model.get_current_context_length() == 24 && model.get_history().second == s.consumed);
-    std::cout << "PASS stop inside step, after 512 prompt rows, before output and after first flush; fresh next turn\n";
+    std::cout << "PASS stop inside step, after 512 prompt rows, before output, after first flush and after decode head; fresh next turn\n";
 }
 
 // No HTTP server or transport. Exercise the actual parser, ostream and sink.
@@ -676,6 +731,7 @@ int main(int argc, char** argv) try {
     std::cout << "PASS paired registries, seven early denials before file open, one prepare, no path tokenizer\n";
     turns(*model, script);
     consumed_ids(*model, script);
+    rounding(*model, script);
     cancel(*model, script);
     replay_guard(*model, script);
     stops(*model, script);

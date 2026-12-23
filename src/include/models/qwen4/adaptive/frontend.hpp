@@ -37,6 +37,12 @@ class TextFrontend final : public AutoModel, public TextChat {
         if (!handle) throw std::logic_error("no paired Qwen4 text backend");
         return *handle;
     }
+    static BorrowFloatLogits borrow_sampling_logits(const Service& engine, const Cancelled& cancelled) {
+        return [&engine, &cancelled] {
+            if (cancelled()) throw TextCancelled();
+            return engine.sampling_logits();
+        };
+    }
     void abort(Service& backend, chat_meta_info_t& meta) {
         pending_ = nullptr;
         meta.insert_sample_pending = false;
@@ -228,7 +234,8 @@ private:
                 total_tokens = count;
                 _restore_history();
             }
-            if (!_shared_insert(meta, prompt.ids, cancelled, nullptr, 0, prompt.output_tokens)) {
+            if (!_shared_insert(meta, prompt.ids, cancelled, nullptr, 0, prompt.output_tokens, true,
+                                borrow_sampling_logits(engine, cancelled))) {
                 if (engine.owner_->hard_stopped()) throw TextRefused(kHardStop);
                 abort(engine, meta);
                 return false;
@@ -268,7 +275,7 @@ public:
             const int count = limit > 0 ? std::min(limit, allowance_) : allowance_;
             engine.before_output(count > 1 && !is_eos(last_token));
             meta.insert_sample_pending = false;
-            auto text = _shared_generate(meta, count, os, cancelled);
+            auto text = _shared_generate(meta, count, os, cancelled, {}, borrow_sampling_logits(engine, cancelled));
             if (meta.stop_reason == CANCEL_DETECTED || cancelled()) throw TextCancelled();
             engine.finish();
             pending_ = nullptr;

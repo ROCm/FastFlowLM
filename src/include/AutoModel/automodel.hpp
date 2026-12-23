@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include "typedef.hpp"
 #include "utils/log_privacy.hpp"
@@ -307,6 +308,12 @@ protected:
 	/// \param payload the payload, it shall not be used as this function is only used for chunkwised insertion, no image allowed
 	/// \return true if the tokens were inserted successfully, false otherwise
 	bool _shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0, std::optional<int> requested_max_new_tokens = std::nullopt, bool sample_next = true);
+	/// \brief Optional read-only row borrowed synchronously at sampling, after the engine returns logits.
+	using BorrowFloatLogits = std::function<std::span<const float>()>;
+	bool _shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens,
+	                    std::function<bool()> is_cancelled, void* payload, int first_len_run,
+	                    std::optional<int> requested_max_new_tokens, bool sample_next,
+	                    const BorrowFloatLogits& borrow_logits);
 
 	/// \brief decide how much of a prompt with media the engine keeps, before the model trims its payload
 	/// \param tokens the prompt exactly as it will go to _shared_insert / _prefix_insert (after any restore or slot
@@ -416,6 +423,10 @@ protected:
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
 	                            std::function<bool()> is_cancelled,
 	                            const std::function<std::vector<int>(int, int)>& decode_batch);
+	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+	                            std::function<bool()> is_cancelled,
+	                            const std::function<std::vector<int>(int, int)>& decode_batch,
+	                            const BorrowFloatLogits& borrow_logits);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
 	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at
@@ -451,6 +462,10 @@ protected:
 	/// \param ahead earlier sampled tokens in this batch not yet counted in generated_tokens
 	/// \return the sampled token, already reported to the constraint
 	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead = 0);
+	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead,
+	            const BorrowFloatLogits& borrow_logits);
+	template <typename Row>
+	int _sample_logits(Row& logits, chat_meta_info_t& meta_info, int ahead);
 
 	/// \brief Whether EOS must be masked before this verify-row or plain-sample token
 	bool _eos_masked(const chat_meta_info_t& meta_info, int ahead) const;

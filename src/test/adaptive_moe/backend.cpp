@@ -18,7 +18,7 @@ struct Generation {
     size_t past = 0;
     uint32_t state = 0;
     Drain result = Drain::Complete;
-    bool bad_row = false, hard = false;
+    bool bad_row = false, hard = false, near_tie = false;
     std::stop_source* stop_after = nullptr;
 
     bool hard_stopped() const { return hard; }
@@ -43,6 +43,10 @@ struct Generation {
             std::fill(row.begin(), row.end(), -10.f);
             row[state % 10000] = 4.f;
             row.back() = 1000.f;
+            if (near_tie) {
+                row[1] = step.phase == Phase::Prefill ? 5.f : 6.f;
+                row[7] = row[1] + 0.001f;
+            }
             if (bad_row) row[1] = std::numeric_limits<float>::infinity();
             ++heads;
         }
@@ -91,6 +95,20 @@ void contract() {
     RequireThrows<std::logic_error>([&] { f.engine.forward(1); });
     f.service.finish();
     TEST_REQUIRE(f.gen.heads == 1 && f.engine.get_current_context_length() == 2);
+}
+
+void rounded_row() {
+    Fixture f;
+    f.gen.near_tie = true;
+    std::vector<int> ids{12, 13};
+    f.service.begin({ids, 2}, {});
+    const auto check = [](const buffer<bf16>& row, float expected) {
+        TEST_REQUIRE(row.size() == kTextRows);
+        TEST_REQUIRE(float(row[1]) == expected && float(row[7]) == expected);
+    };
+    check(f.engine.prefill(ids), 5.f);
+    check(f.engine.forward(1), 6.f);
+    f.service.finish();
 }
 
 void replay() {
@@ -301,6 +319,7 @@ void independent_stop() {
 
 int main() {
     RunTest(contract, "real causal_lm ABI, no NPU or foreign state, exact IDs and single-use skip hint");
+    RunTest(rounded_row, "causal_lm prefill and forward publish only the RNE-narrowed BF16 text row");
     RunTest(replay, "FLM sampler, first token, live prefix, replay debit and next token vs uninterrupted");
     RunTest(replay_admission, "one-token turns must budget saved decode rows only when replaying them");
     RunTest(between_calls, "abort partial prefill, reject EOS forward and rebuild an identical prompt");
