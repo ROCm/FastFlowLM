@@ -595,17 +595,25 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 // =============================================================================
 // the sequence state
 // =============================================================================
-struct model::state {
+struct model::state : kv_access {
     int max_len = 0;
     int pos = 0;
     kv_fmt kv_format = kv_fmt::bf16;
     bool paged_global = false;
     // K and V per slot, bf16 [rows][KVD]: SWA slots a ring of SWA_RING; global slots when !paged_global
     std::vector<std::vector<u16>> k, v;
+    // plane4 (FLM_TQ4=1 FLM_TQ4_PLANE4=1): packed 4-bit K/V planes per slot; k/v stay empty
+    bool p4 = inkling2_tq4::plane4();
+    std::vector<inkling2_tq4::plane4_layout> p4_lay;
+    std::vector<std::vector<u8>> p4_buf;
+    bool p4_ready = false;
     // Lazy paged head-major global KV slots (8 slots), used when paged_global == true
     paged_global_slot gkv[model::NGLOBAL];
     // the last NCONV - 1 convolution inputs per slot, [NSLOT][NCONV - 1][CONV_CH], oldest first
     std::vector<float> conv;
+
+    bool plane4() const override { return p4; }
+    void read_head_f32(int slot, int pos, bool v, int h, float* dst) const override;
 
     static int global_index(int slot) {
         int idx = 0;
@@ -619,6 +627,93 @@ struct model::state {
     mm_offload* offload = nullptr;   // the prompt matmuls elsewhere (not owned)
     tap_sink* taps = nullptr;        // the drafter's taps (not owned)
 };
+
+namespace {
+
+inline int p4_row_t(const model::state& s, int slot, int pos) {
+    const int t = is_global(slot_layer(slot)) ? pos : pos % SWA_RING;
+    if (t < 0 || (size_t)t >= s.p4_lay[slot].max_l)
+        throw std::out_of_range("inkling2 plane4: row " + std::to_string(pos) + " outside slot " + std::to_string(slot));
+    return t;
+}
+
+inline const uint8_t* p4_row_codes(const model::state& s, int slot, int t, bool v, int h) {
+    const auto& lay = s.p4_lay[slot];
+    return s.p4_buf[slot].data() + (v ? lay.v_code_at(t, h) : lay.k_code_at(t, h));
+}
+inline uint8_t* p4_row_codes(model::state& s, int slot, int t, bool v, int h) {
+    const auto& lay = s.p4_lay[slot];
+    return s.p4_buf[slot].data() + (v ? lay.v_code_at(t, h) : lay.k_code_at(t, h));
+}
+inline uint8_t* p4_row_rms(model::state& s, int slot, int t, bool v, int h) {
+    const auto& lay = s.p4_lay[slot];
+    return s.p4_buf[slot].data() + (v ? lay.v_rms_at(t, h) : lay.k_rms_at(t, h));
+}
+inline const uint8_t* p4_row_rms(const model::state& s, int slot, int t, bool v, int h) {
+    const auto& lay = s.p4_lay[slot];
+    return s.p4_buf[slot].data() + (v ? lay.v_rms_at(t, h) : lay.k_rms_at(t, h));
+}
+
+inline void p4_read_head_f32(const model::state& s, int slot, int pos, bool v, int h, float* dst) {
+    const int t = p4_row_t(s, slot, pos);
+    const auto& lay = s.p4_lay[slot];
+    const uint8_t* bo = s.p4_buf[slot].data();
+    const uint8_t* codes = bo + (v ? lay.v_code_at(t, h) : lay.k_code_at(t, h));
+    const uint16_t rms = ::flm::tq4::load_rms16(bo + (v ? lay.v_rms_at(t, h) : lay.k_rms_at(t, h)));
+    ::flm::tq4::unpack_row4<DH>(codes, rms, ::flm::tq4::CB, dst);
+}
+
+inline void p4_write_row_bf16(model::state& s, int slot, int pos, bool v, const u16* src);
+
+inline void p4_write_row_f32(model::state& s, int slot, int pos, bool v, const float* src) {
+    if (!s.p4_ready) throw std::runtime_error("inkling2 plane4: cache not allocated");
+    alignas(64) u16 bits[KVD];
+    for (int c = 0; c < KVD; c += 16) {
+        const __m256i b = (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(src + c));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bits + c), b);
+    }
+    p4_write_row_bf16(s, slot, pos, v, bits);
+}
+
+inline void p4_read_packed(const model::state& s, int slot, int pos, bool v, int h, uint8_t* codes, uint8_t* rms4) {
+    const int t = p4_row_t(s, slot, pos);
+    std::memcpy(codes, p4_row_codes(s, slot, t, v, h), 64);
+    std::memcpy(rms4, p4_row_rms(s, slot, t, v, h), 4);
+}
+
+inline void p4_write_packed(model::state& s, int slot, int pos, bool v, int h, const uint8_t* codes, const uint8_t* rms4) {
+    const int t = p4_row_t(s, slot, pos);
+    std::memcpy(p4_row_codes(s, slot, t, v, h), codes, 64);
+    std::memcpy(p4_row_rms(s, slot, t, v, h), rms4, 4);
+}
+
+inline void p4_read_row_bf16(const model::state& s, int slot, int pos, bool v, u16* dst) {
+    const int t = p4_row_t(s, slot, pos);
+    const auto& lay = s.p4_lay[slot];
+    const uint8_t* bo = s.p4_buf[slot].data();
+    for (int h = 0; h < NKV; h++) {
+        ::flm::tq4::unpack_row4_bf16<DH>(bo + (v ? lay.v_code_at(t, h) : lay.k_code_at(t, h)),
+                                         ::flm::tq4::load_rms16(bo + (v ? lay.v_rms_at(t, h) : lay.k_rms_at(t, h))),
+                                         ::flm::tq4::CB, dst + (size_t)h * DH);
+    }
+}
+
+inline void p4_write_row_bf16(model::state& s, int slot, int pos, bool v, const u16* src) {
+    if (!s.p4_ready) throw std::runtime_error("inkling2 plane4: cache not allocated");
+    const int t = p4_row_t(s, slot, pos);
+    for (int h = 0; h < NKV; h++) {
+        uint8_t* rms = p4_row_rms(s, slot, t, v, h);
+        std::memset(rms, 0, 4);
+        ::flm::tq4::pack_row_k4_bf16<DH>(src + (size_t)h * DH, ::flm::tq4::SEED, ::flm::tq4::CB,
+                                       p4_row_codes(s, slot, t, v, h), reinterpret_cast<uint16_t*>(rms));
+    }
+}
+
+}  // namespace
+
+void model::state::read_head_f32(int slot, int pos, bool v, int h, float* dst) const {
+    p4_read_head_f32(*this, slot, pos, v, h, dst);
+}
 
 // =============================================================================
 // the layer pieces
@@ -871,7 +966,7 @@ void convolve(float* x, int T, int C, const float* w, const float* dyn, float* s
 /// \param window 0 = all earlier keys, else keys with p_q - p_k < window
 /// \param ring  0 = row p is key p, else row p % ring
 void attention(float* O, const float* Q, const float* R, const float* sinks, const float* rel_bias, const u16* Kc,
-               const u16* Vc, int ring, int window, int p0, int T) {
+               const u16* Vc, int ring, int window, int p0, int T, const model::state* p4s = nullptr, int slot = -1) {
     constexpr int BQ = 16;          // tokens per task
     constexpr int G = NH / NKV;     // query heads per KV head
     constexpr int KB = 64;          // keys per inner block
@@ -928,10 +1023,15 @@ void attention(float* O, const float* Q, const float* R, const float* sinks, con
                 const int nk = std::min(KB, hi - k0 + 1);
                 for (int j = 0; j < nk; j++) {
                     const int p = k0 + j;
-                    const size_t row = (size_t)(ring ? p % ring : p) * KVD + g * DH;
-                    for (int c = 0; c < DH; c += 16) {
-                        _mm512_storeu_ps(kf.data() + j * DH + c, load_bf16x16(Kc + row + c));
-                        _mm512_storeu_ps(vf.data() + j * DH + c, load_bf16x16(Vc + row + c));
+                    if (p4s && p4s->p4) {
+                        p4_read_head_f32(*p4s, slot, p, false, g, kf.data() + j * DH);
+                        p4_read_head_f32(*p4s, slot, p, true, g, vf.data() + j * DH);
+                    } else {
+                        const size_t row = (size_t)(ring ? p % ring : p) * KVD + g * DH;
+                        for (int c = 0; c < DH; c += 16) {
+                            _mm512_storeu_ps(kf.data() + j * DH + c, load_bf16x16(Kc + row + c));
+                            _mm512_storeu_ps(vf.data() + j * DH + c, load_bf16x16(Vc + row + c));
+                        }
                     }
                 }
                 for (int qi = 0; qi < nq; qi++) {
@@ -1178,8 +1278,9 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
     const act res = starts ? y : make_act(TD);   // the residual stream after attention
     act xf = make_act(TD);                         // the FFN input (mixed, controlled, normed)
     float* cs = s.conv_state(slot);
-    u16* Kc = s.k[slot].data();
-    u16* Vc = s.v[slot].data();
+    const bool p4 = s.p4;
+    u16* Kc = p4 ? nullptr : s.k[slot].data();
+    u16* Vc = p4 ? nullptr : s.v[slot].data();
     const int ring = global ? 0 : SWA_RING;
 
     // a later half waits for the earlier one where state passes between them: the K/V conv state, the cache rows
@@ -1328,20 +1429,35 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         // else K and V into the cache, then attention, SWA layers in sub-steps so the ring holds every key in use
         wait(O_KV);
         const std::function<void()> kv_write = [&] {
-            #pragma omp parallel for schedule(static)
-            for (int t = global ? 0 : std::max(0, n - SWA_RING); t < n; t++) {
-                const size_t row = s.row(slot, q0 + t);
-                for (int c = 0; c < KVD; c++) {
-                    Kc[row + c] = f2bf(K[(size_t)t * KVD + c]);
-                    Vc[row + c] = f2bf(V[(size_t)t * KVD + c]);
+            if (p4) {
+                #pragma omp parallel for schedule(static)
+                for (int t = global ? 0 : std::max(0, n - SWA_RING); t < n; t++) {
+                    p4_write_row_f32(s, slot, q0 + t, false, K.data() + (size_t)t * KVD);
+                    p4_write_row_f32(s, slot, q0 + t, true, V.data() + (size_t)t * KVD);
+                }
+            } else {
+                #pragma omp parallel for schedule(static)
+                for (int t = global ? 0 : std::max(0, n - SWA_RING); t < n; t++) {
+                    const size_t row = s.row(slot, q0 + t);
+                    for (int c = 0; c < KVD; c++) {
+                        Kc[row + c] = f2bf(K[(size_t)t * KVD + c]);
+                        Vc[row + c] = f2bf(V[(size_t)t * KVD + c]);
+                    }
                 }
             }
             signal(O_KV);
         };
-        const bool npu_attention = !(global && s.paged_global) && s.offload &&
-                                   s.offload->attention(il, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias,
-                                                        Kc, Vc, ring, global ? 0 : SWA, K.data(), V.data(),
-                                                        Gt.data(), npu_in ? &pv[4] : nullptr, O.data(), kv_write);
+        bool npu_attention = false;
+        if (!(global && s.paged_global) && s.offload) {
+            if (p4)
+                npu_attention = s.offload->attention_plane4(il, slot, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias, s, ring,
+                                                            global ? 0 : SWA, K.data(), V.data(), Gt.data(),
+                                                            npu_in ? &pv[4] : nullptr, O.data(), kv_write);
+            else
+                npu_attention = s.offload->attention(il, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias, Kc, Vc, ring,
+                                                     global ? 0 : SWA, K.data(), V.data(), Gt.data(),
+                                                     npu_in ? &pv[4] : nullptr, O.data(), kv_write);
+        }
         if (npu_attention) {
             lap(P_X_ATTNPU);
         } else if (global && s.paged_global) {
@@ -1362,16 +1478,25 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         } else {
             for (int u0 = 0, sub = global ? n : SUB; u0 < n; u0 += sub) {
                 const int m = std::min(sub, n - u0);
-                #pragma omp parallel for schedule(static)
-                for (int t = u0; t < u0 + m; t++) {
-                    const size_t row = s.row(slot, q0 + t);
-                    for (int c = 0; c < KVD; c++) {
-                        Kc[row + c] = f2bf(K[(size_t)t * KVD + c]);
-                        Vc[row + c] = f2bf(V[(size_t)t * KVD + c]);
+                if (p4) {
+                    #pragma omp parallel for schedule(static)
+                    for (int t = u0; t < u0 + m; t++) {
+                        p4_write_row_f32(s, slot, q0 + t, false, K.data() + (size_t)t * KVD);
+                        p4_write_row_f32(s, slot, q0 + t, true, V.data() + (size_t)t * KVD);
+                    }
+                } else {
+                    #pragma omp parallel for schedule(static)
+                    for (int t = u0; t < u0 + m; t++) {
+                        const size_t row = s.row(slot, q0 + t);
+                        for (int c = 0; c < KVD; c++) {
+                            Kc[row + c] = f2bf(K[(size_t)t * KVD + c]);
+                            Vc[row + c] = f2bf(V[(size_t)t * KVD + c]);
+                        }
                     }
                 }
                 attention(O.data() + (size_t)u0 * QD, Q.data() + (size_t)u0 * QD, R.data() + (size_t)u0 * NH * NREL,
-                          sinks.data() + (size_t)u0 * NH, L.rel_bias, Kc, Vc, ring, global ? 0 : SWA, q0 + u0, m);
+                          sinks.data() + (size_t)u0 * NH, L.rel_bias, Kc, Vc, ring, global ? 0 : SWA, q0 + u0, m,
+                          p4 ? &s : nullptr, slot);
             }
             signal(O_KV);
             #pragma omp parallel for schedule(static)
@@ -1716,6 +1841,9 @@ void model::load(const std::string& path) {
 
 void model::set_kv_fmt(kv_fmt fmt, bool paged) {
     state& s = *s_;
+    if (s.p4 && (fmt != kv_fmt::bf16 || paged))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 uses the packed plane4 KV cache; INKLING2_KV_FMT "
+                                 "paged/non-bf16 formats are incompatible");
     s.kv_format = fmt;
     s.paged_global = paged || (fmt != kv_fmt::bf16);
     for (int j = 0; j < NGLOBAL; j++) s.gkv[j].reset(fmt);
@@ -1724,9 +1852,39 @@ void model::set_kv_fmt(kv_fmt fmt, bool paged) {
 
 kv_fmt model::get_kv_fmt() const { return s_->kv_format; }
 
+bool model::plane4() const { return s_->p4; }
+
+size_t model::plane4_kv_bytes() const {
+    const state& s = *s_;
+    size_t tot = 0;
+    for (const auto& b : s.p4_buf) tot += b.size();
+    return tot;
+}
+
+void model::read_head_f32(int slot, int pos, bool v, int h, float* dst) const {
+    p4_read_head_f32(*s_, slot, pos, v, h, dst);
+}
+
+void model::read_packed_row(int slot, int pos, bool v, int h, uint8_t* codes, uint8_t* rms4) const {
+    p4_read_packed(*s_, slot, pos, v, h, codes, rms4);
+}
+
+void model::write_packed_row(int slot, int pos, bool v, int h, const uint8_t* codes, const uint8_t* rms4) {
+    p4_write_packed(*s_, slot, pos, v, h, codes, rms4);
+}
+
+void model::write_row_f32(int slot, int pos, bool v, const float* src) {
+    p4_write_row_f32(*s_, slot, pos, v, src);
+}
+
 size_t model::global_kv_bytes() const {
     const state& s = *s_;
     size_t tot = 0;
+    if (s.p4) {
+        for (int slot = 0; slot < NSLOT; slot++)
+            if (is_global(slot_layer(slot))) tot += s.p4_buf[slot].size();
+        return tot;
+    }
     if (s.paged_global) {
         for (int j = 0; j < NGLOBAL; j++) tot += s.gkv[j].bytes();
     } else {
@@ -1741,6 +1899,45 @@ size_t model::global_kv_bytes() const {
 
 void model::set_max_length(int max_len) {
     state& s = *s_;
+    if (s.p4) {
+        if (s.paged_global || s.kv_format != kv_fmt::bf16)
+            throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 cannot be combined with a paged/non-bf16 KV format");
+        if (max_len > PLANE4_MAX_CONTEXT) {
+            std::fprintf(stderr, "inkling2: plane4 context %d exceeds %d; clamping\n", max_len, PLANE4_MAX_CONTEXT);
+            max_len = PLANE4_MAX_CONTEXT;
+        }
+        const bool first = !s.p4_ready;
+        const bool keep = !first && s.pos <= max_len;
+        s.max_len = max_len;
+        if (first) {
+            s.conv.assign((size_t)NSLOT * (NCONV - 1) * CONV_CH, 0.0f);
+            s.p4_lay.resize(NSLOT);
+            s.p4_buf.assign(NSLOT, {});
+        }
+        for (int slot = 0; slot < NSLOT; slot++) {
+            const bool glob = is_global(slot_layer(slot));
+            const auto nlay = inkling2_tq4::plane4_layout::build(glob ? (size_t)((max_len + 15) / 16 * 16) : (size_t)SWA_RING);
+            if (first) {
+                s.p4_lay[slot] = nlay;
+                s.p4_buf[slot].assign(nlay.bytes(), 0);
+            } else if (glob && nlay.max_l != s.p4_lay[slot].max_l) {
+                std::vector<u8> nb(nlay.bytes(), 0);
+                if (keep) {
+                    const auto& olay = s.p4_lay[slot];
+                    const auto& ob = s.p4_buf[slot];
+                    const size_t rows = std::min(olay.max_l, nlay.max_l);
+                    std::memcpy(nb.data(), ob.data(), rows * inkling2_tq4::plane4_layout::KEY_BYTES);
+                    std::memcpy(nb.data() + nlay.v_plane, ob.data() + olay.v_plane,
+                                rows * inkling2_tq4::plane4_layout::KEY_BYTES);
+                }
+                s.p4_lay[slot] = nlay;
+                s.p4_buf[slot].swap(nb);
+            }
+        }
+        s.p4_ready = true;
+        if (!keep) reset();
+        return;
+    }
     const bool keep = !s.k.empty() && s.pos <= max_len;
     s.max_len = max_len;
     if (s.k.empty()) {
@@ -1791,10 +1988,11 @@ void model::save_fixed(u8* dst) const {
     for (int slot = 0; slot < NSLOT; slot++) {
         if (is_global(slot_layer(slot))) continue;
         for (int kv = 0; kv < 2; kv++) {
-            const u16* src = (kv ? s.v : s.k)[slot].data();
+            const u16* src = s.p4 ? nullptr : (kv ? s.v : s.k)[slot].data();
             for (int i = 0; i < SWA - 1; i++, p += KVD) {
                 const int q = s.pos - (SWA - 1) + i;
                 if (q < 0) std::fill(p, p + KVD, 0);
+                else if (s.p4) p4_read_row_bf16(s, slot, q, kv != 0, p);
                 else memcpy(p, src + s.row(slot, q), KVD * sizeof(u16));
             }
         }
@@ -1809,10 +2007,13 @@ void model::load_fixed(const u8* src, int pos) {
     for (int slot = 0; slot < NSLOT; slot++) {
         if (is_global(slot_layer(slot))) continue;
         for (int kv = 0; kv < 2; kv++) {
-            u16* dst = (kv ? s.v : s.k)[slot].data();
+            u16* dst = s.p4 ? nullptr : (kv ? s.v : s.k)[slot].data();
             for (int i = 0; i < SWA - 1; i++, p += KVD) {
                 const int q = pos - (SWA - 1) + i;
-                if (q >= 0) memcpy(dst + s.row(slot, q), p, KVD * sizeof(u16));
+                if (q >= 0) {
+                    if (s.p4) p4_write_row_bf16(s, slot, q, kv != 0, p);
+                    else memcpy(dst + s.row(slot, q), p, KVD * sizeof(u16));
+                }
             }
         }
     }
@@ -1828,6 +2029,14 @@ int global_slot(int j) {
 }  // namespace
 
 void model::read_rows(int j, int from, int n, u16* k, u16* v) const {
+    if (s_->p4) {
+        const int slot = global_slot(j);
+        for (int i = 0; i < n; i++) {
+            p4_read_row_bf16(*s_, slot, from + i, false, k + (size_t)i * KVD);
+            p4_read_row_bf16(*s_, slot, from + i, true, v + (size_t)i * KVD);
+        }
+        return;
+    }
     if (s_->paged_global) {
         for (int i = 0; i < n; i++) s_->gkv[j].read_row_bf16(from + i, k + (size_t)i * KVD, v + (size_t)i * KVD);
         return;
@@ -1838,6 +2047,14 @@ void model::read_rows(int j, int from, int n, u16* k, u16* v) const {
 }
 
 void model::write_rows(int j, int from, int n, const u16* k, const u16* v) {
+    if (s_->p4) {
+        const int slot = global_slot(j);
+        for (int i = 0; i < n; i++) {
+            p4_write_row_bf16(*s_, slot, from + i, false, k + (size_t)i * KVD);
+            p4_write_row_bf16(*s_, slot, from + i, true, v + (size_t)i * KVD);
+        }
+        return;
+    }
     if (s_->paged_global) {
         s_->gkv[j].ensure_rows(from + n);
         for (int i = 0; i < n; i++) s_->gkv[j].write_row_bf16(from + i, k + (size_t)i * KVD, v + (size_t)i * KVD);
@@ -1853,6 +2070,10 @@ void model::slot_conv(int slot, float* dst) const {
 }
 
 void model::slot_row(int slot, int pos, bool v, u16* dst) const {
+    if (s_->p4) {
+        p4_read_row_bf16(*s_, slot, pos, v, dst);
+        return;
+    }
     if (s_->paged_global && is_global(slot_layer(slot))) {
         const int j = model::state::global_index(slot);
         s_->gkv[j].read_row_bf16(pos, v ? nullptr : dst, v ? dst : nullptr);
@@ -1862,6 +2083,10 @@ void model::slot_row(int slot, int pos, bool v, u16* dst) const {
 }
 
 void model::set_slot_row(int slot, int pos, bool v, const u16* src) {
+    if (s_->p4) {
+        p4_write_row_bf16(*s_, slot, pos, v, src);
+        return;
+    }
     if (s_->paged_global && is_global(slot_layer(slot))) {
         const int j = model::state::global_index(slot);
         s_->gkv[j].ensure_rows(pos + 1);

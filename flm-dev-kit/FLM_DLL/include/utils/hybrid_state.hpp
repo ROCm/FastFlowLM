@@ -45,6 +45,21 @@ public:
     int kv_from = 0;
     /// \brief position counter of the rope (differs from context_length once images are in the context)
     int general_token_idx = 0;
+    /// \brief format of the rows in kv_k/kv_v (see the kKv* tags below); 0 = the state was never read
+    /// \note The snapshot ABI is dense bf16 rows for every cache format, and both the 16-bit slot cache and the 4-bit
+    ///       plane4 cache map to it, so a width check alone cannot tell a state of one cache from the other's. An engine
+    ///       refuses a state whose word is not its own; the day a packed or an on-disk state exists, this is what makes a
+    ///       mix detectable instead of silent garbage. Cheap now, impossible to retrofit once files exist.
+    uint32_t kv_format = 0;
+    /// \brief which cache format produced those rows: `kKvSourceSlot` or `kKvSourcePlane4`
+    /// \note Both are bf16, so this word is precision provenance (what the source could represent), not a wire format.
+    uint32_t kv_source = 0;
+    /// \brief "BF16": dense, dequantised bf16 rows, DK for K and DV for V
+    static constexpr uint32_t kKvRowsBf16 = 0x42463136u;
+    /// \brief the 16-bit slot cache (FLM_TQ4 unset, or the plain bf16 cache): 4096 B per row per plane
+    static constexpr uint32_t kKvSourceSlot = 0x56340000u;   // "V4\0\0"
+    /// \brief the 4-bit plane (FLM_TQ4_PLANE4=1): 1056 B per key, rows dequantised for the snapshot
+    static constexpr uint32_t kKvSourcePlane4 = 0x50340000u; // "P4\0\0"
     std::vector<buffer<bf16>> state; ///< indexed by layer; empty for attention layers
     std::vector<buffer<bf16>> kv_k;  ///< indexed by layer, (context_length - kv_from) rows of DK; empty for linear layers
     std::vector<buffer<bf16>> kv_v;  ///< same for V (rows of DV)

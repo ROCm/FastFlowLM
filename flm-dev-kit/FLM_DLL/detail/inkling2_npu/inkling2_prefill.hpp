@@ -20,6 +20,13 @@
 #include "inkling2_launch.hpp"
 #include "typedef.hpp"
 
+#if defined(FLM_USE_HRX)
+// The HRX backend has one process-wide stream: every component shares its lock.
+using inkling2_npu_mutex = std::recursive_mutex;
+#else
+using inkling2_npu_mutex = std::mutex;
+#endif
+
 class inkling2_prefill final : public inkling2_host::mm_offload {
 public:
     /// \param xclbin path of mm_rtm2_glu.xclbin
@@ -44,6 +51,12 @@ public:
     bool attention(int il, int p0, int T, const float* Q, const float* R, const float* sinks, const float* rel_bias,
                    const u16* Kc, const u16* Vc, int ring, int window, const float* K, const float* V, const float* G,
                    const inkling2_host::bf16_rows* Gb, float* O, const std::function<void()>& packed) override;
+
+    /// \brief plane4 variant: old rows are read from the packed host state instead of a bf16 Kc/Vc cache
+    bool attention_plane4(int il, int slot, int p0, int T, const float* Q, const float* R, const float* sinks,
+                          const float* rel_bias, const inkling2_host::kv_access& kv, int ring, int window,
+                          const float* K, const float* V, const float* G, const inkling2_host::bf16_rows* Gb,
+                          float* O, const std::function<void()>& packed) override;
 
     /// \brief the attention xclbin (prefill_attn.xclbin); without it attention stays on the host. With the
     ///        control-packet switches (switches: inkling2.switches, see inkling2_launch.hpp) attention runs in the
@@ -87,6 +100,10 @@ private:
     long npu_sn[7] = {};
     long calls = 0, runs = 0;
     void report() const;
+    bool attention_impl(int il, int p0, int T, const float* Q, const float* R, const float* sinks, const float* rel_bias,
+                        const u16* Kc, const u16* Vc, const inkling2_host::kv_access* kv, int slot, int ring, int window,
+                        const float* K, const float* V, const float* G, const inkling2_host::bf16_rows* Gb, float* O,
+                        const std::function<void()>& packed);
     npu_xclbin_manager* npu;
     npu_app_manager* mgr;
     std::vector<layer_buf> layers;
@@ -98,7 +115,11 @@ private:
         buffer<bf16> att_o, att_q, att_kv, att_tab;   // attention output, query packs, K/V frame, bias table
     } lanes[2];
     lane_buf& lane();
-    std::mutex npu_mu;     // the NPU runs, the apps and their sequences
+#if defined(FLM_USE_HRX)
+    inkling2_npu_mutex& npu_mu = hrx::stream_mu();   // shared process-wide HRX stream lock
+#else
+    inkling2_npu_mutex npu_mu;     // the NPU runs, the apps and their sequences
+#endif
     std::mutex alloc_mu;   // device buffer allocation
     buffer<bf16> ex, egu, ea, ey;
     // attention: its xclbin (or the mm context with the switches), one app per frame: a new sequence costs its

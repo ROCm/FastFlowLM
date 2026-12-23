@@ -5,10 +5,12 @@
 /// \brief inkling2_npu: the causal_lm interface over inkling2_host::model
 #include "inkling2_npu_detail.hpp"
 #include "inkling2_vision_npu.hpp"
+#include "inkling2_caps.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +22,19 @@
 using namespace inkling2_host;
 
 namespace {
+
+std::string log_timestamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &now);
+#else
+    localtime_r(&now, &tm);
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0) return std::string();
+    return std::string(buf);
+}
 
 /// \brief throw if config.json does not describe the model this engine was written for
 void check_config(const LM_Config& config) {
@@ -48,6 +63,27 @@ void check_config(const LM_Config& config) {
     expect("unpadded_vocab_size", VOCAB);
 }
 
+int plane4_context_limit(int requested, bool warn) {
+    constexpr int p4_cap = PLANE4_MAX_CONTEXT;   // 393216 (3072 prefill blocks via the 2-BD reshape)
+    if (requested > p4_cap && warn)
+        header_print_r("FLM", "inkling2: FLM_TQ4_PLANE4=1 context clamped to " + std::to_string(p4_cap) +
+                                 " tokens (plane4 maximum context)");
+    return std::clamp(requested, 1, p4_cap);
+}
+
+int bf16_context_limit(int requested, int model_max, bool warn) {
+    int cap = std::min(model_max, BF16_PREFILL_MAX_CONTEXT);
+#if !defined(FLM_USE_HRX)
+    cap = std::min(cap, BF16_XRT_MAX_CONTEXT);
+#endif
+    if (requested > cap && warn)
+        header_print_r("FLM", "inkling2: bf16 context clamped to " + std::to_string(cap) +
+                                 " tokens (upstream bf16 limits: prefill 10-bit descriptor = " +
+                                 std::to_string(BF16_PREFILL_MAX_CONTEXT) + ", XRT gl BO_MAX = " +
+                                 std::to_string(BF16_XRT_MAX_CONTEXT) + ")");
+    return std::clamp(requested, 1, cap);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -58,7 +94,46 @@ inkling2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L)
     check_config(this->config);
     const nlohmann::json& t = this->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
-    this->MAX_L = std::clamp(MAX_L, 1, model_max);
+    if (inkling2_tq4::plane4()) {
+        if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
+            header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+        // The plane4 decode/verify state and the 2-BD KV prefill descriptors both support 393216 tokens
+        // (gl BO ~1.86 GiB <= BO_MAX 2040 MiB; 3072 prefill blocks at 128 keys each).
+        this->MAX_L = plane4_context_limit(MAX_L, true);
+    } else {
+        if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
+            header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+        this->MAX_L = bf16_context_limit(MAX_L, model_max, true);
+    }
+}
+
+int inkling2_npu::Impl::probe_tokens_base() {
+    static const int base = [] {
+        if (const char* e = std::getenv("FLM_DFLASH_PROBE_TOKENS")) {
+            if (e[0]) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && v > 0) return (int)std::min<long>(v, 1 << 20);
+            }
+        }
+        return (int)PROBE_TOKENS;
+    }();
+    return base;
+}
+
+void inkling2_npu::Impl::check_guard_context(int pos) {
+    const int bucket = pos >= 24576 ? 3 : pos >= 16384 ? 2 : pos >= 4096 ? 1 : 0;
+    if (this->sg.ctx_bucket < 0) {
+        this->sg.ctx_bucket = bucket;
+        return;
+    }
+    if (bucket > this->sg.ctx_bucket) {
+        // a new context-length band invalidates the shorter-context EMA
+        this->sg = spec_guard_state{};
+        this->sg.ctx_bucket = bucket;
+    } else if (bucket != this->sg.ctx_bucket) {
+        this->sg.ctx_bucket = bucket;
+    }
 }
 
 buffer<bf16>& inkling2_npu::Impl::publish_logits() {
@@ -73,19 +148,13 @@ std::unique_ptr<hybrid_engine_state> inkling2_npu::Impl::new_state() {
 }
 
 void inkling2_npu::Impl::make_fused() {
-#if !defined(FLM_USE_HRX)
     this->lmh8.reset();
     this->v8.reset();
     this->v8_tried = false;
     this->v8_active = false;
-#endif
     this->fused.reset();
     this->on_device = false;
     this->dev_ids.clear();
-#if defined(FLM_USE_HRX)
-    // decode runs control-packet switches as ELF modules, which the HRX shim does not provide: decode stays on the host
-    return;
-#else
     const char* on = std::getenv("INKLING2_NPU_DECODE");
     if (!this->prefill || (on && std::strcmp(on, "0") == 0)) return;
     std::vector<inkling2_fused::layer_src> src;
@@ -93,36 +162,66 @@ void inkling2_npu::Impl::make_fused() {
         const auto l = this->prefill->device_layer(il);
         src.push_back({l.w, l.o, l.gate_up, l.down});
     }
+    const bool p4 = inkling2_tq4::plane4();
+    const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+    const std::string xb = utils::path_join(dir, p4 ? "decode_plane4.xclbin" : "decode.xclbin");
+#if !defined(FLM_USE_HRX)
+    const std::string sw = utils::path_join(dir, p4 ? "inkling2_decode_plane4.switches" : "inkling2_decode.switches");
+    if (p4 && (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb + " and " + sw);
+#else
+    // HRX Phase 5A: standalone decode xclbin without control-packet switches; plane4 fails closed
+    if (p4 && !std::filesystem::exists(xb))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb);
+#endif
     try {
-        this->fused = std::make_unique<inkling2_fused>(
-            this->npu, utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "decode.xclbin"),
-            this->model.w(), src, this->MAX_L);
+        this->fused = std::make_unique<inkling2_fused>(this->npu, xb, this->model.w(), src, this->MAX_L);
         this->fused->sync_all = false;
     } catch (const std::exception& e) {
+        if (p4) throw std::runtime_error(std::string("inkling2: plane4 decode failed to load ") + xb + ": " + e.what());
         header_print_r("FLM", std::string("inkling2: decode on the host (") + e.what() + ")");
         return;
     }
+    header_print("inkling2", "decode on the NPU (" << xb << ")");
+#if !defined(FLM_USE_HRX)
     // the lm_head on the NPU, in the decode's hardware context (control-packet switches built with this decode.xclbin);
     // INKLING2_NPU_LMH=0: on the host
     const char* lmh = std::getenv("INKLING2_NPU_LMH");
-    const std::string sw = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "inkling2_decode.switches");
     if (!(lmh && std::strcmp(lmh, "0") == 0) && std::filesystem::exists(sw)) {
         if (this->fused->enable_lm_head(this->npu, sw)) header_print("inkling2", "lm_head on the NPU (" << sw << ")");
         else header_print_r("FLM", "inkling2: lm_head on the host (the decode switches did not load)");
+    }
+#else
+    // HRX Phase 5A+: standalone lm_head.xclbin as its own npu_app; missing/failed xclbin falls back to the host.
+    const char* lmh_env = std::getenv("INKLING2_NPU_LMH");
+    const bool lmh_off = lmh_env && std::strcmp(lmh_env, "0") == 0;
+    const std::string lmxb = utils::path_join(dir, "lm_head.xclbin");
+    if (this->lmh) {
+        header_print("inkling2", "lm_head on the NPU (" << lmxb << ")");
+    } else if (lmh_off) {
+        header_print("inkling2", "lm_head on the host (INKLING2_NPU_LMH=0)");
+    } else if (!std::filesystem::exists(lmxb)) {
+        header_print("inkling2", "lm_head on the host (HRX: " << lmxb << " not found)");
+    } else {
+        try {
+            this->lmh = std::make_unique<inkling2_lm_head>(this->npu, lmxb, this->model.w());
+            header_print("inkling2", "lm_head on the NPU (" << lmxb << ")");
+        } catch (const std::exception& e) {
+            this->lmh.reset();
+            header_print_r("FLM", std::string("inkling2: lm_head on the host (") + e.what() + ")");
+        }
     }
 #endif
 }
 
 void inkling2_npu::Impl::sync_host() {
+    this->v8_active = false;
     if (!this->on_device) return;
-#if !defined(FLM_USE_HRX)
     this->fused->store_state(this->model);
-#endif
     this->on_device = false;
     this->dev_ids.clear();
 }
 
-#if !defined(FLM_USE_HRX)
 void inkling2_npu::Impl::decode_npu(int id) {
     if (this->v8) this->v8->mirror_ok = false;
     if (!this->on_device) {
@@ -130,21 +229,58 @@ void inkling2_npu::Impl::decode_npu(int id) {
         this->on_device = true;
         this->dev_ids.clear();
     }
+    static const bool decode_time = std::getenv("INKLING2_DECODE_TIME") != nullptr;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto T0 = now();
+    const double q0 = this->fused->t_seq, c0 = this->fused->t_create, r0 = this->fused->t_run, y0 = this->fused->t_sync;
+    const double m0 = this->fused->t_cmds, s0 = this->fused->t_start, w0 = this->fused->t_wait;
+    const int n0 = this->fused->n_run;
     for (int attempt = 0;; attempt++) {
+        const auto tb0 = now();
         this->fused->begin_token(id);
-        if (!this->fused->run_token()) {
-            // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
+        const auto tb1 = now();
+        const bool ran = this->fused->run_token();
+        const auto tr1 = now();
+        if (!ran) {
+#if defined(FLM_USE_HRX)
+            // Hard HRX error (DEADLINE_EXCEEDED / ert state 8): release the old NPU objects, shut the HRX
+            // context down and rebuild it. If that succeeded, retry this same token on the NPU.
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; recreating the NPU HRX context");
+            if (this->recover_npu()) {
+                this->decode_npu(id);
+                return;
+            }
             header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
-            this->fused.reset();
-            this->on_device = false;
-            if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
-            this->dev_ids.clear();
             this->model.run(&id, 1, this->logits_f32.data());
             return;
+#else
+            // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the
+            // NPU off until the next request reinitializes them; this token runs on the host
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+            if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+            this->reset_npu_state(false);
+            this->npu_faulted = true;
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
+#endif
         }
+        const auto tl0 = now();
+        bool lm_done = false;
         if (this->fused->lm_on_npu()) {
             this->fused->logits(this->logits_f32.data());
-        } else {
+            lm_done = true;
+        }
+#if defined(FLM_USE_HRX)
+        else if (this->lmh) {
+            lm_done = this->lmh->run(this->fused->x_out(), this->logits_f32.data());
+            if (!lm_done) {
+                header_print_r("FLM", "inkling2: lm_head run did not complete; lm_head continues on the host");
+                this->lmh.reset();
+            }
+        }
+#endif
+        if (!lm_done) {
             const uint16_t* x = this->fused->x_out();
             this->fused_x.resize(D);
             for (int c = 0; c < D; c++) {
@@ -153,20 +289,37 @@ void inkling2_npu::Impl::decode_npu(int id) {
             }
             lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
         }
-        if (!sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1)) break;
+        const auto tl1 = now();
+        const bool sick = sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1);
+        if (!sick) {
+            if (decode_time) {
+                const int pos = this->fused->position();
+                const double seq = this->fused->t_seq - q0, cmds = this->fused->t_cmds - m0;
+                const double create = this->fused->t_create - c0, run = this->fused->t_run - r0;
+                const double start = this->fused->t_start - s0, wait = this->fused->t_wait - w0;
+                const double sync = this->fused->t_sync - y0;
+                std::fprintf(stderr,
+                             "[INKLING2_DECODE_TIME] pos=%d nrun=%d total=%.3f begin=%.3f run=%.3f seq=%.3f add=%.3f cmds=%.3f "
+                             "create=%.3f start=%.3f wait=%.3f sync=%.3f lm=%.3f sick=%.3f\n",
+                             pos, this->fused->n_run - n0, ms(T0, now()), ms(tb0, tb1), ms(tb1, tr1), seq, seq - cmds,
+                             cmds, create, start, wait, sync, ms(tl0, tl1), ms(tl1, now()));
+                std::fflush(stderr);
+            }
+            break;
+        }
         if (attempt == 0) {
             header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
-            this->recover_npu();
-            continue;
+            if (this->recover_npu() && this->fused) continue;
+            // recovery could not rebuild the NPU decode: run this token on the host and keep the NPU out until a new request
+            this->npu_faulted = true;
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
         }
-        // still sick: the host (caught up by recover_npu) runs this token; decode stays on the host
+        // still sick: the host runs this token; decode stays on the host until the next request reinitializes the NPU
         header_print_r("FLM", "inkling2: the NPU decode is still non-finite after a recovery; decode continues on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
-        this->dev_ids.clear();
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
         this->model.run(&id, 1, this->logits_f32.data());
         return;
     }
@@ -192,25 +345,118 @@ bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* l
     return false;
 }
 
-void inkling2_npu::Impl::recover_npu() {
-    inkling2_array_lock array(this->prefill->switched());
-    if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+void inkling2_npu::Impl::reset_npu_state(bool recreate) {
+    const bool had_v8 = this->v8 != nullptr || this->v8_created;
+#if defined(FLM_USE_HRX)
+    this->lmh.reset();
+#endif
+    this->lmh8.reset();
+    this->v8.reset();
+    this->v8_active = false;
+    this->v8_tried = false;
+    this->fused.reset();
+    this->on_device = false;
     this->dev_ids.clear();
-    this->prefill->rebind_weights();
-    this->fused->load_state(this->model);
-    this->on_device = true;
-    if (this->v8) this->v8->mirror_ok = false;
+    if (!recreate) return;
+    this->make_fused();
+    if (!this->fused) return;
+    if (had_v8) {
+        try {
+            this->make_v8();
+        } catch (const std::exception& e) {
+            header_print_r("FLM", std::string("inkling2: verify recreate failed (") + e.what() + "); verify continues on the host");
+            this->lmh8.reset();
+            this->v8.reset();
+            this->v8_tried = false;
+        }
+    }
+}
+
+bool inkling2_npu::Impl::recover_npu() {
+    inkling2_array_lock array(this->prefill && this->prefill->switched());
+    // The device may run ahead of the host model: keep the tokens it produced so the host can replay them
+    // after the old NPU objects are gone.
+    std::vector<int> replay = std::move(this->dev_ids);
+    this->dev_ids.clear();
+    // Release every NPU object of this instance BEFORE closing the HRX device: their destructors must not
+    // touch a device/stream that is going away.
+    this->reset_npu_state(false);
+    try {
+        if (!replay.empty()) this->model.run(replay.data(), (int)replay.size(), nullptr);
+#if defined(FLM_USE_HRX)
+        if (this->hrx_recoveries >= MAX_HRX_RECOVERIES) {
+            header_print_r("FLM", "inkling2: NPU HRX recovery limit reached (" + std::to_string(MAX_HRX_RECOVERIES) +
+                                     " attempts); decode continues on the host");
+            this->npu_faulted = true;
+            return false;
+        }
+        this->hrx_recoveries++;
+        const hrx::shutdown_status ss = hrx::Runtime::get().shutdown();
+        if (ss != hrx::shutdown_status::released && ss != hrx::shutdown_status::not_open)
+            header_print_r("FLM", std::string("inkling2: HRX Runtime::shutdown returned ") + hrx::shutdown_status_name(ss));
+#endif
+        if (this->prefill) this->prefill->rebind_weights();
+        this->reset_npu_state(true);
+        if (!this->fused) {
+            this->npu_faulted = true;
+            return false;
+        }
+        this->fused->load_state(this->model);
+        this->on_device = true;
+        if (this->v8) this->v8->mirror_ok = false;
+        this->npu_faulted = false;
+#if defined(FLM_USE_HRX)
+        header_print_r("FLM", "inkling2: recovered NPU HRX context (attempt " +
+                                 std::to_string(this->hrx_recoveries) + "/2) [" + log_timestamp() + "]");
+#endif
+        return true;
+    } catch (const std::exception& e) {
+        header_print_r("FLM", std::string("inkling2: NPU context recreate failed (") + e.what() + ")");
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
+        return false;
+    } catch (...) {
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
+        return false;
+    }
 }
 
 void inkling2_npu::Impl::make_v8() {
-    this->v8_tried = true;
     const char* on = std::getenv("INKLING2_NPU_VERIFY");
-    if (!this->fused || (on && std::strcmp(on, "0") == 0)) return;
+    if (on && std::strcmp(on, "0") == 0) {
+        this->v8_tried = true;
+        return;
+    }
+    if (!this->fused) return;
+    this->v8_tried = true;
+    const bool p4 = inkling2_tq4::plane4();
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
-    const std::string xb = utils::path_join(dir, "verify.xclbin"), sw = utils::path_join(dir, "inkling2_verify.switches");
+    const std::string xb = utils::path_join(dir, p4 ? "verify_plane4.xclbin" : "verify.xclbin");
+#if !defined(FLM_USE_HRX)
+    const std::string sw = utils::path_join(dir, p4 ? "inkling2_verify_plane4.switches" : "inkling2_verify.switches");
+    if (p4 && (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb + " and " + sw);
     if (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)) return;
+#else
+    // HRX Phase 5A: standalone verify xclbin, no switches; plane4 fails closed
+    if (p4 && !std::filesystem::exists(xb))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb);
+    if (!std::filesystem::exists(xb)) return;
+#endif
+    {
+        const char* why = "";
+        const uint32_t caps = inkling2_caps::from_file(xb, &why);
+        if (p4 && (!inkling2_caps::has_plane4(caps) || caps != 7))
+            throw std::runtime_error("inkling2: " + xb + " lacks the PLANE4 capability bit (caps=" +
+                                     std::to_string(caps) + ", " + why + "); refusing a mixed plane4/bf16 cache");
+        if (!p4 && caps != 3)
+            throw std::runtime_error("inkling2: " + xb + " has unexpected caps=" + std::to_string(caps) +
+                                     " (" + why + "), expected 3");
+    }
     try {
         this->v8 = std::make_unique<inkling2_verify8>(this->npu, xb, *this->fused);
+        this->v8_created = true;
         this->v8->sync_full = false;
         // the host expert share per machine, from its physical cores (logical / 2, as the pool): 16 cores (Halo) keep
         // c 16 r 2; fewer (HX 370: 12 cores, ~40 GB/s on the host, ~25 while the NPU rounds stream) take c 8 r 3,
@@ -222,17 +468,21 @@ void inkling2_npu::Impl::make_v8() {
             int c, r;
             if (std::sscanf(hs, "%d,%d", &c, &r) == 2) this->v8->set_host_share(c, r);
         }
+#if !defined(FLM_USE_HRX)
         this->lmh8 = std::make_unique<inkling2_lmh8>(this->npu, xb, sw, this->model.w().lm_head);
+#endif
         header_print("inkling2", "verify of " << VERIFY_ROWS << " tokens on the NPU (" << xb << "), host expert share c "
                                  << this->v8->host_c << " r " << this->v8->host_r);
     } catch (const std::exception& e) {
-        header_print_r("FLM", std::string("inkling2: verify on the host (") + e.what() + ")");
         this->lmh8.reset();
         this->v8.reset();
+        if (p4) throw std::runtime_error(std::string("inkling2: plane4 verify failed to load ") + xb + ": " + e.what());
+        header_print_r("FLM", std::string("inkling2: verify on the host (") + e.what() + ")");
     }
 }
 
 bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
+    if (this->npu_faulted) return false;
     if (!this->v8_tried) this->make_v8();
     if (!this->v8 || !this->fused) return false;
     if (!this->on_device) {
@@ -241,6 +491,10 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         this->dev_ids.clear();
         this->v8->mirror_ok = false;
     }
+    // a verify writes VERIFY_ROWS rows: the block must fit below the device context limit
+    if (!this->fused || this->fused->position() < 0 ||
+        this->fused->position() + VERIFY_ROWS > this->fused->max_length())
+        return false;
     const int p0 = this->fused->position();
     bool ok = true;
     const bool tm = std::getenv("INKLING2_V8_TIME") != nullptr;
@@ -249,7 +503,11 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     const auto T0 = now();
     const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
     const int n0 = this->v8->n_run;
+#if !defined(FLM_USE_HRX)
     const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post, d0 = this->lmh8->t_dec, bc0 = this->v8->t_bcopy, bs0 = this->v8->t_bsync;
+#else
+    const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post, d0 = 0, bc0 = this->v8->t_bcopy, bs0 = this->v8->t_bsync;
+#endif
     const double h0 = this->v8->t_host, m0 = this->v8->t_merge, rt0 = this->v8->t_route;
     const int ho0 = this->v8->hovf, hk0 = this->v8->hk_sum, hn0 = this->v8->hn_sum, hu0 = this->v8->hnu_sum, hv0 = this->v8->hvisits;
     std::vector<double> tb0(this->v8->t_by, this->v8->t_by + 512);
@@ -261,49 +519,80 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
     this->v8->chain = false;
     if (!ok) {
-        // the device is suspect: the host replays the device's tokens; verify and decode continue on the host
+#if defined(FLM_USE_HRX)
+        // Hard HRX error: recreate the HRX context and retry this verify; only fall back to the host when the
+        // recovery failed or its budget is exhausted.
+        header_print_r("FLM", "inkling2: an NPU verify run did not complete; recreating the NPU HRX context");
+        if (this->recover_npu()) return this->verify_npu(ids, logits, retry);
         header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
-        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
-        this->dev_ids.clear();
+        this->npu_faulted = true;
         return false;
+#else
+        // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the NPU
+        // off until the next request reinitializes it; verify and decode continue on the host
+        header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
+        return false;
+#endif
     }
     const auto T2 = now();
+    const auto Tc0 = now();
+    // keep the rollback anchor before the first state commit: if anything after the commit throws, rollback knows p0
+    this->verify_base = p0;
+#if !defined(FLM_USE_HRX)
     this->lmh8->start((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, D);
     // the commit (host copies of the verify's blocks into the decode state) while the lm_head window runs: its BOs are not
     // the window's
-    const auto Tc0 = now();
     this->v8->commit(VERIFY_ROWS);
     const auto Tc1 = now();
     this->lmh8->finish(logits, VOCAB_PAD);
+#else
+    // HRX Phase 5A: no lm_head switches/guests; run the 8-row lm_head on the host in one batched qmm pass.
+    // The verify's state is committed once in rollback_block(keep); committing VERIFY_ROWS here would be undone there.
+    const auto Tc1 = now();
+    {
+        const uint16_t* xb = (const uint16_t*)(this->v8->io_data() + this->v8->XZV);
+        this->verify_hx.resize((size_t)VERIFY_ROWS * D);
+        for (size_t i = 0; i < this->verify_hx.size(); i++) {
+            const uint32_t u = (uint32_t)xb[i] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            this->verify_hx[i] = f;
+        }
+        this->verify_raw.resize((size_t)VERIFY_ROWS * VOCAB);
+        lm_head_raw(this->model.w(), this->verify_hx.data(), VERIFY_ROWS, this->verify_raw.data());
+        for (int t = 0; t < VERIFY_ROWS; t++) {
+            float* dst = logits + (size_t)t * VOCAB_PAD;
+            const float* src = this->verify_raw.data() + (size_t)t * VOCAB;
+            for (int c = 0; c < VOCAB; c++) dst[c] = SOFTCAP * std::tanh(src[c] / SOFTCAP);
+        }
+    }
+#endif
     for (int t = 0; t < VERIFY_ROWS; t++)
         for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
     if (sick_output((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, logits, VOCAB_PAD, 16)) {
         if (!retry) {
             header_print_r("FLM", "inkling2: an NPU verify came out non-finite; the weights are bound again and it reruns");
-            this->recover_npu();
-            return this->verify_npu(ids, logits, true);
+            if (this->recover_npu()) return this->verify_npu(ids, logits, true);
+            this->npu_faulted = true;
+            return false;
         }
-        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host
+        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host until a new request
         header_print_r("FLM", "inkling2: the NPU verify is still non-finite after a recovery; verify and decode continue on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
-        this->dev_ids.clear();
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
         return false;
     }
     const auto T3 = now();
     if (this->taps.on()) {
-        std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);
-        this->v8->tap_rows(VERIFY_ROWS, tp.data(), (size_t)NTAP * D);
+        this->verify_tp.resize((size_t)VERIFY_ROWS * NTAP * D);
+        this->v8->tap_rows(VERIFY_ROWS, this->verify_tp.data(), (size_t)NTAP * D);
         this->taps.begin(p0);
-        for (int t = 0; t < VERIFY_ROWS; t++) std::memcpy(this->taps.row(p0 + t), tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
+        for (int t = 0; t < VERIFY_ROWS; t++)
+            std::memcpy(this->taps.row(p0 + t), this->verify_tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
         this->taps.end(p0 + VERIFY_ROWS);
     }
     // a foreign CPU load or a tight power limit lowers the NPU clocks under the verify (measured: a one-thread memory stream
@@ -325,9 +614,14 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     }
     if (tm) {
         const auto T5 = now();
+#if !defined(FLM_USE_HRX)
+        const double lmh8_ms = 1e3 * (this->lmh8->t_dec - d0);
+#else
+        const double lmh8_ms = 0.0;
+#endif
         std::fprintf(stderr, "v8 time: begin %.1f (copy %.1f, sync %.1f) apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f (commit %.1f, y decode %.1f inside) taps %.1f total %.1f ms\n",
                      ms(T0, T1), this->v8->t_bcopy - bc0, this->v8->t_bsync - bs0, ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
-                     this->v8->n_run - n0, ms(T2, T3), ms(Tc0, Tc1), 1e3 * (this->lmh8->t_dec - d0), ms(T3, T5), ms(T0, T5));
+                     this->v8->n_run - n0, ms(T2, T3), ms(Tc0, Tc1), lmh8_ms, ms(T3, T5), ms(T0, T5));
         if (const int hv = this->v8->hvisits - hv0)
             std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
                          (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv);
@@ -348,11 +642,9 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         std::fprintf(stderr, "v8 runs:%s\n", by.c_str());
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
-    this->verify_base = p0;
     this->v8_active = true;
     return true;
 }
-#endif   // !FLM_USE_HRX
 
 int inkling2_npu::Impl::read_state(hybrid_engine_state& st, int kv_from) {
     this->sync_host();
@@ -382,13 +674,17 @@ int inkling2_npu::Impl::read_state(hybrid_engine_state& st, int kv_from) {
     st.context_length = length;
     st.general_token_idx = length;
     st.kv_from = kv_from;
+    st.kv_format = hybrid_engine_state::kKvRowsBf16;
+    st.kv_source = inkling2_tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot;
     return length;
 }
 
 bool inkling2_npu::Impl::state_fits(const hybrid_engine_state& st) const {
     if (!st.filled || st.state.size() != 1 || st.state[0].size() * sizeof(bf16) != model::fixed_bytes() ||
         st.kv_k.size() != (size_t)model::NGLOBAL || st.kv_v.size() != (size_t)model::NGLOBAL ||
-        st.context_length > this->MAX_L) {
+        st.kv_format != hybrid_engine_state::kKvRowsBf16 ||
+        st.kv_source != (inkling2_tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot) ||
+        st.kv_from < 0 || st.kv_from > st.context_length || st.context_length > this->MAX_L) {
         return false;
     }
     const size_t rows = static_cast<size_t>(st.context_length - st.kv_from);
@@ -491,12 +787,21 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
     std::thread([d, &err] {
         try {
             if (const char* kv_env = std::getenv("INKLING2_KV_FMT"); kv_env && kv_env[0]) {
+                if (inkling2_tq4::plane4() && std::strcmp(kv_env, "bf16") != 0)
+                    throw std::runtime_error(std::string("inkling2: FLM_TQ4_PLANE4=1 is incompatible with INKLING2_KV_FMT=") +
+                                             kv_env + " (plane4 uses the packed KV cache)");
                 if (std::strcmp(kv_env, "int8") == 0) d->model.set_kv_fmt(kv_fmt::int8);
                 else if (std::strcmp(kv_env, "q84") == 0 || std::strcmp(kv_env, "q8k_q4v") == 0) d->model.set_kv_fmt(kv_fmt::q8k_q4v);
                 else if (std::strcmp(kv_env, "bf16_paged") == 0) d->model.set_kv_fmt(kv_fmt::bf16, true);
             }
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
             d->model.set_max_length(d->MAX_L);
+            if (inkling2_tq4::plane4()) {
+                const size_t b = d->model.plane4_kv_bytes();
+                header_print("FLM", "TQ4 plane4 KV cache active (8 global + 40 SWA layers, "
+                                        << inkling2_tq4::plane4_layout::LAYER_KEY_BYTES << " B/tok, "
+                                        << (b / (1024 * 1024)) << " MiB, " << inkling2_tq4::plane4_simd_name() << ")");
+            }
             // the image tower: vision_weight.q4nx beside model.q4nx (INKLING2_VISION=0 leaves it out)
             const char* vis = std::getenv("INKLING2_VISION");
             const std::string vq = utils::path_join(d->config.model_path, "vision_weight.q4nx");
@@ -540,10 +845,8 @@ void inkling2_npu::enable_taps(int window) {
 }
 
 void inkling2_npu::Impl::verify_block(const int* ids, float* logits) {
-#if !defined(FLM_USE_HRX)
     this->v8_active = false;
     if (this->verify_npu(ids, logits)) return;
-#endif
     // Batched host verification: one T=VERIFY_ROWS pass records per-token conv snapshots
     // and computes all VERIFY_ROWS logit rows in a single pass.
     this->sync_host();
@@ -562,8 +865,12 @@ void inkling2_npu::Impl::verify_block(const int* ids, float* logits) {
 
 void inkling2_npu::Impl::rollback_block(int keep) {
     keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
-#if !defined(FLM_USE_HRX)
     if (this->v8_active && this->v8) {
+        if (this->dev_ids.size() < (size_t)VERIFY_ROWS) {
+            this->v8_active = false;
+            this->verify_base = -1;
+            return;
+        }
         this->v8->commit(keep);
         this->dev_ids.resize(this->dev_ids.size() - VERIFY_ROWS + keep);
         this->taps.truncate(this->verify_base + keep);
@@ -571,7 +878,6 @@ void inkling2_npu::Impl::rollback_block(int keep) {
         this->v8_active = false;
         return;
     }
-#endif
     this->sync_host();
     this->model.load_conv(this->verify_conv.data() + this->model.conv_floats() * keep);
     this->model.set_position(this->verify_base + keep);
@@ -603,6 +909,8 @@ void inkling2_npu::Impl::load_drafter() {
         header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
         return;
     }
+    if (inkling2_tq4::plane4())
+        header_print("FLM", "DFlash2 drafter with TQ4 plane4: verify_plane4.xclbin (caps=7)");
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
@@ -661,7 +969,6 @@ void inkling2_npu::Impl::load_drafter() {
         this->df_mm.reset();
         return warn(e.what());
     }
-#if !defined(FLM_USE_HRX)
     if (!allow_host_verify) {
         // the verify (built now rather than at the first request: it prints its kernel caps at load)
         if (!this->v8_tried) this->make_v8();
@@ -671,7 +978,6 @@ void inkling2_npu::Impl::load_drafter() {
             return warn("the verify of 8 tokens is not on the NPU");
         }
     }
-#endif
     // the drafter reads the target's hidden states at four layer visits of the latest 2048 positions
     this->taps.resize(2048);
     this->model.set_tap_sink(&this->taps);
@@ -691,17 +997,19 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
     constexpr int R = VERIFY_ROWS;
     const int k = std::min(max_draft, R - 1);
     const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
-#if !defined(FLM_USE_HRX)
+    const char* guard_env = std::getenv("FLM_DFLASH_GUARD");
+    const bool guard_off = guard_env && std::strcmp(guard_env, "0") == 0;
     const int pos = this->on_device ? this->fused->position() : this->model.position();
-#else
-    const int pos = this->model.position();
-#endif
     // a verify writes R rows: the block must fit below MAX_L
     if (!this->df || this->df_broken || k <= 0 || pos <= 0 || pos + R > this->MAX_L || last_token < 0 || last_token >= VOCAB) {
         this->sc.declines++;
         return;
     }
-#if !defined(FLM_USE_HRX)
+    if (this->npu_faulted) {
+        this->sc.declines++;
+        return;
+    }
+    this->check_guard_context(pos);
     if (!host_verify) {
         if (!this->v8_tried) this->make_v8();
         if (!this->v8 || !this->fused) {
@@ -709,12 +1017,15 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
             return;
         }
     }
-#else
-    (void)host_verify;
-#endif
+    if (!guard_off && this->sg.bypass && this->sg.plain_since_probe < this->sg.probe_tokens) {
+        this->sc.guard_skips++;
+        return;   // empty out: the caller decodes this step plainly through forward()
+    }
+    const bool probe_cycle = !guard_off && this->sg.bypass;
     const auto t0 = clk::now();
     int blk[R];
     int ext_rows = 0;
+    bool cold_restart = false;
     clk::time_point t1, t2;
     try {
         // the drafter's context up to the anchor: the taps of the positions run since its last extend
@@ -739,6 +1050,7 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
                 // tokens ran without taps (one-token decode): the drafter starts over at the anchor
                 this->df->restart(pos);
                 this->sc.restarts++;
+                cold_restart = true;
             }
         } else if (this->df->context_length() != pos) {
             this->df->extend(pos, 0, nullptr);   // past the sequence (it was cut back): forget the rows beyond it
@@ -810,6 +1122,74 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
         this->sc.extend_us += us(t0, t1);
         this->sc.extend_rows += ext_rows;
         this->sc.cycle_us += us(t0, t4);
+        const double cyc_us = (double)us(t0, t4);
+        const double tok = (double)commit;
+        if (!probe_cycle) {
+            // normal cycles only: probe cycles have their own EMA and never contaminate this one
+            if (this->sg.seen == 0) {
+                this->sg.ema_cycle_us = cyc_us;
+                this->sg.ema_commit = tok;
+            } else {
+                this->sg.ema_cycle_us += (cyc_us - this->sg.ema_cycle_us) / 8;
+                this->sg.ema_commit += (tok - this->sg.ema_commit) / 8;
+            }
+            this->sg.seen++;
+            if (this->sg.plain_seen == 0) {
+                // a fully speculative reply never calls forward(), so until the first real forward sample arrives
+                // bootstrap ema_plain_us from the measured verify time (the 8-row verify costs about 4 plain decodes);
+                // forward() replaces this estimate with its first measured clock sample
+                this->sg.ema_plain_us = 0.25 * (double)us(t2, t3);
+            }
+            if (!guard_off && this->sg.seen >= 4 && this->sg.ema_plain_us > 0 && this->sg.ema_commit > 0) {
+                const double plain_win = this->sg.ema_commit * this->sg.ema_plain_us;
+                if (this->sg.ema_cycle_us > 1.05 * plain_win) {
+                    this->sg.bypass = true;
+                    this->sg.plain_since_probe = 0;
+                    this->sg.probe_tokens = probe_tokens_base();
+                    this->sg.probe_seen = 0;
+                    this->sg.probe_good = 0;
+                    this->sg.probe_cycle_us = 0;
+                    this->sg.probe_commit = 0;
+                }
+            }
+        } else {
+            if (this->sg.probe_seen == 0) {
+                this->sg.probe_cycle_us = cyc_us;
+                this->sg.probe_commit = tok;
+            } else {
+                this->sg.probe_cycle_us += (cyc_us - this->sg.probe_cycle_us) / 8;
+                this->sg.probe_commit += (tok - this->sg.probe_commit) / 8;
+            }
+            this->sg.probe_seen++;
+            if (!guard_off && this->sg.ema_plain_us > 0 && this->sg.probe_commit > 0) {
+                const double plain_win = this->sg.probe_commit * this->sg.ema_plain_us;
+                const bool good = this->sg.probe_cycle_us < 0.95 * plain_win;
+                bool leave = false;
+                if (good) {
+                    // a cold probe must confirm twice; a warm-window probe can leave at once
+                    if (!cold_restart || ++this->sg.probe_good >= 2) leave = true;
+                } else {
+                    this->sg.probe_good = 0;
+                }
+                if (leave) {
+                    this->sg.bypass = false;
+                    this->sg.plain_since_probe = 0;
+                    this->sg.probe_tokens = probe_tokens_base();
+                    this->sg.probe_seen = 0;
+                    this->sg.probe_good = 0;
+                    this->sg.probe_cycle_us = 0;
+                    this->sg.probe_commit = 0;
+                    this->sg.seen = 0;
+                    this->sg.ema_cycle_us = 0;
+                    this->sg.ema_commit = 0;
+                } else {
+                    // unconfirmed / failed probe: back off 256 -> 512
+                    const int cap = std::max(512, probe_tokens_base());
+                    this->sg.probe_tokens = std::min(cap, std::max(probe_tokens_base(), this->sg.probe_tokens * 2));
+                }
+            }
+            if (this->sg.bypass) this->sg.plain_since_probe = 0;
+        }
     }
     this->spec_prime_pending = false;
 }
@@ -821,6 +1201,7 @@ std::string inkling2_npu::Impl::spec_stats_line() const {
                   100.0 * this->sc.accepted / std::max<uint64_t>(1, this->sc.drafted));
     std::string s(buf);
     if (this->sc.declines) s += ", " + std::to_string((unsigned long long)this->sc.declines) + " declined";
+    if (this->sc.guard_skips) s += ", " + std::to_string((unsigned long long)this->sc.guard_skips) + " guard_skips";
     return s;
 }
 
@@ -829,7 +1210,7 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
     if (c.cycles == 0) return std::string();
     const double cyc = (double)c.cycle_us;
     auto pct = [cyc](uint64_t v) { return cyc > 0 ? 100.0 * v / cyc : 0.0; };
-    char buf[1536];
+    char buf[2048];
     int n = 0;
     n += std::snprintf(buf + n, sizeof buf - n, "    DFlash phase breakdown (%llu cycles, %llu tokens):\n", (unsigned long long)c.cycles,
                        (unsigned long long)c.tokens);
@@ -852,14 +1233,16 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
     n += std::snprintf(buf + n, sizeof buf - n, "      Drafts accepted per cycle (0..7):");
     for (int i = 0; i < VERIFY_ROWS; i++) n += std::snprintf(buf + n, sizeof buf - n, " %llu", (unsigned long long)c.hist[i]);
     if (c.restarts) n += std::snprintf(buf + n, sizeof buf - n, "; %llu cold restarts", (unsigned long long)c.restarts);
-    std::snprintf(buf + n, sizeof buf - n, "\n");
+    n += std::snprintf(buf + n, sizeof buf - n, "\n      Guard: bypass %s, %llu skips, ema cycle %.1f ms, commit %.2f tok, plain %.1f ms/tok\n",
+                       this->sg.bypass ? "on" : "off", (unsigned long long)c.guard_skips, this->sg.ema_cycle_us / 1e3,
+                       this->sg.ema_commit, this->sg.ema_plain_us / 1e3);
     return std::string(buf);
 }
 
 bool inkling2_npu::supports_speculation() const {
     const Impl* d = this->_impl;
     const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
-    return d->df != nullptr && !d->df_broken && (d->fused != nullptr || host_verify);
+    return d->df != nullptr && !d->df_broken && !d->npu_faulted && (d->fused != nullptr || host_verify);
 }
 
 std::vector<int> inkling2_npu::speculate(int last_token, int max_draft) {
@@ -914,12 +1297,20 @@ const float* inkling2_npu::last_speculation_logits(int& rows, int& vocab) const 
 }
 
 void inkling2_npu::reset_speculation_stats() {
-    this->_impl->sc = Impl::spec_counters{};   // not spec_prime_pending: live state, armed by the prefill before a reset
+    Impl* d = this->_impl;
+    d->sc = Impl::spec_counters{};   // not spec_prime_pending: live state, armed by the prefill before a reset
+    d->sg = Impl::spec_guard_state{};
+    d->a_mean = 0;
+    d->a_seen = 0;
+    d->a_warned = false;
 }
 
 bool inkling2_npu::last_verify_on_npu() const { return this->_impl->v8_active; }
 
-bool inkling2_npu::decode_on_npu() const { return this->_impl->fused != nullptr; }
+bool inkling2_npu::decode_on_npu() const {
+    const Impl* d = this->_impl;
+    return d->fused != nullptr && !d->npu_faulted;
+}
 
 bool inkling2_npu::read_taps(int pos, int n, float* dst) {
     Impl* d = this->_impl;
@@ -932,14 +1323,28 @@ bool inkling2_npu::read_taps(int pos, int n, float* dst) {
 buffer<bf16> inkling2_npu::forward(int ids) {
     Impl* d = this->_impl;
     d->verify_base = -1;
-    d->compute.call([d, ids] {
-#if !defined(FLM_USE_HRX)
-        if (d->fused) d->decode_npu(ids);
-        else
-#endif
-        d->model.run(&ids, 1, d->logits_f32.data());
+    double plain_us = 0;
+    d->compute.call([d, ids, &plain_us] {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (d->fused && !d->npu_faulted) d->decode_npu(ids);
+        else d->model.run(&ids, 1, d->logits_f32.data());
+        const auto t1 = std::chrono::steady_clock::now();
+        plain_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        const int pos = (d->fused && d->on_device) ? d->fused->position() : d->model.position();
+        d->check_guard_context(pos);
     });
-    return this->_impl->publish_logits();
+    buffer<bf16> y = this->_impl->publish_logits();
+    const int prev_plain = d->sg.plain_seen++;
+    if (prev_plain == 0) {
+        // the first real plain decode replaces the verify-time bootstrap estimate
+        d->sg.ema_plain_us = plain_us;
+    } else if (d->sg.ema_plain_us <= 0) {
+        d->sg.ema_plain_us = plain_us;
+    } else {
+        d->sg.ema_plain_us += (plain_us - d->sg.ema_plain_us) / 8;
+    }
+    if (d->sg.bypass) d->sg.plain_since_probe++;
+    return y;
 }
 
 bool inkling2_npu::has_vision_tower() const { return this->_impl->vision != nullptr; }
@@ -955,39 +1360,83 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
         throw std::runtime_error("inkling2: empty prompt");
     }
     Impl* d = this->_impl;
-    // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
-    inkling2_array_lock array(d->prefill && d->prefill->switched());
     d->verify_base = -1;
     d->spec_prime_pending = true;
-    d->compute.call([d, &ids, images] {
-        d->sync_host();
-        if (!images) {
-            d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data());
-            return;
-        }
-        // the tower's rows replace the embeddings of the placeholder tokens (inside the array lock above)
-        const std::vector<uint16_t> rows = d->encode_images(*images);
-        d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data(), rows.data(), (int)(rows.size() / D),
-                     inkling2_npu::image_token_id);
-    });
+    // a new request gets a fresh HRX recovery budget
+    d->hrx_recoveries = 0;
+    d->sg.probe_tokens = Impl::probe_tokens_base();
+    d->sg.probe_good = 0;
+    try {
+        d->compute.call([d, &ids, images] {
+            // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp);
+            // acquire on the compute thread so a concurrent recover_npu() cannot invert the lock order
+            inkling2_array_lock array(d->prefill && d->prefill->switched());
+            if (d->npu_faulted) {
+                // a new request: try to bring the NPU back with fresh contexts
+                try {
+                    d->reset_npu_state(false);
+#if defined(FLM_USE_HRX)
+                    const hrx::shutdown_status ss = hrx::Runtime::get().shutdown();
+                    if (ss != hrx::shutdown_status::released && ss != hrx::shutdown_status::not_open)
+                        header_print_r("FLM", std::string("inkling2: HRX Runtime::shutdown returned ") + hrx::shutdown_status_name(ss));
+#endif
+                    if (d->prefill) d->prefill->rebind_weights();
+                    d->reset_npu_state(true);
+                    d->npu_faulted = d->fused == nullptr;
+                } catch (const std::exception& e) {
+                    header_print_r("FLM", std::string("inkling2: NPU reinitialize failed (") + e.what() + ")");
+                    d->reset_npu_state(false);
+                    d->npu_faulted = true;
+                }
+            }
+            d->sync_host();
+            if (!images) {
+                d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data());
+                return;
+            }
+            // the tower's rows replace the embeddings of the placeholder tokens (inside the array lock above)
+            const std::vector<uint16_t> rows = d->encode_images(*images);
+            d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data(), rows.data(), (int)(rows.size() / D),
+                         inkling2_npu::image_token_id);
+        });
+    } catch (...) {
+        d->npu_faulted = true;
+        throw;
+    }
     return this->_impl->publish_logits();
 }
 
 void inkling2_npu::set_context_length(int L) {
     Impl* d = this->_impl;
+    d->sg = Impl::spec_guard_state{};
+    d->a_mean = 0;
+    d->a_seen = 0;
+    d->a_warned = false;
     if (L == 0) d->on_device = false;   // nothing of the device's tokens is kept
     d->sync_host();
+    const int old_pos = d->model.position();
     if (L == 0) {
         d->model.reset();
         d->forget_drafter_context(0);
-    }
-    else {
+    } else {
         L = std::clamp(L, 0, d->MAX_L);
-        d->model.set_position(L);
-        // the drafter's context and the taps hold the same tokens below L
-        d->taps.truncate(L);
-        d->df_limit = std::min(d->df_limit, L);
+        if (L == 0) {
+            d->model.reset();
+            d->forget_drafter_context(0);
+        } else {
+            if (L < old_pos) {
+                // rewind: the conv state and SWA rows beyond L (or overwritten by them) are stale
+                std::vector<uint8_t> zero_fixed(model::fixed_bytes(), 0);
+                d->model.load_fixed(reinterpret_cast<const u8*>(zero_fixed.data()), L);
+            } else {
+                d->model.set_position(L);
+            }
+            // the drafter's context and the taps hold the same tokens below L
+            d->taps.truncate(L);
+            d->df_limit = std::min(d->df_limit, L);
+        }
     }
+    d->check_guard_context(d->model.position());
 }
 
 void inkling2_npu::clear_context() {
@@ -1010,19 +1459,28 @@ buffer<bf16> inkling2_npu::get_v_cache(int layer_idx, int idx) {
 }
 
 void inkling2_npu::update_max_length(uint32_t MAX_L) {
-    const nlohmann::json& t = this->_impl->config.sub("text_config");
+    Impl* d = this->_impl;
+    const nlohmann::json& t = d->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
-    this->_impl->sync_host();
-    this->_impl->MAX_L = std::clamp((int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), 1, model_max);
-    this->_impl->model.set_max_length(this->_impl->MAX_L);
-    // the device caches are sized for the context length
-    this->_impl->make_fused();
+    d->compute.call([d, MAX_L, model_max] {
+        inkling2_array_lock array(d->prefill && d->prefill->switched());
+        d->sync_host();
+        if (inkling2_tq4::plane4()) {
+            const int req = (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max());
+            d->MAX_L = plane4_context_limit(req, true);
+        } else {
+            d->MAX_L = bf16_context_limit(
+                (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), model_max, true);
+        }
+        d->model.set_max_length(d->MAX_L);
+        // the device caches are sized for the context length
+        d->make_fused();
+        if (d->fused) d->npu_faulted = false;
+    });
 }
 
 int inkling2_npu::get_current_context_length() {
-#if !defined(FLM_USE_HRX)
     if (this->_impl->on_device) return this->_impl->fused->position();
-#endif
     return this->_impl->model.position();
 }
 

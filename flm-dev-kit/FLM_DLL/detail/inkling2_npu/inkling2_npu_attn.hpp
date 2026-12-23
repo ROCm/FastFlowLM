@@ -6,6 +6,7 @@
 /// \note Kept in step with FLM_Xclbin/Inkling2/prefill_attention/host/seq_gen.hpp (RTP addresses included).
 #pragma once
 #include <cassert>
+#include <stdexcept>
 
 #include "npu_utils/npu_utils.hpp"
 #include "typedef.hpp"
@@ -28,6 +29,17 @@ constexpr int TAB_D0 = 1151;                          // table row x holds dista
 
 constexpr int KV_TILE = 16 * DH / 8 * 9;              // bytes of the K (or V) tile of 16 keys: 32 bfp16 8x8 tiles
 constexpr int KV_ROW = KV_TILE / 16 / 2;              // bf16 units per key row
+// One KV block holds ROUND keys (128 rows x KV_ROW bf16); a non-linear BD size field is 10 bits wide
+// (0 wraps to 1024), so dims stay <= 1023.  A two-BD reshape {1, g, 16 * k, 8 * KV_ROW} with k = 63
+// (16 * 63 = 1008) covers up to 393216 keys (3072 blocks) with dims inside that field.
+constexpr int KV_BLK_U16 = ROUND * KV_ROW;            // bf16 units of one 128-key block
+constexpr int KV_BD_MAX_DIM = 1023;                   // 10-bit BD dims; 1024 wraps to 0
+constexpr int KV_BD_SPLIT_K = 63;                     // 16 * 63 = 1008 inner count
+constexpr int KV_BD_MAX_CONTEXT = 393216;             // 384k tokens = 3072 blocks
+static_assert(8 * KV_ROW <= KV_BD_MAX_DIM, "KV BD innermost dim must fit the 10-bit field");
+static_assert(16 * KV_BD_SPLIT_K <= KV_BD_MAX_DIM, "KV BD reshaped dim must fit the 10-bit field");
+static_assert(KV_BD_MAX_CONTEXT / ROUND <= KV_BD_SPLIT_K * KV_BD_MAX_DIM + KV_BD_SPLIT_K - 1,
+              "two KV BD chunks must cover 384k tokens");
 
 /// \brief byte offset, in the K tile of 16 keys, of the bfp16 block of key k (0 .. 15) and dims 8 i .. 8 i + 7
 inline size_t kv_k_block(int k, int i) { return (size_t)(i * 2 + k / 8) * 72 + (k % 8) * 9; }
@@ -115,13 +127,31 @@ inline void gen_seq(npu_sequence* seq, uint32_t L_begin, uint32_t L_end, int MAX
                                        -1, 0, false);
                 if (kv_head < 0) return;
                 for (int v = 0; v < 2; v++) {
-                    // head-major tiles: one contiguous run of kv_length rows, as kv_length / 128 x 16 runs of 8 rows
-                    // (a dimension wraps at 1024: one of kv_length / 8 stops at 8192 keys)
-                    size_t off = ((size_t)kv_head * MAX_L + kv_begin) * KV_ROW + (v ? (size_t)KV_CACHE_SIZE / 2 : 0);
-                    seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[cu][1], (npu_bd_id)(bd + 3 + v), v ? it_channel_1 : it_channel_0,
-                                           {0, 0, 0, (uint32_t)off},
-                                           {1, (uint32_t)kv_length / 128, 16, 8 * (uint32_t)KV_ROW},
-                                           {0, 128 * (uint32_t)KV_ROW, 8 * (uint32_t)KV_ROW, 1}, -1, 0, false);
+                    // Head-major tiles: one contiguous run of kv_length rows, as blocks of 128 keys.
+                    // A 10-bit BD size field holds at most 1023 blocks (130944 keys); longer runs are
+                    // reshaped into at most two sequential BDs ({1, g, 16 * k, 8 * KV_ROW}), preserving
+                    // the byte stream and using bd+3/bd+5 for K and bd+4/bd+6 for V.
+                    const size_t off = ((size_t)kv_head * MAX_L + kv_begin) * KV_ROW +
+                                       (v ? (size_t)KV_CACHE_SIZE / 2 : 0);
+                    const int blocks = kv_length / ROUND;
+                    auto kv_bd = [&](npu_bd_id id, size_t at, int k, int g) {
+                        if (k < 1 || g < 1 || 16 * k > KV_BD_MAX_DIM || g > KV_BD_MAX_DIM)
+                            throw std::runtime_error("inkling2_attn::gen_seq: KV BD dimension exceeds the 10-bit field");
+                        seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[cu][1], id, v ? it_channel_1 : it_channel_0,
+                                               {0, 0, 0, (uint32_t)at},
+                                               {1, (uint32_t)g, (uint32_t)(16 * k), 8 * (uint32_t)KV_ROW},
+                                               {0, (uint32_t)(k * KV_BLK_U16), 8 * (uint32_t)KV_ROW, 1},
+                                               -1, 0, false);
+                    };
+                    if (blocks <= KV_BD_MAX_DIM) {
+                        kv_bd((npu_bd_id)(bd + 3 + v), off, 1, blocks);
+                    } else {
+                        const int k = KV_BD_SPLIT_K;
+                        const int g = blocks / k, r = blocks % k;
+                        kv_bd((npu_bd_id)(bd + 3 + v), off, k, g);
+                        if (r > 0)
+                            kv_bd((npu_bd_id)(bd + 5 + v), off + (size_t)(g * k) * KV_BLK_U16, r, 1);
+                    }
                 }
             };
             // CUs 0-2 share the kv head of query heads 3 head .. 3 head + 2 (sent once, to memtiles 1, 3, 5)
