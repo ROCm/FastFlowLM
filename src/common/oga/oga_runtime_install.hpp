@@ -30,7 +30,8 @@ struct HipEpRuntimeRelease {
     std::optional<std::string> minimum_glibc;
     /// \brief hipgpu.dll versions that automatic discovery passes over while another package
     ///        qualifies, unless a model's minimum asks for that version or later. Only Windows
-    ///        reads it. A download that fails still falls back to one; HIPEP_PKG_ROOT is not checked.
+    ///        reads it. A download that fails falls back to one only when no other installed package
+    ///        qualifies; HIPEP_PKG_ROOT is not checked.
     std::vector<FileVersion> skipped_ep_versions;
 };
 

@@ -56,8 +56,10 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         "36a0c1c4553cc6c225e98dad82077bf81ecc3da38085415613d139a6d6ca56ea",
         FileVersion{0, 5, 7, 0},
         std::nullopt,
-        // No version is passed over: the minimum excludes every older package.
-        {},
+        // hip-ep v0.5.6 (hipgpu.dll 0.5.6.0) crashes on a prompt with two images and changes greedy
+        // output (#1586 to #1589). The minimum already keeps discovery from choosing it; this
+        // entry makes the fallback after a failed download prefer any other installed package.
+        {FileVersion{0, 5, 6, 0}},
     };
     return release;
 }
@@ -484,7 +486,11 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     PrepareExistingTarget(paths, hooks);
     EnsureSpaceBudget(paths, hooks);
     if (!EnsureArchiveCached(paths, hooks)) {
-        if (auto installed = FirstUsablePackage(SearchPackages(environment), fallback_minimum)) {
+        // A version the release passes over is used only when no other installed package qualifies.
+        const PackageSearch search = SearchPackages(environment);
+        auto installed = FirstUsablePackage(search, fallback_minimum, hooks.release.skipped_ep_versions);
+        if (!installed) installed = FirstUsablePackage(search, fallback_minimum);
+        if (installed) {
             hooks.log("hip-ep " + hooks.release.version + " download failed; using installed hip-ep " +
                       VersionText(*installed->ep_version) + " from '" + Text(installed->bin) + "'");
             return std::move(*installed);
