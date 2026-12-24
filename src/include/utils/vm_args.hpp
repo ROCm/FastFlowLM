@@ -325,6 +325,13 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             std::cerr << "Error: --hot-context-idle-ttl must be >= 0\n";
             return false;
         }
+        // "auto" requests start from lower numbers; a value the operator sets holds for them too.
+        if (!vm["hot-context-protect-tokens"].defaulted()) {
+            parsed_args.auto_hot_context_protect_tokens = parsed_args.hot_context_protect_tokens;
+        }
+        if (!vm["hot-context-idle-ttl"].defaulted()) {
+            parsed_args.auto_hot_context_idle_ttl = parsed_args.hot_context_idle_ttl;
+        }
 
         // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (normalized before
         // --auto-models and --model-dir validation so it behaves identically to --auto-model).

@@ -805,7 +805,8 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 if (first_context_limit_detail.empty() && !c.residency_block_detail.empty()) {
                     first_context_limit_detail = c.residency_block_detail;
                 }
-            } else {
+            } else if (deficits.empty()) {
+                // only a model that could serve the request is held back by the protection
                 blocked_by_hot_context = true;
                 if (first_hot_context_detail.empty() && !c.residency_block_detail.empty()) {
                     first_hot_context_detail = c.residency_block_detail;
@@ -974,18 +975,18 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         os << "No installed eligible chat model can serve this 'auto' request";
         if (!reqs.empty()) {
             os << " (required on a single model: " << join_strings(reqs, ", ") << ")";
-        } else if (blocked_by_hot_context || blocked_by_context_limit) {
-            std::vector<std::string> reasons;
-            if (blocked_by_hot_context) {
-                reasons.push_back("eviction blocked by hot-context protection" +
-                                  (first_hot_context_detail.empty() ? std::string() : ": " + first_hot_context_detail));
-            }
-            if (blocked_by_context_limit) {
-                reasons.push_back("context limit exceeded" +
-                                  (first_context_limit_detail.empty() ? std::string() : ": " + first_context_limit_detail));
-            }
-            os << " (" << join_strings(reasons, "; ") << ")";
         }
+        std::vector<std::string> reasons;
+        // The protection is named also next to a missing feature: it holds back the model that has the feature.
+        if (blocked_by_hot_context) {
+            reasons.push_back("eviction blocked by hot-context protection" +
+                              (first_hot_context_detail.empty() ? std::string() : ": " + first_hot_context_detail));
+        }
+        if (blocked_by_context_limit && reqs.empty()) {
+            reasons.push_back("context limit exceeded" +
+                              (first_context_limit_detail.empty() ? std::string() : ": " + first_context_limit_detail));
+        }
+        if (!reasons.empty()) os << " (" << join_strings(reasons, "; ") << ")";
         os << "; locally considered: " << join_strings(considered_tags, ", ")
            << ". Check installed models with 'flm list --filter installed' or adjust the request.";
     } else {

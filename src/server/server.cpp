@@ -1111,6 +1111,18 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
         try {
             if (chat_parse_error) std::rethrow_exception(chat_parse_error);
+            // Auto chose before this request waited; a turn that ran since can have made that model unloadable.
+            if (session) {
+                // taken out of the session: the copy of the request it keeps is freed with it
+                const auto choose_again = std::exchange(session->chat_request.choose_again, nullptr);
+                if (choose_again && target == Target::exclusive) {
+                    if (const auto refused = choose_again()) {
+                        finish_with_error(flm::error_model::extract_error(*refused).value_or(
+                            flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"}));
+                        return;
+                    }
+                }
+            }
             it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
         }
         catch (const json::parse_error& e) {

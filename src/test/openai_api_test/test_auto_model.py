@@ -9,6 +9,8 @@ Explicit environment declarations (so misconfigured runs fail instead of silentl
   FLM_TEST_AUTO_DISJOINT=1      When AUTO_MODEL=on, disjoint-capability 400 check.
   FLM_TEST_NO_ENGINE=1          Skip cases that generate tokens on hardware.
   FLM_TEST_AIE2P=1|0           Require the corresponding non-chat catalog fixtures (otherwise infer from r2t2).
+  FLM_TEST_AUTO_OTHER=<tag>    Keep-the-model-in-use checks: the installed chat model that Auto would rather use
+                               than <model>.
 
 Usage::
 
@@ -1332,6 +1334,97 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
                f"keep-alive req2 leaked x-flm-warning in CORS: {r2.getheaders()}")
     finally:
         conn.close()
+
+
+# A first turn of about 11,000 tokens: above the 8,192 that an auto request may not unload, below
+# the 32,768 that protect a model from a request that names another one.
+LONG_FACTS = " ".join(f"Item {i}: shelf {i * 7 % 97} holds {i * 13 % 89} boxes." for i in range(700))
+
+
+def keep_in_use_other(api: Api) -> str:
+    other = os.getenv("FLM_TEST_AUTO_OTHER", "")
+    if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or not other or other == api.model:
+        raise Skip("set FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_OTHER=<tag> on a server with one model slot")
+    return other
+
+
+def auto_payloads(thinking: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    short = [{"role": "user", "content": "Name a color."}]
+    messages = {"model": "auto", "messages": short, "max_tokens": 16}
+    rows = [
+        (CHAT, {"model": "auto", "messages": short, "max_tokens": 16, "temperature": 0}),
+        ("/v1/messages", messages),
+        ("/v1/responses", {"model": "auto", "input": "Name a color.", "max_output_tokens": 16}),
+    ]
+    if thinking:
+        rows.append(("/v1/messages", {**messages, "max_tokens": 2048,
+                                      "thinking": {"type": "enabled", "budget_tokens": 1024}}))
+    return rows
+
+
+def named_turn(api: Api, model: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    status, _, body = call(api, "POST", CHAT,
+                           {"model": model, "messages": messages, "max_tokens": 16, "temperature": 0, "think": False},
+                           timeout=api.timeout)
+    expect(status == 200, f"named turn on {model}: {status} {body}")
+    return body
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
+def auto_keeps_model_in_use(api: Api) -> None:
+    """An auto request on any of the three routes uses the loaded model that another conversation is using.
+
+    Manual: needs a server with one model slot started with --auto-model, FLM_TEST_AUTO_MODEL=on and
+    FLM_TEST_AUTO_OTHER=<installed chat model Auto would rather use than <model>>.
+    """
+    other = keep_in_use_other(api)
+    first = [{"role": "user", "content": LONG_FACTS + " How many boxes are on the shelf of item 5?"}]
+    turn1 = named_turn(api, api.model, first)
+    expect(turn1["usage"]["prompt_tokens"] >= 8192, f"the first turn is too short: {turn1['usage']}")
+
+    status, _, preview = call(api, "POST", ROUTE, {"model": "auto", "messages": user("Name a color.")},
+                              timeout=api.timeout)
+    expect(status == 200 and preview.get("model") == api.model, f"preview left the loaded model: {status} {preview}")
+    reasons = {c["id"]: c.get("rejected_reason") for c in preview.get("candidates", [])}
+    expect(reasons.get(other) == "residency:hot_context", f"{other} is not held back by the protection: {reasons}")
+
+    for path, payload in auto_payloads():
+        status, _, body = call(api, "POST", path, payload, timeout=api.timeout)
+        expect(status == 200 and body.get("model") == api.model, f"auto on {path}: {status} {body}")
+        expect(ps_models(api) == [api.model], f"auto on {path} unloaded the model in use: {ps_models(api)}")
+
+    again = named_turn(api, api.model, first + [turn1["choices"][0]["message"],
+                                                {"role": "user", "content": "And item 6?"}])
+    cached = again["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    expect(cached >= 8192, f"the first conversation lost its cache: {again['usage']}")
+
+    # A request that names a model keeps today's rule and replaces it.
+    named_turn(api, other, user("Name a color."))
+    expect(ps_models(api) == [other], f"the named request did not replace {api.model}: {ps_models(api)}")
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
+def auto_during_first_turn(api: Api) -> None:
+    """An auto request that arrives during another conversation's first turn still gets the loaded model.
+
+    Auto chooses before the request waits, when the running turn's tokens are not counted yet.
+
+    Manual: same server and variables as auto_keeps_model_in_use.
+    """
+    other = keep_in_use_other(api)
+    first = [{"role": "user", "content": LONG_FACTS + " How many boxes are on the shelf of item 5?"}]
+    for path, payload in auto_payloads(thinking=True):
+        # Start from a loaded model that holds next to nothing: replace it, then load it again.
+        named_turn(api, other, user("Hi"))
+        named_turn(api, api.model, user("Hi"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            turn = pool.submit(named_turn, api, api.model, first)
+            time.sleep(1.5)
+            expect(not turn.done(), "the first turn ended before the auto request was sent")
+            status, _, body = call(api, "POST", path, payload, timeout=api.timeout)
+            turn.result()
+        expect(status == 200 and body.get("model") == api.model, f"auto on {path} during a first turn: {status} {body}")
+        expect(ps_models(api) == [api.model], f"auto on {path} unloaded the model in use: {ps_models(api)}")
 
 
 CASES = flm_api.collect(globals())

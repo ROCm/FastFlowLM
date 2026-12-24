@@ -770,6 +770,12 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         args.hot_context_protect_tokens > 0 ? static_cast<std::size_t>(args.hot_context_protect_tokens) : 0;
     this->eviction_policy_.hot_context_idle_ttl_s =
         args.hot_context_idle_ttl > 0 ? static_cast<std::uint64_t>(args.hot_context_idle_ttl) : 0;
+    // A save can miss the newest tokens and evict_chat drops the model even when it fails (WP-78), so a cache
+    // that could be saved does not let an auto request unload a protected model.
+    this->auto_eviction_policy_ = {
+        args.auto_hot_context_protect_tokens > 0 ? static_cast<std::size_t>(args.auto_hot_context_protect_tokens) : 0,
+        args.auto_hot_context_idle_ttl > 0 ? static_cast<std::uint64_t>(args.auto_hot_context_idle_ttl) : 0,
+        /*allow_spill=*/false};
     residency_settings_ = flm::residency::requested_settings(args);
     this->prefix_cache_mb = args.prefix_cache_mb;
     this->prefix_slots = args.prefix_slots;
@@ -985,8 +991,21 @@ std::uint64_t RestHandler::calibrated_peak_mib(const json& info, const std::stri
 }
 
 flm::residency::EvictionDecision RestHandler::check_slot_eviction(
-    const ChatModel& chat, std::chrono::steady_clock::time_point now) const {
-    return flm::residency::evaluate_eviction(make_slot_snapshot(&chat, now).resident, eviction_policy_);
+    const ChatModel& chat, std::chrono::steady_clock::time_point now,
+    const flm::residency::EvictionPolicy& policy) const {
+    return flm::residency::evaluate_eviction(make_slot_snapshot(&chat, now).resident, policy);
+}
+
+bool RestHandler::chat_is_loaded(const json& body) {
+    const auto tag = supported_models.rectify_model_tag(body.at("model").get<std::string>());
+    const auto request_backend = value_or(body, "backend", std::string());
+    const auto selection = flm::backend::resolve_model_backend(
+        supported_models.get_model_info(tag).second, request_backend.empty() ? backend : request_backend);
+    std::lock_guard lock(model_info_mutex);
+    return std::any_of(chat_models.begin(), chat_models.end(), [&](const auto& chat) {
+        return chat && chat->tag == tag && chat->selection.backend == selection.backend &&
+               chat->selection.provider == selection.provider;
+    });
 }
 
 std::string RestHandler::format_eviction_refusal(
@@ -999,8 +1018,8 @@ std::string RestHandler::format_eviction_refusal(
     if (!requested_tag.empty()) os << " to load '" << requested_tag << "'";
     os << ": resident holds " << resident_tokens
        << " cached tokens (>= " << policy.hot_context_protect_tokens
-       << " protection threshold) with no active KV spill recovery; protected for "
-       << decision.retry_after_s << "s more (idle TTL "
+       << " protection threshold)" << (policy.allow_spill ? " with no active KV spill recovery" : "")
+       << "; protected for " << decision.retry_after_s << "s more (idle TTL "
        << policy.hot_context_idle_ttl_s << "s, or disable with --hot-context-protect-tokens 0).";
     return os.str();
 }
@@ -1148,8 +1167,10 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const auto target_snap = make_slot_snapshot(chat_models[index].get(), guard_now);
         const auto peer_snap = make_slot_snapshot(chat_models[peer].get(), guard_now);
         const std::uint64_t precheck_avail = peer_snap.occupied ? available_host_mib() : 0;
+        // Only auto-routed requests forbid a download; they may also unload less.
+        const auto& policy = allow_pull ? eviction_policy_ : auto_eviction_policy_;
         const auto precheck = flm::residency::plan_load_eviction(
-            target_snap, peer_snap, incoming_group, peak, precheck_avail, eviction_policy_);
+            target_snap, peer_snap, incoming_group, peak, precheck_avail, policy);
         if (precheck.blocked) {
             if (keep_peer && precheck.blocked_by_peer) {
                 const bool peer_ok = peer_snap.calibrated &&
@@ -1165,7 +1186,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             const auto& blocked_slot = precheck.blocked_by_peer ? peer_snap : target_snap;
             return reject_load(format_eviction_refusal(
                 blocked_slot.resident.tag, blocked_slot.resident.hot_context_tokens,
-                plan.tag, precheck.decision, eviction_policy_));
+                plan.tag, precheck.decision, policy));
         }
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
@@ -1192,11 +1213,11 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
                 if (keep_peer) throw std::runtime_error("no room next to " + chat_models[peer]->tag + ": " + reason);
                 const auto live_peer = make_slot_snapshot(chat_models[peer].get(), std::chrono::steady_clock::now());
-                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, eviction_policy_);
+                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, policy);
                 if (peer_decision.action == flm::residency::EvictionAction::Block) {
                     return reject_load(format_eviction_refusal(
                         live_peer.resident.tag, live_peer.resident.hot_context_tokens,
-                        plan.tag, peer_decision, eviction_policy_));
+                        plan.tag, peer_decision, policy));
                 }
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
@@ -1213,7 +1234,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             return engine;
         };
         const bool peer_evictable = chat_models[peer] && !keep_peer &&
-            check_slot_eviction(*chat_models[peer], std::chrono::steady_clock::now()).action != flm::residency::EvictionAction::Block;
+            check_slot_eviction(*chat_models[peer], std::chrono::steady_clock::now(), policy).action != flm::residency::EvictionAction::Block;
         try {
             record->engine = flm::residency::load_with_peer_retry(load, peer_evictable, [&] {
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
@@ -1222,12 +1243,12 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         } catch (const std::bad_alloc&) {
             if (chat_models[peer] && !keep_peer && !peer_evictable) {
                 const auto live_peer = make_slot_snapshot(chat_models[peer].get(), std::chrono::steady_clock::now());
-                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, eviction_policy_);
+                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, policy);
                 return reject_load(
                     "Allocation failed while loading '" + plan.tag + "' and peer '" + chat_models[peer]->tag +
                     "' is protected from eviction: " +
                     format_eviction_refusal(live_peer.resident.tag, live_peer.resident.hot_context_tokens,
-                                            plan.tag, peer_decision, eviction_policy_));
+                                            plan.tag, peer_decision, policy));
             }
             throw;
         }
@@ -2323,13 +2344,13 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                 const auto t_snap = to_slot_snapshot(target_slot);
                 const auto p_snap = to_slot_snapshot(peer_slot);
                 const auto load_plan = flm::residency::plan_load_eviction(
-                    t_snap, p_snap, c_group, c_peak, snap_avail_mib, eviction_policy_);
+                    t_snap, p_snap, c_group, c_peak, snap_avail_mib, auto_eviction_policy_);
                 if (load_plan.blocked) {
                     const auto& blocked = load_plan.blocked_by_peer ? p_snap : t_snap;
                     c.residency_block_reason = "hot_context";
                     c.residency_block_detail = format_eviction_refusal(
                         blocked.resident.tag, blocked.resident.hot_context_tokens,
-                        c.tag, load_plan.decision, eviction_policy_);
+                        c.tag, load_plan.decision, auto_eviction_policy_);
                 }
             }
         }
@@ -3037,7 +3058,8 @@ bool RestHandler::evaluate_auto_route(
     const std::string& effort_param,
     const std::shared_ptr<CancellationToken>& cancellation_token,
     std::function<void(AutoRouteOutcome, bool)> on_complete,
-    bool needs_manual_thinking_budget) {
+    bool needs_manual_thinking_budget,
+    const AutoDecision* earlier) {
     AutoRouteOutcome out;
     const flm::route::RouteSettings settings;
     const std::string request_backend = value_or(request, "backend", std::string());
@@ -3162,6 +3184,13 @@ bool RestHandler::evaluate_auto_route(
         return false;
     };
 
+    if (earlier) {
+        // A second choice, made while this request holds both devices: they are free for it.
+        out.device_state.npu_busy = out.device_state.gpu_busy = out.device_state.exclusive_busy = false;
+        out.decision = earlier->answer;
+        out.decision_fallback_reason = earlier->fallback_reason;
+        return finish_sync(std::move(out));
+    }
     if (eligible.size() == 1) {
         out.decision_fallback_reason = "single_candidate";
         return finish_sync(std::move(out));
@@ -3270,7 +3299,8 @@ bool RestHandler::evaluate_auto_route(
 bool RestHandler::prepare_auto_request(
     AutoPrepareState state,
     const std::shared_ptr<CancellationToken>& cancellation_token,
-    std::function<void(std::optional<json>, bool)> done) {
+    std::function<void(std::optional<json>, bool)> done,
+    const AutoDecision* earlier) {
     state.auto_routed = false;
     state.preflighted = false;
     state.routed_rule.clear();
@@ -3298,6 +3328,28 @@ bool RestHandler::prepare_auto_request(
         }
         return joined;
     };
+
+    // This choice is made before the request waits for its turn, and the cached tokens of a turn that is running
+    // are counted only when it ends. So the client's body is kept, to choose again if the model chosen here is not
+    // loaded when this request gets its turn.
+    std::function<void(const AutoRouteOutcome&)> keep_for_second_choice = [](const AutoRouteOutcome&) {};
+    if (!earlier) {
+        auto original = std::make_shared<json>(state.body);
+        keep_for_second_choice = [this, state, original](const AutoRouteOutcome& first) {
+            state.choose_again = [this, state, original,
+                                  kept = AutoDecision{first.decision, first.decision_fallback_reason}]()
+                -> std::optional<json> {
+                if (chat_is_loaded(state.body)) return std::nullopt;
+                header_print("FLM", "Auto chooses again: " << state.body.at("model").get<std::string>()
+                             << " is not loaded");
+                state.body = std::move(*original);
+                std::optional<json> error;
+                prepare_auto_request(state, nullptr,
+                                     [&error](std::optional<json> e, bool) { error = std::move(e); }, &kept);
+                return error;
+            };
+        };
+    }
 
     if (state.route_path == "/v1/messages") {
         decltype(flm::anthropic::convert(state.body)) converted;
@@ -3337,11 +3389,12 @@ bool RestHandler::prepare_auto_request(
         return evaluate_auto_route(
             *converted_sp, effective_tools, continue_final, "reasoning_effort", cancellation_token,
             [state, converted_sp, client_stream, show_thinking, requested_budget, format_warnings,
-             done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+             keep_for_second_choice, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
                 if (outcome.error_json) {
                     done(std::move(outcome.error_json), is_async);
                     return;
                 }
+                keep_for_second_choice(outcome);
                 state.auto_routed = true;
                 state.routed_rule = outcome.result.rule;
                 state.warning_header = format_warnings(outcome.result.warnings);
@@ -3358,7 +3411,7 @@ bool RestHandler::prepare_auto_request(
                 }
                 done(std::nullopt, is_async);
             },
-            /*needs_manual_thinking_budget=*/requested_budget > 0);
+            /*needs_manual_thinking_budget=*/requested_budget > 0, earlier);
     }
 
     if (state.route_path == "/v1/responses") {
@@ -3398,11 +3451,13 @@ bool RestHandler::prepare_auto_request(
 
         return evaluate_auto_route(
             converted_chat, effective_tools, continue_final, "reasoning_effort", cancellation_token,
-            [state, format_warnings, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+            [state, format_warnings, keep_for_second_choice,
+             done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
                 if (outcome.error_json) {
                     done(std::move(outcome.error_json), is_async);
                     return;
                 }
+                keep_for_second_choice(outcome);
                 state.auto_routed = true;
                 state.routed_rule = outcome.result.rule;
                 state.warning_header = format_warnings(outcome.result.warnings);
@@ -3414,7 +3469,8 @@ bool RestHandler::prepare_auto_request(
                     header_print("WARNING", "Auto routing notice: " << state.warning_header);
                 }
                 done(std::nullopt, is_async);
-            });
+            },
+            /*needs_manual_thinking_budget=*/false, earlier);
     }
 
     ChatPreflight preflight;
@@ -3427,11 +3483,13 @@ bool RestHandler::prepare_auto_request(
 
     return evaluate_auto_route(
         state.body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
-        [state, format_warnings, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
+        [state, format_warnings, keep_for_second_choice,
+         done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
             if (outcome.error_json) {
                 done(std::move(outcome.error_json), is_async);
                 return;
             }
+            keep_for_second_choice(outcome);
             state.auto_routed = true;
             state.routed_rule = outcome.result.rule;
             state.warning_header = format_warnings(outcome.result.warnings);
@@ -3442,7 +3500,8 @@ bool RestHandler::prepare_auto_request(
                 header_print("WARNING", "Auto routing notice: " << state.warning_header);
             }
             done(std::nullopt, is_async);
-        });
+        },
+        /*needs_manual_thinking_budget=*/false, earlier);
 }
 
 void RestHandler::handle_openai_route(const json& raw_request,

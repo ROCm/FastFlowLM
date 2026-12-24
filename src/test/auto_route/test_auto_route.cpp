@@ -1594,6 +1594,17 @@ int main() {
             CHECK(!r.ok);
             CHECK(r.evaluations[0].rejected_reason == "missing:vision");
             CHECK(r.evaluations[1].rejected_reason == "residency:hot_context");
+            // WP-83: the refusal names the model in use also when another candidate lacks a feature.
+            CHECK(r.error_message.find("vision/image") != std::string::npos);
+            CHECK(r.error_message.find("eviction blocked by hot-context protection: resident holds 36000 cached tokens") !=
+                  std::string::npos);
+            // No candidate could serve audio even with nothing loaded, so the protection is not to blame.
+            RequestSignals audio_sub;
+            audio_sub.has_audio = true;
+            audio_sub.estimated_prompt_tokens = 256;
+            const auto r_audio = select_route(audio_sub, std::nullopt, {npu_text, gpu_vision_cold}, {}, settings);
+            CHECK(!r_audio.ok);
+            CHECK(r_audio.error_message.find("hot-context protection") == std::string::npos);
         }
         // 5. Cold candidate whose load-time context ceiling is below server --ctx-len is disqualified
         //    via residency:context_limit instead of being clamped and selected only to 400 at load time.
