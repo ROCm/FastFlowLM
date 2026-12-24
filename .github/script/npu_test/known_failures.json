@@ -1,20 +1,6 @@
 [
   {
     "suite": "api",
-    "case": "test_reasoning.*",
-    "models": [
-      "lfm2.5-tk:1.2b"
-    ],
-    "labels": [
-      "*"
-    ],
-    "owner": "tawei-amd",
-    "issue": "https://github.com/ROCm/FastFlowLM/issues/1379",
-    "expires": "2026-12-29",
-    "why": "lfm2.5-tk leaks a raw </think> into content on every reasoning case"
-  },
-  {
-    "suite": "api",
     "case": "test_tool_calls.function_*",
     "models": [
       "lfm2.5-tk:1.2b"
@@ -82,34 +68,6 @@
     "issue": "https://github.com/ROCm/FastFlowLM/issues/1560",
     "expires": "2027-01-15",
     "why": "minicpm-v-4.7-moe answers the yes/no prompt with Yes and EOS inside the template's open <think>, so content is empty"
-  },
-  {
-    "suite": "api",
-    "case": "test_logprobs.reasoning_has_no_logprobs",
-    "models": [
-      "lfm2.5-tk:1.2b"
-    ],
-    "labels": [
-      "*"
-    ],
-    "owner": "tawei-amd",
-    "issue": "https://github.com/ROCm/FastFlowLM/issues/1379",
-    "expires": "2026-12-29",
-    "why": "lfm2.5-tk leaks a raw </think> into content; seen on Windows XRT since #1655 changed its replies"
-  },
-  {
-    "suite": "api",
-    "case": "test_sampling.seed_stream_matches_nonstream",
-    "models": [
-      "lfm2.5-tk:1.2b"
-    ],
-    "labels": [
-      "*"
-    ],
-    "owner": "tawei-amd",
-    "issue": "https://github.com/ROCm/FastFlowLM/issues/1379",
-    "expires": "2026-12-29",
-    "why": "lfm2.5-tk leaks a raw </think> into content; seen on Windows XRT since #1655 changed its replies"
   },
   {
     "suite": "api",
