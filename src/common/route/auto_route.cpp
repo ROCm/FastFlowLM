@@ -184,6 +184,7 @@ bool better_capability(const Candidate& a, const Candidate& b,
     const bool b_idle = is_candidate_idle(b, dev);
     const bool a_warm = is_candidate_warm(a, dev);
     const bool b_warm = is_candidate_warm(b, dev);
+
     if (preserve_warm) {
         if (a_warm != b_warm) return a_warm;
         if (a_idle != b_idle) return a_idle;
@@ -658,12 +659,14 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_logprobs = false;
     bool missing_context = false;
     bool missing_prompt_incompatible = false;
+    bool blocked_by_hot_context = false;
+    bool blocked_by_context_limit = false;
+    std::string first_hot_context_detail;
+    std::string first_context_limit_detail;
     bool any_exact_context_miss = false;
     std::string exact_miss_detail;
     bool any_estimated_context_miss = false;
-    bool any_estimated_output_miss = false;
     const long long req_out = signals.requested_output_tokens.value_or(0);
-    const long long exact_req_out = req_out > 0 ? req_out : 1;
     const bool has_uncertain_non_ascii_estimate =
         signals.estimated_prompt_tokens_min > 0 &&
         signals.estimated_prompt_tokens_min < signals.estimated_prompt_tokens;
@@ -671,9 +674,11 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     struct UncertainPassCandidate {
         Candidate candidate;
         size_t eval_index = 0;
+        bool fits_output = true;
     };
     std::vector<UncertainPassCandidate> estimated_uncertain_misses;
     std::vector<size_t> eligible_eval_indices;
+    std::vector<bool> eligible_fits_output;
 
     for (const auto& c : all_candidates) {
         if (!c.completion || !c.installed) continue;
@@ -712,11 +717,10 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             missing_logprobs = true;
         }
 
-        const bool strict_output_budget =
-            (c.context_fit.has_value() && c.context_fit->enforces_output_budget.has_value())
-                ? *c.context_fit->enforces_output_budget
-                : backend_enforces_output_budget(c.backend);
-        const long long required_output = strict_output_budget ? exact_req_out : 1;
+        bool fits_output = true;
+        if (req_out > 0 && c.max_output_tokens > 0 && req_out > c.max_output_tokens) {
+            fits_output = false;
+        }
 
         ContextCheckSource ctx_source = ContextCheckSource::Estimated;
         std::optional<long long> eval_prompt_tokens;
@@ -739,20 +743,24 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 eval_prompt_tokens = fit.prompt_tokens;
                 eval_max_output_tokens = fit.max_output_tokens;
                 if (fit.max_output_tokens.has_value()) {
-                    ctx_ok = *fit.max_output_tokens >= required_output;
+                    const OutputBudget budget = resolve_output_budget(
+                        *fit.max_output_tokens, c.max_output_tokens,
+                        req_out > 0 ? std::optional<long long>(req_out) : std::nullopt);
+                    ctx_ok = budget.effective_limit > 0;
+                    if (budget.capped) fits_output = false;
                 } else if (c.context_length > 0 && fit.prompt_tokens.has_value()) {
-                    ctx_ok = *fit.prompt_tokens < c.context_length &&
-                             required_output <= (c.context_length - *fit.prompt_tokens);
+                    const long long avail = c.context_length - *fit.prompt_tokens;
+                    const OutputBudget budget = resolve_output_budget(
+                        avail, c.max_output_tokens,
+                        req_out > 0 ? std::optional<long long>(req_out) : std::nullopt);
+                    ctx_ok = budget.effective_limit > 0;
+                    if (budget.capped) fits_output = false;
                 }
                 if (!ctx_ok) {
                     any_exact_context_miss = true;
                     if (exact_miss_detail.empty() && fit.prompt_tokens.has_value() && c.context_length > 0) {
                         exact_miss_detail = c.tag + " rendered " + std::to_string(*fit.prompt_tokens) +
                                             " tokens vs window " + std::to_string(c.context_length);
-                        if (fit.max_output_tokens.has_value() && strict_output_budget && req_out > 0) {
-                            exact_miss_detail += " (offered output " + std::to_string(*fit.max_output_tokens) +
-                                                 " < requested " + std::to_string(req_out) + ")";
-                        }
                     }
                 }
                 handled_context = true;
@@ -765,31 +773,44 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             const long long est_prompt = custom_prompt_est
                 ? *c.context_fit->prompt_tokens
                 : signals.estimated_prompt_tokens;
-            auto fits_estimated = [&](long long prompt_tok) -> bool {
-                if (strict_output_budget) {
-                    const long long est_cap = c.context_length > 1 ? (c.context_length - 1) : c.context_length;
-                    return prompt_tok < est_cap && (req_out <= 0 || req_out <= (est_cap - prompt_tok));
-                }
-                return prompt_tok <= c.context_length;
-            };
-            ctx_ok = fits_estimated(est_prompt);
-            if (!ctx_ok && strict_output_budget) {
-                const long long est_cap = c.context_length > 1 ? (c.context_length - 1) : c.context_length;
-                if (est_prompt < est_cap && req_out > 0) any_estimated_output_miss = true;
+            const long long est_cap = c.context_length > 1 ? (c.context_length - 1) : c.context_length;
+            ctx_ok = est_prompt < est_cap;
+            if (ctx_ok && req_out > 0) {
+                const OutputBudget budget = resolve_output_budget(
+                    est_cap - est_prompt, c.max_output_tokens, req_out);
+                if (budget.capped) fits_output = false;
             }
             if (!ctx_ok) {
                 any_estimated_context_miss = true;
                 // Borderline non-ASCII cold heuristic: if the optimistic byte/4 floor still fits,
                 // keep this candidate as a Tier-1 passthrough in case no larger peer passes.
                 if (!custom_prompt_est && has_uncertain_non_ascii_estimate &&
-                    deficits.empty() && fits_estimated(signals.estimated_prompt_tokens_min)) {
+                    deficits.empty() && signals.estimated_prompt_tokens_min < est_cap) {
                     uncertain_estimate_miss = true;
+                    if (req_out > 0 && req_out > (est_cap - signals.estimated_prompt_tokens_min)) {
+                        fits_output = false;
+                    }
                 }
             }
         }
         if (!ctx_ok) {
             deficits.push_back("context_length");
             missing_context = true;
+        }
+
+        const bool residency_blocked = !c.warm && !c.residency_block_reason.empty();
+        if (residency_blocked) {
+            if (c.residency_block_reason == "context_limit") {
+                blocked_by_context_limit = true;
+                if (first_context_limit_detail.empty() && !c.residency_block_detail.empty()) {
+                    first_context_limit_detail = c.residency_block_detail;
+                }
+            } else {
+                blocked_by_hot_context = true;
+                if (first_hot_context_detail.empty() && !c.residency_block_detail.empty()) {
+                    first_hot_context_detail = c.residency_block_detail;
+                }
+            }
         }
 
         CandidateEvaluation ev;
@@ -799,21 +820,24 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         ev.parameter_size = c.parameter_size_raw;
         ev.context_length = c.context_length;
         ev.warm = c.warm;
-        ev.eligible = deficits.empty();
+        ev.eligible = deficits.empty() && !residency_blocked;
         ev.context_source = ctx_source;
         ev.prompt_tokens = eval_prompt_tokens;
         ev.max_output_tokens = eval_max_output_tokens;
         if (!deficits.empty()) {
             ev.rejected_reason = "missing:" + join_strings(deficits, ",");
+        } else if (residency_blocked) {
+            ev.rejected_reason = "residency:" + c.residency_block_reason;
         }
         const size_t ev_idx = evaluations.size();
         evaluations.push_back(std::move(ev));
 
-        if (deficits.empty()) {
+        if (deficits.empty() && !residency_blocked) {
             eligible.push_back(c);
             eligible_eval_indices.push_back(ev_idx);
+            eligible_fits_output.push_back(fits_output);
         } else if (uncertain_estimate_miss) {
-            estimated_uncertain_misses.push_back({c, ev_idx});
+            estimated_uncertain_misses.push_back({c, ev_idx, fits_output});
         }
     }
 
@@ -831,6 +855,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 if (first_tag.empty()) first_tag = item.candidate.tag;
                 eligible.push_back(item.candidate);
                 eligible_eval_indices.push_back(item.eval_index);
+                eligible_fits_output.push_back(item.fits_output);
                 evaluations[item.eval_index].eligible = true;
                 evaluations[item.eval_index].rejected_reason.clear();
             }
@@ -848,10 +873,12 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (!eligible.empty() && signals.needs_manual_thinking_budget) {
         std::vector<Candidate> budget_supported;
         std::vector<size_t> budget_indices;
+        std::vector<bool> budget_fits;
         for (size_t i = 0; i < eligible.size(); ++i) {
             if (eligible[i].supports_manual_thinking_budget) {
                 budget_supported.push_back(eligible[i]);
                 budget_indices.push_back(eligible_eval_indices[i]);
+                budget_fits.push_back(eligible_fits_output[i]);
             }
         }
         if (!budget_supported.empty()) {
@@ -863,13 +890,16 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             }
             eligible = std::move(budget_supported);
             eligible_eval_indices = std::move(budget_indices);
+            eligible_fits_output = std::move(budget_fits);
         } else {
             std::vector<Candidate> thinking_capable;
             std::vector<size_t> thinking_indices;
+            std::vector<bool> thinking_fits;
             for (size_t i = 0; i < eligible.size(); ++i) {
                 if (eligible[i].thinking) {
                     thinking_capable.push_back(eligible[i]);
                     thinking_indices.push_back(eligible_eval_indices[i]);
+                    thinking_fits.push_back(eligible_fits_output[i]);
                 }
             }
             if (!thinking_capable.empty()) {
@@ -881,7 +911,32 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 }
                 eligible = std::move(thinking_capable);
                 eligible_eval_indices = std::move(thinking_indices);
+                eligible_fits_output = std::move(thinking_fits);
             }
+        }
+    }
+
+    // Tier-1C: Prefer unblocked candidates that fit the full requested output budget without
+    // truncation. When every eligible candidate would clamp max_tokens, keep them all so Auto
+    // matches named-model clamping (HTTP 200, finish_reason="length") instead of failing with 400.
+    if (!eligible.empty() && req_out > 0) {
+        std::vector<Candidate> full_fit;
+        std::vector<size_t> full_fit_indices;
+        for (size_t i = 0; i < eligible.size(); ++i) {
+            if (eligible_fits_output[i]) {
+                full_fit.push_back(eligible[i]);
+                full_fit_indices.push_back(eligible_eval_indices[i]);
+            }
+        }
+        if (!full_fit.empty() && full_fit.size() < eligible.size()) {
+            for (size_t i = 0; i < eligible.size(); ++i) {
+                if (!eligible_fits_output[i]) {
+                    evaluations[eligible_eval_indices[i]].eligible = false;
+                    evaluations[eligible_eval_indices[i]].rejected_reason = "output_capped";
+                }
+            }
+            eligible = std::move(full_fit);
+            eligible_eval_indices = std::move(full_fit_indices);
         }
     }
 
@@ -908,11 +963,8 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (missing_context) {
         if (any_exact_context_miss && !any_estimated_context_miss) {
             reqs.push_back(exact_miss_detail.empty()
-                ? std::string("context capacity for rendered prompt and requested output")
+                ? std::string("context capacity for rendered prompt")
                 : ("context capacity (" + exact_miss_detail + ")"));
-        } else if (any_estimated_output_miss) {
-            reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) +
-                           " estimated prompt + " + std::to_string(req_out) + " requested output tokens");
         } else {
             reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
         }
@@ -922,6 +974,17 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         os << "No installed eligible chat model can serve this 'auto' request";
         if (!reqs.empty()) {
             os << " (required on a single model: " << join_strings(reqs, ", ") << ")";
+        } else if (blocked_by_hot_context || blocked_by_context_limit) {
+            std::vector<std::string> reasons;
+            if (blocked_by_hot_context) {
+                reasons.push_back("eviction blocked by hot-context protection" +
+                                  (first_hot_context_detail.empty() ? std::string() : ": " + first_hot_context_detail));
+            }
+            if (blocked_by_context_limit) {
+                reasons.push_back("context limit exceeded" +
+                                  (first_context_limit_detail.empty() ? std::string() : ": " + first_context_limit_detail));
+            }
+            os << " (" << join_strings(reasons, "; ") << ")";
         }
         os << "; locally considered: " << join_strings(considered_tags, ", ")
            << ". Check installed models with 'flm list --filter installed' or adjust the request.";

@@ -1531,6 +1531,17 @@ void Qwen2FailedOrCancelledPrefillDoesNotCheckpoint() {
         Require(model.engine().checkpoints == 0 && !model.engine().snapshot,
                 "a refused oversized prompt must not establish a checkpoint");
     }
+    // 3b. prompt fits with oversized requested_max_new_tokens: accepted (clamped at decode cap, no 400)
+    {
+        Reset({10, 11, 12, 13, 14}, {7});
+        Qwen2Harness model(64, 16);
+        model.engine().rewinds = true;
+        auto meta = Meta();
+        auto input = TextInput();
+        input.requested_max_new_tokens = 4096;
+        Require(model.insert(meta, input),
+                "a fitting prompt with oversized requested_max_new_tokens must be accepted and clamped");
+    }
     // 4. refused image request
     {
         Reset({10, 11, 12}, {7});

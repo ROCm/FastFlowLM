@@ -80,13 +80,113 @@ constexpr const char* fallback_reason(std::uint64_t available_mib, std::uint64_t
     return nullptr;
 }
 
-// Only a typed allocation failure justifies evicting a healthy peer. The failing
-// attempt's local frontend has already unwound before we enter the handler.
+enum class EvictionAction : std::uint8_t {
+    AllowDirect = 0,
+    AllowWithSpill,
+    Block,
+};
+
+enum class EvictionBlockReason : std::uint8_t {
+    None = 0,
+    HotContext,
+};
+
+struct EvictionPolicy {
+    std::size_t hot_context_protect_tokens = 32768;
+    std::uint64_t hot_context_idle_ttl_s = 3600;
+};
+
+struct ResidentState {
+    std::string_view tag;
+    std::size_t hot_context_tokens = 0;
+    std::uint64_t idle_seconds = 0;
+    bool can_spill = false;
+};
+
+struct EvictionDecision {
+    EvictionAction action = EvictionAction::AllowDirect;
+    EvictionBlockReason reason = EvictionBlockReason::None;
+    std::uint64_t retry_after_s = 0;
+};
+
+constexpr EvictionDecision evaluate_eviction(const ResidentState& r,
+                                             const EvictionPolicy& p) noexcept {
+    if (p.hot_context_protect_tokens == 0 ||
+        r.hot_context_tokens < p.hot_context_protect_tokens) {
+        return {EvictionAction::AllowDirect, EvictionBlockReason::None, 0};
+    }
+    if (r.idle_seconds >= p.hot_context_idle_ttl_s) {
+        return {EvictionAction::AllowDirect, EvictionBlockReason::None, 0};
+    }
+    if (r.can_spill) {
+        return {EvictionAction::AllowWithSpill, EvictionBlockReason::None, 0};
+    }
+    return {EvictionAction::Block, EvictionBlockReason::HotContext,
+            p.hot_context_idle_ttl_s - r.idle_seconds};
+}
+
+struct SlotSnapshot {
+    bool occupied = false;
+    ResidentState resident{};
+    bool calibrated = false;
+    std::string_view residency_group{};
+    std::uint64_t peak_mib = 0;
+};
+
+struct LoadEvictionPlan {
+    bool blocked = false;
+    bool blocked_by_peer = false;
+    bool evict_peer = false;
+    EvictionDecision decision{};
+};
+
+// Unified non-destructive eviction planner shared by ensure_model_loaded() and
+// collect_route_snapshot(): evaluates both target and peer before any slot is evicted.
+constexpr LoadEvictionPlan plan_load_eviction(const SlotSnapshot& target,
+                                              const SlotSnapshot& peer,
+                                              std::string_view incoming_group,
+                                              std::uint64_t incoming_peak_mib,
+                                              std::uint64_t available_mib,
+                                              const EvictionPolicy& policy) noexcept {
+    LoadEvictionPlan plan{};
+    if (target.occupied) {
+        const auto target_decision = evaluate_eviction(target.resident, policy);
+        if (target_decision.action == EvictionAction::Block) {
+            plan.blocked = true;
+            plan.blocked_by_peer = false;
+            plan.decision = target_decision;
+            return plan;
+        }
+    }
+    if (peer.occupied) {
+        const bool peer_ok = peer.calibrated && peers_compatible(incoming_group, peer.residency_group);
+        std::uint64_t effective_available = available_mib;
+        if (target.occupied && effective_available > 0) {
+            effective_available = (effective_available > UINT64_MAX - target.peak_mib)
+                ? UINT64_MAX
+                : (effective_available + target.peak_mib);
+        }
+        if (fallback_reason(effective_available, incoming_peak_mib, peer_ok) != nullptr) {
+            plan.evict_peer = true;
+            const auto peer_decision = evaluate_eviction(peer.resident, policy);
+            if (peer_decision.action == EvictionAction::Block) {
+                plan.blocked = true;
+                plan.blocked_by_peer = true;
+                plan.decision = peer_decision;
+                return plan;
+            }
+        }
+    }
+    return plan;
+}
+
+// Only a typed allocation failure justifies evicting a healthy, evictable peer.
+// Callers pass has_evictable_peer = (peer != nullptr && peer is not eviction-blocked).
 template<class Load, class Evict>
-auto load_with_peer_retry(Load load, bool has_peer, Evict evict) {
+auto load_with_peer_retry(Load load, bool has_evictable_peer, Evict evict) {
     try { return load(); }
     catch (const std::bad_alloc&) {
-        if (!has_peer) throw;
+        if (!has_evictable_peer) throw;
     }
     evict();
     return load();

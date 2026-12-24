@@ -3879,6 +3879,24 @@ int main(int argc, char** argv) {
     }
 #define RUN(name) RunTest(&name, #name)
     RUN(TestConstructionDoesNotRunInference);
+    RunTest([] {
+        g_fake = {};
+        flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
+        flm::oga::OgaSlotLimits limits;
+        limits.count = 4;
+        flm::oga::OgaEngine engine(FakeApi(), std::move(model), "MultiAgentSlots", 64, 64, 64,
+                                   std::nullopt, false, limits, false);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 0);
+        // Agent A fills slot 0 with 20 tokens.
+        std::vector<int> agent_a(20, 3);
+        (void)engine.prefill(agent_a);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 20);
+        // Subagent B runs a short 4-token prompt in slot 1: max_cached_context_tokens must still reflect Agent A (20).
+        engine.clear_context();
+        std::vector<int> subagent_b{1, 2, 3, 4};
+        (void)engine.prefill(subagent_b);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 20);
+    }, "OgaEngine::max_cached_context_tokens preserves parent slot length across short subagent turns");
     RUN(TestBackendCapacityTracksContextUpdates);
     RUN(TestPrefillThenForwardAppendsOnlyTheNewToken);
     RUN(TestAFirstRunWithoutLogitsRunsAgainWithTheFirstTokenOnItsOwn);

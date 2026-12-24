@@ -401,6 +401,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     // so they are left out of what is saved. With thinking off the next turn renders the same 4 tokens, so
     // FLM_MINICPM_V_THINK_IN_PREFILL=1 prefills them instead. A continued message has no generation prompt.
     const size_t think_trim = held_back_think_tokens(meta_info.preserve_prompt_tokens(), this->enable_think);
+    this->_validate_prompt_capacity(meta_info, tokens.size(), think_trim, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), think_trim);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

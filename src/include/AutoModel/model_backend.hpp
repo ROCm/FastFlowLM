@@ -130,6 +130,11 @@ public:
     ///       The difference across a prefill adds to its cached tokens.
     virtual std::uint64_t reused_tokens() const { return 0; }
 
+    /// \brief largest cached context (in tokens) held inside backend-managed slots
+    /// \note Allows multi-slot backends (e.g., oga-hipep) to report cached tokens
+    ///       above the frozen causal_lm.hpp ABI for hot-context eviction protection.
+    virtual std::size_t cached_context_tokens() const { return 0; }
+
     /// \brief the tokens the prefill calls that follow will give together
     /// \note Called before a prompt is sent in chunks, so an engine that matches
     ///       token prefixes can match the whole prompt rather than its first chunk.

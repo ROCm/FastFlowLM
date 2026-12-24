@@ -548,6 +548,35 @@ bool PrefixSlotCache::can_spill() const {
            api_->state_save && api_->state_load;
 }
 
+size_t PrefixSlotCache::max_spillable_tokens(size_t max_bytes) const {
+    if (!enabled() || slots_table_.empty() || !can_spill()) return 0;
+    std::vector<size_t> order(slots_table_.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const slot_t& x = slots_table_[a];
+        const slot_t& y = slots_table_[b];
+        if (x.boundary != y.boundary) return x.boundary;
+        return x.last_used > y.last_used;
+    });
+    std::vector<size_t> chosen;
+    size_t total = 0;
+    size_t best_tokens = 0;
+    for (const size_t i : order) {
+        const slot_t& slot = slots_table_[i];
+        const size_t cost = slot.state->estimate_bytes(static_cast<int>(slot.tokens.size()), slot.kv_from());
+        bool head_kept = slot.kv_from() == 0;
+        for (const size_t j : chosen) {
+            const slot_t& head = slots_table_[j];
+            head_kept = head_kept || (head.kv_from() == 0 && head.tokens.size() == static_cast<size_t>(slot.kv_from()) && has_prefix(slot.tokens, head.tokens));
+        }
+        if (!head_kept || total + cost > max_bytes) continue;
+        chosen.push_back(i);
+        total += cost;
+        if (slot.tokens.size() > best_tokens) best_tokens = slot.tokens.size();
+    }
+    return best_tokens;
+}
+
 PrefixSlotCache::spill_t PrefixSlotCache::spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
     spill_t result;
     if (!enabled() || slots_table_.empty()) return result;  // nothing to keep

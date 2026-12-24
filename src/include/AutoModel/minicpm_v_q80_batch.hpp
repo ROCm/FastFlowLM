@@ -136,7 +136,8 @@ private:
 class batcher {
 public:
     /// \param on_open called on the NPU thread when a batch session starts (the server drops its prompt cache)
-    batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open);
+    /// \param on_close optional callback run under the host lock after close() attempts to clear every slot
+    batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open, std::function<void(bool cleared)> on_close = nullptr);
     ~batcher();
     batcher(const batcher&) = delete;
     batcher& operator=(const batcher&) = delete;
@@ -189,6 +190,7 @@ private:
     uint32_t decode_cap_ = 0;
     uint32_t max_len_ = 0;
     std::function<void()> on_open_;
+    std::function<void(bool)> on_close_;
     std::vector<std::string> text_;
     std::vector<bool> has_text_;
     std::vector<slot_t> slot_;

@@ -365,6 +365,34 @@ int main() {
     RunTest(test_streamed_lines_match_the_whole_transcript, "streamed lines match the whole transcript's segments");
     RunTest(test_input_audio_by_extension, "/input sends every decoder format (and .m4a) to the audio path");
     RunTest(test_input_text_must_be_utf8, "/input takes a text file only when it is UTF-8");
+    RunTest([] {
+        program_args_t def_args;
+        TEST_REQUIRE(parse({"flm", "serve"}, def_args));
+        TEST_REQUIRE(def_args.hot_context_protect_tokens == 32768);
+        TEST_REQUIRE(def_args.hot_context_idle_ttl == 3600);
+
+        program_args_t custom_args;
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-protect-tokens", "65536", "--hot-context-idle-ttl", "15"}, custom_args));
+        TEST_REQUIRE(custom_args.hot_context_protect_tokens == 65536);
+        TEST_REQUIRE(custom_args.hot_context_idle_ttl == 15);
+
+        program_args_t zero_args;
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-protect-tokens", "0", "--hot-context-idle-ttl", "0"}, zero_args));
+        TEST_REQUIRE(zero_args.hot_context_protect_tokens == 0);
+        TEST_REQUIRE(zero_args.hot_context_idle_ttl == 0);
+
+        program_args_t neg1, neg2;
+        TEST_REQUIRE(!parse({"flm", "serve", "--hot-context-protect-tokens", "-1"}, neg1));
+        TEST_REQUIRE(!parse({"flm", "serve", "--hot-context-idle-ttl", "-5"}, neg2));
+
+        for (const char* cmd : {"run", "bench", "list", "pull"}) {
+            program_args_t bad1, bad2;
+            TEST_REQUIRE(!parse({"flm", cmd, "--hot-context-protect-tokens", "32768"}, bad1));
+            TEST_REQUIRE(!parse({"flm", cmd, "--hot-context-idle-ttl", "60"}, bad2));
+        }
+        program_args_t ver_bad;
+        TEST_REQUIRE(!parse({"flm", "serve", "--hot-context-protect-tokens", "0", "--version"}, ver_bad));
+    }, "--hot-context-protect-tokens and --hot-context-idle-ttl defaults, zero disable, bounds, and serve-only gate");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all cli switch tests\n";
     return 0;

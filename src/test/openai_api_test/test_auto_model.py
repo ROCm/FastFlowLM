@@ -319,7 +319,7 @@ def validation_ordering_and_named_preview(api: Api) -> None:
     expect(status == 404 and body["error"]["param"] == "model",
            f"named preview unknown malformed media: {status} {body}")
 
-    # WP41-1: Named preview on an installed text-only model rejects image input with 404.
+    # WP-76: Named preview on an installed text-only model rejects image input with 400 (not 404).
     text_only_inst = next(
         (r["id"] for r in catalog_rows
          if r.get("installed") is True and "completion" in r.get("capabilities", [])
@@ -332,7 +332,7 @@ def validation_ordering_and_named_preview(api: Api) -> None:
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PIXEL}"}},
         ]}]
         status, _, body = call(api, "POST", ROUTE, {"model": text_only_inst, "messages": img_msg})
-        expect(status == 404 and body["error"]["param"] == "model",
+        expect(status == 400 and body["error"]["param"] == "model",
                f"named preview text-only {text_only_inst} with image: {status} {body}")
 
     expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
@@ -1113,18 +1113,19 @@ def candidate_context_fit_tool_history(api: Api) -> None:
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"context-fit previews mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
-    # Single-warm NPU + cold GPU at ctx<=2048 with max_tokens=4096 must NOT reject warm NPU or evict it for cold GPU.
+    # Single-warm NPU + cold GPU at ctx<=2048 with max_tokens=4096: both fit the prompt and clamp output,
+    # so both remain eligible under symmetric clamping; /v1/route and auto Chat agree with HTTP 200
+    # (picking the same model per WP-71 capability tiering without ping-ponging across turns).
     if "qwen3.5:4b" in residents and "qwen3.5-oga-hipep:9b" in cands4 and "qwen3.5-oga-hipep:9b" not in residents:
         if (cands4["qwen3.5:4b"].get("context_length") or 0) <= 2048 and (cands4["qwen3.5-oga-hipep:9b"].get("context_length") or 0) <= 2048:
-            ps_pre = ps_models(api)
             st_c_p, _, c_prev = call(api, "POST", ROUTE, archive_payload(4, model="auto", max_tokens=4096))
-            expect(st_c_p == 200 and c_prev.get("model") == "qwen3.5:4b", f"cold-peer over-budget preview wrong: {st_c_p} {c_prev}")
+            expect(st_c_p == 200 and c_prev.get("model") in ("qwen3.5:4b", "qwen3.5-oga-hipep:9b"),
+                   f"cold-peer over-budget preview wrong: {st_c_p} {c_prev}")
             c_rows = {c["id"]: c for c in c_prev.get("candidates") or []}
-            expect(c_rows["qwen3.5:4b"].get("eligible"), str(c_rows))
-            expect(not c_rows["qwen3.5-oga-hipep:9b"].get("eligible") and c_rows["qwen3.5-oga-hipep:9b"].get("context_check") == "estimated", str(c_rows))
+            expect(c_rows["qwen3.5:4b"].get("eligible") and c_rows["qwen3.5-oga-hipep:9b"].get("eligible"), str(c_rows))
             st_c_chat, _, c_chat = call(api, "POST", CHAT, archive_payload(4, model="auto", max_tokens=4096), timeout=api.timeout)
-            expect(st_c_chat == 200 and c_chat.get("model") == "qwen3.5:4b", f"cold-peer over-budget auto chat wrong: {st_c_chat} {c_chat}")
-            expect(ps_models(api) == ps_pre, f"over-budget auto chat evicted warm NPU: {ps_pre} -> {ps_models(api)}")
+            expect(st_c_chat == 200 and c_chat.get("model") == c_prev.get("model"),
+                   f"cold-peer over-budget auto chat wrong: {st_c_chat} {c_chat}")
 
     # Reconcile 4-ID preview exact counts with real named and auto Chat execution (SOL-06 / HYDROGEN-3).
     st4_auto, _, chat4_auto = call(api, "POST", CHAT, archive_payload(4, model="auto"), timeout=api.timeout)
@@ -1147,22 +1148,24 @@ def candidate_context_fit_tool_history(api: Api) -> None:
         st_mf_chat, _, mf_chat = call(api, "POST", CHAT, archive_payload(365, model="auto", max_tokens=8), timeout=api.timeout)
         expect(st_mf_chat == 200 and mf_chat.get("model") == "qwen3.5:4b", f"mixed-fit auto chat failed: {st_mf_chat} {mf_chat}")
 
-        # Over-budget output parity (review comment #1): at 355 IDs both prompts fit ctx=2048 (offered > 0),
-        # so max_tokens=4096 excludes strict GPU specifically on output budget (400) while native NPU caps
-        # decode at the context limit (200, finish_reason="length") — /v1/route, auto Chat, and named Chat agree.
+        # Cross-backend clamp parity: at 355 IDs both prompts fit ctx=2048 (offered > 0),
+        # so max_tokens=4096 clamps to offered output on BOTH GPU and NPU — /v1/route, named GPU,
+        # named NPU, and auto Chat all succeed with HTTP 200 and finish_reason="length".
         long_reply_prompt = "Count from 1 to 100 separated by commas."
         st_ob_p, _, ob_prev = call(api, "POST", ROUTE, archive_payload(355, model="auto", max_tokens=4096, user_prompt=long_reply_prompt))
-        expect(st_ob_p == 200 and ob_prev.get("model") == "qwen3.5:4b", f"over-budget preview wrong: {st_ob_p} {ob_prev}")
+        expect(st_ob_p == 200 and ob_prev.get("model") in ("qwen3.5:4b", "qwen3.5-oga-hipep:9b"),
+               f"over-budget preview wrong: {st_ob_p} {ob_prev}")
         ob_cands = {c["id"]: c for c in ob_prev.get("candidates") or []}
         expect(ob_cands["qwen3.5:4b"].get("eligible") and 0 < (ob_cands["qwen3.5:4b"].get("max_output_tokens") or 0) < 4096, str(ob_cands))
-        expect(not ob_cands["qwen3.5-oga-hipep:9b"].get("eligible") and 0 < (ob_cands["qwen3.5-oga-hipep:9b"].get("max_output_tokens") or 0) < 4096, str(ob_cands))
-        st_ob_gpu, _, _ = call(api, "POST", CHAT, archive_payload(355, model="qwen3.5-oga-hipep:9b", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
-        expect(st_ob_gpu == 400, f"expected named GPU 400 on over-budget max_tokens=4096, got {st_ob_gpu}")
+        expect(ob_cands["qwen3.5-oga-hipep:9b"].get("eligible") and 0 < (ob_cands["qwen3.5-oga-hipep:9b"].get("max_output_tokens") or 0) < 4096, str(ob_cands))
+        st_ob_gpu, _, ob_gpu = call(api, "POST", CHAT, archive_payload(355, model="qwen3.5-oga-hipep:9b", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
+        expect(st_ob_gpu == 200 and ob_gpu.get("model") == "qwen3.5-oga-hipep:9b", f"expected named GPU 200 on clamped max_tokens=4096: {st_ob_gpu} {ob_gpu}")
+        expect(ob_gpu["choices"][0].get("finish_reason") == "length", f"expected named GPU finish_reason=length: {ob_gpu}")
         st_ob_npu, _, ob_npu = call(api, "POST", CHAT, archive_payload(355, model="qwen3.5:4b", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
-        expect(st_ob_npu == 200 and ob_npu.get("model") == "qwen3.5:4b", f"expected named NPU 200 on over-budget max_tokens=4096: {st_ob_npu} {ob_npu}")
+        expect(st_ob_npu == 200 and ob_npu.get("model") == "qwen3.5:4b", f"expected named NPU 200 on clamped max_tokens=4096: {st_ob_npu} {ob_npu}")
         expect(ob_npu["choices"][0].get("finish_reason") == "length", f"expected named NPU finish_reason=length: {ob_npu}")
         st_ob_auto, _, ob_auto = call(api, "POST", CHAT, archive_payload(355, model="auto", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
-        expect(st_ob_auto == 200 and ob_auto.get("model") == "qwen3.5:4b", f"expected auto Chat 200 on over-budget max_tokens=4096: {st_ob_auto} {ob_auto}")
+        expect(st_ob_auto == 200 and ob_auto.get("model") in ("qwen3.5:4b", "qwen3.5-oga-hipep:9b"), f"expected auto Chat 200 on clamped max_tokens=4096: {st_ob_auto} {ob_auto}")
         expect(ob_auto["choices"][0].get("finish_reason") == "length", f"expected auto Chat finish_reason=length: {ob_auto}")
 
 

@@ -766,6 +766,10 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         this->prefill_chunk_len_arg = -1;
     }
     max_loaded_models = args.max_loaded_models;
+    this->eviction_policy_.hot_context_protect_tokens =
+        args.hot_context_protect_tokens > 0 ? static_cast<std::size_t>(args.hot_context_protect_tokens) : 0;
+    this->eviction_policy_.hot_context_idle_ttl_s =
+        args.hot_context_idle_ttl > 0 ? static_cast<std::uint64_t>(args.hot_context_idle_ttl) : 0;
     residency_settings_ = flm::residency::requested_settings(args);
     this->prefix_cache_mb = args.prefix_cache_mb;
     this->prefix_slots = args.prefix_slots;
@@ -913,6 +917,9 @@ void RestHandler::load_both_models(const std::string& default_tag, const std::st
 ///@brief RestHandler destructor
 ///@return the rest handler
 RestHandler::~RestHandler() {
+    for (auto& slot : chat_models) {
+        if (slot) slot->batch.reset();
+    }
     kv_spill_.close(); // spill files live only as long as the server
 }
 
@@ -920,6 +927,82 @@ RestHandler::~RestHandler() {
 ///@param model_tag the model tag
 std::string RestHandler::current_chat_tag() const {
     return chat_models[last_chat] ? chat_models[last_chat]->tag : "model-faker";
+}
+
+void RestHandler::refresh_residency_stats(ChatModel& chat, bool touch_activity,
+                                          bool skip_engine_read) {
+    if (!skip_engine_read && chat.engine) {
+        chat.hot_context_tokens.store(chat.engine->hot_context_tokens(), std::memory_order_release);
+        const std::size_t spill_required = chat.engine->spill_required_tokens();
+        const std::size_t spill_slack = chat.engine->spill_tail_tolerance_tokens();
+        const std::size_t spillable = kv_spill_.enabled() && chat.engine->can_spill_prefix_cache()
+            ? chat.engine->spillable_context_tokens(kv_spill_.max_bytes())
+            : 0;
+        const bool spill_ready =
+            kv_spill_.enabled() && chat.engine->can_spill_prefix_cache() &&
+            (eviction_policy_.hot_context_protect_tokens == 0 ||
+             (spillable >= eviction_policy_.hot_context_protect_tokens &&
+              spillable >= (spill_required > spill_slack ? spill_required - spill_slack : 0)));
+        chat.can_spill.store(spill_ready, std::memory_order_release);
+    }
+    if (touch_activity) {
+        chat.last_used_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                std::memory_order_release);
+    }
+}
+
+flm::residency::SlotSnapshot RestHandler::make_slot_snapshot(
+    const ChatModel* chat, std::chrono::steady_clock::time_point now) const {
+    flm::residency::SlotSnapshot snap{};
+    if (!chat) return snap;
+    std::uint64_t idle_s = 0;
+    const auto last_ns = chat->last_used_ns.load(std::memory_order_acquire);
+    const auto now_ns = now.time_since_epoch().count();
+    if (last_ns > 0 && now_ns > last_ns) {
+        idle_s = static_cast<std::uint64_t>((now_ns - last_ns) / 1000000000LL);
+    }
+    snap.occupied = true;
+    snap.resident = flm::residency::ResidentState{
+        chat->tag,
+        chat->hot_context_tokens.load(std::memory_order_acquire),
+        idle_s,
+        chat->can_spill.load(std::memory_order_acquire),
+    };
+    snap.calibrated = chat->calibrated;
+    snap.residency_group = chat->residency_group;
+    snap.peak_mib = chat->peak_mib;
+    return snap;
+}
+
+std::uint64_t RestHandler::calibrated_peak_mib(const json& info, const std::string& family,
+                                               const flm::backend::BackendSelection& sel,
+                                               std::string_view device_class,
+                                               long long effective_ctx) const {
+    const auto provider = flm::frontend::FrontendRegistry::instance().generation_provider(
+        family, info.value("frontend_provider", std::string()));
+    return flm::residency::calibrated_peak_mib(
+        info, sel, provider, residency_settings_, device_class, effective_ctx);
+}
+
+flm::residency::EvictionDecision RestHandler::check_slot_eviction(
+    const ChatModel& chat, std::chrono::steady_clock::time_point now) const {
+    return flm::residency::evaluate_eviction(make_slot_snapshot(&chat, now).resident, eviction_policy_);
+}
+
+std::string RestHandler::format_eviction_refusal(
+    std::string_view resident_tag, std::size_t resident_tokens,
+    std::string_view requested_tag,
+    const flm::residency::EvictionDecision& decision,
+    const flm::residency::EvictionPolicy& policy) {
+    std::ostringstream os;
+    os << "Cannot unload '" << resident_tag << "'";
+    if (!requested_tag.empty()) os << " to load '" << requested_tag << "'";
+    os << ": resident holds " << resident_tokens
+       << " cached tokens (>= " << policy.hot_context_protect_tokens
+       << " protection threshold) with no active KV spill recovery; protected for "
+       << decision.retry_after_s << "s more (idle TTL "
+       << policy.hot_context_idle_ttl_s << "s, or disable with --hot-context-protect-tokens 0).";
+    return os.str();
 }
 
 void RestHandler::evict_chat(std::size_t index) {
@@ -965,7 +1048,11 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
     const auto& requested_backend = request_backend.empty() ? backend : request_backend;
     try {
         auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models, requested_backend);
-        auto slot = [&] { return flm::residency::slot_for(max_loaded_models, flm::backend::device_for_backend(plan.selection.backend)); };
+        auto plan_traits = flm::backend::BackendRegistry::instance().traits(
+            plan.family, plan.selection.backend, plan.selection.provider);
+        std::string_view plan_device_class =
+            flm::backend::device_class_for_backend(plan_traits, plan.selection.backend);
+        auto slot = [&] { return flm::residency::slot_for(max_loaded_models, plan_device_class); };
         auto hit = [&]() -> ChatModel* {
             auto index = slot();
             auto* existing = chat_models[index].get();
@@ -1023,6 +1110,9 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                 pulled = true;
                 // The pull can select a different catalog source. Preflight its actual entry.
                 plan = resolve_model_load(plan.tag, supported_models, requested_backend);
+                plan_traits = flm::backend::BackendRegistry::instance().traits(
+                    plan.family, plan.selection.backend, plan.selection.provider);
+                plan_device_class = flm::backend::device_class_for_backend(plan_traits, plan.selection.backend);
                 if (auto* existing = hit()) return existing;
                 device = plan.prepare_device(npu_device_inst, power_mode);
                 break;
@@ -1036,8 +1126,47 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
         const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
-        const std::uint64_t peak = flm::residency::calibrated_peak_mib(plan.info, plan.selection, provider, residency_settings_, ctx_length);
+        const std::uint32_t model_cfg_limit = flm::read_model_max_context_length(std::filesystem::path(path));
+        const std::uint32_t effective_limit = flm::backend::effective_context_limit(plan_traits, model_cfg_limit);
+        auto reject_load = [&](std::string msg) -> ChatModel* {
+            header_print("ERROR", msg);
+            if (refusal) *refusal = std::move(msg);
+            if (refusal_status) *refusal_status = 400;
+            return nullptr;
+        };
+        if (effective_ctx < 1 || (effective_limit > 0 && effective_ctx > static_cast<long long>(effective_limit))) {
+            return reject_load(
+                "Requested context length " + std::to_string(effective_ctx) +
+                " for '" + plan.tag + "' (backend '" + plan.selection.backend +
+                "') exceeds maximum supported context length " + std::to_string(effective_limit) + ".");
+        }
+        const std::uint64_t peak = calibrated_peak_mib(plan.info, plan.family, plan.selection, plan_device_class, effective_ctx);
         const std::string incoming_group = plan.info.value("residency_group", std::string());
+        // Non-destructive pre-eviction guard: check BOTH target slot and peer (including post-target headroom)
+        // via the shared planner before evicting anything, so a blocked peer never leaves target unloaded.
+        const auto guard_now = std::chrono::steady_clock::now();
+        const auto target_snap = make_slot_snapshot(chat_models[index].get(), guard_now);
+        const auto peer_snap = make_slot_snapshot(chat_models[peer].get(), guard_now);
+        const std::uint64_t precheck_avail = peer_snap.occupied ? available_host_mib() : 0;
+        const auto precheck = flm::residency::plan_load_eviction(
+            target_snap, peer_snap, incoming_group, peak, precheck_avail, eviction_policy_);
+        if (precheck.blocked) {
+            if (keep_peer && precheck.blocked_by_peer) {
+                const bool peer_ok = peer_snap.calibrated &&
+                    flm::residency::peers_compatible(incoming_group, peer_snap.residency_group);
+                constexpr auto kMaxAvail = (std::numeric_limits<std::uint64_t>::max)();
+                const std::uint64_t effective_avail = (target_snap.occupied && precheck_avail > 0)
+                    ? (precheck_avail > kMaxAvail - target_snap.peak_mib ? kMaxAvail : precheck_avail + target_snap.peak_mib)
+                    : precheck_avail;
+                if (const auto* reason = flm::residency::fallback_reason(effective_avail, peak, peer_ok)) {
+                    throw std::runtime_error("no room next to " + std::string(peer_snap.resident.tag) + ": " + reason);
+                }
+            }
+            const auto& blocked_slot = precheck.blocked_by_peer ? peer_snap : target_snap;
+            return reject_load(format_eviction_refusal(
+                blocked_slot.resident.tag, blocked_slot.resident.hot_context_tokens,
+                plan.tag, precheck.decision, eviction_policy_));
+        }
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
         record->tag = plan.tag;
@@ -1062,6 +1191,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                                  flm::residency::peers_compatible(incoming_group, chat_models[peer]->residency_group);
             if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
                 if (keep_peer) throw std::runtime_error("no room next to " + chat_models[peer]->tag + ": " + reason);
+                const auto live_peer = make_slot_snapshot(chat_models[peer].get(), std::chrono::steady_clock::now());
+                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, eviction_policy_);
+                if (peer_decision.action == flm::residency::EvictionAction::Block) {
+                    return reject_load(format_eviction_refusal(
+                        live_peer.resident.tag, live_peer.resident.hot_context_tokens,
+                        plan.tag, peer_decision, eviction_policy_));
+                }
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
             }
@@ -1076,10 +1212,25 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             report_load_time(start);
             return engine;
         };
-        record->engine = flm::residency::load_with_peer_retry(load, chat_models[peer] && !keep_peer, [&] {
-            header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
-            evict_chat(peer);
-        });
+        const bool peer_evictable = chat_models[peer] && !keep_peer &&
+            check_slot_eviction(*chat_models[peer], std::chrono::steady_clock::now()).action != flm::residency::EvictionAction::Block;
+        try {
+            record->engine = flm::residency::load_with_peer_retry(load, peer_evictable, [&] {
+                header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": allocation failed; retrying once");
+                evict_chat(peer);
+            });
+        } catch (const std::bad_alloc&) {
+            if (chat_models[peer] && !keep_peer && !peer_evictable) {
+                const auto live_peer = make_slot_snapshot(chat_models[peer].get(), std::chrono::steady_clock::now());
+                const auto peer_decision = flm::residency::evaluate_eviction(live_peer.resident, eviction_policy_);
+                return reject_load(
+                    "Allocation failed while loading '" + plan.tag + "' and peer '" + chat_models[peer]->tag +
+                    "' is protected from eviction: " +
+                    format_eviction_refusal(live_peer.resident.tag, live_peer.resident.hot_context_tokens,
+                                            plan.tag, peer_decision, eviction_policy_));
+            }
+            throw;
+        }
         record->engine->save_request_settings();
         if (!record->spill_identity.empty()) {
             // --kv-spill-dir: the prompt snapshots the model had when it was unloaded
@@ -1100,11 +1251,20 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
         record->residency_group = incoming_group;
+        record->peak_mib = peak;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
         record->active_tool_reasoning = record->active_tool_reasoning && id == flm::backend::kOgaHipepBackendId && dynamic_cast<Qwen3_5VL*>(record->engine.get());
         auto& details = record->ps_entry["details"];
         if (!id.empty()) details["backend"] = id;
-        if (auto d = flm::backend::device_for_backend(id); !d.empty()) {
+        auto& backend_registry = flm::backend::BackendRegistry::instance();
+        const auto d = (id == plan.selection.backend)
+            ? flm::backend::device_class_for_backend(plan_traits, id)
+            : (backend_registry.has_provider(plan.family, id, plan.selection.provider)
+                   ? flm::backend::device_class_for_backend(
+                         backend_registry.traits(plan.family, id, plan.selection.provider), id)
+                   : flm::backend::device_for_backend(id));
+        record->device_class = d.empty() ? std::string(plan_device_class) : std::string(d);
+        if (!d.empty()) {
             details["device"] = d;
             if (id == plan.selection.backend) {
                 if (d == "npu") record->parallel_target = Target::npu;
@@ -1128,7 +1288,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                     view->backend_id = id;
                     view->max_length = static_cast<long long>(record->engine->get_max_length());
                     view->decode_cap = static_cast<long long>(record->engine->get_decode_cap());
-                    view->enforces_output_budget = record->engine->enforces_output_budget();
+                    view->has_backend_decode_cap = (view->decode_cap < view->max_length) || (id == flm::backend::kOgaHipepBackendId) || (id == flm::backend::kCoreBackendId);
                     view->renderer = std::move(renderer);
                     view->tokenizer = std::make_unique<Tokenizer>(path);
                     record->diagnostic = std::move(view);
@@ -1137,6 +1297,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                 header_print("WARNING", "Prompt diagnostics unavailable for this model");
             }
         }
+        refresh_residency_stats(*record, /*touch_activity=*/true);
         std::lock_guard lock(model_info_mutex);
         last_chat = index;
         chat_models[index] = std::move(record);
@@ -1543,6 +1704,50 @@ void RestHandler::handle_show(const json& request,
 ///@param request the request
 ///@param send_response the send response
 ///@param send_streaming_response the send streaming response
+namespace {
+bool parse_optional_int_field(const json& obj, const char* key, const char* param,
+                              std::optional<int>& out, std::string& error, std::string& error_param) {
+    out.reset();
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) return true;
+    if (!it->is_number_integer()) {
+        error = std::string("'") + param + "' must be an integer.";
+        error_param = param;
+        return false;
+    }
+    const std::int64_t v = it->get<std::int64_t>();
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        error = std::string("'") + param + "' is out of range.";
+        error_param = param;
+        return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_ollama_budget(const json& request, bool allow_top_level_max_tokens,
+                         std::optional<int>& raw_budget, std::string& error, std::string& error_param) {
+    raw_budget.reset();
+    const auto opts_it = request.find("options");
+    if (opts_it != request.end() && !opts_it->is_null()) {
+        if (!opts_it->is_object()) {
+            error = "'options' must be an object.";
+            error_param = "options";
+            return false;
+        }
+        if (!parse_optional_int_field(*opts_it, "num_predict", "options.num_predict", raw_budget, error, error_param)) {
+            return false;
+        }
+    }
+    if (!raw_budget.has_value() && allow_top_level_max_tokens) {
+        if (!parse_optional_int_field(request, "max_tokens", "max_tokens", raw_budget, error, error_param)) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
 void RestHandler::handle_generate(const json& request,
                                  std::function<void(const json&)> send_response,
                                  StreamResponseCallback send_streaming_response,
@@ -1556,9 +1761,13 @@ void RestHandler::handle_generate(const json& request,
         bool stream = request.value("stream", true);
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
-        json options = request.value("options", json::object());
-       
-        int length_limit = request.value("max_tokens", 4096);
+        std::optional<int> raw_budget;
+        std::string budget_error, budget_param;
+        if (!parse_ollama_budget(request, /*allow_top_level_max_tokens=*/true, raw_budget, budget_error, budget_param)) {
+            send_response(OllamaErrorResponse(flm::error_model::make_error(400, budget_error, budget_param)));
+            return;
+        }
+        int length_limit = raw_budget.value_or(4096);
         auto load_start_time = time_utils::now();
         // TODO: Use Another Check Function avoid loading again
         if (auto error = generation_model_error(model)) {
@@ -1566,23 +1775,24 @@ void RestHandler::handle_generate(const json& request,
             return;
         }
         std::string refusal;
-        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        int refusal_status = 0;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal, true, &refusal_status);
         if (!chat) {
-            send_response(OllamaErrorResponse(ModelLoadFailedResponse(model, refusal)));
+            send_response(OllamaErrorResponse(refusal_status == 400
+                ? flm::error_model::make_error(400, refusal, "model")
+                : ModelLoadFailedResponse(model, refusal)));
             return;
         }
         auto& auto_chat_engine = chat->engine;
         auto load_end_time = time_utils::now();
+        ResidencyStatsGuard stats_guard{this, chat, false};
         // It takes no settings, but must not run with what an earlier chat request set
         auto_chat_engine->restore_request_settings();
       
         chat_meta_info_t meta_info;
         lm_uniform_input_t uniformed_input;
-        uniformed_input.requested_max_new_tokens =
-            normalize_requested_max_new_tokens(
-                request.contains("max_tokens")
-                    ? std::optional<int>(request.at("max_tokens").get<int>())
-                    : std::nullopt);
+        uniformed_input.requested_max_new_tokens = normalize_requested_max_new_tokens(raw_budget);
+        meta_info.requested_max_new_tokens = uniformed_input.requested_max_new_tokens;
         meta_info.max_prefill_len = chat->prefill_chunk;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
         meta_info.min_tokens = value_or(request, "min_tokens", 0);
@@ -1597,15 +1807,19 @@ void RestHandler::handle_generate(const json& request,
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
-                    json error_response = {{"error", "Max length reached"}};
-                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
-                    send_response(error_response);
+                    const int status = meta_info.error_code ? meta_info.error_code : 400;
+                    const std::string msg = meta_info.error_message.empty() ? std::string("Max length reached") : meta_info.error_message;
+                    send_response(OllamaErrorResponse(flm::error_model::make_error(status, msg)));
                     auto_chat_engine->clear_context();
                     return;
                 }
+                stats_guard.touched = true;
+            } catch (const ModelRequestError& e) {
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
+                if (e.session_cleared()) auto_chat_engine->clear_context();
+                return;
             } catch (const std::exception& e) {
-                json error_response = EngineExceptionResponse(e);
-                send_response(error_response);
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
                 auto_chat_engine->clear_context();
                 return;
             }
@@ -1633,15 +1847,19 @@ void RestHandler::handle_generate(const json& request,
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
-                    json error_response = {{"error", "Max length reached"}};
-                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
-                    send_response(error_response);
+                    const int status = meta_info.error_code ? meta_info.error_code : 400;
+                    const std::string msg = meta_info.error_message.empty() ? std::string("Max length reached") : meta_info.error_message;
+                    send_response(OllamaErrorResponse(flm::error_model::make_error(status, msg)));
                     auto_chat_engine->clear_context();
                     return;
                 }
+                stats_guard.touched = true;
+            } catch (const ModelRequestError& e) {
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
+                if (e.session_cleared()) auto_chat_engine->clear_context();
+                return;
             } catch (const std::exception& e) {
-                json error_response = EngineExceptionResponse(e);
-                send_response(error_response);
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
                 auto_chat_engine->clear_context();
                 return;
             }
@@ -1704,8 +1922,13 @@ void RestHandler::handle_chat(const json& request,
         bool stream = request.value("stream", false);
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
-        json options = request.value("options", json::object());
-        int length_limit = options.value("num_predict", 4096);
+        std::optional<int> raw_budget;
+        std::string budget_error, budget_param;
+        if (!parse_ollama_budget(request, /*allow_top_level_max_tokens=*/false, raw_budget, budget_error, budget_param)) {
+            send_response(OllamaErrorResponse(flm::error_model::make_error(400, budget_error, budget_param)));
+            return;
+        }
+        int length_limit = raw_budget.value_or(4096);
 
         auto load_start_time = time_utils::now();
         if (auto error = generation_model_error(model)) {
@@ -1713,13 +1936,17 @@ void RestHandler::handle_chat(const json& request,
             return;
         }
         std::string refusal;
-        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        int refusal_status = 0;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal, true, &refusal_status);
         if (!chat) {
-            send_response(OllamaErrorResponse(ModelLoadFailedResponse(model, refusal)));
+            send_response(OllamaErrorResponse(refusal_status == 400
+                ? flm::error_model::make_error(400, refusal, "model")
+                : ModelLoadFailedResponse(model, refusal)));
             return;
         }
         auto& auto_chat_engine = chat->engine;
         auto load_end_time = time_utils::now();
+        ResidencyStatsGuard stats_guard{this, chat, false};
        
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/false);
 
@@ -1727,11 +1954,8 @@ void RestHandler::handle_chat(const json& request,
         
         chat_meta_info_t meta_info;
         lm_uniform_input_t uniformed_input;
-        uniformed_input.requested_max_new_tokens =
-            normalize_requested_max_new_tokens(
-                options.contains("num_predict")
-                    ? std::optional<int>(options.at("num_predict").get<int>())
-                    : std::nullopt);
+        uniformed_input.requested_max_new_tokens = normalize_requested_max_new_tokens(raw_budget);
+        meta_info.requested_max_new_tokens = uniformed_input.requested_max_new_tokens;
         meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
         meta_info.max_prefill_len = chat->prefill_chunk;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
@@ -1745,15 +1969,19 @@ void RestHandler::handle_chat(const json& request,
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
-                    json error_response = {{"error", "Max length reached"}};
-                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
-                    send_response(error_response);
+                    const int status = meta_info.error_code ? meta_info.error_code : 400;
+                    const std::string msg = meta_info.error_message.empty() ? std::string("Max length reached") : meta_info.error_message;
+                    send_response(OllamaErrorResponse(flm::error_model::make_error(status, msg)));
                     auto_chat_engine->clear_context();
                     return;
                 }
+                stats_guard.touched = true;
+            } catch (const ModelRequestError& e) {
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
+                if (e.session_cleared()) auto_chat_engine->clear_context();
+                return;
             } catch (const std::exception& e) {
-                json error_response = EngineExceptionResponse(e);
-                send_response(error_response);
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
                 auto_chat_engine->clear_context();
                 return;
             }
@@ -1783,12 +2011,22 @@ void RestHandler::handle_chat(const json& request,
             //std::string response_text = auto_chat_engine->generate_with_prompt(meta_info, uniformed_input, length_limit, std::cout);
             std::string response_text;
             try {
-                response_text = auto_chat_engine->generate_with_prompt(
-                    meta_info, uniformed_input, length_limit, nstream,
-                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+                const auto is_cancelled = [&] { return cancellation_token && cancellation_token->cancelled(); };
+                if (!auto_chat_engine->insert(meta_info, uniformed_input, is_cancelled)) {
+                    const int status = meta_info.error_code ? meta_info.error_code : 400;
+                    const std::string msg = meta_info.error_message.empty() ? std::string("Max length reached") : meta_info.error_message;
+                    send_response(OllamaErrorResponse(flm::error_model::make_error(status, msg)));
+                    auto_chat_engine->clear_context();
+                    return;
+                }
+                stats_guard.touched = true;
+                response_text = auto_chat_engine->generate(meta_info, length_limit, nstream, is_cancelled);
+            } catch (const ModelRequestError& e) {
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
+                if (e.session_cleared()) auto_chat_engine->clear_context();
+                return;
             } catch (const std::exception& e) {
-                json error_response = EngineExceptionResponse(e);
-                send_response(error_response);
+                send_response(OllamaErrorResponse(EngineExceptionResponse(e)));
                 auto_chat_engine->clear_context();
                 return;
             }
@@ -1866,7 +2104,9 @@ void RestHandler::collect_device_state(flm::route::DeviceState& device_state) {
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
-            const auto dev = flm::backend::device_for_backend(rec->selection.backend);
+            const std::string_view dev = rec->device_class.empty()
+                ? flm::backend::device_for_backend(rec->selection.backend)
+                : std::string_view(rec->device_class);
             if (dev == "npu") device_state.warm_npu_tag = rec->tag;
             else if (dev == "gpu") device_state.warm_gpu_tag = rec->tag;
             if (i == last_chat) device_state.default_tag = rec->tag;
@@ -1891,9 +2131,16 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
     collect_device_state(device_state);
 
     struct ResidentSnap {
+        std::size_t slot = 0;
         std::string tag;
         std::string backend;
         std::string provider;
+        std::string residency_group;
+        bool calibrated = false;
+        std::uint64_t peak_mib = 0;
+        std::size_t hot_context_tokens = 0;
+        std::uint64_t idle_seconds = 0;
+        bool can_spill = false;
         bool is_default = false;
         long long effective_context_length = 0;
         bool has_live_engine = false;
@@ -1902,12 +2149,15 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         bool supports_manual_thinking_budget = false;
         std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
-    std::vector<ResidentSnap> residents;
+    std::array<std::optional<ResidentSnap>, 2> slot_residents;
+    const auto snap_now = std::chrono::steady_clock::now();
+    bool any_resident = false;
     {
         std::lock_guard lock(model_info_mutex);
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
+            any_resident = true;
             const bool live = static_cast<bool>(rec->engine);
             const long long engine_max = live ? static_cast<long long>(rec->engine->get_max_length()) : 0;
             bool has_live_traits = false;
@@ -1924,12 +2174,29 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                     has_live_traits = false;
                 }
             }
-            residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
-                                 i == last_chat, engine_max, has_live_traits,
-                                 live_continue_final, live_logprobs, live_manual_budget,
-                                 rec->diagnostic});
+            const auto snap = make_slot_snapshot(rec.get(), snap_now);
+            slot_residents[i] = ResidentSnap{
+                i, rec->tag, rec->selection.backend, rec->selection.provider,
+                rec->residency_group, rec->calibrated, rec->peak_mib,
+                snap.resident.hot_context_tokens, snap.resident.idle_seconds, snap.resident.can_spill,
+                i == last_chat, engine_max, has_live_traits,
+                live_continue_final, live_logprobs, live_manual_budget,
+                rec->diagnostic};
         }
     }
+    const std::uint64_t snap_avail_mib = any_resident ? available_host_mib() : 0;
+    auto to_slot_snapshot = [&](std::size_t idx) -> flm::residency::SlotSnapshot {
+        flm::residency::SlotSnapshot s{};
+        if (idx < slot_residents.size() && slot_residents[idx].has_value()) {
+            const auto& r = *slot_residents[idx];
+            s.occupied = true;
+            s.resident = {r.tag, r.hot_context_tokens, r.idle_seconds, r.can_spill};
+            s.calibrated = r.calibrated;
+            s.residency_group = r.residency_group;
+            s.peak_mib = r.peak_mib;
+        }
+        return s;
+    };
 
     std::vector<std::string> candidate_tags;
     if (!auto_model_allowlist.empty()) {
@@ -1980,11 +2247,21 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         const std::string family = info.contains("details") && info["details"].is_object()
             ? info["details"].value("family", std::string()) : std::string();
 
+        flm::backend::BackendTraits c_traits{};
+        bool has_traits = false;
+        try {
+            c_traits = flm::backend::BackendRegistry::instance().traits(family, sel.backend, sel.provider);
+            has_traits = true;
+        } catch (const std::exception&) {}
+        const std::string_view c_dev_class = has_traits
+            ? flm::backend::device_class_for_backend(c_traits, sel.backend)
+            : flm::backend::device_for_backend(sel.backend);
+
         flm::route::Candidate c;
         c.tag = canon;
         c.backend = sel.backend;
         c.provider = sel.provider;
-        c.device = std::string(flm::backend::device_for_backend(sel.backend));
+        c.device = std::string(c_dev_class);
         c.parameter_size_raw = info.contains("details") && info["details"].is_object()
             ? info["details"].value("parameter_size", std::string()) : std::string();
         c.parameter_size_b = flm::route::parse_parameter_size(c.parameter_size_raw);
@@ -2004,6 +2281,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                 : !c.single_turn;
         c.supports_logprobs = true;
         c.context_length = caps.context_length;
+        c.max_output_tokens = static_cast<long long>(c_traits.capabilities.max_output_tokens);
         c.installed = true;
         if (flm::route::is_auto_pool_excluded(c)) {
             if (excluded_tags_out) excluded_tags_out->push_back(c.tag);
@@ -2011,7 +2289,9 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         }
 
         std::shared_ptr<DiagnosticFrontend> matched_diag;
-        for (const auto& r : residents) {
+        for (const auto& opt_r : slot_residents) {
+            if (!opt_r) continue;
+            const auto& r = *opt_r;
             if (r.tag == c.tag && r.backend == c.backend && r.provider == c.provider) {
                 c.warm = true;
                 if (r.is_default) c.is_default = true;
@@ -2022,6 +2302,35 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                     c.supports_manual_thinking_budget = r.supports_manual_thinking_budget;
                 }
                 if (!matched_diag) matched_diag = r.diagnostic;
+            }
+        }
+        if (!c.warm) {
+            const long long c_eff_ctx = flm::context_length_for(info, ctx_length);
+            const std::uint32_t c_cfg_limit = flm::read_model_max_context_length(
+                std::filesystem::path(supported_models.get_load_path(canon)));
+            const std::uint32_t c_limit = flm::backend::effective_context_limit(c_traits, c_cfg_limit);
+            if (c_eff_ctx < 1 || (c_limit > 0 && c_eff_ctx > static_cast<long long>(c_limit))) {
+                c.residency_block_reason = "context_limit";
+                c.residency_block_detail =
+                    "Requested context length " + std::to_string(c_eff_ctx) +
+                    " for '" + c.tag + "' (backend '" + c.backend +
+                    "') exceeds maximum supported context length " + std::to_string(c_limit) + ".";
+            } else if (any_resident) {
+                const std::size_t target_slot = flm::residency::slot_for(max_loaded_models, c.device);
+                const std::size_t peer_slot = 1 - target_slot;
+                const std::string c_group = info.value("residency_group", std::string());
+                const std::uint64_t c_peak = calibrated_peak_mib(info, family, sel, c_dev_class, c_eff_ctx);
+                const auto t_snap = to_slot_snapshot(target_slot);
+                const auto p_snap = to_slot_snapshot(peer_slot);
+                const auto load_plan = flm::residency::plan_load_eviction(
+                    t_snap, p_snap, c_group, c_peak, snap_avail_mib, eviction_policy_);
+                if (load_plan.blocked) {
+                    const auto& blocked = load_plan.blocked_by_peer ? p_snap : t_snap;
+                    c.residency_block_reason = "hot_context";
+                    c.residency_block_detail = format_eviction_refusal(
+                        blocked.resident.tag, blocked.resident.hot_context_tokens,
+                        c.tag, load_plan.decision, eviction_policy_);
+                }
             }
         }
         candidates.push_back(std::move(c));
@@ -2626,7 +2935,6 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
     bool continue_final,
     const flm::route::RequestSignals& signals) const {
     flm::route::CandidateContextFit fit;
-    if (diag) fit.enforces_output_budget = diag->enforces_output_budget;
     if (signals.has_image || signals.has_audio) {
         fit.source = flm::route::ContextCheckSource::Estimated;
         fit.prompt_tokens = signals.estimated_prompt_tokens;
@@ -2711,7 +3019,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         cap_in.max_length = diag->max_length;
         cap_in.decode_cap = diag->decode_cap;
         cap_in.cap_uses_rendered_tokens = is_oga;
-        cap_in.first_token_from_prefill = (!diag->enforces_output_budget && engine_lead == 0);
+        cap_in.first_token_from_prefill = (!diag->has_backend_decode_cap && engine_lead == 0);
         const long long offered = flm::route::offered_output_tokens(cap_in);
 
         fit.source = flm::route::ContextCheckSource::Exact;
@@ -3225,9 +3533,10 @@ void RestHandler::handle_openai_route(const json& raw_request,
             // Keep named/default preview eligibility on baseline prompt-only estimated semantics (WP-57 scope is `model: "auto"`).
             signals.requested_output_tokens.reset();
             const auto caps = model_list::capabilities_of(info, ctx_length);
-            const std::string device = std::string(flm::backend::device_for_backend(sel.backend));
             const std::string family = info.contains("details") && info["details"].is_object()
                 ? info["details"].value("family", std::string()) : std::string();
+            const auto traits = flm::backend::BackendRegistry::instance().traits(family, sel.backend, sel.provider);
+            const std::string device = std::string(flm::backend::device_class_for_backend(traits, sel.backend));
             bool warm = false;
             {
                 std::lock_guard lock(model_info_mutex);
@@ -3263,7 +3572,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             std::vector<flm::route::CandidateEvaluation> evals;
             std::string filter_err;
             if (!flm::route::filter_candidates(signals, {cand}, eligible, evals, filter_err)) {
-                send_response(openai_error_json({404, "invalid_request_error", filter_err, "model", std::nullopt}));
+                send_response(openai_error_json({400, "invalid_request_error", filter_err, "model", std::nullopt}));
                 return;
             }
 
@@ -3789,14 +4098,15 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
         }
         if (!chat) {
-            if (refusal_status == 404) {
-                sink.on_error({404, "invalid_request_error", refusal, "model", std::nullopt});
+            if (refusal_status == 404 || refusal_status == 400) {
+                sink.on_error({refusal_status, "invalid_request_error", refusal, "model", std::nullopt});
             } else {
                 sink.on_error(model_load_failed_error(model, refusal));
             }
             return;
         }
         auto& auto_chat_engine = chat->engine;
+        ResidencyStatsGuard stats_guard{this, chat, false, batched};
         if (!tool_images.image.empty()) {
             const auto info = supported_models.get_model_info(chat->tag).second;
             if (auto err = tool_image_error(tool_images, tool_image_layout(info, chat->selection))) {
@@ -3893,7 +4203,16 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 std::lock_guard lock(chat->batch_mutex);
                 if (!chat->batch) {
                     chat->batch = std::make_shared<minicpm_v_q80_batch::batcher>(
-                        *model_q80, minicpm_v_batch_slots(), [chat] { chat->prompt_cache.reset(); });
+                        *model_q80, minicpm_v_batch_slots(),
+                        [chat] { chat->prompt_cache.reset(); },
+                        [this, chat](bool cleared) {
+                            if (cleared && chat->engine) {
+                                this->refresh_residency_stats(*chat, /*touch_activity=*/false);
+                            } else {
+                                chat->hot_context_tokens.store(0, std::memory_order_release);
+                                chat->can_spill.store(false, std::memory_order_release);
+                            }
+                        });
                 }
                 batch = chat->batch;
             }
@@ -3975,10 +4294,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                     std::to_string(cache_info.total_rounds - matched_rounds) + " new to prefill).");
             }
             else {
-                // cannot use cache, clear and re-insert all
+                // Defer clearing live KV until after insert() validates prompt + output capacity
+                // so a rejected HTTP 400 request never destroys the resident conversation.
                 header_print("FLM", "Prompt cache miss.");
-                header_print("FLM", "Clearing context...");
-                auto_chat_engine->clear_context();
+                meta_info.clear_context_on_miss = true;
             }
         }
 
@@ -3993,6 +4312,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         uniformed_input.raw_rgb8 = std::move(raw_rgb8);
         uniformed_input.tools = tools;
         uniformed_input.requested_max_new_tokens = budget;
+        meta_info.requested_max_new_tokens = budget;
         meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
         meta_info.max_prefill_len = chat->prefill_chunk;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
@@ -4178,6 +4498,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                     };
                 }
                 ostream.start(output_prefill(), std::move(on_flush));
+                stats_guard.touched = true;
                 sink.on_start(start);
                 header_print("FLM", "Start generating...");
                 generating = true;
@@ -4262,6 +4583,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             if (lstream) {
                 start.content_logprobs = [&lstream](const std::string& content) { return lstream->aligner().take_content(content); };
             }
+            stats_guard.touched = true;
             sink.on_start(start);
             header_print("FLM", "Start generating...");
             const auto prof_generate_start = flm_prof::now();
@@ -4507,12 +4829,18 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
 
         auto load_start_time = time_utils::now();
         std::string refusal;
-        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        int refusal_status = 0;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal, true, &refusal_status);
         if (!chat) {
-            fail(model_load_failed_error(model, refusal));
+            if (refusal_status == 400 || refusal_status == 404) {
+                fail({refusal_status, "invalid_request_error", refusal, "model", std::nullopt});
+            } else {
+                fail(model_load_failed_error(model, refusal));
+            }
             return;
         }
         auto& auto_chat_engine = chat->engine;
+        ResidencyStatsGuard stats_guard{this, chat, false};
         auto load_end_time = time_utils::now();
         // Before the request's settings reach the model: a model that runs no batch is left as it was. The backend
         // states the feature, but what is installed may still lack it (an OGA without the calls a batch needs).
@@ -4573,6 +4901,7 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
             turns[i].input.messages = std::move(messages);
             turns[i].input.raw_rgb8 = std::move(raw_rgb8);
             turns[i].input.requested_max_new_tokens = budget;
+            turns[i].meta_info.requested_max_new_tokens = budget;
             turns[i].meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
             turns[i].meta_info.max_prefill_len = chat->prefill_chunk;
         }
@@ -4582,6 +4911,7 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
         const auto batch_start_time = time_utils::now();
         try {
             batch_engine->generate_batch(turns, length_limit, [&] { return cancellation_token->cancelled(); });
+            stats_guard.touched = true;
         } catch (const ModelRequestError& error) {
             fail(model_error(error));
             if (error.session_cleared()) {
@@ -4730,8 +5060,14 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             auto [asr_tag, asr_info] = this->supported_models.get_model_info(model);
             if (asr_info.contains("details") && flm::is_qwen3_asr_family(asr_info["details"].value("family", ""))) {
                 std::string refusal;
-                auto* chat = ensure_model_loaded(model, "", &refusal);
-                if (!chat) throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);
+                int refusal_status = 0;
+                auto* chat = ensure_model_loaded(model, "", &refusal, true, &refusal_status);
+                if (!chat) {
+                    if (refusal_status == 400 || refusal_status == 404) {
+                        throw ModelRequestError(refusal_status, false, refusal, "invalid_request_error");
+                    }
+                    throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);
+                }
                 self_asr = dynamic_cast<Qwen3_ASR*>(chat->engine.get());
                 asr_chunk = chat->prefill_chunk;
             }
@@ -4894,15 +5230,16 @@ void RestHandler::handle_openai_completion(const json& request,
         const int length_limit = budget.value_or(4096);
 
         std::string refusal;
-        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        int refusal_status = 0;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal, true, &refusal_status);
         if (!chat) {
-            send_response(ModelLoadFailedResponse(model, refusal));
+            send_response((refusal_status == 400 || refusal_status == 404)
+                ? openai_error_json({refusal_status, "invalid_request_error", refusal, "model", std::nullopt})
+                : ModelLoadFailedResponse(model, refusal));
             return;
         }
         auto& auto_chat_engine = chat->engine;
-        // This shares the engine with /v1/chat/completions and replaces the
-        // conversation in it, so the chat cache no longer describes it.
-        chat->prompt_cache.reset();
+        ResidencyStatsGuard stats_guard{this, chat, false};
 
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true);
         apply_sampling_request(*auto_chat_engine, request);
@@ -4913,10 +5250,18 @@ void RestHandler::handle_openai_completion(const json& request,
         meta_info.min_tokens = value_or(request, "min_tokens", 0);
         meta_info.text_completion = true;
         input.requested_max_new_tokens = budget;
+        meta_info.requested_max_new_tokens = budget;
         header_print("FLM", "Start generating...");
         const auto is_cancelled = [&] { return cancellation_token && cancellation_token->cancelled(); };
         const auto insert = [&] {
-            return auto_chat_engine->insert(meta_info, input, is_cancelled);
+            const bool ok = auto_chat_engine->insert(meta_info, input, is_cancelled);
+            if (ok) {
+                // This shares the engine with /v1/chat/completions and replaces the
+                // conversation in it, so the chat cache no longer describes it.
+                chat->prompt_cache.reset();
+                stats_guard.touched = true;
+            }
+            return ok;
         };
 
         const auto finish_reason = [&] {
@@ -4976,25 +5321,40 @@ void RestHandler::handle_openai_completion(const json& request,
                         header_print("❌ ", "Prefill Cancelled!");
                         finalize();
                         auto_chat_engine->clear_context();
+                        chat->prompt_cache.reset();
                         return;
                     }
                     send_stream_error(PrefillFailedResponse(meta_info));
                     auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
                     return;
                 }
+            } catch (const ModelRequestError& error) {
+                send_stream_error(ModelErrorResponse(error));
+                if (error.session_cleared()) {
+                    auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
                 send_stream_error(EngineExceptionResponse(e));
                 auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
                 return;
             }
             try {
                 generate(ostream);
             } catch (const ModelRequestError& error) {
                 send_stream_error(ModelErrorResponse(error));
+                if (error.session_cleared()) {
+                    auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
+                }
                 return;
             } catch (const std::exception& e) {
                 send_stream_error(EngineExceptionResponse(e));
                 auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
                 return;
             }
             try {
@@ -5018,24 +5378,42 @@ void RestHandler::handle_openai_completion(const json& request,
                         header_print("❌ ", "Prefill Cancelled!");
                         send_response(json());
                         auto_chat_engine->clear_context();
+                        chat->prompt_cache.reset();
                         return;
                     }
                     send_response(PrefillFailedResponse(meta_info));
                     auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
                     return;
                 }
+            } catch (const ModelRequestError& error) {
+                send_response(ModelErrorResponse(error));
+                if (error.session_cleared()) {
+                    auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
                 json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
                 return;
             }
             try {
                 generate(ostream);
+            } catch (const ModelRequestError& error) {
+                send_response(ModelErrorResponse(error));
+                if (error.session_cleared()) {
+                    auto_chat_engine->clear_context();
+                    chat->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
                 json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
                 return;
             }
             std::string response_text = ss.str();

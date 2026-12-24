@@ -9,8 +9,10 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <mutex>
+#include "model_residency.hpp"
 
 #include "AutoModel/all_models.hpp"
 #ifndef FLM_NO_AUDIO
@@ -226,7 +228,7 @@ private:
         std::string backend_id;
         long long max_length = 0;
         long long decode_cap = 0;
-        bool enforces_output_budget = false;
+        bool has_backend_decode_cap = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
@@ -239,6 +241,11 @@ private:
         bool active_tool_reasoning = false;
         bool calibrated = false;
         std::string residency_group;
+        std::uint64_t peak_mib = 0;
+        std::string device_class;
+        std::atomic<std::size_t> hot_context_tokens{0};
+        std::atomic<bool> can_spill{false};
+        std::atomic<std::int64_t> last_used_ns{0};
         /// \brief --kv-spill-dir: what the model's spill file is for (tag, backend, context length, FLM version); empty = no spill
         std::string spill_identity;
         PromptCache prompt_cache;
@@ -257,6 +264,30 @@ private:
     void load_both_models(const std::string& default_tag, const std::string& second_tag);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
+    struct ResidencyStatsGuard {
+        RestHandler* self = nullptr;
+        ChatModel* chat = nullptr;
+        bool touched = false;
+        bool skip_engine_read = false;
+        ~ResidencyStatsGuard() {
+            if (self && chat) self->refresh_residency_stats(*chat, touched, skip_engine_read);
+        }
+    };
+    void refresh_residency_stats(ChatModel& chat, bool touch_activity = true,
+                                 bool skip_engine_read = false);
+    flm::residency::SlotSnapshot make_slot_snapshot(const ChatModel* chat,
+                                                    std::chrono::steady_clock::time_point now) const;
+    std::uint64_t calibrated_peak_mib(const json& info, const std::string& family,
+                                      const flm::backend::BackendSelection& sel,
+                                      std::string_view device_class,
+                                      long long effective_ctx) const;
+    flm::residency::EvictionDecision check_slot_eviction(const ChatModel& chat,
+                                                         std::chrono::steady_clock::time_point now) const;
+    static std::string format_eviction_refusal(std::string_view resident_tag,
+                                               std::size_t resident_tokens,
+                                               std::string_view requested_tag,
+                                               const flm::residency::EvictionDecision& decision,
+                                               const flm::residency::EvictionPolicy& policy);
     std::optional<json> generation_model_error(const std::string& model_tag, bool supports_auto_hint = false);
     std::optional<json> chat_model_error(const std::string& model_tag, bool supports_auto_hint = true);
     nlohmann::json build_auto_model_inventory_row();
@@ -377,6 +408,7 @@ private:
     int prefix_min_boundary = -1;
     /// \brief --kv-spill-dir / --kv-spill-max-gb: where an unloaded model's prompt snapshots wait for its reload
     flm::kv_spill::SpillDir kv_spill_;
+    flm::residency::EvictionPolicy eviction_policy_{};
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

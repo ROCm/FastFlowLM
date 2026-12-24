@@ -411,12 +411,39 @@ std::vector<ExtensionBackendKey> register_extension_backends(
     inserted.reserve(registrations.size());
     try {
         for (auto& registration : registrations) {
-            const flm::backend::BackendTraits traits{
+            flm::backend::BackendTraits traits{
                 false,
                 (registration.traits.flags &
                  FLM_BACKEND_TRAIT_SUPPORTS_PREEMPTION) != 0,
                 registration.traits.max_context_length,
             };
+            traits.capabilities.max_context_length = registration.traits.max_context_length;
+            // BackendCapabilities::device_domain defaults to kNpu for built-ins; extensions must
+            // start at kUnknown so AUTO (0) and legacy v1 structs fall back to device_for_backend().
+            traits.capabilities.device_domain = flm::backend::DeviceDomain::kUnknown;
+            if (registration.traits.struct_size >= FLM_BACKEND_TRAITS_V1_CAPABILITIES_SIZE) {
+                switch (registration.traits.device_domain) {
+                    case FLM_BACKEND_DEVICE_DOMAIN_CPU:
+                        traits.capabilities.device_domain = flm::backend::DeviceDomain::kCpu;
+                        traits.needs_npu_device = false;
+                        break;
+                    case FLM_BACKEND_DEVICE_DOMAIN_NPU:
+                        traits.capabilities.device_domain = flm::backend::DeviceDomain::kNpu;
+                        traits.needs_npu_device = true;
+                        break;
+                    case FLM_BACKEND_DEVICE_DOMAIN_GPU_HIPEP:
+                        traits.capabilities.device_domain = flm::backend::DeviceDomain::kGpuHipEp;
+                        traits.needs_npu_device = false;
+                        break;
+                    case FLM_BACKEND_DEVICE_DOMAIN_GPU_GENERIC:
+                        traits.capabilities.device_domain = flm::backend::DeviceDomain::kGpuGeneric;
+                        traits.needs_npu_device = false;
+                        break;
+                    default:
+                        break;
+                }
+                traits.capabilities.max_output_tokens = registration.traits.max_output_tokens;
+            }
             const auto behavior_flags = registration.traits.flags;
             const auto max_decode_length =
                 registration.traits.max_decode_length;

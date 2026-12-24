@@ -408,6 +408,7 @@ bool MuseGlimmer::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
     // Prefix slots: the whole prompt is saved (trim 0); a user turn opens with "<|start|>user". The slots compare
     // the hash of every <|patch|> run they hold, but know nothing of videos: a prompt with a video goes the
     // single-context way, where plan_prompt_reuse checks every item's hash.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = videos.empty() && this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;   // what this prompt leaves in the engine
