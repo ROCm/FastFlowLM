@@ -277,7 +277,9 @@ bool Qwen3_8MTP::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     // copy, so the engine moving on does not invalidate it.
     // Images never take the slot path: a staged image always expanded into image_soft_token_id rows.
     const size_t think_trim = this->enable_think ? 2 : 4;
-    this->_validate_prompt_capacity(meta_info, tokens.size(), think_trim, input.requested_max_new_tokens);
+    // Trim 0: the preamble is prefilled with the rest (see below), so it counts. The check has to refuse everything
+    // _shared_insert would, before a slot or the checkpoint below replaces the live context.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool checkpoint_covers = !checkpoint_his.empty() && checkpoint_his.size() <= tokens.size() &&
                                    std::equal(checkpoint_his.begin(), checkpoint_his.end(), tokens.begin());
     const bool slot_mode = !checkpoint_covers && host_images.empty() &&
