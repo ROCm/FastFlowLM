@@ -82,7 +82,8 @@ A request that **names** a model keeps the higher limits (32,768 tokens, 1 hour)
 Limits:
 
 - A weaker loaded model answers new `auto` requests for up to 15 minutes after its last use, even when a stronger one is installed. Every request on it restarts the 15 minutes.
-- The server counts the longest cached context of a model and when the model was last used, not when that conversation was last used. Short requests to the same model therefore keep it protected.
+- The server counts the longest context the model still holds and when the model was last used, not when that conversation was last used. Short requests to the same model therefore keep it protected while it still holds the long conversation.
+- A model keeps a limited number of conversations (`--prefix-slots`: 8 by default, 4 for `oga-hipep`, at most 32). Once newer ones have pushed the long conversation out, its tokens no longer count, and an `auto` request may unload the model before the 15 minutes are over. That conversation was already to be read again; it now also waits for the model to load.
 - Below 8,192 cached tokens a conversation can still lose its model to an `auto` request.
 
 ## Discovery (`GET /v1/models`)
