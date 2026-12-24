@@ -3,9 +3,6 @@ param([string]$Script)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-if (-not [Environment]::Is64BitOperatingSystem -or [Environment]::OSVersion.Version.Build -lt 22000) {
-    throw 'Windows 11 x64 is required.'
-}
 if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) { throw 'Provide the skill script path.' }
 
 function Test-FlmPython([string]$Exe) {
@@ -34,6 +31,7 @@ function Get-FlmPython {
     $stage = Join-Path $root ([guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $stage -Force
     try {
+        Write-Host "Downloading Python $version for the current user. The launcher will verify its checksum."
         $zip = Join-Path $stage 'python.zip'
         $url = "https://www.python.org/ftp/python/$version/python-$version-embed-amd64.zip"
         Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $zip -TimeoutSec 120
@@ -52,8 +50,7 @@ function Get-FlmPython {
     }
 }
 
-$npu = Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE '%VEN_1022&DEV_17F0%' AND ConfigManagerErrorCode = 0"
-if (-not $npu) { throw 'No working AMD XDNA2 NPU detected. Check the driver at https://fastflowlm.com/docs/install_win/' }
+& (Join-Path $PSScriptRoot 'npu.ps1')
 $python = Get-FlmPython
 # Isolated Python needs the skill scripts directory for sibling imports.
 $entry = "import os,runpy,sys; sys.argv.pop(0); sys.path.insert(0,os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0],run_name='__main__')"

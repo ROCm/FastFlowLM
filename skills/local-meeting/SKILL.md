@@ -18,10 +18,25 @@ No GPU, ROCm or container is required.
    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "scripts/run.ps1" "scripts/meeting.py" --audio "meeting.wav" --output-dir "result"
    ```
 
-   The launcher checks the NPU and driver, reuses compatible Python and FLM,
-   and downloads verified runtimes only when needed. Missing models use
-   Hugging Face with ModelScope fallback. If another FLM server holds the NPU,
-   ask the user to unload it before retrying.
+   Reuse installed Python, FLM and models. Report first-time downloads.
+   Missing models use Hugging Face with ModelScope fallback. If the NPU
+   is busy, ask the user to unload active FLM models.
+
+3. Only on `NPU_DRIVER_REQUIRED`, show the current and required versions
+   in the user's language. Ask whether to download and install the AMD NPU
+   driver via Windows Update. Mention administrator approval and a possible
+   restart. Stop on refusal or no reply. Only after explicit confirmation
+   for this installation, run this command alone from the skill directory.
+
+   ```sh
+   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "scripts/npu.ps1" -Install
+   ```
+
+   On success retry step 2 once without elevation. If a restart is needed,
+   ask the user to restart and retry. If Windows Update has no match or
+   requires manual action, share the driver guide above. Never reboot,
+   retry installation automatically, or install on any other error.
+
    FLM_EXE accepts an absolute executable path. FLM_MODEL_PATH sets the model root.
    Keep inputs local. Report failures without switching devices or providers.
 

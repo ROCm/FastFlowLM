@@ -26,20 +26,32 @@ def pages(path, key):
         page += 1
 
 
+def active_run_ids():
+    # A queued matrix can already have jobs running on individual machines.
+    seen = {os.environ["GITHUB_RUN_ID"]}
+    for status in ("queued", "in_progress"):
+        try:
+            for run in pages(f"runs?status={status}", "workflow_runs"):
+                run_id = str(run["id"])
+                if run_id not in seen:
+                    seen.add(run_id)
+                    yield run_id
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"::warning::Could not list {status} runs ({type(exc).__name__}).")
+
+
 def select_pool():
     requested = os.environ.get("RUNNER_POOL") or "auto"
     if requested != "auto":
         return requested
-    try:
-        for run in pages("runs?status=in_progress", "workflow_runs"):
-            if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
-                continue
-            for job in pages(f"runs/{run['id']}/jobs", "jobs"):
+    for run_id in active_run_ids():
+        try:
+            for job in pages(f"runs/{run_id}/jobs", "jobs"):
                 if job["status"] == "in_progress" and job.get("runner_name") == HALO:
                     print(f"{HALO} is busy with job {job['id']}. Using the shared NPU pool.")
                     return "npu-sweep"
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"::warning::Runner activity lookup failed ({type(exc).__name__}). Keeping {HALO} as preferred.")
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"::warning::Could not inspect run {run_id} ({type(exc).__name__}).")
     return "halo"
 
 
