@@ -46,6 +46,9 @@ public:
 	bool load_image_bytes(const std::string& data, image_data_t& out_image) {
 		return decode_bytes(reinterpret_cast<const uint8_t*>(data.data()), data.size(), out_image);
 	}
+	/// replace a WebP file held in `data` with a PNG of the same pixels, for decoders that read only PNG and JPEG;
+	/// any other data is left as it is. False when the WebP does not decode
+	bool webp_to_png(std::string& data);
 	/// copy 8-bit RGB pixels (HWC, 3 bytes per pixel, tightly packed) into `out_image`, as the decoders would leave them
 	bool from_rgb8(const uint8_t* rgb, int height, int width, image_data_t& out_image);
 	bool resize_image(const image_data_t& input, int target_width, int target_height, image_data_t& output);

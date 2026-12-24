@@ -849,6 +849,34 @@ bool ImageReader::save_png(const std::string& filename, const image_data_t& imag
     return out.good();
 }
 
+bool ImageReader::webp_to_png(std::string& data) {
+    if (detect_codec(reinterpret_cast<const uint8_t*>(data.data()), data.size()) != ImageCodec::Webp) {
+        return true;
+    }
+    image_data_t image;
+    if (!load_image_bytes(data, image)) {
+        return false;
+    }
+    // The PNG only carries the pixels to the next decoder in memory, so store them: compressing a photo takes seconds.
+    lodepng::State state;
+    state.info_raw.colortype = LCT_RGB;
+    state.info_png.color.colortype = LCT_RGB;
+    state.encoder.auto_convert = 0;
+    state.encoder.filter_palette_zero = 0;
+    state.encoder.filter_strategy = LFS_ZERO;
+    state.encoder.zlibsettings.btype = 0;
+    std::vector<unsigned char> png;
+    const unsigned err = lodepng::encode(png, image.pixels.data(), static_cast<unsigned>(image.width),
+                                         static_cast<unsigned>(image.height), state);
+    recycle(image);
+    if (err != 0) {
+        std::cerr << "Error: Could not encode PNG: " << lodepng_error_text(err) << std::endl;
+        return false;
+    }
+    data.assign(png.begin(), png.end());
+    return true;
+}
+
 void ImageReader::recycle(image_data_t& image) {
     if (image.pixels.size() > 0) {
         memory_pool_.recycle(std::move(image.pixels));
