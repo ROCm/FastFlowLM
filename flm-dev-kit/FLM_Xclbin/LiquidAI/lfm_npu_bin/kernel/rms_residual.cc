@@ -211,9 +211,8 @@ void rms_residual(
         _lock_release(x_prod_lock);
         _lock_release(w_prod_lock);
 
-        constexpr int VOCAB_SIZE = 65536;
         constexpr int M_PER_ROUND = 32 * 16; // 512
-        constexpr int VOCAB_SIZE_PER_ROUND = VOCAB_SIZE / D;
+        constexpr int VOCAB_SIZE_PER_ROUND = VOCAB_PADDED / D;
         constexpr int y_repeats_per_round = D / M_PER_ROUND;
 
         // Peano reorders the producer/consumer lock ops in this pipelined loop

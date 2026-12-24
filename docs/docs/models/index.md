@@ -23,7 +23,7 @@ has_children: true
 - [MedGemma](medgemma/)
 - [TranslateGemma](translategemma/)
 - [gpt-oss](gpt-oss/)
-- [LiquidAI/LFM](lfm/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later)
+- [LiquidAI/LFM](lfm/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later; `lfm2.5-tk:2.6b` v1.0.18 or later)
 - [Phi](phi/)
 - [Nanbeige](nanbeige/)
 - [Whisper](whisper/) (`whisper:medium` FLM v1.0.16 or later)

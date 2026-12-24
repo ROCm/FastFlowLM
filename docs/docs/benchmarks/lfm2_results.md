@@ -74,3 +74,24 @@ AMD Ryzen™ AI 9 370 (Strix Point) with 32 GB DRAM; performance is comparable t
 | **LFM2-2.6B**  | XDNA2    | 715	| 932	| 1107	|	1206	|	1152	|	1008	|
 
 ---
+
+## ⚡ LFM2.5-2.6B (`lfm2.5-tk:2.6b`)
+
+> **Note:**
+> - AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM, Ubuntu 24.04.
+> - FastFlowLM v1.0.18, default NPU power mode (Performance).
+> - `flm bench`, mean of 3 runs.
+
+### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **LFM2.5-2.6B**  | XDNA2    | 29.1 | 28.8 | 28.2 | 27.0 | 24.7 | 21.1 |
+
+### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **LFM2.5-2.6B**  | XDNA2    | 3773 | 4308 | 3963 | 3407 | 2724 | 1895 |
+
+---

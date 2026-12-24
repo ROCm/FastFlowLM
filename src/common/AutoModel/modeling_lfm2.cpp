@@ -103,18 +103,55 @@ std::string LFM2::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_i
 }
 
 /***********              LFM2_5_TK family            ***********/
+
+// Tool call arguments arrive as a JSON string (the OpenAI wire format): make each one an object.
+static void parse_tool_arguments(nlohmann::ordered_json& messages) {
+    for (auto& message : messages) {
+        if (!message.contains("tool_calls") || !message["tool_calls"].is_array()) {
+            continue;
+        }
+        for (auto& call : message["tool_calls"]) {
+            if (!call.contains("function") || !call["function"].contains("arguments")) {
+                continue;
+            }
+            auto& arguments = call["function"]["arguments"];
+            if (!arguments.is_string()) {
+                continue;
+            }
+            auto parsed = nlohmann::ordered_json::parse(arguments.get<std::string>(), nullptr, false);
+            if (parsed.is_object()) {
+                arguments = std::move(parsed);
+            }
+        }
+    }
+}
+
 LFM2_5_TK::LFM2_5_TK(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "LFM2_5_TK") {}
 
 void LFM2_5_TK::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
     this->setup_tokenizer(model_path);
+    this->read_think_opener();
     this->sampler.reset();
 
+    // Only the 2.6B's template writes tool calls; the 1.2B one is served without tools in its prompt.
+    const bool is_2p6b = this->chat_tmpl->source().find("<|tool_call_start|>") != std::string::npos;
+    this->lists_tools = is_2p6b;
+
     sampler_config config;
-    config.rep_penalty = 1.05;
     config.temperature = 0.1;
-    config.top_p = 0.1;
-    config.top_k = 10;
+    if (is_2p6b) {
+        // LiquidAI's generation parameters for it, no top-p or min-p cut.
+        config.rep_penalty = 1.1;
+        config.top_p = 1.0;
+        config.top_k = 50;
+        config.min_p = 0.0;
+    }
+    else {
+        config.rep_penalty = 1.05;
+        config.top_p = 0.1;
+        config.top_k = 10;
+    }
     config.freq_penalty = 0.0f;
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
@@ -128,13 +165,32 @@ void LFM2_5_TK::setup_tokenizer(std::string model_path) {
     this->tokenizer->is_doubled_encoded = true;
 }
 
+// generate() feeds the reasoning opener itself, so take its tokens from the end of the package's own prompt.
+void LFM2_5_TK::read_think_opener() {
+    nlohmann::ordered_json messages = nlohmann::ordered_json::array();
+    messages.push_back({ {"role", "user"}, {"content", "hi"} });
+    const std::string prompt = this->apply_chat_template(messages);
+    this->think_opener = this->encode_text(prompt.substr(prompt.rfind("<think>")));
+    if (this->has_bos_token && this->think_opener.front() == this->bos_token_id) {
+        this->think_opener.erase(this->think_opener.begin());
+    }
+}
+
 std::string LFM2_5_TK::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
     minja::chat_template_inputs inputs;
     minja::chat_template_options opt;
     opt.polyfill_tool_responses = false;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
-    // inputs.tools = tools;
+    if (this->lists_tools) {
+        // The 2.6B's template writes past calls itself, as name(arg='x'). minja does not know that form
+        // and would rewrite them as JSON text; the template only needs the arguments as an object.
+        opt.polyfill_tool_calls = false;
+        parse_tool_arguments(inputs.messages);
+        if (!tools.empty() && this->tools_enabled()) {
+            inputs.tools = tools;
+        }
+    }
     return this->_render_chat_template(inputs, continue_final_message, opt);
 }
 
@@ -147,8 +203,7 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
         return false;
     }
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
-        templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
-        // templated_text = this->apply_chat_template(input.messages, input.tools);
+        templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
     else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
@@ -163,9 +218,9 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
     // hardware
     int restore_idx = -1;
-    // Prefix slots. The two tokens left out ("<think>\n") are fed by generate(); the next turn does not render them.
+    // Prefix slots. The reasoning opener left out here is fed by generate(); the next turn does not render it.
     // A continued message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : 2;
+    const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : this->think_opener.size();
     if (this->_prefix_slot_mode(meta_info, tokens.size(), think_trim)) {
         return this->_prefix_text_insert(meta_info, tokens, think_trim, "<|im_start|>user", is_cancelled);
     }
@@ -177,9 +232,8 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
         this->token_history = checkpoint_his; // restore the token history to be consistent with the restored KV cache, which is crucial for correct functioning of _shared_insert's prefix-matching logic
     }
 
-    // Remove the starting reasoning placeholder appended by the chat template: "<think>\n" -> token ids 151667 708.
-    size_t n = tokens.size();
-    tokens.resize(n - think_trim);
+    // Remove the reasoning opener the chat template appended.
+    tokens.resize(tokens.size() - think_trim);
 
     bool success = this->_shared_insert(meta_info, tokens, is_cancelled, nullptr);
 
@@ -192,7 +246,7 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
 std::string LFM2_5_TK::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
     if (meta_info.preserve_prompt_tokens()) {
-        // insert() held back no "<think>\n": the message goes on from the sample insert() made
+        // insert() held back no reasoning opener: the message goes on from the sample insert() made
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
     }
     std::vector<int> sampled_tokens;
@@ -207,11 +261,10 @@ std::string LFM2_5_TK::generate(chat_meta_info_t& meta_info, int length_limit, s
 
     stop_reason_t reason = EOT_DETECTED;
 
-    // The preamble below feeds the engine two tokens but only the sampled one is
-    // counted, so the engine runs one row ahead of total_tokens (one more for
-    // the forward after an EOS). Keep that much room under MAX_L, or those
-    // forwards write past the end of the engine's KV window and corrupt it for
-    // every later request.
+    // The opener below is counted as one token even when it is two, so the engine
+    // can run one row ahead of total_tokens (one more for the forward after an
+    // EOS). Keep that much room under MAX_L, or those forwards write past the end
+    // of the engine's KV window and corrupt it for every later request.
     constexpr uint32_t kEngineLead = 2;
     if (this->total_tokens + kEngineLead >= this->MAX_L){
         header_print("WARNING", "Max length reached, stopping generation...");
@@ -225,25 +278,19 @@ std::string LFM2_5_TK::generate(chat_meta_info_t& meta_info, int length_limit, s
     std::string token_str;
     int sampled_token;
 
-    this->token_history.push_back(think_start_id);
-    this->profiler_list[DECODING_TIME].start();
-    this->_force_token(meta_info, think_start_id);
-    this->lm_engine->forward(think_start_id);
-    this->profiler_list[DECODING_TIME].stop(1);
-    token_str = this->tokenizer->run_time_decoder(think_start_id);
-    result += token_str;
-    os << token_str << std::flush;
-
-    // \n
-    this->token_history.push_back(708);
-    this->profiler_list[DECODING_TIME].start();
-    this->_force_token(meta_info, 708);
-    buffer<bf16> y = this->lm_engine->forward(708);
-    this->profiler_list[DECODING_TIME].stop(1);
-    token_str = this->tokenizer->run_time_decoder(708);
-    result += token_str;
+    // Feed the reasoning opener and show it as the start of the reply.
+    buffer<bf16> y;
+    for (int opener : this->think_opener) {
+        this->token_history.push_back(opener);
+        this->profiler_list[DECODING_TIME].start();
+        this->_force_token(meta_info, opener);
+        y = this->lm_engine->forward(opener);
+        this->profiler_list[DECODING_TIME].stop(1);
+        token_str = this->tokenizer->run_time_decoder(opener);
+        result += token_str;
+        os << token_str << std::flush;
+    }
     sampled_token = this->_sample(y, meta_info);
-    os << token_str << std::flush;
 
     this->total_tokens++;
     // the first sample after the preamble is the reply's first token, and counts toward the limit

@@ -7,6 +7,7 @@
 // Model type definitions
 #define LFM_1_2B 1
 #define LFM_2_6B 2
+#define LFM_2_5_2_6B 3
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE LFM_1_2B
@@ -42,8 +43,8 @@ constexpr int NUM_KV_HEADS = 8;
 constexpr int HIDDEN_SIZE = 8192;
 const float scale = 0.125f;
 
-#elif MODEL_TYPE == LFM_2_6B
-// 3B model parameters
+#elif MODEL_TYPE == LFM_2_6B || MODEL_TYPE == LFM_2_5_2_6B
+// 3B model parameters (LFM2.5-2.6B has the same layer shapes)
 constexpr int D = 2048;
 constexpr int NUM_ATTN_HEADS = 32;
 constexpr int NUM_KV_HEADS = 8;
@@ -51,7 +52,16 @@ constexpr int NUM_KV_HEADS = 8;
 constexpr int HIDDEN_SIZE = 10752;
 const float scale = 0.125f;
 #else
-    #error "Invalid model type. Please define MODEL_TYPE as LFM_1_2B or LFM_2_6B"
+    #error "Invalid model type. Please define MODEL_TYPE as LFM_1_2B, LFM_2_6B or LFM_2_5_2_6B"
+#endif
+
+// lm_head shape. The kernel emits whole D-wide rounds, so a vocabulary that is not a multiple of D is padded.
+#if MODEL_TYPE == LFM_2_5_2_6B
+constexpr int VOCAB_PADDED = ((128000 + D - 1) / D) * D; // 129024
+constexpr bool LM_HEAD_HAS_MIN = true;                    // true Q4_1: w = s * scale + min
+#else
+constexpr int VOCAB_PADDED = 65536;
+constexpr bool LM_HEAD_HAS_MIN = false;                   // signed Q4_0 nibbles, min is 0
 #endif
 
 #define GLU_SLICE 1024

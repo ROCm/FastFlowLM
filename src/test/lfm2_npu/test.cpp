@@ -13,7 +13,8 @@ flm_rt::device npu_device_global;
 // Model-specific factory function for Llama family and DeepSeek_r1_8b
 inline std::pair<std::string, std::unique_ptr<AutoModel>> get_lfm2_model(const std::string& model_tag) {
     static std::unordered_set<std::string> lfm2Tags = {
-        "lfm2", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b", "lfm2-trans:2.6b"
+        "lfm2", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b", "lfm2.5-tk:2.6b",
+        "lfm2-trans:2.6b"
     };
 
     std::unique_ptr<AutoModel> auto_chat_engine = nullptr;
