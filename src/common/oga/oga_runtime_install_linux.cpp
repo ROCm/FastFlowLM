@@ -48,20 +48,20 @@ constexpr std::string_view kMarkerOwner = "FastFlowLM";
 constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 /// \note Linux packages carry no file version, so no minimum EP version is set. The version below
-///       names the install folder (flm-0.5.6), so an installed flm-0.5.5 stays in use as it is.
+///       names the install folder (flm-0.5.7), so an installed flm-0.5.6 stays in use as it is.
 ///       The Windows installer pins its own release and is not changed here.
 const HipEpRuntimeRelease& BuiltInRelease() {
     static const HipEpRuntimeRelease release{
-        "0.5.6",
-        "hipep_0.5.6_linux.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.6/hipep_0.5.6_linux.zip",
-        1020572745ULL,
-        2260243441ULL,
-        "aa9748ad633bfb852b3299bfbeac252b496030fcb3f7c2bbe1b4c3e95d429044",
+        "0.5.7",
+        "hipep_0.5.7_linux.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.7/hipep_0.5.7_linux.zip",
+        1015540092ULL,
+        2251492036ULL,
+        "ef346053d8074e84c4bfa2ec9fcaa43e093729b7b66aa3e6930ca8ce9586e1f1",
         std::nullopt,
-        // glibc of ubuntu-latest (Ubuntu 26.04), the host that builds the pinned archive.
-        // Lower this in the same change that pins a zip built on an older distribution.
-        "2.43",
+        // glibc of Ubuntu 24.04: the libraries of the pinned archive need no newer symbol version.
+        // Check this again in the change that pins another zip.
+        "2.39",
         {},
     };
     return release;
@@ -548,8 +548,8 @@ void EnsureGlibc(const Hooks& hooks) {
     if (GlibcSatisfies(host, required)) return;
     throw HostGlibcTooOld("this hip-ep package needs glibc " + required +
                           " or newer; this host reports glibc '" + host +
-                          "'. The automatic install on Linux supports Ubuntu 26.04 or later. On an older system, "
-                          "such as Ubuntu 24.04, Ubuntu 25.10 or Debian 13, set HIPEP_PKG_ROOT to a hip-ep package "
+                          "'. The automatic install on Linux supports Ubuntu 24.04 or later. On an older system, "
+                          "such as Ubuntu 22.04 or Debian 12, set HIPEP_PKG_ROOT to a hip-ep package "
                           "built for this host. The download was not started");
 }
 
