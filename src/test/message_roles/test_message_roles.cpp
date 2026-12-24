@@ -169,7 +169,7 @@ void test_normalize() {
     const message_role_support plain{false, true, true};
     const message_role_support strict{false, false, true};
     const message_role_support harmony{true, false, true};
-    const message_role_support alternating{false, false, false};  // Gemma 3
+    const message_role_support alternating{false, false, false, false};  // Gemma 3
 
     // a leading developer message becomes system
     auto out = flm::chat::normalize_messages(json::array({msg("developer", RULE), msg("user", "Hi")}), plain);
@@ -437,6 +437,36 @@ void test_models() {
     CHECK(g3_two_tools.find("\"content\": \"OK\"") != std::string::npos);
     CHECK(g3_two_tools.find("\"content\": \"DONE\"") != std::string::npos);
     CHECK(g3_two_tools.find("\"content\": \"OK\"") < g3_two_tools.find("\"content\": \"DONE\""));
+
+    // typed-part array, null/missing content, and image parts in tool results on Gemma 3
+    const json tool_array = {{"role", "tool"}, {"tool_call_id", "c1"},
+                             {"content", json::array({{{"type", "text"}, {"text", "O"}},
+                                                      {{"type", "text"}, {"text", "K"}}})}};
+    const std::string g3_tool_array = gemma3.prompt(json::array({msg("user", "Check."), tool_call_msg, tool_array}));
+    CHECK(g3_tool_array.find("\"content\": \"OK\"") != std::string::npos);
+    CHECK(g3_tool_array.find("\"type\": \"text\"") == std::string::npos);
+
+    const json tool_null = {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", nullptr}};
+    const json tool_missing = {{"role", "tool"}, {"tool_call_id", "c1"}};
+    for (const json& empty_tool : {tool_null, tool_missing}) {
+        const std::string g3_empty = gemma3.prompt(json::array({msg("user", "Check."), tool_call_msg, empty_tool}));
+        CHECK(g3_empty.find("\"content\": \"\"") != std::string::npos);
+        CHECK(g3_empty.find("\"content\": null") == std::string::npos);
+    }
+
+    const json tool_image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
+    const json tool_with_img = {{"role", "tool"}, {"tool_call_id", "c1"},
+                                {"content", json::array({{{"type", "text"}, {"text", "snap"}}, tool_image})}};
+    const message_role_support gemma3_roles = flm::chat::probe_message_roles(
+        [&](const json& m) { return gemma3.render(m); });
+    const json g3_norm_img = flm::chat::normalize_messages(
+        json::array({msg("user", "Check."), tool_call_msg, tool_with_img}), gemma3_roles);
+    CHECK(g3_norm_img.size() == 3);
+    CHECK_EQ(g3_norm_img[2]["role"].get<std::string>(), "user");
+    CHECK(g3_norm_img[2]["content"].is_array() && g3_norm_img[2]["content"].size() == 2);
+    CHECK(g3_norm_img[2]["content"][0]["text"].get<std::string>().find("\"content\": \"snap\"") != std::string::npos);
+    CHECK(g3_norm_img[2]["content"][0]["text"].get<std::string>().find("base64") == std::string::npos);
+    CHECK_EQ(g3_norm_img[2]["content"][1]["type"].get<std::string>(), "image_url");
 
     // a conversation that only grows renders a growing prompt: the earlier turns render the same each time,
     // including one with a later instruction (nothing is moved to the system message at the top)

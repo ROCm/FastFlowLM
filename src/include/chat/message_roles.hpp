@@ -194,9 +194,27 @@ inline void polyfill_tool_message(nlohmann::ordered_json& message) {
     message["role"] = "user";
     json obj = {{"tool_response", json::object()}};
     if (message.contains("name")) obj["tool_response"]["tool"] = message.at("name");
-    obj["tool_response"]["content"] = message.contains("content") ? message.at("content") : json(nullptr);
+    json content = message.contains("content") ? message.at("content") : json("");
+    json media = json::array();
+    if (content.is_array()) {
+        std::string text;
+        for (const auto& part : content) {
+            if (part.is_object() && part.value("type", "") == "text") text += part.value("text", "");
+            else media.push_back(part);
+        }
+        content = std::move(text);
+    } else if (content.is_null()) {
+        content = "";
+    }
+    obj["tool_response"]["content"] = std::move(content);
     if (message.contains("tool_call_id")) obj["tool_response"]["tool_call_id"] = message.at("tool_call_id");
-    message["content"] = obj.dump(2);
+    if (media.empty()) {
+        message["content"] = obj.dump(2);
+    } else {
+        const json text_part = {{"type", "text"}, {"text", obj.dump(2)}};
+        media.insert(media.begin(), text_part);
+        message["content"] = std::move(media);
+    }
     message.erase("name");
     message.erase("tool_call_id");
 }
@@ -258,8 +276,9 @@ inline std::vector<placement> place_instruction_messages(nlohmann::ordered_json&
 /// \param original_indices if set, receives the request index of each normalized message
 /// \return the messages with instruction messages placed (place_instruction_messages), merged into one message with
 ///         typed content, a blank line between the texts: consecutive instruction messages of the same role, a
-///         <system-reminder> turn and the user messages next to it, and consecutive user messages when the template
-///         does not accept two in a row; earlier reasoning is removed from assistant messages
+///         <system-reminder> turn and the user messages next to it, `tool` messages rewritten as `user` messages when
+///         the template accepts neither consecutive user turns nor native `tool` turns, and consecutive user messages
+///         when the template does not accept two in a row; earlier reasoning is removed from assistant messages
 /// \throws message_error when a message cannot be placed (place_instruction_messages)
 inline nlohmann::ordered_json normalize_messages(nlohmann::ordered_json messages, const message_role_support& support,
                                                  std::vector<std::size_t>* original_indices = nullptr) {
