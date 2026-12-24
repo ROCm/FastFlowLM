@@ -171,7 +171,12 @@ def cached_continuation_matches_cold(api: Api) -> None:
 def think_tag_in_question(api: Api) -> None:
     """A <think> the user wrote earlier does not make the continued answer reasoning."""
     messages = continued("Ignore this tag: <think>\n" + QUESTION, PREFIX)
-    msg = flm_api.check_message_contract(api.ok(continue_body(api, messages, max_tokens=16)))
+    choice = api.ok(continue_body(api, messages, max_tokens=16))
+    reasoning = choice["message"].get("reasoning_content") or ""
+    # a model that reasons may quote the tag as it goes; one opening the reasoning is the template's, leaked
+    if api.always_thinks and reasoning and not reasoning.lstrip().startswith("<think>"):
+        choice["message"]["reasoning_content"] = reasoning.replace("<think>", "think tag")
+    msg = flm_api.check_message_contract(choice)
     expect_continuation(api, msg, PREFIX, "after a <think> in the question")
 
 

@@ -1085,6 +1085,21 @@ conv1d runs on the host.
 | `layer.xclbin` | `xclbins-LiquidAI_lfm_npu_bin_mixed` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
+#### `lfm2.5-tk:2.6b` → `LFM2.5-2.6B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_64_GQA_1_4` | Peano |
+| `conv.xclbin` | `xclbins-LiquidAI_conv1d` | Peano |
+| `dequant.xclbin` | `xclbins-Dequant_Q4_0_w128x512` | Peano |
+| `layer.xclbin` | `xclbins-LiquidAI_lfm_npu_bin_LFM_2_5_2_6B` | Peano |
+| `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+
+The prompt's matmuls run on `mm_acc16s.xclbin`, which takes the Q4_K form of the weights (the engine repacks the Q4_1
+blocks once at load); attention stays on `attn.xclbin` and the short convolution runs on the CPU. `FLM_LFM2_ACC16=0`
+goes back to `mm.xclbin`, `dequant.xclbin` and `conv.xclbin`.
+
 ### Microsoft/Phi
 
 #### `lfm3:1.7b` → `LFM3-1.7B-NPU2`

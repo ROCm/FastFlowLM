@@ -256,6 +256,7 @@ void HttpSession::read_request() {
     res_ = {};
     chat_request = {};
     route_header_.clear();
+    warning_header_.clear();
     parser_.emplace();
     parser_->body_limit(server_.get_max_body_size_bytes());
     arm_deadline(server_.idle_timeout_, requests_ > 0);
@@ -499,13 +500,19 @@ void HttpSession::prepare_response_headers(http::response_header<>& headers, boo
     const auto id = new_http_request_id();
     headers.set("x-request-id", id.data());
     const bool has_route = !preflight && !route_header_.empty() && headers.result_int() == 200;
+    const bool has_warning = !preflight && !warning_header_.empty() && headers.result_int() == 200;
     if (has_route) {
         headers.set("x-flm-route", route_header_);
     }
+    if (has_warning) {
+        headers.set("x-flm-warning", warning_header_);
+    }
     if (!preflight && !origin.empty() && headers.count(http::field::access_control_allow_origin)) {
         // Expose-Headers is a list: add an entry without replacing any already exposed fields.
-        headers.insert(http::field::access_control_expose_headers,
-                       has_route ? "x-request-id, x-flm-route" : "x-request-id");
+        std::string exposed = "x-request-id";
+        if (has_route) exposed += ", x-flm-route";
+        if (has_warning) exposed += ", x-flm-warning";
+        headers.insert(http::field::access_control_expose_headers, exposed);
     }
 
     const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
@@ -931,8 +938,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
     const bool is_chat_completions = key == "POST /v1/chat/completions" && classify_chat_;
     const bool is_chat = is_chat_completions || ((key == "POST /v1/messages" || key == "POST /v1/responses") && classify_chat_);
+    const bool is_auto_routable =
+        (key == "POST /v1/chat/completions" || key == "POST /v1/messages" || key == "POST /v1/responses") && prepare_chat_;
     const bool is_route_preview = key == "POST /v1/route";
-    if (is_chat && !req.body().empty() && !session->chat_request.parsed) {
+    if ((is_chat || is_auto_routable) && !req.body().empty() && !session->chat_request.parsed) {
         flm_prof::scope prof_parse("srv.json_parse");
         try {
             session->chat_request.body = json::parse(req.body());
@@ -1201,7 +1210,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         return true;
     };
 
-    if (is_chat_completions && prepare_chat_ && !chat_parse_error) {
+    if (is_auto_routable && !chat_parse_error) {
+        session->chat_request.route_path = path;
         auto admit_shared = std::make_shared<decltype(admit_task)>(std::move(admit_task));
         bool sync_deferred = true;
         const bool async_pending = prepare_chat_(

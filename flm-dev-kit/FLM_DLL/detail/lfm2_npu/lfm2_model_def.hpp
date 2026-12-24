@@ -101,10 +101,18 @@ struct lfm2_desc {
     uint32_t num_kv_heads = 0;
     uint32_t intermediate_size = 0;
     uint32_t vocab_size = 0;
+    /// @brief the lm_head kernel writes whole D-wide rounds, so its matrix and
+    ///        logits are padded to a multiple of D.
+    uint32_t vocab_padded = 0;
+    /// @brief the 128000-word lm_head is a true Q4_1 (w = u * scale + min); the
+    ///        65536-word ones have no min. Matches the kernel's LM_HEAD_HAS_MIN.
+    bool lm_head_has_min = false;
 
-    /// @brief RoPE table, attention-layer positions and the minimum context,
-    ///        all picked by intermediate size.
+    /// @brief RoPE table, attention-layer positions and the minimum context.
+    ///        The last two are picked by intermediate size.
     const f32* inv_freq = nullptr;
+    /// @brief holds the RoPE table of a checkpoint whose theta is not 1e6.
+    std::vector<f32> inv_freq_custom;
     const int* attn_layer_idxs = nullptr;
     int total_attn_layers = 0;
     mha_type_t mha_type = mha_d64_q4;
@@ -164,10 +172,12 @@ struct lfm2_desc {
         DV = DH * num_kv_heads;
         intermediate_size = config.get("intermediate_size");
         vocab_size = config.get("vocab_size");
+        vocab_padded = (vocab_size + D - 1) / D * D;
+        lm_head_has_min = vocab_size == 128000;
 
-        // The RoPE table, the attention-layer positions and the minimum context
-        // are all keyed off the intermediate size, which is what distinguishes
-        // the 1.2B and 2.6B checkpoints from each other.
+        // The attention-layer positions and the minimum context are keyed off
+        // the intermediate size, which is what distinguishes the 1.2B and 2.6B
+        // checkpoints from each other.
         if (intermediate_size == 8192) {
             inv_freq = inv_freq_1_2b;
             attn_layer_idxs = lfm2_1_2b_attn_layer_idxs;
@@ -182,6 +192,16 @@ struct lfm2_desc {
         }
         else {
             throw std::runtime_error("Unsupported intermediate size: " + std::to_string(intermediate_size));
+        }
+
+        // The tables above are for theta = 1e6; LFM2.5-2.6B uses 1e7.
+        const f32 rope_theta = config.get<f32>("rope_theta", 1e6f);
+        if (rope_theta != 1e6f) {
+            inv_freq_custom.resize(DH / 2);
+            for (uint32_t j = 0; j < DH / 2; j++) {
+                inv_freq_custom[j] = (f32)std::pow((double)rope_theta, -2.0 * j / DH);
+            }
+            inv_freq = inv_freq_custom.data();
         }
 
         // o_proj and shortconv.out_proj must be the same shape for them to share
@@ -205,7 +225,7 @@ struct lfm2_desc {
         std::cout << "==============================================" << std::endl;
         )
 
-        lm_head = weight_desc_t(flm_q41, {D, vocab_size}, "lm_head.weight");
+        lm_head = weight_desc_t(flm_q41, {D, vocab_padded}, "lm_head.weight");
         final_norm = weight_desc_t(flm_bf16, {D}, "model.norm.weight");
         // both own their buffer outright, so their offset is trivially 0
         lm_head.indp();
@@ -517,6 +537,30 @@ struct lfm2_desc {
         }
     }
 
+    /// @brief Rewrites a true Q4_1 lm_head for the matvec kernel, which reads
+    ///        signed nibbles s = u - 8 and adds min' * sum(x) per 32-column
+    ///        group, so min' = min + 8 * scale. `dst` is zero-filled and padded,
+    ///        and the padded rows stay zero.
+    void lm_head_to_signed(buffer<u8>& dst, const buffer<u8>& src) {
+        constexpr int GROUPS = 8 * 32;  // 32 rows x 8 column groups per block
+        constexpr size_t BF16_BYTES = GROUPS * sizeof(bf16);
+        const size_t block_bytes = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, lm_head.dtype);
+        assert(src.size() <= dst.size());
+        memcpy(dst.data(), src.data(), src.size());
+
+        for (size_t offset = 0; offset < src.size(); offset += block_bytes) {
+            u8* block = dst.data() + offset;
+            bf16* scales = (bf16*)block;
+            bf16* mins = (bf16*)(block + BF16_BYTES);
+            for (int i = 0; i < GROUPS; i++) {
+                mins[i] = (bf16)((f32)mins[i] + 8.0f * (f32)scales[i]);
+            }
+            for (size_t i = 2 * BF16_BYTES; i < block_bytes; i++) {
+                block[i] ^= 0x88;  // flip the top bit of both nibbles: u -> u - 8
+            }
+        }
+    }
+
     /// @brief Loads the output projection and the final norm.
     void load_head_weights(Q4NX& q4nx, buffer<u8>& lm_head_weights, buffer<bf16>& final_rms_weight) {
         {
@@ -531,7 +575,14 @@ struct lfm2_desc {
             LOG_VERBOSE(1, "Loading lm_head weights");
             buffer<u8> w_lm_head;
             q4nx.load_weights(w_lm_head, lm_head.name);
-            reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
+            if (lm_head_has_min) {
+                buffer<u8> w_signed(lm_head.get_size());
+                lm_head_to_signed(w_signed, w_lm_head);
+                reorder_cpy(lm_head_weights.data(), w_signed, D, lm_head.dtype);
+            }
+            else {
+                reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
+            }
             lm_head_weights.sync_to_device();
             lm_head.load();
         }

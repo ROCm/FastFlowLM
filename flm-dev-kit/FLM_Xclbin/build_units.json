@@ -622,11 +622,13 @@
     "LiquidAI/lfm_npu_bin": {
       "model_types": [
         "LFM_1_2B",
-        "LFM_2_6B"
+        "LFM_2_6B",
+        "LFM_2_5_2_6B"
       ],
       "artifacts": [
         "xclbins-LiquidAI_lfm_npu_bin_LFM_1_2B",
-        "xclbins-LiquidAI_lfm_npu_bin_LFM_2_6B"
+        "xclbins-LiquidAI_lfm_npu_bin_LFM_2_6B",
+        "xclbins-LiquidAI_lfm_npu_bin_LFM_2_5_2_6B"
       ]
     },
     "LiquidAI/lfm_npu_bin_mixed": {

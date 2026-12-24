@@ -49,9 +49,13 @@ struct RequestSignals {
     bool has_tool_history = false;        ///< role=="tool"/"function" or non-empty tool_calls in messages
     bool has_history = false;             ///< multi-turn history (assistant/tool turns, continuation, or >1 user msg)
     bool requires_multi_turn = false;  ///< assistant history or an assistant continuation
+    bool needs_continue_final = false;  ///< continue_final_message == true
+    bool needs_logprobs = false;  ///< logprobs == true or non-null top_logprobs
+    bool needs_manual_thinking_budget = false;  ///< Anthropic thinking.budget_tokens requested
     bool stream = false;
     bool has_system = false;
     long long estimated_prompt_tokens = 0;
+    long long estimated_prompt_tokens_min = 0;  ///< optimistic byte/4 floor when non-ASCII text inflates the cold estimate
     bool prompt_tokens_exact = false;
     std::optional<long long> requested_output_tokens;
 };
@@ -178,6 +182,9 @@ struct Candidate {
     bool audio = false;
     bool thinking = false;
     bool single_turn = false;        ///< catalog label includes "single-turn"
+    bool supports_continue_final = true;  ///< false for built-in gpt-oss and single-turn models
+    bool supports_logprobs = true;        ///< from warm renderer when resident, else true
+    bool supports_manual_thinking_budget = false;  ///< true only for Qwen3 native NPU (flm)
     long long context_length = 0;
     bool installed = false;          ///< locally Ready on disk
     bool warm = false;               ///< resident on its device with matching backend/provider
@@ -220,8 +227,11 @@ struct RouteResult {
     std::string model;
     std::string rule;
     std::vector<std::string> reasons;
+    std::vector<std::string> warnings;
     std::vector<CandidateEvaluation> evaluations;
     std::string error_message;
+    int error_status = 404;  ///< 400 when >=1 usable chat model exists but cannot satisfy hard requirements; 404 when 0 usable models exist
+    bool thinking_budget_degraded = false;  ///< true when manual thinking.budget_tokens fell back to budget=0
 };
 
 struct AutoCapabilities {
@@ -302,7 +312,8 @@ RequestClass classify_request(const RequestSignals& signals,
 
 /// \brief Extract deterministic routing signals from a validated OpenAI Chat Completions body.
 /// Never counts base64 image/audio payloads as prose tokens.
-RequestSignals extract_request_signals(const ojson& request, bool tools_effective);
+RequestSignals extract_request_signals(const ojson& request, bool tools_effective,
+                                       bool needs_manual_thinking_budget = false);
 
 /// \brief Build the bounded text-only state string for d3 from this request's system/developer
 ///        text and last user message, truncated cleanly on UTF-8 codepoint boundaries.
@@ -335,9 +346,14 @@ constexpr bool model_family_supports_raw_image(std::string_view family) {
 
 /// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
 /// When exclude_auto_ineligible is true, single-turn and dedicated packages are excluded upstream.
+/// Optional outputs: error_status_out (400 on hard capability/context mismatch with >=1 considered model,
+/// 404 when 0 usable models), warnings_out (Tier-1 soft degradation / uncertain-estimate notices),
+/// and excluded_installed_tags (named in 0-usable-model 404 diagnostics).
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
-                       std::string& error_message, bool exclude_auto_ineligible = false);
+                       std::string& error_message, bool exclude_auto_ineligible = false,
+                       int* error_status_out = nullptr, std::vector<std::string>* warnings_out = nullptr,
+                       const std::vector<std::string>& excluded_installed_tags = {});
 
 /// \brief Whether querying d3 can change the selected model over this eligible set.
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
@@ -350,12 +366,14 @@ RouteResult select_route_from_eligible(const RequestSignals& signals,
                                        std::vector<CandidateEvaluation> evaluations,
                                        const DeviceState& device_state,
                                        const RouteSettings& settings,
-                                       std::string_view decision_fallback_reason = {});
+                                       std::string_view decision_fallback_reason = {},
+                                       std::vector<std::string> warnings = {});
 
 /// \brief Pure routing selector: filters candidates, applies rule table or rules-only fallback,
-///        and returns the chosen canonical tag, rule id, reasons, and diagnostics.
+///        and returns the chosen canonical tag, rule id, reasons, warnings, and diagnostics.
 RouteResult select_route(const RequestSignals& signals, const std::optional<DecisionAnswer>& decision,
                          const std::vector<Candidate>& all_candidates, const DeviceState& device_state,
-                         const RouteSettings& settings, std::string_view decision_fallback_reason = {});
+                         const RouteSettings& settings, std::string_view decision_fallback_reason = {},
+                         const std::vector<std::string>& excluded_installed_tags = {});
 
 }  // namespace flm::route

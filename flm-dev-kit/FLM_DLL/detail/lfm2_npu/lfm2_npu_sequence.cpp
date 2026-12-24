@@ -346,7 +346,7 @@ lfm2_npu_sequence::lfm2_npu_sequence(lfm2_desc& desc, LM_Config config, uint32_t
     this->MAX_L = MAX_L;
     HIDDEN_SIZE = config.get("intermediate_size");
     kv_cache_size = MAX_L * (DK + DV);
-    vocab_size = config.get("vocab_size");
+    vocab_padded = desc.vocab_padded;
 
     K03_offset = 0;
     K47_offset = kv_cache_size / 4;
@@ -686,13 +686,13 @@ void lfm2_npu_sequence::gen_lm_head_seq(npu_sequence* seq){
         sizeof(bf16), lm_head_y_arg_idx,
         S2MM, IT0,  bd_15, it_channel_1,
         {0, 0, 0, 0},
-        {1, 1, 1, vocab_size},
+        {1, 1, 1, vocab_padded},
         {0, 0, 0, 1},
         -1, 0, true
     );
     // send weights
 
-    _move_weights(seq, vocab_size, D, desc->lm_head);
+    _move_weights(seq, vocab_padded, D, desc->lm_head);
 
     // wait for y
     seq->npu_dma_wait(

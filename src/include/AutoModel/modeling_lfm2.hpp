@@ -42,10 +42,14 @@ public:
 
 class LFM2_5_TK : public AutoModel {
 private:
-    int think_start_id = 64400;
-    int think_end_id = 64401;
+    // The tokens that end the generation prompt and open the reply's reasoning:
+    // "<think>\n" for the 1.2B package, "<think>" for the 2.6B.
+    std::vector<int> think_opener;
+    // Set for the 2.6B: tools go into its prompt.
+    bool lists_tools = false;
 
     void setup_tokenizer(std::string model_path);
+    void read_think_opener();
     inline std::string _replace_space(std::string& text){
         static std::string to_replace = "Ġ";
         static std::string replace_with = " ";

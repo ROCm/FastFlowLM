@@ -21,7 +21,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [gpt-oss](gpt-oss_results/)
 - [Decision 3.0 (d3)](d3_results/)
 - [Decision d1 (d1, d1-omni)](d1_results/) (FLM v1.0.16 or later; `d1:2b`, `d1-omni:600m` and `d1:3b` 1.0.17)
-- [LiquidAI/LFM2](lfm2_results/)
+- [LiquidAI/LFM2](lfm2_results/) (`lfm2.5-tk:2.6b` FLM v1.0.18 or later)
 - [LiquidAI/LFM3](lfm3_results/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later)
 - [Microsoft/Phi4](phi4_results/)
 - [Nanbeige4.1](nanbeige4.1_results/)

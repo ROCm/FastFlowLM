@@ -327,15 +327,12 @@ inline void _prepare_conv_in(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>
         }
     }
 
-    int t_end = L_begin + L_effective;
-    if (t_end % 2 == 0) { // even time index, only in kv cache [0]s
-        memcpy(kv_cache.data(), tensor_dest[L_effective + 2 - 1].data(), D * sizeof(bf16));
-        memcpy(kv_cache.data() + D, tensor_dest[L_effective + 2 - 2].data(), D * sizeof(bf16));
-    }
-    else{
-        memcpy(kv_cache.data() + D, tensor_dest[L_effective + 2 - 1].data(), D * sizeof(bf16));
-        memcpy(kv_cache.data(), tensor_dest[L_effective + 2 - 2].data(), D * sizeof(bf16));
-    }
+    // Keep the last two rows for the next call. Token t lives in slot t % 2, as in the decode sequence.
+    const int t_end = L_begin + L_effective;
+    const int second_last_slot = t_end % 2;
+    const int last_slot = (t_end + 1) % 2;
+    memcpy(kv_cache.data() + second_last_slot * D, tensor_dest[L_effective].data(), D * sizeof(bf16));
+    memcpy(kv_cache.data() + last_slot * D, tensor_dest[L_effective + 1].data(), D * sizeof(bf16));
     kv_cache.sync_to_device();
 }
 

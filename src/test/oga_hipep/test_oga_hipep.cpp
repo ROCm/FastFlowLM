@@ -2828,6 +2828,48 @@ void TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt() {
     TEST_REQUIRE(fixture.downloads == 1);
 }
 
+void TestAFailedDownloadFallsBackToASkippedHipEpOnlyWhenNoOtherQualifies() {
+    RuntimeInstallFixture fixture;
+    const auto skipped = fixture.local.path / "hip-ep" / "2.0";
+    const auto older = fixture.local.path / "hip-ep" / "1.0";
+    MakePackage(skipped);
+    MakePackage(older);
+    std::filesystem::copy_file("C:\\Windows\\System32\\version.dll", skipped / "bin" / "hipgpu.dll",
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto version = flm::oga::ReadFileVersion(skipped / "bin" / "hipgpu.dll");
+    TEST_REQUIRE(version.has_value());
+    // The other package needs a file version of its own, so that only 2.0 is on the list.
+    bool distinct = false;
+    for (const char* file : {"kernel32.dll", "ntdll.dll", "msvcp140.dll"}) {
+        std::error_code error;
+        std::filesystem::copy_file(std::filesystem::path("C:\\Windows\\System32") / file, older / "bin" / "hipgpu.dll",
+                                   std::filesystem::copy_options::overwrite_existing, error);
+        if (error) continue;
+        const auto other = flm::oga::ReadFileVersion(older / "bin" / "hipgpu.dll");
+        distinct = other && !(flm::oga::AtLeast(*other, *version) && flm::oga::AtLeast(*version, *other));
+        if (distinct) break;
+    }
+    TEST_REQUIRE(distinct);
+
+    fixture.release.minimum_ep_version = flm::oga::FileVersion{99, 0, 0, 0};
+    fixture.release.skipped_ep_versions = {*version};
+    auto hooks = fixture.Hooks();
+    hooks.download = [&](const download_utils::DownloadRequest&, std::function<void(double)>) {
+        ++fixture.downloads;
+        return false;
+    };
+
+    // Neither package meets the release's minimum, and the download fails: 2.0 is the newer
+    // folder, but its hip-ep is passed over while 1.0 qualifies.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks).bin == older / "bin");
+    TEST_REQUIRE(fixture.downloads == 1);
+
+    // With nothing else installed, the passed-over package is used rather than none.
+    std::filesystem::remove_all(older);
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks).bin == skipped / "bin");
+    TEST_REQUIRE(fixture.downloads == 2);
+}
+
 void TestAutoInstallRejectsAnArchiveWithTheWrongHash() {
     RuntimeInstallFixture fixture;
     auto hooks = fixture.Hooks();
@@ -3936,6 +3978,7 @@ int main(int argc, char** argv) {
     RUN(TestAutoInstallStopsWhenDownloadReturnsFalse);
     RUN(TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum);
     RUN(TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt);
+    RUN(TestAFailedDownloadFallsBackToASkippedHipEpOnlyWhenNoOtherQualifies);
     RUN(TestAutoInstallRejectsAnArchiveWithTheWrongHash);
     RUN(TestAutoInstallCleansFailedExtractionAndCanRetry);
     RUN(TestAutoInstallRejectsAnInvalidExtractedLayoutWithoutPromotingIt);

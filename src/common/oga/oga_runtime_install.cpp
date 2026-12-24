@@ -43,23 +43,22 @@ constexpr std::string_view kMarkerOwner = "FastFlowLM";
 constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 const HipEpRuntimeRelease& BuiltInRelease() {
-    // hip-ep v0.5.5 is the first release with ROCm/hip-ep#1877 (the one-row batch MatMul fold and
-    // the GEMM family reuse that the MiniCPM-V batch path is measured with). Its hipgpu.dll states
-    // 0.5.4.0, as that of v0.5.4 does, so the minimum stays 0.5.4: a minimum of 0.5.5 would refuse
-    // this very package. An installed 0.5.4 is therefore used as it is, and the version below
-    // names the install folder (flm-0.5.5), which is how the two are told apart on disk.
+    // hip-ep v0.5.7, which ships onnxruntime-genai 0.20.0. Its hipgpu.dll states 0.5.7.0, and that
+    // is the minimum: a machine with an older package downloads this one into flm-0.5.7 at its
+    // next oga-hipep load, and uses an installed one only when the download fails
+    // (InstallManagedPackage).
     static const HipEpRuntimeRelease release{
-        "0.5.5",
-        "amdgpu-0.5.5.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.5/amdgpu-0.5.5.zip",
-        155251582ULL,
-        369553542ULL,
-        "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
-        FileVersion{0, 5, 4, 0},
+        "0.5.7",
+        "amdgpu-0.5.7.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.7/amdgpu-0.5.7.zip",
+        155444567ULL,
+        391689956ULL,
+        "36a0c1c4553cc6c225e98dad82077bf81ecc3da38085415613d139a6d6ca56ea",
+        FileVersion{0, 5, 7, 0},
         std::nullopt,
-        // hip-ep v0.5.6 (hipgpu.dll 0.5.6.0) crashes in OgaGenerator_SetInputs on a prompt with two
-        // images and changes greedy output, among other regressions (#1586 to #1589), so automatic
-        // discovery passes over it while an older package qualifies.
+        // hip-ep v0.5.6 (hipgpu.dll 0.5.6.0) crashes on a prompt with two images and changes greedy
+        // output (#1586 to #1589). The minimum already keeps discovery from choosing it; this
+        // entry makes the fallback after a failed download prefer any other installed package.
         {FileVersion{0, 5, 6, 0}},
     };
     return release;
@@ -487,7 +486,11 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     PrepareExistingTarget(paths, hooks);
     EnsureSpaceBudget(paths, hooks);
     if (!EnsureArchiveCached(paths, hooks)) {
-        if (auto installed = FirstUsablePackage(SearchPackages(environment), fallback_minimum)) {
+        // A version the release passes over is used only when no other installed package qualifies.
+        const PackageSearch search = SearchPackages(environment);
+        auto installed = FirstUsablePackage(search, fallback_minimum, hooks.release.skipped_ep_versions);
+        if (!installed) installed = FirstUsablePackage(search, fallback_minimum);
+        if (installed) {
             hooks.log("hip-ep " + hooks.release.version + " download failed; using installed hip-ep " +
                       VersionText(*installed->ep_version) + " from '" + Text(installed->bin) + "'");
             return std::move(*installed);
