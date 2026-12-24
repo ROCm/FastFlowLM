@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <nlohmann/json.hpp>
+#include "AutoModel/reasoning_effort_levels.hpp"
 #include "chat/positional_tool_results.hpp"
 
 namespace flm::anthropic {
@@ -212,8 +214,9 @@ inline json prompt_fields(const json& req, std::string& first_image) {
 
 struct generation_request { json chat; int thinking_budget = 0; bool show_local_thinking = true; std::string first_image; };
 inline generation_request convert(const json& req) {
-    keys(req,"",{"model","max_tokens","messages","system","tools","tool_choice","thinking","stream",
-                 "temperature","top_p","top_k","stop_sequences","metadata","service_tier","cache_control"});
+    keys(req,"",{"model","max_tokens","messages","system","tools","tool_choice","thinking","output_config",
+                 "stream","temperature","top_p","top_k","frequency_penalty","presence_penalty","seed",
+                 "stop_sequences","metadata","service_tier","cache_control"});
     generation_request out;
     out.chat = prompt_fields(req, out.first_image);
     if (req.at("messages").back().at("role")=="assistant")
@@ -230,6 +233,16 @@ inline generation_request convert(const json& req) {
         c[k] = req[k];
     }
     if (provided(req,"top_k")) c["top_k"] = integer(req,"top_k","",0);
+    for (const char* k : {"frequency_penalty","presence_penalty"}) if (provided(req,k)) {
+        const auto& value = req.at(k);
+        if (!value.is_number() || value.get<double>() < -2.0 || value.get<double>() > 2.0)
+            throw request_error(k,"expected a number from -2 to 2");
+        c[k] = value;
+    }
+    if (provided(req,"seed")) {
+        if (!req.at("seed").is_number_integer()) throw request_error("seed","expected an integer");
+        c["seed"] = req.at("seed");
+    }
     if (provided(req,"stop_sequences") && !member(req,"stop_sequences","",json::value_t::array).empty())
         throw request_error("stop_sequences","matched stop sequences are not available");
     if (provided(req,"tool_choice")) {
@@ -246,26 +259,47 @@ inline generation_request convert(const json& req) {
         if (provided(choice,"disable_parallel_tool_use"))
             c["parallel_tool_calls"] = !member(choice,"disable_parallel_tool_use","tool_choice",json::value_t::boolean).get<bool>();
     }
+    std::optional<std::string> effort;
+    if (provided(req,"output_config")) {
+        const auto& config = member(req,"output_config","",json::value_t::object);
+        keys(config,"output_config",{"effort"});
+        if (provided(config,"effort")) {
+            effort = text(config,"effort","output_config");
+            if (!flm::inkling_valid_effort(*effort))
+                throw request_error("output_config.effort",
+                    "expected none, minimal, low, medium, high, xhigh, max, or a number in [0, 0.99]");
+        }
+    }
+    auto read_display = [&](const json& t) {
+        if (!provided(t,"display")) return;
+        const auto mode = text(t,"display","thinking");
+        if (mode!="summarized" && mode!="omitted")
+            throw request_error("thinking.display","expected summarized or omitted");
+        // Local models have no summarizer. Withhold raw reasoning rather than
+        // mislabel it as a summary or replay fabricated text on the next turn.
+        out.show_local_thinking = false;
+    };
     if (provided(req,"thinking")) {
         const auto& t = req["thinking"];
         const auto mode = text(t,"type","thinking");
         if (mode=="enabled") {
             keys(t,"thinking",{"type","budget_tokens","display"});
-            if (provided(t,"display")) {
-                const auto mode_display = text(t,"display","thinking");
-                if (mode_display!="summarized" && mode_display!="omitted")
-                    throw request_error("thinking.display","expected summarized or omitted");
-                // Local models have no summarizer. Withhold raw reasoning rather than
-                // mislabel it as a summary or replay fabricated text on the next turn.
-                out.show_local_thinking = false;
-            }
+            read_display(t);
             out.thinking_budget = integer(t,"budget_tokens","thinking",1024);
             if (out.thinking_budget >= total) throw request_error("thinking.budget_tokens","must be below max_tokens");
-            c["reasoning_effort"] = "medium";
+            c["reasoning_effort"] = effort.value_or("medium");
+        } else if (mode=="adaptive") {
+            keys(t,"thinking",{"type","display"});
+            read_display(t);
+            if (effort) c["reasoning_effort"] = *effort;
         } else if (mode=="disabled") {
             keys(t,"thinking",{"type"});
+            if (effort && *effort != "none")
+                throw request_error("output_config.effort","conflicts with thinking.type disabled");
             c["reasoning_effort"] = "none";
-        } else throw request_error("thinking.type","expected enabled or disabled");
+        } else throw request_error("thinking.type","expected enabled, adaptive or disabled");
+    } else if (effort) {
+        c["reasoning_effort"] = *effort;
     }
     return out;
 }
