@@ -819,6 +819,10 @@ stray_close classify_stray_close(const std::string& text, size_t from, size_t at
         return is_partial ? stray_close::UNSURE : stray_close::TEXT;
     }
     const char next = text[after];
+    // a close alone on its own line ("\n</think>\n") is a stray marker, not prose naming the tag
+    if ((before == '\n' || before == '\r') && (next == '\n' || next == '\r')) {
+        return stray_close::MARKUP;
+    }
     return is_ws(next) || std::string("`'\")>].,;:!?").find(next) != npos ? stray_close::TEXT : stray_close::MARKUP;
 }
 

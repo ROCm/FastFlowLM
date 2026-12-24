@@ -356,6 +356,14 @@ void test_stray_reasoning_end() {
     CHECK_EQ(parse(QWEN_XML, "<think>x</think>```\nre.sub('</think>', '', s)\n```").content,
              "```\nre.sub('</think>', '', s)\n```");
     check_prefix_stable(QWEN_XML, "The tag </think> closes it. A.</think>B", "kept close");
+    // a close standing alone on its own line is a stray marker (#1379, #1658, #1659)
+    msg = parse(QWEN_XML, "<think>plan</think>Final answer: 42\n</think>\nThe sum is 42.");
+    CHECK_EQ(msg.reasoning, "plan");
+    CHECK_EQ(msg.content, "Final answer: 42\n\nThe sum is 42.");
+    check_prefix_stable(QWEN_XML, "<think>plan</think>Final answer: 42\n</think>\nThe sum is 42.", "bare line close");
+    // a wrapped prose mention keeps the tag
+    CHECK_EQ(parse(QWEN_XML, "The tag\n</think> closes it.").content, "The tag\n</think> closes it.");
+    CHECK_EQ(parse(QWEN_XML, "The tag </think>\ncloses it.").content, "The tag </think>\ncloses it.");
 }
 
 void test_tool_tag_in_prose() {

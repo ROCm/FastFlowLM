@@ -119,6 +119,32 @@ public:
         // Later pieces continue from where the content got to.
         size_t pos = content_started_ ? text_.find(delta, content_end_) : text_.rfind(delta);
         if (pos == std::string::npos) {
+            // A dropped stray marker (e.g. a bare "</think>" line) leaves the
+            // surrounding tokens intact in placed_ even though delta no longer
+            // contains the marker. Match delta backwards across placed_ first
+            // so the dropped marker's token is left out of logprobs.content.
+            std::vector<size_t> matched;
+            size_t di = delta.size();
+            for (size_t i = placed_.size(); i-- > next_ && di > 0;) {
+                const placed_token& p = placed_[i];
+                const size_t len = p.end - p.start;
+                if (len <= di && text_.compare(p.start, len, delta, di - len, len) == 0) {
+                    matched.push_back(i);
+                    di -= len;
+                }
+            }
+            const size_t prev_end = next_ > 0 ? placed_[next_ - 1].end : 0;
+            const bool prefix_already_emitted = content_started_ && di > 0 && di <= prev_end &&
+                                                text_.compare(prev_end - di, di, delta, 0, di) == 0;
+            if (!matched.empty() && (di == 0 || prefix_already_emitted)) {
+                for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
+                    out.push_back(entry_json(entries_[placed_[*it].entry]));
+                }
+                next_ = matched.front() + 1;
+                content_started_ = true;
+                content_end_ = placed_[matched.front()].end;
+                return out;
+            }
             // The parser rewrote the text: credit the newest tokens with it
             size_t first = placed_.size();
             size_t covered = 0;
