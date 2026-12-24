@@ -805,7 +805,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 if (first_context_limit_detail.empty() && !c.residency_block_detail.empty()) {
                     first_context_limit_detail = c.residency_block_detail;
                 }
-            } else if (deficits.empty()) {
+            } else if (deficits.empty() || uncertain_estimate_miss) {
                 // only a model that could serve the request is held back by the protection
                 blocked_by_hot_context = true;
                 if (first_hot_context_detail.empty() && !c.residency_block_detail.empty()) {
@@ -837,7 +837,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             eligible.push_back(c);
             eligible_eval_indices.push_back(ev_idx);
             eligible_fits_output.push_back(fits_output);
-        } else if (uncertain_estimate_miss) {
+        } else if (uncertain_estimate_miss && !residency_blocked) {
             estimated_uncertain_misses.push_back({c, ev_idx, fits_output});
         }
     }

@@ -996,9 +996,9 @@ flm::residency::EvictionDecision RestHandler::check_slot_eviction(
     return flm::residency::evaluate_eviction(make_slot_snapshot(&chat, now).resident, policy);
 }
 
-bool RestHandler::chat_is_loaded(const json& body) {
+bool RestHandler::chat_is_loaded(const json& body, bool backend_field) {
     const auto tag = supported_models.rectify_model_tag(body.at("model").get<std::string>());
-    const auto request_backend = value_or(body, "backend", std::string());
+    const auto request_backend = backend_field ? value_or(body, "backend", std::string()) : std::string();
     const auto selection = flm::backend::resolve_model_backend(
         supported_models.get_model_info(tag).second, request_backend.empty() ? backend : request_backend);
     std::lock_guard lock(model_info_mutex);
@@ -3339,7 +3339,7 @@ bool RestHandler::prepare_auto_request(
             state.choose_again = [this, state, original,
                                   kept = AutoDecision{first.decision, first.decision_fallback_reason}]()
                 -> std::optional<json> {
-                if (chat_is_loaded(state.body)) return std::nullopt;
+                if (chat_is_loaded(state.body, state.route_path == "/v1/chat/completions")) return std::nullopt;
                 header_print("FLM", "Auto chooses again: " << state.body.at("model").get<std::string>()
                              << " is not loaded");
                 state.body = std::move(*original);

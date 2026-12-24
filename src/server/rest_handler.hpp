@@ -294,7 +294,8 @@ private:
                                                          std::chrono::steady_clock::time_point now,
                                                          const flm::residency::EvictionPolicy& policy) const;
     /// \brief whether a slot holds the model (and backend) this chat body names
-    bool chat_is_loaded(const json& body);
+    /// \param backend_field whether this route reads the body's `backend` (only Chat Completions does)
+    bool chat_is_loaded(const json& body, bool backend_field);
     static std::string format_eviction_refusal(std::string_view resident_tag,
                                                std::size_t resident_tokens,
                                                std::string_view requested_tag,

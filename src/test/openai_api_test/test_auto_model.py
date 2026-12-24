@@ -1225,6 +1225,12 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     expect(b"event: message_start" in raw_ms and b"event: message_stop" in raw_ms,
            f"/v1/messages SSE missing events: {raw_ms[:300]!r}")
 
+    # WP-83: /v1/responses never read `backend`; choosing again after the wait must not start to.
+    st_b, _, body_b = call(api, "POST", "/v1/responses",
+                           {"model": "auto", "input": "Say ok", "max_output_tokens": 16, "backend": "no-such-backend"},
+                           timeout=api.timeout)
+    expect(st_b == 200, f"/v1/responses auto with a field it ignores: {st_b} {body_b}")
+
     # 3. Invalid Anthropic budget_tokens with stream=True still returns Anthropic JSON 400 (never 404 or SSE).
     st_bad, hdr_bad, raw_bad = raw_request(
         api, "POST", "/v1/messages",

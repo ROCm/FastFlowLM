@@ -1402,6 +1402,18 @@ void test_wp75_novice_auto_routing() {
         const auto sig_huge = extract_request_signals(req_huge, false);
         const auto r_huge = select_route(sig_huge, std::nullopt, {cold_4k}, dev, settings);
         CHECK(!r_huge.ok && r_huge.error_status == 400);
+
+        // WP-83: a cold model whose load would take a model in use is not passed through on a rough estimate.
+        auto in_use_4k = cold_4k;
+        in_use_4k.residency_block_reason = "hot_context";
+        in_use_4k.residency_block_detail = "resident holds 36000 cached tokens";
+        auto free_3k = make_candidate("qwen3.5:2b", "npu", "2B", true, false, true, true, 3000);
+        const auto r_skip = select_route(sig_zh, std::nullopt, {in_use_4k, free_3k}, dev, settings);
+        CHECK(r_skip.ok && r_skip.model == "qwen3.5:2b");
+        const auto r_in_use = select_route(sig_zh, std::nullopt, {in_use_4k}, dev, settings);
+        CHECK(!r_in_use.ok && r_in_use.error_status == 400 &&
+              r_in_use.error_message.find("eviction blocked by hot-context protection: resident holds 36000 cached tokens") !=
+                  std::string::npos);
     }
 
     // 3. Tier-1B: Anthropic thinking.budget_tokens prefers Qwen3 NPU when installed (0 warnings),
