@@ -1407,13 +1407,16 @@ def auto_keeps_model_in_use(api: Api) -> None:
 def auto_during_first_turn(api: Api) -> None:
     """An auto request that arrives during another conversation's first turn still gets the loaded model.
 
-    Auto chooses before the request waits, when the running turn's tokens are not counted yet.
+    Auto chooses before the request waits, when the running turn's tokens are not counted yet. The second choice
+    starts again from the client's body, so every protocol is checked both as one reply and as a stream.
 
     Manual: same server and variables as auto_keeps_model_in_use.
     """
     other = keep_in_use_other(api)
     first = [{"role": "user", "content": LONG_FACTS + " How many boxes are on the shelf of item 5?"}]
-    for path, payload in auto_payloads(thinking=True):
+    last_event = {CHAT: "data: [DONE]", "/v1/messages": "event: message_stop", "/v1/responses": "event: response.completed"}
+    streamed = [(path, {**payload, "stream": True}) for path, payload in auto_payloads()]
+    for path, payload in auto_payloads(thinking=True) + streamed:
         # Start from a loaded model that holds next to nothing: replace it, then load it again.
         named_turn(api, other, user("Hi"))
         named_turn(api, api.model, user("Hi"))
@@ -1421,10 +1424,16 @@ def auto_during_first_turn(api: Api) -> None:
             turn = pool.submit(named_turn, api, api.model, first)
             time.sleep(1.5)
             expect(not turn.done(), "the first turn ended before the auto request was sent")
-            status, _, body = call(api, "POST", path, payload, timeout=api.timeout)
+            status, headers, body = call(api, "POST", path, payload, timeout=api.timeout)
             turn.result()
-        expect(status == 200 and body.get("model") == api.model, f"auto on {path} during a first turn: {status} {body}")
-        expect(ps_models(api) == [api.model], f"auto on {path} unloaded the model in use: {ps_models(api)}")
+        what = f"auto on {path}{' (stream)' if payload.get('stream') else ''} during a first turn"
+        expect(status == 200, f"{what}: {status} {body}")
+        if payload.get("stream"):  # the events arrive as one text
+            expect(f'"model":"{api.model}"' in body and last_event[path] in body, f"{what}: {body[:400]} ... {body[-400:]}")
+        else:
+            expect(body.get("model") == api.model, f"{what}: {body}")
+        expect(headers.get("x-flm-route"), f"{what}: no x-flm-route header: {headers}")
+        expect(ps_models(api) == [api.model], f"{what} unloaded the model in use: {ps_models(api)}")
 
 
 CASES = flm_api.collect(globals())
