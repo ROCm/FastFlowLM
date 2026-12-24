@@ -589,6 +589,10 @@ public:
         return this->xclbin_name;
     }
 
+    hrx::device* get_device() { return this->device; }
+    hrx::hw_context* get_context() { return this->context.get(); }
+    const std::string& get_kernel_name() const { return this->kernel_name; }
+
     ///@brief Create a runlist
     ///@return a runlist object
     ///@see hrx::runlist

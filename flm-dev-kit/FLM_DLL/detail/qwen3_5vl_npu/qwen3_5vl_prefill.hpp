@@ -507,12 +507,8 @@ struct qwen3_5vl_linear_block_prefill_context{
         const size_t qkv_tail_bytes = (size_t)L * desc->Linear_DQKV * sizeof(bf16);
         // act 6: q and k (the first l2_rounds x 1024 channels) l2 normed in the epilogue too
         const uint32_t l2_rounds = (desc->Linear_DQ + desc->Linear_DK) / qwen3_5vl_acc16::ROUND_N;
-#if defined(FLM_USE_HRX)
-        const bool use_conv_mm = false;   // windows only (below)
-#else
         const bool use_conv_mm = conv_mm && ll && common_bufs->acc16
             && qwen3_5vl_acc16::supports_conv(L, desc->D, desc->Linear_DQKV, l2_rounds);
-#endif
         buffer<u8>* taps = nullptr;
         if (use_conv_mm) {
             if (conv_mm_L != L) {
@@ -555,15 +551,12 @@ struct qwen3_5vl_linear_block_prefill_context{
         const bool ab_ahead = ab_for == ssm_weights.data() && ab_L == L;
         const bool merged = ab_ahead && gm;
         ab_for = nullptr;
-#if !defined(FLM_USE_HRX)
         std::vector<qwen3_5vl_launch::hop> hops_ab;
-#endif
         // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
         const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
         z_for = nullptr;
         if (!z_n) z_drain();
 
-#if !defined(FLM_USE_HRX)
         if (merged) {
             common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
             cache.sync_range_from_device_exact(0, conv_state_bytes);
@@ -592,7 +585,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             hops[0].to = nullptr;
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
-            xrt::runlist rl = ll->submit(gemm_mgr, hops, nullptr);
+            qwen3_5vl_launch::runlist_t rl = ll->submit(gemm_mgr, hops, nullptr);
             if (!ab_ahead) host_alpha_beta();
             PREFILL_PROF_TICK("linear:alpha_beta(overlapped)");
             rl.wait();
@@ -600,7 +593,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             if (!gm) common_bufs->gate.sync_from_device();
             PREFILL_PROF_TICK("linear:g+conv_mm+alpha_beta");
         } else
-#endif
         if (overlap) {
             // alpha / beta on the host while the array runs the qkv projection, the conv state swap while it runs the z
             // projection; only the conv state rows of qkv cross between host and device
@@ -642,7 +634,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             PREFILL_PROF_TICK("linear:alpha_beta");
         }
 
-#if !defined(FLM_USE_HRX)
 #ifdef QWEN3_5VL_PREFILL_PROFILE
         // QWEN35_PROF_SPLIT=1 (profiling builds, switches built with PREFILL_SW_EXTRA_PAIRS=conv:mm,mm:gdn): conv1d and
         // the delta net as two windows, plus one empty window (switches only)
@@ -679,6 +670,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             static const bool nocold = [] { const char* e = std::getenv("QWEN35_PROF_NOCOLD"); return e && e[0] == '1'; }();
             cold = !nocold;
 #endif
+#if !defined(FLM_USE_HRX)
             if (gm) {
                 // group t of G (heads 8t ..) is the block of Lp rows x gw at t * Lp * gw of after_mix. Group t is done
                 // once every column has started writing group t + 1: on each column's output channel the group's o
@@ -756,6 +748,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 PREFILL_PROF_TICK("linear:o_proj");
                 return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
             }
+#endif
             ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
             // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
             conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
@@ -774,7 +767,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             common_bufs->after_mix.sync_from_device();
             PREFILL_PROF_TICK("linear:conv1d+deltanet");
         } else
-#endif
         {
             conv1d(conv_qkv, qkv, ssm_weights);
             conv_qkv.sync_from_device();
@@ -1021,7 +1013,6 @@ struct qwen3_5vl_attn_block_prefill_context{
 
         this->mha = mha_app_manager->create_app();
         const char* no_c = std::getenv("QWEN35_NO_ATTN_BFP16");
-#if !defined(FLM_USE_HRX)
         if (ll && ll->has("mm_then_attnc") && ll->has("attnc_then_mm") && !(no_c && no_c[0] == '1')
             && desc->DH <= 256 && desc->DH % 32 == 0 && desc->DK == desc->DV && desc->num_heads % 4 == 0
             && desc->num_heads / 4 == desc->num_kv_heads) {
@@ -1032,9 +1023,6 @@ struct qwen3_5vl_attn_block_prefill_context{
             at.heads = desc->num_heads; at.kv_heads = desc->num_kv_heads;
             header_print("qwen3.5", "prefill attention: bfp16 q / K / V^T (attnc)");
         }
-#else
-        (void)no_c;
-#endif
         if (lp_park) {
             for (npu_app* a : {&park.q_proj, &park.k_proj, &park.v_proj, &park.g_proj, &park.o_proj, &park.qkv_proj,
                                &park.kvf_proj, &park.qf_proj, &park.qt_proj, &park.gt_proj})
@@ -1254,7 +1242,6 @@ struct qwen3_5vl_attn_block_prefill_context{
         }
 
         buffer<bf16>& q_bo = fuse ? qkv : q;
-#if !defined(FLM_USE_HRX)
         if (ll) {
             // one submission: mm -> attention -> mm
             std::vector<qwen3_5vl_launch::hop> hops(1);
@@ -1265,13 +1252,12 @@ struct qwen3_5vl_attn_block_prefill_context{
                 hops[0].to = "mm_then_attn";
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
             }
-            xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            qwen3_5vl_launch::runlist_t rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
             if (qkv_flush_late) qkv.sync_to_device();
             qkv_flush_late = false;
             if (ov) sigmoid_g();
             rl.wait();
         } else
-#endif
         mha(common_bufs->after_mix, q_bo, cache);
 
         common_bufs->after_mix.sync_from_device();

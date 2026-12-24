@@ -137,6 +137,18 @@ enum hrx_phase { HRX_PHASE_OTHER = 0, HRX_PHASE_PREFILL = 1, HRX_PHASE_DECODE = 
 // npu_busy > wall. One shared (STB_GNU_UNIQUE) mutex keeps npu_busy a correct
 // union of device-busy wall. Byte-identical in the flm app and engine copies.
 inline std::mutex& busy_accum_mu() { static std::mutex m; return m; }
+// Whether npu_busy / phase accounting is active. Read ONCE from the environment
+// (FLM_PUREHRX_PROFILE): the [hrxphase] report is only ever emitted when this is
+// set, so when it is unset every per-dispatch timing hook below becomes a no-op
+// and the hot decode path pays neither a steady_clock sample nor the shared
+// busy-segment mutex. Cached so getenv is not hit per dispatch.
+inline bool ph_profile_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("FLM_PUREHRX_PROFILE");
+        return v && v[0] && v[0] != '0';
+    }();
+    return on;
+}
 struct PhaseAccum {
     int phase = HRX_PHASE_OTHER;
     double prefill_ms = 0.0, decode_ms = 0.0, other_ms = 0.0;
@@ -171,6 +183,7 @@ struct PhaseAccum {
     }
     // Open a device-busy segment at submit time (first flush after an idle gap).
     void note_flush() {
+        if (!ph_profile_enabled()) return;
         std::lock_guard<std::mutex> lk(busy_accum_mu());
         if (!device_running) {
             device_running = true;
@@ -179,6 +192,7 @@ struct PhaseAccum {
     }
     // Close the current device-busy segment when its draining stream wait returns.
     void note_busy_done() {
+        if (!ph_profile_enabled()) return;
         std::lock_guard<std::mutex> lk(busy_accum_mu());
         if (!device_running) return;
         double ms = std::chrono::duration<double, std::milli>(
@@ -195,6 +209,7 @@ struct PhaseAccum {
     // first wait attribute a giant cross-phase span -> npu_busy > wall. The next
     // flush opens a fresh, in-phase segment.
     void note_phase_boundary() {
+        if (!ph_profile_enabled()) return;
         std::lock_guard<std::mutex> lk(busy_accum_mu());
         device_running = false;
     }
@@ -241,6 +256,7 @@ inline void set_phase(int p) { ph_accum().note_phase_boundary(); ph_accum().phas
 // phase. All device-wait sites (hrx::run::wait, hrx::runlist::wait) call through
 // here so prefill/decode NPU time is captured uniformly for the shim engines.
 inline hrx_status_t timed_stream_wait() {
+    if (!ph_profile_enabled()) return hrx_stream_wait(rt().stream);
     auto t0 = std::chrono::steady_clock::now();
     hrx_status_t s = hrx_stream_wait(rt().stream);
     double ms = std::chrono::duration<double, std::milli>(
@@ -832,6 +848,7 @@ public:
     void add(const run& r) { runs_.push_back(r); }
     void add(run&& r) { runs_.push_back(std::move(r)); }
     void reset() { runs_.clear(); }
+    explicit operator bool() const { return !runs_.empty(); }
 
     void execute() {
         for (auto& r : runs_) r.record();
