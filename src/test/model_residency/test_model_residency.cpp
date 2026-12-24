@@ -1,8 +1,11 @@
 #include "AutoModel/context_length.hpp"
 #include "model_residency.hpp"
 #include <nlohmann/json.hpp>
+#include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -111,6 +114,20 @@ static_assert(!fallback_reason(mem_available_mib("MemAvailable: 59000000 kB\n"),
 // An unreadable meminfo still switches instead of co-loading.
 static_assert(reason_is(fallback_reason(mem_available_mib("garbage"), 10240, true), "host headroom unavailable"));
 
+// WP-76 EvictionGuard boundary matrix (compile-time proof).
+constexpr EvictionPolicy kDefaultEvictPolicy{32768, 3600};
+static_assert(evaluate_eviction({"m", 0, 0, false}, kDefaultEvictPolicy).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 32767, 0, false}, kDefaultEvictPolicy).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 32768, 0, false}, kDefaultEvictPolicy).action == EvictionAction::Block);
+static_assert(evaluate_eviction({"m", 32768, 0, false}, kDefaultEvictPolicy).reason == EvictionBlockReason::HotContext);
+static_assert(evaluate_eviction({"m", 32768, 0, false}, kDefaultEvictPolicy).retry_after_s == 3600);
+static_assert(evaluate_eviction({"m", 32768, 3599, false}, kDefaultEvictPolicy).action == EvictionAction::Block);
+static_assert(evaluate_eviction({"m", 32768, 3599, false}, kDefaultEvictPolicy).retry_after_s == 1);
+static_assert(evaluate_eviction({"m", 32768, 3600, false}, kDefaultEvictPolicy).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 65536, 10, true}, kDefaultEvictPolicy).action == EvictionAction::AllowWithSpill);
+static_assert(evaluate_eviction({"m", 65536, 10, false}, EvictionPolicy{0, 3600}).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 65536, 0, false}, EvictionPolicy{32768, 0}).action == EvictionAction::AllowDirect);
+
 int main() {
 #ifdef __linux__
     {
@@ -144,5 +161,68 @@ int main() {
     failed = false;
     try { load_with_peer_retry([&]() -> int { ++tries; throw std::bad_alloc(); }, true, evict); }
     catch (const std::bad_alloc&) { failed = true; }
-    return failed && tries == 2 && evictions == 1 ? 0 : 7;
+    if (!(failed && tries == 2 && evictions == 1)) return 7;
+
+    // Unified production plan_load_eviction() checks (shared by ensure_model_loaded and collect_route_snapshot).
+    {
+        const SlotSnapshot empty_slot{};
+        const SlotSnapshot evictable_npu{true, {"subagent-npu", 4096, 10, false}, true, "", 4096};
+        const SlotSnapshot protected_npu{true, {"parent-npu", 40000, 10, false}, true, "", 6144};
+        const SlotSnapshot protected_gpu{true, {"parent-gpu", 40000, 10, false}, true, "", 13312};
+        const SlotSnapshot protected_gpu_gemma{true, {"gemma-gpu", 40000, 10, false}, true, "gemma3", 8192};
+
+        // 1. Target slot itself is protected -> blocked on target before any eviction.
+        const auto p_target = plan_load_eviction(protected_npu, empty_slot, "", 6144, 65536, kDefaultEvictPolicy);
+        if (!p_target.blocked || p_target.blocked_by_peer || p_target.decision.retry_after_s != 3590) return 20;
+
+        // 2. Target evictable, incompatible peer protected -> blocked on peer before touching target.
+        const auto p_incompat = plan_load_eviction(evictable_npu, protected_gpu_gemma, "", 6144, 65536, kDefaultEvictPolicy);
+        if (!p_incompat.blocked || !p_incompat.blocked_by_peer || !p_incompat.evict_peer) return 21;
+
+        // 3. Target empty, compatible calibrated peer protected, incoming model uncalibrated (peak == 0) -> blocked on peer.
+        const auto p_uncal = plan_load_eviction(empty_slot, protected_gpu, "", 0, 65536, kDefaultEvictPolicy);
+        if (!p_uncal.blocked || !p_uncal.blocked_by_peer || !p_uncal.evict_peer) return 22;
+
+        // 4. Both slots occupied (evictable NPU 4096 MiB + protected compatible GPU peer), incoming 10240 MiB,
+        //    only 10904 MiB free before unload -> 15000 MiB after unload < 10240 + 6144 (16384) -> blocked BEFORE target eviction!
+        const auto p_headroom_fail = plan_load_eviction(evictable_npu, protected_gpu, "", 10240, 10904, kDefaultEvictPolicy);
+        if (!p_headroom_fail.blocked || !p_headroom_fail.blocked_by_peer || !p_headroom_fail.evict_peer) return 27;
+
+        // 5. Same both-slots-occupied setup with 13000 MiB free before unload -> 17096 >= 16384 -> allowed without evicting peer!
+        const auto p_headroom_ok = plan_load_eviction(evictable_npu, protected_gpu, "", 10240, 13000, kDefaultEvictPolicy);
+        if (p_headroom_ok.blocked || p_headroom_ok.evict_peer) return 28;
+
+        // 6. Under std::bad_alloc with a protected peer (has_evictable_peer == false), peer must NOT be evicted.
+        bool bad_alloc_caught = false;
+        bool peer_evicted = false;
+        const bool peer_evictable = evaluate_eviction(protected_gpu.resident, kDefaultEvictPolicy).action != EvictionAction::Block;
+        try {
+            load_with_peer_retry([&]() -> int { throw std::bad_alloc(); }, peer_evictable, [&] { peer_evicted = true; });
+        } catch (const std::bad_alloc&) {
+            bad_alloc_caught = true;
+        }
+        if (!bad_alloc_caught || peer_evicted) return 29;
+    }
+
+    // read_model_max_context_length(): config.json top-level, text_config nested, genai_config.json, and min().
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "flm_wp76_ctx_limit_test";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "top");
+        fs::create_directories(base / "nested");
+        fs::create_directories(base / "genai");
+        fs::create_directories(base / "empty");
+        std::ofstream(base / "top" / "config.json") << R"({"max_position_embeddings": 32768})";
+        std::ofstream(base / "nested" / "config.json") << R"({"text_config": {"max_position_embeddings": 131072}})";
+        std::ofstream(base / "genai" / "genai_config.json") << R"({"model": {"context_length": 65536}})";
+        std::ofstream(base / "genai" / "config.json") << R"({"max_position_embeddings": 131072})";
+        if (flm::read_model_max_context_length(base / "top") != 32768) return 23;
+        if (flm::read_model_max_context_length(base / "nested") != 131072) return 24;
+        if (flm::read_model_max_context_length(base / "genai") != 65536) return 25;
+        if (flm::read_model_max_context_length(base / "empty") != 0) return 26;
+        fs::remove_all(base, ec);
+    }
+    return 0;
 }

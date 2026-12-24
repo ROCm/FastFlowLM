@@ -319,6 +319,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     // Prefix slots. The prompt ends with the user's <|end_message|>, which is also how the next
     // turn renders it, so the whole prompt is saved (trim 0). The tool declaration and the effort
     // line come before the first <|message_user|>: that head gets its own snapshot.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

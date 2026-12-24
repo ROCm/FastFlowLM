@@ -200,6 +200,7 @@ bool Qwen2VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // The generation prompt ("<|im_start|>assistant\n") is how the next turn renders this reply's header: the whole prompt
     // is saved (trim 0). After a resume token_history is the slot's tokens, so the skip count below is the match length.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

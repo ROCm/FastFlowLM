@@ -71,14 +71,17 @@
 namespace flm::backend {
 namespace {
 
+constexpr std::uint32_t kQwen38MtpContextLimit = 16377;
+
 /// \brief register the flm backend for one family
 /// \tparam Engine the concrete engine type
 /// \param registry the registry to populate
 /// \param family the family name, as in details.family
 template <class Engine>
 void RegisterFlm(BackendRegistry& registry, const char* family) {
-    registry.register_backend(family, kFlmBackendId,
-                              flm_factory<Engine>());
+    registry.register_backend(
+        family, kFlmBackendId, flm_factory<Engine>(),
+        make_flm_traits());
 }
 
 }  // namespace
@@ -111,8 +114,12 @@ void register_builtin_backends(BackendRegistry& registry) {
     }
 #endif
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
-    RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
-    RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
+    registry.register_backend("qwen3.8-mtp", kFlmBackendId,
+                              flm_factory<qwen3_8mtp_npu>(),
+                              make_flm_traits(kQwen38MtpContextLimit));
+    registry.register_backend("qwen3.8-dflash2", kFlmBackendId,
+                              flm_factory<qwen3_8mtp_npu>(),
+                              make_flm_traits(kQwen38MtpContextLimit));   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
     RegisterFlm<qwen3_asr_npu>(registry, "qwen3-asr");   // the same engine and kernels: Qwen3-ASR-1.7B, of which r2t2 is a fine-tune

@@ -65,6 +65,9 @@ public:
         return false;
     }
     bool supports_continue_final_message() const override { return true; }
+    size_t generate_engine_lead(bool continue_final_message) const override {
+        return continue_final_message ? 0 : 4;
+    }
 
         /// \brief Configure a parameter with type-erased value
 	/// \param parameter_name the name of the parameter

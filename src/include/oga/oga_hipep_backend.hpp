@@ -26,6 +26,7 @@ inline flm::backend::BackendTraits hipep_traits(flm::backend::BackendFeatures fe
     traits.supports_preemption = false;
     traits.needs_npu_device = false;
     traits.features = features;
+    traits.capabilities.device_domain = flm::backend::DeviceDomain::kGpuHipEp;
     return traits;
 }
 

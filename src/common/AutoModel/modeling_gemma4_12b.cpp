@@ -463,6 +463,13 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
             throw std::runtime_error("oga-hipep engine is not an OgaEngine");
         std::vector<int> image_tokens = engine->StagePromptImages(templated_text, oga_image_bytes);
         this->profiler_list[TKOEN_ENCODE_TIME].stop(image_tokens.size());
+        // Validate before clearing live KV cache so a 400 rejection never wipes resident history.
+        try {
+            this->_validate_prompt_capacity(meta_info, image_tokens.size(), 0, input.requested_max_new_tokens);
+        } catch (...) {
+            engine->DropStagedPrompt();
+            throw;
+        }
         // The processor already ran the whole prompt, so this prefill must not be chunked,
         // nor start after a cached prefix: the staged inputs are prefilled from token 0.
         if (!this->token_history.empty())
@@ -620,6 +627,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
             media[m].hash = nonzero(prefix_hash_bytes(mel.data(), mel.size() * sizeof(mel[0]), h));
         }
     }
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const prompt_reuse_t plan = this->_plan_reuse(tokens, media);
     {
         auto drop_front = [](auto& vec, size_t count) {

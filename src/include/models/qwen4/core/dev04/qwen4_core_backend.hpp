@@ -13,11 +13,7 @@ namespace flm::qwen4 {
 inline constexpr std::uint32_t kCoreContextLimit = 262144;
 
 inline flm::backend::BackendTraits core_traits() {
-    flm::backend::BackendTraits traits;
-    traits.needs_npu_xclbin = false;
-    traits.supports_preemption = false;
-    traits.max_context_length = kCoreContextLimit;
-    return traits;
+    return flm::backend::make_core_traits(kCoreContextLimit);
 }
 
 flm::backend::BackendFactory core_factory();

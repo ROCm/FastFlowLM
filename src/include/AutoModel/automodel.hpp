@@ -129,6 +129,10 @@ struct chat_meta_info_t {
 	std::string error_message;
 	/// \brief HTTP status that goes with error_message: 0 when unspecified (400 if error_message is set, 500 if empty), else explicit 4xx/5xx
 	int error_code = 0;
+	/// \brief Requested output token budget propagated centrally from server routes so frontends cannot bypass capacity validation
+	std::optional<int> requested_max_new_tokens;
+	/// \brief Server-requested prompt-cache miss clear deferred until after capacity validation passes
+	bool clear_context_on_miss = false;
 
 	chat_meta_info_t() : max_prefill_len(0), prompt_tokens(0), cached_prompt_tokens(0), generated_tokens(0), total_duration(0), load_duration(0), prefill_duration(0), decoding_duration(0), stop_reason(EOT_DETECTED), restore_allowed(false) {}
 };
@@ -176,6 +180,12 @@ protected:
 	std::unique_ptr<flm::backend::ModelBackend> backend_ = nullptr;
 	/// \brief implementation selected for backend_
 	std::string backend_provider_;
+	/// \brief registered traits and structured capabilities of the active backend
+	flm::backend::BackendTraits backend_traits_;
+	/// \brief effective context ceiling enforced at load time and by set_max_length()
+	std::uint32_t effective_context_limit_ = 0;
+	/// \brief deferred _prefix_legacy_path() forget_all() executed only after capacity validation passes
+	bool pending_prefix_forget_ = false;
 	/// \brief a non-owning view of backend_'s engine, or null when none is loaded
 	causal_lm* lm_engine = nullptr;
 	std::unique_ptr<Tokenizer> tokenizer = nullptr;
@@ -400,14 +410,18 @@ protected:
 	/// \brief empty the engine and the token history (not the slots)
 	void _clear_live_context();
 
-	/// \brief Reject a request that cannot fit in the backend's decode limit
+	/// \brief Reject a request that cannot fit in the backend's context/output ceiling
 	/// \param rendered_tokens the length of the rendered prompt
 	/// \param requested the caller's max_new_tokens, if any
-	/// \note Only backends that declare a hard decode limit of their own are
-	///       checked; the FastFlowLM engines are bounded by MAX_L alone and keep
-	///       their existing behaviour of truncating rather than refusing.
+	/// \param trim_tokens trailing generation-prompt tokens omitted from prefill
+	/// \param engine_lead extra tokens generated internally before assistant output
 	/// \throws ModelRequestError 400 when prompt plus output cannot fit
-	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested) const;
+	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested,
+	                               std::size_t trim_tokens = 0, std::size_t engine_lead = 0) const;
+	/// \brief Validate full rendered prompt + output budget BEFORE mutating KV or prefix slots
+	void _validate_prompt_capacity(const chat_meta_info_t& meta_info, std::size_t rendered_tokens,
+	                               std::size_t trim_tokens = 0,
+	                               std::optional<int> requested = std::nullopt) const;
 	buffer<bf16> _chunked_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0);
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; });
 	/// \brief Use the normal streaming loop with an optional batched decoder.
@@ -574,10 +588,43 @@ public:
 	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
 	uint32_t get_decode_cap() const { return this->decode_cap(); }
 
-	/// \brief Whether the loaded backend rejects prompt + requested output > decode_cap with HTTP 400
-	/// \note Mirrors AutoModel::_shared_validate_capacity(); backends with max_decode_length() == 0 cap decode at MAX_L.
-	bool enforces_output_budget() const {
-		return backend_ && backend_->max_decode_length() > 0;
+	/// \brief Largest cached context (in tokens) held across live history, prefix slots, and backend slots
+	std::size_t hot_context_tokens() const {
+		std::size_t best = static_cast<std::size_t>(total_tokens);
+		if (token_history.size() > best) best = token_history.size();
+		const std::size_t slots_max = prefix_cache_.max_cached_tokens();
+		if (slots_max > best) best = slots_max;
+		if (backend_) {
+			const std::size_t backend_max = backend_->cached_context_tokens();
+			if (backend_max > best) best = backend_max;
+		}
+		return best;
+	}
+
+	/// \brief Whether this model's runtime engine can spill its prefix cache to disk (flm_state_api v2)
+	bool can_spill_prefix_cache() const {
+		return prefix_cache_.enabled() && prefix_cache_.can_spill();
+	}
+
+	/// \brief Largest prompt/backend cached context (in tokens) that must be covered by spill snapshots
+	///        before eviction is treated as spill-safe (excludes freshly decoded output tokens in total_tokens)
+	std::size_t spill_required_tokens() const {
+		std::size_t best = prefix_cache_.max_cached_tokens();
+		if (backend_) {
+			const std::size_t backend_max = backend_->cached_context_tokens();
+			if (backend_max > best) best = backend_max;
+		}
+		return best;
+	}
+
+	/// \brief Tail tolerance (tokens) below which PrefixSlotCache intentionally skips saving an end snapshot
+	std::size_t spill_tail_tolerance_tokens() const {
+		return prefix_cache_.min_end_gain;
+	}
+
+	/// \brief Longest saved prefix snapshot (in tokens) that spill() would actually write within max_bytes
+	std::size_t spillable_context_tokens(std::size_t max_bytes) const {
+		return prefix_cache_.max_spillable_tokens(max_bytes);
 	}
 
 	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill

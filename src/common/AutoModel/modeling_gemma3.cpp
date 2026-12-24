@@ -258,6 +258,7 @@ bool Gemma3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
     // (trim 0). The template folds the system prompt into the first user turn, so the shared head before "<start_of_turn>user" is a
     // BOS token only: no boundary slot, the end slots carry the reuse. After a resume token_history is the slot's tokens, so the
     // plan's skip below is the match length.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

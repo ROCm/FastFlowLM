@@ -163,6 +163,8 @@ public:
     ///        tokens in `ids`, or null when it has none. A staged image prompt
     ///        ignores this and consumes the processor inputs instead.
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
+    /// \brief largest token count cached across all live generator slots and logical history
+    std::size_t max_cached_context_tokens() const noexcept;
     /// \brief the most rows RunBatch takes; 0 when the engine runs no batch
     /// \note It runs none unless it was built for batches (the constructor's `batch`), this OGA
     ///       has the three calls a batch needs, and the package's images, when it has a vision
