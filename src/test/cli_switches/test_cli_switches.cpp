@@ -393,6 +393,32 @@ int main() {
         program_args_t ver_bad;
         TEST_REQUIRE(!parse({"flm", "serve", "--hot-context-protect-tokens", "0", "--version"}, ver_bad));
     }, "--hot-context-protect-tokens and --hot-context-idle-ttl defaults, zero disable, bounds, and serve-only gate");
+    RunTest([] {
+        // WP-83: auto-routed requests start from lower numbers; an option the operator sets applies to them too.
+        program_args_t none;
+        TEST_REQUIRE(parse({"flm", "serve"}, none));
+        TEST_REQUIRE(none.auto_hot_context_protect_tokens == 8192);
+        TEST_REQUIRE(none.auto_hot_context_idle_ttl == 900);
+
+        program_args_t tokens_only;
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-protect-tokens", "65536"}, tokens_only));
+        TEST_REQUIRE(tokens_only.auto_hot_context_protect_tokens == 65536);
+        TEST_REQUIRE(tokens_only.auto_hot_context_idle_ttl == 900);
+
+        program_args_t ttl_only;
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-idle-ttl", "15"}, ttl_only));
+        TEST_REQUIRE(ttl_only.auto_hot_context_protect_tokens == 8192);
+        TEST_REQUIRE(ttl_only.auto_hot_context_idle_ttl == 15);
+
+        program_args_t written_default; // the default value written out counts as set
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-protect-tokens", "32768", "--hot-context-idle-ttl", "3600"}, written_default));
+        TEST_REQUIRE(written_default.auto_hot_context_protect_tokens == 32768);
+        TEST_REQUIRE(written_default.auto_hot_context_idle_ttl == 3600);
+
+        program_args_t off;
+        TEST_REQUIRE(parse({"flm", "serve", "--hot-context-protect-tokens", "0"}, off));
+        TEST_REQUIRE(off.auto_hot_context_protect_tokens == 0);
+    }, "auto-routed requests use 8192 tokens and 900 s unless a hot-context option is set");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all cli switch tests\n";
     return 0;

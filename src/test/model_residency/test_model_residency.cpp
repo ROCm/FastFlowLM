@@ -128,6 +128,14 @@ static_assert(evaluate_eviction({"m", 65536, 10, true}, kDefaultEvictPolicy).act
 static_assert(evaluate_eviction({"m", 65536, 10, false}, EvictionPolicy{0, 3600}).action == EvictionAction::AllowDirect);
 static_assert(evaluate_eviction({"m", 65536, 0, false}, EvictionPolicy{32768, 0}).action == EvictionAction::AllowDirect);
 
+// WP-83: the numbers for an auto-routed request. A cache that could be saved does not lift the protection.
+constexpr EvictionPolicy kAutoEvictPolicy{8192, 900, false};
+static_assert(evaluate_eviction({"m", 8191, 0, false}, kAutoEvictPolicy).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 8192, 899, false}, kAutoEvictPolicy).action == EvictionAction::Block);
+static_assert(evaluate_eviction({"m", 8192, 899, false}, kAutoEvictPolicy).retry_after_s == 1);
+static_assert(evaluate_eviction({"m", 8192, 900, false}, kAutoEvictPolicy).action == EvictionAction::AllowDirect);
+static_assert(evaluate_eviction({"m", 8192, 10, true}, kAutoEvictPolicy).action == EvictionAction::Block);
+
 int main() {
 #ifdef __linux__
     {
@@ -202,6 +210,24 @@ int main() {
             bad_alloc_caught = true;
         }
         if (!bad_alloc_caught || peer_evicted) return 29;
+
+        // 7. WP-83: a free slot is no way around the Auto policy. The model on the other device stays when the
+        //    new one cannot be kept next to it, while a named request still follows the default policy.
+        const SlotSnapshot gpu_in_use{true, {"gpu-in-use", 10956, 10, false}, true, "", 13312};
+        const auto p_free_short = plan_load_eviction(empty_slot, gpu_in_use, "", 6144, 8000, kAutoEvictPolicy);
+        if (!p_free_short.blocked || !p_free_short.blocked_by_peer || p_free_short.decision.retry_after_s != 890) return 30;
+        const auto p_free_unknown = plan_load_eviction(empty_slot, gpu_in_use, "", 0, 65536, kAutoEvictPolicy);
+        if (!p_free_unknown.blocked || !p_free_unknown.blocked_by_peer) return 31;
+        if (plan_load_eviction(empty_slot, gpu_in_use, "", 0, 65536, kDefaultEvictPolicy).blocked) return 32;
+
+        // 8. WP-83: a failed allocation does not take that model either.
+        const bool in_use_evictable = evaluate_eviction(gpu_in_use.resident, kAutoEvictPolicy).action != EvictionAction::Block;
+        bool in_use_evicted = false;
+        try {
+            load_with_peer_retry([&]() -> int { throw std::bad_alloc(); }, in_use_evictable, [&] { in_use_evicted = true; });
+            return 33;
+        } catch (const std::bad_alloc&) {}
+        if (in_use_evicted) return 34;
     }
 
     // read_model_max_context_length(): config.json top-level, text_config nested, genai_config.json, and min().

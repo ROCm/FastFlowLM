@@ -291,6 +291,15 @@ flm serve auto --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b"
 
 `flm serve auto` is shorthand for `flm serve --auto-model`. Both flags are serve-only, and `--auto-models` requires `--auto-model` (or `flm serve auto`). Cooperating multi-turn clients should reuse the canonical `model` tag returned on turn one. See [Automatic Model Routing](server/auto_model_routing.md) for capability tiers, 3-tier warning/error behavior, `d3` classification, equal-tier load tie-breaking, and response headers.
 
+A loaded model that holds a long conversation is not unloaded at once for another model:
+
+| Option | Default for `model: "auto"` | Default for a request that names a model | Meaning |
+|---|---|---|---|
+| `--hot-context-protect-tokens N` | `8192` | `32768` | A loaded model with at least `N` cached tokens is protected. `0`: no protection |
+| `--hot-context-idle-ttl SECONDS` | `900` (15 minutes) | `3600` (1 hour) | The protection ends after the model has been idle this long. `0`: no protection |
+
+An option you set applies to both kinds of request. See [Auto and the models already loaded](server/auto_model_routing.md#auto-and-the-models-already-loaded).
+
 ---
 
 ### 🔌 Show Server Port 

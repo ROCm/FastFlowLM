@@ -94,6 +94,7 @@ enum class EvictionBlockReason : std::uint8_t {
 struct EvictionPolicy {
     std::size_t hot_context_protect_tokens = 32768;
     std::uint64_t hot_context_idle_ttl_s = 3600;
+    bool allow_spill = true; // a resident whose cache can be saved may be unloaded while it is protected
 };
 
 struct ResidentState {
@@ -118,7 +119,7 @@ constexpr EvictionDecision evaluate_eviction(const ResidentState& r,
     if (r.idle_seconds >= p.hot_context_idle_ttl_s) {
         return {EvictionAction::AllowDirect, EvictionBlockReason::None, 0};
     }
-    if (r.can_spill) {
+    if (r.can_spill && p.allow_spill) {
         return {EvictionAction::AllowWithSpill, EvictionBlockReason::None, 0};
     }
     return {EvictionAction::Block, EvictionBlockReason::HotContext,
