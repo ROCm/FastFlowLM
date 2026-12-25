@@ -401,7 +401,8 @@
       "kernels": {
         "attn_bfp16c.xclbin": "xclbins-Qwen3_5_gated_attention_prefill_chunked",
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
-        "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_switches",
+        "q4m_prefill.switches": "xclbins-Qwen4_prefill_switches",
         "q4m_vis.switches": "xclbins-Qwen4_vision_switches",
         "verify.xclbin": "xclbins-Qwen4_verify_layer",
         "vision_attn2.xclbin": "xclbins-Qwen4_vision_switches",

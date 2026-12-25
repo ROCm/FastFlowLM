@@ -40,6 +40,7 @@ constexpr int DQ_FMT_Q4K = 0, DQ_FMT_Q8 = 1;
 constexpr int OP_DQ = 1;
 constexpr int OP_DQX = 2;               // dq with x as bfp16 A tiles (qwen4_moe_xbfp.hpp)
 constexpr int OP_SX = 3;                // Q8_0 dense products, 128 n per array column (prefill_overlay kernel/sx.h)
+constexpr int OP_SX_FRESH = 4;          // array restored to op_sx by launchlib ctrlpkt switch: skip gen_switch, keep RTP_SWITCHED=1
 constexpr int RTP_SX_KS = 4, RTP_SX_MG = 5, RTP_SX_ACT = 6;   // 256 k slices, m8 groups per core row and call, 1: silu
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;   // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;              // bit 1 of a DMA channel control register
@@ -465,10 +466,226 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
     seq->cmds2seq();
 }
 
+namespace detail {
+
+// Direct AIE2P TXN word emitters matching npu_sequence's serialization (npu_cmd_write_dma, npu_cmd_ddr,
+// npu_cmd_issue_token, npu_cmd_write, npu_cmd_wait): avoids per-op heap allocations for per-layer MoE sequences.
+constexpr uint32_t TXN_WRITE = 0;
+constexpr uint32_t TXN_BLOCKWRITE = 1;
+constexpr uint32_t TXN_MASKWRITE = 3;
+constexpr uint32_t TXN_TCT = 0x80;
+constexpr uint32_t TXN_DDR_PATCH = 0x81;
+
+inline void append_seq_body(std::vector<uint32_t>& out, uint32_t& ops, npu_sequence& tmp) {
+    tmp.cmds2seq();
+    const std::pair<uint32_t*, size_t> d = tmp.dump();
+    ops += d.first[2];
+    if (d.second > 4) out.insert(out.end(), d.first + 4, d.first + d.second);
+}
+
+inline void emit_wait(std::vector<uint32_t>& out, uint32_t& ops, npu_tiles tile, dma_direction dir, uint32_t ch) {
+    const uint32_t row = ((uint32_t)tile >> 4) & 0xFu;
+    const uint32_t col = (uint32_t)tile & 0xFu;
+    const uint32_t dv = (dir == MM2S) ? 1u : 0u;
+    const uint32_t w[4] = {TXN_TCT, 16u, (row << 8) | (col << 16) | dv, (ch << 24) | 0x10100u};
+    out.insert(out.end(), w, w + 4);
+    ops++;
+}
+
+inline void emit_dma_nd(std::vector<uint32_t>& out, uint32_t& ops, uint32_t elem_size, uint32_t arg_idx, dma_direction dir,
+                        npu_tiles tile, npu_bd_id bd_id, uint32_t ch, uint32_t o3, uint32_t s0, uint32_t s1, uint32_t s2,
+                        uint32_t s3, uint32_t st0, uint32_t st1, uint32_t st2, uint32_t st3, bool issue_token,
+                        cache_flag_t cache_flag = normal_cache) {
+    if (dir == S2MM) issue_token = true;
+    const uint32_t row = ((uint32_t)tile >> 4) & 0xFu;
+    const uint32_t col = (uint32_t)tile & 0xFu;
+    const uint32_t bd = (uint32_t)bd_id;
+    const uint32_t dv = (dir == MM2S) ? 1u : 0u;
+    if (elem_size == 1) {
+        s3 >>= 2; o3 >>= 2; st2 >>= 2; st1 >>= 2; st0 >>= 2;
+    } else if (elem_size == 2) {
+        s3 >>= 1; o3 >>= 1; st2 >>= 1; st1 >>= 1; st0 >>= 1;
+    }
+    const uint32_t arg_offset = o3 * 4u;
+    const bool is_linear = (s1 == 1 && s2 == 1);
+    uint32_t d0_sz, d0_st, d1_sz, d1_st, d2_st, it_sz, it_st;
+    if (is_linear) {
+        d0_sz = 0; d0_st = 1; d1_sz = 0; d1_st = 1; d2_st = 1; it_sz = 1; it_st = 1;
+    } else {
+        d0_sz = s3;
+        d0_st = s3 != 1 ? st3 : 1u;
+        d1_sz = s2;
+        d1_st = s2 != 1 ? st2 : 1u;
+        d2_st = s1 != 1 ? st1 : 1u;
+        if (s0 > 1) {
+            it_sz = st0 == 0 ? 1u : s0;
+            it_st = st0 == 0 ? 1u : st0;
+        } else {
+            it_sz = 1; it_st = 1;
+        }
+    }
+    const uint32_t cf = (cache_flag == aggressive_cache) ? 0x0eu : (cache_flag == normal_cache ? 0x02u : 0x00u);
+    const uint32_t base = (row << 20) | (col << 25);
+    const uint32_t bw[12] = {TXN_BLOCKWRITE, 0u, base | (bd << 5) | 0x1D000u, 48u, s3 * s2 * s1, 0u, 0u,
+                             (d0_sz << 20) | (d0_st - 1u), 0xc0000000u | (d1_sz << 20) | (d1_st - 1u),
+                             (cf << 24) | (d2_st - 1u), ((it_sz - 1u) << 20) | (it_st - 1u), (1u << 25) | (128u << 18)};
+    out.insert(out.end(), bw, bw + 12);
+    ops++;
+    const uint32_t ddr[12] = {TXN_DDR_PATCH, 48u, 0u, 0u, 0u, 0u, base | (bd << 5) | 0x1D004u, 0u, arg_idx, 0u, arg_offset, 0u};
+    out.insert(out.end(), ddr, ddr + 12);
+    ops++;
+    if (issue_token) {
+        const uint32_t tok[7] = {TXN_MASKWRITE, 0u, 0x1D200u + ch * 0x08u + 0x10u * dv + base, 0u, 15u << 8, 0x00001f00u, 28u};
+        out.insert(out.end(), tok, tok + 7);
+        ops++;
+    }
+    const uint32_t q_reg = (0x1d204u | (dir == MM2S ? 0x10u : 0u)) + (ch == 1 ? 0x8u : 0u);
+    const uint32_t q_val = (bd & 0xFu) | (((s0 - 1u) & 0xFFu) << 16) | ((issue_token ? 1u : 0u) << 31);
+    const uint32_t pq[6] = {TXN_WRITE, 0u, base + q_reg, 0u, q_val, 24u};
+    out.insert(out.end(), pq, pq + 6);
+    ops++;
+}
+
+}  // namespace detail
+
+/// @brief direct binary TXN writer for gen_dq_seq (same words as gen_dq_seq, single pass, zero per-op allocations)
+inline void gen_dq_seq_fast(npu_sequence* seq, int& configured, const std::vector<dq_job>& jobs, uint32_t Din, int fmt, int act,
+                            bool xbfp = false) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr uint32_t desired_k = 512;
+    const bool glu = act == DQ_ACT_GLU;
+    const uint32_t pass_cols = glu ? 256 : 512;
+    const uint32_t half_cols = pass_cols / 2;
+    const int K_div_k = Din / desired_k;
+    if (Din % desired_k || jobs.empty()) throw std::runtime_error("overlay: dequant_mm Din or no jobs");
+
+    std::vector<int> order(jobs.size());
+    std::vector<rtm_geometry> geo(jobs.size());
+    std::vector<uint32_t> groups(jobs.size());
+    int calls = 0, est_rounds = 0;
+    for (size_t k = 0; k < jobs.size(); k++) {
+        const dq_job& j = jobs[k];
+        if (j.w.fmt != fmt || j.rows == 0) throw std::runtime_error("overlay: a dequant_mm job of another format, or empty");
+        groups[k] = j.groups ? j.groups : j.w.groups(glu);
+        if (!groups[k] || j.y_pitch < (groups[k] + 7) / 8 * pass_cols) throw std::runtime_error("overlay: dequant_mm job y pitch");
+        order[k] = (int)k;
+        geo[k] = rtm_pick_geometry(j.rows);
+        const uint32_t passes = (groups[k] + 7) / 8;
+        calls += (int)(geo[k].blocks * passes);
+        const uint32_t reps = j.w.fmt == DQ_FMT_Q4K && groups[k] % 8 == 0 && passes < 64 ? passes : 1;
+        est_rounds += (int)(geo[k].blocks * ((passes + reps - 1) / reps));
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return geo[a].m > geo[b].m; });
+
+    static const std::pair<uint32_t, uint32_t> hdr = [] {
+        npu_sequence h(device_npu2, false);
+        h.cmds2seq();
+        const uint32_t* p = h.dump().first;
+        return std::make_pair(p[0], p[1]);
+    }();
+    std::vector<uint32_t> words;
+    words.reserve(512 + (size_t)est_rounds * 1024);
+    words.push_back(hdr.first);
+    words.push_back(hdr.second);
+    words.push_back(0);
+    words.push_back(0);
+    uint32_t ops = 0;
+
+    const int op = xbfp ? OP_DQX : OP_DQ;
+    const bool switched = configured != op;
+    configured = op;
+    uint32_t cur_m = geo[order[0]].m;
+    {
+        npu_sequence head(device_npu2, false);
+        if (switched) gen_switch(&head, op);
+        if (glu) rtm_rearm(&head, cur_m, RTM_Y_GLU, xbfp);
+        else if (cur_m != 128) rtm_rearm(&head, cur_m, RTM_Y_PLAIN, xbfp);
+        gen_dispatch(&head, op, calls, switched, COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16}, {RTP_DQ_ACT, (uint32_t)act}, {RTP_DQ_FMT, (uint32_t)fmt}});
+        detail::append_seq_body(words, ops, head);
+    }
+
+    int round = 0, outstanding = 0;
+    auto wait_round = [&] {
+        for (int r = 0; r < 4; r++) {
+            detail::emit_wait(words, ops, IT[r], S2MM, it_channel_0);
+            detail::emit_wait(words, ops, IT[r + 4], S2MM, it_channel_0);
+        }
+        outstanding--;
+    };
+    for (int k : order) {
+        const dq_job& job = jobs[k];
+        const uint32_t m = geo[k].m;
+        if (m != cur_m) {
+            while (outstanding > 0) wait_round();
+            npu_sequence mid(device_npu2, false);
+            set_core_m(&mid, m);
+            rtm_rearm(&mid, m, glu ? RTM_Y_GLU : RTM_Y_PLAIN, xbfp);
+            detail::append_seq_body(words, ops, mid);
+            cur_m = m;
+        }
+        const uint32_t passes = (groups[k] + 7) / 8;
+        const uint32_t reps = job.w.fmt == DQ_FMT_Q4K && groups[k] % 8 == 0 && passes < 64 ? passes : 1;
+        const uint32_t NB = job.xb_nb ? job.xb_nb : geo[k].covered / 16;
+        if (xbfp && (size_t)NB * XB_BLOCK / 4 >= (1u << 20)) throw std::runtime_error("overlay: dqx job too tall for one x stride");
+        for (uint32_t i = 0; i < geo[k].blocks; i++) {
+            for (uint32_t j = 0; j < passes; j += reps, round++) {
+                const int bd_offset = (round % 2) * 8;
+                const uint32_t row = job.row + i * m * 4;
+                const size_t y_offset = job.y_off + (size_t)row * job.y_pitch + j * pass_cols;
+                const size_t x_offset = (size_t)row * Din;
+                const npu_bd_id y_bd[2] = {npu_bd_id(0 + bd_offset), npu_bd_id(3 + bd_offset)};
+                const npu_bd_id x_bd = npu_bd_id(1 + bd_offset);
+                const npu_bd_id w_bd[2][2] = {{npu_bd_id(2 + bd_offset), npu_bd_id(5 + bd_offset)},
+                                              {npu_bd_id(4 + bd_offset), npu_bd_id(6 + bd_offset)}};
+                for (uint32_t col = 0; col < 4; col++) {
+                    for (uint32_t h = 0; h < 2; h++) {
+                        const uint32_t c = col + 4 * h, q = 8 * j + c;
+                        w_dma d[2];
+                        const int n = w_group(job.w, q < groups[k] ? q : 0, glu, d);
+                        if (reps > 1) w_repeat(d[0], reps, 8 * job.w.gunits * UNIT);
+                        for (int t = 0; t < n; t++)
+                            detail::emit_dma_nd(words, ops, sizeof(char), 2, MM2S, IT[c], w_bd[h][t], it_channel_1,
+                                                (uint32_t)d[t].off, d[t].size[0], d[t].size[1], d[t].size[2], d[t].size[3],
+                                                d[t].stride[0], d[t].stride[1], d[t].stride[2], d[t].stride[3], false, aggressive_cache);
+                        detail::emit_dma_nd(words, ops, 2, 0, S2MM, IT[c], y_bd[h], it_channel_0,
+                                            (uint32_t)(y_offset + (size_t)col * m * job.y_pitch + h * half_cols),
+                                            reps, 1, m, half_cols, pass_cols, 0, job.y_pitch, 1, true);
+                    }
+                    if (xbfp)
+                        detail::emit_dma_nd(words, ops, sizeof(char), 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                                            (uint32_t)(job.xb_off + (size_t)((i * 4 + col) * m / 16) * XB_BLOCK),
+                                            reps, (uint32_t)K_div_k, 9 * m / 16, 1024, 0, NB * XB_BLOCK, 1024, 1, false);
+                    else
+                        detail::emit_dma_nd(words, ops, 2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                                            (uint32_t)(x_offset + (size_t)col * m * Din),
+                                            reps, (uint32_t)K_div_k, m, desired_k, 0, desired_k, Din, 1, false);
+                }
+                if (++outstanding == 2) wait_round();
+            }
+        }
+    }
+    while (outstanding > 0) wait_round();
+    if (glu || cur_m != 128) {
+        npu_sequence tail(device_npu2, false);
+        if (glu) rtm_rearm(&tail, 128, RTM_Y_RESTORE, xbfp);
+        else rtm_rearm(&tail, 128, RTM_Y_PLAIN, xbfp);
+        detail::append_seq_body(words, ops, tail);
+    }
+    words[2] = ops;
+    words[3] = (uint32_t)(words.size() << 2);
+    seq->from_vector(words);
+}
+
 /// @brief gen_dq_seq written as `parts` slices of its rounds on as many threads, joined into one sequence (the same
 ///        words: each slice's commands without its 4-word header, the header counting them all)
 inline void gen_dq_seq_split(npu_sequence* seq, int& configured, const std::vector<dq_job>& jobs, uint32_t Din, int fmt, int act,
                              int parts, bool xbfp = false) {
+    static const bool fast = [] { const char* e = std::getenv("Q4M_SEQ_FAST"); return !e || std::atoi(e) != 0; }();
+    if (fast) {
+        gen_dq_seq_fast(seq, configured, jobs, Din, fmt, act, xbfp);
+        return;
+    }
     int rounds = 0;
     {
         int c = configured;
@@ -631,7 +848,7 @@ inline void gen_sx_seq(npu_sequence* seq, int& configured, const sx_job& job, ui
 
     seq->clear_cmds();
     const bool switched = configured != OP_SX;
-    if (switched) gen_switch(seq, OP_SX);
+    if (switched && configured != OP_SX_FRESH) gen_switch(seq, OP_SX);
     configured = OP_SX;
     // the pass's units kept in the mem tile for all its row blocks, if they fit
     const bool keep = geo.blocks > 1 && 4 * ks <= SX_HU_MAX;

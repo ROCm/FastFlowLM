@@ -859,7 +859,8 @@ chunked bfp16 gated-attention kernel (dh 256, 16 query heads over 2 kv heads); t
 |---|---|---|
 | `attn_bfp16c.xclbin` | `xclbins-Qwen3_5_gated_attention_prefill_chunked` | Peano |
 | `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
-| `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_switches` | Peano |
+| `q4m_prefill.switches` | `xclbins-Qwen4_prefill_switches` | Peano |
 | `q4m_vis.switches` | `xclbins-Qwen4_vision_switches` | Peano |
 | `verify.xclbin` | `xclbins-Qwen4_verify_layer` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |

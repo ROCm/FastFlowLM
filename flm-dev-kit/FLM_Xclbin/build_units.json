@@ -1165,10 +1165,22 @@
         "xclbins-Qwen4_decode_layer"
       ]
     },
+    "Qwen4/moe_prefill": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_moe_prefill"
+      ]
+    },
     "Qwen4/prefill_overlay": {
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen4_prefill_overlay"
+      ]
+    },
+    "Qwen4/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_prefill_switches"
       ]
     },
     "Qwen4/verify_layer": {

@@ -456,6 +456,49 @@ dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
 }
 #endif
 
+#if ACC16_Q8_0
+static inline __attribute__((always_inline)) aie::vector<bf16, 64> q8_splat8(aie::vector<bf16, 8> v) {
+    auto [a, b] = aie::interleave_zip(v, v, 1);
+    auto [c, d] = aie::interleave_zip(aie::concat(a, b), aie::concat(a, b), 2);
+    auto [e, f] = aie::interleave_zip(aie::concat(c, d), aie::concat(c, d), 4);
+    return aie::concat(e, f);
+}
+
+// One Qwen4 decode Q8_0 unit (4736 B: bf16 d[8][16] at 0, int8 q[2][32][8][8] at 256) -> 4608 B n-half
+// [kh_first, kh_second][kt 16][n2 2] in Layout E read order, copied to both W_E/W_O slots.
+template <bool W_O>
+static __attribute__((noinline)) void dq_unit_q8_0(uint8 *__restrict out0, uint8 *__restrict out1,
+                                                   const uint8 *__restrict qa) {
+    constexpr int KH_XOR = W_O ? 4 : 0;
+    const bf16 *da = (const bf16 *)qa;
+    const int8 *pa = (const int8 *)(qa + 256);
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)out0);
+    for (int og = 0; og < 8; og++) {
+        const int g = og ^ KH_XOR;
+        const aie::vector<bf16, 64> sal = q8_splat8(aie::load_v<8>(da + 16 * g));
+        const aie::vector<bf16, 64> sah = q8_splat8(aie::load_v<8>(da + 16 * g + 8));
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(4, 4)
+        for (int kt = 4 * g; kt < 4 * g + 4; kt++) {
+            aie::accum<accfloat, 64> al, ah;
+            al.from_vector(aie::to_float(aie::load_v<64>(pa + 64 * kt), 0));
+            ah.from_vector(aie::to_float(aie::load_v<64>(pa + 2048 + 64 * kt), 0));
+            wo << ::to_v64bfp16ebs8(aie::mul(al.template to_vector<bf16>(), sal));
+            wo << ::to_v64bfp16ebs8(aie::mul(ah.template to_vector<bf16>(), sah));
+        }
+    }
+    const uint8 *__restrict src = out0;
+    uint8 *__restrict dst = out1;
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(72, 72)
+    for (int i = 0; i < 72; i++) {
+        aie::store_v(dst, aie::load_v<64>(src));
+        src += 64;
+        dst += 64;
+    }
+}
+#endif
+
 // all 4 cores of the column: row 3 collects row 2, row 4 rows 3 and 5, then row 4 lets rows 3 and 5 go and row 3
 // row 2 (locks 7 / 8 of rows 2-5)
 template <int R>
@@ -830,7 +873,9 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
             }
         }
 #if SHARE_NODQ != 1
-#if ACC16_Q4_0
+#if ACC16_Q8_0
+        dq_unit_q8_0<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src);
+#elif ACC16_Q4_0
         dq_block_q4_0<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src);
 #else
         dq_block_way1<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src, tab_a, tab_b);
@@ -841,6 +886,21 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
             if constexpr (R == 1) _up_lock_release(qw_prod_lock, 1);
             else _down_lock_release(qw_prod_lock, 1);
         }
+#if ACC16_Q8_0
+        _lock_acquire(qw_cons_lock, 1);
+        if constexpr (MID) {
+            if constexpr (R == 1) _up_lock_acquire(qw_cons_lock, 1);
+            else _down_lock_acquire(qw_cons_lock, 1);
+        }
+#if SHARE_NODQ != 1
+        dq_unit_q8_0<(R >= 2)>(d0 + slot * S_BLOCK + 4608, d1 + slot * S_BLOCK + 4608, src);
+#endif
+        _lock_release(qw_prod_lock, 1);
+        if constexpr (MID) {
+            if constexpr (R == 1) _up_lock_release(qw_prod_lock, 1);
+            else _down_lock_release(qw_prod_lock, 1);
+        }
+#endif
         // Barrier A: every block of the slice is in both copies
         column_barrier<R>();
 
@@ -890,7 +950,7 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
                 y_a += 4 * S_Y_ROW_GROUP;
             }
         }
-#if !ACC16_Q4_0
+#if !ACC16_Q4_0 && !ACC16_Q8_0
         // act 6: the raw rows 253-255 for the upper core of these channels (read after this barrier)
         if constexpr (R < 2)
             if (act == 6 && k == k_slices - 1) hist_to3((bf16 *)hx, y_acc1 + (S_M8_GROUPS / 2 - 1) * S_Y_ROW_GROUP);
@@ -901,7 +961,7 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
         k += 1;
     } while (k < k_slices);
 
-#if !ACC16_Q4_0
+#if !ACC16_Q4_0 && !ACC16_Q8_0
     if (act == 6) {
         const int rounds_m = ((volatile int *)rtp_act)[1], valid = ((volatile int *)rtp_act)[2];
         const int l2_rounds = ((volatile int *)rtp_act)[3];
