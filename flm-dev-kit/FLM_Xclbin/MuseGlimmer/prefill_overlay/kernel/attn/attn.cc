@@ -181,7 +181,11 @@ extern "C" {
                     const int hi = pointer_block_inner_q - k0;
                     const int lo = pointer_block_inner_k - k0;
                     if (hi >= -15 && lo < 15) {
+#ifdef LFM3_ATTN_FAST_OWN
+                        const bool is_own = false;
+#else
                         const bool is_own = (k0 + 15 >= (pointer_block_inner_q & ~7) && k0 <= pointer_block_inner_q + 15);
+#endif
                         if (is_own) {
 #ifndef MUSE_ATTN_ONLY
 #pragma clang loop unroll(disable)

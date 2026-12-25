@@ -16,7 +16,7 @@ constexpr bool is_hrx_backend = true;
 constexpr bool is_hrx_backend = false;
 #endif
 
-/// Fenced single-ioctl ranged BO sync (avoids kernel mutex contention from multi-threaded ioctl calls).
+/// Fenced page-aligned ranged BO sync (parallelized across up to 4 threads for >= 2 MB ranges to cut clflushopt latency).
 void par_sync_range(bytes& b, size_t offset, size_t nbytes, bool to_device, int) {
     if (nbytes == 0 || offset >= b.size()) return;
     constexpr size_t PAGE = 4096;
@@ -25,6 +25,23 @@ void par_sync_range(bytes& b, size_t offset, size_t nbytes, bool to_device, int)
     const size_t end = std::min(b.size(), (raw_end + PAGE - 1) & ~(PAGE - 1));
     const size_t len = end - start;
     if (len == 0) return;
+    static const bool single_sync = (std::getenv("LFM3_SINGLE_SYNC") != nullptr);
+    if (!single_sync && len >= (512u << 10)) {
+        const size_t pages = len / PAGE;
+        const int parts = (int)std::min<size_t>(4, pages);
+        lfm3_acc16::prefill_pool().run(parts, [&](int64_t p0, int64_t p1, int) {
+            for (int64_t p = p0; p < p1; p++) {
+                const size_t ps = start + ((size_t)p * pages / parts) * PAGE;
+                const size_t pe = start + ((size_t)(p + 1) * pages / parts) * PAGE;
+                if (pe > ps) {
+                    if (to_device) b.sync_range_to_device_exact(ps, pe - ps);
+                    else b.sync_range_from_device_exact(ps, pe - ps);
+                }
+            }
+        });
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
     if (to_device) b.sync_range_to_device_exact(start, len);
     else b.sync_range_from_device_exact(start, len);
 }
@@ -73,6 +90,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
     if ((uint32_t)(ctx + n) > MAX_L) throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     lfm3_prefill_ctx& P = *pctx;
     d1_array_lock array_lock(P.sw.ready);
+    lfm3_acc16::host_pool::active_guard pool_guard(lfm3_acc16::prefill_pool());
     static stage_timer T;
     T.t0 = std::chrono::steady_clock::now();
     const int D = desc.D, DQ = desc.DQ, DK = desc.DK, nh = desc.num_heads, I = desc.intermediate_size;
@@ -259,7 +277,10 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
     std::vector<uint16_t> last(D);
     rms_norm_vec(last.data(), &res[(size_t)(n - 1) * D], u16p(final_norm.data()), D, desc.eps);
     buffer<bf16> logits(desc.vocab_size);
-    matmul(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
+    if (std::getenv("LFM3_NO_POOL_LMHEAD") == nullptr)
+        lfm3_acc16::matmul_q4_pool(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
+    else
+        matmul(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
     T.tick("lm_head(host)");
     T.print(n);
     return logits;
@@ -271,6 +292,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
     if ((uint32_t)(ctx + n) > MAX_L) throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     lfm3_prefill_ctx& P = *pctx;
     d1_array_lock array_lock(P.sw.ready);
+    lfm3_acc16::host_pool::active_guard pool_guard(lfm3_acc16::prefill_pool());
     static stage_timer T;
     T.t0 = std::chrono::steady_clock::now();
     const int D = desc.D, DQ = desc.DQ, DK = desc.DK, DV = desc.DV, DH = desc.DH;
@@ -286,11 +308,28 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
     const size_t bcx_bytes = (size_t)s.L_padded * 3 * D * sizeof(bf16);
     const size_t q_bytes = (size_t)s.L_padded * DQ * sizeof(bf16);
 
-    uint16_t* res = &P.residual[(size_t)r0 * D];
+    // Start cold_mm on NPU immediately so embedding lookup, RoPE table, and layer-0 norm+pack run 100% in parallel!
+#if !defined(FLM_USE_HRX)
+    const bool warm_sw = P.sw.ready && (std::getenv("LFM3_COLD_PER_ATTN") == nullptr);
+    const bool started_cold = warm_sw && P.cold_mm_run;
+    if (started_cold) P.cold_mm_run->start();
+#endif
+
+    const size_t RS = (size_t)D + 32;  // padded residual row stride (4160 B): zero 4 KB L1D aliasing!
+    uint16_t* res = &P.residual[(size_t)r0 * RS];
     for (int t = 0; t < n; t++) {
-        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
-        std::memcpy(res + (size_t)t * D, u16p(embedding.w.data()) + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
+        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) {
+#if !defined(FLM_USE_HRX)
+            if (started_cold) P.cold_mm_run->wait();
+#endif
+            throw std::runtime_error("lfm3_npu: token id out of range");
+        }
     }
+    const uint16_t* emb_w = u16p(embedding.w.data());
+    lfm3_acc16::prefill_pool().run(n, [&](int64_t t0, int64_t t1, int) {
+        for (int64_t t = t0; t < t1; t++)
+            std::memcpy(res + (size_t)t * RS, emb_w + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
+    });
     // Zero padding rows of P.q (attn kernel reads all L_padded rows)
     if (r0 > 0) std::memset(P.q.data(), 0, (size_t)r0 * DQ * sizeof(bf16));
     if (r0 + n < s.L_padded) std::memset(P.q.data() + (size_t)(r0 + n) * DQ, 0, (size_t)(s.L_padded - r0 - n) * DQ * sizeof(bf16));
@@ -317,15 +356,11 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
     std::vector<uint16_t> g((size_t)n * nh);
     const bool capture_taps = begin_dspark_taps(n);
     lfm3_prefill_ctx::Acc16ShapeCache& AC = *P.a16_cur;
-    const bool use_overlap = AC.has_half && (std::getenv("LFM3_NO_OVERLAP") == nullptr);
-    // Overlap cold_mm on NPU with layer 0 operator RMSNorm + bfp16 x pack on CPU!
-#if !defined(FLM_USE_HRX)
-    const bool warm_sw = P.sw.ready && (std::getenv("LFM3_COLD_PER_ATTN") == nullptr);
-    const bool started_cold = warm_sw && P.cold_mm_run;
-    if (started_cold) P.cold_mm_run->start();
-#endif
+    const bool use_overlap = (AC.has_half || AC.has_q4) && (std::getenv("LFM3_NO_OVERLAP") == nullptr);
+    const bool use_q4_pipe = use_overlap && AC.has_q4 && P.use_runlist && (std::getenv("LFM3_NO_Q4_PIPE") == nullptr);
+    const bool use_pool_lm = (std::getenv("LFM3_NO_POOL_LMHEAD") == nullptr);
     lfm3_acc16::rms_norm_pack_x(P.x_bfp.data(), layers[0].is_attn() ? P.xr_host.data() : nullptr, res,
-                                u16p(layers[0].operator_norm.data()), s.L_padded, r0, n, D, desc.eps, nth);
+                                u16p(layers[0].operator_norm.data()), s.L_padded, r0, n, D, desc.eps, nth, RS);
     par_sync_to(P.x_bfp, x_bfp_bytes, nth);
 #if !defined(FLM_USE_HRX)
     if (started_cold) P.cold_mm_run->wait();
@@ -337,7 +372,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
         const lfm3_prefill_ctx::AttnKey akey{s.L_begin_chunked, s.L_end_chunked, (int)MAX_L};
         auto it = P.attn_cache.find(akey);
         if (it == P.attn_cache.end()) {
-            if (P.attn_cache.size() >= 8) P.attn_cache.clear();
+            if (P.attn_cache.size() >= 4) P.attn_cache.clear();
             auto sc = std::make_unique<lfm3_prefill_ctx::AttnShapeCache>();
             sc->mha_full = P.acc16_mgr->create_app();
             sc->mha_swa = P.acc16_mgr->create_app();
@@ -363,12 +398,19 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
         ASC = it->second.get();
     }
 #endif
-    // Build & cache per-layer runs and FFN runlists once per L_padded (zero create_run calls on warm passes)
+    // Build & cache per-layer runs and FFN runlists once per L_padded (only for the active mode -> minimal BOs!)
     if (!AC.runs_built) {
         const uint32_t NL = desc.num_hidden_layers;
+        const bool need_full = !AC.has_half && !AC.has_q4;
         if (P.use_runlist) {
-            AC.ffn_rls_full.resize(NL);
-            if (AC.has_half) AC.ffn_rls_h1d0.resize(NL);
+            if (need_full) AC.ffn_rls_full.resize(NL);
+            if (AC.has_half) {
+                AC.ffn_rls_h1d0.resize(NL);
+                if (P.use_glu_sw) AC.ug_h0_rls.resize(NL);
+            }
+            if (AC.has_q4) {
+                AC.ffn_rls_qtail.resize(NL);
+            }
         }
         if (AC.has_half) {
             AC.qkv_h0.resize(NL); AC.qkv_h1.resize(NL);
@@ -376,17 +418,66 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
             AC.o_h0.resize(NL);   AC.o_h1.resize(NL);
             AC.ug_h0.resize(NL);  AC.d_h1.resize(NL);
         }
+        if (AC.has_q4) {
+            for (int q = 0; q < 3; q++) {
+                AC.qkv_qr[q].resize(NL);
+                AC.ci_qr[q].resize(NL);
+                AC.o_qr[q].resize(NL);
+            }
+            AC.ug_head_r.resize(NL);
+            AC.d_tail_r.resize(NL);
+        }
+        const bool full_ug = (std::getenv("LFM3_FULL_UG") != nullptr);
         for (uint32_t li = 0; li < NL; li++) {
             if (P.use_runlist) {
-                flm_rt::runlist rfull = P.acc16_mgr->create_runlist();
-                rfull.add(AC.up_gate.create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
-                rfull.add(AC.down.create_run(P.o, P.hid_bfp, layers[li].proj));
-                AC.ffn_rls_full[li] = std::move(rfull);
+                if (need_full) {
+                    flm_rt::runlist rfull = P.acc16_mgr->create_runlist();
+#if !defined(FLM_USE_HRX)
+                    if (P.use_glu_sw) rfull.add(P.sw.make_run("mm_then_mm_glu"));
+#endif
+                    rfull.add(AC.up_gate.create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
+#if !defined(FLM_USE_HRX)
+                    if (P.use_glu_sw) rfull.add(P.sw.make_run("mm_glu_then_mm"));
+#endif
+                    rfull.add(AC.down.create_run(P.o, P.hid_bfp, layers[li].proj));
+                    AC.ffn_rls_full[li] = std::move(rfull);
+                }
                 if (AC.has_half) {
-                    flm_rt::runlist rh = P.acc16_mgr->create_runlist();
-                    rh.add(AC.up_gate_h[1].create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
-                    rh.add(AC.down_h[0].create_run(P.o, P.hid_bfp, layers[li].proj));
-                    AC.ffn_rls_h1d0[li] = std::move(rh);
+                    if (full_ug) {
+                        flm_rt::runlist rh = P.acc16_mgr->create_runlist();
+#if !defined(FLM_USE_HRX)
+                        if (P.use_glu_sw) rh.add(P.sw.make_run("mm_then_mm_glu"));
+#endif
+                        rh.add(AC.up_gate.create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
+#if !defined(FLM_USE_HRX)
+                        if (P.use_glu_sw) rh.add(P.sw.make_run("mm_glu_then_mm"));
+#endif
+                        rh.add(AC.down_h[0].create_run(P.o, P.hid_bfp, layers[li].proj));
+                        AC.ffn_rls_h1d0[li] = std::move(rh);
+                    } else {
+#if !defined(FLM_USE_HRX)
+                        if (P.use_glu_sw) {
+                            flm_rt::runlist rug0 = P.acc16_mgr->create_runlist();
+                            rug0.add(P.sw.make_run("mm_then_mm_glu"));
+                            rug0.add(AC.up_gate_h[0].create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
+                            AC.ug_h0_rls[li] = std::move(rug0);
+                        }
+#endif
+                        flm_rt::runlist rh = P.acc16_mgr->create_runlist();
+                        rh.add(AC.up_gate_h[1].create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
+#if !defined(FLM_USE_HRX)
+                        if (P.use_glu_sw) rh.add(P.sw.make_run("mm_glu_then_mm"));
+#endif
+                        rh.add(AC.down_h[0].create_run(P.o, P.hid_bfp, layers[li].proj));
+                        AC.ffn_rls_h1d0[li] = std::move(rh);
+                    }
+                }
+                if (AC.has_q4) {
+                    // mm_then_mm_glu is fused into ug_head and mm_glu_then_mm into d_head -> 2-run runlist, zero switch runs!
+                    flm_rt::runlist rq = P.acc16_mgr->create_runlist();
+                    rq.add(AC.ug_tail.create_run(P.hid_bfp, P.x_bfp, layers[li].proj));
+                    rq.add(AC.d_head.create_run(P.o, P.hid_bfp, layers[li].proj));
+                    AC.ffn_rls_qtail[li] = std::move(rq);
                 }
             }
             if (AC.has_half) {
@@ -401,6 +492,17 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                 AC.o_h1[li] = AC.o_h[1].create_run(P.o, P.x_bfp, layers[li].proj);
                 AC.ug_h0[li] = AC.up_gate_h[0].create_run(P.hid_bfp, P.x_bfp, layers[li].proj);
                 AC.d_h1[li] = AC.down_h[1].create_run(P.o, P.hid_bfp, layers[li].proj);
+            }
+            if (AC.has_q4) {
+                if (layers[li].is_attn()) {
+                    for (int q = 0; q < 3; q++) AC.qkv_qr[q][li] = AC.qkv_q[q].create_run(P.qkv, P.x_bfp, layers[li].proj);
+                    for (int q = 0; q < 3; q++) AC.o_qr[q][li] = AC.o_q[q].create_run(P.o, P.x_bfp, layers[li].proj);
+                } else {
+                    for (int h = 0; h < 2; h++) AC.ci_qr[h][li] = AC.conv_in_q[h].create_run(P.bcx, P.x_bfp, layers[li].proj);
+                    for (int q = 0; q < 3; q++) AC.o_qr[q][li] = AC.o_conv_q[q].create_run(P.o, P.x_bfp, layers[li].proj);
+                }
+                AC.ug_head_r[li] = AC.ug_head.create_run(P.hid_bfp, P.x_bfp, layers[li].proj);
+                AC.d_tail_r[li] = AC.d_tail.create_run(P.o, P.hid_bfp, layers[li].proj);
             }
         }
         AC.runs_built = true;
@@ -417,103 +519,136 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
         const uint32_t ML = this->MAX_L;
         const int H = K - 1;
 
-        auto do_conv_half = [&](uint32_t li, int h) {
+        auto do_conv_range = [&](uint32_t li, int row_s, int row_e, bool update_hist, bool sync_in_pool = false) {
             const lfm3_layer_weights& w = layers[li];
-            const int row_s = h * HM, row_e = row_s + HM;
             const uint16_t* bcx_rows = u16p(P.bcx.data()) + (size_t)r0 * 3 * D;
             buffer<bf16>& hist = conv_hist[conv_index[li]];
             const uint16_t* hist_p = u16p(hist.data());
             const uint16_t* taps_kd = w.conv_taps_kd.data();
             const int g_s = row_s / 8, g_e = row_e / 8;
             const size_t grp_bytes = (size_t)(D / 8) * lfm3_acc16::TILE_BYTES;
-            // Register-ring single-pass conv+pack: each thread owns a contiguous stripe of 8-row groups and
-            // sweeps d=0..D (step 16) keeping the 7 tap weights and 7-row sliding window of B*x in ZMM registers.
-            // Every byte of P.bcx is read once; zero conv_all / halo writes; contiguous 144 B writes to P.x_bfp.
-            lfm3_acc16::prefill_pool().run(g_e - g_s, [&](int64_t a, int64_t b, int) {
-                const int g_lo = g_s + (int)a, g_hi = g_s + (int)b;
-                const bool stripe_full = (K == 7) && (g_lo * 8 >= r0) && (g_hi * 8 <= r0 + n);
-                if (stripe_full) {
-                    // Tile 2 groups (16 rows) at a time so 16*12KB=192KB of P.bcx stays L2-resident and
-                    // 16*2.3KB=36KB of P.x_bfp stays L1-resident across the d=0..D sweep.
-                    for (int g_blk = g_lo; g_blk < g_hi; g_blk += 2) {
-                        const int g_cnt = std::min(2, g_hi - g_blk);
-                        const int t_start = g_blk * 8 - r0;
-                        for (int d = 0; d < D; d += 16) {
-                            const __m512 w0 = bf16_to_f32_16(taps_kd + d);
-                            const __m512 w1 = bf16_to_f32_16(taps_kd + (size_t)D + d);
-                            const __m512 w2 = bf16_to_f32_16(taps_kd + (size_t)2 * D + d);
-                            const __m512 w3 = bf16_to_f32_16(taps_kd + (size_t)3 * D + d);
-                            const __m512 w4 = bf16_to_f32_16(taps_kd + (size_t)4 * D + d);
-                            const __m512 w5 = bf16_to_f32_16(taps_kd + (size_t)5 * D + d);
-                            const __m512 w6 = bf16_to_f32_16(taps_kd + (size_t)6 * D + d);
-                            auto load_bx = [&](int idx) -> __m512 {
-                                if (idx < 0) return bf16_to_f32_16(hist_p + (size_t)(idx + H) * D + d);
-                                const uint16_t* br = bcx_rows + (size_t)idx * 3 * D + d;
-                                return round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br), bf16_to_f32_16(br + 2 * D)));
-                            };
-                            __m512 s0 = load_bx(t_start - 6);
-                            __m512 s1 = load_bx(t_start - 5);
-                            __m512 s2 = load_bx(t_start - 4);
-                            __m512 s3 = load_bx(t_start - 3);
-                            __m512 s4 = load_bx(t_start - 2);
-                            __m512 s5 = load_bx(t_start - 1);
-                            const size_t tile_off = (size_t)(d / 8) * lfm3_acc16::TILE_BYTES;
-                            for (int gi = 0; gi < g_cnt; gi++) {
-                                uint8_t* tile0 = P.x_bfp.data() + (size_t)(g_blk + gi) * grp_bytes + tile_off;
-                                const int tg = t_start + gi * 8;
-                                for (int r = 0; r < 8; r++) {
-                                    const uint16_t* br = bcx_rows + (size_t)(tg + r) * 3 * D + d;
-                                    const __m512 s6 = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br), bf16_to_f32_16(br + 2 * D)));
-                                    __m512 acc = _mm512_mul_ps(w0, s0);
-                                    acc = _mm512_fmadd_ps(w1, s1, acc);
-                                    acc = _mm512_fmadd_ps(w2, s2, acc);
-                                    acc = _mm512_fmadd_ps(w3, s3, acc);
-                                    acc = _mm512_fmadd_ps(w4, s4, acc);
-                                    acc = _mm512_fmadd_ps(w5, s5, acc);
-                                    acc = _mm512_fmadd_ps(w6, s6, acc);
-                                    __m512 yv = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br + D), round_bf16_f32_16(acc)));
-                                    uint8_t* d0 = tile0 + (size_t)r * 9;
-                                    lfm3_acc16::pack16_f32(yv, d0, d0 + lfm3_acc16::TILE_BYTES);
-                                    s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for (int grp = g_lo; grp < g_hi; grp++) {
-                        uint8_t* gd = P.x_bfp.data() + (size_t)grp * grp_bytes;
-                        const int row_base = grp * 8;
-                        if (row_base + 8 <= r0 || row_base >= r0 + n) { std::memset(gd, 0, grp_bytes); continue; }
-                        for (int r = 0; r < 8; r++) {
-                            const int row = row_base + r;
-                            uint8_t* dst_r = gd + (size_t)r * 9;
-                            if (row < r0 || row >= r0 + n) {
-                                for (int kt = 0; kt < D / 8; kt++, dst_r += lfm3_acc16::TILE_BYTES) std::memset(dst_r, 0, 9);
-                                continue;
-                            }
-                            const int t = row - r0;
-                            const uint16_t* c_row = bcx_rows + (size_t)t * 3 * D + D;
-                            for (int d = 0; d < D; d += 16, dst_r += 2 * lfm3_acc16::TILE_BYTES) {
-                                __m512 acc = _mm512_setzero_ps();
-                                for (int k = 0; k < K; k++) {
-                                    const int idx = t + k - H;
-                                    __m512 bxv;
-                                    if (idx < 0) bxv = bf16_to_f32_16(hist_p + (size_t)(idx + H) * D + d);
-                                    else {
-                                        const uint16_t* br = bcx_rows + (size_t)idx * 3 * D + d;
-                                        bxv = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br), bf16_to_f32_16(br + 2 * D)));
-                                    }
-                                    acc = _mm512_fmadd_ps(bf16_to_f32_16(taps_kd + (size_t)k * D + d), bxv, acc);
-                                }
-                                __m512 yv = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(c_row + d), round_bf16_f32_16(acc)));
-                                lfm3_acc16::pack16_f32(yv, dst_r, dst_r + lfm3_acc16::TILE_BYTES);
-                            }
-                        }
-                    }
+            const int pairs = (g_e - g_s) / 2;
+            const bool pair_mode = sync_in_pool && (pairs > 0) && ((g_e - g_s) % 2 == 0) && (D == 2048);
+            // Register-ring single-pass conv+pack with optional in-thread exact 4 KB page-aligned BO syncs!
+            lfm3_acc16::prefill_pool().run(pair_mode ? pairs : (g_e - g_s), [&](int64_t a, int64_t b, int) {
+                const int g_lo = g_s + (pair_mode ? (int)(a * 2) : (int)a);
+                const int g_hi = g_s + (pair_mode ? (int)(b * 2) : (int)b);
+                if (pair_mode) {
+                    // Sync this thread's bcx rows plus 1 group of halo above (if inside this chunk)
+                    const int sync_g_lo = std::max(g_s, g_lo - 1);
+                    P.bcx.sync_range_from_device_exact((size_t)sync_g_lo * 8 * 3 * D * sizeof(bf16),
+                                                       (size_t)(g_hi - sync_g_lo) * 8 * 3 * D * sizeof(bf16));
                 }
-            });
-            // Update conv history (only last H = 6 rows of B*x, 24 KB) after half 1
-            if (h == 1) {
+                auto do_partial_group = [&](int grp) {
+                    uint8_t* gd = P.x_bfp.data() + (size_t)grp * grp_bytes;
+                    const int row_base = grp * 8;
+                    if (row_base + 8 <= r0 || row_base >= r0 + n) { std::memset(gd, 0, grp_bytes); return; }
+                    for (int r = 0; r < 8; r++) {
+                        const int row = row_base + r;
+                        uint8_t* dst_r = gd + (size_t)r * 9;
+                        if (row < r0 || row >= r0 + n) {
+                            for (int kt = 0; kt < D / 8; kt++, dst_r += lfm3_acc16::TILE_BYTES) std::memset(dst_r, 0, 9);
+                            continue;
+                        }
+                        const int t = row - r0;
+                        const uint16_t* c_row = bcx_rows + (size_t)t * 3 * D + D;
+                        for (int d = 0; d < D; d += 16, dst_r += 2 * lfm3_acc16::TILE_BYTES) {
+                            __m512 acc = _mm512_setzero_ps();
+                            for (int k = 0; k < K; k++) {
+                                const int idx = t + k - H;
+                                __m512 bxv;
+                                if (idx < 0) bxv = bf16_to_f32_16(hist_p + (size_t)(idx + H) * D + d);
+                                else {
+                                    const uint16_t* br = bcx_rows + (size_t)idx * 3 * D + d;
+                                    bxv = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br), bf16_to_f32_16(br + 2 * D)));
+                                }
+                                acc = _mm512_fmadd_ps(bf16_to_f32_16(taps_kd + (size_t)k * D + d), bxv, acc);
+                            }
+                            __m512 yv = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(c_row + d), round_bf16_f32_16(acc)));
+                            lfm3_acc16::pack16_f32(yv, dst_r, dst_r + lfm3_acc16::TILE_BYTES);
+                        }
+                    }
+                };
+                const int full_g_lo = (K == 7) ? std::max(g_lo, (r0 + 7) / 8) : g_hi;
+                const int full_g_hi = (K == 7) ? std::min(g_hi, (r0 + n) / 8) : g_lo;
+                if (full_g_lo < full_g_hi) {
+                    for (int grp = g_lo; grp < full_g_lo; grp++) do_partial_group(grp);
+                    // Row-major sequential B*x + 7-tap conv1d in 256-col L1D tiles (avoids 12 KB 4K-aliasing!).
+                    // Ring holds 7 rows x 256 fp32 = 7 KB in L1D; each row streams 512 B sequentially from B, C, x.
+                    constexpr int DB = 256;
+                    alignas(64) float ring[8][DB];
+                    alignas(64) float ybuf[8][DB];
+                    alignas(64) float wf[7][DB];
+                    const int g_cnt = full_g_hi - full_g_lo;
+                    const int t_start = full_g_lo * 8 - r0;
+                    for (int db = 0; db < D; db += DB) {
+                        // Pre-convert the 7 tap weights for this 256-col tile once per thread
+                        for (int tw = 0; tw < 7; tw++) {
+                            const uint16_t* tp = taps_kd + (size_t)tw * D + db;
+                            for (int k = 0; k < DB; k += 16) _mm512_store_ps(wf[tw] + k, bf16_to_f32_16(tp + k));
+                        }
+                        // Load 6 halo rows of B*x into ring[0..5]
+                        for (int h = 0; h < 6; h++) {
+                            const int idx = t_start - 6 + h;
+                            float* dst = ring[h];
+                            if (idx < 0) {
+                                const uint16_t* hp = hist_p + (size_t)(idx + H) * D + db;
+                                for (int k = 0; k < DB; k += 16) _mm512_store_ps(dst + k, bf16_to_f32_16(hp + k));
+                            } else {
+                                const uint16_t* br = bcx_rows + (size_t)idx * 3 * D + db;
+                                for (int k = 0; k < DB; k += 16)
+                                    _mm512_store_ps(dst + k, round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br + k), bf16_to_f32_16(br + 2 * D + k))));
+                            }
+                        }
+                        int rhead = 6;
+                        const size_t tile_off = (size_t)(db / 8) * lfm3_acc16::TILE_BYTES;
+                        for (int gi = 0; gi < g_cnt; gi++) {
+                            const int tg = t_start + gi * 8;
+                            for (int r = 0; r < 8; r++) {
+                                const uint16_t* br = bcx_rows + (size_t)(tg + r) * 3 * D + db;
+                                float* cur = ring[rhead & 7];
+                                const float* p0 = ring[(rhead - 6) & 7];
+                                const float* p1 = ring[(rhead - 5) & 7];
+                                const float* p2 = ring[(rhead - 4) & 7];
+                                const float* p3 = ring[(rhead - 3) & 7];
+                                const float* p4 = ring[(rhead - 2) & 7];
+                                const float* p5 = ring[(rhead - 1) & 7];
+                                float* yo = ybuf[r];
+                                for (int k = 0; k < DB; k += 16) {
+                                    const __m512 s6 = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br + k), bf16_to_f32_16(br + 2 * D + k)));
+                                    _mm512_store_ps(cur + k, s6);
+                                    __m512 acc = _mm512_mul_ps(_mm512_load_ps(wf[0] + k), _mm512_load_ps(p0 + k));
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[1] + k), _mm512_load_ps(p1 + k), acc);
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[2] + k), _mm512_load_ps(p2 + k), acc);
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[3] + k), _mm512_load_ps(p3 + k), acc);
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[4] + k), _mm512_load_ps(p4 + k), acc);
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[5] + k), _mm512_load_ps(p5 + k), acc);
+                                    acc = _mm512_fmadd_ps(_mm512_load_ps(wf[6] + k), s6, acc);
+                                    _mm512_store_ps(yo + k, round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(br + D + k), round_bf16_f32_16(acc))));
+                                }
+                                rhead++;
+                            }
+                            uint8_t* gd_blk = P.x_bfp.data() + (size_t)(full_g_lo + gi) * grp_bytes + tile_off;
+                            for (int k = 0; k < DB; k += 16) {
+                                uint8_t* tile0 = gd_blk + (size_t)(k / 8) * lfm3_acc16::TILE_BYTES;
+                                for (int r = 0; r < 8; r++) {
+                                    uint8_t* d0 = tile0 + (size_t)r * 9;
+                                    lfm3_acc16::pack16_f32(_mm512_load_ps(ybuf[r] + k), d0, d0 + lfm3_acc16::TILE_BYTES);
+                                }
+                            }
+                        }
+                    }
+                    for (int grp = full_g_hi; grp < g_hi; grp++) do_partial_group(grp);
+                } else {
+                    for (int grp = g_lo; grp < g_hi; grp++) do_partial_group(grp);
+                }
+                if (pair_mode) {
+                    P.x_bfp.sync_range_to_device_exact((size_t)g_lo * grp_bytes, (size_t)(g_hi - g_lo) * grp_bytes);
+                }
+            }, !pair_mode, 2);
+            if (pair_mode) std::atomic_thread_fence(std::memory_order_seq_cst);
+            // Update conv history (only last H = 6 rows of B*x, 24 KB) after the last chunk
+            if (update_hist) {
                 uint16_t* hp = u16p(hist.data());
                 if (n >= H) {
                     for (int j = 0; j < H; j++) {
@@ -532,52 +667,101 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                     }
                 }
             }
-            par_sync_range(P.x_bfp, (size_t)h * x_hbytes, x_hbytes, true, nth);
+            if (!pair_mode) par_sync_range(P.x_bfp, lfm3_acc16::x_bytes(row_s, D), lfm3_acc16::x_bytes(row_e - row_s, D), true, nth);
         };
+        auto do_conv_half = [&](uint32_t li, int h) { do_conv_range(li, h * HM, (h + 1) * HM, h == 1); };
 
-        auto do_rope_kv_half = [&](uint32_t li, int h) {
+        auto do_rope_kv_range = [&](uint32_t li, int row_s, int row_e, bool sync_in_pool = false) {
             const lfm3_layer_weights& w = layers[li];
             const bool sliding = (w.kind == lfm3_block_kind::sliding_attention);
+            const bool partial_half = !sliding && (n > 0) && (cos_full[32] == 1.0f && sin_full[32] == 0.0f && cos_full[63] == 1.0f && sin_full[63] == 0.0f);
             const float* cos_tab = sliding ? cos_swa.data() : cos_full.data();
             const float* sin_tab = sliding ? sin_swa.data() : sin_full.data();
-            const int row_s = h * HM, row_e = row_s + HM;
             const int t_s = std::max(0, row_s - r0), t_e = std::min(n, row_e - r0);
             if (t_s < t_e) {
                 const uint16_t* qkv_rows = u16p(P.qkv.data()) + (size_t)r0 * QKV;
                 uint16_t* q_dst = u16p(P.q.data()) + (size_t)r0 * DQ;
                 uint16_t* kv = u16p(kv_cache[li].data());
-                lfm3_acc16::prefill_pool().run(t_e - t_s, [&](int64_t a, int64_t b, int) {
-                    for (int64_t ti = a; ti < b; ti++) {
-                        const int t = t_s + (int)ti;
-                        const uint16_t* src_row = qkv_rows + (size_t)t * QKV;
-                        const float* cs = cos_tab + (size_t)t * half_dh;
-                        const float* sn = sin_tab + (size_t)t * half_dh;
-                        uint16_t* q_row = q_dst + (size_t)t * DQ;
-                        for (int hd = 0; hd < nh; hd++) {
-                            uint16_t* qh = q_row + (size_t)hd * DH;
-                            rms_norm_vec(qh, src_row + (size_t)hd * DH, u16p(w.q_norm.data()), DH, desc.eps);
-                            rope_head(qh, cs, sn, DH);
+                const int g_s = row_s / 8, g_e = row_e / 8;
+                const bool pair_mode = sync_in_pool && ((g_e - g_s) % 2 == 0) && (DQ == 2048);
+                if (pair_mode) {
+                    lfm3_acc16::prefill_pool().run((g_e - g_s) / 2, [&](int64_t a, int64_t b, int) {
+                        const int r_lo = (g_s + (int)(a * 2)) * 8;
+                        const int r_hi = (g_s + (int)(b * 2)) * 8;
+                        P.qkv.sync_range_from_device_exact((size_t)r_lo * QKV * sizeof(bf16), (size_t)(r_hi - r_lo) * QKV * sizeof(bf16));
+                        const int lt_s = std::max(0, r_lo - r0), lt_e = std::min(n, r_hi - r0);
+                        for (int t = lt_s; t < lt_e; t++) {
+                            const uint16_t* src_row = qkv_rows + (size_t)t * QKV;
+                            const float* cs = cos_tab + (size_t)t * half_dh;
+                            const float* sn = sin_tab + (size_t)t * half_dh;
+                            uint16_t* q_row = q_dst + (size_t)t * DQ;
+                            if (partial_half) {
+                                for (int hd = 0; hd < nh; hd++)
+                                    lfm3_acc16::rms_norm_rope_128<true>(q_row + (size_t)hd * DH, src_row + (size_t)hd * DH, u16p(w.q_norm.data()), cs, sn, desc.eps);
+                                const uint16_t* k_src = src_row + DQ;
+                                const uint16_t* v_src = k_src + DK;
+                                for (int kh = 0; kh < nkv; kh++) {
+                                    lfm3_acc16::rms_norm_rope_128<true>(kv + desc.kv_index(false, kh, s.L_begin + t, 0, ML), k_src + (size_t)kh * DH, u16p(w.k_norm.data()), cs, sn, desc.eps);
+                                    std::memcpy(kv + desc.kv_index(true, kh, s.L_begin + t, 0, ML), v_src + (size_t)kh * DH, (size_t)DH * sizeof(uint16_t));
+                                }
+                            } else {
+                                for (int hd = 0; hd < nh; hd++)
+                                    lfm3_acc16::rms_norm_rope_128<false>(q_row + (size_t)hd * DH, src_row + (size_t)hd * DH, u16p(w.q_norm.data()), cs, sn, desc.eps);
+                                const uint16_t* k_src = src_row + DQ;
+                                const uint16_t* v_src = k_src + DK;
+                                for (int kh = 0; kh < nkv; kh++) {
+                                    lfm3_acc16::rms_norm_rope_128<false>(kv + desc.kv_index(false, kh, s.L_begin + t, 0, ML), k_src + (size_t)kh * DH, u16p(w.k_norm.data()), cs, sn, desc.eps);
+                                    std::memcpy(kv + desc.kv_index(true, kh, s.L_begin + t, 0, ML), v_src + (size_t)kh * DH, (size_t)DH * sizeof(uint16_t));
+                                }
+                            }
                         }
-                        const uint16_t* k_src = src_row + DQ;
-                        const uint16_t* v_src = k_src + DK;
-                        for (int kh = 0; kh < nkv; kh++) {
-                            uint16_t ktmp[128];
-                            rms_norm_vec(ktmp, k_src + (size_t)kh * DH, u16p(w.k_norm.data()), DH, desc.eps);
-                            rope_head(ktmp, cs, sn, DH);
-                            std::memcpy(kv + desc.kv_index(false, kh, s.L_begin + t, 0, ML), ktmp, (size_t)DH * sizeof(uint16_t));
-                            std::memcpy(kv + desc.kv_index(true, kh, s.L_begin + t, 0, ML), v_src + (size_t)kh * DH, (size_t)DH * sizeof(uint16_t));
+                        P.q.sync_range_to_device_exact((size_t)r_lo * DQ * sizeof(bf16), (size_t)(r_hi - r_lo) * DQ * sizeof(bf16));
+                    });
+                } else {
+                    lfm3_acc16::prefill_pool().run(t_e - t_s, [&](int64_t a, int64_t b, int) {
+                        for (int64_t ti = a; ti < b; ti++) {
+                            const int t = t_s + (int)ti;
+                            const uint16_t* src_row = qkv_rows + (size_t)t * QKV;
+                            const float* cs = cos_tab + (size_t)t * half_dh;
+                            const float* sn = sin_tab + (size_t)t * half_dh;
+                            uint16_t* q_row = q_dst + (size_t)t * DQ;
+                            const uint16_t* k_src = src_row + DQ;
+                            const uint16_t* v_src = k_src + DK;
+                            if (partial_half) {
+                                for (int hd = 0; hd < nh; hd++)
+                                    lfm3_acc16::rms_norm_rope_128<true>(q_row + (size_t)hd * DH, src_row + (size_t)hd * DH, u16p(w.q_norm.data()), cs, sn, desc.eps);
+                                for (int kh = 0; kh < nkv; kh++) {
+                                    lfm3_acc16::rms_norm_rope_128<true>(kv + desc.kv_index(false, kh, s.L_begin + t, 0, ML), k_src + (size_t)kh * DH, u16p(w.k_norm.data()), cs, sn, desc.eps);
+                                    std::memcpy(kv + desc.kv_index(true, kh, s.L_begin + t, 0, ML), v_src + (size_t)kh * DH, (size_t)DH * sizeof(uint16_t));
+                                }
+                            } else {
+                                for (int hd = 0; hd < nh; hd++)
+                                    lfm3_acc16::rms_norm_rope_128<false>(q_row + (size_t)hd * DH, src_row + (size_t)hd * DH, u16p(w.q_norm.data()), cs, sn, desc.eps);
+                                for (int kh = 0; kh < nkv; kh++) {
+                                    lfm3_acc16::rms_norm_rope_128<false>(kv + desc.kv_index(false, kh, s.L_begin + t, 0, ML), k_src + (size_t)kh * DH, u16p(w.k_norm.data()), cs, sn, desc.eps);
+                                    std::memcpy(kv + desc.kv_index(true, kh, s.L_begin + t, 0, ML), v_src + (size_t)kh * DH, (size_t)DH * sizeof(uint16_t));
+                                }
+                            }
                         }
-                    }
-                });
+                    }, true, 16);
+                }
                 const size_t band_row_bytes = (size_t)(DK / 2) * sizeof(bf16);
                 const size_t span = (size_t)(t_e - t_s) * band_row_bytes;
-                for (uint32_t band = 0; band < 2; band++) {
-                    kv_cache[li].sync_range_to_device_exact((desc.k_band_off(band, ML) + (size_t)(s.L_begin + t_s) * (DK / 2)) * sizeof(bf16), span);
-                    kv_cache[li].sync_range_to_device_exact((desc.v_band_off(band, ML) + (size_t)(s.L_begin + t_s) * (DK / 2)) * sizeof(bf16), span);
-                }
+                lfm3_acc16::prefill_pool().run(4, [&](int64_t b0, int64_t b1, int) {
+                    for (int64_t b = b0; b < b1; b++) {
+                        const uint32_t band = (uint32_t)(b & 1);
+                        const size_t off = ((b < 2 ? desc.k_band_off(band, ML) : desc.v_band_off(band, ML)) +
+                                            (size_t)(s.L_begin + t_s) * (DK / 2)) * sizeof(bf16);
+                        kv_cache[li].sync_range_to_device_exact(off, span);
+                    }
+                });
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!pair_mode) par_sync_range(P.q, (size_t)row_s * DQ * sizeof(bf16), (size_t)(row_e - row_s) * DQ * sizeof(bf16), true, nth);
+            } else {
+                par_sync_range(P.q, (size_t)row_s * DQ * sizeof(bf16), (size_t)(row_e - row_s) * DQ * sizeof(bf16), true, nth);
             }
-            par_sync_range(P.q, (size_t)h * q_hbytes, q_hbytes, true, nth);
         };
+        auto do_rope_kv_half = [&](uint32_t li, int h) { do_rope_kv_range(li, h * HM, (h + 1) * HM); };
 
         auto do_gate_proj_all = [&](uint32_t li) {
             const float* gw = layers[li].gate_proj_f32.data();
@@ -596,48 +780,71 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                         gr[hd] = f2bf(sigmoidf(bf2f(f2bf(_mm512_reduce_add_ps(_mm512_add_ps(s0, s1))))));
                     }
                 }
-            });
+            }, true, 32);
         };
 
-        auto do_attn_gate_half = [&](int h) {
-            const int row_s = h * HM, row_e = row_s + HM;
+        auto do_attn_gate_range = [&](int row_s, int row_e) {
             const int g_s = row_s / 8, g_e = row_e / 8;
             const size_t grp_bytes = (size_t)(DQ / 8) * lfm3_acc16::TILE_BYTES;
             const uint16_t* mixer_full = u16p(P.mixer_out.data());
+            par_sync_range(P.mixer_out, (size_t)row_s * DQ * sizeof(bf16), (size_t)(row_e - row_s) * DQ * sizeof(bf16), false, nth);
             lfm3_acc16::prefill_pool().run(g_e - g_s, [&](int64_t a, int64_t b, int) {
-                for (int64_t gi = a; gi < b; gi++) {
-                    const int grp = g_s + (int)gi;
+                for (int grp = g_s + (int)a; grp < g_s + (int)b; grp++) {
                     uint8_t* gd = P.x_bfp.data() + (size_t)grp * grp_bytes;
                     const int row_base = grp * 8;
                     if (row_base + 8 <= r0 || row_base >= r0 + n) { std::memset(gd, 0, grp_bytes); continue; }
-                    for (int hd = 0; hd < nh; hd++) {
-                        float gv[8];
-                        const uint16_t* mp[8];
-                        for (int r = 0; r < 8; r++) {
-                            const int row = row_base + r;
-                            if (row < r0 || row >= r0 + n) { mp[r] = nullptr; gv[r] = 0.0f; }
-                            else {
-                                const int t = row - r0;
-                                mp[r] = mixer_full + (size_t)row * DQ + (size_t)hd * DH;
-                                gv[r] = bf2f(g[(size_t)t * nh + hd]);
+                    const bool full_valid = (row_base >= r0) && (row_base + 8 <= r0 + n);
+                    if (full_valid) {
+                        // Row-major sequential read into 4 KB L1D buffer hbuf[8][128] eliminates 4 KB L1D set aliasing on mixer_full!
+                        alignas(64) float hbuf[8][128];
+                        const int t0 = row_base - r0;
+                        for (int hd = 0; hd < nh; hd++) {
+                            for (int r = 0; r < 8; r++) {
+                                const uint16_t* mp = mixer_full + (size_t)(row_base + r) * DQ + (size_t)hd * DH;
+                                const __m512 gv = _mm512_set1_ps(bf2f(g[(size_t)(t0 + r) * nh + hd]));
+                                float* hb = hbuf[r];
+                                for (int d = 0; d < DH; d += 16)
+                                    _mm512_store_ps(hb + d, round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(mp + d), gv)));
+                            }
+                            for (int d = 0; d < DH; d += 16) {
+                                uint8_t* tile0 = gd + (size_t)((hd * DH + d) / 8) * lfm3_acc16::TILE_BYTES;
+                                for (int r = 0; r < 8; r++) {
+                                    uint8_t* d0 = tile0 + (size_t)r * 9;
+                                    lfm3_acc16::pack16_f32(_mm512_load_ps(hbuf[r] + d), d0, d0 + lfm3_acc16::TILE_BYTES);
+                                }
                             }
                         }
-                        for (int d = 0; d < DH; d += 16) {
-                            uint8_t* tile0 = gd + (size_t)((hd * DH + d) / 8) * lfm3_acc16::TILE_BYTES;
+                    } else {
+                        for (int hd = 0; hd < nh; hd++) {
+                            float gv[8];
+                            const uint16_t* mp[8];
                             for (int r = 0; r < 8; r++) {
-                                uint8_t* d0 = tile0 + (size_t)r * 9;
-                                if (!mp[r]) { std::memset(d0, 0, 9); std::memset(d0 + lfm3_acc16::TILE_BYTES, 0, 9); }
+                                const int row = row_base + r;
+                                if (row < r0 || row >= r0 + n) { mp[r] = nullptr; gv[r] = 0.0f; }
                                 else {
-                                    __m512 v = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(mp[r] + d), _mm512_set1_ps(gv[r])));
-                                    lfm3_acc16::pack16_f32(v, d0, d0 + lfm3_acc16::TILE_BYTES);
+                                    const int t = row - r0;
+                                    mp[r] = mixer_full + (size_t)row * DQ + (size_t)hd * DH;
+                                    gv[r] = bf2f(g[(size_t)t * nh + hd]);
+                                }
+                            }
+                            for (int d = 0; d < DH; d += 16) {
+                                uint8_t* tile0 = gd + (size_t)((hd * DH + d) / 8) * lfm3_acc16::TILE_BYTES;
+                                for (int r = 0; r < 8; r++) {
+                                    uint8_t* d0 = tile0 + (size_t)r * 9;
+                                    if (!mp[r]) { std::memset(d0, 0, 9); std::memset(d0 + lfm3_acc16::TILE_BYTES, 0, 9); }
+                                    else {
+                                        __m512 v = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(mp[r] + d), _mm512_set1_ps(gv[r])));
+                                        lfm3_acc16::pack16_f32(v, d0, d0 + lfm3_acc16::TILE_BYTES);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            });
-            par_sync_range(P.x_bfp, (size_t)h * x_hbytes, x_hbytes, true, nth);
+            }, true, 2);
+            par_sync_range(P.x_bfp, lfm3_acc16::x_bytes(row_s, D), lfm3_acc16::x_bytes(row_e - row_s, D), true, nth);
         };
+        auto do_attn_gate_half = [&](int h) { do_attn_gate_range(h * HM, (h + 1) * HM); };
 
         // Exact last-layer skip (FLM_PERF_GUIDE 3.2): layer L-1 (conv) has no KV cache and is not a DSpark tap layer;
         // only its last K=7 tokens affect conv_hist and only token n-1 affects logits.
@@ -649,6 +856,227 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                                    (n >= K);
         const uint32_t npu_layers = skip_last_npu ? last_li : desc.num_hidden_layers;
 
+        if (use_q4_pipe) {
+            // Streamlined hybrid pipeline (L_padded == 2048): ~170 runs instead of 276 (saves ~3.5 ms launch floor + 81 BOs).
+            // conv_in: 2x1024; qkv: 1024+512+512; o_proj: 512+1536; up|gate: 512+1536; down: 1024+1024.
+            constexpr int QM = 512, TM = 1536;
+            const size_t qkv_qbytes = (size_t)QM * QKV * sizeof(bf16);
+
+            // Queue layer 0 mixer runs immediately into HW FIFO
+            if (layers[0].is_attn()) {
+                for (int q = 0; q < 3; q++) AC.qkv_qr[q][0].start();
+            } else {
+                AC.ci_qr[0][0].start();
+                AC.ci_qr[1][0].start();
+            }
+
+            for (uint32_t li = 0; li < npu_layers; li++) {
+                lfm3_layer_weights& w = layers[li];
+                const bool attn = w.is_attn();
+
+                if (attn) {
+                    // qkv_qr: [0]=0..1023, [1]=1024..1535, [2]=1536..2047 (4-thread par_sync_range -> zero 12-way BO mutex contention!)
+                    flm::npu::wait_for_completion(AC.qkv_qr[0][li], "qkv_h0");
+                    par_sync_range(P.qkv, 0, qkv_hbytes, false, nth);
+                    do_rope_kv_range(li, 0, HM, false);
+                    flm::npu::wait_for_completion(AC.qkv_qr[1][li], "qkv_q2");
+                    par_sync_range(P.qkv, qkv_hbytes, qkv_qbytes, false, nth);
+                    do_rope_kv_range(li, HM, TM, false);
+                    flm::npu::wait_for_completion(AC.qkv_qr[2][li], "qkv_q3");
+                    par_sync_range(P.qkv, qkv_hbytes + qkv_qbytes, qkv_qbytes, false, nth);
+                    do_rope_kv_range(li, TM, s.L_padded, false);
+                    T.tick("qkv+rope_pipe");
+
+                    const bool sliding = (w.kind == lfm3_block_kind::sliding_attention);
+                    const bool on_npu = sliding ? stage_attn_swa : stage_attn_full;
+                    if (on_npu) {
+#if !defined(FLM_USE_HRX)
+                        if (warm_sw && ASC && ASC->rls[li]) {
+                            ASC->rls[li]->execute();
+                            do_gate_proj_all(li);
+                            flm::npu::wait_for_completion(*ASC->rls[li], "attn_warm_sw");
+                        } else if (P.sw.ready) {
+                            npu_app& app = P.attention_app(s, sliding ? (int)desc.sliding_window : 0);
+                            std::vector<d1_launch::hop> hops;
+                            hops.push_back({"mm_then_attn", {app.create_run(P.mixer_out, P.q, kv_cache[li])}});
+                            auto rl = P.sw.submit(P.acc16_mgr, hops, "attn_then_mm");
+                            do_gate_proj_all(li);
+                            flm::npu::wait_for_completion(rl, "attn_sw");
+                        } else
+#endif
+                        {
+                            npu_app& app = P.attention_app(s, sliding ? (int)desc.sliding_window : 0);
+                            auto ar = app.create_run(P.mixer_out, P.q, kv_cache[li]);
+                            ar.start();
+                            do_gate_proj_all(li);
+                            flm::npu::wait_for_completion(ar, "attn_nosw");
+                        }
+                        T.tick("attn_npu");
+                        // Attn o_qr = [512, 512, 1024]: tighter overlap with do_attn_gate!
+                        do_attn_gate_range(0, QM);
+                        AC.o_qr[0][li].start();
+                        do_attn_gate_range(QM, HM);
+                        AC.o_qr[1][li].start();
+                        do_attn_gate_range(HM, s.L_padded);
+                        AC.o_qr[2][li].start();
+                        T.tick("attn_gate_pipe");
+                    } else {
+                        do_gate_proj_all(li);
+                        attn_host_core(li, w, u16p(P.q.data()) + (size_t)r0 * DQ, g.data(), u16p(P.mixer_out.data()) + (size_t)r0 * DQ, n, s.L_begin);
+                        lfm3_acc16::pack_x_bf16(P.x_bfp.data(), u16p(P.mixer_out.data()), s.L_padded, r0, n, DQ, nth);
+                        par_sync_to(P.x_bfp, x_bfp_bytes, nth);
+                        for (int q = 0; q < 3; q++) AC.o_qr[q][li].start();
+                        T.tick("attn_npu");
+                    }
+                } else {
+                    // Conv ci_qr = [1024, 1024] (rn_outer=true!), o_qr = [1024, 512, 512] -> overlaps conv(1536..2047) with o_qr[1]!
+                    const size_t bcx_qbytes = (size_t)QM * 3 * D * sizeof(bf16);
+                    flm::npu::wait_for_completion(AC.ci_qr[0][li], "conv_in_h0");
+                    par_sync_range(P.bcx, 0, bcx_hbytes, false, nth);
+                    do_conv_range(li, 0, HM, false, false);
+                    AC.o_qr[0][li].start();
+                    flm::npu::wait_for_completion(AC.ci_qr[1][li], "conv_in_h1");
+                    par_sync_range(P.bcx, bcx_hbytes, bcx_qbytes, false, nth);
+                    do_conv_range(li, HM, TM, false, false);
+                    AC.o_qr[1][li].start();
+                    par_sync_range(P.bcx, bcx_hbytes + bcx_qbytes, bcx_qbytes, false, nth);
+                    do_conv_range(li, TM, s.L_padded, true, false);
+                    AC.o_qr[2][li].start();
+                    T.tick("conv_pipe");
+                }
+
+                // Exact FFN skip on penultimate layer (layer 22) for base lfm3:1.7b (!capture_taps):
+                // KV cache is already written by attn_npu; layer 23 only reads the last K=7 rows!
+                const bool skip_penult_ffn = skip_last_npu && !capture_taps && (li == npu_layers - 1);
+                if (skip_penult_ffn) {
+                    for (int q = 0; q < 3; q++) flm::npu::wait_for_completion(AC.o_qr[q][li], "o_penult");
+                    const int tail_n = K, t0 = n - tail_n;
+                    par_sync_range(P.o, (size_t)(r0 + t0) * D * sizeof(bf16), (size_t)tail_n * D * sizeof(bf16), false, nth);
+                    std::vector<uint16_t> h_t((size_t)tail_n * D), g_t((size_t)tail_n * desc.intermediate_size),
+                                          u_t((size_t)tail_n * desc.intermediate_size), o_t((size_t)tail_n * D);
+                    for (int j = 0; j < tail_n; j++) {
+                        rms_norm_residual_rows(res + (size_t)(t0 + j) * RS, u16p(P.o.data()) + (size_t)(r0 + t0 + j) * D,
+                                               u16p(w.post_operator_norm.data()), 1, D, desc.eps);
+                        rms_norm_vec(h_t.data() + (size_t)j * D, res + (size_t)(t0 + j) * RS, u16p(w.ffn_norm.data()), D, desc.eps);
+                    }
+                    const int I = (int)desc.intermediate_size;
+                    lfm3_acc16::matmul_q4_pool(g_t.data(), I, w.w1, h_t.data(), D, tail_n);
+                    lfm3_acc16::matmul_q4_pool(u_t.data(), I, w.w3, h_t.data(), D, tail_n);
+                    for (size_t i = 0; i < g_t.size(); i++) g_t[i] = f2bf(siluf(bf2f(g_t[i])) * bf2f(u_t[i]));
+                    lfm3_acc16::matmul_q4_pool(o_t.data(), D, w.w2, g_t.data(), I, tail_n);
+                    for (int j = 0; j < tail_n; j++)
+                        rms_norm_residual_rows(res + (size_t)(t0 + j) * RS, o_t.data() + (size_t)j * D,
+                                               u16p(w.post_ffn_norm.data()), 1, D, desc.eps);
+                    dump_layer(li, res, n);
+                    T.tick("penult_ffn_skip");
+                    continue;
+                }
+
+                // Zero-bubble overlap: wait o_qr[0] -> post1(0..511) -> queue ug_head(0..511, fused mm->mm_glu!)
+                // -> post1(512..2047) runs 100% hidden behind ug_head -> queue [ug_tail(1536) + d_head(1024)] + d_tail(1024)!
+                const size_t o_qbytes = (size_t)QM * D * sizeof(bf16);
+                const size_t x_qbytes = lfm3_acc16::x_bytes(QM, D);
+                flm::npu::wait_for_completion(AC.o_qr[0][li], "o_q0");
+                par_sync_range(P.o, 0, o_qbytes, false, nth);
+                lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                           u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                           0, QM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                par_sync_range(P.x_bfp, 0, x_qbytes, true, nth);
+                AC.ug_head_r[li].start();
+                if (!attn) {
+                    par_sync_range(P.o, o_qbytes, o_qbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                               u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                               QM, HM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                    flm::npu::wait_for_completion(AC.o_qr[1][li], "o_q1");
+                    par_sync_range(P.o, o_hbytes, o_qbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                               u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                               HM, TM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                    flm::npu::wait_for_completion(AC.o_qr[2][li], "o_q2");
+                    par_sync_range(P.o, 3 * o_qbytes, o_qbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                               u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                               TM, s.L_padded, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                } else {
+                    flm::npu::wait_for_completion(AC.o_qr[1][li], "o_q1");
+                    par_sync_range(P.o, o_qbytes, o_qbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                               u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                               QM, HM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                    flm::npu::wait_for_completion(AC.o_qr[2][li], "o_q2");
+                    par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                               u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                               HM, s.L_padded, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+                }
+                par_sync_range(P.x_bfp, x_qbytes, 3 * x_qbytes, true, nth);
+                T.tick("o+post1_pipe");
+
+                // Queue [ug_tail(1536, rn_outer) + d_head(1024, fused mm_glu->mm)] and d_tail(1024) right behind ug_head!
+                AC.ffn_rls_qtail[li].execute();
+                AC.d_tail_r[li].start();
+                flm::npu::wait_for_completion(AC.ug_head_r[li], "ug_head");
+                flm::npu::wait_for_completion(AC.ffn_rls_qtail[li], "ffn_qtail");
+                T.tick("ffn_up_down0");
+
+                // d_tail (1024) is running -> post2(0..1023) -> queue next_layer[0] (1024) -> wait d_tail -> post2(1024..1535) -> queue [1] -> post2(1536..2047) -> queue [2]
+                const int tap_slot = capture_taps ? dspark_tap_slot(li) : -1;
+                uint16_t* tap_dst = (tap_slot >= 0) ? (spec->taps.data() + (size_t)ctx * lfm3_dspark::kTapWidth + (size_t)tap_slot * D) : nullptr;
+                if (li + 1 < npu_layers) {
+                    lfm3_layer_weights& wn = layers[li + 1];
+                    par_sync_range(P.o, 0, o_hbytes, false, nth);
+                    lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), wn.is_attn() ? P.xr_host.data() : nullptr, res,
+                                                               u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
+                                                               0, HM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
+                    par_sync_range(P.x_bfp, 0, x_hbytes, true, nth);
+                    if (wn.is_attn()) AC.qkv_qr[0][li + 1].start();
+                    else              AC.ci_qr[0][li + 1].start();
+
+                    flm::npu::wait_for_completion(AC.d_tail_r[li], "d_tail");
+                    par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
+                    if (wn.is_attn()) {
+                        lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), P.xr_host.data(), res,
+                                                                   u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
+                                                                   HM, TM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
+                        par_sync_range(P.x_bfp, x_hbytes, x_qbytes, true, nth);
+                        AC.qkv_qr[1][li + 1].start();
+                        lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), P.xr_host.data(), res,
+                                                                   u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
+                                                                   TM, s.L_padded, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
+                        par_sync_range(P.x_bfp, x_hbytes + x_qbytes, x_qbytes, true, nth);
+                        AC.qkv_qr[2][li + 1].start();
+                    } else {
+                        lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res,
+                                                                   u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
+                                                                   HM, s.L_padded, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
+                        par_sync_range(P.x_bfp, x_hbytes, x_hbytes, true, nth);
+                        AC.ci_qr[1][li + 1].start();
+                    }
+                } else {
+                    auto post_final_range = [&](int t_lo, int t_hi) {
+                        if (t_lo >= t_hi) return;
+                        const uint16_t* o_base = u16p(P.o.data()) + (size_t)r0 * D;
+                        const uint16_t* nw = u16p(w.post_ffn_norm.data());
+                        lfm3_acc16::prefill_pool().run(t_hi - t_lo, [&](int64_t a, int64_t b, int) {
+                            for (int64_t ti = a; ti < b; ti++) {
+                                const int t = t_lo + (int)ti;
+                                rms_norm_residual_rows(res + (size_t)t * RS, o_base + (size_t)t * D, nw, 1, D, desc.eps);
+                                if (tap_dst)
+                                    std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * RS, (size_t)D * sizeof(uint16_t));
+                            }
+                        });
+                    };
+                    par_sync_range(P.o, 0, o_hbytes, false, nth);
+                    post_final_range(std::max(0, 0 - r0), std::min(n, HM - r0));
+                    flm::npu::wait_for_completion(AC.d_tail_r[li], "d_tail");
+                    par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
+                    post_final_range(std::max(0, HM - r0), std::min(n, s.L_padded - r0));
+                }
+                dump_layer(li, res, n);
+                T.tick("down+post2_pipe");
+            }
+        } else {
         // Queue both halves of layer 0 immediately (zero hardware FIFO gap between h0 and h1)
         flm_rt::run* next_layer_h0 = layers[0].is_attn() ? &AC.qkv_h0[0] : &AC.ci_h0[0];
         flm_rt::run* next_layer_h1 = layers[0].is_attn() ? &AC.qkv_h1[0] : &AC.ci_h1[0];
@@ -729,15 +1157,19 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
             par_sync_range(P.o, 0, o_hbytes, false, nth);
             lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
                                                        u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
-                                                       0, HM, r0, n, D, desc.eps);
+                                                       0, HM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
+            const bool full_ug = (std::getenv("LFM3_FULL_UG") != nullptr);
             par_sync_range(P.x_bfp, 0, x_hbytes, true, nth);
-            AC.ug_h0[li].start();          // Queue ug_h0 right behind o_h1 in HW FIFO (zero gap!)
+            if (!full_ug) {
+                if (P.use_glu_sw) AC.ug_h0_rls[li].execute();
+                else              AC.ug_h0[li].start();          // Queue ug_h0 right behind o_h1 in HW FIFO (zero gap!)
+            }
             flm::npu::wait_for_completion(AC.o_h1[li], "o_h1");
 
             par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
             lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
                                                        u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
-                                                       HM, 2 * HM, r0, n, D, desc.eps);
+                                                       HM, 2 * HM, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
             par_sync_range(P.x_bfp, x_hbytes, x_hbytes, true, nth);
             T.tick("o+post1_pipe");
 
@@ -745,7 +1177,10 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
             if (P.use_runlist) {
                 AC.ffn_rls_h1d0[li].execute();
                 AC.d_h1[li].start();
-                flm::npu::wait_for_completion(AC.ug_h0[li], "ug_h0");
+                if (!full_ug) {
+                    if (P.use_glu_sw) flm::npu::wait_for_completion(AC.ug_h0_rls[li], "ug_h0_sw");
+                    else              flm::npu::wait_for_completion(AC.ug_h0[li], "ug_h0");
+                }
                 flm::npu::wait_for_completion(AC.ffn_rls_h1d0[li], "ffn_h1d0");
             } else {
                 flm::npu::wait_for_completion(AC.ug_h0[li], "ug_h0");
@@ -763,7 +1198,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                 lfm3_layer_weights& wn = layers[li + 1];
                 lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), wn.is_attn() ? P.xr_host.data() : nullptr, res,
                                                            u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
-                                                           0, HM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth);
+                                                           0, HM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
                 par_sync_range(P.x_bfp, 0, x_hbytes, true, nth);
                 next_layer_h0 = wn.is_attn() ? &AC.qkv_h0[li + 1] : &AC.ci_h0[li + 1];
                 next_layer_h1 = wn.is_attn() ? &AC.qkv_h1[li + 1] : &AC.ci_h1[li + 1];
@@ -772,31 +1207,28 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                 par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
                 lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), wn.is_attn() ? P.xr_host.data() : nullptr, res,
                                                            u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
-                                                           HM, 2 * HM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth);
+                                                           HM, 2 * HM, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
                 par_sync_range(P.x_bfp, x_hbytes, x_hbytes, true, nth);
                 next_layer_h1->start();    // Queue next_layer h1 right behind h0 in HW FIFO (zero gap!)
             } else {
                 const int t_s0 = std::max(0, 0 - r0), t_e0 = std::min(n, HM - r0);
-                if (t_s0 < t_e0) {
-                    rms_norm_residual_rows(res + (size_t)t_s0 * D, u16p(P.o.data()) + (size_t)(r0 + t_s0) * D,
-                                           u16p(w.post_ffn_norm.data()), t_e0 - t_s0, D, desc.eps);
-                    if (tap_dst)
-                        for (int t = t_s0; t < t_e0; t++)
-                            std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * D, (size_t)D * sizeof(uint16_t));
+                for (int t = t_s0; t < t_e0; t++) {
+                    rms_norm_residual_rows(res + (size_t)t * RS, u16p(P.o.data()) + (size_t)(r0 + t) * D,
+                                           u16p(w.post_ffn_norm.data()), 1, D, desc.eps);
+                    if (tap_dst) std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * RS, (size_t)D * sizeof(uint16_t));
                 }
                 flm::npu::wait_for_completion(AC.d_h1[li], "down_h1");
                 par_sync_range(P.o, o_hbytes, o_hbytes, false, nth);
                 const int t_s1 = std::max(0, HM - r0), t_e1 = std::min(n, 2 * HM - r0);
-                if (t_s1 < t_e1) {
-                    rms_norm_residual_rows(res + (size_t)t_s1 * D, u16p(P.o.data()) + (size_t)(r0 + t_s1) * D,
-                                           u16p(w.post_ffn_norm.data()), t_e1 - t_s1, D, desc.eps);
-                    if (tap_dst)
-                        for (int t = t_s1; t < t_e1; t++)
-                            std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * D, (size_t)D * sizeof(uint16_t));
+                for (int t = t_s1; t < t_e1; t++) {
+                    rms_norm_residual_rows(res + (size_t)t * RS, u16p(P.o.data()) + (size_t)(r0 + t) * D,
+                                           u16p(w.post_ffn_norm.data()), 1, D, desc.eps);
+                    if (tap_dst) std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * RS, (size_t)D * sizeof(uint16_t));
                 }
             }
             dump_layer(li, res, n);
             T.tick("down+post2_pipe");
+        }
         }
         if (skip_last_npu) {
             // Run final conv layer on just the last K=7 tokens (updates conv_hist) and token n-1 (logits)
@@ -804,9 +1236,11 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
             const int tail_n = K;
             const int t0 = n - tail_n;
             std::vector<uint16_t> h_tail((size_t)tail_n * D);
-            rms_norm_rows(h_tail.data(), res + (size_t)t0 * D, u16p(wl.operator_norm.data()), tail_n, D, desc.eps);
+            for (int j = 0; j < tail_n; j++)
+                rms_norm_vec(h_tail.data() + (size_t)j * D, res + (size_t)(t0 + j) * RS, u16p(wl.operator_norm.data()), D, desc.eps);
             std::vector<uint16_t> bcx_tail((size_t)tail_n * 3 * D);
-            matmul(bcx_tail.data(), 3 * D, wl.conv_in, h_tail.data(), D, tail_n);
+            if (use_pool_lm) lfm3_acc16::matmul_q4_pool(bcx_tail.data(), 3 * D, wl.conv_in, h_tail.data(), D, tail_n);
+            else             matmul(bcx_tail.data(), 3 * D, wl.conv_in, h_tail.data(), D, tail_n);
             // Update conv_hist with last H = K-1 rows of B*x (rows 1..K-1 of bcx_tail)
             buffer<bf16>& hist = conv_hist[conv_index[last_li]];
             uint16_t* hp = u16p(hist.data());
@@ -829,11 +1263,66 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                                               bf16_to_f32_16(bx_all.data() + (size_t)k * D + d), acc);
                     f32_to_bf16_16(y1.data() + d, _mm512_mul_ps(bf16_to_f32_16(c_last + d), round_bf16_f32_16(acc)));
                 }
-                matmul(o1.data(), D, wl.conv_out, y1.data(), D, 1);
-                uint16_t* res_last = res + (size_t)(n - 1) * D;
+                if (use_pool_lm) lfm3_acc16::matmul_q4_pool(o1.data(), D, wl.conv_out, y1.data(), D, 1);
+                else             matmul(o1.data(), D, wl.conv_out, y1.data(), D, 1);
+                uint16_t* res_last = res + (size_t)(n - 1) * RS;
                 rms_norm_residual_rows(res_last, o1.data(), u16p(wl.post_operator_norm.data()), 1, D, desc.eps);
                 rms_norm_vec(h1.data(), res_last, u16p(wl.ffn_norm.data()), D, desc.eps);
-                ffn_block(wl, h1.data(), o1.data(), 1);
+                if (use_pool_lm) {
+                    // Fused w1 (gate) + w3 (up) + SiLU*up in one prefill_pool() pass (eliminates barrier + u1 buffer)
+                    const int I = (int)desc.intermediate_size;
+                    const int cbs = D / lfm3_cpu::QB_COLS;
+                    const int rbs = I / lfm3_cpu::QB_ROWS;
+                    std::vector<float> xf(D);
+                    for (int k = 0; k < D; k++) xf[k] = bf2f(h1[k]);
+                    std::vector<uint16_t> g1(I);
+                    lfm3_acc16::prefill_pool().run(rbs, [&](int64_t rb0, int64_t rb1, int) {
+                        const __m128i nib = _mm_set1_epi8(0x0F);
+                        const __m512i v8 = _mm512_set1_epi32(8);
+                        auto dot_q40 = [&](const lfm3_cpu::qmat& W, int rb, __m512& a0, __m512& a1) {
+                            a0 = _mm512_setzero_ps(); a1 = _mm512_setzero_ps();
+                            for (int cb = 0; cb < cbs; cb++) {
+                                const uint8_t* blk = W.block(rb, cb);
+                                const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
+                                const uint8_t* qs = blk + 1024;
+                                const float* xcb = xf.data() + (size_t)cb * lfm3_cpu::QB_COLS;
+                                for (int g = 0; g < 8; g++) {
+                                    __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(scale + g * 32))), 16));
+                                    __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(scale + g * 32 + 16))), 16));
+                                    __m512 q0 = _mm512_setzero_ps(), q1 = _mm512_setzero_ps();
+                                    const int c0 = g * lfm3_cpu::QB_GROUP, c1 = c0 + lfm3_cpu::QB_GROUP;
+                                    for (int c = c0; c < c1; c += 2) {
+                                        const __m512 xv0 = _mm512_set1_ps(xcb[c]), xv1 = _mm512_set1_ps(xcb[c + 1]);
+                                        __m128i b0 = _mm_loadu_si128((const __m128i*)(qs + (size_t)c * 8));
+                                        __m128i lo0 = _mm_and_si128(b0, nib), hi0 = _mm_and_si128(_mm_srli_epi16(b0, 4), nib);
+                                        q0 = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo0, hi0)), v8), v8)), q0);
+                                        q0 = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo0, hi0)), v8), v8)), q0);
+                                        __m128i b1 = _mm_loadu_si128((const __m128i*)(qs + ((size_t)lfm3_cpu::QB_COLS + c) * 8));
+                                        __m128i lo1 = _mm_and_si128(b1, nib), hi1 = _mm_and_si128(_mm_srli_epi16(b1, 4), nib);
+                                        q1 = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo1, hi1)), v8), v8)), q1);
+                                        q1 = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo1, hi1)), v8), v8)), q1);
+                                    }
+                                    a0 = _mm512_fmadd_ps(q0, s0, a0);
+                                    a1 = _mm512_fmadd_ps(q1, s1, a1);
+                                }
+                            }
+                        };
+                        for (int64_t rb = rb0; rb < rb1; rb++) {
+                            __m512 ga0, ga1, ua0, ua1;
+                            dot_q40(wl.w1, (int)rb, ga0, ga1);
+                            dot_q40(wl.w3, (int)rb, ua0, ua1);
+                            alignas(64) float gf[32], uf[32];
+                            _mm512_store_ps(gf, round_bf16_f32_16(ga0));
+                            _mm512_store_ps(gf + 16, round_bf16_f32_16(ga1));
+                            _mm512_store_ps(uf, round_bf16_f32_16(ua0));
+                            _mm512_store_ps(uf + 16, round_bf16_f32_16(ua1));
+                            for (int i = 0; i < 32; i++) g1[rb * 32 + i] = f2bf(siluf(gf[i]) * uf[i]);
+                        }
+                    }, true);
+                    lfm3_acc16::matmul_q4_pool(o1.data(), D, wl.w2, g1.data(), I, 1);
+                } else {
+                    ffn_block(wl, h1.data(), o1.data(), 1);
+                }
                 rms_norm_residual_rows(res_last, o1.data(), u16p(wl.post_ffn_norm.data()), 1, D, desc.eps);
             }
             T.tick("last_layer_tail");
@@ -1042,9 +1531,9 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
         T.tick("sync_o");
 
         // Fused post-operator norm + residual + FFN norm + bfp16 x pack
-        lfm3_acc16::post_res_and_norm_pack_x(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
-                                             u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
-                                             s.L_padded, r0, n, D, desc.eps, nth);
+        lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), nullptr, res, u16p(P.o.data()),
+                                                   u16p(w.post_operator_norm.data()), u16p(w.ffn_norm.data()),
+                                                   0, s.L_padded, r0, n, D, desc.eps, nullptr, 0, nullptr, nullptr, RS);
         T.tick("post1_cpu");
         par_sync_to(P.x_bfp, x_bfp_bytes, nth);
         T.tick("sync_x");
@@ -1066,16 +1555,19 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
         uint16_t* tap_dst = (tap_slot >= 0) ? (spec->taps.data() + (size_t)ctx * lfm3_dspark::kTapWidth + (size_t)tap_slot * D) : nullptr;
         if (li + 1 < desc.num_hidden_layers) {
             lfm3_layer_weights& wn = layers[li + 1];
-            lfm3_acc16::post_res_and_norm_pack_x(P.x_bfp.data(), wn.is_attn() ? P.xr_host.data() : nullptr, res,
-                                                 u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
-                                                 s.L_padded, r0, n, D, desc.eps, nth, tap_dst, (size_t)lfm3_dspark::kTapWidth);
+            lfm3_acc16::post_res_and_norm_pack_x_range(P.x_bfp.data(), wn.is_attn() ? P.xr_host.data() : nullptr, res,
+                                                       u16p(P.o.data()), u16p(w.post_ffn_norm.data()), u16p(wn.operator_norm.data()),
+                                                       0, s.L_padded, r0, n, D, desc.eps, tap_dst, (size_t)lfm3_dspark::kTapWidth, nullptr, nullptr, RS);
             T.tick("post2_cpu");
             par_sync_to(P.x_bfp, x_bfp_bytes, nth);
             dump_layer(li, res, n);
             T.tick("sync_x");
         } else {
-            rms_norm_residual_rows(res, u16p(P.o.data()) + (size_t)r0 * D, u16p(w.post_ffn_norm.data()), n, D, desc.eps);
-            if (tap_slot >= 0) record_dspark_tap(tap_slot, res, n);
+            for (int t = 0; t < n; t++) {
+                rms_norm_residual_rows(res + (size_t)t * RS, u16p(P.o.data()) + (size_t)(r0 + t) * D,
+                                       u16p(w.post_ffn_norm.data()), 1, D, desc.eps);
+                if (tap_dst) std::memcpy(tap_dst + (size_t)t * lfm3_dspark::kTapWidth, res + (size_t)t * RS, (size_t)D * sizeof(uint16_t));
+            }
             dump_layer(li, res, n);
             T.tick("post2_cpu");
         }
@@ -1086,9 +1578,12 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
     if (!want_logits) { T.print(n); return buffer<bf16>(); }
 
     std::vector<uint16_t> last(D);
-    rms_norm_vec(last.data(), &res[(size_t)(n - 1) * D], u16p(final_norm.data()), D, desc.eps);
+    rms_norm_vec(last.data(), &res[(size_t)(n - 1) * RS], u16p(final_norm.data()), D, desc.eps);
     buffer<bf16> logits(desc.vocab_size);
-    matmul(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
+    if (std::getenv("LFM3_NO_POOL_LMHEAD") == nullptr)
+        lfm3_acc16::matmul_q4_pool(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
+    else
+        matmul(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
     T.tick("lm_head(host)");
     T.print(n);
     return logits;

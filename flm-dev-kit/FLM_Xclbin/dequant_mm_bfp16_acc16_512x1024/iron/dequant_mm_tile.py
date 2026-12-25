@@ -139,15 +139,26 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
         with block[5]:
             aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
 
-        for c in range(4):
-            with block[6 + c]:
+        if getattr(mctx, "q4_0_glu", False):
+            # Disjoint core BD 10 (mm uses 0..6) so cold_mm / attn_then_mm pre-load both and mm <-> mm_glu writes ZERO BDs!
+            with block[6]:
                 lock_acquire(locks["y_cons"], 1)
-                if y_acc1 is not None:
-                    dma_bd_compat(y_acc if c < 2 else y_acc1, offset = (c % 2) * y_chunk, len = y_chunk)
-                else:
-                    dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                dma_bd_compat(y_acc, offset = 0, len = y_chunk, bd_id = 10)
                 lock_release(locks["y_prod"], 1)
-                aie.next_bd(block[6 + (c + 1) % 4])
+                aie.next_bd(block[6])
+            for c in range(1, 4):
+                with block[6 + c]:
+                    aie.EndOp()
+        else:
+            for c in range(4):
+                with block[6 + c]:
+                    lock_acquire(locks["y_cons"], 1)
+                    if y_acc1 is not None:
+                        dma_bd_compat(y_acc if c < 2 else y_acc1, offset = (c % 2) * y_chunk, len = y_chunk)
+                    else:
+                        dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                    lock_release(locks["y_prod"], 1)
+                    aie.next_bd(block[6 + (c + 1) % 4])
 
         with block[10]:
             aie.EndOp()
@@ -231,7 +242,7 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
             x_cons = aie.lock(t.tile, lock_id = 1, init = 0),
             qw_prod = aie.lock(t.tile, lock_id = 2, init = qw_credits),
             qw_cons = aie.lock(t.tile, lock_id = 3, init = 0),
-            y_prod = aie.lock(t.tile, lock_id = 4, init = 4),
+            y_prod = aie.lock(t.tile, lock_id = 4, init = 1 if getattr(mctx, "q4_0_glu", False) else 4),
             y_cons = aie.lock(t.tile, lock_id = 5, init = 0),
             sync = aie.lock(t.tile, lock_id = 6, init = 0),
             bar = aie.lock(t.tile, lock_id = 7, init = 0),
@@ -322,25 +333,35 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
 
         # SHARE: 256 m x 256 n, core c = 2 jj + h (column jj of the pair, n half h of the column) has
         # 256 m x 64 n at n 128 jj + 64 h
-        if mctx.share:
+        if getattr(mctx, "q4_0_glu", False):
+            ym, yn, cm, cn = 72, 256, 72, 64
+            y_off = lambda c: 128 * (c // 2) + 64 * (c % 2)
+        elif mctx.share:
             ym, yn, cm, cn = 256, 256, 256, 64
             y_off = lambda c: 128 * (c // 2) + 64 * (c % 2)
         else:
             ym, yn, cm, cn = m_core, y_mem_n, m_core, n_core
             y_off = lambda c: c * n_core
 
+        glu_bd = getattr(mctx, "q4_0_glu", False)
+        # Disjoint memtile y BD IDs for mm_glu (even ch 2,4 -> 18..21; odd ch 1,3,y_out -> 40..45)
+        glu_yin_bd = [(40, 41), (18, 19), (42, 43), (20, 21)]
+        glu_yout_bd = (44, 45)
+
         def y_in(c, b):
             def f():
                 lock_acquire(y_prod[b], 1)
                 dma_bd_compat(y_buffers[b], offset = y_off(c), len = cm * cn,
-                              dimensions = [(cm // 8, 8 * yn), (cn // 8, 8), (8, yn), (8, 1)])
+                              dimensions = [(cm // 8, 8 * yn), (cn // 8, 8), (8, yn), (8, 1)],
+                              bd_id = glu_yin_bd[c][b] if glu_bd else None)
                 lock_release(y_cons[b], 1)
             return f
 
         def y_out(b):
             def f():
                 lock_acquire(y_cons[b], 4)
-                dma_bd_compat(y_buffers[b], offset = 0, len = ym * yn)
+                dma_bd_compat(y_buffers[b], offset = 0, len = ym * yn,
+                              bd_id = glu_yout_bd[b] if glu_bd else None)
                 lock_release(y_prod[b], 4)
             return f
 
