@@ -253,6 +253,10 @@ def avail_kb() -> int | None:
         return None
 
 
+def cached_tokens(reply) -> int:
+    return int(((getattr(reply, "usage", None) or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+
+
 class _Run:
     """One model on the suite's server: its prompts, requests and reference."""
 
@@ -262,6 +266,10 @@ class _Run:
         self.model = model
         self.partner = partner
         self.capacity = 0   # the context in tokens (usage.max_kv_token_capacity), 0 until a reply says
+        self.ref_cached: dict[str, int] = {}
+        self.last_cached: dict[str, int] = {}
+        self.cached_refs: dict[tuple[str, int], str] = {}
+        self.warnings: list[str] = []
         self.prompts = {"gsm": (user(GSM), ANSWER_TOKENS, False), "code": (user(CODE), ANSWER_TOKENS, False)}
         if model.think and not model.always_thinks:
             self.prompts["gsm-think"] = (user(GSM), THINK_TOKENS, True)
@@ -301,13 +309,17 @@ class _Run:
         limit = int(self.capacity * CONTEXT_SHARE / 1.2) if self.capacity else LONG_WORDS[0]
         return max(200, min(want, limit))
 
-    def reference(self) -> tuple[dict, list[str]]:
+    def reference(self, *, record_cache: bool = False) -> tuple[dict, list[str]]:
         """name -> text (the plain reply), and what is wrong with them."""
         texts, problems = {}, []
         for name, (messages, tokens, think) in self.prompts.items():
-            plain = text_of(self.chat(messages, tokens, stream=False, think=think))
-            streamed = text_of(self.chat(messages, tokens, think=think))
+            plain_reply = self.chat(messages, tokens, stream=False, think=think)
+            streamed_reply = self.chat(messages, tokens, think=think)
+            plain, streamed = text_of(plain_reply), text_of(streamed_reply)
             texts[name] = plain
+            self.last_cached[name] = cached_tokens(plain_reply)
+            if record_cache:
+                self.ref_cached[name] = self.last_cached[name]
             if plain != streamed:
                 problems.append(f"{name}: plain and streamed replies differ ({plain[-60:]!r} vs {streamed[-60:]!r})")
             elif not plain.strip():
@@ -315,6 +327,30 @@ class _Run:
             elif name == "gsm" and not self.model.always_thinks and "72" not in plain:
                 problems.append(f"gsm: no 72 in {plain[-120:]!r}")
         return texts, problems
+
+    def compare_greedy(self, name: str, expected: str, got: str, cached: int) -> tuple[str | None, str | None]:
+        """Compare a greedy reply against its reference; returns (error, warning)."""
+        if got == expected:
+            return None, None
+        ref_hit = self.ref_cached.get(name, 0)
+        if cached == ref_hit:
+            return f"greedy {name} changed: {got[-100:]!r}", None
+        # docs/.../prefix_cache.md and prefix_cache.py: resuming from a snapshot
+        # (e.g. minicpm5 gsm reusing gsm-think's held-back <think> slot) is not
+        # bit-identical to a cold prefill. Still require a non-empty, correct
+        # answer and consistency across replays with the same cache hit count.
+        if not got.strip():
+            return f"greedy {name} (cached {cached}) empty", None
+        if name == "gsm" and not self.model.always_thinks and "72" not in got:
+            return f"greedy {name} (cached {cached}) missing 72: {got[-100:]!r}", None
+        key = (name, cached)
+        prev = self.cached_refs.get(key)
+        if prev is None:
+            self.cached_refs[key] = got
+            return None, f"greedy {name} (cached {cached}, ref {ref_hit}) differed: {got[-60:]!r}"
+        if got != prev:
+            return f"greedy {name} (cached {cached}) changed: {got[-100:]!r}", None
+        return None, None
 
 
 def digest(texts: dict) -> dict:
@@ -329,7 +365,7 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
     max_seconds = SOAK_MAX_SECONDS if weekly_soak else MAX_SECONDS
     ref: dict = {}
     with ctx.case(NAME, "reference", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
-        ref, problems = session.reference()
+        ref, problems = session.reference(record_cache=True)
         # The texts too: the summary tells where Windows and Linux part (merge_reports.py).
         case.data.update(where, answers=digest(ref), texts=ref)
         path = ctx.out_dir / f"pressure-{model.id.replace(':', '_')}-reference.json"
@@ -374,17 +410,31 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
         expect(all(counts[k] for k in need), "no request of " + ", ".join(k for k in need if not counts[k])
                + f" in {max_seconds} s")
         short = [f"{k} {counts[k]} of {v}" for k, v in need.items() if counts[k] < v]
+        notes = []
         if short:
-            warn("below the minimum in the time cap: " + ", ".join(short))
+            notes.append("below the minimum in the time cap: " + ", ".join(short))
+        notes.extend(session.warnings)
+        if notes:
+            warn("; ".join(notes))
     if stopped or not server.alive():
         return
 
     with ctx.case(NAME, "reference-after", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
         again, problems = session.reference()
-        changed = [k for k in ref if again.get(k) != ref[k]]
+        changed = []
+        notes = []
+        for k in ref:
+            if again.get(k) == ref[k]:
+                continue
+            err, note = session.compare_greedy(k, ref[k], again.get(k, ""), session.last_cached.get(k, 0))
+            if err:
+                changed.append(f"{k} {again.get(k, '')[-60:]!r} (was {ref[k][-60:]!r})")
+            elif note:
+                notes.append(note)
         expect(not problems, "; ".join(problems))
-        expect(not changed, "changed after the hammer: " + ", ".join(
-            f"{k} {again.get(k, '')[-60:]!r} (was {ref[k][-60:]!r})" for k in changed))
+        expect(not changed, "changed after the hammer: " + ", ".join(changed))
+        if notes:
+            warn("; ".join(notes))
 
 
 def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_seconds: float = MAX_SECONDS,
@@ -433,10 +483,16 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
     def greedy(r) -> None:
         name = r.choice(short)
         messages, tokens, think = session.prompts[name]
-        got = text_of(session.chat(messages, tokens, stream=r.random() < 0.5, think=think))
+        reply = session.chat(messages, tokens, stream=r.random() < 0.5, think=think)
+        got = text_of(reply)
         if got != ref[name]:
-            with lock:
-                errors.append(f"greedy {name} changed: {got[-100:]!r}")
+            err, note = session.compare_greedy(name, ref[name], got, cached_tokens(reply))
+            if err:
+                with lock:
+                    errors.append(err)
+            elif note:
+                with lock:
+                    session.warnings.append(note)
         count("greedy")
 
     turn = [0]

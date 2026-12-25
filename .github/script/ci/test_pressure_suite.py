@@ -351,6 +351,49 @@ class NonChatProbesAndHammer(unittest.TestCase):
         ])
 
 
+class GreedyPrefixCacheComparison(unittest.TestCase):
+    def _session(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctx = Context(flm_bin="flm", label="windows-xrt-chat", tier="full",
+                      plan=Plan(CATALOG, "full", []), out_dir=Path(tmp.name), request_timeout=1)
+        return ctx, pressure._Run(ctx, _fake_server(SimpleNamespace()), CATALOG["qwen3.5-dflash2:9b"], "")
+
+    def test_cold_mismatch_fails_and_cached_mismatch_warns_then_enforces_consistency(self):
+        _, session = self._session()
+        session.ref_cached["gsm"] = 0
+        cold_ref = "Total: 72"
+        cached_alt = "Altogether: 72"
+
+        # Same cache state (cold vs cold) must match exactly.
+        err, note = session.compare_greedy("gsm", cold_ref, cached_alt, 0)
+        self.assertIsNotNone(err)
+        self.assertIsNone(note)
+
+        # First cache-hit divergence warns (matching prefix_cache.py contract).
+        err, note = session.compare_greedy("gsm", cold_ref, cached_alt, 46)
+        self.assertIsNone(err)
+        self.assertIn("cached 46", note)
+
+        # Repeated identical cache-hit reply is accepted silently.
+        err, note = session.compare_greedy("gsm", cold_ref, cached_alt, 46)
+        self.assertIsNone(err)
+        self.assertIsNone(note)
+
+        # Drift between two cache-hit replies with the same hit count fails.
+        err, note = session.compare_greedy("gsm", cold_ref, "Different: 72", 46)
+        self.assertIsNotNone(err)
+        self.assertIn("cached 46", err)
+
+    def test_cached_empty_or_wrong_gsm_answer_fails(self):
+        _, session = self._session()
+        session.ref_cached["gsm"] = 0
+        err, _ = session.compare_greedy("gsm", "Total: 72", "   ", 46)
+        self.assertIn("empty", err)
+        err, _ = session.compare_greedy("gsm", "Total: 72", "Total: 99", 46)
+        self.assertIn("missing 72", err)
+
+
 class CliPressureDay(unittest.TestCase):
     def test_run_py_accepts_pressure_day_0_to_6(self):
         for day in range(7):
