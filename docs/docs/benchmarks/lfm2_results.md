@@ -86,7 +86,7 @@ AMD Ryzen™ AI 9 370 (Strix Point) with 32 GB DRAM; performance is comparable t
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2.5-2.6B**  | XDNA2    | 29.1 | 28.8 | 28.2 | 27.0 | 24.7 | 21.1 |
+| **LFM2.5-2.6B**  | XDNA2    | 30.8 | 30.5 | 29.8 | 28.4 | 25.9 | 22.1 |
 
 ### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
 
