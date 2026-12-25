@@ -131,6 +131,10 @@ public:
                 if (len <= di && text_.compare(p.start, len, delta, di - len, len) == 0) {
                     matched.push_back(i);
                     di -= len;
+                } else if (di >= 2 && delta[di - 2] == '\n' && delta[di - 1] == '\n') {
+                    // chat_parser joins split parts around a stray closing tag with "\n\n"
+                    matched.push_back(i);
+                    di -= 2;
                 }
             }
             const size_t prev_end = next_ > 0 ? placed_[next_ - 1].end : 0;
