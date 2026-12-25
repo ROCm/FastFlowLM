@@ -430,13 +430,13 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
             // sweeps d=0..D (step 16) keeping the 7 tap weights and 7-row sliding window of B*x in ZMM registers.
             // Every byte of P.bcx is read once; zero conv_all / halo writes; contiguous 144 B writes to P.x_bfp.
             lfm3_acc16::prefill_pool().run(g_e - g_s, [&](int64_t a, int64_t b, int) {
-                const int grp0 = g_s + (int)a, grp1 = g_s + (int)b;
-                const bool stripe_full = (K == 7) && (grp0 * 8 >= r0) && (grp1 * 8 <= r0 + n);
+                const int g_lo = g_s + (int)a, g_hi = g_s + (int)b;
+                const bool stripe_full = (K == 7) && (g_lo * 8 >= r0) && (g_hi * 8 <= r0 + n);
                 if (stripe_full) {
                     // Tile 2 groups (16 rows) at a time so 16*12KB=192KB of P.bcx stays L2-resident and
                     // 16*2.3KB=36KB of P.x_bfp stays L1-resident across the d=0..D sweep.
-                    for (int g_blk = grp0; g_blk < grp1; g_blk += 2) {
-                        const int g_cnt = std::min(2, grp1 - g_blk);
+                    for (int g_blk = g_lo; g_blk < g_hi; g_blk += 2) {
+                        const int g_cnt = std::min(2, g_hi - g_blk);
                         const int t_start = g_blk * 8 - r0;
                         for (int d = 0; d < D; d += 16) {
                             const __m512 w0 = bf16_to_f32_16(taps_kd + d);
@@ -480,7 +480,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass_acc16(const int* ids, int n, bool 
                         }
                     }
                 } else {
-                    for (int grp = grp0; grp < grp1; grp++) {
+                    for (int grp = g_lo; grp < g_hi; grp++) {
                         uint8_t* gd = P.x_bfp.data() + (size_t)grp * grp_bytes;
                         const int row_base = grp * 8;
                         if (row_base + 8 <= r0 || row_base >= r0 + n) { std::memset(gd, 0, grp_bytes); continue; }
