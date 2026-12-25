@@ -599,6 +599,12 @@
         "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B"
       ]
     },
+    "LiquidAI/lfm3_prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_prefill_switches"
+      ]
+    },
     "LiquidAI/lfm3_verify_decoding": {
       "model_types": [
         "LFM3_1_7B"
@@ -1522,12 +1528,14 @@
     "dequant_mm_bfp16_acc16_512x1024": {
       "model_types": [
         "SHARE",
+        "SHARE_Q4_0",
         "TEXT",
         "TEXT_W16",
         "VISION"
       ],
       "artifacts": [
         "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"

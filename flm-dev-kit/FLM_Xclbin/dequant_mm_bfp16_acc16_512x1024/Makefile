@@ -27,6 +27,13 @@ ifneq ($(ENABLE_CHESSCC),1)
 KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
 endif
 endif
+# SHARE_Q4_0: SHARE build for Q4_0 blocks (5120 B: bf16 scale[8][32], bf16 min[8][32], signed int4 q[2][256][8])
+ifeq ($(MODEL_TYPE),SHARE_Q4_0)
+KERNEL_ARGS += -DACC16_SHARE=1 -DACC16_Q4_0=1
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
+endif
+endif
 
 ITERATION ?= 1
 

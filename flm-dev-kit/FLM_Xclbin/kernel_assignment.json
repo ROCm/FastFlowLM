@@ -772,8 +772,10 @@
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
         "dspark.xclbin": "xclbins-Inkling2_dflash2_layer",
         "layer.xclbin": "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B",
+        "lfm3_prefill.switches": "xclbins-LiquidAI_lfm3_prefill_switches",
         "lm_head_8.xclbin": "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "mm_acc16_q40.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0",
         "verify.xclbin": "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       }
     },

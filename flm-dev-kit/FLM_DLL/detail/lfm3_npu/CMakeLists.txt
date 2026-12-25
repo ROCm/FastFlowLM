@@ -69,6 +69,7 @@ set(HEADERS
     "lfm3_cpu.hpp"
     "lfm3_model_def.hpp"
     "lfm3_prefill.hpp"
+    "lfm3_acc16.hpp"
 )
 
 
