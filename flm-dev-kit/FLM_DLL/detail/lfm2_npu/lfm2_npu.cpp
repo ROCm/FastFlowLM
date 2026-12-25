@@ -29,7 +29,8 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
         this->layers_run = layer_app_manager->create_runlist();
     }
 
-    if (lfm2_acc16::available(config)){
+    if (desc.q4k){
+        // the only prefill that reads Q4_K layer weights
         this->acc16 = std::make_unique<lfm2_acc16::prefill_context>(npu, &this->desc, config, this->MAX_L);
     }
     else{
@@ -107,12 +108,6 @@ void lfm2_npu::Impl::load_weights(Q4NX& q4nx){
             this->proj_weights[layer_idx],
             this->rms_weights[layer_idx],
             this->rope_rms_weights[layer_idx]);
-        if (this->acc16 && !this->acc16->load_layer_weights(layer_idx, q4nx)){
-            header_print("FLM", "Weights do not fit the acc16 matmul, prefilling the old way");
-            this->acc16.reset();
-            this->_make_pctx();
-            this->_set_prefill_layout();
-        }
     }
 
     this->clear_context();
@@ -214,7 +209,7 @@ buffer<bf16> lfm2_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
     int L_effective = ids.size();
     if (this->acc16){
         this->acc16->prefill(ids, this->current_context_length, *this->embedding,
-            this->rms_weights, this->rope_rms_weights, this->kv_caches, this->x);
+            this->proj_weights, this->rms_weights, this->rope_rms_weights, this->kv_caches, this->x);
     }
     else{
         lfm2_prefill_shape shape = this->pctx->setup(L_effective, this->current_context_length);

@@ -66,26 +66,7 @@ void add_norm_row(bf16* res, const bf16* add, const bf16* w, uint32_t D, uint8_t
     }
 }
 
-/// Repacks row pairs [0, pairs) of `tensor` into the pairs dst_pair(p) of the matrix at `dst`.
-template <typename F>
-bool repack_tensor(const buffer<u8>& tensor, uint8_t* dst, size_t pairs, size_t slices, F&& dst_pair) {
-    std::atomic<bool> ok{true};
-    prefill_pool().run((int64_t)pairs, [&](int64_t p0, int64_t p1) {
-        for (int64_t p = p0; p < p1; p++) {
-            if (!repack_pair(tensor.data(), dst, (size_t)p, dst_pair((size_t)p), slices)) ok = false;
-        }
-    });
-    return ok;
-}
-
 }  // namespace
-
-bool available(const LM_Config& config) {
-    const char* env = std::getenv("FLM_LFM2_ACC16");
-    if (env && std::string(env) == "0") return false;
-    const std::filesystem::path folder = std::filesystem::path(config.exec_path) / "xclbins" / config.model_name;
-    return std::filesystem::exists(folder / "mm_acc16s.xclbin");
-}
 
 prefill_context::prefill_context(npu_xclbin_manager* npu, lfm2_desc* desc, const LM_Config& config, uint32_t MAX_L)
     : desc(desc), MAX_L(MAX_L) {
@@ -96,11 +77,6 @@ prefill_context::prefill_context(npu_xclbin_manager* npu, lfm2_desc* desc, const
     mha_seq_gen = std::make_unique<MHA>(desc->mha_type, 8);
 
     const uint32_t D = desc->D, I = desc->intermediate_size;
-    upgate_offset = q4k_bytes(D, desc->DQ);
-    down_offset = upgate_offset + q4k_bytes(2 * (size_t)I, D);
-    slot0_offset = down_offset + q4k_bytes(D, I);
-    weights.resize(desc->num_hidden_layers);
-
     x = mm_mgr->create_bo_buffer<u8>(x_bytes(MAX_ROWS, D));
     hid = mm_mgr->create_bo_buffer<u8>(hid_bytes(MAX_ROWS, I));
     y = mm_mgr->create_bo_buffer<bf16>((size_t)MAX_ROWS * desc->get_slot0_out_dim());
@@ -128,44 +104,6 @@ void prefill_context::set_kv_layout(size_t K03_, size_t K47_, size_t V03_, size_
     mha_begin = -1;
 }
 
-bool prefill_context::load_layer_weights(int layer, Q4NX& q4nx) {
-    lfm2_layer_weight_def& names = *desc->weight_desc[layer];
-    const uint32_t D = desc->D, I = desc->intermediate_size;
-    const size_t slices = D / K_SLICE;
-    const size_t slot0_rows = names.is_attn ? desc->DQ + desc->DK + desc->DV : desc->get_slot0_out_dim();
-
-    buffer<u8>& w = weights[layer];
-    w = mm_mgr->create_bo_buffer<u8>(slot0_offset + q4k_bytes(slot0_rows, D));
-
-    auto load = [&](weight_desc_t& name) {
-        buffer<u8> tensor;
-        q4nx.load_weights(tensor, name.format_name(layer));
-        return tensor;
-    };
-    auto same = [](size_t first) { return [first](size_t p) { return first + p; }; };
-    // the GLU wants 512-row slabs [8 pairs of up | 8 pairs of gate]
-    auto slab = [](size_t half) { return [half](size_t p) { return p / 8 * 16 + half * 8 + p % 8; }; };
-
-    bool ok = true;
-    if (names.is_attn) {
-        const size_t qp = desc->DQ / PAIR_ROWS, kp = desc->DK / PAIR_ROWS, vp = desc->DV / PAIR_ROWS;
-        uint8_t* slot0 = w.data() + slot0_offset;
-        ok &= repack_tensor(load(names.attn_q), slot0, qp, slices, same(0));
-        ok &= repack_tensor(load(names.attn_k), slot0, kp, slices, same(qp));
-        ok &= repack_tensor(load(names.attn_v), slot0, vp, slices, same(qp + kp));
-        ok &= repack_tensor(load(names.attn_output), w.data(), D / PAIR_ROWS, slices, same(0));
-    }
-    else {
-        ok &= repack_tensor(load(names.conv_in), w.data() + slot0_offset, slot0_rows / PAIR_ROWS, slices, same(0));
-        ok &= repack_tensor(load(names.conv_out), w.data(), D / PAIR_ROWS, slices, same(0));
-    }
-    ok &= repack_tensor(load(names.ffn_up), w.data() + upgate_offset, I / PAIR_ROWS, slices, slab(0));
-    ok &= repack_tensor(load(names.ffn_gate), w.data() + upgate_offset, I / PAIR_ROWS, slices, slab(1));
-    ok &= repack_tensor(load(names.ffn_down), w.data() + down_offset, D / PAIR_ROWS, I / K_SLICE, same(0));
-    w.sync_to_device();
-    return ok;
-}
-
 prefill_context::piece prefill_context::_cut(int pos0, int remaining) const {
     piece p;
     p.pos0 = pos0;
@@ -186,11 +124,12 @@ prefill_context::mm_apps& prefill_context::_apps(uint32_t R) {
     mm->out = mm_mgr->create_app();
     mm->upgate = mm_mgr->create_app();
     mm->down = mm_mgr->create_app();
-    gen_mm(mm->qkv.seq(), R, D, DQ + desc->DK + desc->DV, slot0_offset, 0);
-    gen_mm(mm->conv_in.seq(), R, D, desc->get_slot0_out_dim(), slot0_offset, 0);
-    gen_mm(mm->out.seq(), R, DQ, D, 0, 0);
-    gen_mm(mm->upgate.seq(), R, D, 2 * I, upgate_offset, 5);
-    gen_mm(mm->down.seq(), R, I, D, down_offset, 0, true);
+    // the offsets of decode's layer buffer; inside a matrix both read the blocks in the same order
+    gen_mm(mm->qkv.seq(), R, D, DQ + desc->DK + desc->DV, desc->get_qkv_offset(), 0);
+    gen_mm(mm->conv_in.seq(), R, D, desc->get_slot0_out_dim(), desc->get_conv_in_offset(), 0);
+    gen_mm(mm->out.seq(), R, DQ, D, desc->get_attn_o_offset(), 0);
+    gen_mm(mm->upgate.seq(), R, D, 2 * I, desc->get_upgate_offset(), 5);
+    gen_mm(mm->down.seq(), R, I, D, desc->get_down_offset(), 0, true);
     return *mm;
 }
 
@@ -218,11 +157,11 @@ void prefill_context::_add_norm(const piece& p, bool add, const bf16* w) {
     if (w) _sync_x(p);
 }
 
-void prefill_context::_attention(int layer, const piece& p, mm_apps& mm, buffer<bf16>& rope_rms,
+void prefill_context::_attention(buffer<u8>& weights, const piece& p, mm_apps& mm, buffer<bf16>& rope_rms,
                                  buffer<bf16>& kv_cache) {
     const uint32_t DQ = desc->DQ, DK = desc->DK, DV = desc->DV, DH = desc->DH;
     const uint32_t Dqkv = DQ + DK + DV;
-    mm.qkv(y, x, weights[layer]);
+    mm.qkv(y, x, weights);
     _tick(QKV);
     _sync_y(p, Dqkv);
 
@@ -277,10 +216,10 @@ void prefill_context::_attention(int layer, const piece& p, mm_apps& mm, buffer<
     _sync_x(p);
 }
 
-void prefill_context::_convolution(int layer, const piece& p, mm_apps& mm, buffer<bf16>& kernel,
+void prefill_context::_convolution(buffer<u8>& weights, const piece& p, mm_apps& mm, buffer<bf16>& kernel,
                                    buffer<bf16>& conv_cache) {
     const uint32_t D = desc->D;
-    mm.conv_in(y, x, weights[layer]);       // rows of [b | c | x]
+    mm.conv_in(y, x, weights);              // rows of [b | c | x]
     _tick(CONV_IN);
     _sync_y(p, 3 * D);
 
@@ -325,7 +264,8 @@ void prefill_context::_convolution(int layer, const piece& p, mm_apps& mm, buffe
 }
 
 void prefill_context::prefill(const std::vector<int>& ids, int L_begin, const lfm2_embedding& embedding,
-                              std::vector<buffer<bf16>>& rms_weights, std::vector<buffer<bf16>>& rope_rms_weights,
+                              std::vector<buffer<u8>>& proj_weights, std::vector<buffer<bf16>>& rms_weights,
+                              std::vector<buffer<bf16>>& rope_rms_weights,
                               std::vector<buffer<bf16>>& kv_caches, buffer<bf16>& x_last) {
     const uint32_t D = desc->D, layers = desc->num_hidden_layers;
     std::fill(std::begin(spent_us), std::end(spent_us), 0.0);
@@ -348,16 +288,16 @@ void prefill_context::prefill(const std::vector<int>& ids, int L_begin, const lf
         _add_norm(p, false, rms_weights[0].data());
 
         for (uint32_t i = 0; i < layers; i++) {
-            if (desc->is_attn_layer(i)) _attention(i, p, mm, rope_rms_weights[i], kv_caches[i]);
-            else _convolution(i, p, mm, rope_rms_weights[i], kv_caches[i]);
-            mm.out(y, x, weights[i]);
+            if (desc->is_attn_layer(i)) _attention(proj_weights[i], p, mm, rope_rms_weights[i], kv_caches[i]);
+            else _convolution(proj_weights[i], p, mm, rope_rms_weights[i], kv_caches[i]);
+            mm.out(y, x, proj_weights[i]);
             _tick(OUT_PROJ);
             _sync_y(p, D);
             _add_norm(p, true, rms_weights[i].data() + D);      // the post-mixer norm
 
-            mm.upgate(hid, x, weights[i]);
+            mm.upgate(hid, x, proj_weights[i]);
             _tick(UPGATE);
-            mm.down(y, hid, weights[i]);
+            mm.down(y, hid, proj_weights[i]);
             _tick(DOWN);
             _sync_y(p, D);
             _add_norm(p, true, i + 1 < layers ? rms_weights[i + 1].data() : nullptr);
