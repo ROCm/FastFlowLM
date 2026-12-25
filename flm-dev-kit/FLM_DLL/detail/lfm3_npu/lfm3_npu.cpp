@@ -28,16 +28,22 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         if (mode != "host") {
             const char* xdir = std::getenv("LFM3_XCLBIN_DIR");
             const std::string dir = (xdir && xdir[0]) ? std::string(xdir) : utils::path_join(config.exec_path, "xclbins", config.model_name);
-            bool present = true;
+            const char* no_acc16_env = std::getenv("LFM3_NO_ACC16");
+            const bool no_acc16 = no_acc16_env && std::strcmp(no_acc16_env, "1") == 0;
+            const bool has_acc16 = !no_acc16 && lfm3_prefill_ctx::acc16_shapes_supported(desc) &&
+                                   std::filesystem::exists(utils::path_join(dir, "mm_acc16_q40.xclbin")) &&
+                                   std::filesystem::exists(utils::path_join(dir, "attn.xclbin"));
+            bool has_legacy = true;
             for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
-                present = present && std::filesystem::exists(utils::path_join(dir, f));
-            if (!present) {
+                has_legacy = has_legacy && std::filesystem::exists(utils::path_join(dir, f));
+            if (!has_acc16 && !has_legacy) {
                 header_print("FLM", "lfm3: mm/dequant/attn xclbins not found in " + dir + ", running prefill on the host");
             } else {
-                pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L);
+                pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L, has_acc16);
                 stage_attn_full = mode.find("attn") != std::string::npos;
                 stage_attn_swa = mode.find("swa") != std::string::npos;
-                header_print("FLM", "lfm3 prefill stages: mm" + std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
+                header_print("FLM", std::string("lfm3 prefill stages: ") + (has_acc16 ? "acc16" : "mm") +
+                             std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
             }
         }
     }

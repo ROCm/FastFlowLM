@@ -59,6 +59,7 @@ struct lfm3_npu::Impl {
 
     buffer<bf16> prefill_npu(std::vector<int>& ids);
     buffer<bf16> prefill_npu_pass(const int* ids, int n, bool want_logits);
+    buffer<bf16> prefill_npu_pass_acc16(const int* ids, int n, bool want_logits);
     /// LFM3_DUMP_DIR support: residual rows (n x D) after layer `li`, first call only
     void dump_layer(int li, const uint16_t* rows, int n);
     static const char* decode_dump_dir();
@@ -83,10 +84,10 @@ struct lfm3_npu::Impl {
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)
 
-    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant or decode layer)
+    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant/acc16 or decode layer)
     bool proj_on_device() const { return pctx != nullptr || layer_mgr != nullptr; }
     buffer<u8> alloc_proj(size_t bytes) {
-        if (pctx) return pctx->dq_mgr->create_bo_buffer<u8>(bytes);
+        if (pctx) return (pctx->use_acc16 ? pctx->acc16_mgr : pctx->dq_mgr)->create_bo_buffer<u8>(bytes);
         if (layer_mgr) return layer_mgr->create_bo_buffer<u8>(bytes);
         return buffer<u8>(bytes);
     }
@@ -143,7 +144,7 @@ struct lfm3_npu::Impl {
     /// manager or the decode layer's. Slack of 16 tokens per band end: the cache moves are padded to chunks of 16 tokens.
     bool kv_on_device() const { return pctx != nullptr || decode_attn; }
     buffer<bf16> alloc_kv(size_t elems) {
-        if (pctx) return pctx->mha_mgr->create_bo_buffer<bf16>(elems);
+        if (pctx) return (pctx->mha_mgr ? pctx->mha_mgr : pctx->acc16_mgr)->create_bo_buffer<bf16>(elems);
         if (decode_attn) return layer_mgr->create_bo_buffer<bf16>(elems);
         return buffer<bf16>(elems);
     }

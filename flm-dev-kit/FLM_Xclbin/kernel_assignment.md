@@ -1110,8 +1110,10 @@ and the target's eight-row path uses `verify.xclbin` and `lm_head_8.xclbin`.
 | `dequant.xclbin` | `xclbins-Dequant_Q4_0_w128x512` | Peano |
 | `dspark.xclbin` | `xclbins-Inkling2_dflash2_layer` | Peano |
 | `layer.xclbin` | `xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B` | Peano |
+| `lfm3_prefill.switches` | `xclbins-LiquidAI_lfm3_prefill_switches` | Peano |
 | `lm_head_8.xclbin` | `xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q40.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0` | Peano |
 | `verify.xclbin` | `xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B` | Peano |
 
 #### `d1-omni:2b` → `D1-Omni-2B-NPU2`

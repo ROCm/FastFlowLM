@@ -372,6 +372,90 @@ dq_block_way1(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
     }
 }
 
+#if ACC16_Q4_0
+// One Q4_0 block (5120 B: bf16 scale[8][32], bf16 min[8][32] == 0, signed int4 q[2][256][8]) ->
+// [nh 2][kh 2][kt 16][n2 2] bfp16 tiles in out0 (9216 B, local tile) and out1 (neighbour tile).
+// Plane p (0: rows 0..15, 1: rows 16..31) holds 256 cols x 8 bytes = 8 groups x 4 kt x 64 bytes.
+// Within each 64 B (8 cols x 8 B), word 2c has rows 0..7 and word 2c+1 has rows 8..15; aie::transpose(8, 2)
+// separates them into [8 cols x rows 0..7 | 8 cols x rows 8..15], unpacked as signed int8 and scaled via mul_8x8_8x8T.
+template <bool SWAP_KH>
+static __attribute__((noinline)) void
+dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__restrict blk) {
+    const bf16 *sc = (const bf16 *)blk;
+    const uint8 *q0 = blk + 1024;
+    const uint8 *q1 = blk + 3072;
+    constexpr int KH_XOR = SWAP_KH ? 4 : 0;
+
+    v64bfp16ebs8 unit = {};
+    unit = ::insert(unit, 0, (int)0x85858585u);
+    unit = ::insert(unit, 1, (int)0x85858585u);
+    const aie::vector<bf16, 32> zero32 = aie::zeros<bf16, 32>();
+    const aie::vector<bf16, 32> ones32 = aie::broadcast<bf16, 32>((bf16)1.0f);
+    const aie::mask<32> mask_lo = aie::mask<32>::from_uint32(0x08040201U);
+    const aie::mask<32> mask_hi = aie::mask<32>::from_uint32(0x80402010U);
+    const aie::vector<bf16, 64> diag64 = aie::concat(aie::select(zero32, ones32, mask_lo),
+                                                     aie::select(zero32, ones32, mask_hi));
+
+    v64bfp16ebs8_unaligned *p0 = (v64bfp16ebs8_unaligned *)out0;
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(8, 8)
+    for (int og = 0; og < 8; og++) {
+        const int g = og ^ KH_XOR;
+        const aie::vector<bf16, 32> s32 = aie::load_v<32>(sc + g * 32);
+        const uint8 *qsg = q0 + g * 256;
+        const v64bfp16ebs8 A0 = make_diag_s_q(s32, 0, diag64);
+        const v64bfp16ebs8 A1 = make_diag_s_q(s32, 1, diag64);
+
+        fifo_state_t st; st.pos = 0;
+#pragma clang loop unroll(full)
+        for (int kt = 0; kt < 4; kt++) {
+            aie::vector<int32, 16> raw = aie::load_v<16>((const int32 *)(qsg + kt * 64));
+            aie::vector<int32, 16> tr = aie::transpose(raw, 8, 2);
+            v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_SIGNED);
+            v64accfloat r0 = ::mul_8x8_8x8T(A0, ::insert(unit, ::extract_v64int8(h, 0)));
+            v64accfloat r1 = ::mul_8x8_8x8T(A1, ::insert(unit, ::extract_v64int8(h, 1)));
+            ::fifo_st_push(p0, ::to_v64bfp16ebs8(r0), st);
+            ::fifo_st_push(p0, ::to_v64bfp16ebs8(r1), st);
+        }
+        ::fifo_st_flush(p0, st);
+    }
+
+    v64bfp16ebs8_unaligned *p1 = (v64bfp16ebs8_unaligned *)(out0 + 4608);
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(8, 8)
+    for (int og = 0; og < 8; og++) {
+        const int g = og ^ KH_XOR;
+        const aie::vector<bf16, 32> s32 = aie::load_v<32>(sc + g * 32);
+        const uint8 *qsg = q1 + g * 256;
+        const v64bfp16ebs8 A2 = make_diag_s_q(s32, 2, diag64);
+        const v64bfp16ebs8 A3 = make_diag_s_q(s32, 3, diag64);
+
+        fifo_state_t st; st.pos = 0;
+#pragma clang loop unroll(full)
+        for (int kt = 0; kt < 4; kt++) {
+            aie::vector<int32, 16> raw = aie::load_v<16>((const int32 *)(qsg + kt * 64));
+            aie::vector<int32, 16> tr = aie::transpose(raw, 8, 2);
+            v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_SIGNED);
+            v64accfloat r2 = ::mul_8x8_8x8T(A2, ::insert(unit, ::extract_v64int8(h, 0)));
+            v64accfloat r3 = ::mul_8x8_8x8T(A3, ::insert(unit, ::extract_v64int8(h, 1)));
+            ::fifo_st_push(p1, ::to_v64bfp16ebs8(r2), st);
+            ::fifo_st_push(p1, ::to_v64bfp16ebs8(r3), st);
+        }
+        ::fifo_st_flush(p1, st);
+    }
+
+    const uint8 *__restrict src = out0;
+    uint8 *__restrict dst = out1;
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(144, 144)
+    for (int i = 0; i < 144; i++) {
+        aie::store_v(dst, aie::load_v<64>(src));
+        src += 64;
+        dst += 64;
+    }
+}
+#endif
+
 // all 4 cores of the column: row 3 collects row 2, row 4 rows 3 and 5, then row 4 lets rows 3 and 5 go and row 3
 // row 2 (locks 7 / 8 of rows 2-5)
 template <int R>
@@ -746,7 +830,11 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
             }
         }
 #if SHARE_NODQ != 1
+#if ACC16_Q4_0
+        dq_block_q4_0<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src);
+#else
         dq_block_way1<(R >= 2)>(d0 + slot * S_BLOCK, d1 + slot * S_BLOCK, src, tab_a, tab_b);
+#endif
 #endif
         _lock_release(qw_prod_lock, 1);
         if constexpr (MID) {
@@ -802,15 +890,18 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
                 y_a += 4 * S_Y_ROW_GROUP;
             }
         }
+#if !ACC16_Q4_0
         // act 6: the raw rows 253-255 for the upper core of these channels (read after this barrier)
         if constexpr (R < 2)
             if (act == 6 && k == k_slices - 1) hist_to3((bf16 *)hx, y_acc1 + (S_M8_GROUPS / 2 - 1) * S_Y_ROW_GROUP);
+#endif
         // Barrier B: nobody reads the copies or chunk 15 (x1) any more
         column_barrier<R>();
         _lock_release(x1_prod_lock, 1);
         k += 1;
     } while (k < k_slices);
 
+#if !ACC16_Q4_0
     if (act == 6) {
         const int rounds_m = ((volatile int *)rtp_act)[1], valid = ((volatile int *)rtp_act)[2];
         const int l2_rounds = ((volatile int *)rtp_act)[3];
@@ -822,6 +913,9 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
         aie::set_rounding(kernel_rnd);
         return;
     }
+#else
+    (void)cnt; (void)hx; (void)tab_b;
+#endif
 
 #if SHARE_DBG == 1
     // layout probe: every y_acc element = its index | R << 14 (raw 16 bit)

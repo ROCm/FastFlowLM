@@ -107,7 +107,7 @@ def flow_arch(variant):
                 for c in range(COLS):
                     connect_dma(MT[c], IT[c], 1, 0)
 
-            elif variant == "attn":
+            elif variant in ("attn", "attn_gqa4"):
                 for c in range(ATTN_COLS):
                     for r in range(ROWS):
                         attn_core(ct_arena[r][c], CT[r][c].tile)
@@ -122,15 +122,25 @@ def flow_arch(variant):
                     for r in range(ROWS):
                         connect_dma(MT[2 * j], CT[r][2 * j], r, 0)
                         connect_dma(MT[2 * j], CT[r][2 * j + 1], r, 0)
-                # k / v: per half of the array (columns 4h .. 4h + 3, two CUs that
-                # share a KV head), shim 4h + 3 -> mem 4h + 3 -> every core of the half
-                for h in range(ATTN_COLS // 4):
-                    kv = 4 * h + 3
-                    connect_dma(IT[kv], MT[kv], 0, 0)
-                    connect_dma(IT[kv], MT[kv], 1, 1)
-                    for c in range(4 * h, 4 * h + 4):
-                        for r in range(ROWS):
-                            connect_dma(MT[kv], CT[r][c], 0, 1)
+                if variant == "attn_gqa4":
+                    # k / v: one independent KV head per CU (4 CUs x 4 Q heads = 16 Q / 4 KV, GQA 1:4)
+                    for cu in range(ATTN_COLS // 2):
+                        kv = 2 * cu + 1
+                        connect_dma(IT[kv], MT[kv], 0, 0)
+                        connect_dma(IT[kv], MT[kv], 1, 1)
+                        for c in range(2 * cu, 2 * cu + 2):
+                            for r in range(ROWS):
+                                connect_dma(MT[kv], CT[r][c], 0, 1)
+                else:
+                    # k / v: per half of the array (columns 4h .. 4h + 3, two CUs that
+                    # share a KV head), shim 4h + 3 -> mem 4h + 3 -> every core of the half
+                    for h in range(ATTN_COLS // 4):
+                        kv = 4 * h + 3
+                        connect_dma(IT[kv], MT[kv], 0, 0)
+                        connect_dma(IT[kv], MT[kv], 1, 1)
+                        for c in range(4 * h, 4 * h + 4):
+                            for r in range(ROWS):
+                                connect_dma(MT[kv], CT[r][c], 0, 1)
                 # o: rows 0, 1 into mem 2j, rows 2, 3 into mem 2j + 1, then to the shim
                 for j in range(ATTN_COLS // 2):
                     connect_dma(CT[0][2 * j], MT[2 * j], 0, 2)

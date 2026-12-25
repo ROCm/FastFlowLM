@@ -25,7 +25,8 @@ from dequant_mm_tile import dequant_mm_memtile, dequant_mm_share_col, dequant_mm
 def flow_arch(model_type):
     vision = model_type in ("VISION", "TEXT_W16")   # pre-packed bfp16 weights + bias
     x_bf16 = model_type == "VISION"                 # x in bf16, converted on the cores
-    share = model_type == "SHARE"                   # Q4_K, the 4 cores of a column split n
+    q4_0 = model_type == "SHARE_Q4_0"               # Q4_0 blocks (5120 B) with SHARE core split
+    share = model_type in ("SHARE", "SHARE_Q4_0")   # 4 cores of a column split n
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -38,7 +39,7 @@ def flow_arch(model_type):
     x_chunk_bytes = (k_slice // 8) * tile_bytes           # one m8 row group x 256 k = 2304 B
     if x_bf16:
         x_chunk_bytes = 8 * k_slice * 2                   # in bf16: 4096 B
-    qw_block_bytes = 4736                                 # one Q4_K block: 32 rows x 256 k
+    qw_block_bytes = 5120 if q4_0 else 4736               # one Q4_0 (5120 B) or Q4_K (4736 B) block: 32 rows x 256 k
     w_bytes = 4 * 16 * 4 * tile_bytes                     # 4 half regions [kt 16][n8 4] = 18432 B
     if vision:
         w_bytes += n_core * 2                             # + the column's 128 bf16 biases = 18688 B
@@ -71,6 +72,7 @@ def flow_arch(model_type):
             mctx.parameter('qw_slice_words', qw_slice_words)
             mctx.parameter('vision', vision)
             mctx.parameter('share', share)
+            mctx.parameter('q4_0', q4_0)
             mctx.parameter('x_bf16', x_bf16)
             mctx.parameter('w_bytes', w_bytes)
 

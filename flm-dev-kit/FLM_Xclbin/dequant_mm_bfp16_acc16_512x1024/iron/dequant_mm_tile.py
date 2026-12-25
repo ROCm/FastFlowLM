@@ -35,8 +35,9 @@ S_X0_ADDR = 3072         # 2304 B -> 5376 (BG0)
 S_Y0_ADDR = 5504         # 16 KB -> 21888 (BG0 + BG1)
 S_X1_ADDR = 21888        # 2304 B -> 24192 (BG1)
 S_Y1_ADDR = 24192        # 16 KB -> 40576 (BG1 + BG2)
-S_QW_ADDR = 40576        # 4736 B -> 45312 (BG2)
+S_QW_ADDR = 40576        # 4736 B (Q4_K -> 45312) or 5120 B (Q4_0 -> 45696) (BG2)
 S_TAB_B_ADDR = 45312     # 1 KB -> 46336 (BG2)
+S_TAB_B_Q4_0_ADDR = 45696  # 1 KB -> 46720 (BG2, leaves 384 B before S_W_ADDR)
 S_HX_ADDR = 46336        # 768 B -> 47104 (BG2, CV_HX = -768 from S_W_ADDR)
 S_W_ADDR = 47104         # 18432 B -> 65536 (BG2 2 KB + BG3 16 KB)
 # VISION: no qw / dequant tables, bf16 x chunks (4 KB); the RTPs stay where the text build has them
@@ -73,7 +74,7 @@ def _pinned_buffers(mctx, ct, row, col):
         x_1 = pinned(mctx.x_ty, "x_1", S_X1_ADDR)
         qw = pinned(mctx.qw_ty, "qw", S_QW_ADDR)
         tab_a = pinned(mctx.tab_ty, "tab_a", S_TAB_A_ADDR)
-        tab_b = pinned(mctx.tab_ty, "tab_b", S_TAB_B_ADDR)
+        tab_b = pinned(mctx.tab_ty, "tab_b", S_TAB_B_Q4_0_ADDR if mctx.q4_0 else S_TAB_B_ADDR)
         _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
         return (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
     y_acc = pinned(mctx.y_acc_ty, "y_acc", Y_ACC_ADDR)
@@ -218,8 +219,9 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
     PARTNER = (1, 0, 3, 2)
     QW_OTHER = (0, 2, 1, 3)
     bufs = [_pinned_buffers(mctx, t.tile, t.row, t.col) for t in tiles]   # (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
-    for t in tiles:
-        aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = S_HX_ADDR)
+    if not mctx.q4_0:
+        for t in tiles:
+            aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = S_HX_ADDR)
     for r, t in enumerate(tiles):
         qw_credits = 2 if r in (1, 2) else 1
         locks = dict(
