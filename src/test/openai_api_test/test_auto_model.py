@@ -1416,7 +1416,7 @@ def auto_during_first_turn(api: Api) -> None:
     Auto chooses before the request waits, when the running turn's tokens are not counted yet. The second choice
     starts again from the client's body, so every protocol is checked both as one reply and as a stream.
 
-    Manual: same server and variables as auto_keeps_model_in_use.
+    Manual: needs the same server and variables as auto_keeps_model_in_use.
     """
     other = keep_in_use_other(api)
     first = [{"role": "user", "content": LONG_FACTS + " How many boxes are on the shelf of item 5?"}]
