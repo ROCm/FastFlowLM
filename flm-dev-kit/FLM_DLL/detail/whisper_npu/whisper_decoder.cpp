@@ -9,16 +9,7 @@ WhisperDecoder::WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu)
     // register all xclbins
     this->layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "decoder_mv.xclbin"));
 
-    this->proj_self_attn_qkv = this->layer_app_manager->create_app();
-    this->proj_self_attn_o = this->layer_app_manager->create_app();
-    this->proj_cross_attn_q = this->layer_app_manager->create_app();
-    this->proj_cross_attn_o = this->layer_app_manager->create_app();
-    this->self_attn_qkT = this->layer_app_manager->create_app();
-    this->self_attn_sv = this->layer_app_manager->create_app();
-    this->cross_attn_qkT = this->layer_app_manager->create_app();
-    this->cross_attn_sv = this->layer_app_manager->create_app();
-    this->proj_up = this->layer_app_manager->create_app();
-    this->proj_down = this->layer_app_manager->create_app();
+    for (npu_app* app : apps()) *app = this->layer_app_manager->create_app();
 
     // allocate weight buffers (CPU side)
     this->proj_weights.resize(num_hidden_layers);
@@ -84,17 +75,35 @@ WhisperDecoder::WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->residual_f32.assign(D, 0.0f);
     this->hidden_states_buffer = buffer<bf16>(D);
 
+    prepare_proj_sequences();
+
+    set_context_length(0);
+}
+
+WhisperDecoder::~WhisperDecoder() = default;
+
+void WhisperDecoder::prepare_proj_sequences(){
     prepare_proj(proj_self_attn_qkv.seq(), D, DQ + DK + DV, 0);
     prepare_proj(proj_self_attn_o.seq(), DQ, D, D * (DQ + DK + DV) * 5 / 8);
     prepare_proj(proj_cross_attn_q.seq(), D, DQ, D * (DQ + DK + DV + D) * 5 / 8);
     prepare_proj(proj_cross_attn_o.seq(), DQ, D, D * (DQ + DK + DV + D + DQ) * 5 / 8);
     prepare_proj(proj_up.seq(), D, intermediate_size, D * (DQ + DK + DV + D + DQ + D) * 5 / 8);
     prepare_proj(proj_down.seq(), intermediate_size, D, D * (DQ + DK + DV + D + DQ + D + intermediate_size) * 5 / 8);
-
-    set_context_length(0);
 }
 
-WhisperDecoder::~WhisperDecoder() = default;
+void WhisperDecoder::release_contexts(){
+#ifndef FLM_USE_HRX
+    for (npu_app* app : apps()) *app = this->layer_app_manager->create_app();
+    release_context(this->layer_app_manager);
+#endif
+}
+
+void WhisperDecoder::acquire_contexts(){
+#ifndef FLM_USE_HRX
+    acquire_context(this->layer_app_manager);
+    prepare_proj_sequences();
+#endif
+}
 
 void WhisperDecoder::load_weights(Q4NX& q4nx){
     this->embedding->init_weights(&q4nx, "model.decoder.embed_tokens");

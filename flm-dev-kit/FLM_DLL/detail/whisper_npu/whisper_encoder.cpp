@@ -12,34 +12,11 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->attention_xclbin = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "encoder_attn.xclbin"));
     this->dequant_xclbin   = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "encoder_dequant.xclbin"));
 
-    this->q_proj = this->mm_xclbin->create_app();
-    this->k_proj = this->mm_xclbin->create_app();
-    this->v_proj = this->mm_xclbin->create_app();
-    this->o_proj = this->mm_xclbin->create_app();
-    this->up_proj = this->mm_xclbin->create_app();
-    this->down_proj = this->mm_xclbin->create_app();
-    this->conv1_mm = this->mm_xclbin->create_app();
-    this->conv2_mm = this->mm_xclbin->create_app();
+    create_apps();
     this->conv1_x = this->conv1_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * MEL);
     this->conv1_w = this->conv1_mm.create_bo_buffer<bf16>((size_t)D * CONV1_K);
     this->conv2_x = this->conv2_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * D);
     this->conv2_w = this->conv2_mm.create_bo_buffer<bf16>((size_t)D * CONV2_K);
-    for (int h = 0; h < 2; h++){
-        this->o_half[h] = this->mm_xclbin->create_app();
-        this->up_half[h] = this->mm_xclbin->create_app();
-        this->down_half[h] = this->mm_xclbin->create_app();
-    }
-
-    this->k_cache_proj = this->mm_xclbin->create_app();
-    this->v_cache_proj = this->mm_xclbin->create_app();
-
-    this->mha_engine = this->attention_xclbin->create_app();
-
-    this->dequant_qkv = this->dequant_xclbin->create_app();
-    this->dequant_o = this->dequant_xclbin->create_app();
-    this->dequant_up = this->dequant_xclbin->create_app();
-    this->dequant_down = this->dequant_xclbin->create_app();
-    this->dequant_kv_cache = this->dequant_xclbin->create_app();
 
     // allocate computing buffers
     this->buf_q_o_d = this->q_proj.create_bo_buffer<bf16>(L * D);
@@ -111,6 +88,19 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->residual_f32.assign((size_t)L * D, 0.0f);
 
     
+    prepare_all_sequences();
+}
+
+WhisperEncoder::~WhisperEncoder(){
+}
+
+void WhisperEncoder::create_apps(){
+    for (npu_app* app : mm_apps()) *app = this->mm_xclbin->create_app();
+    this->mha_engine = this->attention_xclbin->create_app();
+    for (npu_app* app : dequant_apps()) *app = this->dequant_xclbin->create_app();
+}
+
+void WhisperEncoder::prepare_all_sequences(){
     prepare_sequences();
     for (int h = 0; h < 2; h++){
         const int H = L / 2;
@@ -125,7 +115,20 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     prepare_dequant(dequant_kv_cache.seq(), DK, DK + DV, 0);
 }
 
-WhisperEncoder::~WhisperEncoder(){
+void WhisperEncoder::release_contexts(){
+#ifndef FLM_USE_HRX
+    create_apps();
+    for (npu_app_manager* manager : {mm_xclbin, attention_xclbin, dequant_xclbin})
+        release_context(manager);
+#endif
+}
+
+void WhisperEncoder::acquire_contexts(){
+#ifndef FLM_USE_HRX
+    for (npu_app_manager* manager : {mm_xclbin, attention_xclbin, dequant_xclbin})
+        acquire_context(manager);
+    prepare_all_sequences();
+#endif
 }
 
 void WhisperEncoder::load_weights(Q4NX& q4nx){

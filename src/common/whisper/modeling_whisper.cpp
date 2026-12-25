@@ -24,6 +24,19 @@ Whisper::Whisper(flm_rt::device* npu_device_inst){
     this->last_prefill_time = { 0, "us" };
 }
 
+bool Whisper::release_npu_contexts() {
+#ifdef FLM_USE_HRX
+    return false;  // HRX contexts are virtual: the NPU does not run out of them
+#else
+    this->whisper_engine->release_contexts();
+    return true;
+#endif
+}
+
+void Whisper::acquire_npu_contexts() {
+    this->whisper_engine->acquire_contexts();
+}
+
 void Whisper::load_model(std::string model_path, nlohmann::ordered_json model_info, bool enable_preemption) {
     header_print("FLM", "Loading model: " << model_path);
     this->npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, this->device, enable_preemption);

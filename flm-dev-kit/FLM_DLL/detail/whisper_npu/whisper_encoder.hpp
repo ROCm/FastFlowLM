@@ -2,10 +2,12 @@
 // Portions of this file consist of AI-generated content.
 
 #pragma once
+#include <array>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "whisper_params.hpp"
+#include "whisper_contexts.hpp"
 #include "tensor_2d.hpp"
 
 class WhisperEncoder {
@@ -699,6 +701,17 @@ private:
     std::vector<std::vector<float>> o_bias_f32, fc1_bias_f32, fc2_bias_f32;
     void fold_v_bias(int layer_idx, buffer<bf16>& w_o);
     void prepare_sequences();
+    /// every sequence of the encoder: none changes after it is written
+    void prepare_all_sequences();
+    /// the apps on mm_xclbin and on dequant_xclbin (mha_engine is the one on attention_xclbin)
+    std::array<npu_app*, 16> mm_apps() {
+        return {&q_proj, &k_proj, &v_proj, &o_proj, &up_proj, &down_proj, &conv1_mm, &conv2_mm, &o_half[0], &o_half[1],
+                &up_half[0], &up_half[1], &down_half[0], &down_half[1], &k_cache_proj, &v_cache_proj};
+    }
+    std::array<npu_app*, 5> dequant_apps() {
+        return {&dequant_qkv, &dequant_o, &dequant_up, &dequant_down, &dequant_kv_cache};
+    }
+    void create_apps();
 
     // conv front end on the NPU (see conv_front_end)
     const int MEL = dims.mel_bins;
@@ -720,4 +733,7 @@ public:
     void load_weights(Q4NX& q4nx);
 
     buffer<bf16> forward(buffer<bf16>& mel_feature);
+
+    void release_contexts();
+    void acquire_contexts();
 };

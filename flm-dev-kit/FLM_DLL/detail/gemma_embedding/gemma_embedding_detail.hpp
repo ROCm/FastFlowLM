@@ -438,4 +438,7 @@ public:
 
     void load_weights(Q4NX& q4nx);
     buffer<bf16> embed(std::vector<int>& tokens);
+    void create_apps();
+    void release_contexts();
+    void acquire_contexts();
 };
