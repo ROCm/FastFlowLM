@@ -68,7 +68,7 @@ public:
     /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too. xclbin_folder: the
     /// catalog's folder of kernels when the tag runs another package's (d1:2b runs D1-Omni-2B-NPU2's).
     void load_model(const std::string& model_path, bool enable_preemption, const std::string& xclbin_folder = {});
-    /// One `POST /v1/systemone` body -> 200 {"answers", "usage"}, or 422 {"detail": message} for what the package
+    /// One `POST /v1/systemone` body -> 200 {"model", "answers", "usage"}, or 422 {"detail": message} for what the package
     /// refuses with its own message.
     DecisionReply system_one(const std::string& raw_body);
     void warmup();
