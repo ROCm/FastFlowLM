@@ -10,8 +10,8 @@ nav_order: 22
 This section reports the performance on NPU with FastFlowLM (FLM).
 
 > **Note:** 
-> - Results are based on the FastFlowLM release that adds LFM3-1.7B (v1.0.11).
-> - `lfm3-dspark:1.7b` was measured with v1.0.16, the first release that supports it, on Test System 2 below.
+> - Decode results are based on the FastFlowLM release that adds LFM3-1.7B (v1.0.11); prefill was re-measured with v1.0.18 (`flm bench`, mean of 3 runs, Strix Halo Linux XRT; decode speed and accuracy unchanged: KLD vs previous build macro mean 0.0015, pooled top-1 99.2%).
+> - `lfm3-dspark:1.7b` was measured with v1.0.16, the first release that supports it, on Test System 2 below (its prefill matches `lfm3:1.7b`, 8,078 tok/s at 2k in v1.0.18).
 > - Under FLM's default NPU power mode (Performance)  
 > - Prefill and every decoder layer (conv, sliding-window attention, full attention) and the LM head run on the NPU.
 > - Newer versions may deliver improved performance.
@@ -53,9 +53,10 @@ Answers the draft predicts poorly (open prose, explanations, translation) gain l
 
 ### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
 
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM3-1.7B**  | XDNA2    | 1092 | 1543 | 1467 | 1397 | 1346 | 1223 |
+| **Model**                   | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|-----------------------------|--------|-------:|-------:|-------:|-------:|--------:|--------:|
+| **LFM3-1.7B (v1.0.18)**     | XDNA2  | **7054** | **7911** | **7748** | **7052** | **6153** | **5011** |
+| LFM3-1.7B (Before, v1.0.11) | XDNA2  | 1092   | 1543   | 1467   | 1397   | 1346    | 1223    |
 
 ---
 
