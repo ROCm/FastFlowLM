@@ -10,7 +10,7 @@ nav_order: 25
 This section reports the performance of Qwen4 on NPU with FastFlowLM (FLM).
 
 > **Note:** 
-> - Decoding, prefill and image results are based on FastFlowLM v1.0.17, which speeds up Qwen4-35B-A3B prefill again (1.2x to 1.3x over v1.0.16 on the same Linux machine; 2k prompt: 884 → 1180 tokens/s), brings Windows prefill level with Linux (1.3x to 1.6x over the earlier v1.0.17 build on the same Windows runner; 2k prompt: 789 → 1169 tokens/s) and runs the vision tower faster (image TTFT 1.7x to 2.3x lower than with the v1.0.16 vision code, see the image table). The DFlash 2 table was measured with v1.0.16.
+> - Linux prefill results for `Qwen4-35B-A3B` reflect **FastFlowLM v1.0.18** (`SHARE_Q8_0` dense prefill + 16-channel routed MoE + control-packet switches, +14% to +19% faster over v1.0.17 on the same Linux machine: 1k `903 → 1075`, 2k `1180 → 1362`, 32k `854 → 974` tokens/s; teacher-forced KL vs BF16 `0.0683`, top-1 `94.66%` over 51 prompts / 3,223 positions). Windows prefill, decode and image results are based on FastFlowLM v1.0.17 (2k prompt: 1169 tokens/s; image TTFT 1.7x to 2.3x lower than v1.0.16). The DFlash 2 table was measured with v1.0.16.
 > - Qwen4-35B-A3B-lowmem (`qwen4-lowmem:35b-a3b`, routed experts on the CPU) and `qwen4-dflash2:35b-a3b` need v1.0.16, the first release that supports them. `qwen4-lowmem-dflash2:35b-a3b` (low-memory package with the same DFlash 2 draft) needs v1.0.18 or later.
 > - Under FLM's default NPU power mode (Performance)  
 > - Decoding runs the step's matrix work (the 8 routed experts and the shared expert, the dense projections and the LM head) on the NPU.
@@ -81,12 +81,13 @@ With thinking on over the same 6 prompts, pure decode averages 25.2 vs 13.0 TPS 
 
 | **Model**        | **HW**       | **OS** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Qwen4-35B-A3B**  | XDNA2    | Linux | 903 | 1180 | 1043 | 952 | 902 | 854 |
-| **Qwen4-35B-A3B**  | XDNA2    | Windows | 875 | 1169 | 1042 | 975 | 914 | 837 |
+| **Qwen4-35B-A3B (v1.0.18)**  | XDNA2    | Linux | 1075 | 1362 | 1188 | 1102 | 1039 | 974 |
+| **Qwen4-35B-A3B (v1.0.17, before)**  | XDNA2    | Linux | 903 | 1180 | 1043 | 952 | 902 | 854 |
+| **Qwen4-35B-A3B (v1.0.17)**  | XDNA2    | Windows | 875 | 1169 | 1042 | 975 | 914 | 837 |
 | **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Linux | 389 | 414 | 398 | 391 | 385 | 377 |
 | **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Windows | 287 | 293 | 284 | 278 | 274 | 267 |
 
-> `flm bench`, mean of 3 runs (Qwen4-35B-A3B-lowmem at 8k on Linux: mean of 2, the first was slowed by other work on the machine). On Linux, Qwen4-35B-A3B's 2k prompt starts answering after 1.66 s and a 32k prompt after 36 s.
+> `flm bench`, mean of 2–3 runs (v1.0.18 Linux measured on the same AMD Ryzen™ AI MAX+ PRO 395 development system as v1.0.17; 2k prompt TTFT drops from 1.66 s to 1.44 s and 32k prompt TTFT from 36 s to 31.8 s).
 
 ---
 
