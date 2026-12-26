@@ -10,7 +10,7 @@ nav_order: 9
 This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Results reflect the latest measured FastFlowLM performance for each model (`Qwen3.5-0.8B` and `Qwen3.5-2B` from v0.9.38; `Qwen3.5-4B` updated through v1.0.17; `Qwen3.5-9B` updated through v1.0.18).
+> - Results reflect the latest measured FastFlowLM performance for each model (`Qwen3.5-0.8B` from v0.9.38; `Qwen3.5-4B` updated through v1.0.17; `Qwen3.5-2B` and `Qwen3.5-9B` updated through v1.0.18).
 > - Under FLM's default NPU power mode (Performance).
 > - Newer versions may deliver improved performance.
 > - Fine-tuned models show performance comparable to their base models.
@@ -19,8 +19,8 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 
 ### **Test Systems**
 
-- **Qwen3.5-0.8B, Qwen3.5-2B** (FLM v0.9.38): AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable to other Kraken Point systems.
-- **Qwen3.5-4B, `qwen3.5-dflash2:4b`, `qwen3.5-dflash2:9b`** (FLM v1.0.15–v1.0.17): AMD Ryzen™ AI MAX+ 395 (Strix Halo) with 64 GB DRAM, Linux.
+- **Qwen3.5-0.8B** (FLM v0.9.38): AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable to other Kraken Point systems.
+- **Qwen3.5-2B** (FLM v1.0.18), **Qwen3.5-4B, `qwen3.5-dflash2:4b`, `qwen3.5-dflash2:9b`** (FLM v1.0.15–v1.0.17): AMD Ryzen™ AI MAX+ 395 (Strix Halo) with 64 GB DRAM, Linux (multi-resolution image table for `Qwen3.5-2B` from FLM v0.9.38 on Kraken Point).
 - **Qwen3.5-9B** (FLM v1.0.18): AMD Ryzen™ AI 9 HX 370 (Strix Point), Linux (multi-resolution image table from FLM v0.9.38 on Kraken Point).
 
 ---
@@ -30,11 +30,11 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 | **Model**        | **HW** | **FLM**  | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------|----------|-------:|-------:|-------:|-------:|--------:|--------:|
 | **Qwen3.5-0.8B** | XDNA2  | v0.9.38  | 44.83  | 43.84  | 40.3   | 36.5   | 30.21   | 22.8    |
-| **Qwen3.5-2B**   | XDNA2  | v0.9.38  | 28.92  | 28.33  | 27.18  | 25.34  | 22.3    | 17.98   |
+| **Qwen3.5-2B**   | XDNA2  | v1.0.18  | 29.24  | 28.87  | 27.84  | 26.37  | 23.85   | 19.91   |
 | **Qwen3.5-4B**   | XDNA2  | v1.0.15+ | 18.81  | 18.38  | 17.59  | 16.12  | 13.93   | 10.89   |
 | **Qwen3.5-9B**   | XDNA2  | v1.0.18  | 10.00  | 9.88   | 9.64   | 9.19   | 8.43    | 7.23    |
 
-> `flm bench <tag> -c 32768` (`qwen3.5:4b`: mean of 3 runs, unchanged in v1.0.17; `qwen3.5:9b`: mean of 2 runs). Both `qwen3.5:4b` (from v1.0.15) and `qwen3.5:9b` (from v1.0.17) use a 4-bit (`q4_k`) output projection.
+> `flm bench <tag> -c 32768` (`qwen3.5:2b` and `qwen3.5:9b`: mean of 2 runs; `qwen3.5:4b`: mean of 3 runs, unchanged in v1.0.17). `qwen3.5:2b` keeps its 8-bit (`q8_0`) output projection; `qwen3.5:4b` (from v1.0.15) and `qwen3.5:9b` (from v1.0.17) use a 4-bit (`q4_k`) output projection.
 
 ---
 
@@ -43,13 +43,14 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 | **Model**        | **HW** | **FLM** |  **1k** |  **2k** |  **4k** |  **8k** | **16k** | **32k** |
 |------------------|--------|---------|--------:|--------:|--------:|--------:|--------:|--------:|
 | **Qwen3.5-0.8B** | XDNA2  | v0.9.38 |  851.21 | 1285.09 | 1744.47 | 2007.97 | 2084.64 | 1912.63 |
-| **Qwen3.5-2B**   | XDNA2  | v0.9.38 |  625.99 |  929.93 | 1198.04 | 1367.84 | 1443.05 | 1381.91 |
+| **Qwen3.5-2B**   | XDNA2  | v1.0.18 | 7405.76 | 9130.03 | 9654.39 | 9351.72 | 8537.77 | 7122.84 |
 | **Qwen3.5-4B**   | XDNA2  | v1.0.17 | 2267.51 | 2381.80 | 2443.81 | 2405.35 | 2597.41 | 2339.41 |
 | **Qwen3.5-9B**   | XDNA2  | v1.0.18 | 2000.13 | 2089.25 | 2085.62 | 2036.98 | 1987.87 | 1774.38 |
 
-> - `flm bench <tag> -c 32768` (`qwen3.5:4b`: mean of 3 runs; `qwen3.5:9b`: mean of 2 runs).
-> - Corresponding TTFT at 1k / 2k / 4k / 8k / 16k / 32k: `qwen3.5:4b` 0.45 / 0.83 / 1.61 / 3.24 / 5.99 / 13.28 s; `qwen3.5:9b` 0.50 / 0.94 / 1.87 / 3.82 / 7.81 / 17.5 s.
+> - `flm bench <tag> -c 32768` (`qwen3.5:2b` and `qwen3.5:9b`: mean of 2 runs; `qwen3.5:4b`: mean of 3 runs).
+> - Corresponding TTFT at 1k / 2k / 4k / 8k / 16k / 32k: `qwen3.5:2b` 0.14 / 0.22 / 0.41 / 0.84 / 1.83 / 4.39 s; `qwen3.5:4b` 0.45 / 0.83 / 1.61 / 3.24 / 5.99 / 13.28 s; `qwen3.5:9b` 0.50 / 0.94 / 1.87 / 3.82 / 7.81 / 17.5 s.
 > - `qwen3.5-dflash2:4b` uses the same prefill as `qwen3.5:4b`; `qwen3.5-dflash2:9b`, `ornith1.5:9b`, and `ornith1.5-dflash:9b` use the same prefill as `qwen3.5:9b`.
+> - Teacher-forced against the BF16 model over 39 prompts (1,283 positions across 8 task families: sweep, chat, reasoning, code, tool calls, long context, vision, multi-turn), `qwen3.5:2b` scores mean KL divergence 0.056 (top-1 token match 91.1%).
 > - Teacher-forced against the BF16 model over 55 prompts (text, code, tool calls, long documents, images, multi-turn chat), `qwen3.5:9b` scores mean KL divergence 0.021 (top-1 token match 96.2%).
 
 ---
