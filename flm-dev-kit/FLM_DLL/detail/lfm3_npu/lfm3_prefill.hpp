@@ -50,7 +50,8 @@ struct lfm3_prefill_ctx {
     npu_app_manager* dq_mgr = nullptr;
     npu_app_manager* mha_mgr = nullptr;
     npu_app_manager* acc16_mgr = nullptr;
-    d1_launch sw{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "LFM3"};
+    d1_launch sw{{"cold_mm", "mm_then_attn", "attn_then_mm", "mm_then_mm_glu", "mm_glu_then_mm"}, "LFM3"};
+    bool use_glu_sw = false;
     std::unique_ptr<Gemm> gemm;
     std::unique_ptr<Dequant> dq;
     std::unique_ptr<MHA> mha;
@@ -67,10 +68,20 @@ struct lfm3_prefill_ctx {
     struct Acc16ShapeCache {
         npu_app qkv, conv_in, o, up_gate, down;
         npu_app qkv_h[2], conv_in_h[2], o_h[2], up_gate_h[2], down_h[2];
+        // Hybrid pipeline for L_padded >= 2048 (e.g. 2048): fewer runs than 4x512 (cuts ~80 xrt::run BOs & launch floor)
+        // conv_in: 2x1024; qkv: 1024+512+512; o_proj: 512+1536; up|gate: 512+1536; down: 1024+1024.
+        static constexpr int MAX_Q = 5;
+        int nq = 0;
+        npu_app qkv_q[3], conv_in_q[3], o_q[3], o_conv_q[3];
+        npu_app ug_head, ug_tail, d_head, d_tail;
         bool has_half = false;
+        bool has_q4 = false;
         bool runs_built = false;
-        std::vector<flm_rt::runlist> ffn_rls_full, ffn_rls_h1d0;
+        std::vector<flm_rt::runlist> ffn_rls_full, ffn_rls_h1d0, ffn_rls_qtail;
+        std::vector<flm_rt::runlist> ug_h0_rls, ug_head_rls;
         std::vector<flm_rt::run> qkv_h0, qkv_h1, ci_h0, ci_h1, o_h0, o_h1, ug_h0, d_h1;
+        std::vector<flm_rt::run> qkv_qr[3], ci_qr[3], o_qr[3];
+        std::vector<flm_rt::run> ug_head_r, d_tail_r;
     };
     std::map<int, std::unique_ptr<Acc16ShapeCache>> a16_cache;
     Acc16ShapeCache* a16_cur = nullptr;
@@ -119,6 +130,9 @@ struct lfm3_prefill_ctx {
         if (use_acc16) {
             acc16_mgr = npu->register_xclbin(utils::path_join(dir, "mm_acc16_q40.xclbin"));
             sw.ensure(acc16_mgr, utils::path_join(dir, "lfm3_prefill.switches"));
+#if !defined(FLM_USE_HRX)
+            use_glu_sw = sw.ready && use_runlist && (std::getenv("LFM3_NO_GLU_SW") == nullptr);
+#endif
             npu_app_manager* attn_mgr = sw.ready ? acc16_mgr : (mha_mgr = npu->register_xclbin(utils::path_join(dir, "attn.xclbin")));
             mha_full = attn_mgr->create_app();
             mha_swa = attn_mgr->create_app();
@@ -140,7 +154,8 @@ struct lfm3_prefill_ctx {
                 b->memset((bf16)0.0f);
                 b->sync_to_device();
             }
-            residual.assign((size_t)cap_rows * D, 0);
+            // Pad residual row stride by +32 uint16 (+64 B -> 4160 B) to eliminate 4 KB L1D set-conflict aliasing!
+            residual.assign((size_t)cap_rows * (D + 32), 0);
             xr_host.assign((size_t)PASS_TOKENS * D, 0);
             conv_all.assign((size_t)(d->conv_kernel - 1 + PASS_TOKENS) * D, 0);
             return;
@@ -238,24 +253,32 @@ struct lfm3_prefill_ctx {
         if (use_acc16) {
             auto it = a16_cache.find(s.L_padded);
             if (it == a16_cache.end()) {
-                if (a16_cache.size() >= 8) a16_cache.clear();
+                // Keep at most 2 L_padded entries (e.g. 2048 + tail chunk) to stay well within amdxdna BO limits
+                if (a16_cache.size() >= 2) a16_cache.clear();
                 auto c = std::make_unique<Acc16ShapeCache>();
-                c->qkv = acc16_mgr->create_app();
-                c->conv_in = acc16_mgr->create_app();
-                c->o = acc16_mgr->create_app();
-                c->up_gate = acc16_mgr->create_app();
-                c->down = acc16_mgr->create_app();
-                lfm3_acc16::gen_seq(c->qkv.seq(), s.L_padded, D, DQ + DK + DV, desc->q_off(), 0, 0);
-                lfm3_acc16::gen_seq(c->conv_in.seq(), s.L_padded, D, 3 * D, desc->slot0_off(), 0, 0);
-                lfm3_acc16::gen_seq(c->o.seq(), s.L_padded, DQ, D, desc->slot1_off(), 0, 0);
-                lfm3_acc16::gen_seq(c->up_gate.seq(), s.L_padded, D, 2 * I, desc->upgate_off(), 0, 5);
-                lfm3_acc16::gen_seq(c->down.seq(), s.L_padded, I, D, desc->down_off(), 0, 0, 0, 0, true);
-                c->has_half = (s.L_padded >= 1024 && s.L_padded % 1024 == 0);
+                const int ug_act = use_glu_sw ? 7 : 5;
+                const size_t hid_scratch_off = (size_t)(cap_rows / 256) * (I / 256) * lfm3_acc16::HID_REGION_BYTES_S;
+                const bool want_q4 = use_runlist && (std::getenv("LFM3_NO_OVERLAP") == nullptr) &&
+                                     (std::getenv("LFM3_NO_Q4_PIPE") == nullptr);
+                c->has_q4 = want_q4 && (s.L_padded == 2048);
+                c->has_half = !c->has_q4 && (std::getenv("LFM3_NO_OVERLAP") == nullptr) &&
+                              (s.L_padded >= 1024 && s.L_padded % 1024 == 0);
+                if (!c->has_q4 && !c->has_half) {
+                    c->qkv = acc16_mgr->create_app();
+                    c->conv_in = acc16_mgr->create_app();
+                    c->o = acc16_mgr->create_app();
+                    c->up_gate = acc16_mgr->create_app();
+                    c->down = acc16_mgr->create_app();
+                    lfm3_acc16::gen_seq(c->qkv.seq(), s.L_padded, D, DQ + DK + DV, desc->q_off(), 0, 0);
+                    lfm3_acc16::gen_seq(c->conv_in.seq(), s.L_padded, D, 3 * D, desc->slot0_off(), 0, 0);
+                    lfm3_acc16::gen_seq(c->o.seq(), s.L_padded, DQ, D, desc->slot1_off(), 0, 0, 0, 0, false, 0, true);
+                    lfm3_acc16::gen_seq(c->up_gate.seq(), s.L_padded, D, 2 * I, desc->upgate_off(), 0, ug_act);
+                    lfm3_acc16::gen_seq(c->down.seq(), s.L_padded, I, D, desc->down_off(), 0, 0, 0, 0, true, 0, true);
+                }
                 if (c->has_half) {
                     const uint32_t HM = (uint32_t)(s.L_padded / 2);
                     const size_t x_half = lfm3_acc16::x_bytes(HM, D);
                     const size_t hid_half = (size_t)(HM / 256) * (I / 256) * lfm3_acc16::HID_REGION_BYTES_S;
-                    const size_t hid_scratch_off = (size_t)(cap_rows / 256) * (I / 256) * lfm3_acc16::HID_REGION_BYTES_S;
                     for (int h = 0; h < 2; h++) {
                         c->qkv_h[h] = acc16_mgr->create_app();
                         c->conv_in_h[h] = acc16_mgr->create_app();
@@ -263,16 +286,64 @@ struct lfm3_prefill_ctx {
                         c->up_gate_h[h] = acc16_mgr->create_app();
                         c->down_h[h] = acc16_mgr->create_app();
                         lfm3_acc16::gen_seq(c->qkv_h[h].seq(), HM, D, DQ + DK + DV, desc->q_off(),
-                                            (size_t)h * HM * (DQ + DK + DV), 0, (size_t)h * x_half);
+                                            (size_t)h * HM * (DQ + DK + DV), 0, (size_t)h * x_half, 0, false, 0, true);
                         lfm3_acc16::gen_seq(c->conv_in_h[h].seq(), HM, D, 3 * D, desc->slot0_off(),
-                                            (size_t)h * HM * 3 * D, 0, (size_t)h * x_half);
+                                            (size_t)h * HM * 3 * D, 0, (size_t)h * x_half, 0, false, 0, true);
                         lfm3_acc16::gen_seq(c->o_h[h].seq(), HM, DQ, D, desc->slot1_off(),
-                                            (size_t)h * HM * D, 0, (size_t)h * x_half);
+                                            (size_t)h * HM * D, 0, (size_t)h * x_half, 0, false, 0, true);
                         lfm3_acc16::gen_seq(c->up_gate_h[h].seq(), HM, D, 2 * I, desc->upgate_off(),
-                                            (size_t)h * hid_half / 2, 5, (size_t)h * x_half, 0, false, hid_scratch_off);
+                                            (size_t)h * hid_half / 2, ug_act, (size_t)h * x_half, 0, false, hid_scratch_off, use_glu_sw);
                         lfm3_acc16::gen_seq(c->down_h[h].seq(), HM, I, D, desc->down_off(),
-                                            (size_t)h * HM * D, 0, (size_t)h * hid_half, 0, true);
+                                            (size_t)h * HM * D, 0, (size_t)h * hid_half, 0, true, 0, true);
                     }
+                }
+                if (c->has_q4) {
+                    // L_padded == 2048: conv_in = 2x1024, qkv = 1024+512+512, o_proj = 512+1536, up|gate = 512+1536, down = 1024+1024
+                    const uint32_t QM = 512, HM = 1024, TM = 1536;
+                    c->nq = 4;
+                    const size_t x_q = lfm3_acc16::x_bytes(QM, D);
+                    const size_t x_h = lfm3_acc16::x_bytes(HM, D);
+                    const size_t hid_q = (size_t)(QM / 256) * (I / 256) * lfm3_acc16::HID_REGION_BYTES_S;
+                    const size_t hid_h = (size_t)(HM / 256) * (I / 256) * lfm3_acc16::HID_REGION_BYTES_S;
+                    // conv_in = 2x1024 (rn_outer=true for 2x weight reuse!), o_conv_q = 1024 + 512 + 512
+                    for (int h = 0; h < 2; h++) {
+                        c->conv_in_q[h] = acc16_mgr->create_app();
+                        lfm3_acc16::gen_seq(c->conv_in_q[h].seq(), HM, D, 3 * D, desc->slot0_off(),
+                                            (size_t)h * HM * 3 * D, 0, (size_t)h * x_h, 0, false, 0, true, h == 0);
+                    }
+                    c->qkv_q[0] = acc16_mgr->create_app();
+                    c->qkv_q[1] = acc16_mgr->create_app();
+                    c->qkv_q[2] = acc16_mgr->create_app();
+                    lfm3_acc16::gen_seq(c->qkv_q[0].seq(), HM, D, DQ + DK + DV, desc->q_off(), 0, 0, 0, 0, false, 0, true, true);
+                    lfm3_acc16::gen_seq(c->qkv_q[1].seq(), QM, D, DQ + DK + DV, desc->q_off(), (size_t)HM * (DQ + DK + DV), 0, x_h, 0, false, 0, false, false);
+                    lfm3_acc16::gen_seq(c->qkv_q[2].seq(), QM, D, DQ + DK + DV, desc->q_off(), (size_t)TM * (DQ + DK + DV), 0, x_h + x_q, 0, false, 0, false, false);
+                    // Attn o_q = 512 + 512 + 1024; Conv o_conv_q = 1024 + 512 + 512; up|gate = 512 + 1536; down = 1024 + 1024!
+                    c->o_q[0] = acc16_mgr->create_app();
+                    c->o_q[1] = acc16_mgr->create_app();
+                    c->o_q[2] = acc16_mgr->create_app();
+                    lfm3_acc16::gen_seq(c->o_q[0].seq(), QM, DQ, D, desc->slot1_off(), 0, 0, 0, 0, false, 0, true, true);
+                    lfm3_acc16::gen_seq(c->o_q[1].seq(), QM, DQ, D, desc->slot1_off(), (size_t)QM * D, 0, x_q, 0, false, 0, true, false);
+                    lfm3_acc16::gen_seq(c->o_q[2].seq(), HM, DQ, D, desc->slot1_off(), (size_t)HM * D, 0, x_h, 0, false, 0, true, false);
+                    c->o_conv_q[0] = acc16_mgr->create_app();
+                    c->o_conv_q[1] = acc16_mgr->create_app();
+                    c->o_conv_q[2] = acc16_mgr->create_app();
+                    lfm3_acc16::gen_seq(c->o_conv_q[0].seq(), HM, DQ, D, desc->slot1_off(), 0, 0, 0, 0, false, 0, true, false);
+                    lfm3_acc16::gen_seq(c->o_conv_q[1].seq(), QM, DQ, D, desc->slot1_off(), (size_t)HM * D, 0, x_h, 0, false, 0, true, false);
+                    lfm3_acc16::gen_seq(c->o_conv_q[2].seq(), QM, DQ, D, desc->slot1_off(), (size_t)TM * D, 0, x_h + x_q, 0, false, 0, true, false);
+                    c->ug_head = acc16_mgr->create_app();
+                    c->ug_tail = acc16_mgr->create_app();
+                    c->d_head = acc16_mgr->create_app();
+                    c->d_tail = acc16_mgr->create_app();
+                    lfm3_acc16::gen_seq(c->ug_head.seq(), QM, D, 2 * I, desc->upgate_off(), 0, ug_act, 0, 0, false, hid_scratch_off, false, true);
+                    lfm3_acc16::gen_seq(c->ug_tail.seq(), TM, D, 2 * I, desc->upgate_off(), hid_q / 2, ug_act, x_q, 0, false, hid_scratch_off, use_glu_sw, false);
+                    lfm3_acc16::gen_seq(c->d_head.seq(), HM, I, D, desc->down_off(), 0, 0, 0, 0, true, 0, true, true);
+                    lfm3_acc16::gen_seq(c->d_tail.seq(), HM, I, D, desc->down_off(), (size_t)HM * D, 0, hid_h, 0, true, 0, true, false);
+#if !defined(FLM_USE_HRX)
+                    if (use_glu_sw) {
+                        if (const auto* p = sw.raw_txn("mm_then_mm_glu")) lfm3_acc16::prepend_txn(c->ug_head.seq(), *p);
+                        if (const auto* p = sw.raw_txn("mm_glu_then_mm")) lfm3_acc16::prepend_txn(c->d_head.seq(), *p);
+                    }
+#endif
                 }
                 it = a16_cache.emplace(s.L_padded, std::move(c)).first;
             }

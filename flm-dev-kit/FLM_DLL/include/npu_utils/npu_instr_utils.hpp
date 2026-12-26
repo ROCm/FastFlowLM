@@ -720,6 +720,18 @@ class npu_sequence{
 
         inline bool sequence_valid(){return this->is_valid;}
         inline uint64_t sequence_version(){return this->instr_version;}
+        void prepend_raw_txn(const std::vector<uint32_t>& prefix) {
+            if (!this->is_valid) this->cmds2seq();
+            if (prefix.size() < 4 || this->npu_seq.size() < 4) return;
+            std::vector<uint32_t> merged;
+            merged.reserve(prefix.size() + this->npu_seq.size() - 4);
+            merged.insert(merged.end(), prefix.begin(), prefix.end());
+            merged.insert(merged.end(), this->npu_seq.begin() + 4, this->npu_seq.end());
+            merged[2] = prefix[2] + this->npu_seq[2];
+            merged[3] = (uint32_t)(merged.size() * sizeof(uint32_t));
+            this->npu_seq = std::move(merged);
+            this->instr_version++;
+        }
         npu_device device_gen;
     private:
         constexpr static uint32_t dev_n_row_shift = 24;
@@ -1432,6 +1444,18 @@ class npu_sequence{
 
         inline bool sequence_valid(){return this->is_valid;}
         inline uint64_t sequence_version(){return this->instr_version;}
+        void prepend_raw_txn(const std::vector<uint32_t>& prefix) {
+            if (!this->is_valid) this->cmds2seq();
+            if (prefix.size() < 4 || this->npu_seq.size() < 4) return;
+            std::vector<uint32_t> merged;
+            merged.reserve(prefix.size() + this->npu_seq.size() - 4);
+            merged.insert(merged.end(), prefix.begin(), prefix.end());
+            merged.insert(merged.end(), this->npu_seq.begin() + 4, this->npu_seq.end());
+            merged[2] = prefix[2] + this->npu_seq[2];
+            merged[3] = (uint32_t)(merged.size() * sizeof(uint32_t));
+            this->npu_seq = std::move(merged);
+            this->instr_version++;
+        }
         npu_device device_gen;
     private:
         constexpr static uint32_t dev_n_row_shift = 24;

@@ -112,8 +112,14 @@ struct d1_launch {
         std::unique_ptr<xrt::ext::kernel> kernel;
         xrt::bo pkt;
         int arg = 0;
+        std::vector<uint32_t> txn_words;
     };
     std::map<std::string, Sw> sw;
+
+    const std::vector<uint32_t>* raw_txn(const std::string& name) const {
+        auto it = sw.find(name);
+        return it == sw.end() ? nullptr : &it->second.txn_words;
+    }
 
     /// @brief one hop of a window: the switch into a guest, then the guest's runs
     struct hop {
@@ -144,6 +150,10 @@ struct d1_launch {
         s.pkt = xrt::bo(*dev, std::max<size_t>(pkt_size, 4), XRT_BO_FLAGS_HOST_ONLY, s.kernel->group_id(s.arg));
         std::memcpy(s.pkt.map<void*>(), pkt, pkt_size);
         s.pkt.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        if (txn_size >= 16 && (txn_size % 4) == 0) {
+            s.txn_words.resize(txn_size / 4);
+            std::memcpy(s.txn_words.data(), txn, txn_size);
+        }
         sw.emplace(name, std::move(s));
     }
 

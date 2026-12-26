@@ -25,9 +25,10 @@ from dequant_mm_tile import dequant_mm_memtile, dequant_mm_share_col, dequant_mm
 def flow_arch(model_type):
     vision = model_type in ("VISION", "TEXT_W16")   # pre-packed bfp16 weights + bias
     x_bf16 = model_type == "VISION"                 # x in bf16, converted on the cores
-    q4_0 = model_type == "SHARE_Q4_0"               # Q4_0 blocks (5120 B) with SHARE core split
+    q4_0_glu = model_type == "SHARE_Q4_0_GLU"       # Q4_0 compact act==7 GLU-only (72-row y_out, zero scratch drain)
+    q4_0 = model_type in ("SHARE_Q4_0", "SHARE_Q4_0_GLU")
     q8_0 = model_type == "SHARE_Q8_0"               # Qwen4 Q8_0 units (2 x 4736 B/core) with SHARE core split
-    share = model_type in ("SHARE", "SHARE_Q4_0", "SHARE_Q8_0")   # 4 cores of a column split n
+    share = model_type in ("SHARE", "SHARE_Q4_0", "SHARE_Q4_0_GLU", "SHARE_Q8_0")   # 4 cores of a column split n
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -44,7 +45,7 @@ def flow_arch(model_type):
     w_bytes = 4 * 16 * 4 * tile_bytes                     # 4 half regions [kt 16][n8 4] = 18432 B
     if vision:
         w_bytes += n_core * 2                             # + the column's 128 bf16 biases = 18688 B
-    y_chunk = 4 * 16 * 64                                 # one output chunk: 4 m8 groups of y_acc
+    y_chunk = 9 * 8 * 64 if q4_0_glu else 4 * 16 * 64     # output chunk: 9 m8 groups (act==7) or 4/8 m8 groups
 
     with mlir_mod_ctx() as ctx:
         @aie.device(dev)
@@ -61,7 +62,8 @@ def flow_arch(model_type):
             # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
             qw_slice_words = 2 * w_bytes // 4 if vision else (8 if q8_0 else 4) * qw_block_bytes // 4
             mctx.data_ty('qw_mem_ty', (qw_slice_words,), np.dtype[np.uint32])
-            mctx.data_ty('y_mem_ty', (256, 256) if share else (m_core, 4 * n_core), np.dtype[bfloat16])
+            y_mem_shape = (72, 256) if q4_0_glu else ((256, 256) if share else (m_core, 4 * n_core))
+            mctx.data_ty('y_mem_ty', y_mem_shape, np.dtype[bfloat16])
             K_div_k_ty = mctx.data_ty('K_div_k_ty', (16,), np.dtype[np.int32])
 
             mctx.parameter('m_core', m_core)
@@ -75,6 +77,7 @@ def flow_arch(model_type):
             mctx.parameter('share', share)
             mctx.parameter('q4_0', q4_0)
             mctx.parameter('q8_0', q8_0)
+            mctx.parameter('q4_0_glu', q4_0_glu)
             mctx.parameter('x_bf16', x_bf16)
             mctx.parameter('w_bytes', w_bytes)
 
