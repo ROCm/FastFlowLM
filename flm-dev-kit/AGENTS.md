@@ -392,6 +392,19 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
 7. **Toolchain versions.** Build kernels only with the mlir-aie commit and Peano version in
    `FLM_Xclbin/README.md`. A newer or older one can build without error and compute wrong numbers;
    the Peano that mlir-aie's build puts in its venv (21.x) is one of them.
+8. **HRX stream serialization (`FLM_USE_HRX`).** Under HRX, `create_bo_buffer` (`hrx::ext::bo`)
+   allocates via `hrx_buffer_allocate(rt().stream, ...)` on the **single process-wide stream**
+   `rt().stream` that also dispatches and waits for every NPU run (`hrx_stream_dispatch` /
+   `hrx_stream_flush` / `hrx_stream_wait`), with no internal lock. Unlike XRT (where BO
+   allocation goes to `xrt::device` independently of command submission), calling
+   `create_bo_buffer` / `reserve()` on one thread while another thread dispatches or waits on
+   the NPU corrupts the stream's timeline semaphore (`semaphore already signaled past N`) and
+   **permanently poisons `rt().stream` for the entire process** — every subsequent
+   `hrx_buffer_allocate` fails, including unrelated models loaded later in `flm serve`
+   (`minicpm_ocr_npu` PR #983, `inkling2_npu` PR #1705). Never overlap background `reserve()` /
+   `std::async` BO growth with NPU runs under `FLM_USE_HRX`; if an engine uses multiple threads
+   (e.g., two-lane prefill), guard `create_bo_buffer` with the **same mutex** that serializes
+   NPU dispatches and waits, never a separate allocation mutex.
 
 ## 8. Gotchas
 
