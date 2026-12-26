@@ -1232,6 +1232,20 @@ class Pending(SwapCase):
         self.assertIn("runs no NPU test again", out)
         self.assertIn("### Dev-kit swap pending", self.summary)
         self.assertNotIn("pull request of its own", out)
+        self.assertNotIn("fork", out)
+
+    def test_a_fork_gets_no_command_but_a_maintainer(self):
+        d = self.write_manifests(NEW)
+        code, out = self.pending(d, "--repo", "ROCm/FastFlowLM", "--head-repo", "someone/FastFlowLM")
+        self.assertEqual(code, 1)
+        self.assertNotIn("devkit_swap.py fetch", out + self.summary)
+        self.assertIn("from a fork (someone/FastFlowLM): a maintainer needs to move its commits", self.summary)
+        self.assertIn(f"::error title={ds.PENDING_STEP}::4 staged dev-kit file(s) are not committed: this pull "
+                      "request is from a fork, and a maintainer needs to move its commits", out)
+        # The workflow always passes --head-repo: a branch of this repository still gets the command.
+        code, out = self.pending(d, "--repo", "ROCm/FastFlowLM", "--head-repo", "ROCm/FastFlowLM")
+        self.assertIn(f"python .github/script/ci/devkit_swap.py fetch --run {RUN}", out)
+        self.assertNotIn("fork", out)
 
     def test_passes_when_the_branch_has_them(self):
         self.repo.commit(NEW)

@@ -10,7 +10,7 @@
     devkit_swap.py check   --head <sha> --base <sha> --pr <n> --head-ref <branch>
                            --head-repo <owner/name> [--repo <owner/name>]
     devkit_swap.py pending --manifests <dir> --head <sha> --run <id> [--tree <commit>]
-                           [--base <sha>] [--summary <file>]
+                           [--base <sha>] [--head-repo <owner/name>] [--summary <file>]
 
 The policy (flm-dev-kit/AGENTS.md, "Prebuilt binaries"): the prebuilt engine
 libraries (src/lib/{xrt,hrx}/*.so, *.dll, *.lib) and kernels
@@ -1525,7 +1525,12 @@ def cmd_fetch(args, api, git: Git) -> int:
 
 # ── pending ──────────────────────────────────────────────────────────────────
 
-def pending_text(todo: list[str], run_id: str, head: str, full: bool, ci: list[str]) -> str:
+# A fork's run cannot be fetched from (check_run), so the new pull request needs a run of its own.
+FORK_SWAP = ("a maintainer needs to move its commits to a branch of this repository, open a new pull request, "
+             "and run Build and Test there before the dev-kit swap can proceed")
+
+
+def pending_text(todo: list[str], run_id: str, head: str, full: bool, ci: list[str], fork: str = "") -> str:
     lines = ["### Dev-kit swap pending", "",
              f"This run built {len(todo)} dev-kit file(s) under src/lib and src/xclbins from this pull "
              f"request's dev-kit source (e.g. `{todo[0]}`), staged them into its product builds and "
@@ -1538,6 +1543,11 @@ def pending_text(todo: list[str], run_id: str, head: str, full: bool, ci: list[s
              "fetch commits exactly the bytes this run tested. Build and Test then verifies the swap "
              "commit against this run and runs no NPU test again for it (flm-dev-kit/AGENTS.md, "
              "\"Prebuilt binaries\")."]
+    if fork:
+        lines[2:] = [f"This run built {len(todo)} dev-kit file(s) under src/lib and src/xclbins from this pull "
+                     f"request's dev-kit source (e.g. `{todo[0]}`), but the branch does not have them, and a "
+                     f"fork's branch cannot carry them. This pull request is from a fork ({fork}): {FORK_SWAP} "
+                     "(flm-dev-kit/AGENTS.md, \"Prebuilt binaries\")."]
     if ci:
         lines += ["", f"This pull request also changes the CI that stages and checks swaps "
                       f"({', '.join(f'`{c}`' for c in ci[:3])}{', ...' if len(ci) > 3 else ''}), which no "
@@ -1578,14 +1588,16 @@ def cmd_pending(args, git: Git) -> int:
         print(f"devkit_swap: pending: the branch has all {len(entries)} staged file(s): no swap pending")
         return 0
     ci = swap_ci_changed(git, args.base, args.head) if args.base else []
-    text = pending_text(todo, args.run, args.head, any(m.full_refresh for m in manifests.values()), ci)
+    fork = args.head_repo if args.head_repo not in ("", args.repo) else ""
+    text = pending_text(todo, args.run, args.head, any(m.full_refresh for m in manifests.values()), ci, fork)
     print(text, end="")
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as fh:
             fh.write(text)
-    print(f"::error title={PENDING_STEP}::{len(todo)} staged dev-kit file(s) are not committed: run "
-          f"`python .github/script/ci/devkit_swap.py fetch --run {args.run}` on a clean checkout of "
-          f"{args.head[:12]} and push; CI then verifies the swap and runs no NPU test again"
+    how = (f"run `python .github/script/ci/devkit_swap.py fetch --run {args.run}` on a clean checkout of "
+           f"{args.head[:12]} and push; CI then verifies the swap and runs no NPU test again")
+    print(f"::error title={PENDING_STEP}::{len(todo)} staged dev-kit file(s) are not committed: "
+          f"{f'this pull request is from a fork, and {FORK_SWAP}' if fork else how}"
           + (". First move the swap CI change to its own pull request." if ci else "."))
     return 1
 
@@ -1622,6 +1634,8 @@ def main(argv: Optional[list[str]] = None, api=None) -> int:
     p.add_argument("--run", required=True)
     p.add_argument("--tree", default="", help="the commit whose files to compare (default --head)")
     p.add_argument("--base", default="", help="the pull request's base, to name a swap CI change")
+    p.add_argument("--head-repo", default="", help="the pull request's head repository, to tell a fork's apart")
+    p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO)
     p.add_argument("--summary", default="", help="also append the Markdown here")
     p.add_argument("--expect-staged", action="store_true",
                    help="the run staged files: fail when any manifest is missing")
