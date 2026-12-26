@@ -8,16 +8,23 @@
 
 namespace flm::qwen4::adaptive {
 
-enum class PleTile { Projection, Taps };
+/// Load-time widening tiles. IndexKey is the half-size BF16 K projection of one
+/// indexer; its Q projection is exactly two Projection tiles.
+enum class PleTile { Projection, Taps, IndexKey };
+
+/// Source bytes of one tile.
+inline constexpr uint64_t widen_bytes(PleTile kind) {
+    return kind == PleTile::Taps ? 65536 : kind == PleTile::IndexKey ? 524288 : 1048576;
+}
 
 /// Prepare once, not per token. Bind 32 key tiles and 8 value tiles in row
-/// order, with at most 1 MiB of source live per projection tile. The last
+/// order, with at most 1 MiB of source live per projection tile. The taps
 /// graph widens 4 adjacent F16 taps per channel, without a transpose.
 inline auto lower_ple_prepare(PleTile kind) {
-    if (kind != PleTile::Projection && kind != PleTile::Taps)
+    if (kind != PleTile::Projection && kind != PleTile::Taps && kind != PleTile::IndexKey)
         throw std::invalid_argument("invalid Qwen4 PLE weight");
     const bool taps = kind == PleTile::Taps;
-    auto src = detail::weight("tile", taps ? 4 : 2048, taps ? 8192 : 256);
+    auto src = detail::weight("tile", taps ? 4 : 2048, taps ? 8192 : kind == PleTile::IndexKey ? 128 : 256);
     src = detail::dense(src, taps ? 1 : 30, 2); // GGUF F16 or BF16
     auto out = detail::tensor("widened", src.ne[0], src.ne[1], 1, "HIPEP_WIDEN_F32", 0);
     out.exported = 1;

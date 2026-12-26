@@ -47,7 +47,8 @@ private:
 struct Device {
     std::optional<std::string> name;
     Usage usage;
-    std::optional<std::uint64_t> shared, dedicated;
+    std::optional<std::uint64_t> shared, dedicated; // in use by every process
+    std::optional<std::uint64_t> dedicated_size;    // set aside for this adapter
 };
 struct Snapshot {
     Device gpu, npu;

@@ -10,7 +10,9 @@
 
 namespace flm::qwen4::adaptive {
 
-inline constexpr size_t kReadAlignment = 4096, kReadBytes = 1 << 20, kReadSlots = 2;
+inline constexpr size_t kReadAlignment = 4096, kReadBytes = 1 << 20, kReadSlots = 16;
+/// The most ranges of one batch: every PLE row of the widest tile, apart.
+inline constexpr size_t kReadBatch = 16 * TextPlans::max_rows;
 
 /// The transport owns the staging buffers. Each consumer must finish reading
 /// its borrowed span before returning, including on error. Async device copies
@@ -37,7 +39,7 @@ public:
                std::stop_token stop, auto&& consume) {
         if (locked_) throw std::logic_error("Qwen4 reader busy or not drained");
         submitted_ = 0;
-        if (shard > 1 || batch.size() > 3 * kExpertsPerLayer ||
+        if (shard > 1 || batch.size() > kReadBatch ||
             (pressure != Condition::Normal && pressure != Condition::Pressure))
             throw std::invalid_argument("invalid Qwen4 read batch");
         const auto limit = io_.size(shard);
@@ -86,38 +88,37 @@ private:
     bool locked_ = false;
 };
 
-/// Gather a packed token or PLE window without publishing partial data.
+/// Gather a tile's packed token or PLE rows. `out` is partial unless Complete.
 /// Merge overlapping or adjacent sectors, not the order of the local rows.
-inline Drain read_window(auto& queue, const Iq4Window& window, std::span<std::byte, 1152> out,
-                         Condition pressure, std::stop_token stop) {
-    const auto rows = window.reads();
-    std::array<size_t, 16> order{};
-    for (size_t i = 0; i < rows.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.begin() + rows.size(), [&](size_t a, size_t b) {
-        return rows[a].file_offset < rows[b].file_offset;
-    });
+inline Drain read_rows(auto& queue, size_t shard, std::span<const Iq4Window::Read> rows,
+                       std::span<std::byte> out, Condition pressure, std::stop_token stop) {
+    std::vector<size_t> order(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].packed_offset > out.size() || rows[i].bytes > out.size() - rows[i].packed_offset)
+            throw std::invalid_argument("Qwen4 packed rows exceeded");
+        order[i] = i;
+    }
+    std::ranges::sort(order, {}, [&](size_t i) { return rows[i].file_offset; });
     std::vector<ReadRange> ranges;
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& row = rows[order[i]];
         constexpr uint64_t mask = kReadAlignment - 1;
         const auto start = row.file_offset & ~mask;
         const auto end = (row.file_offset + row.bytes + mask) & ~mask;
-        if (ranges.empty() || ranges.back().offset + ranges.back().bytes < start)
+        if (ranges.empty() || ranges.back().offset + ranges.back().bytes < start ||
+            end - ranges.back().offset > kReadBytes)
             ranges.push_back({start, 0, {}});
-        ranges.back().bytes = end - ranges.back().offset;
+        ranges.back().bytes = std::max(ranges.back().bytes, end - ranges.back().offset);
         ranges.back().copies.push_back(order[i]);
     }
-    std::array<std::byte, 1152> packed{};
-    const auto rc = queue.read(window.shard(), ranges, pressure, stop, [&](const ReadRange& r, auto data) {
+    return queue.read(shard, ranges, pressure, stop, [&](const ReadRange& r, auto data) {
         for (const auto i : r.copies) {
             const auto& row = rows[i];
             const auto src = data.subspan(row.file_offset - r.offset, row.bytes);
-            std::copy(src.begin(), src.end(), packed.begin() + row.packed_offset);
+            std::copy(src.begin(), src.end(), out.begin() + row.packed_offset);
         }
         return Drain::Complete;
     });
-    if (rc == Drain::Complete) std::copy(packed.begin(), packed.end(), out.begin());
-    return rc;
 }
 
 /// One immutable pairing of file generation, retained DDR and executable bank.
@@ -133,6 +134,23 @@ class RoutedStorage {
 public:
     RoutedStorage(Layout layout, ReadQueue<Transport>& queue, std::span<std::byte> retained)
         : queue_(queue), retained_(retained), bank_(layout, slots(retained.size())) {}
+
+    /// Load all experts of a layer while earlier kernels run. `work.transfer`
+    /// must drain before the layer's own run().
+    Drain ahead(int layer, const Weights& weights, Condition pressure, std::stop_token stop, auto& work) {
+        const auto* d = bank_.ahead(layer, weights, pressure);
+        if (!d) return Drain::Complete;
+        const auto ticket = d->ticket;
+        Drain rc;
+        try {
+            rc = fill(*d, pressure, stop, work);
+        } catch (...) {
+            bank_.finish(ticket, Drain::Uncertain);
+            throw;
+        }
+        bank_.finish(ticket, rc);
+        return rc;
+    }
 
     Drain run(int layer, const Weights& weights, std::span<const Pick> picks, Phase phase,
               Condition pressure, std::stop_token stop, auto& work) {

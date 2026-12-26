@@ -3,6 +3,8 @@
 #include "models/qwen4/adaptive/placement.hpp"
 #include "../phi4_core/test_support.hpp"
 
+#include <map>
+
 namespace {
 using namespace flm::qwen4::adaptive;
 
@@ -28,7 +30,7 @@ void layout_boundaries() {
     constexpr int groups[][3] = {{0, 0, 0}, {7, 0, 0}, {8, 8, 8}, {35, 8, 8}, {36, 8, 39}, {39, 8, 39}};
     for (auto layout : {Layout::D1io, Layout::Cio}) {
         const RoutedLayout spec(layout);
-        TEST_REQUIRE(spec.compile_budget(33) == (layout == Layout::Cio ? 467 : 434));
+        TEST_REQUIRE(spec.compile_budget(33) == (layout == Layout::Cio ? 531 : 498));
         const auto limit = layout == Layout::Cio ? 9216u : 10240u;
         FixedBank bank(layout, limit);
         RequireThrows<std::invalid_argument>([&] { FixedBank bad(layout, limit + 1); });
@@ -147,9 +149,46 @@ void wrong_hit() {
     TEST_REQUIRE(hit.ticket == 2 && hit.copies.empty());
     bank.finish(hit.ticket, Drain::Complete);
 }
+
+// What the routed graph would read: apply every planned copy to a model of the
+// retained DDR and of the device bank, then follow each emitted slot id. The
+// model keeps the bytes copied by cancelled dispatches, as real memory does.
+void bound_experts() {
+    FixedBank bank(Layout::D1io, 8);
+    std::map<uint64_t, uint64_t> device, host; // bank or DDR offset -> file bytes now there
+    const auto run = [&](int layer, const std::vector<Pick>& input, Phase phase, Drain outcome) {
+        const auto files = routed_weights(layer);
+        const RoutedPlanes planes(Layout::D1io, layer, files);
+        const auto& d = bank.begin(layer, files, input, phase, Condition::Normal);
+        for (const auto& copy : d.copies) {
+            auto content = copy.span.file_offset;
+            if (copy.source == Source::Ddr) content = host.at(*copy.host_offset);
+            else if (copy.host_offset) host[*copy.host_offset] = content;
+            device[copy.span.device_offset] = content;
+        }
+        TEST_REQUIRE(d.region.ids().size() == input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            TEST_REQUIRE(d.region.coefficients()[i] == input[i].coefficient);
+            for (size_t p = 0; p < files.size(); ++p) {
+                const auto bytes = files[p].bytes / kExpertsPerLayer;
+                TEST_REQUIRE(device.at(planes.offsets[p] + d.region.ids()[i] * bytes) ==
+                             files[p].offset + input[i].expert * bytes);
+            }
+        }
+        bank.finish(d.ticket, outcome);
+    };
+    auto input = picks(1);
+    run(0, input, Phase::Decode, Drain::Complete);
+    std::reverse(input.begin(), input.end());
+    run(0, input, Phase::Decode, Drain::Complete); // all hits, router order unlike slot order
+    run(1, picks(1), Phase::Decode, Drain::Cancelled); // overwrites the whole retained bank
+    run(1, picks(33), Phase::Prefill, Drain::Cancelled); // and every early execution slot
+    run(0, input, Phase::Decode, Drain::Complete); // nothing overwritten may be reused
+}
 } // namespace
 
 int main() {
+    RunTest(bound_experts, "slot ids follow router order and reach the right bytes after hits and cancelled fills");
     RunTest(layout_boundaries, "D1io and Cio retention limits, cold plane offsets and resident IDs");
     RunTest(sources, "bound slots, retained DDR, direct file misses and protected decode reuse");
     RunTest(cold_ranges, "aligned bounded cold reads preserve ordered Top-8 math, zero retention");

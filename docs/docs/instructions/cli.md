@@ -378,6 +378,8 @@ Asking for a backend this build does not ship fails at load with a message listi
 
 > A build carries the engines for one generation only, so there is no flag that moves it to the other catalog entry — that is a different build of FLM.
 
+`adaptive-moe` is an id that no released build can run; see [the experimental source build](#experimental-adaptive-moe-on-a-radeon-890m-source-build-only). `serve`, `run` and `bench` with `--backend adaptive-moe` or `FLM_BACKEND=adaptive-moe`, and no `--model-dir` folder holding `adaptive_moe.json`, stop at startup with `adaptive-moe requires --model-dir with adaptive_moe.json`. On an ordinary server, asking for `"backend": "adaptive-moe"` with a known chat model on `/v1/chat/completions`, `/v1/completions`, `/api/chat` or `/api/generate` returns HTTP 400 `adaptive-moe requires a dedicated local server`. An unknown model returns 404 instead. On the last three routes, a request that names no model while none is loaded returns 400 `No model is loaded`. Drop the flag or the field and unset `FLM_BACKEND`.
+
 #### core: an 8-bit KV cache
 
 A core model keeps its KV cache in BF16 unless you ask for corelib's 8-bit layout, about 60 % of the bytes, which leaves room for a longer context:
@@ -411,11 +413,25 @@ flm run  qwen3.5-oga-hipep:9b
 - **Conversation state.** FLM keeps up to four conversations on the GPU, one OGA generator each, so that two chats, or an agent and its sub-agent, that take turns do not replay each other's history. A request goes to the generator holding the longest part of its prompt; with none, a new generator replays the whole prompt, in place of the least recently used one once all are in use. Exact token prefixes continue a generator, so a request does not run its tokens twice. For Qwen3.5, Qwen3.6, Qwen3.8 and gpt-oss, FLM also keeps a checkpoint at the end of each prompt, as on the NPU: a follow-up turn whose prompt starts with the previous prompt rewinds the generator to that checkpoint and runs only the rest, even when the chat template leaves the reasoning of earlier replies out, and the same prompt sent again (a retry, "regenerate") runs no prompt token at all. Step 3.5 Flash keeps its checkpoint at the reply header instead: its template opens `<think>` there, and a later turn renders that reply without it, so a follow-up rewinds to the header and a retry runs only that `<think>` opening. onnxruntime-genai 0.19 cannot rewind the Gemma 4 packages, so with thinking on a Gemma 4 follow-up replays the conversation; FLM warns at the first refused rewind and does not try again. Any other history, an edited earlier message, and every new or changed image replay the whole conversation (OGA takes images only when it starts a generator), as does every Gemma 4 request that carries an image, changed or not; `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again.
 - **How many conversations.** `--prefix-slots N` sets how many generators to keep (default `4`, at most `32`; `0` keeps one, as before). Each holds the KV cache of the full context length: for `qwen3.5-oga-hipep:9b`, about 1.1 GiB at the default 32768 tokens and 4.1 GiB at 131072. The generators beyond the first must fit in `--prefix-cache-mb` (default `4096` MiB), so at a long `--ctx-len` FLM keeps fewer; the load log says how many (`OGA generators: up to N conversation(s) kept`). A new generator is made for each prompt that no kept one holds, and it stays until a later one replaces it, so after a few chats, edited messages or Gemma 4 thinking turns all of them hold their memory. On a machine with 32 GB or less, `--prefix-slots 2` or `--prefix-cache-mb 2048` leaves more for other programs.
 
+#### Experimental: adaptive MoE on a Radeon 890M (source build only)
+
+A build configured with `-DFLM_ENABLE_ADAPTIVE_MOE=ON` can serve one Qwen4-35B-A3B UD-IQ2_M package on the GPU. It keeps part of the experts in GPU memory and reads the others from the SSD. It is experimental: no release contains it, and its answers have not been checked on the current version.
+
+```powershell
+flm serve --model-dir D:\models\qwen4-adaptive --family qwen4
+```
+
+- **What you need:** Windows, a Radeon 890M or 880M (`gfx1150`), and the AMD HIP SDK 7.2 or newer, found through `HIP_PATH`. Put `hipep_backend.dll` and `custom_kernels_gfx1150.dll` in an `adaptive-moe` folder next to `flm.exe`, or name their folder in `FLM_ADAPTIVE_EP_DIR`. Compiled kernels are kept in `%LOCALAPPDATA%\FastFlowLM\adaptive-moe`, so the first start takes longer.
+- **What it serves:** text on `/v1/chat/completions` only, one request at a time, 2048 tokens for prompt and reply together. Thinking, tools, images, stop strings and constrained output return HTTP 400. Fields that FLM does not know are ignored, and their names are printed.
+- **Memory:** before loading, FLM checks for 5 GiB of free GPU memory and 2 GiB of free RAM. Free GPU memory is what other programs have left of the memory set aside for the GPU, plus the shared memory that RAM can still provide. If there is less, FLM prints both numbers and exits 1; close other programs and start again. A number that cannot be read is printed as `unknown`, and FLM continues. After the start there is no further check: when other programs then take the memory, the PC can slow down, or a reply can fail.
+- **Damaged files:** FLM checks file sizes and headers, not every byte. If replies look wrong, compare `Get-FileHash <file>` with the SHA-256 values in `adaptive_moe.json`.
+- **Stopping:** Ctrl+C lets the current GPU step finish. A second Ctrl+C ends the process at once.
+
 ---
 
 ### 📁 Run an OGA Model Folder Without a Catalog Entry (GPU)
 
-> **One package per `--model-dir` folder.** This build cannot load adaptive MoE packages. Both `flm serve` and `flm run` reject `adaptive_moe.json` before loading model extensions. A directory or broken link with that name also counts. If the folder also contains `genai_config.json` or `model.q4nx`, FLM reports a conflict rather than choosing another package. Point `--model-dir` at a separate OGA or NPU package folder. A `.gguf` file alone does not select a backend.
+> **One package per `--model-dir` folder.** This build cannot load adaptive MoE packages. Both `flm serve` and `flm run` reject `adaptive_moe.json` before loading model extensions, with `Adaptive MoE package (adaptive_moe.json) is not supported in this build`. A directory or broken link with that name also counts. If the folder also contains `genai_config.json` or `model.q4nx`, FLM reports a conflict (`holds more than one package`) rather than choosing another package. Point `--model-dir` at a separate OGA or NPU package folder, or run a catalog tag without it; FLM has not changed the folder, so there is nothing to undo. A `.gguf` file alone does not select a backend.
 
 Run an OGA model package that is already on disk, and is not in `model_list.json`, with `--model-dir` and `--family`:
 

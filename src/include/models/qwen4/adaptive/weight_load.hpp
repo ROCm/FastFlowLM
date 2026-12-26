@@ -19,11 +19,11 @@ inline Drain load_weight(auto& queue, const WeightLoad& load, Condition pressure
                          std::stop_token stop, auto& work) {
     constexpr uint64_t end = 14806671456ULL; // token table, not a load-time weight
     const auto [file, bytes, dest, tile] = load;
-    const uint64_t width = tile == PleTile::Taps ? 65536 : 1048576;
+    const uint64_t width = tile ? widen_bytes(*tile) : kReadBytes;
     if (file < 11006560 || !bytes || bytes > 349634560 || file > end - bytes || dest % 256 ||
         dest > UINT64_MAX - bytes * 2 ||
-        (tile && (*tile == PleTile::Taps ? bytes != width :
-                  *tile != PleTile::Projection || bytes % width || bytes > 32 * width)))
+        (tile && (*tile == PleTile::Projection ? bytes % width || bytes > 32 * width :
+                  (*tile != PleTile::Taps && *tile != PleTile::IndexKey) || bytes != width)))
         throw std::invalid_argument("invalid Qwen4 weight load");
 
     constexpr uint64_t mask = kReadAlignment - 1;

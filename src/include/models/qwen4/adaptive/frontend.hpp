@@ -9,8 +9,11 @@
 #include "models/qwen4/adaptive/startup.hpp"
 #include "models/qwen4/adaptive/text_assets.hpp"
 #include "models/qwen4/adaptive/text_chat.hpp"
+#include "picosha2.h"
 
 #include <atomic>
+#include <bit>
+#include <exception>
 
 namespace flm::qwen4::adaptive {
 
@@ -20,16 +23,58 @@ class TextFrontend final : public AutoModel, public TextChat {
     using Service = TextBackend<Generation, Handoff>;
     using Cancelled = std::function<bool()>;
 
+    // The two calls share one attempt. Only a successful insert hands its
+    // meter to generate; a throw or an early return must still leave a row.
+    struct Report {
+        Service& engine;
+        std::ostream* out;
+        const chat_meta_info_t* meta;
+        const char* status = "failed";
+
+        ~Report() noexcept {
+            if (!status || !engine.meter_) return;
+            const auto& m = *engine.meter_;
+            const auto terminal = m.now();
+            try {
+                const auto nullable = [](auto value) { return value ? json(*value) : json(nullptr); };
+                json row{
+                    {"turn", m.turn}, {"status", status}, {"output_budget", m.output_budget},
+                    {"prompt", m.prompt}, {"prefix_credited", nullable(m.prefix_credited)},
+                    {"prefill_rows", m.prefill_rows}, {"prefill_tiles", m.prefill_tiles}, {"replayed", m.replayed},
+                    {"prefill_start_ns", nullable(m.prefill_start_ns)},
+                    {"prefill_ns", nullable(m.prefill_ns)}, {"first_sample_ns", nullable(m.first_sample_ns)},
+                    {"committed", m.committed}, {"pad", m.pad}, {"eos", m.eos},
+                    {"first_commit_ns", nullable(m.first_commit_ns)}, {"last_commit_ns", nullable(m.last_commit_ns)},
+                    {"terminal_ns", terminal}
+                };
+                if (meta) {
+                    if (row["status"] != "failed") row["stop"] = stop_reason_to_string(meta->stop_reason);
+                    row["generated"] = meta->generated_tokens;
+                    row["profile_prefill_ns"] = meta->prefill_duration;
+                    row["profile_decode_ns"] = meta->decoding_duration;
+                }
+                if (m.prompt) {
+                    // _shared_insert trims its vector. Hash the authenticated
+                    // LE32 copy, after timing and before the next admission.
+                    static_assert(sizeof(int) == 4 && std::endian::native == std::endian::little);
+                    const auto* ids = reinterpret_cast<const unsigned char*>(engine.expected_.data());
+                    row["prompt_id_digest"] = picosha2::hash256_hex_string(ids, ids + m.prompt * sizeof(int));
+                }
+                *out << ("\nflm.adaptive_bench " + row.dump() + "\n");
+                if (std::uncaught_exceptions()) out->flush(); // unitbuf skips unwinding
+            } catch (...) {
+                // Diagnostics cannot replace a model error or change a reply.
+                // The offline client join rejects a missing turn.
+            }
+            engine.meter_.reset();
+        }
+    };
+
     [[noreturn]] static void invalid(const char* why) {
         throw ModelRequestError(400, false, why, "invalid_request_error");
     }
-    [[noreturn]] static void refused(const Assessment& a, bool cleared) {
-        // Retry-After belongs to the server's existing 503 writer, never
-        // to a partially executed turn or an unproven shortage.
-        if (!cleared && a.reason == Refusal::Transient && a.pressure == Condition::Critical &&
-            a.limiting && *a.limiting < Resource::Count && a.deficit)
-            throw ModelRequestError(503, false, "Temporary Qwen4 resource pressure", "service_unavailable_error");
-        throw ModelRequestError(500, cleared, "Qwen4 execution refused by resource guard", "server_error");
+    [[noreturn]] static void stopped(bool cleared) {
+        throw ModelRequestError(500, cleared, "The Qwen4 server is stopping", "server_error");
     }
     Service& service() const {
         _shared_guard_poisoned();
@@ -59,10 +104,10 @@ class TextFrontend final : public AutoModel, public TextChat {
     }
 
 public:
-    TextFrontend() : AutoModel(nullptr, "Qwen4") {}
+    explicit TextFrontend(std::ostream* benchmark = nullptr) : AutoModel(nullptr, "Qwen4"), benchmark_(benchmark) {}
 
-    // Only after independent load admission and authentication. Check the
-    // held text first; preparation must return that very file generation.
+    // Check the held text files first; preparation must return that very
+    // file generation.
     static std::unique_ptr<backend::ModelBackend> prepare(const backend::BackendContext& ctx,
             auto&& open_files, auto&& prepare_decoder) {
         CatalogReader::check_entry(ctx.model_path, ctx.model_info);
@@ -73,23 +118,21 @@ public:
             throw std::invalid_argument("invalid adaptive Qwen4 load context");
         std::shared_ptr<const PackageFiles> files = open_files();
         if (!files) throw std::invalid_argument("missing Qwen4 package generation");
-        files->check_current(ctx.model_path);
         Handoff handoff{TextAssets(*files)};
         auto owner = std::make_unique<Service>(prepare_decoder(files), std::move(handoff));
         if (&owner->package() != files.get()) throw std::runtime_error("Qwen4 package generation mismatch");
-        files->check_current(ctx.model_path);
         return owner;
     }
 
     // This frontend casts its engine to its own Service, so only the matching
     // backend may share the provider. Registration opens no package or runtime.
-    static void register_pair(backend::BackendFactory factory) {
+    static void register_pair(backend::BackendFactory factory, std::ostream* benchmark = nullptr) {
         constexpr auto id = backend::kAdaptiveMoeProviderId;
         backend::BackendRegistry::instance().register_provider("qwen4", backend::kAdaptiveMoeBackendId, id,
                                                                std::move(factory), Service::traits());
-        frontend::FrontendRegistry::instance().register_frontend("qwen4", [](void* device) {
+        frontend::FrontendRegistry::instance().register_frontend("qwen4", [benchmark](void* device) {
             if (device) throw std::invalid_argument("unexpected NPU on local Qwen4 frontend");
-            return frontend::own_frontend(std::make_unique<TextFrontend>());
+            return frontend::own_frontend(std::make_unique<TextFrontend>(benchmark));
         }, id);
     }
 
@@ -175,14 +218,14 @@ public:
         // inspect the mutable sequence, sampler or prompt from a health worker.
         const auto* engine = dynamic_cast<const Service*>(backend_.get());
         if (!engine || unavailable_.load()) return false;
-        try {
-            engine->owner_->check_current();
-            return !engine->owner_->hard_stopped() && !unavailable_.load();
-        } catch (...) {
-            return false;
-        }
+        return !engine->owner_->hard_stopped();
     }
     void clear_context() override {
+        if (pending_ && benchmark_) {
+            if (auto* engine = dynamic_cast<Service*>(backend_.get())) {
+                Report abandoned{*engine, benchmark_, nullptr};
+            }
+        }
         pending_ = nullptr;
         if (lm_engine) AutoModel::clear_context();
     }
@@ -195,18 +238,17 @@ public:
         if (!stop.stop_possible() || !configure) throw std::logic_error("missing Qwen4 request handoff");
         return insert_impl(meta, input, [stop] { return stop.stop_requested(); }, stop, configure);
     }
-    // What the decoder actually consumed for the admitted turn, borrowed until
-    // the next call on this frontend.
-    std::span<const int32_t> consumed_ids() const {
-        if (!pending_) throw std::logic_error("no admitted Qwen4 turn");
-        return service().sequence_.history();
-    }
-
 private:
     bool insert_impl(chat_meta_info_t& meta, lm_uniform_input_t& input, Cancelled cancelled,
                      std::stop_token stop, const std::function<void()>& configure) {
         auto& engine = service();
         if (pending_) throw std::logic_error("previous Qwen4 request not finished");
+        if (benchmark_) {
+            auto& meter = engine.meter_.emplace();
+            meter.start = TurnMeter::Clock::now();
+            meter.turn = ++turns_;
+        }
+        Report report{engine, benchmark_, &meta};
         check_options(meta);
         if (!input.prompt.empty() || !input.tools.empty() || !input.images.empty() || !input.audios.empty() ||
             !input.raw_rgb8.empty() || !input.image_payload_types.empty() || !input.audio_payload_types.empty())
@@ -224,6 +266,10 @@ private:
             if (cancelled()) throw TextCancelled();
             engine.begin(prompt, stop, meta.restore_allowed);
             started = true;
+            if (engine.meter_) {
+                engine.meter_->prompt = prompt.ids.size();
+                engine.meter_->output_budget = prompt.output_tokens;
+            }
             if (configure) configure();
             if (engine.should_restore()) {
                 const int count = lm_engine->restore();
@@ -236,26 +282,30 @@ private:
             }
             if (!_shared_insert(meta, prompt.ids, cancelled, nullptr, 0, prompt.output_tokens, true,
                                 borrow_sampling_logits(engine, cancelled))) {
-                if (engine.owner_->hard_stopped()) throw TextRefused(kHardStop);
+                if (engine.owner_->hard_stopped()) throw TextStopped();
                 abort(engine, meta);
+                if (meta.stop_reason == CANCEL_DETECTED) report.status = "cancelled";
                 return false;
             }
+            if (engine.meter_) engine.meter_->first_sample_ns = engine.meter_->now();
             if (cancelled()) throw TextCancelled();
             if (lm_engine->checkpoint() != static_cast<int>(token_history.size()))
                 throw std::logic_error("incomplete Qwen4 checkpoint");
             _checkpoint_history();
             allowance_ = prompt.output_tokens;
             pending_ = &meta;
+            report.status = nullptr;
             return true;
-        } catch (const TextRefused& e) {
+        } catch (const TextStopped&) {
             if (started) abort(engine, meta);
-            refused(e.assessment, started);
+            stopped(started);
         } catch (const TextCancelled&) {
             if (started) abort(engine, meta);
             // A disconnect may race an independent hard stop, including
             // before begin(). Never classify both as a clean client abort.
-            if (engine.owner_->hard_stopped()) refused(kHardStop, started);
+            if (engine.owner_->hard_stopped()) stopped(started);
             meta.stop_reason = CANCEL_DETECTED;
+            report.status = "cancelled";
             return false;
         } catch (...) {
             if (!started)
@@ -269,24 +319,32 @@ public:
     std::string generate(chat_meta_info_t& meta, int limit, std::ostream& os, Cancelled cancelled) override {
         auto& engine = service();
         if (pending_ != &meta) throw std::logic_error("Qwen4 generation requires its admitted turn");
+        Report report{engine, benchmark_, &meta};
         try {
             check_options(meta);
             if (cancelled()) throw TextCancelled();
             const int count = limit > 0 ? std::min(limit, allowance_) : allowance_;
-            engine.before_output(count > 1 && !is_eos(last_token));
+            engine.before_output();
             meta.insert_sample_pending = false;
-            auto text = _shared_generate(meta, count, os, cancelled, {}, borrow_sampling_logits(engine, cancelled));
+            std::function<void(std::span<const int>)> commit;
+            if (engine.meter_) {
+                engine.meter_->output_budget = count;
+                commit = [&m = *engine.meter_](std::span<const int> ids) { m.commit(ids, m.now()); };
+            }
+            auto text = _shared_generate(meta, count, os, cancelled, {}, borrow_sampling_logits(engine, cancelled), commit);
             if (meta.stop_reason == CANCEL_DETECTED || cancelled()) throw TextCancelled();
             engine.finish();
             pending_ = nullptr;
+            report.status = "ok";
             return text;
-        } catch (const TextRefused& e) {
+        } catch (const TextStopped&) {
             abort(engine, meta);
-            refused(e.assessment, true);
+            stopped(true);
         } catch (const TextCancelled&) {
             abort(engine, meta);
-            if (engine.owner_->hard_stopped()) refused(kHardStop, true);
+            if (engine.owner_->hard_stopped()) stopped(true);
             meta.stop_reason = CANCEL_DETECTED;
+            report.status = "cancelled";
             return {};
         } catch (...) {
             abort(engine, meta);
@@ -300,6 +358,8 @@ public:
     }
 
 private:
+    std::ostream* benchmark_; // borrowed from the process, off for ordinary inference
+    size_t turns_ = 0;
     chat_meta_info_t* pending_ = nullptr; // identity only; never dereferenced
     std::atomic<bool> unavailable_{false};
     int allowance_ = 0;

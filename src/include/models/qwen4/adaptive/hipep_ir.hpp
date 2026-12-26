@@ -16,8 +16,9 @@ inline auto softmax(const char* name, int64_t width, int64_t rows, int source) {
     return t;
 }
 
-inline auto text_rope(const char* name, int64_t heads, int64_t rows, int source, int positions) {
-    auto t = tensor(name, 256, heads, rows, "ROPE", source, positions);
+inline auto text_rope(const char* name, int64_t heads, int64_t rows, int source, int positions,
+                      int64_t width = 256) {
+    auto t = tensor(name, width, heads, rows, "ROPE", source, positions);
     t.op_params[1] = 64; // rotate pairs (i, i + 32); leave the other 192 features alone
     t.op_params[2] = 2;  // NEOX
     t.op_params[4] = 1048576; // original model context, not the admitted window
@@ -27,31 +28,36 @@ inline auto text_rope(const char* name, int64_t heads, int64_t rows, int source,
 }
 } // namespace detail
 
-/// Bind one 1152-byte table. Each token writes [4,2048] directly into its
-/// first mixer input; PLE writes [16,128] into its separate gate input.
-inline auto lower_iq4_window(const Iq4Window& window) {
+/// Bind one tile's packed rows as one table of fixed size, so that tiles of any
+/// width share dynamic code. Each token writes [4,2048] into its first mixer
+/// input; PLE writes [16,128] into its separate gate input.
+inline auto lower_iq4_tile(int64_t width, int64_t table_rows, int64_t rows) {
+    if ((width != 2048 && width != 128) || table_rows < 1 || rows < 1)
+        throw std::invalid_argument("invalid Qwen4 IQ4_NL table");
     using detail::tensor;
-    const auto rows = static_cast<int64_t>(window.indices().size());
     std::array<hipep_backend_tensor_desc, 3> graph{};
     auto& table = graph[0];
-    table = detail::weight("iq4_nl_table", window.width(), window.table_rows());
+    table = detail::weight("iq4_nl_table", width, table_rows);
     table.type = 20; // IQ4_NL
     table.nb[0] = 18;
-    table.nb[1] = window.reads().front().bytes;
-    table.nb[2] = table.nb[3] = table.nb[1] * window.table_rows();
+    table.nb[1] = width / 32 * 18;
+    table.nb[2] = table.nb[3] = table.nb[1] * table_rows;
     graph[1] = tensor("row_ids", rows, 1, 1);
     graph[1].type = 26; // I32
-    graph[2] = tensor("values", window.width(), rows, 1, "GET_ROWS", 0, 1);
+    graph[2] = tensor("values", width, rows, 1, "GET_ROWS", 0, 1);
     graph[2].exported = 1;
     graph[2].flags |= 2;
     return graph;
 }
 
 /// From the normalized attention input to the projected, gated result (no
-/// residual). Within 2K, all complete four-token pools and the tail fit the
-/// indexer budget. The caller owns two distinct, initially zeroed F16 caches.
-inline auto lower_attention(int64_t rows) {
-    if (rows <= 0 || rows > attention_capacity) throw std::invalid_argument("invalid Qwen4 attention rows");
+/// residual). The caller owns two distinct, initially zeroed F16 caches of
+/// `capacity` rows and the additive mask: dense causal within 2K, the
+/// indexer's kept pools and tail past it.
+inline auto lower_attention(int64_t rows, int64_t capacity = attention_capacity) {
+    if (rows <= 0 || rows > attention_capacity || capacity < attention_capacity ||
+        capacity > static_cast<int64_t>(indexed_capacity_limit))
+        throw std::invalid_argument("invalid Qwen4 attention rows");
     using detail::reshape;
     using detail::tensor;
     std::array<hipep_backend_tensor_desc, 39> g{};
@@ -81,11 +87,11 @@ inline auto lower_attention(int64_t rows) {
     g[18] = detail::dense(tensor("cache_rows", rows, 1, 1), 27, 8); // I64
     const auto write = [&](int cache, const char* name, int updates) {
         auto& storage = g[cache];
-        storage = detail::dense(tensor(name, 512, attention_capacity, 1), 1, 2);
+        storage = detail::dense(tensor(name, 512, capacity, 1), 1, 2);
         storage.role = HIPEP_BACKEND_ROLE_KV_CACHE;
         storage.flags = 0;
         auto& result = g[cache + 1];
-        result = detail::dense(tensor("written", 512, attention_capacity, 1, "SET_ROWS", updates, 18, cache), 1, 2);
+        result = detail::dense(tensor("written", 512, capacity, 1, "SET_ROWS", updates, 18, cache), 1, 2);
         result.view_src = cache;
         // EP stages an unexported result aside before considering donation.
         result.exported = 1;
@@ -95,8 +101,8 @@ inline auto lower_attention(int64_t rows) {
     g[21] = detail::packed_weight<8>("attn_v", 2048, 512);
     g[22] = tensor("value_rows", 512, rows, 1, "MUL_MAT", 21, 1);
     write(23, "cache_v", 22);
-    g[25] = reshape(g, "updated_k", 20, 256, 2, attention_capacity);
-    g[26] = reshape(g, "updated_v", 24, 256, 2, attention_capacity);
+    g[25] = reshape(g, "updated_k", 20, 256, 2, capacity);
+    g[26] = reshape(g, "updated_v", 24, 256, 2, capacity);
 
     const auto permute = [&](const char* name, int src) {
         const auto& from = g[src];
@@ -113,7 +119,7 @@ inline auto lower_attention(int64_t rows) {
     g[27] = permute("q", 9);
     g[28] = permute("k", 25);
     g[29] = permute("v", 26);
-    g[30] = detail::dense(tensor("causal_mask", attention_capacity, rows, 1), 1, 2);
+    g[30] = detail::dense(tensor("causal_mask", capacity, rows, 1), 1, 2);
     g[31] = tensor("attended", 256, 16, rows, "FLASH_ATTN_EXT", 27, 28, 29);
     g[31].src[3] = 30;
     g[31].op_params[0] = std::bit_cast<int32_t>(1.0f / 16);

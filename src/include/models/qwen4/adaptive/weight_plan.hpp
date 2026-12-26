@@ -4,6 +4,7 @@
 
 #include "models/qwen4/adaptive/activation.hpp"
 #include "models/qwen4/adaptive/directory.hpp"
+#include "models/qwen4/adaptive/hipep_indexer.hpp"
 #include "models/qwen4/adaptive/hipep_ir.hpp"
 #include "models/qwen4/adaptive/hipep_mixer.hpp"
 #include "models/qwen4/adaptive/hipep_recurrent.hpp"
@@ -25,13 +26,20 @@ public:
     };
     using Key = std::pair<Split, int>;
 
-    static constexpr uint64_t bytes(Layout layout) {
+    /// Ten indexers past the dense window: BF16 K [2048,128] and Q [2048,512]
+    /// widened to F32, plus two F32 [128] norms.
+    static constexpr uint64_t indexer_bytes = 10 * (2 * 524288ULL + 2 * 2097152ULL + 2 * 512);
+
+    static constexpr uint64_t bytes(Layout layout, size_t capacity = attention_capacity) {
         // Includes 60 half-alignment gaps for 128-byte recurrent vectors.
-        return 1859185152ULL + 60 * 128 + sizeof(gdn_l2_scale) + RoutedLayout(layout).resident_bytes();
+        return 1859185152ULL + 60 * 128 + sizeof(gdn_l2_scale) + RoutedLayout(layout).resident_bytes() +
+               (needs_indexer(capacity) ? indexer_bytes : 0);
     }
 
-    WeightPlan(const GgufDirectory& directory, Layout layout) : layout_(layout) {
-        const auto limit = bytes(layout);
+    WeightPlan(const GgufDirectory& directory, Layout layout, size_t capacity = attention_capacity)
+        : layout_(layout), capacity_(capacity) {
+        if (!valid_context(capacity)) throw std::invalid_argument("invalid Qwen4 context");
+        const auto limit = bytes(layout, capacity);
         std::map<std::string_view, const Weight*> unused;
         for (const auto& w : directory.records())
             if (!unused.emplace(w.name, &w).second) throw std::invalid_argument("duplicate Qwen4 tensor");
@@ -40,14 +48,20 @@ public:
             if (!node) throw std::invalid_argument("missing Qwen4 tensor: " + std::string(name));
             return *node.mapped();
         };
-        uint64_t next = sizeof(gdn_l2_scale);
-        const auto allocate = [&](const Weight& w, std::optional<PleTile> tile = {}) {
+        // Whole resident layers come last, each one block of kLateLayerBytes,
+        // so that every block can be a separate device allocation.
+        const auto backbone = limit - RoutedLayout(layout).resident_bytes();
+        uint64_t next = sizeof(gdn_l2_scale), resident = backbone;
+        const auto place = [&](const Weight& w, uint64_t& at, uint64_t end, std::optional<PleTile> tile = {}) {
             const auto n = w.bytes * (tile ? 2 : 1);
-            const auto dst = next;
-            if (n > limit - next) throw std::invalid_argument("Qwen4 weight arena exceeded");
+            const auto dst = at;
+            if (n > end - at) throw std::invalid_argument("Qwen4 weight arena exceeded");
             loads_.push_back({w.offset, w.bytes, dst, tile});
-            next += (n + 255) & ~uint64_t{255};
+            at += (n + 255) & ~uint64_t{255};
             return dst;
+        };
+        const auto allocate = [&](const Weight& w, std::optional<PleTile> tile = {}) {
+            return place(w, next, backbone, tile);
         };
 
         // Only weights are fixed across all row counts. Use the real graph
@@ -71,7 +85,7 @@ public:
                     const auto& w = group[p];
                     check(w.name == prefix + "ffn_" + role + "_exps.weight" && w.type == t.type &&
                           t.ne[2] == planes.slots && size == w.bytes / kExpertsPerLayer * planes.slots);
-                    const auto offset = planes.resident ? allocate(w) : planes.offsets[p];
+                    const auto offset = planes.resident ? place(w, resident, limit) : planes.offsets[p];
                     slots.push_back({i, !planes.resident, offset, size});
                     continue;
                 }
@@ -97,8 +111,10 @@ public:
                 else if (role == "attn_qkv") name = "attn_qkv_gate.weight";
                 const auto& w = take(prefix + name);
                 std::optional<PleTile> tile;
-                if (role == "ple_key" || role == "ple_value") tile = PleTile::Projection;
+                if (role == "ple_key" || role == "ple_value" || role == "indexer.q_proj")
+                    tile = PleTile::Projection;
                 if (role == "ple_conv1d") tile = PleTile::Taps;
+                if (role == "indexer.k_proj") tile = PleTile::IndexKey;
                 auto ne = w.ne;
                 if (role == "hc_norm" || role.starts_with("ple_norm_")) {
                     check(ne[0] == 8192 && ne[1] == 1);
@@ -110,7 +126,7 @@ public:
                 } else {
                     check(size == w.bytes * (tile ? 2 : 1));
                 }
-                check(tile ? t.type == 0 && w.type == (*tile == PleTile::Projection ? 30 : 1) : t.type == w.type);
+                check(tile ? t.type == 0 && w.type == (*tile == PleTile::Taps ? 1 : 30) : t.type == w.type);
                 for (int d = 0; d < 3; ++d) check(ne[d] == static_cast<uint64_t>(t.ne[d]));
                 slots.push_back({i, false, allocate(w, tile), size});
             }
@@ -130,8 +146,14 @@ public:
             bind(Split::AttentionMix, layer, lower_hc_mix(1));
             if (layer % 4 == 3) {
                 bind(Split::Attention, layer, lower_attention(1));
-                for (auto part : {"k_norm", "q_norm", "k_proj", "q_proj"})
-                    take("blk." + std::to_string(layer) + ".indexer." + part + ".weight");
+                if (needs_indexer(capacity)) {
+                    bind(Split::IndexKeys, layer, lower_index_keys(1));
+                    bind(Split::IndexPool, layer, lower_index_pools());
+                    bind(Split::IndexSelect, layer, lower_index_select(1, capacity));
+                } else { // the dense window never reads them
+                    for (auto part : {"k_norm", "q_norm", "k_proj", "q_proj"})
+                        take("blk." + std::to_string(layer) + ".indexer." + part + ".weight");
+                }
             } else {
                 bind(Split::GdnConv, layer, lower_gdn_conv(1));
                 bind(Split::GdnUpdate, layer, lower_gdn_update(1));
@@ -147,12 +169,13 @@ public:
         const auto& ple = take("per_layer_token_embd.weight");
         if (token.offset != Iq4Window::token(0).reads()[0].file_offset || token.bytes != 286064640 ||
             ple.offset != Iq4Window::ple({}).reads()[0].file_offset || ple.bytes != 11520258048ULL ||
-            token.type != 20 || ple.type != 20 || next != limit || unused.size() != 30 ||
+            token.type != 20 || ple.type != 20 || next != backbone || resident != limit || unused.size() != 30 ||
             !std::ranges::all_of(unused, [](const auto& item) { return item.first.starts_with("blk.40."); }))
             throw std::invalid_argument("incomplete Qwen4 weight inventory");
     }
 
     Layout layout() const { return layout_; }
+    size_t capacity() const { return capacity_; }
     const Weights& weights(int layer) const { return experts_.at(layer); }
     const auto& operands() const { return operands_; }
     std::span<const WeightLoad> loads() const { return loads_; }
@@ -172,6 +195,7 @@ public:
 
 private:
     Layout layout_;
+    size_t capacity_;
     std::array<Weights, kRoutedLayers> experts_;
     std::map<Key, std::vector<Operand>> operands_;
     std::vector<WeightLoad> loads_;

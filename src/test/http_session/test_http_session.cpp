@@ -1271,6 +1271,7 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     std::promise<std::shared_ptr<CancellationToken>> entered;
     auto owner = entered.get_future();
     std::atomic<bool> handed_over{false};
+    std::atomic<int> chat_entries{0};
     std::atomic<std::size_t> discovery_active_requests{0};
     WebServer server("127.0.0.1", 0, false);
     if (dedicated) {
@@ -1290,6 +1291,7 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     });
     server.register_handler("POST", "/v1/chat/completions",
         [&](const auto& req, auto reply, auto, auto session, auto token) {
+            ++chat_entries;
             const auto body = take_request_body(req, session);
             handed_over = dedicated ? body.value("model", "") == "demo:local" : body.contains("checked");
             entered.set_value(token);
@@ -1309,16 +1311,21 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     };
     server.register_handler("GET", "/v1/models", echo);
     server.register_handler("GET", "/health", echo);
-    const char* siblings[] = {"/v1/responses", "/v1/messages", "/api/generate", "/v1/completions", "/api/show",
-                              "/api/pull", "/v1/decisions", "/v1/embeddings", "/v1/rerank", "/v1/audio/speech",
-                              "/future-route"};
+    const char* siblings[] = {"/v1/responses", "/v1/messages", "/api/chat", "/api/generate", "/v1/completions",
+                              "/api/show", "/api/pull", "/v1/decisions", "/v1/systemone", "/v1/embeddings",
+                              "/api/embeddings", "/v1/rerank", "/rerank", "/v1/reranking", "/api/rerank",
+                              "/v1/route", "/v1/audio/speech", "/v1/audio/transcriptions", "/tokenize",
+                              "/detokenize", "/apply-template", "/future-route"};
     for (const auto* path : siblings) server.register_handler("POST", path, echo);
+    const char* reads[] = {"/api/tags", "/api/ps", "/api/version", "/v1/version", "/api/npu/status",
+                           "/v1/systemone/models"};
+    for (const auto* path : reads) server.register_handler("GET", path, echo);
     server.start();
     net::io_context io;
     auto post = [&](const std::string& path, const std::string& type, json extra = json::object()) {
         auto peer = connect(io, server);
         extra["request_id"] = "active-chat";
-        if (dedicated && path == "/v1/chat/completions")
+        if (dedicated && path.starts_with("/v1/chat/completions"))
             extra["messages"] = json::array({{{"role", "user"}, {"content", "Hello"}}});
         const auto body = extra.dump();
         send(peer, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: " +
@@ -1353,10 +1360,43 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
             require(json::parse(refused.body()).at("error").at("code") == status, "wrong ingress error");
             require(refused.count(http::field::retry_after) == (status == 503), "wrong ingress retry hint");
         }
-        for (const auto* path : siblings) {
-            auto peer = post(path, "application/json");
-            require(response(peer, 400).body() != "reachable", "sibling dispatch bypassed local chat policy");
-        }
+    }
+    // A refusal is a whole JSON reply with its own status, never an opened stream.
+    const auto refused_as_json = [&](tcp::socket peer, int status, const char* why) {
+        const auto reply = response(peer, status);
+        require(reply[http::field::content_type] == "application/json" && reply.body() != "reachable", why);
+    };
+    const auto get = [&](const std::string& path) {
+        auto peer = connect(io, server);
+        send(peer, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        return peer;
+    };
+    const auto raw = [&](const std::string& body) {
+        auto peer = connect(io, server);
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                   "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                   "\r\n\r\n" + body);
+        return peer;
+    };
+    if (dedicated) {
+        for (const auto* path : siblings)
+            for (const bool stream : {false, true})
+                refused_as_json(post(path, "application/json", {{"stream", stream}}), 400,
+                                "sibling dispatch bypassed local chat policy");
+        refused_as_json(post("/api/chat/?stream=1", "application/json"), 400, "path alias bypassed local chat policy");
+        for (const auto* path : reads) refused_as_json(get(path), 400, "GET sibling bypassed local chat policy");
+        // Omitted, null, sentinel and canonical names, and a field nobody knows, pass the checks and meet the full queue.
+        for (const auto& extra : {json::object(), json{{"model", nullptr}}, json{{"model", "model-faker"}},
+                                  json{{"model", "demo:local"}, {"stream", true}},
+                                  json{{"some_new_field", 1}}})
+            refused_as_json(post("/v1/chat/completions", "application/json", extra), 503, "overload changed");
+        refused_as_json(post("/v1/chat/completions/?trace=1", "application/json"), 503, "alias missed the queue");
+        refused_as_json(post("/v1/chat/completions/?trace=1", "application/json", {{"backend", "flm"}}), 400,
+                        "path alias skipped the Chat preflight");
+        refused_as_json(post("/v1/chat/completions", "application/json",
+                             {{"stream", true}, {"tools", json::array({json::object()})}}),
+                        400, "streaming refusal was not a JSON 400");
+        refused_as_json(raw(""), 400, "empty body passed the preflight");
     }
     const auto cancel = [&] {
         auto peer = post("/api/cancel?client=test", "application/json");
@@ -1366,6 +1406,28 @@ void cancel_active_chat(bool dedicated, bool shutdown = false) {
     require(stop.stop_requested() == dedicated, "live stop did not reach the chat owner");
     require(!cancel(), "cancel registered itself as an active request");
     require(handed_over, "chat discarded the body checked before admission");
+    const auto released = std::chrono::steady_clock::now() + 2s;
+    while (server.accelerator_status().active && std::chrono::steady_clock::now() < released)
+        std::this_thread::sleep_for(2ms);
+    require(!server.accelerator_status().active, "cancelled chat kept the device");
+    if (dedicated) {
+        // The same refusals with the device free: none of them may reach the handler.
+        refused_as_json(post("/v1/chat/completions", "application/json", {{"stream", true}, {"backend", "flm"}}), 400,
+                        "idle refusal opened a stream");
+        refused_as_json(post("/api/generate", "application/json", {{"stream", true}}), 400, "idle sibling dispatched");
+        refused_as_json(raw("{\"model\""), 400, "malformed idle chat was not a 400");
+    } else {
+        // The gate belongs to the dedicated server alone.
+        for (const auto* path : siblings) {
+            auto peer = post(path, "application/json");
+            require(response(peer, 200).body() == "reachable", "ordinary server lost a sibling route");
+        }
+        for (const auto* path : reads) {
+            auto peer = get(path);
+            require(response(peer, 200).body() == "reachable", "ordinary server lost a GET route");
+        }
+    }
+    require(chat_entries == 1, "a refused request reached the chat handler");
     server.stop();
 }
 

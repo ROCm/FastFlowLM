@@ -153,6 +153,20 @@ void layer_ranges() {
     RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::Cio, 39, resident, routes(1, true)); });
 }
 
+// Every layer, not only those named above: the shard holds the gate/up pairs and
+// then the downs, each gapless in file order 0..7, 10..15, 8, 9, 16..39.
+void file_order() {
+    uint64_t pairs = 359859296, downs = 8312259680;
+    for (int rank = 0; rank < 40; ++rank) {
+        const int layer = rank < 8 || rank >= 16 ? rank : rank < 14 ? rank + 2 : rank - 6;
+        const auto [gate, up, down] = routed_weights(layer);
+        TEST_REQUIRE(gate.offset == pairs && up.offset == gate.offset + gate.bytes && down.offset == downs);
+        pairs = up.offset + up.bytes;
+        downs += down.bytes;
+    }
+    TEST_REQUIRE(pairs == 8312259680 && downs == 12825330784);
+}
+
 void bad_routes() {
     const auto reject = [](const auto& input) {
         RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 0, first_layer(), input); });
@@ -267,9 +281,16 @@ void ple_addresses() {
         RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(bad, {}); });
         RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(42, std::array{bad, 17}); });
     }
-    std::array<int32_t, 2048> prior{};
-    TEST_REQUIRE(Iq4Window::ple_for(0, std::span{prior}.first(2047)).reads()[0].file_offset == 192);
-    RequireThrows<std::invalid_argument>([&] { Iq4Window::ple_for(0, prior); });
+    std::vector<int32_t> prior(131071, 17);
+    for (size_t length : {2047u, 2048u, 65536u, 131071u}) {
+        auto history = std::span(prior).first(length);
+        history.back() = 248044;
+        const auto window = Iq4Window::ple_for(42, history);
+        for (size_t i = 0; i < start.size(); ++i) {
+            TEST_REQUIRE(window.indices()[i] == static_cast<int32_t>(i));
+            TEST_REQUIRE(window.reads()[i].file_offset == 192 + 72ULL * start[i]);
+        }
+    }
 }
 
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
@@ -340,7 +361,7 @@ void router_descriptors() {
 
 void window_descriptors() {
     for (const auto& window : {Iq4Window::token(42), Iq4Window::ple({})}) {
-        const auto ts = lower_iq4_window(window);
+        const auto ts = lower_iq4_tile(window.width(), window.table_rows(), window.shard() ? 16 : 4);
         const auto split = describe_split(ts);
         const bool token = window.shard() == 0;
         const int64_t rows = token ? 4 : 16;
@@ -356,14 +377,18 @@ void window_descriptors() {
         if (token) {
             for (int n : {1, 26, 27, 32, 33}) {
                 const auto input = lower_hc_mix(n)[0];
+                const auto tile = lower_iq4_tile(2048, 33, 4 * n);
+                TEST_REQUIRE(tile[0].ne[1] == 33 && tile[0].nb[3] == 33 * 1152 && tile[2].ne[1] == 4 * n);
                 TEST_REQUIRE(input.ne[0] == ts[2].ne[0] && input.ne[1] == ts[2].ne[1]);
-                TEST_REQUIRE(input.nb[2] == ts[2].nb[3] && input.nb[3] == n * ts[2].nb[3]);
+                TEST_REQUIRE(input.nb[2] == ts[2].nb[3] && input.nb[3] == tile[2].nb[3]);
             }
         }
     }
 }
 
 void row_descriptors() {
+    RequireThrows<std::invalid_argument>([] { lower_iq4_tile(2048, 1, 0); });
+    RequireThrows<std::invalid_argument>([] { lower_iq4_tile(256, 1, 1); });
     const auto ts = lower_iq4_rows();
     const auto split = describe_split(ts);
     TEST_REQUIRE(split.n_tensors == 6 && split.tensors == ts.data());
@@ -436,6 +461,7 @@ int main() {
     RunTest(bad_views, "reject malformed, overlapping or unsupported tensor views");
     RunTest(swapped_ranges, "do not swap or shift same-codec gate/up matrix ranges");
     RunTest(layer_ranges, "pin the layer even for adjacent gate/up pairs, reordered layers and resident down");
+    RunTest(file_order, "all 40 layers tile the pinned pair and down regions in file order");
     RunTest(bad_routes, "reject incomplete, inconsistent or aliased routes");
     RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
     RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");

@@ -61,7 +61,7 @@ class DirectReads {
             FILE_STORAGE_INFO disk{};
             FILE_ALIGNMENT_INFO device{};
             const auto fits = [](DWORD n) { return n && kReadAlignment % n == 0; };
-            if (file.identity != verified.identity ||
+            if (file.bytes != verified.bytes ||
                 !GetFileInformationByHandleEx(file.handle.get(), FileStorageInfo, &disk, sizeof(disk)) ||
                 !GetFileInformationByHandleEx(file.handle.get(), FileAlignmentInfo, &device, sizeof(device)) ||
                 !fits(disk.LogicalBytesPerSector) || !fits(disk.PhysicalBytesPerSectorForAtomicity) ||
@@ -71,7 +71,7 @@ class DirectReads {
         for (auto& slot : slots_) slot = std::make_unique<Slot>(held);
     }
 
-    uint64_t size(size_t shard) const { return slots_[0]->sources->shards[shard].identity.bytes; }
+    uint64_t size(size_t shard) const { return slots_[0]->sources->shards[shard].bytes; }
 
     void submit(size_t index, size_t shard, uint64_t offset, size_t bytes) {
         auto& s = *slots_[index];

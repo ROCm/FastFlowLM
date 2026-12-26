@@ -1,13 +1,14 @@
 /// \file backend.hpp
-/// \brief One admitted text turn through FLM's frozen causal_lm interface.
+/// \brief One text turn through FLM's frozen causal_lm interface.
 #pragma once
 
 #include "AutoModel/model_backend.hpp"
-#include "models/qwen4/adaptive/admission.hpp"
+#include "models/qwen4/adaptive/benchmark.hpp"
 #include "models/qwen4/adaptive/readout.hpp"
 #include "models/qwen4/adaptive/sequence.hpp"
 #include "models/qwen4/adaptive/text_prompt.hpp"
 
+#include <array>
 #include <stop_token>
 #include <utility>
 
@@ -19,21 +20,19 @@ struct TextCancelled : std::runtime_error {
     TextCancelled() : std::runtime_error("Qwen4 text request cancelled") {}
 };
 
-struct TextRefused : std::runtime_error {
-    const Assessment assessment;
-    explicit TextRefused(Assessment a) : std::runtime_error("Qwen4 text request not admitted"), assessment(a) {}
+/// The process is stopping, not this request alone.
+struct TextStopped : std::runtime_error {
+    TextStopped() : std::runtime_error("Qwen4 text stopped with its server") {}
 };
 
-inline constexpr Assessment kHardStop{Condition::Critical, Refusal::HardStop, {}, 0, 0};
-
 inline void check_text_stop(std::stop_token request, bool hard) {
-    if (hard) throw TextRefused(kHardStop);
+    if (hard) throw TextStopped();
     if (request.stop_requested()) throw TextCancelled();
 }
 
-/// Generation owns the prepared decoder, leases and drain policy. Its check()
-/// must revalidate identity and headroom, and its run() must observe the
-/// request stop and any independent hard stop through completion. Single owner.
+/// Generation owns the prepared decoder, buffers and drain policy. Its run()
+/// must observe the request stop and any independent hard stop through
+/// completion. Single owner.
 template<class Generation, class Assets = std::nullptr_t>
 class TextBackend final : public backend::ModelBackend, private causal_lm {
     enum class Turn { Idle, Prompt, Output };
@@ -66,10 +65,7 @@ public:
             std::ranges::any_of(prompt.ids, [](int id) { return id < 0 || id >= kTextRows; }))
             throw std::invalid_argument("invalid Qwen4 prompt or output budget");
         check_text_stop(stop, owner_->hard_stopped());
-        owner_->check_current();
-        const bool restore = restore_allowed && sequence_.should_restore(prompt.ids);
-        admit_prompt(prompt.output_tokens > 1 || (restore && sequence_.checkpoint_uses_decode()), stop);
-        restore_ = restore;
+        restore_ = restore_allowed && sequence_.should_restore(prompt.ids);
         std::ranges::copy(prompt.ids, expected_.begin());
         count_ = n;
         remaining_ = prompt.output_tokens;
@@ -87,7 +83,7 @@ public:
         const bool hard = owner_->hard_stopped();
         if (hard || stop_.stop_requested()) {
             abort();
-            if (hard) throw TextRefused(kHardStop);
+            if (hard) throw TextStopped();
             throw TextCancelled();
         }
         end();
@@ -100,6 +96,7 @@ public:
     }
 
     void expect_prefill(const std::vector<int>& ids) override {
+        if (meter_) meter_->begin_prefill();
         validate_suffix(ids, true);
     }
     void skip_next_logits() override {
@@ -122,11 +119,8 @@ private:
     }
 
     // There can be a gap between insert and the first write to the sink.
-    // Recheck the remaining work before publishing the pending sample.
-    void before_output(bool decode) const {
+    void before_output() const {
         require(Turn::Output);
-        check_text_stop(stop_, owner_->hard_stopped());
-        if (decode) admit(Phase::Decode);
         check_text_stop(stop_, owner_->hard_stopped());
     }
 
@@ -150,40 +144,16 @@ private:
             !std::ranges::equal(ids, prompt().subspan(history.size(), ids.size())))
             throw std::invalid_argument("Qwen4 prefill differs from admitted IDs");
     }
-    Assessment check(Phase phase) const {
-        if (owner_->plans() != plans_) return {Condition::Critical, Refusal::Identity, {}, 0, 0};
-        return owner_->check(phase);
-    }
-    static bool allowed(const Assessment& a) {
-        return a.reason == Refusal::None &&
-               (a.pressure == Condition::Normal || a.pressure == Condition::Pressure);
-    }
-    void admit(Phase phase) const {
-        if (const auto a = check(phase); !allowed(a)) throw TextRefused(a);
-    }
-    void admit_prompt(bool decode, std::stop_token stop) const {
-        const auto prefill = check(Phase::Prefill);
-        if (!allowed(prefill) && prefill.reason != Refusal::Transient) throw TextRefused(prefill);
-        // A retry cannot fix an independently disqualified decode phase.
-        if (decode) admit(Phase::Decode);
-        check_text_stop(stop, owner_->hard_stopped());
-        if (!allowed(prefill)) throw TextRefused(prefill);
-    }
-
     buffer<bf16> consume(Phase phase, std::span<const int> ids, bool logits) {
-        std::optional<Assessment> refused;
-        const auto rc = sequence_.consume(plans_, phase, ids, logits, [&](const TextStep& step) {
+        const auto rc = sequence_.consume(owner_->plans(), phase, ids, logits, [&](const TextStep& step) {
             if (stopping()) return Drain::Cancelled;
-            const auto a = check(step.phase);
-            if (!allowed(a)) {
-                refused = a;
-                return Drain::Cancelled; // between drained steps; no new submission
-            }
-            if (stopping()) return Drain::Cancelled;
-            const auto result = owner_->run(step, a.pressure, stop_);
+            const auto result = owner_->run(step, stop_);
             if (result != Drain::Complete) return result;
+            if (meter_) meter_->step(step);
             if (stopping()) return Drain::Cancelled;
             if (step.logits) write_sampling_logits(owner_->logits(), row_);
+            if (meter_ && step.logits && phase == Phase::Prefill)
+                meter_->prefill_ns = meter_->now() - *meter_->prefill_start_ns;
             return stopping() ? Drain::Cancelled : Drain::Complete;
         });
         if (rc != Drain::Complete) {
@@ -192,10 +162,8 @@ private:
             if (rc != Drain::Cancelled) throw std::runtime_error("Qwen4 text execution not drained");
             // Cancelled describes a drained operation, not who stopped it.
             // Only the request's own stop may become a clean client abort.
-            if (owner_->hard_stopped()) throw TextRefused(kHardStop);
-            if (refused) throw TextRefused(*refused);
-            if (request.stop_requested()) throw TextCancelled();
-            throw TextRefused(kHardStop);
+            if (!owner_->hard_stopped() && request.stop_requested()) throw TextCancelled();
+            throw TextStopped();
         }
         if (!logits) return {};
         --remaining_; // prefill's first sample counts too; only FLM samples
@@ -204,6 +172,7 @@ private:
     }
 
     buffer<bf16> prefill(std::vector<int>& ids, void* payload) override {
+        if (meter_) meter_->begin_prefill();
         const bool last = !std::exchange(skip_, false);
         if (payload) throw std::invalid_argument("Qwen4 adaptive text does not accept payloads");
         validate_suffix(ids, last);
@@ -225,8 +194,8 @@ private:
     int restore() override {
         if (!should_restore()) return -1;
         check_text_stop(stop_, owner_->hard_stopped());
-        admit_prompt(sequence_.checkpoint_uses_decode(), stop_);
-        return sequence_.restore(plans_);
+        if (meter_) meter_->begin_prefill();
+        return sequence_.restore(owner_->plans());
     }
     void clear_context() override {
         sequence_.clear();
@@ -249,6 +218,7 @@ private:
     std::unique_ptr<Generation> owner_;
     const TextPlans plans_;
     TextSequence sequence_;
+    std::optional<TurnMeter> meter_;
     buffer<bf16> row_;
     Assets assets_;
     std::array<int, attention_capacity> expected_{};

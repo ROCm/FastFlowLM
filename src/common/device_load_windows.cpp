@@ -33,6 +33,7 @@ constexpr auto max_age = 3s;
 struct Identity {
     std::optional<AdapterId> id;
     std::optional<std::string> name;
+    std::optional<uint64_t> dedicated_size;
     bool nodes_known = false; // PhysicalAdapterCount was reported (and is 1)
     const char* missing = "DXCore adapter query failed"; // logged when id is empty
 };
@@ -78,6 +79,9 @@ public:
                 FAILED(adapter->GetProperty(Property::InstanceLuid, &luid))) return {};
             candidate.id = AdapterId{static_cast<uint32_t>(luid.HighPart), luid.LowPart, 0};
             candidate.nodes_known = candidates[*index].nodes.has_value();
+            uint64_t dedicated = 0;
+            if (SUCCEEDED(adapter->GetProperty(Property::DedicatedAdapterMemory, &dedicated)))
+                candidate.dedicated_size = dedicated;
             size_t size = 0;
             if (SUCCEEDED(adapter->GetPropertySize(Property::DriverDescription, &size)) && size && size <= 4096) {
                 std::vector<char> name(size + 1);
@@ -169,6 +173,7 @@ public:
         if (GlobalMemoryStatusEx(&mem)) s.available = mem.ullAvailPhys;
         const auto [gpu, npu] = inventory_.read();
         s.gpu.name = gpu.name; s.npu.name = npu.name;
+        s.gpu.dedicated_size = gpu.dedicated_size; s.npu.dedicated_size = npu.dedicated_size;
         if ((!gpu.id || !npu.id) && !reported_missing_) {
             for (const auto& [kind, identity] : {std::pair{"GPU", &gpu}, std::pair{"NPU", &npu}})
                 if (!identity->id)

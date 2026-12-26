@@ -11,6 +11,7 @@
 #include "../phi4_core/test_support.hpp"
 
 #include <deque>
+#include <limits>
 
 // Do not link the factory tables that pull in device engines.
 namespace flm::backend {
@@ -35,32 +36,18 @@ struct Script {
     std::vector<int> consumed;
     size_t runs = 0, heads = 0, replay = 0, decodes = 0;
     std::stop_source* cancel = nullptr;
-    Refusal refusal = Refusal::None;
-    bool uncertain = false, missing_decode = false;
-    bool stale = false;
+    bool halted = false, uncertain = false;
 };
 
 struct Generation {
     Files files;
-    std::string folder;
     Script& script;
     std::vector<float> row = std::vector<float>(kStoredRows);
 
     TextPlans plans() const { return {1, 2, 3, 4, 33}; }
-    bool hard_stopped() const { return script.refusal == Refusal::HardStop; }
+    bool hard_stopped() const { return script.halted; }
     const PackageFiles& package() const { return *files; }
-    void check_current() const {
-        if (script.stale) throw std::runtime_error("stale test package");
-        files->check_current(folder);
-    }
-    Assessment check(Phase phase) const {
-        if (phase == Phase::Decode && script.missing_decode)
-            return {Condition::Critical, Refusal::MissingSample, Resource::Locked, 0, 0};
-        if (script.refusal != Refusal::None)
-            return {Condition::Critical, script.refusal, Resource::Locked, 1, 0};
-        return {Condition::Normal, Refusal::None, {}, 0, 0};
-    }
-    Drain run(const TextStep& step, Condition, std::stop_token stop) {
+    Drain run(const TextStep& step, std::stop_token stop) {
         ++script.runs;
         if (script.uncertain) return Drain::Uncertain;
         if (script.cancel) {
@@ -96,15 +83,38 @@ struct Generation {
 };
 
 using Frontend = TextFrontend<Generation>;
+std::ostringstream measurements;
+
+json measured(bool new_owner = false) {
+    std::istringstream lines(measurements.str());
+    measurements.str("");
+    std::string line;
+    static size_t turn = 0;
+    if (new_owner) turn = 0;
+    constexpr std::string_view marker = "flm.adaptive_bench ";
+    TEST_REQUIRE(std::getline(lines, line) && line.empty());
+    TEST_REQUIRE(std::getline(lines, line) && line.starts_with(marker) && line.find("Hello") == std::string::npos);
+    const auto row = json::parse(line.substr(marker.size()));
+    ++turn;
+    TEST_REQUIRE(!std::getline(lines, line) && row.at("turn") == turn);
+    if (row.at("status") == "ok") {
+        const auto start = row.at("prefill_start_ns").get<int64_t>();
+        const auto end = start + row.at("prefill_ns").get<int64_t>();
+        TEST_REQUIRE(start >= 0 && end >= start && end <= row.at("first_sample_ns").get<int64_t>());
+        TEST_REQUIRE(row.at("generated") <= row.at("output_budget"));
+        TEST_REQUIRE(row.at("stop") == (row.at("eos") == 1 ? "stop" : "length"));
+    }
+    return row;
+}
 
 std::pair<std::string, json> discover(const std::filesystem::path& path, std::string list_path,
-                                     const PackagePins& pins, flm::frontend::FrontendRegistry& frontends,
+                                     flm::frontend::FrontendRegistry& frontends,
                                      model_list& models, program_args_t& args) {
     auto& formats = flm::catalog::local_package_formats();
     auto it = std::ranges::find(formats, "adaptive_moe.json", &flm::catalog::LocalPackageFormat::marker);
     TEST_REQUIRE(it != formats.end() && !it->read);
-    // Only this isolated process installs the reader, with synthetic pins.
-    it->read = CatalogReader{pins};
+    // Only this isolated process installs the reader.
+    it->read = CatalogReader{};
     args.command = "serve";
     args.family = "qwen4";
     args.model_dir = path.string();
@@ -191,6 +201,7 @@ void bad_request(AutoModel& model, lm_uniform_input_t input, chat_meta_info_t me
     } catch (const ModelRequestError& e) {
         TEST_REQUIRE(e.http_code() == 400 && !e.session_cleared() && e.type() == "invalid_request_error");
     }
+    TEST_REQUIRE(measured().at("status") == "failed");
     TEST_REQUIRE(model.get_history().second == before);
 }
 
@@ -224,6 +235,11 @@ void turns(AutoModel& model, Script& s) {
         TEST_REQUIRE(model.generate_with_prompt(meta, ask, 4096, out) == "2" && out.str() == "2");
         TEST_REQUIRE(meta.reasoning_closed && meta.prompt_tokens == 24 && meta.generated_tokens == 2);
         TEST_REQUIRE(meta.stop_reason == EOT_DETECTED && s.heads == heads + 2 && s.decodes == decodes + 1);
+        const auto cold = measured();
+        TEST_REQUIRE(cold.at("status") == "ok" && cold.at("prompt") == 24 && cold.at("prefix_credited") == 0);
+        TEST_REQUIRE(cold.at("committed") == 1 && cold.at("eos") == 1 && cold.at("prefill_rows") == 24);
+        TEST_REQUIRE(cold.at("first_commit_ns") == cold.at("last_commit_ns"));
+        TEST_REQUIRE(cold.at("prompt_id_digest").get<std::string>().size() == 64);
         TEST_REQUIRE(s.consumed.size() == 25 && s.consumed.back() == two[0]);
         TEST_REQUIRE(s.consumed == model.get_history().second && model.get_current_context_length() == 25);
         const auto before = s.runs;
@@ -241,6 +257,11 @@ void turns(AutoModel& model, Script& s) {
         TEST_REQUIRE(out.str() == "2" && reply.generated_tokens == 1 && reply.stop_reason == EOT_DETECTED);
         TEST_REQUIRE(reply.cached_prompt_tokens == (restore ? 0 : 25) && s.replay == (restore ? 24 : 0));
         TEST_REQUIRE(reply.prompt_tokens == static_cast<int>(expected.size()));
+        const auto warm = measured();
+        TEST_REQUIRE(warm.at("prefix_credited") == (restore ? 24 : 25) && warm.at("replayed") == (restore ? 24 : 0));
+        TEST_REQUIRE(warm.at("prefill_rows") == expected.size() - (restore ? 0 : 25));
+        TEST_REQUIRE(warm.at("committed") == 0 && warm.at("first_commit_ns").is_null());
+        TEST_REQUIRE(warm.at("prompt_id_digest") != cold.at("prompt_id_digest"));
         TEST_REQUIRE(expected == s.consumed && model.get_history().second == expected);
     }
     std::cout << "PASS real AutoModel, effort-off mask, first sample once, no EOS forward; live=25 replay=24 cached_after_replay=0\n";
@@ -254,6 +275,8 @@ void turns(AutoModel& model, Script& s) {
     TEST_REQUIRE(model.generate_with_prompt(last, boundary, 4096, out) == "2");
     TEST_REQUIRE(last.prompt_tokens == 2047 && !last.cached_prompt_tokens && last.generated_tokens == 1);
     TEST_REQUIRE(last.stop_reason == MAX_LENGTH_REACHED && model.get_current_context_length() == 2047);
+    const auto full = measured();
+    TEST_REQUIRE(full.at("prefill_rows") == 2047 && full.at("prefill_tiles") == 64 && full.at("output_budget") == 1);
     TEST_REQUIRE(s.heads == heads + 1 && model.get_history().second == s.consumed);
     const auto before = s.runs;
     auto bad = ask;
@@ -278,26 +301,6 @@ void turns(AutoModel& model, Script& s) {
     std::cout << "PASS 2047+1 in four FLM chunks, one head; excess budget and unsupported requests preserve the resident\n";
 }
 
-void consumed_ids(AutoModel& model, Script& s) {
-    auto& frontend = dynamic_cast<Frontend&>(model);
-    const auto refused = [&] { RequireThrows<std::logic_error>([&] { frontend.consumed_ids(); }); };
-    auto ask = question("Hello", 2);
-    std::stop_source stop;
-    chat_meta_info_t meta;
-    refused();
-    s.answers = {model.encode_text("2").at(0), eos};
-    TEST_REQUIRE(frontend.insert_text(meta, ask, stop.get_token(), [] {}));
-    TEST_REQUIRE(s.consumed.size() == 24 && std::ranges::equal(frontend.consumed_ids(), s.consumed));
-    std::ostringstream out;
-    TEST_REQUIRE(model.generate(meta, 2, out) == "2");
-    refused();
-    stop.request_stop();
-    chat_meta_info_t cancelled;
-    TEST_REQUIRE(!frontend.insert_text(cancelled, ask, stop.get_token(), [] {}));
-    refused();
-    std::cout << "PASS consumed IDs equal the decoder's input, refused before, after and without an admitted turn\n";
-}
-
 void rounding(AutoModel& model, Script& s) {
     auto& frontend = dynamic_cast<TextChat&>(model);
     std::stop_source stop;
@@ -315,6 +318,7 @@ void rounding(AutoModel& model, Script& s) {
         }));
         std::ostringstream out;
         model.generate(meta, count, out, [] { return false; });
+        TEST_REQUIRE(measured().at("committed") == count);
         TEST_REQUIRE(s.answers.empty() && meta.generated_tokens == count);
         return out.str();
     };
@@ -348,6 +352,9 @@ void cancel(AutoModel& model, Script& s) {
     auto initial = s.runs;
     TEST_REQUIRE(!model.insert(chunk, long_turn, [&] { return s.runs != initial; }));
     TEST_REQUIRE(s.consumed.size() == 512 && s.heads == before && chunk.stop_reason == CANCEL_DETECTED);
+    const auto partial = measured();
+    TEST_REQUIRE(partial.at("status") == "cancelled" && partial.at("prefill_rows") == 512);
+    TEST_REQUIRE(partial.at("prefill_ns").is_null());
     TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
     std::stop_source source;
     s.cancel = &source;
@@ -355,14 +362,19 @@ void cancel(AutoModel& model, Script& s) {
     chat_meta_info_t mid;
     TEST_REQUIRE(!frontend.insert_text(mid, long_turn, source.get_token(), [] {}) && source.stop_requested());
     TEST_REQUIRE(s.runs == initial + 1 && s.heads == before && mid.stop_reason == CANCEL_DETECTED);
+    TEST_REQUIRE(measured().at("prefill_rows") == 0);
     s.cancel = nullptr;
     std::ostringstream out;
     const int token = model.encode_text("2").at(0);
     chat_meta_info_t early;
     s.answers = {token};
     TEST_REQUIRE(model.insert(early, ask));
+    TEST_REQUIRE(measurements.str().empty());
     TEST_REQUIRE(model.generate(early, 3, out, [] { return true; }).empty());
     TEST_REQUIRE(early.stop_reason == CANCEL_DETECTED && !early.generated_tokens && out.str().empty());
+    const auto pending = measured();
+    TEST_REQUIRE(pending.at("status") == "cancelled" && pending.at("committed") == 0);
+    TEST_REQUIRE(!pending.at("first_sample_ns").is_null() && pending.at("first_commit_ns").is_null());
     TEST_REQUIRE(!early.insert_sample_pending && !model.get_current_context_length());
     chat_meta_info_t late;
     s.answers = {token};
@@ -370,6 +382,7 @@ void cancel(AutoModel& model, Script& s) {
     const auto decodes = s.decodes;
     TEST_REQUIRE(model.generate(late, 3, out, [&] { return !out.str().empty(); }).empty());
     TEST_REQUIRE(late.stop_reason == CANCEL_DETECTED && out.str() == "2" && s.decodes == decodes);
+    TEST_REQUIRE(measured().at("committed") == 1);
     TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
 
     chat_meta_info_t after_head;
@@ -379,6 +392,7 @@ void cancel(AutoModel& model, Script& s) {
     TEST_REQUIRE(model.generate(after_head, 3, decoded, [&] { return s.decodes > decodes; }).empty());
     TEST_REQUIRE(s.answers.empty() && s.decodes == decodes + 1 && after_head.stop_reason == CANCEL_DETECTED);
     TEST_REQUIRE(after_head.generated_tokens == 1 && decoded.str() == "2");
+    TEST_REQUIRE(measured().at("committed") == 1);
     TEST_REQUIRE(!model.get_current_context_length() && model.get_history().second.empty());
 
     chat_meta_info_t next;
@@ -386,6 +400,7 @@ void cancel(AutoModel& model, Script& s) {
     s.answers = {eos};
     model.generate_with_prompt(next, ask, 3, out);
     TEST_REQUIRE(next.stop_reason == EOT_DETECTED && next.generated_tokens == 1 && !next.cached_prompt_tokens);
+    TEST_REQUIRE(measured().at("prefix_credited") == 0);
     TEST_REQUIRE(model.get_current_context_length() == 24 && model.get_history().second == s.consumed);
     std::cout << "PASS stop inside step, after 512 prompt rows, before output, after first flush and after decode head; fresh next turn\n";
 }
@@ -436,6 +451,7 @@ void replay_guard(AutoModel& model, Script& s) {
         meta.restore_allowed = true;
         s.answers = {token, eos};
         TEST_REQUIRE(model.generate_with_prompt(meta, input, 2, out) == "2");
+        TEST_REQUIRE(measured().at("prefix_credited") == (turn ? 25 : 0));
         if (turn) TEST_REQUIRE(meta.cached_prompt_tokens == 25);
         input.messages.push_back({{"role", "assistant"}, {"content", turn ? "3" : "2"}});
         input.messages.push_back({{"role", "user"}, {"content", "And now?"}});
@@ -443,28 +459,21 @@ void replay_guard(AutoModel& model, Script& s) {
     // The third request diverges after the second prompt's checkpoint.
     // Replaying it must include the decode of the first assistant reply.
     input.requested_max_new_tokens = 1;
-    const auto resident = model.get_history().second;
-    const auto before = s.runs, replay = s.replay;
+    const auto replay = s.replay;
     int changes = 0;
     std::stop_source source;
-    s.missing_decode = true;
-    Wire wire(true);
-    chat_meta_info_t denied;
-    denied.restore_allowed = true;
-    wire.failure([&] { frontend.insert_text(denied, input, source.get_token(), [&] { ++changes; }); }, 500, false);
-    TEST_REQUIRE(!changes && s.runs == before && !wire.done && wire.events.empty());
-    TEST_REQUIRE(s.consumed == resident && model.get_history().second == resident);
     // With restore explicitly disabled, the same request needs only prefill.
     chat_meta_info_t fresh;
     s.answers = {eos};
     TEST_REQUIRE(frontend.insert_text(fresh, input, source.get_token(), [&] { ++changes; }));
     TEST_REQUIRE(model.generate(fresh, 1, out).empty() && fresh.generated_tokens == 1);
+    TEST_REQUIRE(measured().at("replayed") == 0);
     TEST_REQUIRE(changes == 1 && !fresh.cached_prompt_tokens && s.replay == replay);
-    s.missing_decode = false;
-    std::cout << "PASS one-token continuation budgets replayed decode before settings; no replay when disabled\n";
+    std::cout << "PASS live continuation keeps its prefix; no replay when restore is disabled\n";
 }
 
-void protocol(AutoModel& model, Script& s, const std::vector<int>& reply, const std::string& visible) {
+void protocol(AutoModel& model, Script& s, const std::vector<int>& reply, const std::string& visible,
+              bool coalesce = false) {
     auto& frontend = dynamic_cast<TextChat&>(model);
     const auto count = static_cast<int>(reply.size());
     const bool stopped = reply.back() == eos;
@@ -494,7 +503,12 @@ void protocol(AutoModel& model, Script& s, const std::vector<int>& reply, const 
         out.start(prefix);
         sink.on_start({meta.prompt_tokens, meta.cached_prompt_tokens, {}});
         std::ostringstream discard;
-        const auto text = model.generate(meta, count, stream ? static_cast<std::ostream&>(out) : discard);
+        const auto text = model.generate(meta, count, stream && !coalesce ? static_cast<std::ostream&>(out) : discard);
+        if (stream && coalesce) out << discard.str() << std::flush;
+        const auto row = measured();
+        const auto pads = std::ranges::count(reply, 248044);
+        TEST_REQUIRE(row.at("status") == "ok" && row.at("generated") == count && row.at("pad") == pads);
+        TEST_REQUIRE(row.at("committed") == count - pads - stopped);
         TEST_REQUIRE(meta.stop_reason == (stopped ? EOT_DETECTED : MAX_LENGTH_REACHED));
         TEST_REQUIRE(s.answers.empty() && meta.generated_tokens == count);
         TEST_REQUIRE(s.consumed == model.get_history().second && s.consumed.size() == 23 + reply.size());
@@ -538,6 +552,7 @@ void stops(AutoModel& model, Script& s) {
     constexpr int pad = 248044;
     const int token = model.encode_text("2").at(0);
     protocol(model, s, {eos}, "");
+    protocol(model, s, {token, token, token, token, token, eos}, "22222", true);
     protocol(model, s, {pad, token, pad, eos}, "2");
     // Only visible content is echoed by a client. Never credit the hidden PADs
     // as a matching live prefix or resample the restored prompt.
@@ -552,6 +567,7 @@ void stops(AutoModel& model, Script& s) {
     s.answers = {eos};
     TEST_REQUIRE(model.generate_with_prompt(meta, next, 1, out).empty() && out.str().empty());
     TEST_REQUIRE(s.replay == replay + 24 && !meta.cached_prompt_tokens && meta.generated_tokens == 1);
+    TEST_REQUIRE(measured().at("replayed") == 24);
     TEST_REQUIRE(s.consumed == expected && model.get_history().second == expected);
     protocol(model, s, {pad, pad}, "");
     std::cout << "PASS JSON and SSE: sole EOS; PAD consumed, not printed; replay=24 cached=0; PAD-only cap=length\n";
@@ -568,51 +584,42 @@ void errors(AutoModel& model, Script& s) {
     int changes = 0;
     auto configure = [&] { ++changes; };
     TEST_REQUIRE(frontend.generation_available());
-    s.stale = true;
-    TEST_REQUIRE(!frontend.generation_available());
-    chat_meta_info_t stale;
-    Wire missing(true);
-    missing.failure([&] { frontend.insert_text(stale, input, source.get_token(), configure); }, 500, false);
-    s.stale = false;
-    TEST_REQUIRE(frontend.generation_available() && changes == 0 && model.get_history().second == resident);
-    for (auto reason : {Refusal::None, Refusal::Transient, Refusal::Insufficient, Refusal::MissingSample,
-                        Refusal::UnknownBound, Refusal::Identity, Refusal::Stale}) {
+    {
         Wire wire(true);
-        s.refusal = reason;
-        auto request = reason == Refusal::None ? question(std::string(2024, '7'), 2) : input;
-        const int code = reason == Refusal::None ? 400 : reason == Refusal::Transient ? 503 : 500;
+        auto request = question(std::string(2024, '7'), 2);
         chat_meta_info_t denied;
-        wire.failure([&] { frontend.insert_text(denied, request, source.get_token(), configure); }, code, false);
-        TEST_REQUIRE(changes == 0);
-        TEST_REQUIRE(!wire.done && wire.events.empty() && wire.result.is_object());
+        wire.failure([&] { frontend.insert_text(denied, request, source.get_token(), configure); }, 400, false);
+        TEST_REQUIRE(measured().at("status") == "failed");
+        TEST_REQUIRE(changes == 0 && !wire.done && wire.events.empty() && wire.result.is_object());
         TEST_REQUIRE(before == s.runs && model.get_history().second == resident && resident.size() == 25);
     }
-    s.refusal = Refusal::None;
     source.request_stop();
     chat_meta_info_t cancelled;
     TEST_REQUIRE(!frontend.insert_text(cancelled, input, source.get_token(), configure));
+    TEST_REQUIRE(measured().at("status") == "cancelled");
     TEST_REQUIRE(cancelled.stop_reason == CANCEL_DETECTED && changes == 0 && model.get_history().second == resident);
-    s.refusal = Refusal::HardStop;
+    s.halted = true;
     Wire both(true);
     chat_meta_info_t blocked;
     TEST_REQUIRE(!frontend.generation_available());
     both.failure([&] { frontend.insert_text(blocked, input, source.get_token(), configure); }, 500, false);
+    TEST_REQUIRE(measured().at("status") == "failed");
     TEST_REQUIRE(changes == 0 && model.get_history().second == resident);
-    s.refusal = Refusal::None;
-    std::cout << "PASS current generation and exact admission before settings; stale, queued stop and pressure preserve state\n";
-    std::cout << "PASS before SSE: one JSON error, 400 budget / 503 confirmed transient / 500 otherwise; resident intact\n";
-    // A new refusal after prefill must not publish the pending sample or
-    // invite an automatic retry of a turn that already changed state.
+    s.halted = false;
+    std::cout << "PASS an over-budget prompt, a queued stop and a stopping server change neither settings nor state\n";
+    // A stop after prefill must not publish the pending sample or invite an
+    // automatic retry of a turn that already changed state.
     Wire stopped(true);
     chat_meta_info_t late;
     s.answers = {model.encode_text("2").at(0)};
     TEST_REQUIRE(model.insert(late, input));
-    s.refusal = Refusal::Transient;
+    s.halted = true;
     std::ostringstream discard;
     stopped.failure([&] { model.generate(late, 2, discard); }, 500, true);
+    TEST_REQUIRE(measured().at("status") == "failed");
     TEST_REQUIRE(discard.str().empty() && !late.generated_tokens && !model.get_current_context_length());
     TEST_REQUIRE(!stopped.done && stopped.events.empty() && stopped.result.is_object());
-    s.refusal = Refusal::None;
+    s.halted = false;
 
     Wire interrupted(false);
     chat_meta_info_t pending;
@@ -620,10 +627,11 @@ void errors(AutoModel& model, Script& s) {
     s.answers = {model.encode_text("2").at(0)};
     TEST_REQUIRE(frontend.insert_text(pending, input, client.get_token(), configure));
     client.request_stop();
-    s.refusal = Refusal::HardStop;
+    s.halted = true;
     interrupted.failure([&] { model.generate(pending, 2, discard, [] { return true; }); }, 500, true);
+    TEST_REQUIRE(measured().at("status") == "failed");
     TEST_REQUIRE(discard.str().empty() && !pending.generated_tokens && !model.get_current_context_length());
-    s.refusal = Refusal::None;
+    s.halted = false;
     std::cout << "PASS simultaneous client and hard stop: 500 before settings and before first sample\n";
 
     Wire wire(true);
@@ -639,6 +647,8 @@ void errors(AutoModel& model, Script& s) {
     wire.sink.on_start({meta.prompt_tokens, meta.cached_prompt_tokens, {}});
     s.uncertain = true;
     wire.failure([&] { model.generate(meta, 2, out); }, 500, true);
+    const auto failure = measured();
+    TEST_REQUIRE(failure.at("status") == "failed" && failure.at("committed") == 1);
     TEST_REQUIRE(wire.result.is_null() && wire.done == 1 && wire.events.size() == 2);
     TEST_REQUIRE(wire.events[0].at("choices")[0].at("delta").at("content") == "2");
     TEST_REQUIRE(!model.get_current_context_length());
@@ -647,19 +657,13 @@ void errors(AutoModel& model, Script& s) {
     chat_meta_info_t again;
     RequireContains(RequireThrows<ModelRequestError>([&] { model.insert(again, input); }), "poisoned");
     TEST_REQUIRE(s.runs == runs + 1);
-    std::cout << "PASS late refusal before sample; uncertain after SSE: one delta, one 500, one DONE, no retry or reuse\n";
+    std::cout << "PASS late stop before sample; uncertain after SSE: one delta, one 500, one DONE, no retry or reuse\n";
 }
 } // namespace
 
 int main(int argc, char** argv) try {
     TEST_REQUIRE(argc == 2);
     const auto payload = json::parse(std::cin);
-    PackagePins pins{};
-    for (size_t i = 0; i < pins.size(); ++i) {
-        const auto& value = payload.at("synthetic_pins").at(kAssetNames[i]);
-        pins[i] = {value.at(0).get<uint64_t>(), value.at(1).get<std::string>()};
-    }
-    TEST_REQUIRE(pins[0].bytes == 1 && pins[1].bytes == 1);
     std::string folder;
     Script script;
     int preparations = 0, opens = 0;
@@ -673,21 +677,21 @@ int main(int argc, char** argv) try {
         TEST_REQUIRE(ctx.model_path == folder && ctx.frontend_provider == "flm-adaptive-hip");
         Files files;
         return Frontend::prepare(ctx, [&] {
-            files = std::make_shared<PackageFiles>(ctx.model_path, pins);
+            files = std::make_shared<PackageFiles>(ctx.model_path);
             return files;
         }, [&](Files held) {
             ++preparations;
             TEST_REQUIRE(files == held);
-            return std::make_unique<Generation>(Generation{std::move(held), folder, script});
+            return std::make_unique<Generation>(Generation{std::move(held), script});
         });
-    });
+    }, &measurements);
     auto& frontends = flm::frontend::FrontendRegistry::instance();
     TEST_REQUIRE(registry.has_provider("qwen4", "adaptive-moe", "flm-adaptive-hip"));
     RequireThrows<std::invalid_argument>([&] { frontends.create("qwen4", &script, "flm-adaptive-hip"); });
     json info;
     auto models = model_list::for_single_local(registry.backend_ids(), registry.provider_inventory());
     program_args_t args;
-    std::tie(folder, info) = discover(argv[1], payload.at("catalog").get<std::string>(), pins, frontends, models, args);
+    std::tie(folder, info) = discover(argv[1], payload.at("catalog").get<std::string>(), frontends, models, args);
     const auto family = info.at("details").at("family").get<std::string>();
     const auto provider = frontends.generation_provider(family, info.at("frontend_provider").get<std::string>());
     auto model = frontends.create(family, nullptr, provider);
@@ -718,11 +722,11 @@ int main(int argc, char** argv) try {
         return 0;
     }
     auto owner = startup();
-    TEST_REQUIRE(preparations == 1 && opens == 35 && owner.prefill_chunk == 512);
+    TEST_REQUIRE(preparations == 1 && opens == 7 && owner.prefill_chunk == 512);
     TEST_REQUIRE(owner.selection.backend == "adaptive-moe" && owner.selection.provider == provider);
     model = std::move(owner.engine);
     const auto warm = resolve_local_chat(models, args.model_tag, args.model_tag, "adaptive-moe");
-    TEST_REQUIRE(warm.selection.provider == provider && opens == 35 && preparations == 1);
+    TEST_REQUIRE(warm.selection.provider == provider && opens == 7 && preparations == 1);
     std::cout << "PASS dedicated startup and warm selection, one paired owner, no auxiliary or sentinel fallback\n";
     RequireThrows<std::invalid_argument>(load);
     RequireThrows<ModelRequestError>([&] { model->configure_parameter("enable_think", true); });
@@ -730,12 +734,37 @@ int main(int argc, char** argv) try {
     TEST_REQUIRE(model->configure_parameter("reasoning_effort", std::string("off")));
     std::cout << "PASS paired registries, seven early denials before file open, one prepare, no path tokenizer\n";
     turns(*model, script);
-    consumed_ids(*model, script);
     rounding(*model, script);
     cancel(*model, script);
     replay_guard(*model, script);
     stops(*model, script);
     errors(*model, script);
+    model.reset();
+    script.uncertain = false;
+    // Separate host owners, never simultaneously live. The ordinary owner
+    // must give the same reply with no telemetry; a bad readout on a new
+    // metered owner must not erase the already completed tile.
+    for (bool enabled : {false, true}) {
+        Frontend fresh(enabled ? &measurements : nullptr);
+        fresh.set_server_mode(true);
+        fresh.load_model(folder, info, -1, false, "adaptive-moe");
+        fresh.set_topk(1);
+        auto ask = question("Hello", 2);
+        chat_meta_info_t meta;
+        std::ostringstream out;
+        if (!enabled) {
+            script.answers = {fresh.encode_text("2").at(0), eos};
+            TEST_REQUIRE(fresh.generate_with_prompt(meta, ask, 2, out) == "2" && out.str() == "2");
+            TEST_REQUIRE(measurements.str().empty() && meta.generated_tokens == 2);
+        } else {
+            script.answers = {eos};
+            script.last_scores = {{1, std::numeric_limits<float>::infinity()}};
+            RequireThrows<ModelRequestError>([&] { fresh.generate_with_prompt(meta, ask, 2, out); });
+            const auto failed = measured(true);
+            TEST_REQUIRE(failed.at("status") == "failed" && failed.at("prefill_rows") == 24);
+            TEST_REQUIRE(failed.at("prefill_ns").is_null() && failed.at("committed") == 0);
+        }
+    }
     flm::file_access::SetOpenObserver({});
     return 0;
 } catch (const std::exception& e) {

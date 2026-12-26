@@ -427,6 +427,12 @@ protected:
 	                            std::function<bool()> is_cancelled,
 	                            const std::function<std::vector<int>(int, int)>& decode_batch,
 	                            const BorrowFloatLogits& borrow_logits);
+	/// Observe only accepted sample groups, before text decoding or a potentially blocking write.
+	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+	                            std::function<bool()> is_cancelled,
+	                            const std::function<std::vector<int>(int, int)>& decode_batch,
+	                            const BorrowFloatLogits& borrow_logits,
+	                            const std::function<void(std::span<const int>)>& on_commit);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
 	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at

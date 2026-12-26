@@ -48,20 +48,10 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 # ———————————————————————————————————————————————
 option(FLM_USE_HRX "Use the HRX amdxdna NPU runtime instead of XRT (0=XRT default, 1=HRX)" OFF)
 option(FLM_PORTABLE_BUILD "Build portable distribution with bundled runtime libraries" OFF)
-option(FLM_ENABLE_ADAPTIVE_MOE "Build the Windows Qwen4 adaptive MoE preflight (no qualified driver profile yet)" OFF)
-option(FLM_ADAPTIVE_STRIX_EXPERIMENT "Build the local supervised WP-73 Strix experiment (not a release build)" OFF)
-if(FLM_ADAPTIVE_STRIX_EXPERIMENT AND NOT FLM_ENABLE_ADAPTIVE_MOE)
-    message(FATAL_ERROR "The Strix experiment requires FLM_ENABLE_ADAPTIVE_MOE")
-endif()
+option(FLM_ENABLE_ADAPTIVE_MOE "Build the experimental Windows Qwen4 adaptive MoE backend (HIP, Radeon 890M/880M)" OFF)
 if(FLM_ENABLE_ADAPTIVE_MOE)
     if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
         message(FATAL_ERROR "FLM_ENABLE_ADAPTIVE_MOE requires 64-bit Windows")
-    endif()
-    set(FLM_ADAPTIVE_MANIFEST_SHA256 "" CACHE STRING "Independently verified SHA-256 of the exact adaptive_moe.json")
-    string(LENGTH "${FLM_ADAPTIVE_MANIFEST_SHA256}" _adaptive_digest_length)
-    if(NOT _adaptive_digest_length EQUAL 64 OR NOT FLM_ADAPTIVE_MANIFEST_SHA256 MATCHES "^[0-9a-f]+$"
-       OR FLM_ADAPTIVE_MANIFEST_SHA256 MATCHES "^0+$")
-        message(FATAL_ERROR "Set FLM_ADAPTIVE_MANIFEST_SHA256 to an independent lowercase SHA-256 pin")
     endif()
     set(FLM_HIPEP_INCLUDE_DIR "" CACHE PATH "HIP EP split ABI include directory")
     set(FLM_HIP_INCLUDE_DIR "" CACHE PATH "AMD HIP SDK include directory")
@@ -312,25 +302,13 @@ endif()
 
 add_executable(flm ${SOURCES} ${HEADERS})
 if(FLM_ENABLE_ADAPTIVE_MOE)
-    set(_adaptive_sources common/models/qwen4/adaptive/provider.cpp)
-    if(FLM_ADAPTIVE_STRIX_EXPERIMENT)
-        list(APPEND _adaptive_sources common/models/qwen4/adaptive/strix_experiment.cpp)
-    endif()
-    target_sources(flm PRIVATE ${_adaptive_sources})
+    target_sources(flm PRIVATE common/models/qwen4/adaptive/provider.cpp)
     target_compile_definitions(flm PRIVATE FLM_ENABLE_ADAPTIVE_MOE)
-    # Only these TUs consume the SDK. No HIP import library or startup DLL dependency.
-    set_source_files_properties(${_adaptive_sources} PROPERTIES
+    # Only this file uses the SDK headers. No HIP import library or startup DLL dependency.
+    set_source_files_properties(common/models/qwen4/adaptive/provider.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${FLM_HIPEP_INCLUDE_DIR};${FLM_HIP_INCLUDE_DIR}"
-        COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__;FLM_ADAPTIVE_MANIFEST_SHA256=\"${FLM_ADAPTIVE_MANIFEST_SHA256}\""
+        COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__"
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
-    if(FLM_ADAPTIVE_STRIX_EXPERIMENT)
-        # Append last: the call above replaces a source's whole definition list.
-        set_property(SOURCE
-            "${CMAKE_SOURCE_DIR}/src/main.cpp"
-            "${CMAKE_SOURCE_DIR}/server/rest_handler.cpp"
-            common/models/qwen4/adaptive/strix_experiment.cpp
-            APPEND PROPERTY COMPILE_DEFINITIONS FLM_ADAPTIVE_STRIX_EXPERIMENT)
-    endif()
 endif()
 if(WIN32)
     target_link_libraries(flm PRIVATE pdh)

@@ -11,7 +11,8 @@ using namespace flm::qwen4::adaptive;
 void prepare() {
     const auto matrix = lower_ple_prepare(PleTile::Projection);
     const auto taps = lower_ple_prepare(PleTile::Taps);
-    for (const auto& g : {matrix, taps}) {
+    const auto index_key = lower_ple_prepare(PleTile::IndexKey);
+    for (const auto& g : {matrix, taps, index_key}) {
         TEST_REQUIRE(g[0].role == HIPEP_BACKEND_ROLE_WEIGHT && !g[0].in_split);
         TEST_REQUIRE(g[0].nb[0] == 2 && g[1].nb[0] == 4 && g[1].type == 0);
         TEST_REQUIRE(g[0].ne[0] == g[1].ne[0] && g[0].ne[1] == g[1].ne[1]);
@@ -20,9 +21,12 @@ void prepare() {
     }
     TEST_REQUIRE(matrix[0].type == 30 && matrix[0].ne[0] == 2048 && matrix[0].ne[1] == 256);
     TEST_REQUIRE(taps[0].type == 1 && taps[0].ne[0] == 4 && taps[0].ne[1] == 8192);
+    TEST_REQUIRE(index_key[0].type == 30 && index_key[0].ne[0] == 2048 && index_key[0].ne[1] == 128);
+    TEST_REQUIRE(index_key[0].nb[3] == widen_bytes(PleTile::IndexKey) && matrix[0].nb[3] == widen_bytes(PleTile::Projection));
+    TEST_REQUIRE(taps[0].nb[3] == widen_bytes(PleTile::Taps));
     TEST_REQUIRE(matrix[0].nb[3] * 32 == 33554432 && matrix[0].nb[3] * 8 == 8388608);
     TEST_REQUIRE(taps[0].nb[3] == 65536 && taps[1].nb[1] == 16);
-    RequireThrows<std::invalid_argument>([] { lower_ple_prepare(static_cast<PleTile>(2)); });
+    RequireThrows<std::invalid_argument>([] { lower_ple_prepare(static_cast<PleTile>(3)); });
 }
 
 void layer() {

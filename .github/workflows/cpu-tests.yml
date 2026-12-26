@@ -507,6 +507,10 @@ jobs:
           cmake -S src/test/adaptive_moe -B build-adaptive-moe -DCMAKE_BUILD_TYPE=Release
           cmake --build build-adaptive-moe -j"$(nproc)"
           ctest --test-dir build-adaptive-moe --output-on-failure
+      - name: Check adaptive turn accounting without a server
+        run: python3 src/test/adaptive_moe/test_benchmark.py
+      - name: Check the opt-in live server script without a server
+        run: python3 src/test/openai_api_test/check_adaptive_moe_offline.py
       - name: Check out the pinned HIP EP public split header
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -520,10 +524,55 @@ jobs:
         run: |
           api="$PWD/hip-ep-api/lib/HipepBackend/include"
           echo "d23a9682ec85ad55363c31a3c131fa695048b175c4448b6343bb559a42415187  $api/hipep_backend.h" | sha256sum --check -
-          cmake -S src/test/adaptive_moe -B build-adaptive-moe -DFLM_HIPEP_INCLUDE_DIR="$api"
+          cmake -S src/test/adaptive_moe -B build-adaptive-moe -DFLM_HIPEP_INCLUDE_DIR="$api" \
+            -DFLM_HIP_INCLUDE_DIR="$PWD/src/test/adaptive_moe/stubs"
           cmake --build build-adaptive-moe -j"$(nproc)"
           ctest --test-dir build-adaptive-moe --output-on-failure
 
+  # The same on Windows, which alone builds the provider's session tests. The HIP declarations come
+  # from stubs/ and the runtime DLLs are fakes built here, so nothing can call HIP.
+  adaptive-moe-windows:
+    if: *not-swap-push
+    runs-on: windows-2025
+    env:
+      # The pinned hash is of the LF header.
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned HIP EP public split header
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ROCm/hip-ep
+          ref: 2ec5f789074d7c57f4782a789b2e46665c62c9ec
+          path: hip-ep-api
+          sparse-checkout: /lib/HipepBackend/include/hipep_backend.h
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Build and run the adaptive MoE tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $api = "$env:GITHUB_WORKSPACE/hip-ep-api/lib/HipepBackend/include"
+          $hash = (Get-FileHash -Algorithm SHA256 "$api/hipep_backend.h").Hash
+          if ($hash -ne "d23a9682ec85ad55363c31a3c131fa695048b175c4448b6343bb559a42415187") { throw "hipep_backend.h is $hash" }
+          cmake -S src/test/adaptive_moe -B build-adaptive-moe -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc /bigobj" "-DFLM_HIPEP_INCLUDE_DIR=$api" `
+            "-DFLM_HIP_INCLUDE_DIR=$env:GITHUB_WORKSPACE/src/test/adaptive_moe/stubs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-adaptive-moe --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-adaptive-moe --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   # Linux hip-ep installer: the usage lock that makes `flm uninstall hipep` refuse while a running flm has the
   # runtime loaded, lock release when that process dies, concurrent uninstalls, and what an uninstall leaves
   # behind. The OGA libraries are empty files and the download is a stub: no GPU, no network.

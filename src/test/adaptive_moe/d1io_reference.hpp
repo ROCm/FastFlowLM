@@ -116,8 +116,9 @@ class Witness {
     uint64_t token_base_ = 0;
     Bank bank_;
     size_t routes_ = 0, tokens_ = 0;
-    bool filling_ = false, used_read_ = false;
-    FileSlice last_read_{};
+    bool filling_ = false;
+    struct Read { FileSlice range; bool used; };
+    std::vector<Read> reads_; // of this layer, delivered or still being copied
     void *routed_out_ = nullptr, *shared_out_ = nullptr, *last_residual_ = nullptr;
 
     size_t step() const { return (routes_ - 1) / layers; }
@@ -180,9 +181,8 @@ public:
     void read(size_t shard, uint64_t offset, std::span<std::byte> bytes) {
         TEST_REQUIRE(bytes.size() % 32 == 0);
         if (filling_) {
-            TEST_REQUIRE(shard == 0 && (!last_read_.bytes || used_read_));
-            last_read_ = {offset, bytes.size()};
-            used_read_ = false;
+            TEST_REQUIRE(shard == 0);
+            reads_.push_back({{offset, bytes.size()}, false});
             ++activity_.at(step()).reads;
         }
         // Stamp the reused read page, not the destinations. Each possible
@@ -193,10 +193,12 @@ public:
     void upload(uintptr_t destination, std::span<const std::byte> bytes) {
         TEST_REQUIRE(filling_ && bytes.size() >= 32 && bytes.size() % 32 == 0);
         const auto tag = load<uint64_t>(bytes.data());
-        TEST_REQUIRE(last_read_.bytes >= bytes.size() && tag >= last_read_.offset &&
-                     tag - last_read_.offset <= last_read_.bytes - bytes.size());
+        const auto read = std::ranges::find_if(reads_, [&](const Read& r) {
+            return tag >= r.range.offset && tag + bytes.size() <= r.range.offset + r.range.bytes;
+        });
+        TEST_REQUIRE(read != reads_.end());
         TEST_REQUIRE(load<uint64_t>(bytes.data(), bytes.size() - 32) == tag + bytes.size() - 32);
-        used_read_ = true;
+        read->used = true;
         auto& counts = activity_.at(step());
         ++counts.uploads;
         if (!bank_.insert_or_assign(destination, FileSlice{tag, bytes.size()}).second) ++counts.overwrites;
@@ -226,11 +228,11 @@ public:
                 store(ids, offset, expert(step(), layer(), row, rank));
                 store(coefficients, offset, coefficient(rank));
             }
-        last_read_ = {};
+        reads_.clear();
         filling_ = true;
     }
     void routed(size_t rows, const Planes& planes, const void* ids, const void* coefficients, void* out) {
-        TEST_REQUIRE(filling_ && rows == widths.at(step()) && (!last_read_.bytes || used_read_));
+        TEST_REQUIRE(filling_ && rows == widths.at(step()) && std::ranges::all_of(reads_, &Read::used));
         filling_ = false;
         for (size_t row = 0; row < rows; ++row) {
             const auto bound = observe(bank_, planes, load<std::array<int32_t, 8>>(ids, row * 32),

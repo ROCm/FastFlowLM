@@ -9,7 +9,9 @@
 
 namespace flm::qwen4::adaptive {
 
-enum class Layout { D1io, Cio };
+/// The value is the number of last layers whose experts all stay on the GPU.
+/// Any count up to the late layers is valid; the product loads D1io.
+enum class Layout { D1io = 0, Cio = 4 };
 
 inline constexpr int kRoutedLayers = 40, kEarlyLayers = 8, kExpertsPerLayer = 256;
 inline constexpr uint64_t kHotBankBytes = 1ULL << 30;
@@ -35,13 +37,13 @@ enum class RoutedGroup { Early = 0, Late = kEarlyLayers, Resident = kRoutedLayer
 
 class RoutedLayout {
     static constexpr RoutedGroup all[] = {RoutedGroup::Early, RoutedGroup::Late, RoutedGroup::Resident};
-    constexpr int cold_layers() const { return id == Layout::Cio ? 36 : kRoutedLayers; }
+    constexpr int cold_layers() const { return kRoutedLayers - static_cast<int>(id); }
 
 public:
     const Layout id;
 
     explicit constexpr RoutedLayout(Layout layout) : id(layout) {
-        if (id != Layout::D1io && id != Layout::Cio) throw std::invalid_argument("invalid Qwen4 routed layout");
+        if (static_cast<int>(id) < 0 || cold_layers() < kEarlyLayers) throw std::invalid_argument("invalid Qwen4 routed layout");
     }
 
     constexpr RoutedGroup group(int layer) const {
@@ -57,8 +59,8 @@ public:
     constexpr uint64_t resident_bytes() const { return (kRoutedLayers - cold_layers()) * kLateLayerBytes; }
 
     constexpr size_t compile_budget(size_t rows) const {
-        // Two load tiles, token, PLE and head; eleven common splits per width.
-        return 5 + rows * (11 + groups().size());
+        // Two load tiles and the head; thirteen common splits per width.
+        return 3 + rows * (13 + groups().size());
     }
 };
 

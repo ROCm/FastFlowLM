@@ -25,14 +25,15 @@ public:
         // The last 243 rows of the 248320-row table are tokenizer padding.
         return Iq4Window(std::array{id}, kTextRows, 14806671456ULL);
     }
-    static Iq4Window ple(const std::array<int32_t, 16>& ids) {
+    static constexpr Iq4Window ple(const std::array<int32_t, 16>& ids) {
         return Iq4Window(ids, 160003584, 192);
     }
 
     /// Plan the 16 file reads for one token. The caller supplies preceding
-    /// consumed IDs in chronological order, including any earlier chunks.
+    /// consumed IDs in chronological order. Only the last two matter, even
+    /// across tiles or after replay. Position limits belong to admission.
     /// This is address calculation only: HIP EP decodes the packed rows.
-    static Iq4Window ple_for(int32_t current, std::span<const int32_t> prior) {
+    static constexpr Iq4Window ple_for(int32_t current, std::span<const int32_t> prior) {
         // Pinned qwen4exp.ple metadata. The last 498 storage rows are padding.
         constexpr uint64_t multipliers[] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
         constexpr int32_t offsets[] = {
@@ -40,8 +41,8 @@ public:
             80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747,
             160003086};
         constexpr int32_t boundary = 248044; // PLE history cut, not the Chat end-of-turn ID
-        if (current < 0 || current >= kTextRows || prior.size() >= 2048)
-            throw std::invalid_argument("invalid Qwen4 PLE token or position");
+        if (current < 0 || current >= kTextRows)
+            throw std::invalid_argument("invalid Qwen4 PLE token");
         std::array<int32_t, 16> rows{};
         uint64_t mixed = multipliers[0] * current;
         bool cut = false;
@@ -59,16 +60,16 @@ public:
     int shard() const { return table_rows_ == 1 ? 0 : 1; }
     int64_t table_rows() const { return static_cast<int64_t>(table_rows_); }
     int64_t width() const { return 2048 / table_rows(); }
-    std::span<const Read> reads() const { return {reads_.data(), unique_}; }
+    constexpr std::span<const Read> reads() const { return {reads_.data(), unique_}; }
     // Four streams start with the same token embedding. Select the sole
     // packed row four times, not four file reads or four packed weights.
-    std::span<const int32_t> indices() const {
+    constexpr std::span<const int32_t> indices() const {
         return {indices_.data(), table_rows_ == 1 ? 4 : table_rows_};
     }
 
 private:
     template<size_t N>
-    Iq4Window(const std::array<int32_t, N>& ids, int32_t limit, uint64_t base) : table_rows_(N) {
+    constexpr Iq4Window(const std::array<int32_t, N>& ids, int32_t limit, uint64_t base) : table_rows_(N) {
         static_assert(N == 1 || N == 16);
         constexpr uint64_t bytes = 1152 / N; // 18 bytes per block of 32 values
         for (size_t i = 0; i < N; ++i) {

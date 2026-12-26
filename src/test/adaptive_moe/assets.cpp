@@ -1,5 +1,5 @@
 /// \file assets.cpp
-/// \brief A manifest cannot approve itself. Use only synthetic package bytes.
+/// \brief The package marker, its sizes and the held handles. Use only synthetic package bytes.
 #include "models/qwen4/adaptive/manifest.hpp"
 #include "../phi4_core/test_support.hpp"
 
@@ -18,7 +18,7 @@ namespace {
 using namespace flm::qwen4::adaptive;
 using Json = nlohmann::json;
 
-// Independent hashlib.sha256 vectors. The first crosses a read boundary.
+// Real hashlib.sha256 values of the fixture. Nothing here recomputes them.
 const PackagePins pins{{
     {65537, "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430"},
     {4, "353618e7a5e2d83c0a41fd98429deb332b22f6c1848c4ef421cf6f55245784be"},
@@ -35,8 +35,14 @@ Json manifest(const PackagePins& expected) {
     return doc;
 }
 
-void reject(const std::string& doc, const PackagePins& expected = pins) {
-    RequireContains(RequireThrows<std::runtime_error>([&] { validate_manifest(doc, expected); }),
+void accept(const std::string& doc, const PackagePins& expected) {
+    const auto found = parse_inventory(doc);
+    for (size_t i = 0; i < found.size(); ++i)
+        TEST_REQUIRE(found[i].bytes == expected[i].bytes && found[i].sha256 == expected[i].sha256);
+}
+
+void reject(const std::string& doc) {
+    RequireContains(RequireThrows<std::runtime_error>([&] { parse_inventory(doc); }),
                     "adaptive_moe.json");
 }
 
@@ -44,8 +50,8 @@ void closed_schema() {
     auto large = pins;
     large[0].bytes = 15092736096ULL;
     large[1].bytes = 11520258240ULL;
-    validate_manifest(manifest(large).dump(2), large);
-    validate_manifest(manifest(pins).dump(), pins);
+    accept(manifest(large).dump(2), large);
+    accept(manifest(pins).dump(), pins);
     for (const auto& pointer : {"/version", "/format", "/files", "/files/config.json",
                                 "/files/config.json/bytes", "/files/config.json/sha256"}) {
         for (const auto& value : Json::array({nullptr, true, "1", 1.0, 2.0, 0, -1, 1e30, Json::array()})) {
@@ -64,18 +70,13 @@ void closed_schema() {
     doc["files"]["../config.json"] = doc["files"]["config.json"];
     doc["files"].erase("config.json");
     reject(doc.dump());
-    doc = manifest(pins);
-    std::swap(doc["files"][kAssetNames[0]], doc["files"][kAssetNames[1]]);
-    reject(doc.dump());
     for (size_t i = 0; i < pins.size(); ++i) {
         doc = manifest(pins);
         doc["files"].erase(kAssetNames[i]);
         reject(doc.dump());
         auto other = pins;
-        other[i].sha256[0] = 'a';
-        reject(manifest(other).dump());
         other[i].sha256 = std::string(64, 'G');
-        reject(manifest(other).dump(), other);
+        reject(manifest(other).dump());
     }
 }
 
@@ -93,7 +94,7 @@ void wire_format() {
     reject(std::string(1000, '[') + std::string(1000, ']'));
     auto padded = good;
     padded.resize(4096, ' ');
-    validate_manifest(padded, pins);
+    accept(padded, pins);
     reject(padded + " ");
 }
 
@@ -124,23 +125,6 @@ struct Fixture {
     }
 };
 
-void inventory_pin() {
-    Fixture f;
-    // Independently computed over the exact marker bytes, not its normalized DOM.
-    const std::string digest = "41842a8874ed716ec7410e1fbf11d3c17b7d8c8037013aa698acb46ad9e829d4";
-    const auto read = [&] { return PackageFiles::pinned_inventory(f.path, digest); };
-    const auto found = read();
-    validate_manifest(manifest(pins).dump(), found);
-    auto replacement = pins;
-    replacement[0].sha256[0] = 'a';
-    for (const auto& text : {manifest(replacement).dump(), manifest(pins).dump() + " "}) {
-        f.put("adaptive_moe.json", text);
-        RequireContains(RequireThrows<std::runtime_error>(read), "untrusted adaptive_moe.json");
-    }
-    f.put("adaptive_moe.json", std::string(kManifestLimit + 1, 'a'));
-    RequireContains(RequireThrows<std::runtime_error>(read), "size");
-}
-
 void preview() {
     Fixture f;
     auto& formats = flm::catalog::local_package_formats();
@@ -150,7 +134,7 @@ void preview() {
         flm::catalog::LocalPackageFormat& format;
         ~Reset() { format.read = nullptr; }
     } reset{*it};
-    it->read = CatalogReader{pins};
+    it->read = CatalogReader{};
     const auto inspect = [&] { return flm::catalog::build_local_model_entry(f.path, "qwen4", ""); };
     const auto released = [&](const char* stage) {
         const auto h = CreateFileW((f.path / "adaptive_moe.json").c_str(), GENERIC_WRITE, 0,
@@ -198,33 +182,30 @@ void preview() {
         RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry(folder, bad); });
         RequireThrows<std::invalid_argument>([&] { CatalogReader::check_entry("elsewhere", info); });
         released("after discovery");
-        RequireThrows<std::system_error>([&] { PackageFiles denied(f.path, pins); });
+        RequireThrows<std::system_error>([&] { PackageFiles denied(f.path); });
         released("after denied content access");
     }
     f.put(kAssetNames[1], "bad!");
-    inspect(); // same size; no false claim of a payload hash at discovery
+    inspect(); // same size: other bytes are not detected here, nor claimed to be
     released("after second discovery");
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "SHA-256");
-    released("after wrong digest");
     f.put(kAssetNames[1], "short");
     RequireContains(RequireThrows<std::runtime_error>(inspect), "size");
     released("after wrong length");
     f.put(kAssetNames[1], "ple!");
     auto other = pins;
-    other[0].sha256[0] = '9';
+    ++other[0].bytes;
     f.put("adaptive_moe.json", manifest(other).dump());
-    RequireContains(RequireThrows<std::runtime_error>(inspect), "adaptive_moe.json");
-    released("after unknown manifest");
+    RequireContains(RequireThrows<std::runtime_error>(inspect), "size");
+    released("after a manifest for another size");
     f.put("adaptive_moe.json", std::string(4097, ' '));
     RequireContains(RequireThrows<std::runtime_error>(inspect), "size");
     released("after oversized manifest");
 }
 
 void generation() {
-    Fixture original, copy;
+    Fixture original;
     {
-        const PackageFiles held(original.path, pins);
-        held.check_current(original.path);
+        const PackageFiles held(original.path);
         RequireThrows<std::invalid_argument>([&] { held.directory(); });
         TEST_REQUIRE(held.text("chat_template.jinja") == "{{ messages }}\n");
         TEST_REQUIRE(held.text("tokenizer.json") == "{\"vocab\":[]}");
@@ -239,18 +220,9 @@ void generation() {
             fs::rename(path, original.path / "other", ec);
             TEST_REQUIRE(ec);
         }
-        // Same contents and sizes, distinct file objects. Equal digests are not a warm hit.
-        RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(copy.path); }), "changed");
-        held.check_current(original.path);
     }
-    original.put("config.json", "[]");
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(original.path, pins); }), "SHA-256");
-    original.put("config.json", "{}");
-    original.put(kAssetNames[0], std::string(65536, 'a') + 'b');
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(original.path, pins); }), "SHA-256");
-    // All size checks must finish before hashing even the first shard.
     original.put("chat_template.jinja", "x");
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(original.path, pins); }), "size");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(original.path); }), "size");
 }
 
 void fail_closed() {
@@ -258,40 +230,27 @@ void fail_closed() {
     std::stop_source stopped;
     stopped.request_stop();
     RequireContains(RequireThrows<std::runtime_error>([&] {
-        PackageFiles bad(f.path, pins, stopped.get_token());
+        PackageFiles bad(f.path, stopped.get_token());
     }), "cancel");
     f.put("adaptive_moe.json", std::string(4097, ' '));
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "size");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path); }), "size");
     f.put("adaptive_moe.json", manifest(pins).dump());
     fs::rename(f.path / "tokenizer.json", f.path / "unused");
-    RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); });
+    RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path); });
     TEST_REQUIRE(fs::create_directory(f.path / "tokenizer.json"));
-    RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); });
+    RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path); });
 }
 
-void warm_reentry() {
+void conflicts() {
     Fixture f;
-    // Six names resolve to the original objects. Only the final text file
-    // differs in identity, not bytes. A shard-only warm check would miss it.
-    const auto alias = f.path / "alias";
-    TEST_REQUIRE(fs::create_directory(alias));
-    for (const auto* name : {"adaptive_moe.json", kAssetNames[0], kAssetNames[1],
-                             "config.json", "tokenizer.json", "tokenizer_config.json"})
-        fs::create_hard_link(f.path / name, alias / name);
-    const auto* last = "chat_template.jinja";
-    TEST_REQUIRE(fs::copy_file(f.path / last, alias / last));
-    const PackageFiles held(f.path, pins);
-    RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(alias); }), last);
     f.put("genai_config.json", "{}");
-    RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(f.path); }), "genai_config.json");
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "genai_config.json");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path); }), "genai_config.json");
     fs::rename(f.path / "genai_config.json", f.path / "model.q4nx");
     // Even in this standalone target, with no NPU reader registered.
-    RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(f.path); }), "model.q4nx");
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles::inspect(f.path, pins); }), "model.q4nx");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles::inspect(f.path); }), "model.q4nx");
     fs::rename(f.path / "model.q4nx", f.path / "unused");
     TEST_REQUIRE(fs::create_directory(f.path / "model.q4nx"));
-    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "model.q4nx");
+    RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path); }), "model.q4nx");
 }
 
 void direct() {
@@ -304,7 +263,7 @@ void direct() {
     f.put(kAssetNames[0], bytes);
     f.put(kAssetNames[1], std::string(8192, 'p'));
     f.put("adaptive_moe.json", manifest(expected).dump());
-    auto held = std::make_shared<PackageFiles>(f.path, expected);
+    auto held = std::make_shared<PackageFiles>(f.path);
     std::weak_ptr<const PackageFiles> lifetime = held;
     for (const DWORD limit : std::array<DWORD, 2>{0, INFINITE}) {
         RequireThrows<std::invalid_argument>([&] { ReadQueue<DirectReads> bad(held, limit, 1000u); });
@@ -335,15 +294,14 @@ void direct() {
                 TEST_REQUIRE(std::ranges::all_of(data, [](auto b) { return b == std::byte{'p'}; }));
                 return Drain::Complete;
             }) == Drain::Complete);
-        std::array<std::byte, 1152> packed;
-        packed.fill(std::byte{255});
+        std::array<std::byte, 1152> packed{};
         const auto ple = Iq4Window::ple({57, 54, 0, 57});
-        TEST_REQUIRE(read_window(queue, ple, packed, Condition::Normal, {}) == Drain::Complete);
+        TEST_REQUIRE(read_rows(queue, 1, ple.reads(), packed, Condition::Normal, {}) == Drain::Complete);
         TEST_REQUIRE(queue.submitted_bytes() == 8192);
         for (size_t i = 0; i < packed.size(); ++i)
             TEST_REQUIRE(packed[i] == (i < 3 * 72 ? std::byte{'p'} : std::byte{}));
 
-        // Stop with one more submission outstanding, even on a fast local disk
+        // Stop with submissions outstanding, even on a fast local disk
         // where CancelIoEx can race a successful completion.
         std::stop_source stop;
         TEST_REQUIRE(queue.read(0, ranges, Condition::Normal, stop.get_token(),
@@ -351,7 +309,7 @@ void direct() {
                 stop.request_stop();
                 return check(range, data);
             }) == Drain::Cancelled);
-        TEST_REQUIRE(delivered == 5 && queue.submitted_bytes() == 12288);
+        TEST_REQUIRE(delivered == 5 && queue.submitted_bytes() == 28672);
         TEST_REQUIRE(queue.read(0, ranges, Condition::Pressure, {}, check) == Drain::Complete);
         TEST_REQUIRE(delivered == 9);
     }
@@ -361,14 +319,13 @@ void direct() {
 } // namespace
 
 int main() {
-    RunTest(closed_schema, "versioned six-role manifest, 64-bit lengths and independent SHA-256 pins");
+    RunTest(closed_schema, "versioned six-role manifest, 64-bit lengths and SHA-256 spelling");
     RunTest(wire_format, "bound raw metadata and reject duplicate keys, deep structure and hidden tails");
 #ifdef _WIN32
-    RunTest(inventory_pin, "exact external marker pin, no self-approval or canonicalization");
-    RunTest(preview, "catalog preview without asset data rights, pinned roles, exact lengths and no hash credit");
-    RunTest(generation, "held Windows files: warm identity, denied writes/renames and corrupt final byte");
+    RunTest(preview, "catalog preview without asset data rights, exact lengths and no hash claim");
+    RunTest(generation, "held Windows files deny writes and renames; a wrong size is refused");
     RunTest(fail_closed, "cancel, oversized manifest, missing asset and non-file leave no active generation");
-    RunTest(warm_reentry, "refuse a replaced template or a new conflicting marker on warm re-entry");
+    RunTest(conflicts, "refuse a folder that also carries another package marker");
     RunTest(direct, "held synthetic shards: direct overlapped reads, EOF guard, stop, drain and reuse");
 #endif
 }

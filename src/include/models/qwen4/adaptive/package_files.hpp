@@ -1,11 +1,10 @@
 /// \file package_files.hpp
-/// \brief Windows read leases for one independently pinned package generation.
+/// \brief Windows read handles for one local package, held until the last read drains.
 #pragma once
 
 #include "AutoModel/local_model_adaptive.hpp"
 #include "models/qwen4/adaptive/directory.hpp"
 #include "models/qwen4/adaptive/manifest.hpp"
-#include "picosha2.h"
 #include "utils/file_access.hpp"
 
 #include <windows.h>
@@ -19,22 +18,17 @@
 namespace flm::qwen4::adaptive {
 
 /// Single owner. Hold the marker and all six files through the last drain.
-/// Metadata reopens check the requested names, never supply execution data.
+/// Sharing only reads keeps the files and their folder from being changed or
+/// renamed, so nothing here is reopened or hashed again.
 class PackageFiles {
     friend class DirectReads;
     using Path = std::filesystem::path;
     struct Close {
         void operator()(HANDLE h) const noexcept { CloseHandle(h); }
     };
-    struct Identity {
-        uint64_t volume, bytes;
-        std::array<unsigned char, 16> id;
-        int64_t written, changed;
-        bool operator==(const Identity&) const = default;
-    };
     struct File {
         std::unique_ptr<void, Close> handle;
-        Identity identity{};
+        uint64_t bytes = 0;
 
         void open(const Path& path, DWORD access) {
             file_access::ObserveOpen(path);
@@ -47,34 +41,29 @@ class PackageFiles {
                 throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
                                         "cannot pin Qwen4 package file");
             handle.reset(h);
-            FILE_ID_INFO key{};
             FILE_STANDARD_INFO size{};
-            FILE_BASIC_INFO times{};
+            FILE_ATTRIBUTE_TAG_INFO tag{};
             if (GetFileType(h) != FILE_TYPE_DISK ||
-                !GetFileInformationByHandleEx(h, FileIdInfo, &key, sizeof(key)) ||
                 !GetFileInformationByHandleEx(h, FileStandardInfo, &size, sizeof(size)) ||
-                !GetFileInformationByHandleEx(h, FileBasicInfo, &times, sizeof(times)) ||
+                !GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
                 size.Directory || size.DeletePending || size.EndOfFile.QuadPart < 0 ||
-                (times.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 throw std::runtime_error("cannot identify regular Qwen4 package file");
-            identity = {key.VolumeSerialNumber, static_cast<uint64_t>(size.EndOfFile.QuadPart), {},
-                        times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart};
-            std::copy_n(key.FileId.Identifier, identity.id.size(), identity.id.begin());
+            bytes = static_cast<uint64_t>(size.EndOfFile.QuadPart);
         }
 
-        // Synchronous preparation reads only. Always specify the offset, even
-        // on a repeated text read after hashing the file through EOF.
-        void read(uint64_t offset, void* out, DWORD bytes) const {
+        // Synchronous preparation reads only. Always specify the offset.
+        void read(uint64_t offset, void* out, DWORD count) const {
             OVERLAPPED at{};
             at.Offset = static_cast<DWORD>(offset);
             at.OffsetHigh = static_cast<DWORD>(offset >> 32);
             DWORD got = 0;
-            if (!ReadFile(handle.get(), out, bytes, &got, &at) || got != bytes)
+            if (!ReadFile(handle.get(), out, count, &got, &at) || got != count)
                 throw std::runtime_error("incomplete Qwen4 package read");
         }
 
         std::string text() const {
-            std::string data(static_cast<size_t>(identity.bytes), '\0');
+            std::string data(static_cast<size_t>(bytes), '\0');
             read(0, data.data(), static_cast<DWORD>(data.size()));
             return data;
         }
@@ -87,7 +76,6 @@ class PackageFiles {
         return i == marker ? catalog::kAdaptiveMoeMarker : kAssetNames[i];
     }
 
-    // A second marker can appear even while the seven leases are intact.
     // The two competing formats are conflicts even if this translation
     // unit's executable does not link their readers. Never invoke a reader.
     static void check_exclusive(const Path& folder) {
@@ -111,21 +99,18 @@ class PackageFiles {
     }
 
     // Keep the owner in the caller so that even a partial open unwinds
-    // every lease before a failed discovery/load returns to its caller.
-    static void open_names(Handles& files, const Path& folder, const PackagePins& trusted,
-                           DWORD access, std::stop_token stop) {
+    // every handle before a failed discovery or load returns to its caller.
+    static void open_names(Handles& files, const Path& folder, DWORD access, std::stop_token stop) {
         check_stop(stop);
         check_exclusive(folder);
         auto& manifest = files[marker];
         manifest.open(folder / name(marker), GENERIC_READ);
-        if (manifest.identity.bytes > kManifestLimit)
-            throw std::runtime_error("invalid adaptive_moe.json size");
-        validate_manifest(manifest.text(), trusted);
+        if (manifest.bytes > kManifestLimit) throw std::runtime_error("invalid adaptive_moe.json size");
+        const auto listed = parse_inventory(manifest.text());
         for (size_t i = 0; i < marker; ++i) {
             check_stop(stop);
             files[i].open(folder / name(i), access);
-            const auto bytes = files[i].identity.bytes;
-            if (bytes != trusted[i].bytes || (i >= 2 && bytes > 16 * 1024 * 1024))
+            if (files[i].bytes != listed[i].bytes || (i >= 2 && files[i].bytes > 16 * 1024 * 1024))
                 throw std::runtime_error(std::string("wrong Qwen4 file size: ") + name(i));
         }
     }
@@ -134,60 +119,21 @@ public:
     PackageFiles(const PackageFiles&) = delete;
     PackageFiles& operator=(const PackageFiles&) = delete;
 
-    /// Only a build-supplied digest may authorize this inventory. Check the
-    /// raw marker before interpreting it; inspect and load recheck all roles.
-    static PackagePins pinned_inventory(const Path& folder, std::string_view digest) {
-        File file;
-        file.open(folder / name(marker), GENERIC_READ);
-        if (!file.identity.bytes || file.identity.bytes > kManifestLimit)
-            throw std::runtime_error("invalid adaptive_moe.json size");
-        const auto raw = file.text();
-        if (picosha2::hash256_hex_string(raw) != digest)
-            throw std::runtime_error("untrusted adaptive_moe.json");
-        return parse_inventory(raw);
-    }
-
-    /// Transient catalog check only: no asset data rights, no generation or
-    /// hash credit. Load must independently authenticate all six objects.
-    static void inspect(const Path& folder, const PackagePins& trusted) {
+    /// Catalog check only: names and sizes, no asset data rights.
+    static void inspect(const Path& folder) {
         Handles temporary;
-        open_names(temporary, folder, trusted, FILE_READ_ATTRIBUTES, {});
+        open_names(temporary, folder, FILE_READ_ATTRIBUTES, {});
     }
 
-    /// Requires separate load-phase admission, including file-cache charges.
-    /// Never call this as part of discovery or on a warm request.
-    PackageFiles(const Path& folder, const PackagePins& trusted, std::stop_token stop = {}) {
-        open_names(files_, folder, trusted, GENERIC_READ, stop);
-        std::array<unsigned char, 65536> buffer;
-        for (size_t i = 0; i < marker; ++i) {
-            picosha2::hash256_one_by_one hash;
-            for (uint64_t pos = 0; pos < trusted[i].bytes;) {
-                check_stop(stop);
-                const auto n = static_cast<DWORD>(std::min<uint64_t>(buffer.size(), trusted[i].bytes - pos));
-                files_[i].read(pos, buffer.data(), n);
-                hash.process(buffer.begin(), buffer.begin() + n);
-                pos += n;
-            }
-            hash.finish();
-            if (picosha2::get_hash_hex_string(hash) != trusted[i].sha256)
-                throw std::runtime_error(std::string("Qwen4 SHA-256 mismatch: ") + name(i));
-        }
-        check_current(folder);
-        check_stop(stop);
-    }
-
-    void check_current(const Path& folder) const {
-        check_exclusive(folder);
-        for (size_t i = 0; i < files_.size(); ++i) {
-            File current;
-            current.open(folder / name(i), FILE_READ_ATTRIBUTES);
-            if (current.identity != files_[i].identity)
-                throw std::runtime_error(std::string("Qwen4 package file changed: ") + name(i));
-        }
+    /// Damaged bytes in a file of the listed size are not found here; compare
+    /// the SHA-256 values in adaptive_moe.json for that. directory() below
+    /// checks the headers, which name one exact GGUF release.
+    explicit PackageFiles(const Path& folder, std::stop_token stop = {}) {
+        open_names(files_, folder, GENERIC_READ, stop);
     }
 
     GgufDirectory directory(std::stop_token stop = {}) const {
-        return GgufDirectory({files_[0].identity.bytes, files_[1].identity.bytes},
+        return GgufDirectory({files_[0].bytes, files_[1].bytes},
             [&](size_t i, uint64_t offset, std::span<unsigned char> out) {
                 files_[i].read(offset, out.data(), static_cast<DWORD>(out.size()));
             }, stop);

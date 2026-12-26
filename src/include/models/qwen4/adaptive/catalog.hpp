@@ -1,5 +1,5 @@
 /// \file catalog.hpp
-/// \brief Metadata-only reader for an independently pinned package. Not a provider registration.
+/// \brief Metadata-only reader for an adaptive package. Not a provider registration.
 #pragma once
 
 #include "models/qwen4/adaptive/attention.hpp"
@@ -8,8 +8,6 @@
 namespace flm::qwen4::adaptive {
 
 struct CatalogReader {
-    PackagePins trusted;
-
     static std::set<std::string> names() {
         std::set<std::string> files{kAssetNames.begin(), kAssetNames.end()};
         files.insert(catalog::kAdaptiveMoeMarker);
@@ -44,7 +42,7 @@ struct CatalogReader {
     }
 
     catalog::LocalPackageFacts operator()(const std::filesystem::path& folder, const std::string&) const {
-        PackageFiles::inspect(folder, trusted);
+        PackageFiles::inspect(folder);
         catalog::LocalPackageFacts facts;
         facts.files = names();
         facts.package_limit = attention_capacity;

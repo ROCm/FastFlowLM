@@ -1223,6 +1223,14 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
                                        std::function<bool()> is_cancelled,
                                        const std::function<std::vector<int>(int, int)>& decode_batch,
                                        const BorrowFloatLogits& borrow_logits) {
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), decode_batch, borrow_logits, {});
+}
+
+std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                       std::function<bool()> is_cancelled,
+                                       const std::function<std::vector<int>(int, int)>& decode_batch,
+                                       const BorrowFloatLogits& borrow_logits,
+                                       const std::function<void(std::span<const int>)>& on_commit) {
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -1238,6 +1246,7 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
     this->token_history.push_back(this->last_token);
     // the sample insert() took is the reply's first token, and counts toward the limit
     meta_info.generated_tokens++;
+    if (on_commit) on_commit({&last_sampled_token, 1});
     if (this->is_normal_token(last_sampled_token) && last_sampled_token != -1){
         std::string token_str = this->token_text(last_sampled_token);
         result += token_str;
@@ -1285,6 +1294,8 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             batch = decode_batch(last_sampled_token, budget);
             if (!batch.empty()) {
                 this->profiler_list[DECODING_TIME].stop(batch.size());
+                // The decoder returns the accepted group, never its proposals.
+                if (on_commit) on_commit(batch);
                 const auto sampling_after = this->profiler_list[SAMPLING_TIME].get_total_time();
                 const double sampling_delta_us =
                     time_utils::cast_to_us(sampling_after).first - time_utils::cast_to_us(sampling_before).first;
@@ -1309,6 +1320,7 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             this->profiler_list[SAMPLING_TIME].start();
             sampled_token = this->_sample(y, meta_info, 0, borrow_logits);
             this->profiler_list[SAMPLING_TIME].stop(1);
+            if (on_commit) on_commit({&sampled_token, 1});
         }
         this->total_tokens++;
         last_sampled_token = sampled_token;

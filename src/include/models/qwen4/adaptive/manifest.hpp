@@ -1,5 +1,5 @@
 /// \file manifest.hpp
-/// \brief Metadata for a single Qwen4 UD-IQ2_M generation, never a source of trust.
+/// \brief The file list of a Qwen4 UD-IQ2_M package: names, sizes and SHA-256 for a check on request.
 #pragma once
 
 #include "nlohmann/json.hpp"
@@ -25,7 +25,6 @@ struct AssetPin {
 };
 using PackagePins = std::array<AssetPin, kAssetNames.size()>;
 
-/// Decode only. These values convey no authority without an external pin.
 inline PackagePins parse_inventory(std::string_view raw) {
     using Json = nlohmann::json;
     using Event = Json::parse_event_t;
@@ -64,15 +63,6 @@ inline PackagePins parse_inventory(std::string_view raw) {
             throw std::runtime_error(std::string("invalid adaptive_moe.json entry: ") + kAssetNames[i]);
     }
     return pins;
-}
-
-/// Compare with a separately qualified set, not values taken from this folder.
-inline void validate_manifest(std::string_view raw, const PackagePins& trusted) {
-    const auto actual = parse_inventory(raw);
-    for (size_t i = 0; i < trusted.size(); ++i) {
-        if (actual[i].bytes != trusted[i].bytes || actual[i].sha256 != trusted[i].sha256)
-            throw std::runtime_error(std::string("unrecognized adaptive_moe.json entry: ") + kAssetNames[i]);
-    }
 }
 
 } // namespace flm::qwen4::adaptive

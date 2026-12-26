@@ -2,13 +2,13 @@
 /// \brief One fixed expert bank per authenticated Qwen4 package generation.
 #pragma once
 
-#include "models/qwen4/adaptive/admission.hpp"
 #include "models/qwen4/adaptive/execution.hpp"
 #include "models/qwen4/adaptive/layout.hpp"
 #include "models/qwen4/adaptive/routed_ir.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <optional>
 #include <tuple>
 
 namespace flm::qwen4::adaptive {
@@ -86,8 +86,9 @@ class FixedBank {
     using Mapping = std::array<Assignment, kExpertsPerLayer>;
 
     // Pin all hits first, including those appearing after the first miss.
+    // `busy` is a ticket whose slots a kernel may still read.
     Mapping assign(const std::vector<Entry>& bank, int layer, std::span<const int> order,
-                   Phase phase, bool optional, Condition pressure) const {
+                   Phase phase, bool optional, Condition pressure, uint64_t busy = 0) const {
         Mapping result{};
         if (order.empty() || bank.empty()) return result;
         std::bitset<kExpertsPerLayer> wanted;
@@ -106,6 +107,8 @@ class FixedBank {
             if (id >= 0 && id < kExpertsPerLayer && wanted.test(id)) {
                 result[id] = {static_cast<int>(i), true};
                 --missing;
+            } else if (busy && entry.last == busy) {
+                continue;
             } else if (!optional || (pressure == Condition::Normal &&
                                      (phase == Phase::Decode || !recent(entry)))) {
                 victims.push_back(static_cast<int>(i));
@@ -135,6 +138,23 @@ public:
     /// The borrowed dispatch is valid up to finish(), not across requests.
     const Dispatch& begin(int layer, const Weights& weights, std::span<const Pick> input,
                           Phase phase, Condition pressure) {
+        return begin(layer, weights, input, phase, pressure, 0);
+    }
+
+    /// Every expert of a layer, before its router has chosen. The kernels of
+    /// the dispatch before this one may still run, so its slots stay. Only the
+    /// late slots have room for that; null for any other layer.
+    const Dispatch* ahead(int layer, const Weights& weights, Condition pressure) {
+        static_assert(kLateSlots >= 2 * kExpertsPerLayer);
+        if (layout_.group(layer) != RoutedGroup::Late) return nullptr;
+        std::array<Pick, kExpertsPerLayer> all;
+        for (int i = 0; i < kExpertsPerLayer; ++i) all[i] = {i, 0.125f};
+        return &begin(layer, weights, all, Phase::Prefill, pressure, ticket_);
+    }
+
+private:
+    const Dispatch& begin(int layer, const Weights& weights, std::span<const Pick> input,
+                          Phase phase, Condition pressure, uint64_t busy) {
         if (pending_ || poisoned_ || ticket_ == std::numeric_limits<uint64_t>::max())
             throw std::logic_error("Qwen4 bank unavailable");
         if ((pressure != Condition::Normal && pressure != Condition::Pressure) ||
@@ -152,7 +172,7 @@ public:
             seen.set(pick.expert);
         }
         const bool decode = phase == Phase::Decode;
-        const auto slots = bank ? assign(*bank, layer, bank_order, phase, false, pressure) : Mapping{};
+        const auto slots = bank ? assign(*bank, layer, bank_order, phase, false, pressure, busy) : Mapping{};
         std::vector<Route> routes;
         routes.reserve(input.size());
         for (const auto& [expert, coefficient] : input)
@@ -183,6 +203,7 @@ public:
         return *pending_;
     }
 
+public:
     void finish(uint64_t ticket, Drain outcome) {
         if (!pending_ || ticket != ticket_ || poisoned_)
             throw std::logic_error("stale Qwen4 dispatch");

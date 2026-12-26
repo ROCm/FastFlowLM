@@ -3403,7 +3403,10 @@ void RestHandler::handle_openai_route(const json& raw_request,
 std::optional<json> RestHandler::prepare_local_chat(json& request) const {
     if (!supported_models.single_local())
         return flm::error_model::make_error(500, "Expected a single local server");
-    return flm::qwen4::adaptive::check_text_chat(request, supported_models, default_model_tag);
+    std::string ignored;
+    auto error = flm::qwen4::adaptive::check_text_chat(request, supported_models, default_model_tag, &ignored);
+    if (!ignored.empty()) header_print("FLM", "Ignored unsupported request fields: " << ignored);
+    return error;
 }
 
 ///@brief Handle the openai chat completion request
@@ -4145,11 +4148,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         // insert() and generate(), or the batch's: prepare under the host lock, then the NPU thread runs the job
         auto do_insert = [&]() -> bool {
             if (local) {
-                const bool inserted = local->insert_text(meta_info, uniformed_input, cancellation_token->stop_token(), configure);
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-                if (inserted) flm::qwen4::adaptive::strix::log_input(*local, value_or(request, "request_id", std::string{}));
-#endif
-                return inserted;
+                return local->insert_text(meta_info, uniformed_input, cancellation_token->stop_token(), configure);
             }
             if (!batched) {
                 return auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });

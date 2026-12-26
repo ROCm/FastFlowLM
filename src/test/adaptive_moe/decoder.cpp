@@ -16,12 +16,12 @@ using namespace flm::qwen4::adaptive;
 using Bytes = std::span<std::byte>;
 using View = std::span<const std::byte>;
 constexpr TextPlans kPlans{99, 23, 24, 25, 33};
-constexpr size_t kTotal = 111919104 + 4740864;
+constexpr size_t kTotal = 111919104 + 4779776;
 struct alignas(256) Arena { std::array<std::byte, kTotal> data; };
 
 struct Disk {
     std::vector<std::byte> page = std::vector<std::byte>(kReadBytes);
-    size_t issued[2]{};
+    size_t issued[kReadSlots]{};
     uint64_t size(size_t shard) const { return shard ? 11520258240ULL : 15092736096ULL; }
     void submit(size_t i, size_t, uint64_t, size_t n) { issued[i] = n; }
     View take(size_t i, std::stop_token) const { return {page.data(), issued[i]}; }
@@ -40,6 +40,10 @@ struct Probe {
     Layout layout = Layout::D1io;
     size_t uploads = 0;
     std::stop_source* stop_at_head = nullptr;
+    std::stop_source* stop_at_router = nullptr;
+    Drain readback = Drain::Complete;
+    size_t fail_transfer = 0;
+    Drain transfer_failure = Drain::Cancelled;
     Weights weights(int layer) const { return routed_weights(layer); }
     Drain zero(Bytes dst) {
         TEST_REQUIRE(dst.data() == memory.data() && dst.size() == 108101632);
@@ -59,7 +63,7 @@ struct Probe {
     }
     Drain expert(uint64_t offset, View src) {
         TEST_REQUIRE(offset + src.size() <= 1ULL << 30);
-        ++transfers;
+        if (++transfers == fail_transfer) return transfer_failure;
         return Drain::Complete;
     }
     Drain read_router(View ids, View weights_in, std::span<Pick> result, std::stop_token token) {
@@ -69,12 +73,13 @@ struct Probe {
         for (size_t i = 0; i < result.size(); ++i)
             result[i] = {invalid ? -1 : 255 - static_cast<int>(i % 8), (i % 8 + 1) / 36.0f};
         ++routes;
+        if (stop_at_router) stop_at_router->request_stop();
         return Drain::Complete;
     }
     Drain read_logits(View src) {
         TEST_REQUIRE(src.data() == logits && src.size() == 248320 * 4);
         ++heads;
-        return Drain::Complete;
+        return readback;
     }
 
     template<class T>
@@ -107,12 +112,11 @@ struct Probe {
         switch (kind) {
         case Token:
         case Ple:
-            verify(lower_iq4_window(kind == Token ? Iq4Window::token(0) : Iq4Window::ple({})), a, true);
-            if (kind == Token && splits.size() == 1) residual = a[2];
-            if (kind == Token) TEST_REQUIRE(a[2] == static_cast<std::byte*>(residual) + (splits.size() - 1) * 32768);
-            for (int i = 0; i < (kind == Token ? 4 : 16); ++i)
-                TEST_REQUIRE(at<int32_t>(a[1], i) == (kind == Token ? 0 : i));
-            if (kind == Ple) TEST_REQUIRE(a[2] == static_cast<std::byte*>(mixed) + (splits.size() - n - 11) * 8192);
+            verify(kind == Token ? lower_iq4_tile(2048, 33, 4 * n) : lower_iq4_tile(128, 16 * 33, 16 * n), a, true);
+            for (size_t i = 0; i < n * (kind == Token ? 4 : 16); ++i)
+                TEST_REQUIRE(at<int32_t>(a[1], i) == static_cast<int32_t>(kind == Token ? i / 4 : i));
+            if (kind == Token) residual = a[2];
+            else TEST_REQUIRE(a[2] == mixed);
             break;
         case PleGate:
             verify(lower_ple_gate(n), a);
@@ -205,11 +209,11 @@ struct Probe {
 };
 
 void frames() {
-    TEST_REQUIRE(ActivationFrame::bytes(1) == 1074176 && ActivationFrame::bytes(26) == 3735296);
-    TEST_REQUIRE(ActivationFrame::bytes(27) == 3878912 && ActivationFrame::bytes(32) == 4596224);
+    TEST_REQUIRE(ActivationFrame::bytes(1) == 1074176 && ActivationFrame::bytes(26) == 3765504);
+    TEST_REQUIRE(ActivationFrame::bytes(27) == 3910400 && ActivationFrame::bytes(32) == 4633600);
     TEST_REQUIRE((SerialDecoder<Disk, Probe>::bytes(33) == kTotal));
     RequireThrows<std::invalid_argument>([] { ActivationFrame::bytes(0); });
-    RequireThrows<std::invalid_argument>([] { ActivationFrame::bytes(34); });
+    RequireThrows<std::invalid_argument>([] { ActivationFrame::bytes(TextPlans::max_rows + 1); });
     auto arena = std::make_unique_for_overwrite<Arena>();
     const Bytes memory = arena->data;
     RequireThrows<std::invalid_argument>([&] { ActivationFrame f(memory.subspan(1), 1); });
@@ -234,14 +238,16 @@ void ordering() {
     const auto step = [&](const TextStep& s) {
         ops.splits.clear();
         const auto transfers = ops.transfers;
+        const auto uploads = ops.uploads;
         const auto rc = decoder.run(s, Condition::Normal, {});
-        const auto n = s.input().size();
+        // Four step inputs, the packed rows and row IDs of both embeddings,
+        // then one remapped Top-8 per layer.
+        TEST_REQUIRE(ops.uploads - uploads == 4 + 4 + 40);
         using enum Split;
-        std::vector<Split> want(n, Token);
+        std::vector<Split> want{Token};
         for (int i = 0; i < 40; ++i) {
             if (i == 1) {
-                want.insert(want.end(), n, Ple);
-                want.insert(want.end(), {PleGate, PleConv, PleJoin});
+                want.insert(want.end(), {Ple, PleGate, PleConv, PleJoin});
             }
             want.push_back(AttentionMix);
             if (i % 4 == 3) want.push_back(Attention);
@@ -254,6 +260,9 @@ void ordering() {
         return rc;
     };
     std::array<int32_t, 34> input{};
+    input[0] = 42;
+    input[16] = 248044;
+    input[32] = 248046;
     TEST_REQUIRE(sequence.consume(kPlans, Phase::Prefill, input, true, step) == Drain::Complete);
     TEST_REQUIRE(sequence.consume(kPlans, Phase::Decode, std::array{13}, true, step) == Drain::Complete);
     TEST_REQUIRE(ops.resets == 1 && ops.heads == 2 && ops.routes == 120 && ops.copies == 183);
@@ -309,6 +318,11 @@ void interruption() {
     stop.request_stop();
     TEST_REQUIRE(decoder.run(first, Condition::Normal, stop.get_token()) == Drain::Cancelled);
     TEST_REQUIRE(!ops.resets && ops.splits.empty());
+    stop = {};
+    ops.stop_at_router = &stop;
+    TEST_REQUIRE(decoder.run(first, Condition::Normal, stop.get_token()) == Drain::Cancelled);
+    TEST_REQUIRE(ops.routes == 1 && !ops.transfers);
+    ops.stop_at_router = nullptr;
     for (int cut : {1, 4, 8, 9, 11, 13, 117, 384, 386}) {
         ops.cut = cut;
         TEST_REQUIRE(run() == Drain::Cancelled && static_cast<int>(ops.splits.size()) == cut && !ops.heads);
@@ -317,12 +331,32 @@ void interruption() {
     ops.stop = Drain::Uncertain;
     TEST_REQUIRE(run() == Drain::Uncertain);
     RequireThrows<std::logic_error>(run);
+    // The head readback can be uncertain after every layer drained. Only the decoder's
+    // own claim then stands between a new step and memory the device may still use.
+    Probe late{arena->data, {}};
+    late.readback = Drain::Uncertain;
+    SerialDecoder held(kPlans, Layout::D1io, reader, late, late.memory, Bytes{});
+    TEST_REQUIRE(held.run(first, Condition::Normal, {}) == Drain::Uncertain);
+    const auto uploads_before = late.uploads;
+    late.splits.clear();
+    RequireThrows<std::logic_error>([&] { held.run(first, Condition::Normal, {}); });
+    TEST_REQUIRE(late.uploads == uploads_before && late.heads == 1);
     Probe bad{arena->data, {}};
     bad.invalid = true;
     SerialDecoder invalid(kPlans, Layout::D1io, reader, bad, bad.memory, Bytes{});
     RequireThrows<std::invalid_argument>([&] { invalid.run(first, Condition::Normal, {}); });
     RequireThrows<std::logic_error>([&] { invalid.run(first, Condition::Normal, {}); });
     TEST_REQUIRE(!bad.transfers && !bad.heads);
+    // A cancelled or uncertain upload stops the step at once.
+    for (const auto failure : {Drain::Cancelled, Drain::Uncertain}) {
+        Probe partial{arena->data, {}};
+        partial.fail_transfer = 3;
+        partial.transfer_failure = failure;
+        ReadQueue<Disk> fresh;
+        SerialDecoder failing(kPlans, Layout::D1io, fresh, partial, partial.memory, Bytes{});
+        TEST_REQUIRE(failing.run(first, Condition::Normal, {}) == failure);
+        TEST_REQUIRE(partial.transfers == 3 && !partial.heads);
+    }
 }
 } // namespace
 

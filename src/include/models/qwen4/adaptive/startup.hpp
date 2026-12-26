@@ -11,21 +11,13 @@
 namespace flm::qwen4::adaptive {
 
 #ifdef FLM_ENABLE_ADAPTIVE_MOE
-void install_package_reader();
 void register_windows_provider();
-#endif
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-// Only main.cpp, rest_handler.cpp and strix_experiment.cpp see this macro.
-// Declare free functions here, never a member or an inline definition.
-class TextChat;
-namespace strix {
-void register_provider(); // the Windows provider unless a supervisor launched us
-// After adaptive_startup(). Null when unsupervised; otherwise requires
-// loopback and returns the wait that replaces the console's.
-auto supervised_wait(std::string_view host) -> void (*)();
-void log_input(const TextChat& chat, const std::string& request_id);
-int finish(int code); // after the server and its generation have unwound
-}
+void request_stop() noexcept; // ends a load or a turn at its next step
+// Once HIP is loaded, normal process exit can hang in its DLL teardown and
+// keep the GPU memory. Terminate at once instead, without flushing output;
+// return if HIP was never loaded.
+void end_process(int code) noexcept;
+int finish(int code) noexcept; // after the server and its model are gone
 #endif
 
 /// The CLI checks the positional argument before replacing it with a local tag.

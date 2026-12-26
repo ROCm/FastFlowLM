@@ -5,6 +5,8 @@
 #include "prompt_reuse.hpp"
 #include "../phi4_core/test_support.hpp"
 
+#include <array>
+#include <cmath>
 #include <numeric>
 
 namespace {
@@ -36,7 +38,7 @@ void replay() {
         std::vector<int32_t> positions(step.input().size());
         std::vector<int64_t> slots(positions.size());
         std::vector<uint16_t> mask(positions.size() * attention_capacity);
-        prepare_attention(static_cast<int>(step.past), positions, slots, mask);
+        prepare_attention(step.past, attention_capacity, positions, slots, mask);
         TEST_REQUIRE(slots.front() == static_cast<int64_t>(starts[i]));
         for (size_t j = 0; j < positions.size(); ++j) {
             const auto pos = starts[i] + j;
@@ -108,6 +110,128 @@ void bounds() {
     TEST_REQUIRE(seq.restore(single) == 2046);
     seq.consume(single, prefill, input.last(1), true, count);
     TEST_REQUIRE(seq.replayed_tokens() == 2046 && calls == 4094);
+}
+
+void long_journal() {
+    // Journal-only capacity: no claim about the loaded model's KV, PLE or EP.
+    for (size_t end : {2052u, 65535u, 65536u, 65537u, 131072u}) {
+        TextSequence seq(plans, end + 1);
+        const std::vector<int> prefix(end - 1, 1);
+        size_t next = 0;
+        auto check = [&](const TextStep& step) {
+            TEST_REQUIRE(step.past == next && step.input().size() <= plans.rows && !step.input().empty());
+            next = step.tokens.size();
+            if (step.replay) TEST_REQUIRE(!step.logits && step.input().back() == 1);
+            return Drain::Complete;
+        };
+        seq.consume(plans, prefill, prefix, true, check);
+        TEST_REQUIRE(seq.checkpoint() == static_cast<int>(end - 1));
+        seq.consume(plans, decode, std::array{2}, true, check);
+        TEST_REQUIRE(next == end && seq.history().back() == 2);
+        RequireThrows<std::invalid_argument>([&] { seq.consume(plans, decode, std::array{3}, true, check); });
+        TEST_REQUIRE(seq.restore(plans) == static_cast<int>(end - 1));
+        next = 0;
+        seq.consume(plans, prefill, std::array{3}, true, check);
+        TEST_REQUIRE(next == end && seq.history().back() == 3 && seq.replayed_tokens() == end - 1);
+    }
+    for (size_t bad : {size_t{0}, size_t{1}, size_t{1} + std::numeric_limits<int>::max()})
+        RequireThrows<std::invalid_argument>([&] { TextSequence invalid(plans, bad); });
+}
+
+// The discarded PLE cut must not survive replay. Look back across two
+// one-row decode calls, then across the boundary of a two-row prefill.
+constexpr bool ple_branch() {
+    TextSequence seq(plans, 2054);
+    std::array<int, 2051> prefix{};
+    prefix.back() = 17;
+    seq.consume(plans, prefill, prefix, true, done);
+    seq.checkpoint();
+    int checked = 0;
+    const auto check = [&](const TextStep& step) {
+        if (step.tokens.size() == 2053) {
+            const auto prior = step.tokens.first(2052);
+            const auto window = Iq4Window::ple_for(step.tokens.back(), prior);
+            const bool cut = checked++ == 0;
+            TEST_REQUIRE(prior.back() == (cut ? 248044 : 248046));
+            for (size_t i = 0; i < 16; ++i) TEST_REQUIRE(window.indices()[i] == static_cast<int32_t>(i));
+            // Independent PLE vectors in routed_ir.cpp: heads 0 and 8
+            // depend on one and two previous IDs respectively.
+            TEST_REQUIRE(window.reads()[0].file_offset == 192 + 72ULL * (cut ? 5998820 : 420369));
+            TEST_REQUIRE(window.reads()[8].file_offset == 192 + 72ULL * (cut ? 89619142 : 80622985));
+        }
+        return Drain::Complete;
+    };
+    seq.consume(plans, decode, std::array{248044}, true, check);
+    seq.consume(plans, decode, std::array{42}, true, check);
+    if (seq.restore(plans) != 2051) return false;
+    seq.consume(plans, prefill, std::array{248046, 42}, true, check);
+    return checked == 2 && seq.replayed_tokens() == 2051 && seq.history()[2051] == 248046;
+}
+static_assert(ple_branch());
+
+// Synthetic projected index keys: e65 everywhere except e64 in pool 17
+// and e1 in pool 512. Four query heads: e65, -e65, e64 and -e1. Complete
+// means have unit norm or are zero, so the nonzero RMS and sqrt(128)
+// factors are common. Only pair (1,33) rotates. This is not an EP kernel.
+constexpr void pooled_branch(size_t split, float relative_cos) {
+    std::array<int, 2052> ids{};
+    std::fill_n(ids.begin() + 68, 4, 1);
+    std::fill_n(ids.begin() + 2048, 4, 2);
+    TextSequence seq(plans, ids.size() + 2);
+    std::array<float, 513> scores{};
+    std::array<float, 3> sum{};
+    size_t position = 0;
+    const auto run = [&](const TextStep& step) {
+        if (!step.past) {
+            position = 0;
+            sum = {};
+            scores.fill(-1);
+        }
+        TEST_REQUIRE(step.past == position);
+        for (int id : step.input()) {
+            sum[id == 3 ? 2 : id] += id == 3 ? -3.f : 1.f;
+            if (++position % 4) continue;
+            const float a = sum[0] / 4, b = sum[1] / 4, c = sum[2] / 4;
+            const auto relu = [](float x) { return std::max(x, 0.f); };
+            scores[position / 4 - 1] = relu(a) + relu(-a) + relu(.1f * b) + relu(-2.f * c * relative_cos);
+            sum = {};
+        }
+        return Drain::Complete;
+    };
+    const auto tokens = std::span(ids);
+    seq.consume(plans, prefill, tokens.first(split), true, run);
+    TEST_REQUIRE(seq.checkpoint() == static_cast<int>(split) && scores[512] == -1);
+    seq.consume(plans, split == 2051 ? decode : prefill, tokens.subspan(split), true, run);
+    std::array<uint16_t, 2052> mask{};
+    const auto select = [&] {
+        std::array<int32_t, 1> pos{};
+        std::array<int64_t, 1> slot{};
+        const std::array<std::span<const float>, 1> query{scores};
+        prepare_attention(position - 1, mask.size(), pos, slot, mask, query);
+        TEST_REQUIRE(pos[0] == 2051 && slot[0] == 2051);
+    };
+    select();
+    TEST_REQUIRE(position == 2052 && mask[68] && !mask[2051]);
+    // A second layer weights the fourth head by 0.1 instead of 2.
+    scores[512] *= .05f;
+    select();
+    TEST_REQUIRE(!mask[68] && mask[2051]);
+
+    // Leave a partial pool on the discarded branch. Starting replay must
+    // clear this raw key as well as the previously completed pools.
+    seq.consume(plans, decode, std::array{0}, true, run);
+    TEST_REQUIRE(position == 2053 && sum[0] == 1.f);
+    ids.back() = 3; // changed closing key cancels the first three before normalization
+    TEST_REQUIRE(seq.should_restore(ids) && seq.restore(plans) == static_cast<int>(split));
+    seq.consume(plans, prefill, tokens.subspan(split), true, run);
+    select();
+    TEST_REQUIRE(seq.replayed_tokens() == split && position == 2052 && scores[0] == 1 && scores[512] == 0);
+    TEST_REQUIRE(!mask[68] && mask[2051]);
+}
+
+void pool_splits() {
+    const float angle = (2051 - 2048) * std::pow(1e7f, -2.f / 64);
+    for (size_t split : {2048u, 2049u, 2051u}) pooled_branch(split, std::cos(angle));
 }
 
 void interrupted_prefill() {
@@ -206,6 +330,8 @@ void quarantine() {
 int main() {
     RunTest(replay, "live prefix first, single consumed checkpoint, exact phases, positions and replay debit");
     RunTest(bounds, "maximum one-row journal, 2047 + first sample and no extra decode");
+    RunTest(long_journal, "wide journal positions, output reserve and exact replay across 65536");
+    RunTest(pool_splits, "first selective pool across tiles, layer-specific scores and changed branch after replay");
     RunTest(interrupted_prefill, "reserve a final prompt row and isolate interruptions between prefill calls");
     RunTest(invalid, "refuse stale generations, changed plans, invalid IDs and shapes before replay");
     RunTest(cancelled, "cancel each replay and fresh chunk, discard partial history, restart from zero");

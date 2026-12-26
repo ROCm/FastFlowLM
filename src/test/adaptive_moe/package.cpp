@@ -239,6 +239,136 @@ void startup() {
     TEST_REQUIRE(!reads);
 }
 
+int marker_calls = 0;
+int package_reads = 0;
+
+program_args_t serve_folder(const Folder& folder) {
+    program_args_t args;
+    args.command = "serve";
+    args.family = "qwen4";
+    args.model_dir = folder.path.string();
+    return args;
+}
+
+/// Falling back to an ordinary package here would probe the NPU before the
+/// later catalog read refuses the folder.
+void startup_marker_gate() {
+    using flm::qwen4::adaptive::adaptive_startup;
+    const auto count = +[] { ++marker_calls; };
+    const auto refuse = [&](const program_args_t& args, const char* why) {
+        marker_calls = 0;
+        RequireContains(RequireThrows<std::runtime_error>([&] { adaptive_startup(args, "", count); }), why);
+        TEST_REQUIRE(marker_calls == 1);
+    };
+    {
+        Folder ordinary;
+        ordinary.put("model.q4nx");
+        marker_calls = 0;
+        TEST_REQUIRE(!adaptive_startup(serve_folder(ordinary), "", count) && marker_calls == 0);
+    }
+    Folder directory;
+    TEST_REQUIRE(fs::create_directory(directory.path / "adaptive_moe.json"));
+    refuse(serve_folder(directory), "adaptive_moe.json");
+    directory.put("model.q4nx");
+    refuse(serve_folder(directory), "more than one package");
+    for (const char* other : {"model.q4nx", "genai_config.json"}) {
+        Folder mixed;
+        mixed.put("adaptive_moe.json");
+        mixed.put(other);
+        refuse(serve_folder(mixed), "more than one package");
+    }
+
+    // A provider-on build installs its reader from on_marker. That must happen
+    // before package resolution, and option refusals must not call the reader.
+    auto& formats = flm::catalog::local_package_formats();
+    const auto it = std::ranges::find(formats, "adaptive_moe.json", &flm::catalog::LocalPackageFormat::marker);
+    TEST_REQUIRE(it != formats.end() && !it->read);
+    struct Reset {
+        flm::catalog::LocalPackageFormat& format;
+        ~Reset() { format.read = nullptr; }
+    } reset{*it};
+    const auto install = +[] {
+        auto& all = flm::catalog::local_package_formats();
+        std::ranges::find(all, "adaptive_moe.json", &flm::catalog::LocalPackageFormat::marker)->read =
+            [](const auto&, const auto&) {
+                ++package_reads;
+                return flm::catalog::LocalPackageFacts{};
+            };
+    };
+    Folder package;
+    package.put("adaptive_moe.json");
+    auto args = serve_folder(package);
+    TEST_REQUIRE(adaptive_startup(args, "", install));
+    for (const char* command : {"run", "bench", "pull", "remove", "check", "list", "validate", "tts"}) {
+        args.command = command;
+        RequireContains(RequireThrows<std::runtime_error>([&] { adaptive_startup(args, "", install); }),
+                        "requires serve");
+    }
+    TEST_REQUIRE(package_reads == 0);
+}
+
+/// `--backend` / FLM_BACKEND with a catalog tag and no package folder.
+void startup_without_package() {
+    using flm::qwen4::adaptive::adaptive_startup;
+    program_args_t args;
+    args.model_tag = "llama3.2:1b";
+    for (const char* command : {"serve", "run", "bench"}) {
+        args.command = command;
+        args.backend = "adaptive-moe";
+        RequireContains(RequireThrows<std::runtime_error>([&] { adaptive_startup(args, ""); }),
+                        "requires --model-dir");
+        args.backend.clear();
+        RequireContains(RequireThrows<std::runtime_error>([&] { adaptive_startup(args, "adaptive-moe"); }),
+                        "requires --model-dir");
+        TEST_REQUIRE(!adaptive_startup(args, ""));
+    }
+    // Commands that start no model ignore the selection.
+    args.backend = "adaptive-moe";
+    for (const char* command : {"pull", "remove", "check", "list", "validate", "tts"}) {
+        args.command = command;
+        TEST_REQUIRE(!adaptive_startup(args, "adaptive-moe"));
+    }
+}
+
+/// main.cpp cannot be built here. Hold what a unit call cannot see: the gate
+/// runs before anything with a side effect, and a selected package skips the
+/// catalog, models directory, NPU and update check.
+void startup_before_side_effects() {
+    std::ifstream in(fs::path(__FILE__).parent_path() / "../../src/main.cpp");
+    TEST_REQUIRE(in.good());
+    std::string text, word;
+    while (in >> word) text += word + ' '; // independent of line breaks and indentation
+    const auto start = text.find("static int run_flm(");
+    TEST_REQUIRE(start != std::string::npos);
+    const auto run = text.substr(start);
+    const auto at = [&](const std::string& code) {
+        const auto found = run.find(code);
+        if (found == std::string::npos) throw std::runtime_error("main.cpp no longer has: " + code);
+        return found;
+    };
+    const auto gate = at("adaptive_startup(parsed_args");
+    auto first = std::string::npos;
+    for (const char* effect : {
+             "utils::find_model_list(", "load_model_catalog_tags(", "load_extension(",
+             "utils::get_models_directory()", "sanity_check_npu_stack(", "utils::get_device()",
+             "model_list(config_path", "register_local_model(parsed_args", "SetPriorityClass(",
+             "ModelDownloader downloader(", "create_directories(", "run_tts(", "prepare_device(",
+             "check_and_notify_new_version(", "create_lm_server("}) {
+        const auto found = at(effect);
+        if (found < gate) throw std::runtime_error(std::string("runs before the adaptive gate: ") + effect);
+        first = std::min(first, found);
+    }
+    TEST_REQUIRE(run.substr(gate, first - gate).find("return 1;") != std::string::npos);
+    for (const char* skipped : {
+             "if (!adaptive) config_path = utils::find_model_list(",
+             "adaptive ? std::string{} : utils::get_models_directory()",
+             "adaptive ? std::string{} : std::string(utils::platform_id(utils::get_device()))",
+             "if (!adaptive && (parsed_args.command == \"serve\" || parsed_args.command == \"bench\")",
+             "if (!adaptive && !std::filesystem::exists(models_dir))",
+             "if (!adaptive) check_and_notify_new_version();"})
+        at(skipped);
+}
+
 void isolated() {
     const model_list::backend_provider_inventory_t inventory{
         {"qwen4", {{"adaptive-moe", {"flm-adaptive-hip"}}}}};
@@ -278,5 +408,8 @@ int main() {
     RunTest(reserved_with_reader, "reserved marker remains exclusive with a reader");
     RunTest(local_identity, "dedicated text-only family, template capabilities and override rejection before read");
     RunTest(startup, "exclusive server options, backend precedence and both marker swaps before reader selection");
+    RunTest(startup_marker_gate, "broken and mixed markers stop at the gate, reader installs first");
+    RunTest(startup_without_package, "backend selection without a package stops only model-starting commands");
+    RunTest(startup_before_side_effects, "main.cpp gates before catalog, extensions, NPU, downloads and server");
     RunTest(isolated, "single local inventory rejects unknown tags instead of returning a fallback");
 }

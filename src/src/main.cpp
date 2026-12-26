@@ -569,6 +569,26 @@ static BOOL WINAPI end_hipep_process_on_console_event(DWORD event) {
 }
 #endif
 
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
+///@brief stop an adaptive-moe server on Ctrl+C; a second Ctrl+C, or closing the console, ends it at once
+///@note As in llama-server: the first one lets the GPU finish its step, the second does not wait for it.
+static BOOL WINAPI stop_adaptive_on_console_event(DWORD event) {
+    static std::atomic_flag asked;
+    if ((event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) && !asked.test_and_set()) {
+        std::cerr << "\nStopping. Press Ctrl+C again to end now." << std::endl;
+        flm::qwen4::adaptive::request_stop();
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            running = false;
+        }
+        cv.notify_all();
+        return TRUE;
+    }
+    flm::qwen4::adaptive::end_process(static_cast<int>(STATUS_CONTROL_C_EXIT));
+    return FALSE;
+}
+#endif
+
 ///@brief make the folder named by --model-dir a catalog model for this process
 ///@param args the parsed arguments; model_tag is set to the new model's tag
 ///@param models the catalog the entry is added to
@@ -825,18 +845,15 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     bool adaptive = false;
-    void (*supervised_wait)() = nullptr; // set only by the supervised Strix experiment
     try {
         const auto* configured = std::getenv("FLM_BACKEND");
         void (*on_marker)() = nullptr;
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-        on_marker = flm::qwen4::adaptive::strix::register_provider;
-#elif defined(FLM_ENABLE_ADAPTIVE_MOE)
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
         on_marker = flm::qwen4::adaptive::register_windows_provider;
 #endif
         adaptive = flm::qwen4::adaptive::adaptive_startup(parsed_args, configured ? configured : "", on_marker);
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-        if (adaptive) supervised_wait = flm::qwen4::adaptive::strix::supervised_wait(parsed_args.host);
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
+        if (adaptive) SetConsoleCtrlHandler(stop_adaptive_on_console_event, TRUE);
 #endif
     } catch (const std::exception& error) {
         header_print("ERROR", "--model-dir: " << error.what());
@@ -933,7 +950,7 @@ static int run_flm(int argc, char* argv[]) {
 
     // Set process priority to high for better performance
 #ifdef _WIN32
-    if (!supervised_wait) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
 
     if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench" || parsed_args.command == "tts") {
@@ -1226,10 +1243,6 @@ static int run_flm(int argc, char* argv[]) {
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
-            if (supervised_wait) {
-                supervised_wait();
-                return 0; // WebServer stops workers and destroys the generation on unwind.
-            }
             header_print("FLM", "Press Ctrl+C to stop.");
             {
                 std::unique_lock<std::mutex> lock(mtx);
@@ -1338,8 +1351,8 @@ int main(int argc, char* argv[]) {
     // run_flm released what it held; ExitProcess would hang in hip-ep's DLL teardown.
     flm::oga::EndProcessIfHipEpLoaded(static_cast<unsigned int>(code));
 #endif
-#ifdef FLM_ADAPTIVE_STRIX_EXPERIMENT
-    return flm::qwen4::adaptive::strix::finish(code);
+#ifdef FLM_ENABLE_ADAPTIVE_MOE
+    return flm::qwen4::adaptive::finish(code);
 #else
     return code;
 #endif
