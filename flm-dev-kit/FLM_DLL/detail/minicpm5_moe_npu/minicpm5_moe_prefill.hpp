@@ -30,12 +30,18 @@
 #include "minicpm5_moe_prefill_ops.hpp"
 #include "minicpm5_moe_cpu_functions.hpp"
 #include "minicpm5_moe_prefill_overlay.hpp"
+#include "minicpm5_moe_gpu_attention.hpp"
 
 // Where the two heavy prefill stages run (1 = the prefill overlay, 0 = the host).
 // A chunk is zero-padded to a whole number of rounds: 128 rows for the attention,
 // 256 for dequant_mm. At run time MINICPM5_MOE_ATTN_HOST=1 / MINICPM5_MOE_MM_HOST=1 put either
 // back on the host (for comparisons), and MINICPM5_MOE_MM_NPU_MIN (1024) is the shortest
 // chunk whose routed experts are worth the overlay rather than the host.
+//
+// MINICPM5_MOE_GPU_HEADS lets the Radeon GPU compute some of the 32 attention heads while
+// the NPU computes the others (minicpm5_moe_gpu_attention.hpp): 4, 8 .. 28 heads, or `auto`
+// to measure at load how many are fastest. Unset or 0: none, the GPU is not touched. If
+// the GPU cannot be used or fails, one line in the log says so and the NPU computes all heads.
 #ifndef MINICPM5_MOE_MM_ON_NPU
 #define MINICPM5_MOE_MM_ON_NPU 1
 #endif
@@ -72,6 +78,13 @@ public:
     ///        even routing; a skewed one grows them on the way, as without this.
     void prewarm(int L);
 
+    /// \brief at load, after prewarm(): MINICPM5_MOE_GPU_HEADS. `auto` times attention runs
+    ///        with 0, 4, 8 .. heads on the GPU, both devices at work, and keeps the fastest;
+    ///        the share then stays the same, so that a prompt gives the same answer again. It
+    ///        goes to 0 for good if the GPU fails, or holds a prompt up instead of helping.
+    /// \param kv_cache a layer's cache (only read), of MAX_L rows
+    void setup_gpu(buffer<bf16>& kv_cache, uint32_t MAX_L);
+
     // ---- where each weight is in a layer's proj buffer (see minicpm5_moe_model_def.cpp) ----
     // (every block is in the int8-mmul order; both layer kinds share the offsets
     // up to the routed region's size, so the views take the layer)
@@ -102,6 +115,23 @@ private:
     /// \brief where a weight view starts in the layer's projection buffer
     size_t _w_offset(const minicpm5_moe_cpu::q4k_matrix& w, const minicpm5_moe_layer_buffers& buf) const;
 
+    // the GPU's share of the attention: the last gpu_heads heads (0: the NPU computes all)
+    std::unique_ptr<minicpm5_moe_gpu_attention> gpu;
+    int gpu_heads = 0;
+    bool gpu_measured = false;   // `auto` chose the share: it goes again if a prompt shows that it does not help
+    /// (q row, key) pairs of the shortest attention that is shared, about 1,450 tokens at the start of a
+    /// context. From here on no CU count measured was slower with the GPU than without it.
+    static constexpr int64_t GPU_MIN_PAIRS = 2 << 20;
+    /// waiting for the GPU in one chunk, beyond the time the NPU would need for its heads, before `auto` gives up on it
+    static constexpr double GPU_PATIENCE_US = 0.5e6;
+    int _gpu_share(int L, int pos0) const { return (int64_t)L * (pos0 + L) >= GPU_MIN_PAIRS ? gpu_heads : 0; }
+    /// \brief the overlay's attention, with the GPU's heads computed at the same time
+    void _npu_attention(bf16* out, const bf16* q, int q_stride, const minicpm5_moe_cpu::kv_cache_view& kv,
+                        buffer<bf16>& kv_cache, int L, int pos0);
+    void _choose_gpu_heads(int fixed, buffer<bf16>& kv_cache, uint32_t MAX_L);
+    /// \brief no more GPU in this engine: the NPU computes all heads from now on
+    void _gpu_off(const std::string& why);
+    minicpm5_moe_cpu::kv_cache_view _kv_view(buffer<bf16>& kv_cache, uint32_t MAX_L) const;
 
     // scratch, grown to the largest chunk seen
     int capacity = 0;

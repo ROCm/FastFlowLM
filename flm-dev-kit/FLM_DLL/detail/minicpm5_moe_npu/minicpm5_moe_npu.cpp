@@ -137,6 +137,7 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
     const host_clock::time_point t0 = host_clock::now();
     pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
     if (time_host) std::cout << "[minicpm5_moe time] prefill prewarm " << us_between(t0, host_clock::now()) << " us" << std::endl;
+    pctx->setup_gpu(kv_caches[0], MAX_L);
 
     clear_context();
 }
