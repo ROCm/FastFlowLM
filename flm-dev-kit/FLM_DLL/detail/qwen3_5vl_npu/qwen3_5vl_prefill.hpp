@@ -546,18 +546,24 @@ struct qwen3_5vl_linear_block_prefill_context{
                                     seq_gen->mm_share);
         }
 #if !defined(FLM_USE_HRX)
-        if (z2_run_gate != common_bufs->gate.data() || z2_run_xq != common_bufs->xq.data()) {
+        if (L_padded <= 2048) {
+            if (z2_run_gate != common_bufs->gate.data() || z2_run_xq != common_bufs->xq.data()) {
+                z2_run_cache.clear();
+                z2_run_gate = common_bufs->gate.data();
+                z2_run_xq = common_bufs->xq.data();
+            }
+            auto zkey = std::make_pair((const void*)proj_weights.data(), c2);
+            auto zit = z2_run_cache.find(zkey);
+            if (zit == z2_run_cache.end()) {
+                zit = z2_run_cache.emplace(zkey, z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights)).first;
+            }
+            zit->second.start();
+            z_pending.push_back(zit->second);
+        } else {
             z2_run_cache.clear();
-            z2_run_gate = common_bufs->gate.data();
-            z2_run_xq = common_bufs->xq.data();
+            z_pending.push_back(z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
+            z_pending.back().start();
         }
-        auto zkey = std::make_pair((const void*)proj_weights.data(), c2);
-        auto zit = z2_run_cache.find(zkey);
-        if (zit == z2_run_cache.end()) {
-            zit = z2_run_cache.emplace(zkey, z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights)).first;
-        }
-        zit->second.start();
-        z_pending.push_back(zit->second);
 #else
         z_pending.push_back(z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
         z_pending.back().start();
@@ -946,19 +952,25 @@ struct qwen3_5vl_linear_block_prefill_context{
                     z_pending.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
                     z_pending.back().start();
                 }
-                if (cmm_run_out != conv_qkv.data() || cmm_run_xq != common_bufs->xq.data() || cmm_run_L != L) {
+                if (L_padded <= 2048) {
+                    if (cmm_run_out != conv_qkv.data() || cmm_run_xq != common_bufs->xq.data() || cmm_run_L != L) {
+                        cmm_run_cache.clear();
+                        cmm_run_out = conv_qkv.data();
+                        cmm_run_xq = common_bufs->xq.data();
+                        cmm_run_L = L;
+                    }
+                    auto cit = cmm_run_cache.find((const void*)proj_weights.data());
+                    if (cit == cmm_run_cache.end()) {
+                        cit = cmm_run_cache.emplace((const void*)proj_weights.data(),
+                            linear_conv_mm.create_run(conv_qkv, common_bufs->xq, proj_weights, *taps)).first;
+                    }
+                    cit->second.start();
+                    z_pending.push_back(cit->second);
+                } else {
                     cmm_run_cache.clear();
-                    cmm_run_out = conv_qkv.data();
-                    cmm_run_xq = common_bufs->xq.data();
-                    cmm_run_L = L;
+                    z_pending.push_back(linear_conv_mm.create_run(conv_qkv, common_bufs->xq, proj_weights, *taps));
+                    z_pending.back().start();
                 }
-                auto cit = cmm_run_cache.find((const void*)proj_weights.data());
-                if (cit == cmm_run_cache.end()) {
-                    cit = cmm_run_cache.emplace((const void*)proj_weights.data(),
-                        linear_conv_mm.create_run(conv_qkv, common_bufs->xq, proj_weights, *taps)).first;
-                }
-                cit->second.start();
-                z_pending.push_back(cit->second);
                 ab_rows(common_bufs->xh.data(), tail_r0, tail_r1, L, alpha_proj_cpu, beta_proj_cpu, ssm_weights, true);
                 ab_for = nullptr;
                 ab_started_for = nullptr;
@@ -1104,7 +1116,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 }
                 xrt::runlist rl_local;
                 xrt::runlist* rl_ptr = nullptr;
-                if (cache_lin_rl && merged) {
+                if (cache_lin_rl && merged && L_padded <= 2048) {
                     const bool has_tail = (tail_r1 > tail_r0);
                     if (lin_rl_xq != common_bufs->xq.data() || lin_rl_conv != conv_qkv.data() ||
                         lin_rl_ab != alpha_beta.data() || lin_rl_am != common_bufs->after_mix.data() || lin_rl_L != L) {
@@ -1223,18 +1235,24 @@ struct qwen3_5vl_linear_block_prefill_context{
                                                               t * gw, DV, gw);
                             common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c2 == nchunks2 - 1);
                         }
-                        if (o2_run_x != common_bufs->x.data() || o2_run_mixq != common_bufs->mixq.data()) {
+                        if (L_padded <= 2048) {
+                            if (o2_run_x != common_bufs->x.data() || o2_run_mixq != common_bufs->mixq.data()) {
+                                o2_run_cache.clear();
+                                o2_run_x = common_bufs->x.data();
+                                o2_run_mixq = common_bufs->mixq.data();
+                            }
+                            auto okey = std::make_pair((const void*)proj_weights.data(), c2);
+                            auto oit = o2_run_cache.find(okey);
+                            if (oit == o2_run_cache.end()) {
+                                oit = o2_run_cache.emplace(okey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
+                            }
+                            oit->second.start();
+                            runs.push_back(oit->second);
+                        } else {
                             o2_run_cache.clear();
-                            o2_run_x = common_bufs->x.data();
-                            o2_run_mixq = common_bufs->mixq.data();
+                            runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                            runs.back().start();
                         }
-                        auto okey = std::make_pair((const void*)proj_weights.data(), c2);
-                        auto oit = o2_run_cache.find(okey);
-                        if (oit == o2_run_cache.end()) {
-                            oit = o2_run_cache.emplace(okey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
-                        }
-                        oit->second.start();
-                        runs.push_back(oit->second);
                     }
                     // Drain already-completed z/conv_mm runs while o_chunk2 executes on the NPU
                     z_drain();
@@ -1623,18 +1641,24 @@ struct qwen3_5vl_attn_block_prefill_context{
             }
         }
 #if !defined(FLM_USE_HRX)
-        if (kv2_run_c != kv_c.data() || kv2_run_xq != common_bufs->xq.data()) {
+        if (L_padded <= 2048) {
+            if (kv2_run_c != kv_c.data() || kv2_run_xq != common_bufs->xq.data()) {
+                kv2_run_cache.clear();
+                kv2_run_c = kv_c.data();
+                kv2_run_xq = common_bufs->xq.data();
+            }
+            auto kkey = std::make_pair((const void*)proj_weights.data(), c2);
+            auto kit = kv2_run_cache.find(kkey);
+            if (kit == kv2_run_cache.end()) {
+                kit = kv2_run_cache.emplace(kkey, kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights)).first;
+            }
+            kit->second.start();
+            kv_pending.push_back(kit->second);
+        } else {
             kv2_run_cache.clear();
-            kv2_run_c = kv_c.data();
-            kv2_run_xq = common_bufs->xq.data();
+            kv_pending.push_back(kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights));
+            kv_pending.back().start();
         }
-        auto kkey = std::make_pair((const void*)proj_weights.data(), c2);
-        auto kit = kv2_run_cache.find(kkey);
-        if (kit == kv2_run_cache.end()) {
-            kit = kv2_run_cache.emplace(kkey, kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights)).first;
-        }
-        kit->second.start();
-        kv_pending.push_back(kit->second);
 #else
         kv_pending.push_back(kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights));
         kv_pending.back().start();
@@ -2038,7 +2062,7 @@ struct qwen3_5vl_attn_block_prefill_context{
                 }
                 qwen3_5vl_run q_run, g_run;
 #if !defined(FLM_USE_HRX)
-                if (!qf) {
+                if (!qf && L_padded <= 2048) {
                     if (qg_run_qkv != qkv.data() || qg_run_g != g.data() || qg_run_xq != common_bufs->xq.data() || qg_run_L != L_padded) {
                         qg_run_cache.clear();
                         qg_run_qkv = qkv.data();
@@ -2254,7 +2278,7 @@ struct qwen3_5vl_attn_block_prefill_context{
             }
             xrt::runlist rl_local;
             xrt::runlist* rl_ptr = nullptr;
-            if (cache_attn_rl && attnc) {
+            if (cache_attn_rl && attnc && L_begin == 0 && L_padded <= 2048) {
                 if (attn_rl_am != common_bufs->after_mix.data() || attn_rl_qb != at.qb.data() || attn_rl_L != L_padded) {
                     attn_rl_cache.clear();
                     attn_rl_am = common_bufs->after_mix.data();
@@ -2340,18 +2364,24 @@ struct qwen3_5vl_attn_block_prefill_context{
                         common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
                         common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c2 == chunks - 1);
 #if !defined(FLM_USE_HRX)
-                        if (ao2_run_x != common_bufs->x.data() || ao2_run_mixq != common_bufs->mixq.data()) {
+                        if (L_padded <= 2048) {
+                            if (ao2_run_x != common_bufs->x.data() || ao2_run_mixq != common_bufs->mixq.data()) {
+                                ao2_run_cache.clear();
+                                ao2_run_x = common_bufs->x.data();
+                                ao2_run_mixq = common_bufs->mixq.data();
+                            }
+                            auto akey = std::make_pair((const void*)proj_weights.data(), c2);
+                            auto ait = ao2_run_cache.find(akey);
+                            if (ait == ao2_run_cache.end()) {
+                                ait = ao2_run_cache.emplace(akey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
+                            }
+                            ait->second.start();
+                            runs.push_back(ait->second);
+                        } else {
                             ao2_run_cache.clear();
-                            ao2_run_x = common_bufs->x.data();
-                            ao2_run_mixq = common_bufs->mixq.data();
+                            runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                            runs.back().start();
                         }
-                        auto akey = std::make_pair((const void*)proj_weights.data(), c2);
-                        auto ait = ao2_run_cache.find(akey);
-                        if (ait == ao2_run_cache.end()) {
-                            ait = ao2_run_cache.emplace(akey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
-                        }
-                        ait->second.start();
-                        runs.push_back(ait->second);
 #else
                         runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
                         runs.back().start();
@@ -3119,8 +3149,9 @@ struct qwen3_5vl_prefill_context{
                     common_bufs.norm_pack_rows(residual.data(), rms_weights.data() + desc->D, r0, r1, desc->D,
                                                block_output.data(), false, c2 == nchunks2 - 1);
 #if !defined(FLM_USE_HRX)
-                    if (mlp->use_ud_rl) mlp->start_ud_chunk2(c2, all_proj_weights);
+                    if (mlp->use_ud_rl && L_padded <= 2048) mlp->start_ud_chunk2(c2, all_proj_weights);
                     else {
+                        mlp->ud_rl_cache.clear();
                         mlp->start_up_chunk2(c2, all_proj_weights);
                         mlp->start_down_chunk2(c2, all_proj_weights);
                     }
@@ -3156,7 +3187,7 @@ struct qwen3_5vl_prefill_context{
                 const int r1 = std::min(L, r0 + (use_c2 ? 2 * R : R));
                 const bool is_last = (mi == n_mlp - 1);
 #if !defined(FLM_USE_HRX)
-                if (use_c2 && mlp->use_ud_rl) mlp->ud_rl_active[mi]->wait();
+                if (use_c2 && mlp->use_ud_rl && L_padded <= 2048) mlp->ud_rl_active[mi]->wait();
                 else
 #endif
                 flm::npu::wait_for_completion(mlp->down_runs[mi], "mlp_down_proj");
