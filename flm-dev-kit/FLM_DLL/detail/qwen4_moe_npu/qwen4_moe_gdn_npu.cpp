@@ -525,7 +525,7 @@ bool npu_gdn::run(const layer_weights& L, int P0, int T, const u16* y, size_t ld
                 if (gprof) { gp.npu += dms(tp0, tp1); gp.sout += dms(tp1, tp2); gp.gate += dms(tp2, tp3); }
             }
             auto tw0 = tnow();
-            rl.wait();
+            pf_launch::wait(rl);
             auto tw1 = tnow();
             const uint32_t gl = G - 1;
             P.gdn_out.sync_range_from_device_exact(gl * gsz * sizeof(u16), (size_t)T * gw * sizeof(u16));

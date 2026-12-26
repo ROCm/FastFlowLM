@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "qwen4_moe_host.hpp"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -234,20 +236,37 @@ struct pf_launch {
 
     template <class Mgr>
     xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
-        xrt::runlist rl = mgr->create_runlist();
-        if (cold) rl.add(make_run(names[0].c_str()));
-        for (hop& h : hops) {
-            if (h.to) rl.add(make_run(h.to));
-            for (xrt::run& r : h.runs) rl.add(r);
+        try {
+            xrt::runlist rl = mgr->create_runlist();
+            if (cold) rl.add(make_run(names[0].c_str()));
+            for (hop& h : hops) {
+                if (h.to) rl.add(make_run(h.to));
+                for (xrt::run& r : h.runs) rl.add(r);
+            }
+            if (back) rl.add(make_run(back));
+            rl.execute();
+            return rl;
+        } catch (const npu_error&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw npu_error(e.what());
         }
-        if (back) rl.add(make_run(back));
-        rl.execute();
-        return rl;
+    }
+
+    static void wait(xrt::runlist& rl) {
+        try {
+            rl.wait();
+        } catch (const npu_error&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw npu_error(e.what());
+        }
     }
 
     template <class Mgr>
     void window(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
-        submit(mgr, hops, back, cold).wait();
+        xrt::runlist rl = submit(mgr, hops, back, cold);
+        wait(rl);
     }
 };
 
