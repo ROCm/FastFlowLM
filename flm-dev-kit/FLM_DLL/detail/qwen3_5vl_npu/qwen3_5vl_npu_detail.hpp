@@ -99,6 +99,10 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     npu_app prefill_lm_head;
 #if !defined(FLM_USE_HRX)
     xrt::runlist prefill_lm_head_window;
+    xrt::runlist prefill_mm_to_lm;
+    xrt::run prefill_lm_run;
+    xrt::runlist prefill_lm_restore;
+    bool prefill_lm_pending = false;
 #endif
     /// @brief decode control-packet switches (FLM_Xclbin/Qwen3_5/decode_switches): the q4_k lm_head runs as a guest
     ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer

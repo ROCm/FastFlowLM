@@ -2266,7 +2266,23 @@ struct qwen3_5vl_attn_block_prefill_context{
 
         buffer<bf16>& q_bo = fuse ? qkv : q;
 #if !defined(FLM_USE_HRX)
+        bool o_packed_c0 = false;
+        const bool no_c1024_pre = std::getenv("QWEN35_NO_CHUNK1024") != nullptr;
+        const bool use_o2_pre = !no_c1024_pre && seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0 && (int)o_chunk2.size() >= L_padded / 1024;
+        static const bool no_attn_o_ovl = std::getenv("QWEN35_NO_ATTN_O_OVL") != nullptr;
+        const bool attn_o_ovl = !no_attn_o_ovl && ll && attnc && ov && out_from == 0 && use_o2_pre && desc->num_heads >= 4 && (desc->num_heads % 4 == 0) && L >= 1280;
         if (ll) {
+            const uint32_t S = 0xFFFFFFFFu;
+            const uint32_t h_base = desc->num_heads - 4;
+            if (attn_o_ovl) {
+                bf16* am = common_bufs->after_mix.data();
+                for (uint32_t cu = 0; cu < 4; cu++) {
+                    std::memcpy(am + (size_t)1024 * desc->DQ + (size_t)(h_base + cu) * desc->DH, &S, sizeof(S));
+                    std::memcpy(am + (size_t)1152 * desc->DQ + (size_t)(h_base + cu) * desc->DH, &S, sizeof(S));
+                }
+                common_bufs->after_mix.sync_range_to_device_exact((size_t)1024 * desc->DQ * sizeof(bf16), (size_t)desc->DQ * sizeof(bf16));
+                common_bufs->after_mix.sync_range_to_device_exact((size_t)1152 * desc->DQ * sizeof(bf16), (size_t)desc->DQ * sizeof(bf16));
+            }
             // one submission: mm -> attention -> mm
             std::vector<qwen3_5vl_launch::hop> hops(1);
             if (attnc) {
@@ -2306,9 +2322,32 @@ struct qwen3_5vl_attn_block_prefill_context{
             }
             qkv_flush_late = false;
             if (ov) sigmoid_g();
+            if (attn_o_ovl) {
+                bf16* am = common_bufs->after_mix.data();
+                bool done = false;
+                for (uint32_t spin = 0; !done; spin++) {
+                    common_bufs->after_mix.sync_range_from_device_exact((size_t)1024 * desc->DQ * sizeof(bf16), (size_t)desc->DQ * sizeof(bf16));
+                    common_bufs->after_mix.sync_range_from_device_exact((size_t)1152 * desc->DQ * sizeof(bf16), (size_t)desc->DQ * sizeof(bf16));
+                    bool all = true;
+                    for (uint32_t cu = 0; cu < 4 && all; cu++) {
+                        uint32_t v0, v1;
+                        std::memcpy(&v0, am + (size_t)1024 * desc->DQ + (size_t)(h_base + cu) * desc->DH, sizeof(v0));
+                        std::memcpy(&v1, am + (size_t)1152 * desc->DQ + (size_t)(h_base + cu) * desc->DH, sizeof(v1));
+                        all = (v0 != S) && (v1 != S);
+                    }
+                    if (all) break;
+                    if (spin % 16 == 15 && rl.poll()) done = true;
+                    else for (int p = 0; p < 64; p++) _mm_pause();
+                }
+                common_bufs->after_mix.sync_range_from_device_exact(0, (size_t)1024 * desc->DQ * sizeof(bf16));
+                common_bufs->fill_pack_mul_rows(common_bufs->mixq, 0, 1024, desc->DQ, g_sigmoid.data(), common_bufs->after_mix.data());
+                common_bufs->flush_pack_rows(common_bufs->mixq, 0, 1024, desc->DQ, false);
+                o_packed_c0 = true;
+            }
             rl.wait();
         } else
 #else
+        bool o_packed_c0 = false;
         (void)qkv_flush_qf;
 #endif
         mha(common_bufs->after_mix, q_bo, cache);
@@ -2360,9 +2399,11 @@ struct qwen3_5vl_attn_block_prefill_context{
                 if (use_o2) {
                     for (int c2 = 0; c2 < chunks; c2++) {
                         const int r0 = c2 * R, r1 = std::min(L, r0 + R);
-                        common_bufs->after_mix.sync_range_from_device_exact((size_t)r0 * DQ * sizeof(bf16), (size_t)(r1 - r0) * DQ * sizeof(bf16));
-                        common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
-                        common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c2 == chunks - 1);
+                        if (!(c2 == 0 && o_packed_c0)) {
+                            common_bufs->after_mix.sync_range_from_device_exact((size_t)r0 * DQ * sizeof(bf16), (size_t)(r1 - r0) * DQ * sizeof(bf16));
+                            common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
+                            common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c2 == chunks - 1);
+                        }
 #if !defined(FLM_USE_HRX)
                         if (L_padded <= 2048) {
                             if (ao2_run_x != common_bufs->x.data() || ao2_run_mixq != common_bufs->mixq.data()) {
@@ -2972,6 +3013,8 @@ struct qwen3_5vl_prefill_context{
         return true;
     }
     bool layer0_ready = false;
+    bool lm_restored = false;
+    std::function<void()> on_last_cpu_mlp;
 
     /// the activation buffers for L rows (grow-only BO reuse; QWEN35_NO_BO_REUSE=1 reallocates on every L_padded change)
     void ensure_bufs(int L) {
@@ -3064,7 +3107,7 @@ struct qwen3_5vl_prefill_context{
         if (!(common_bufs.acc16 && fuse_norm && mlp->pipe && desc->is_attn_layer(layer_idx)) || out_from % R != 0
             || out_from >= L) out_from = 0;
         static const bool always_cold = std::getenv("QWEN35_ALWAYS_COLD") != nullptr;
-        const bool need_cold = always_cold || (layer_idx == 0);
+        const bool need_cold = always_cold || (layer_idx == 0 && !lm_restored);
         if (desc->is_attn_layer(layer_idx)) {
             attn_block->out_from = out_from;
             attn_block->defer_o = common_bufs.acc16 && fuse_norm && mlp->pipe;
@@ -3090,6 +3133,10 @@ struct qwen3_5vl_prefill_context{
             if (!no_last_cpu && out_from > 0 && next_in_norm == nullptr && !tap_chunk) {
                 // Last layer: only row L - 1 reaches lm_head; run 1-row post-attn norm + MLP (up/gate + SiLU + down)
                 // on CPU (~0.3 ms vs 1.25 ms NPU 512-row round).
+                if (on_last_cpu_mlp) {
+                    on_last_cpu_mlp();
+                    on_last_cpu_mlp = {};
+                }
                 const uint32_t D = desc->D, I = desc->intermediate_size;
                 const int last = L - 1;
                 bf16* res = residual.data() + (size_t)last * D;

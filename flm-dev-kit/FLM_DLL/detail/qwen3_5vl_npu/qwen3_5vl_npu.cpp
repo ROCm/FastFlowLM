@@ -139,14 +139,19 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
     this->sequence->gen_lm_head_seq(lm_head.seq(), desc.vocab_size_padded, desc.D, lm_head_q4k ? flm_q4k : flm_q80);
     this->lm_head_run = lm_head.create_run(this->logits, this->lm_head_weights, this->x);
 #if !defined(FLM_USE_HRX)
-    if (lm_head_q4k && pctx && pctx->ll.ready && pctx->ll.has("mm_then_lm") && pctx->ll.has("lm_then_mm")) {
+    if (pctx && pctx->ll.ready && pctx->ll.has("mm_then_lm") && pctx->ll.has("lm_then_mm")) {
         this->prefill_lm_head = pctx->gemm_app_manager->create_app();
-        this->sequence->gen_lm_head_seq(this->prefill_lm_head.seq(), desc.vocab_size_padded, desc.D, flm_q4k);
+        this->sequence->gen_lm_head_seq(this->prefill_lm_head.seq(), desc.vocab_size_padded, desc.D, lm_head_q4k ? flm_q4k : flm_q80);
         std::vector<qwen3_5vl_launch::hop> hops(1);
         hops[0].to = "mm_then_lm";
         hops[0].runs.push_back(this->prefill_lm_head.create_run(this->logits, this->lm_head_weights, this->x));
-        // Always restore mm state via lm_then_mm so the launchlib invariant ("array is mm outside a window") holds.
-        this->prefill_lm_head_window = pctx->ll.build(pctx->gemm_app_manager, hops, "lm_then_mm", false);
+        // Defer lm_then_mm to the start of the next prefill (overlapped with embed_layer0);
+        // prefill_mm_to_lm overlaps with Layer 23's 1-row CPU MLP when spec is inactive.
+        this->prefill_lm_head_window = pctx->ll.build(pctx->gemm_app_manager, hops, nullptr, false);
+        std::vector<qwen3_5vl_launch::hop> empty_hops;
+        this->prefill_mm_to_lm = pctx->ll.build(pctx->gemm_app_manager, empty_hops, "mm_then_lm", false);
+        this->prefill_lm_run = this->prefill_lm_head.create_run(this->logits, this->lm_head_weights, this->x);
+        this->prefill_lm_restore = pctx->ll.build(pctx->gemm_app_manager, empty_hops, "lm_then_mm", false);
         header_print("qwen3.5", "prefill lm_head shares the mm hardware context (control-packet switches)");
     }
 #endif
@@ -426,6 +431,15 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     buffer<int> input_ids; aref.load_weights(input_ids, "input_ids");
 #endif
     int L_in = ids.size();
+#if !defined(FLM_USE_HRX)
+    bool lm_restore_inflight = false;
+    if (this->prefill_lm_pending && this->prefill_lm_restore) {
+        this->prefill_lm_restore.execute();
+        lm_restore_inflight = true;
+        this->prefill_lm_pending = false;
+    }
+    pctx->lm_restored = lm_restore_inflight;
+#endif
 
 #ifdef ENABLE_DEBUG
     std::cout << std::endl;
@@ -521,6 +535,20 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     // deferring a tapped layer's pack_tap into the following linear layer's ~6.5 ms conv_mm+group0 wait hides it
     // completely without stealing cycles from the last MLP chunk; QWEN35_NO_TAP_DEFER=1 runs it inline as before
     static const bool no_tap_defer = std::getenv("QWEN35_NO_TAP_DEFER") != nullptr;
+    static const bool lm_serial = std::getenv("QWEN35_NO_LM_OVERLAP") != nullptr;
+#if !defined(FLM_USE_HRX)
+    if (lm_restore_inflight) {
+        flm::npu::wait_for_completion(this->prefill_lm_restore, "prefill_lm_restore");
+    }
+    bool mm_to_lm_inflight = false;
+    pctx->on_last_cpu_mlp = {};
+    if (!lm_serial && !this->spec && this->prefill_mm_to_lm) {
+        pctx->on_last_cpu_mlp = [this, &mm_to_lm_inflight]() {
+            this->prefill_mm_to_lm.execute();
+            mm_to_lm_inflight = true;
+        };
+    }
+#endif
     std::function<void()> pending_tap;
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         const bool defer_tap = !no_tap_defer && spec_tapped(layer_idx)
@@ -560,9 +588,9 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
         // exit(0);
     }
     if (pending_tap) { pending_tap(); pending_tap = {}; }
+    pctx->on_last_cpu_mlp = {};
     // the decode setup for the new length (~2.7 ms on the host) while lm_head runs, as forward() does;
     // QWEN35_NO_LM_OVERLAP=1 runs them one after the other
-    static const bool lm_serial = std::getenv("QWEN35_NO_LM_OVERLAP") != nullptr;
     // the drafter's k / v rows of the prompt while the array holds the mm overlay
     spec_prime(L_in, this->current_context_length, !lm_serial);
 
@@ -582,8 +610,18 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
         memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
         this->x.sync_to_device();
 #if !defined(FLM_USE_HRX)
-        if (this->prefill_lm_head_window) {
+        if (mm_to_lm_inflight) {
+            flm::npu::wait_for_completion(this->prefill_mm_to_lm, "prefill_mm_to_lm");
+            this->prefill_lm_run.start();
+            this->prefill_lm_pending = true;
+            pctx->attn_block->flush_deferred_kv();
+            this->spec_prime_sync();
+            this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+            flm::npu::wait_for_completion(this->prefill_lm_run, "prefill_lm_run");
+            this->logits.sync_from_device();
+        } else if (this->prefill_lm_head_window) {
             this->prefill_lm_head_window.execute();
+            this->prefill_lm_pending = true;
             pctx->attn_block->flush_deferred_kv();
             this->spec_prime_sync();
             this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
