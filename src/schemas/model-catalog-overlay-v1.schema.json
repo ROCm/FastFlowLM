@@ -114,6 +114,14 @@
           "type": "integer",
           "minimum": 1
         },
+        "max_context_length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prefix_slots": {
+          "type": "integer",
+          "minimum": 0
+        },
         "max_prefill_len": {
           "type": "integer",
           "minimum": 1

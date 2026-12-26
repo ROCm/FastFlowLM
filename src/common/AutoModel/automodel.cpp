@@ -32,16 +32,16 @@ namespace {
 ///       support an arbitrary override, so they always get their own default.
 int resolve_context_length(const nlohmann::ordered_json& model_info,
                            int default_context_length) {
-    if (default_context_length == -1) {
-        return model_info["default_context_length"].get<int>();
-    }
-    if (flm::is_single_turn(model_info)) {
-        const int fixed_length = model_info["default_context_length"].get<int>();
-        header_print("FLM", "Single-turn model, context length fixed at " + std::to_string(fixed_length) + " tokens");
-        return fixed_length;
-    }
     // the same rule GET /v1/models reports the context by
-    return static_cast<int>(flm::context_length_for(model_info, default_context_length));
+    const int length = static_cast<int>(flm::context_length_for(model_info, default_context_length));
+    if (length <= 0) throw std::runtime_error("catalog entry has no default_context_length");
+    if (default_context_length != -1 && flm::is_single_turn(model_info)) {
+        header_print("FLM", "Single-turn model, context length fixed at " + std::to_string(length) + " tokens");
+    } else if (default_context_length > length) {
+        header_print("FLM", "Context length capped at " + std::to_string(length) +
+                     " tokens by the catalog (asked for " + std::to_string(default_context_length) + ")");
+    }
+    return length;
 }
 
 }  // namespace
