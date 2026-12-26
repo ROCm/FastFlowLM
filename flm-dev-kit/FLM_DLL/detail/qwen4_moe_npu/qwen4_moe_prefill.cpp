@@ -783,7 +783,10 @@ struct npu_prefill::Impl {
                 queue_runs = false;
                 configured = OP_NONE;
                 try {
-                    for (queued& g : again) run(g.cat, g.ops, g.op, g.app, *g.y, *g.x, *g.w);
+                    for (queued& g : again) {
+                        if (g.op == OP_MM8S) ensure_mm8s(true);
+                        run(g.cat, g.ops, g.op, g.app, *g.y, *g.x, *g.w);
+                    }
                 } catch (...) {
                     queue_runs = qr;
                     throw;
@@ -839,6 +842,7 @@ struct npu_prefill::Impl {
     ///        buffers synced by the caller)
     void dense(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t Din, bool glu, uint32_t reps, buffer<u16>& x, buffer<u16>& y,
                uint32_t y_pitch, double ops, bool xbfp = false) {
+        ensure_mm8s(false);
         // (by value: a queued run's app may be made again after this returns)
         run(cat, ops, xbfp ? ov::OP_DQX : ov::OP_DQ,
             [this, p, T, Din, glu, reps, y_pitch, xbfp](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch, xbfp); }, y, x, w);
@@ -2022,7 +2026,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             accum_part(true, 0, na);
             comb_ms += ms_since(tc1);
 
-            rl2.wait();
+            pf_launch::wait(rl2);
             P.configured = after_op;
             const double moe_npu_ms = ms_since(tn);
             const double eops = 2.0 * T * TOPK * D * FF;
