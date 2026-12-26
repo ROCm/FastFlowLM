@@ -1004,7 +1004,7 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
             k_slices = ((volatile int *)K_div_k)[0];
             act = ((volatile int *)rtp_act)[0];
             if constexpr (MID) src = (act == 3 || act == 5
-#if ACC16_Q4_0
+#if !ACC16_Q8_0
                                       || act == 7
 #endif
                                      ) ? qwp : qw;
@@ -1054,7 +1054,7 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
 #pragma clang loop unroll(disable)
             for (int p2 = 0; p2 < S_M8_GROUPS / 4; p2++) {
                 if (p2 == 4) y_a = y_acc1;
-#if ACC16_Q4_0
+#if !ACC16_Q8_0
                 if (act == 7 ? (p2 == 0) : ((p2 & 1) == 0)) _lock_acquire(y_prod_lock, 1);
 #else
                 if ((p2 & 1) == 0) _lock_acquire(y_prod_lock, 1);
@@ -1130,7 +1130,7 @@ dequant_mm_share(bf16 *y_acc0, bf16 *y_acc1, uint8 *x0, uint8 *x1, uint8 *xp0, u
         ((uint16 *)y_acc1)[i] = (uint16)((half_elems + i) | (R << 14));
     }
 #endif
-#if ACC16_Q4_0
+#if !ACC16_Q8_0
     if (act == 5 || act == 7) {
         glu_bfp_compact_s(y_acc0, y_acc1, (uint8 *)tab_a);
         _lock_release(y_cons_lock, (act == 7) ? 1 : (S_M8_GROUPS / 8));

@@ -65,12 +65,29 @@ CONV_T=${PREFILL_CONV_T:-16}
 APPS=mm,conv,gdn,gdn0,attn
 PKG_APPS=()
 PAIRS=mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm
-# share: the mm's act 6 does conv1d in the qkv projection, then the engine switches straight into the delta net
-if [ "$VARIANT" = share ]; then PAIRS=$PAIRS,mm:gdn,mm:gdn0; fi
+Y_PAIRS=""
+# share: the mm's act 6 does conv1d in the qkv projection, then the engine switches straight into the delta net;
+# also build mm_glu (SHARE_GLU, identical ELF to mm, 72-row compact act==7 y_out with zero 92 KB scratch drain)
+if [ "$VARIANT" = share ]; then
+    PAIRS=$PAIRS,mm:gdn,mm:gdn0
+    echo "== mm_glu ($X/$MM_UNIT, SHARE_GLU)"
+    MMG_OUT="$WORK/mm_glu"
+    mkdir -p "$MMG_OUT"
+    python3 "$WORK/src_mm/iron/dequant_mm_aie.py" SHARE_GLU > "$MMG_OUT/design.mlir"
+    cp "$WORK/src_mm"/build/*/kernel/*.o "$MMG_OUT/" 2>/dev/null || cp "$WORK/src_mm"/build/kernel/*.o "$MMG_OUT/"
+    (cd "$MMG_OUT" && aiecc.py $FLAGS --alloc-scheme=basic-sequential \
+        --aie-generate-xclbin --xclbin-name="mm_glu.xclbin" \
+        --aie-generate-txn --txn-name="mm_glu_txn.mlir" design.mlir)
+    for f in "$MMG_OUT"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$MMG_OUT/design.mlir.prj/${f##*/main_}"; done
+    python3 "$X/$MM_UNIT/check_rtp.py" "$MMG_OUT"
+    APPS=$APPS,mm_glu
+    PKG_APPS+=(mm_glu="$MMG_OUT")
+    Y_PAIRS="mm:mm_glu,mm_glu:mm"
+fi
 if [ "$CONV_T" -gt 1 ]; then
     (export CONV_T; build_one convb Qwen3_5/conv1d_prefill conv_aie.py "" "CONV_T=$CONV_T")
     APPS=$APPS,convb
-    PKG_APPS=(convb="$WORK/convb")
+    PKG_APPS+=(convb="$WORK/convb")
     PAIRS=$PAIRS,mm:convb,convb:gdn,convb:gdn0
 fi
 # The delta net twice: gdn with the chunked core (GDN_CHUNK_MODE=1, kernel/gdn_chunked.h), gdn0 with the per-token
@@ -91,6 +108,14 @@ if [ "${PREFILL_ATTN_C:-1}" = 1 ]; then
     PKG_APPS+=(attnc="$WORK/attnc")
     PAIRS=$PAIRS,mm:attnc,attnc:mm
 fi
+# Optional lm_head guest (e.g. PREFILL_LM_MODEL=QWEN3_5_2B_Q4K): runs prefill's lm_head inside mm_acc16s's
+# hw_context via warm control-packet switches (~0.2 ms) instead of a ~2.9 ms hw_context switch.
+if [ -n "${PREFILL_LM_MODEL:-}" ]; then
+    build_one lm Qwen3_5/lm_head_npu_bin lm_head_aie.py "" "MODEL_TYPE=$PREFILL_LM_MODEL" "$PREFILL_LM_MODEL"
+    APPS=$APPS,lm
+    PKG_APPS+=(lm="$WORK/lm")
+    PAIRS=$PAIRS,mm:lm,lm:mm
+fi
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" conv="$WORK/conv" gdn="$WORK/gdn" gdn0="$WORK/gdn0" \
     attn="$WORK/attn" ${PKG_APPS[@]+"${PKG_APPS[@]}"}
@@ -99,6 +124,7 @@ python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" conv="$WORK/con
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/switch_files.cpp" -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps $APPS \
     --pairs $PAIRS${PREFILL_SW_EXTRA_PAIRS:+,$PREFILL_SW_EXTRA_PAIRS} \
+    ${Y_PAIRS:+--y-pairs "$Y_PAIRS"} \
     --file "$NAME.switches"
 
 # The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).

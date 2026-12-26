@@ -25,6 +25,7 @@ class ModelArch(IntEnum):
     QWEN3_5_2B = auto()
     QWEN3_5_4B = auto()
     QWEN3_5_9B = auto()
+    QWEN3_5_2B_Q4K = auto()
     QWEN3_5_4B_Q4K = auto()
     QWEN3_5_9B_Q4K = auto()
 
@@ -33,6 +34,7 @@ ModelArchNames: dict[ModelArch, str] = {
     ModelArch.QWEN3_5_2B  : "QWEN3_5_2B",
     ModelArch.QWEN3_5_4B  : "QWEN3_5_4B",
     ModelArch.QWEN3_5_9B  : "QWEN3_5_9B",
+    ModelArch.QWEN3_5_2B_Q4K: "QWEN3_5_2B_Q4K",
     ModelArch.QWEN3_5_4B_Q4K: "QWEN3_5_4B_Q4K",
     ModelArch.QWEN3_5_9B_Q4K: "QWEN3_5_9B_Q4K"
 }
@@ -42,6 +44,7 @@ DIM_TABLE = {
     ModelArch.QWEN3_5_2B:   2048,
     ModelArch.QWEN3_5_4B:   2560,
     ModelArch.QWEN3_5_9B:   4096,
+    ModelArch.QWEN3_5_2B_Q4K: 2048,
     ModelArch.QWEN3_5_4B_Q4K: 2560,
     ModelArch.QWEN3_5_9B_Q4K: 4096
 }

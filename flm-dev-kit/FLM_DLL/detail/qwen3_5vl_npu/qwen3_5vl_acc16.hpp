@@ -282,8 +282,8 @@ struct seg { uint32_t cols; size_t base; uint32_t pitch = 0; };
 
 /// can the unit compute rows x Din -> Dout with act (Dout = the weight rows, the sum of the segments' cols)
 inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
-    const bool glu = act == 3 || act == 5;
-    if (rows % ROUND_M || Din % K_SLICE || act < 0 || act > 5 || act == 4) return false;
+    const bool glu = act == 3 || act == 5 || act == 7;
+    if (rows % ROUND_M || Din % K_SLICE || act < 0 || act > 7 || act == 4 || act == 6) return false;
     // the weight BD repeats once per k slice, and a BD repeats fewer than 64 times (npu_dma_memcpy_nd exits)
     if (Din / K_SLICE >= 64) return false;
     if (Dout % ROUND_N && !(Dout % ROUND_N == 512 && !glu && Dout >= 3 * 512)) return false;
@@ -309,7 +309,7 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     uint32_t Dout = 0;
     for (auto& s : segs) { if (s.pitch == 0) s.pitch = s.cols; Dout += s.cols; }
-    const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
+    const bool glu = act == 3 || act == 5 || act == 7, half = Dout % ROUND_N == 512;
     assert(supports(rows, Din, Dout, act) && act != 3 && act != 2);
     assert(segs.size() == 1 || (act == 0 && !half));
     assert(!x_hid || Din / K_SLICE <= 64);   // the slices are the x BD's repeat count
@@ -350,16 +350,19 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
             if (share) {
                 // memtile c: rows 256 (c % 2) .., the columns of core columns 2 a, 2 a + 1 (a = c / 2)
                 const uint32_t a = c / 2, ycol = col(2 * a) + 256 * (a % 2);
-                if (act == 5) {
+                if (act == 5 || act == 7) {
                     // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: first 72 rows hold
-                    // the 4 cores' compact 9216 B bfp16 tiles; the remaining 184 rows drain into the shared scratch tail
+                    // the 4 cores' compact 9216 B bfp16 tiles; act==5 drains the remaining 184 rows into scratch tail,
+                    // act==7 (mm_glu) has a 72-row compact MemTile y_out so zero scratch drain is needed.
                     const uint32_t region = (2 * rm + c % 2) * (Dout / 512) + ycol / 512;
                     const uint32_t y_word = (uint32_t)(segs[0].base / 2) + region * (HID_REGION_BYTES_S / 4) + (a % 2) * (HID_REGION_BYTES_S / 8);
-                    const uint32_t s_word = (uint32_t)(segs[0].base / 2) + (rows / 256) * (Dout / 512) * (HID_REGION_BYTES_S / 4);
                     seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
                         {0, 0, 0, y_word}, {1, 72, 4, 32}, {0, 32, HID_REGION_BYTES_S / 32, 1}, -1, 0, true);
-                    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y2_bd, it_channel_0,
-                        {0, 0, 0, s_word}, {1, 1, 1, HID_SCRATCH_WORDS_S}, {0, 0, 0, 1}, -1, 0, true);
+                    if (act == 5) {
+                        const uint32_t s_word = (uint32_t)(segs[0].base / 2) + (rows / 256) * (Dout / 512) * (HID_REGION_BYTES_S / 4);
+                        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y2_bd, it_channel_0,
+                            {0, 0, 0, s_word}, {1, 1, 1, HID_SCRATCH_WORDS_S}, {0, 0, 0, 1}, -1, 0, true);
+                    }
                 } else {
                     const uint32_t row = ROUND_M * rm + 256 * (c % 2);
                     uint32_t c0;
@@ -465,10 +468,111 @@ static constexpr uint32_t CONV_TAP_ROW = 1184, CONV_TAP_CELL = 4 * CONV_TAP_ROW 
 inline size_t conv_tap_bytes(uint32_t Dout) { return (size_t)Dout / 128 * CONV_TAP_CELL; }
 inline size_t conv_tap_offset(uint32_t rn, uint32_t c, uint32_t r) { return ((size_t)rn * 8 + c) * CONV_TAP_CELL + (size_t)r * CONV_TAP_ROW; }
 
-/// can act 6 compute L rows (Dout channels, the first 1024 l2_rounds normed)
+/// can act 6 compute L rows (Dout channels, the first 1024 l2_rounds normed).
+/// For L % 512 in 1..509, the NPU writes the 3 raw conv-state rows at output rows L..L+2.
+/// For L % 512 in {0, 510, 511}, the NPU computes all L rows (valid = L % 512 ? L % 512 : 512)
+/// and the host computes the 3 raw conv-state rows overlapped with deltanet (conv_state_tail_q4k).
 inline bool supports_conv(uint32_t L, uint32_t Din, uint32_t Dout, uint32_t l2_rounds) {
-    return L >= 3 && L % ROUND_M >= 1 && L % ROUND_M <= ROUND_M - 3 && Din % K_SLICE == 0 && Dout % ROUND_N == 0
-        && l2_rounds <= Dout / ROUND_N;
+    static const bool no_conv_tail = std::getenv("QWEN35_NO_CONV_TAIL") != nullptr;
+    if (L < 3 || Din % K_SLICE != 0 || Dout % ROUND_N != 0 || l2_rounds > Dout / ROUND_N) return false;
+    if (no_conv_tail && (L % ROUND_M == 0 || L % ROUND_M > ROUND_M - 3)) return false;
+    return true;
+}
+
+/// True when act 6 cannot fit all 3 raw conv-state rows in the last 512-row round (L % 512 in {0, 510, 511}).
+inline bool conv_needs_host_tail(uint32_t L) {
+    const uint32_t rem = L % ROUND_M;
+    return rem == 0 || rem > ROUND_M - 3;
+}
+
+/// Compute nr (<= 3) raw projection rows out[r][0..Dout) = x_rows[r][0..Din) @ W^T from Q4NX Q4_K weights
+/// stored at w_base (reorder_cpy vertical_blocks=2 layout: pairs of 32x256 blocks interleaved per 256-k slice).
+/// Used to populate the 3-row conv1d state when L % 512 in {0, 510, 511}, overlapped with the NPU deltanet run.
+template <int NR>
+inline void conv_state_tail_q4k_impl(bf16* out, const bf16* x_rows, const uint8_t* w_base,
+                                     uint32_t Din, uint32_t Dout) {
+    constexpr uint32_t BLK_BYTES = 4736;
+    const uint32_t slices = Din / K_SLICE;
+    const int n_pairs = (int)(Dout / 64);
+    float xf[NR][8192];
+    assert(Din <= 8192);
+    for (int r = 0; r < NR; r++) {
+        for (uint32_t k = 0; k < Din; k += 16) {
+            __m512 v = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x_rows + (size_t)r * Din + k)));
+            _mm512_storeu_ps(&xf[r][k], v);
+        }
+    }
+    float xsum[NR][8192 / 32];
+    const uint32_t n_groups = Din / 32;
+    for (int r = 0; r < NR; r++) {
+        for (uint32_t g = 0; g < n_groups; g++) {
+            __m512 s = _mm512_add_ps(_mm512_loadu_ps(&xf[r][g * 32]), _mm512_loadu_ps(&xf[r][g * 32 + 16]));
+            xsum[r][g] = _mm512_reduce_add_ps(s);
+        }
+    }
+    const __m128i nib_mask = _mm_set1_epi8(0x0F);
+    #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+    for (int p = 0; p < n_pairs; p++) {
+        const uint8_t* pair_base = w_base + (size_t)p * slices * 2 * BLK_BYTES;
+        for (int h = 0; h < 2; h++) {
+            const uint32_t out_col = (uint32_t)p * 64 + (uint32_t)h * 32;
+            __m512 acc0[NR], acc1[NR];
+            for (int r = 0; r < NR; r++) { acc0[r] = _mm512_setzero_ps(); acc1[r] = _mm512_setzero_ps(); }
+            for (uint32_t s = 0; s < slices; s++) {
+                const uint8_t* blk = pair_base + ((size_t)s * 2 + (size_t)h) * BLK_BYTES;
+                const uint8_t* sc = blk;
+                const uint8_t* mi = blk + 256;
+                const uint8_t* qs = blk + 512;
+                const uint16_t* S_bf = (const uint16_t*)(blk + 4608);
+                const uint16_t* M_bf = (const uint16_t*)(blk + 4672);
+                const __m512 S0 = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)S_bf));
+                const __m512 S1 = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(S_bf + 16)));
+                const __m512 M0 = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)M_bf));
+                const __m512 M1 = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(M_bf + 16)));
+                for (uint32_t g = 0; g < 8; g++) {
+                    const __m512 d0 = _mm512_mul_ps(S0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sc + g * 32)))));
+                    const __m512 d1 = _mm512_mul_ps(S1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sc + g * 32 + 16)))));
+                    const __m512 m0 = _mm512_mul_ps(M0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(mi + g * 32)))));
+                    const __m512 m1 = _mm512_mul_ps(M1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(mi + g * 32 + 16)))));
+                    __m512 qsum0[NR], qsum1[NR];
+                    for (int r = 0; r < NR; r++) { qsum0[r] = _mm512_setzero_ps(); qsum1[r] = _mm512_setzero_ps(); }
+                    const uint32_t k0 = s * K_SLICE + g * 32;
+                    for (uint32_t i = 0; i < 32; i++) {
+                        const uint32_t c = g * 32 + i;
+                        const __m128i qb = _mm_loadu_si128((const __m128i*)(qs + c * 16));
+                        const __m128i lo = _mm_and_si128(qb, nib_mask);
+                        const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), nib_mask);
+                        const __m128i r0_15  = _mm_unpacklo_epi8(lo, hi);
+                        const __m128i r16_31 = _mm_unpackhi_epi8(lo, hi);
+                        const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0_15));
+                        const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r16_31));
+                        for (int r = 0; r < NR; r++) {
+                            const __m512 xv = _mm512_set1_ps(xf[r][k0 + i]);
+                            qsum0[r] = _mm512_fmadd_ps(q0, xv, qsum0[r]);
+                            qsum1[r] = _mm512_fmadd_ps(q1, xv, qsum1[r]);
+                        }
+                    }
+                    const uint32_t gg = s * 8 + g;
+                    for (int r = 0; r < NR; r++) {
+                        acc0[r] = _mm512_fmadd_ps(d0, qsum0[r], _mm512_fmadd_ps(m0, _mm512_set1_ps(xsum[r][gg]), acc0[r]));
+                        acc1[r] = _mm512_fmadd_ps(d1, qsum1[r], _mm512_fmadd_ps(m1, _mm512_set1_ps(xsum[r][gg]), acc1[r]));
+                    }
+                }
+            }
+            for (int r = 0; r < NR; r++) {
+                bf16* dst = out + (size_t)r * Dout + out_col;
+                _mm256_storeu_si256((__m256i*)dst, f32o_bf16_512(acc0[r]));
+                _mm256_storeu_si256((__m256i*)(dst + 16), f32o_bf16_512(acc1[r]));
+            }
+        }
+    }
+}
+
+inline void conv_state_tail_q4k(bf16* out, const bf16* x_rows, int nr, const uint8_t* w_base,
+                                uint32_t Din, uint32_t Dout) {
+    if (nr == 1) conv_state_tail_q4k_impl<1>(out, x_rows, w_base, Din, Dout);
+    else if (nr == 2) conv_state_tail_q4k_impl<2>(out, x_rows, w_base, Din, Dout);
+    else conv_state_tail_q4k_impl<3>(out, x_rows, w_base, Din, Dout);
 }
 
 /// arg 3's taps (or with hist, the history rows -3 .. -1 instead): tap bf16 [4][Dout], hist bf16 [3][Dout]
@@ -495,7 +599,7 @@ inline void gen_mm_conv(npu_sequence* seq, const uint32_t rows, const uint32_t v
                         const uint32_t Dout, const uint32_t l2_rounds, const size_t w_offset, const size_t y_offset,
                         const size_t tap_offset, const size_t x_offset = 0) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
-    assert(rows % ROUND_M == 0 && rows > 0 && valid >= 1 && valid <= ROUND_M - 3);
+    assert(rows % ROUND_M == 0 && rows > 0 && valid >= 1 && valid <= ROUND_M);
     assert(Din % K_SLICE == 0 && Dout % ROUND_N == 0 && l2_rounds <= Dout / ROUND_N);
     assert(w_offset % 4 == 0 && x_offset % 4 == 0 && y_offset % 2 == 0 && tap_offset % 4 == 0);
     const uint32_t slices = Din / K_SLICE;
