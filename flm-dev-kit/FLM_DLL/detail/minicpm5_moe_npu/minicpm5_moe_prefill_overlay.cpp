@@ -243,27 +243,29 @@ void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size_t up, 
 ///        ([K col0][K col1][V col0][V col1], MAX_L x 2 heads x DH each).
 ///        gen_seq_1_4 of FLM_Xclbin/Hy_mem_30BA3B/attention_prefill on all 8
 ///        columns (4 CUs), with the overlay's switch + RTP blocks in front.
+/// \note Computes the q heads head_begin .. head_end - 1 (whole passes of num_cu); the
+///       buffers keep the layout of all heads, so the other columns of o are not written.
 void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_wanted, int MAX_L, int DH, int Heads,
-                  int KV_Heads, int heads_per_col) {
+                  int KV_Heads, int heads_per_col, int head_begin, int head_end) {
     // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share the K / V stream of shim 4h + 3
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     const int lc = 16;
-    const int num_cu = 4;
+    const int num_cu = minicpm5_moe_prefill_overlay::ATTN_HEAD_STEP;
     const int q_per_kv = Heads / KV_Heads;
     const int Q_chunks = L_wanted / (lc * 8);
     const int window = MAX_L;                       // plain causal
     const size_t KV_CACHE_SIZE = (size_t)MAX_L * 2 * KV_Heads * DH;
-    assert(L_wanted % (lc * 8) == 0 && Heads % num_cu == 0 && q_per_kv % 2 == 0);
+    assert(L_wanted % (lc * 8) == 0 && head_begin % num_cu == 0 && head_end % num_cu == 0 && q_per_kv % 2 == 0);
 
     seq->clear_cmds();
     const bool switched = from != minicpm5_moe_prefill_overlay::OP_ATTN;
     if (switched) gen_switch(seq, minicpm5_moe_prefill_overlay::OP_ATTN, from);
     // one attn() call per head round
-    gen_dispatch(seq, minicpm5_moe_prefill_overlay::OP_ATTN, Heads / num_cu, switched, ATTN_COLS,
+    gen_dispatch(seq, minicpm5_moe_prefill_overlay::OP_ATTN, (head_end - head_begin) / num_cu, switched, ATTN_COLS,
                  {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, (uint32_t)Q_chunks}, {RTP_AT_WINDOW, (uint32_t)window}});
 
     const int data_per_round = lc * 8;
-    for (int head = 0; head < Heads / num_cu; head++) {
+    for (int head = head_begin / num_cu; head < head_end / num_cu; head++) {
         for (int round = 0; round < Q_chunks; round++) {
             const int Lq_current = L_begin + round * data_per_round;
             const int kv_begin = std::max(Lq_current - window, 0);
@@ -551,7 +553,8 @@ void minicpm5_moe_prefill_overlay::prepare_attention(int L, int pos0, uint32_t M
     std::fill(q_buf.data() + (size_t)L * desc.DQ, q_buf.data() + (size_t)attn_L_pad * desc.DQ, (bf16)0.0f);
 }
 
-void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache) {
+void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache,
+                                             int head_begin, int head_end) {
     const size_t DQ = desc.DQ;
     stopwatch sw;
     minicpm5_moe_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
@@ -561,12 +564,13 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
 
     // the switch (if any) is part of the run, so there is one run per op the array may come from
     auto run = [&]() {
-        auto it = attn_runs.find(configured);
+        const std::tuple<int, int, int> key(configured, head_begin, head_end);
+        auto it = attn_runs.find(key);
         if (it == attn_runs.end()) {
             npu_app app = mgr->create_app();
             gen_attn_seq(app.seq(), configured, attn_pos0, attn_L_pad, attn_MAX_L, desc.DH, desc.num_heads,
-                         desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS);
-            it = attn_runs.emplace(configured, std::move(app)).first;
+                         desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS, head_begin, head_end);
+            it = attn_runs.emplace(key, std::move(app)).first;
         }
         return it->second.run_for_state(o_buf, q_buf, kv_cache);
     };
@@ -577,7 +581,8 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
     sw.lap(sync_us);
-    minicpm5_moe_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
+    const size_t first = (size_t)head_begin * desc.DH, width = (size_t)(head_end - head_begin) * desc.DH;
+    minicpm5_moe_cpu::copy_rows(out + first, DQ, o_buf.data() + first, DQ, attn_L, width * sizeof(bf16));
     sw.lap(copy_us);
 }
 
