@@ -1938,7 +1938,8 @@ struct qwen3_5vl_attn_block_prefill_context{
         const size_t x_valid_bytes = (size_t)L * desc->D * sizeof(bf16);
         kv_used_c = false;
         auto flush_kv_c_k = [&](int n_rows) {
-            const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (n_rows + R - 1) / R;
+            const int R = kv_is_c2 ? 2 * (int)qwen3_5vl_acc16::ROUND_M : (int)qwen3_5vl_acc16::ROUND_M;
+            const int chunks = (n_rows + R - 1) / R;
             const size_t chunk_stride = (size_t)R * (desc->DK + desc->DV);
             for (int c = 0; c < chunks; c++) {
                 const int r0 = c * R, nr = std::min(n_rows, r0 + R) - r0;
