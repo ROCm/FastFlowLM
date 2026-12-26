@@ -1020,7 +1020,12 @@
         "prefill_attn.xclbin": "xclbins-Inkling2_prefill_attention",
         "verify.xclbin": "xclbins-Inkling2_verify_switches",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION",
-        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM"
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM",
+        "decode_plane4.xclbin": "xclbins-Inkling2_decode_switches_plane4",
+        "inkling2_decode_plane4.switches": "xclbins-Inkling2_decode_switches_plane4",
+        "lm_head.xclbin": "xclbins-Inkling2_lm_head",
+        "verify_plane4.xclbin": "xclbins-Inkling2_verify_switches_plane4",
+        "inkling2_verify_plane4.switches": "xclbins-Inkling2_verify_switches_plane4"
       },
       "vlm": true
     },

@@ -344,6 +344,16 @@ public:
     /// \brief bo
     /// \return the bo
     hrx::bo& bo() { assert(bo_); return *bo_; }
+
+    /// \brief absolute device address of the BO as seen by AIE DMA absolute BDs
+    /// \note HRX returns the host-mapped VA; the AIE address space offsets it by 2 GiB
+    uint64_t device_address() const {
+        assert(bo_);
+        void* p = nullptr;
+        hrx::hrx_report(hrx_buffer_get_device_ptr(bo_->handle(), &p), "hrx_buffer_get_device_ptr");
+        if (!p) throw std::runtime_error("hrx_buffer_get_device_ptr returned null");
+        return reinterpret_cast<uint64_t>(p) + 0x80000000ull;
+    }
 #endif
 
     /// \brief from file
@@ -936,6 +946,12 @@ public:
     /// \brief bo
     /// \return the bo
     xrt::bo& bo() { assert(bo_); return *bo_; }
+
+    /// \brief absolute device address of the BO as seen by AIE DMA absolute BDs
+    uint64_t device_address() const {
+        assert(bo_);
+        return bo_->address() + 0x80000000ull;
+    }
 #endif
 
     /// \brief from file

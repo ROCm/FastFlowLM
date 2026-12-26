@@ -499,10 +499,22 @@
         "xclbins-Inkling2_decode_layer"
       ]
     },
+    "Inkling2/decode_layer_plane4": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_decode_layer_plane4"
+      ]
+    },
     "Inkling2/decode_switches": {
       "model_types": [],
       "artifacts": [
         "xclbins-Inkling2_decode_switches"
+      ]
+    },
+    "Inkling2/decode_switches_plane4": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_decode_switches_plane4"
       ]
     },
     "Inkling2/dflash2_layer": {
@@ -547,10 +559,22 @@
         "xclbins-Inkling2_verify_layer"
       ]
     },
+    "Inkling2/verify_layer_plane4": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_layer_plane4"
+      ]
+    },
     "Inkling2/verify_switches": {
       "model_types": [],
       "artifacts": [
         "xclbins-Inkling2_verify_switches"
+      ]
+    },
+    "Inkling2/verify_switches_plane4": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_switches_plane4"
       ]
     },
     "LiquidAI/conv1d": {
