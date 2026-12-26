@@ -718,6 +718,7 @@ struct npu_prefill::Impl {
             std::fprintf(stderr, "qwen4_moe prefill: %s run ended with state %d%s, not completed: running it again from a full switch\n",
                          PROF_NAME[cat], (int)st, detail.empty() ? "" : (" (" + detail + ")").c_str());
             configured = OP_NONE;
+            if (op == OP_MM8S) ensure_mm8s(true);
             st = app(configured).run_for_state(y, x, w);
             const bool fake_again = fake_fail();   // the run again is the next overlay run
             if (fake_again) st = ERT_CMD_STATE_TIMEOUT;
@@ -1223,7 +1224,11 @@ void npu_prefill::begin(int P0) {
 }
 
 void npu_prefill::end() {
-    p_->arr_lock.reset();
+    Impl& P = *p_;
+    if (P.configured == OP_MM8S) {
+        try { P.ensure_mm8s(false); } catch (...) { P.configured = OP_NONE; P.ll.use_mm8s = false; }
+    }
+    P.arr_lock.reset();
 }
 
 namespace {
