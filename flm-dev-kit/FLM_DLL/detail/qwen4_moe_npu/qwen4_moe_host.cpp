@@ -118,6 +118,14 @@ void ple_table::open(const std::string& path, size_t offset, size_t rows, size_t
     this->base = this->map.data();
     this->n_rows = rows;
     this->row_bytes = row_bytes;
+#ifndef _WIN32
+    {
+        const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(this->base);
+        const uintptr_t aligned = p & ~(uintptr_t)(page - 1);
+        madvise(reinterpret_cast<void*>(aligned), (p - aligned) + rows * row_bytes, MADV_RANDOM);
+    }
+#endif
 }
 
 void ple_table::hash(int tok, const int prev[PLE_NGRAM - 1], int32_t rows[PLE_HEADS]) const {
