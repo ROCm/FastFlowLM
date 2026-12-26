@@ -89,6 +89,16 @@ With thinking on over the same 6 prompts, pure decode averages 25.2 vs 13.0 TPS 
 
 > `flm bench`, mean of 2–3 runs (v1.0.18 Linux measured on the same AMD Ryzen™ AI MAX+ PRO 395 development system as v1.0.17; 2k prompt TTFT drops from 1.66 s to 1.44 s and 32k prompt TTFT from 36 s to 31.8 s).
 
+#### Extended Long-Context Scaling up to 1M (`1024k`) Tokens (v1.0.18, Linux)
+
+Measured with `flm bench qwen4:35b-a3b -c 1048576 --bench-iterations 1` on the same AMD Ryzen™ AI MAX+ PRO 395 (128 GB DRAM) Linux development system:
+
+| **Metric** | **64k** | **128k** | **256k** | **512k** | **1M (1024k)** |
+|---|--------:|--------:|--------:|--------:|---------:|
+| **Prefill Speed (tok/s)** | 892 | 797 | 663 | 463 | 277 |
+| **TTFT (s)** | 69.4 | 155.5 | 373.7 | 1070.2 | 3580.2 |
+| **Decoding Speed (tok/s)** | 13.3 | 12.6 | 11.1 | 9.1 | 7.2 |
+
 ---
 
 ### 🚀 Prefill TTFT with Image Input (Seconds)
