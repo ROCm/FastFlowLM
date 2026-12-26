@@ -126,6 +126,20 @@ encoder). The first request after `flm serve` is ready takes 233 ms (steady stat
 Resident memory of the server: 3.2 GB after loading, about 4.2 GB in use and up to 4.9 GB with 32,768-token requests in
 the mix; 1,500 requests each of text, pictures, audio and hung-up connections add nothing.
 
+### FastFlowLM v1.0.18 speedup (`d1-omni:2b` and `d1:2b`)
+
+Measured on AMD Ryzen AI 9 HX 370 (Strix Point, 50 TOPS / 57 GB/s roof), Ubuntu 24.04, XRT, default Performance power
+mode (`SHARE_Q4_0` + compact `act == 7` GLU, 32-core `attn_gqa4` set-mask attention, zero-bubble 2K pipeline):
+
+| Workload | Input tokens | `d1-omni:2b` (median) | `d1:2b` (median) | % Roof (50 TOPS) |
+|---|---:|---:|---:|---:|
+| 1 question, 1K text (HTTP) | 960 | 117 ms | 120 ms | 48–49% |
+| 1 question, 2K text (engine / HTTP) | 2,040 | **204 ms** eng / **210 ms** HTTP | **210 ms** HTTP | **61.0% eng** / 59.0% HTTP |
+| 5 questions, 2K text with pointer readouts (HTTP) | 1,946 | 242 ms | 241 ms | 49% |
+| 1 question, 4K text (HTTP) | 4,029 | 478 ms | 475 ms | 53% |
+
+Resident memory drops to ~1.1–1.3 GB (`d1-omni:2b`) and ~1.0–1.1 GB (`d1:2b`).
+
 ## ⚡ d1-omni:600m on the NPU
 
 Accuracy and latency of `d1-omni:600m` (LiquidAI/d1-omni-600M revision `02b55d70`, package D1-Omni-600M-NPU2) served
