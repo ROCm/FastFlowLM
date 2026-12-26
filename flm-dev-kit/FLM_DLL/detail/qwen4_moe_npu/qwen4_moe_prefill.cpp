@@ -699,6 +699,7 @@ struct npu_prefill::Impl {
     void run(prof_cat cat, double ops, int op, App app, buffer<u16>& y, buffer<u16>& x, buffer<u8>& w) {
         auto t0 = clk::now();
         pre_wait();
+        if (op != OP_MM8S) ensure_mm8s(false);
         npu_app& a = app(configured);
         pf[cat].prep_ms += ms_since(t0);
         t0 = clk::now();
@@ -878,17 +879,31 @@ struct npu_prefill::Impl {
         if (!mm8s_on) return;
         if (want) {
             if (configured != OP_MM8S) {
+                if (!runq.empty()) drain();
                 std::vector<pf_launch::hop> hops;
-                const char* sw = (configured == ov::OP_SX) ? "ovl_then_mm8s" : "cold_mm8s";
-                ll.window(am, hops, sw, false);
+                const char* sw = (configured == ov::OP_SX || configured == ov::OP_SX_FRESH) ? "ovl_then_mm8s" : "cold_mm8s";
+                try {
+                    ll.window(am, hops, sw, false);
+                } catch (...) {
+                    configured = OP_NONE;
+                    ll.use_mm8s = false;
+                    throw;
+                }
                 configured = OP_MM8S;
             }
             ll.use_mm8s = true;
         } else {
             if (configured == OP_MM8S) {
+                if (!runq.empty()) drain();
                 std::vector<pf_launch::hop> hops;
-                ll.window(am, hops, "mm8s_then_ovl", false);
-                configured = after(ov::OP_SX);
+                try {
+                    ll.window(am, hops, "mm8s_then_ovl", false);
+                } catch (...) {
+                    configured = OP_NONE;
+                    ll.use_mm8s = false;
+                    throw;
+                }
+                configured = ov::OP_SX_FRESH;
             }
             ll.use_mm8s = false;
         }
@@ -1716,8 +1731,9 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     static const bool early = [] { const char* e = std::getenv("Q4M_MOE_EARLY"); return !e || std::atoi(e) != 0; }();
     const bool sh_started = P.sh_inflight && P.sh_inflight_il == il && P.sh_inflight_T == T;
     if (sh_started) P.sh_inflight = false;
+    const bool host_moe_mm8s = L.host_moe.valid() && P.sh_sx && P.mm8s_on && (ov::sx_rows((uint32_t)T) % 512 == 0);
     const bool late_x = q && ovl && early && !sh_started;
-    if (!late_x && !sh_started) {
+    if (!late_x && !sh_started && !host_moe_mm8s) {
         if (q) P.put_q(x, xin, D, T, R);
         else P.put(x, D, xin, D, T, R);
     }
@@ -1725,11 +1741,30 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         // Overlap NPU Q8_0 shared expert (SH_GU + SH_D + sync_from) on persistent `sh_worker`
         // with host AVX-512BW VNNI routed experts (disjoint buffers/state; guard joins on unwind).
         buffer<u8>& w = P.dec->dense_buffer(il);
-        P.sh_worker.post([&] {
-            P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
-            P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
-            P.sync_from(sd, (size_t)R * D);
-        });
+        if (host_moe_mm8s) {
+            const int R_sx = (int)ov::sx_rows((uint32_t)T);
+            buffer<u16>& x_sx = P.ensure(P.xa, xq_elems(R_sx, D));
+            buffer<u16>& sh_y = P.ensure(P.ya, (size_t)R_sx * (2 * SFF));
+            buffer<u16>& sh_x = P.ensure(P.sh_in, xq_elems(R_sx, SFF));
+            buffer<u16>& sd_sx = P.ensure(P.yb, (size_t)R_sx * D);
+            P.put_sx(x_sx, xin, D, T, R_sx);
+            P.dense_sx(P_SH, npu_decode::SH_GU, w, T, D, x_sx, sh_y, 2 * SFF, 2.0 * T * D * 2 * SFF);
+            P.sync_from(sh_y, (size_t)T * (2 * SFF));
+            const auto tglu = clk::now();
+            glu_pack_sx(reinterpret_cast<u8*>(sh_x.data()), sh_y.data(), T, R_sx);
+            P.conv_ms += ms_since(tglu);
+            P.sync_to(sh_x, xq_elems(R_sx, SFF));
+            P.sh_worker.post([&P, &w, T, &sh_x, &sd_sx] {
+                P.dense_sx(P_SH, npu_decode::SH_D, w, T, SFF, sh_x, sd_sx, D, 2.0 * T * SFF * D);
+                P.sync_from(sd_sx, (size_t)T * D);
+            });
+        } else {
+            P.sh_worker.post([&] {
+                P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+                P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+                P.sync_from(sd, (size_t)R * D);
+            });
+        }
         struct sh_guard {
             side_thread& w;
             bool waited = false;
@@ -1746,9 +1781,10 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         P.sh_worker.wait();
 
         const auto tg = clk::now();
+        const u16* const sd_data = P.yb->data();
         par_for(T, [&](int t) {
             float* o = out + (size_t)t * D;
-            const u16* s = sd.data() + (size_t)t * D;
+            const u16* s = sd_data + (size_t)t * D;
             const float* r = routed.data() + (size_t)t * D;
             const float sg = sgate[t];
             for (int d = 0; d < D; d++) o[d] = sg * bf2f(s[d]) + r[d];
