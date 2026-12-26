@@ -40,7 +40,8 @@
 //
 // MINICPM5_MOE_GPU_HEADS lets the Radeon GPU compute some of the 32 attention heads while
 // the NPU computes the others (minicpm5_moe_gpu_attention.hpp): 4, 8 .. 28 heads, or `auto`
-// to measure at load how many are fastest. Unset or 0: none, the GPU is not touched. If
+// to measure at load how many are fastest. Unset or 0: none, the GPU is not touched. The
+// NPU computes short chunks alone, with a fixed number too (GPU_MIN_PAIRS). If
 // the GPU cannot be used or fails, one line in the log says so and the NPU computes all heads.
 #ifndef MINICPM5_MOE_MM_ON_NPU
 #define MINICPM5_MOE_MM_ON_NPU 1
