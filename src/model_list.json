@@ -514,6 +514,45 @@
                     "tool-calling"
                 ],
                 "footprint": 20.0
+            },
+            "mini-2bit": {
+                "supported_platforms": ["aie2p"],
+                "name": "Inkling-2-Mini-2bit-NPU2",
+                "xclbin_folder": "Inkling-2-Mini-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Inkling-2-Mini-2bit-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-2bit-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Inkling-2-Mini-2bit-NPU2",
+                "size": 10778004132,
+                "flm_min_version": "1.0.18",
+                "default_context_length": 8192,
+                "max_context_length": 8192,
+                "prefix_slots": 0,
+                "max_prefill_len": 1024,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "vision_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": false,
+                "tools": true,
+                "details": {
+                    "format": "NPU2",
+                    "family": "inkling-2",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "26B-A3B",
+                    "quantization_level": "IQ2_XXS/Q2_0"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 12.0
             }
         },
         "inkling-2-dflash2": {
