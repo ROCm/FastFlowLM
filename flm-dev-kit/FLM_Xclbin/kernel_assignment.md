@@ -1128,7 +1128,7 @@ its own kernel, and its matmuls are the acc16 build with bfp16 weights and bfp16
 |---|---|---|
 | `attn.xclbin` | `xclbins-LiquidAI_d1_set_attention` | Peano |
 | `d1.switches` | `xclbins-LiquidAI_d1_switches` | Peano |
-| `mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16` | Peano |
+| `mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0` | Peano |
 
 `d1.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let attention run in the
 hardware context of `mm.xclbin` (about 0.1 ms per switch instead of ~2.7 ms for a second context); see
