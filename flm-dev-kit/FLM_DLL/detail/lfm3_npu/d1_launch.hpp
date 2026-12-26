@@ -241,6 +241,19 @@ struct d1_launch {
         return rl;
     }
 
+    /// @brief warm window without cold_mm (caller already holds d1_array_lock and ran cold_mm at pass start)
+    template <class Mgr>
+    void window_warm(Mgr* mgr, std::vector<hop>& hops, const char* back) {
+        xrt::runlist rl = mgr->create_runlist();
+        for (hop& h : hops) {
+            rl.add(make_run(h.to));
+            for (xrt::run& r : h.runs) rl.add(r);
+        }
+        rl.add(make_run(back));
+        rl.execute();
+        rl.wait();
+    }
+
     /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again
     template <class Mgr>
     xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back) {
