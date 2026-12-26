@@ -508,4 +508,5 @@ flm serve gemma4-12b:12b     # then exercise /v1/chat/completions, streaming, an
 - [ ] `get_chat_template_type()` returns the correct value for REST prompt caching
 - [ ] Installer manifests updated (`inno/flm.iss`, `wix/flm.wxs`) for Windows releases
 - [ ] `test/<model>/` builds and runs; prompt-cache turn produces sane output
+- [ ] Under `FLM_USE_HRX`, no `create_bo_buffer()` / `reserve()` overlaps NPU dispatches or waits across threads (uses the same mutex as NPU runs, or runs on the calling thread; see `flm-dev-kit/AGENTS.md` §7.8)
 - [ ] Docs updated under `docs/docs/models/`
