@@ -126,7 +126,7 @@ inline void increment_DMA_queue(
 
 
 
-void generate_gate_delta_net_prefill_sequence(npu_sequence &seq, 
+void generate_gate_delta_net_prefill_sequence_ex(npu_sequence &seq, 
     
     uint32_t NUM_OF_COLUMN, uint32_t NUM_CT_PER_COLUMN,
     
@@ -573,6 +573,20 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
     seq.cmds2seq();
 
 
+}
+
+// Preserve original 15-argument ABI for engines that forward-declare generate_gate_delta_net_prefill_sequence
+void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
+    uint32_t NUM_OF_COLUMN, uint32_t NUM_CT_PER_COLUMN,
+    uint32_t QK_HEAD_GROUP, uint32_t NUM_HEAD, uint32_t MT_L_size,
+    uint32_t L, uint32_t L_PADDED, uint32_t DQ, uint32_t DK, uint32_t DV,
+    uint32_t L_start, uint32_t S_in_out_offset_fp32, uint32_t beta_start_offset_fp32,
+    bool o_group_major = false
+) {
+    generate_gate_delta_net_prefill_sequence_ex(
+        seq, NUM_OF_COLUMN, NUM_CT_PER_COLUMN, QK_HEAD_GROUP, NUM_HEAD, MT_L_size,
+        L, L_PADDED, DQ, DK, DV, L_start, S_in_out_offset_fp32, beta_start_offset_fp32,
+        o_group_major, false);
 }
 
 

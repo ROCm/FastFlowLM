@@ -869,7 +869,7 @@ struct qwen3_5vl_linear_block_prefill_context{
         const bool gm = gn_overlap && use_conv_mm && pipe && gn_fuse && !o_chunk.empty() && hd_v % 16 == 0
             && hd_v <= 256 && desc->linear_num_v_heads % 8 == 0;
         if (dn_L != L || dn_gm != gm) {
-            generate_gate_delta_net_prefill_sequence(
+            generate_gate_delta_net_prefill_sequence_ex(
                 *deltanet.seq(),
                 8, 4,
                 desc->linear_num_v_heads/desc->linear_num_qk_heads, desc->linear_num_v_heads,
