@@ -458,6 +458,31 @@ public:
         st.host_dirty = true;
         if (!st.host_all) coh_add_range(st.host_ranges, offset, offset + len);   // else: the whole buffer is already marked
     }
+    // Like flush_range(), but does the flush HERE instead of leaving it to the
+    // dispatch that consumes the buffer. The point is where the cost lands: the
+    // deferred form runs the serial clflush walk inside record(), with the NPU
+    // parked; a caller that is already overlapped with a run can pay it there
+    // instead. Clears host_dirty, so it is only correct when the range covers
+    // every byte the host has written since the last flush -- the caller asserts
+    // that, which is why this is not the default.
+    //
+    // Note that it clears the WHOLE dirty state after flushing only
+    // [offset, offset + len): any host write outside that range (for instance the
+    // whole-buffer flush that batch_buffer() leaves pending for a fresh buffer's
+    // zero fill) is dropped here. That is what the "every byte since the last
+    // flush" precondition protects against -- a caller that let a later host write
+    // fall outside the flushed range would lose it.
+    void flush_range_now(size_t offset, size_t len) {
+        if (!hbuf_ || len == 0) return;
+        std::lock_guard<std::mutex> lk(buf_coh_mu());
+        BufCoh& st = buf_coh()[hbuf_];
+        if (offset >= size_) return;
+        if (len > size_ - offset) len = size_ - offset;   // offset < size_ above, so this cannot wrap
+        hrx_report(hrx_buffer_flush_range(hbuf_, offset, len), "hrx_buffer_flush_range");
+        st.host_dirty = false;
+        st.host_all = false;
+        st.host_ranges.clear();
+    }
     // sync_from_device(): the host wants to read. Only invalidate if a dispatch
     // actually produced new device data (dev_dirty); otherwise this would drop
     // the host's own writes.
