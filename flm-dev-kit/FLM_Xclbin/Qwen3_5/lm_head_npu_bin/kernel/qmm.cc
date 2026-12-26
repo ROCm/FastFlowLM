@@ -13,6 +13,7 @@
 #define QWEN3_5_9B         3
 #define QWEN3_5_4B_Q4K     4  // 4B with the lm_head re-quantized to Q4_K at load
 #define QWEN3_5_9B_Q4K     5  // 9B, likewise
+#define QWEN3_5_2B_Q4K     6  // 2B, likewise
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE QWEN3_5_4B
@@ -30,6 +31,9 @@ constexpr int MODEL_DIM  = 2048;
 constexpr int MODEL_DIM  = 2560;
 #elif MODEL_TYPE == QWEN3_5_9B
 constexpr int MODEL_DIM  = 4096;
+#elif MODEL_TYPE == QWEN3_5_2B_Q4K
+constexpr int MODEL_DIM  = 2048;
+#define LM_HEAD_Q4K 1
 #elif MODEL_TYPE == QWEN3_5_4B_Q4K
 constexpr int MODEL_DIM  = 2560;
 #define LM_HEAD_Q4K 1

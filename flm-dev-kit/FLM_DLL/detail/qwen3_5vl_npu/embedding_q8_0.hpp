@@ -37,6 +37,7 @@ private:
     const u8* base = nullptr;
 
     buffer<bf16> out_buffer;
+    std::vector<uint8_t> prefetched_blocks;
 
     void dequant_row(size_t row, bf16* dst) const {
         const size_t br = row / m;
@@ -95,15 +96,14 @@ private:
     ///       The 32 rows of a block row share one contiguous b_cols * block_bytes range.
     void prefetch(const int* ids, size_t n){
         if (!this->mapped) return;
-        size_t last = (size_t)-1;
-        std::vector<size_t> block_rows;
-        block_rows.reserve(n);
-        for (size_t i = 0; i < n; i++) block_rows.push_back((size_t)ids[i] / m);
-        std::sort(block_rows.begin(), block_rows.end());
-        for (size_t br : block_rows){
-            if (br == last) continue;
-            last = br;
-            this->mapped.will_need(br * b_cols * block_bytes, b_cols * block_bytes);
+        const size_t n_blocks = (vocabe_size + m - 1) / m;
+        if (prefetched_blocks.size() < n_blocks) prefetched_blocks.assign(n_blocks, 0);
+        for (size_t i = 0; i < n; i++) {
+            const size_t br = (size_t)ids[i] / m;
+            if (br < n_blocks && !prefetched_blocks[br]) {
+                prefetched_blocks[br] = 1;
+                this->mapped.will_need(br * b_cols * block_bytes, b_cols * block_bytes);
+            }
         }
     }
 

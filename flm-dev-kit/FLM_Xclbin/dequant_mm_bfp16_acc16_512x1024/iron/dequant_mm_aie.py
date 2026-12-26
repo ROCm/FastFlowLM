@@ -25,10 +25,10 @@ from dequant_mm_tile import dequant_mm_memtile, dequant_mm_share_col, dequant_mm
 def flow_arch(model_type):
     vision = model_type in ("VISION", "TEXT_W16")   # pre-packed bfp16 weights + bias
     x_bf16 = model_type == "VISION"                 # x in bf16, converted on the cores
-    q4_0_glu = model_type == "SHARE_Q4_0_GLU"       # Q4_0 compact act==7 GLU-only (72-row y_out, zero scratch drain)
+    q4_0_glu = model_type in ("SHARE_GLU", "SHARE_Q4_0_GLU")  # compact act==7 GLU-only (72-row y_out, zero scratch drain)
     q4_0 = model_type in ("SHARE_Q4_0", "SHARE_Q4_0_GLU")
     q8_0 = model_type == "SHARE_Q8_0"               # Qwen4 Q8_0 units (2 x 4736 B/core) with SHARE core split
-    share = model_type in ("SHARE", "SHARE_Q4_0", "SHARE_Q4_0_GLU", "SHARE_Q8_0")   # 4 cores of a column split n
+    share = model_type in ("SHARE", "SHARE_GLU", "SHARE_Q4_0", "SHARE_Q4_0_GLU", "SHARE_Q8_0")   # 4 cores of a column split n
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4

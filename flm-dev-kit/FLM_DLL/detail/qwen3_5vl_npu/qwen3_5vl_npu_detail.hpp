@@ -62,6 +62,8 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     std::vector<buffer<bf16>> beta_proj_cpu;
 
     buffer<bf16> x;
+    /// @brief grow-only host buffer for prefill hidden states (avoids per-request 8+ MB alloc/zero-fault)
+    buffer<bf16> hidden_states_buf;
     /// @brief bf16 token embedding table, used when the checkpoint carries
     ///        model.embed_tokens.weight. Exactly one of these two is non-null.
     std::unique_ptr<Embedding> embedding;
@@ -94,6 +96,10 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
+    npu_app prefill_lm_head;
+#if !defined(FLM_USE_HRX)
+    xrt::runlist prefill_lm_head_window;
+#endif
     /// @brief decode control-packet switches (FLM_Xclbin/Qwen3_5/decode_switches): the q4_k lm_head runs as a guest
     ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer
     qwen3_5vl_launch dll{{"cold_layer", "layer_then_lm", "lm_then_layer"}, "QWEN35_DECODE"};

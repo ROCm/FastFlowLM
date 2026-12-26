@@ -138,6 +138,18 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
     lm_head = this->lm_head_app_manager->create_app();
     this->sequence->gen_lm_head_seq(lm_head.seq(), desc.vocab_size_padded, desc.D, lm_head_q4k ? flm_q4k : flm_q80);
     this->lm_head_run = lm_head.create_run(this->logits, this->lm_head_weights, this->x);
+#if !defined(FLM_USE_HRX)
+    if (lm_head_q4k && pctx && pctx->ll.ready && pctx->ll.has("mm_then_lm") && pctx->ll.has("lm_then_mm")) {
+        this->prefill_lm_head = pctx->gemm_app_manager->create_app();
+        this->sequence->gen_lm_head_seq(this->prefill_lm_head.seq(), desc.vocab_size_padded, desc.D, flm_q4k);
+        std::vector<qwen3_5vl_launch::hop> hops(1);
+        hops[0].to = "mm_then_lm";
+        hops[0].runs.push_back(this->prefill_lm_head.create_run(this->logits, this->lm_head_weights, this->x));
+        // Always restore mm state via lm_then_mm so the launchlib invariant ("array is mm outside a window") holds.
+        this->prefill_lm_head_window = pctx->ll.build(pctx->gemm_app_manager, hops, "lm_then_mm", false);
+        header_print("qwen3.5", "prefill lm_head shares the mm hardware context (control-packet switches)");
+    }
+#endif
 
     this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
     this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
@@ -424,7 +436,10 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     header_print("DEBUG", "Debuging input ids:" << L_in);
 #endif
 
-    buffer<bf16> hidden_states((size_t)desc.D * L_in);
+    const size_t hs_elems = (size_t)desc.D * L_in;
+    if (this->hidden_states_buf.size() < hs_elems)
+        this->hidden_states_buf = buffer<bf16>(hs_elems);
+    buffer<bf16> hidden_states(this->hidden_states_buf.data(), hs_elems);
     tensor_2d<bf16> hidden_states_2d(hidden_states, desc.D);
 
     std::vector<std::vector<bf16>> image_embedding;
@@ -453,7 +468,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     if (!this->embedding && this->embedding_q8 && text_only && !embed_serial) {
         // per 512 rows, layer 0's input norm and z projection started as each chunk is embedded (embed_layer0)
         auto embed = [&](int r0, int r1) {
-            this->embedding_q8->forward_rows(ids.data() + r0, r1 - r0, hidden_states.data() + (size_t)r0 * desc.D, 8);
+            this->embedding_q8->forward_rows(ids.data() + r0, r1 - r0, hidden_states.data() + (size_t)r0 * desc.D,
+                                             qwen3_5vl_acc16::PACK_THREADS);
         };
         if (!pctx->embed_layer0(hidden_states, L_in, embed, rms_weights[0], proj_weights[0], alpha_proj_cpu[0],
                                 beta_proj_cpu[0], rope_rms_weights[0]))
@@ -559,16 +575,30 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     auto vp3 = DP_NOW();
 #endif
     if (lm_serial) {
+        pctx->attn_block->flush_deferred_kv();
         get_logits(predict);
         this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
     } else {
         memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
         this->x.sync_to_device();
-        this->lm_head_start();
-        this->spec_prime_sync();
-        this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
-        this->lm_head_wait();
-        this->logits.sync_from_device();
+#if !defined(FLM_USE_HRX)
+        if (this->prefill_lm_head_window) {
+            this->prefill_lm_head_window.execute();
+            pctx->attn_block->flush_deferred_kv();
+            this->spec_prime_sync();
+            this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+            flm::npu::wait_for_completion(this->prefill_lm_head_window, "prefill_lm_head_window");
+            this->logits.sync_from_device();
+        } else
+#endif
+        {
+            this->lm_head_start();
+            pctx->attn_block->flush_deferred_kv();
+            this->spec_prime_sync();
+            this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+            this->lm_head_wait();
+            this->logits.sync_from_device();
+        }
     }
 #ifdef QWEN35_DECODE_PROF
     printf("PREFPROF L %d encode %.0f embed %.0f layers %.0f lm_head %.0f total %.0f us\n", L_in, DP_US(vp0, vp1),

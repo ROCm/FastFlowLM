@@ -314,7 +314,29 @@ struct qwen3_5vl_linear_block_prefill_context{
     // L % 512 in 1 .. 509 (else the qkv projection + conv1d app). Taps per layer (keyed by its ssm_weights), the conv
     // state rows rewritten into them every call.
     bool conv_mm = false;
+    bool cold_mm_first = true;
+    std::vector<bf16> conv_tail_buf;
     std::string sw_mm_to_gdn;
+#if !defined(FLM_USE_HRX)
+    bool cache_lin_rl = std::getenv("QWEN35_NO_LIN_RL") == nullptr;
+    const void* lin_rl_xq = nullptr;
+    const void* lin_rl_conv = nullptr;
+    const void* lin_rl_ab = nullptr;
+    const void* lin_rl_am = nullptr;
+    int lin_rl_L = -1;
+    std::map<std::tuple<const void*, const void*, int, bool, bool>, xrt::runlist> lin_rl_cache;
+    // Cached xrt::run objects for z_chunk2, o_chunk2, and linear_conv_mm (eliminates ~100 create_run allocs/prefill)
+    const void* z2_run_gate = nullptr;
+    const void* z2_run_xq = nullptr;
+    std::map<std::pair<const void*, int>, qwen3_5vl_run> z2_run_cache;
+    const void* o2_run_x = nullptr;
+    const void* o2_run_mixq = nullptr;
+    std::map<std::pair<const void*, int>, qwen3_5vl_run> o2_run_cache;
+    const void* cmm_run_out = nullptr;
+    const void* cmm_run_xq = nullptr;
+    int cmm_run_L = -1;
+    std::map<const void*, qwen3_5vl_run> cmm_run_cache;
+#endif
     npu_app linear_conv_mm;
     int conv_mm_L = -1;
     std::map<const void*, buffer<u8>> conv_taps;
@@ -340,7 +362,7 @@ struct qwen3_5vl_linear_block_prefill_context{
     // the L and layout the delta net sequence was made for
     int dn_L = -1;
     bool dn_gm = false;
-    std::vector<npu_app> o_chunk;
+    std::vector<npu_app> o_chunk, o_chunk2;
     npu_app_manager* o_mgr;
     npu_app_manager* conv1d_mgr = nullptr;
     npu_app_manager* dn_mgr = nullptr;
@@ -354,6 +376,10 @@ struct qwen3_5vl_linear_block_prefill_context{
     // ab_defer: defer the last chunk's alpha/beta to run on host while linear_conv_mm executes on the NPU
     // (alpha_beta is computed and synced before deltanet is submitted). QWEN35_NO_AB_DEFER=1: inline in MLP pass.
     bool ab_defer = std::getenv("QWEN35_NO_AB_DEFER") == nullptr;
+    // ab_hm: store alpha_beta head-major [2][H][L_ssm_padded] so GDN shim DMA reads contiguous bursts instead of 4-byte strides.
+    // QWEN35_NO_AB_HM=1 keeps token-major [2][L_padded][H].
+    bool ab_hm = std::getenv("QWEN35_NO_AB_HM") == nullptr;
+    std::vector<float> ab_tmp_a, ab_tmp_b;
     const void* ab_started_for = nullptr;
     int ab_started_L = -1;
     int ab_tail_r0 = 0;
@@ -366,10 +392,11 @@ struct qwen3_5vl_linear_block_prefill_context{
     // them (its padding rows' z, from x rows the window's tail repeat rewrites, is never read). QWEN35_NO_Z_LAST=1:
     // the window projects it.
     bool z_last = std::getenv("QWEN35_NO_Z_LAST") == nullptr;
-    std::vector<npu_app> z_chunk;
+    std::vector<npu_app> z_chunk, z_chunk2;
     std::vector<qwen3_5vl_run> z_pending;
     const void* z_for = nullptr;
     int z_L = -1;
+    bool z_is_c2 = false;
     /// wait, then drop, the z chunks started ahead. Even where a later runlist on the context has completed them, each
     /// run learns it only when waited, and XRT aborts when it destroys a run it still sees in flight (seen on Krackan).
     void z_drain() {
@@ -452,6 +479,17 @@ struct qwen3_5vl_linear_block_prefill_context{
                                         desc->get_linear_o_offset(), 0, qwen3_5vl_acc16::x_bytes(c * R, desc->Linear_DV),
                                         false, seq_gen->mm_share);
             }
+            if (seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0) {
+                const uint32_t R2 = 2 * R;
+                const int nchunks2 = L_padded / (int)R2;
+                while ((int)o_chunk2.size() < nchunks2) {
+                    const size_t c = o_chunk2.size();
+                    o_chunk2.push_back(o_mgr->create_app());
+                    qwen3_5vl_acc16::gen_mm(o_chunk2[c].seq(), R2, desc->Linear_DV, {{desc->D, c * R2 * desc->D}},
+                                            desc->get_linear_o_offset(), 0, qwen3_5vl_acc16::x_bytes(c * R2, desc->Linear_DV),
+                                            false, seq_gen->mm_share);
+                }
+            }
         }
         if (bo_reuse ? (L_padded > bo_cap_L) : (L_padded_old != L_padded)) {
             qkv = this->linear_qkv_proj.create_bo_buffer<bf16>((size_t)(L_padded + 3) * (desc->Linear_DQ + desc->Linear_DK + desc->Linear_DV));
@@ -485,11 +523,51 @@ struct qwen3_5vl_linear_block_prefill_context{
         if (!z_ahead || (!bo_reuse && !use_size(L_padded)) || (!z_last && (c + 1) * R >= L)) return false;
         if (bo_reuse) ensure_bo(L_padded);
         if (!merge_ok(L)) return false;
-        if (c == 0) { z_drain(); z_for = ssm_weights.data(); z_L = L; }
-        if (z_for != ssm_weights.data() || z_L != L || (int)z_pending.size() != c) return false;
+        if (c == 0) { z_drain(); z_for = ssm_weights.data(); z_L = L; z_is_c2 = false; }
+        if (z_for != ssm_weights.data() || z_L != L || z_is_c2 || (int)z_pending.size() != c) return false;
         z_chunk_app(c);
         z_pending.push_back(z_chunk[c].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
         z_pending.back().start();
+        return true;
+    }
+    /// start the z projection of 1024-row chunk c2 ([1024 c2, 1024 (c2 + 1)))
+    bool z_start2(int c2, int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights) {
+        const int R = (int)qwen3_5vl_acc16::ROUND_M, R2 = 2 * R, L_padded = (L + R - 1) / R * R;
+        if (!z_ahead || !seq_gen->mm_share || L_padded % R2 != 0 || (!bo_reuse && !use_size(L_padded)) || (!z_last && (c2 + 1) * R2 >= L)) return false;
+        if (bo_reuse) ensure_bo(L_padded);
+        if (!merge_ok(L)) return false;
+        if (c2 == 0) { z_drain(); z_for = ssm_weights.data(); z_L = L; z_is_c2 = true; }
+        if (z_for != ssm_weights.data() || z_L != L || !z_is_c2 || (int)z_pending.size() != c2) return false;
+        while ((int)z_chunk2.size() <= c2) {
+            const size_t k = z_chunk2.size();
+            z_chunk2.push_back(gemm_mgr->create_app());
+            qwen3_5vl_acc16::gen_mm(z_chunk2[k].seq(), (uint32_t)R2, desc->D, {{desc->Linear_DV, k * R2 * desc->Linear_DV}},
+                                    desc->get_linear_g_offset(), 1, qwen3_5vl_acc16::x_bytes(k * R2, desc->D), false,
+                                    seq_gen->mm_share);
+        }
+#if !defined(FLM_USE_HRX)
+        if (L_padded <= 2048) {
+            if (z2_run_gate != common_bufs->gate.data() || z2_run_xq != common_bufs->xq.data()) {
+                z2_run_cache.clear();
+                z2_run_gate = common_bufs->gate.data();
+                z2_run_xq = common_bufs->xq.data();
+            }
+            auto zkey = std::make_pair((const void*)proj_weights.data(), c2);
+            auto zit = z2_run_cache.find(zkey);
+            if (zit == z2_run_cache.end()) {
+                zit = z2_run_cache.emplace(zkey, z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights)).first;
+            }
+            zit->second.start();
+            z_pending.push_back(zit->second);
+        } else {
+            z2_run_cache.clear();
+            z_pending.push_back(z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
+            z_pending.back().start();
+        }
+#else
+        z_pending.push_back(z_chunk2[c2].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
+        z_pending.back().start();
+#endif
         return true;
     }
     /// the app projecting z of 512-row chunk c (made on first use; independent of L)
@@ -584,11 +662,20 @@ struct qwen3_5vl_linear_block_prefill_context{
     bool ab_rows(const bf16* xn, int r0, int r1, int L, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu,
                  buffer<bf16>& ssm_weights, bool last) {
         const int H = desc->linear_num_v_heads, L_padded = (L + 511) / 512 * 512;
+        const int L_ssm_padded = (L + 127) / 128 * 128;
         if (!bo_reuse && !use_size(L_padded)) return false;
         if (bo_reuse) ensure_bo(L_padded);
         if (alpha_beta.size() < (size_t)L_padded * H * 2 || !merge_ok(L)) return false;
         float* ap = alpha_beta.data();
         float* bp = ap + (size_t)L_padded * H;
+        if (ab_hm) {
+            if (ab_tmp_a.size() < (size_t)L_ssm_padded * H) {
+                ab_tmp_a.resize((size_t)L_ssm_padded * H);
+                ab_tmp_b.resize((size_t)L_ssm_padded * H);
+            }
+            ap = ab_tmp_a.data();
+            bp = ab_tmp_b.data();
+        }
         float* A = (float*)(ssm_weights.data() + desc->get_linear_A_offset() / sizeof(bf16));
         float* dt = (float*)(ssm_weights.data() + desc->get_linear_dt_offset() / sizeof(bf16));
         const int r2 = last ? (L + 127) / 128 * 128 : r1;
@@ -616,10 +703,28 @@ struct qwen3_5vl_linear_block_prefill_context{
             cpu_func::_activate_a(ap + (size_t)a * H, A, dt, b - a, H);
             cpu_func::_activate_b(bp + (size_t)a * H, b - a, H);
         }
-        const size_t ab_off = (size_t)r0 * H * sizeof(float);
-        const size_t ab_len = (size_t)(r2 - r0) * H * sizeof(float);
-        alpha_beta.sync_range_to_device_exact(ab_off, ab_len);
-        alpha_beta.sync_range_to_device_exact((size_t)L_padded * H * sizeof(float) + ab_off, ab_len);
+        if (ab_hm) {
+            float* dst_a = alpha_beta.data();
+            float* dst_b = dst_a + (size_t)L_padded * H;
+            for (int r = r0; r < r2; r++) {
+                const float* sa = ap + (size_t)r * H;
+                const float* sb = bp + (size_t)r * H;
+                for (int h = 0; h < H; h++) {
+                    dst_a[(size_t)h * L_ssm_padded + r] = sa[h];
+                    dst_b[(size_t)h * L_ssm_padded + r] = sb[h];
+                }
+            }
+            if (last) {
+                const size_t total_ab = (size_t)H * L_ssm_padded * sizeof(float);
+                alpha_beta.sync_range_to_device_exact(0, total_ab);
+                alpha_beta.sync_range_to_device_exact((size_t)L_padded * H * sizeof(float), total_ab);
+            }
+        } else {
+            const size_t ab_off = (size_t)r0 * H * sizeof(float);
+            const size_t ab_len = (size_t)(r2 - r0) * H * sizeof(float);
+            alpha_beta.sync_range_to_device_exact(ab_off, ab_len);
+            alpha_beta.sync_range_to_device_exact((size_t)L_padded * H * sizeof(float) + ab_off, ab_len);
+        }
         if (r0 == 0) {
             ab_started_for = ssm_weights.data();
             ab_started_L = L;
@@ -681,14 +786,17 @@ struct qwen3_5vl_linear_block_prefill_context{
         auto host_alpha_beta = [&]() {
             const int H = desc->linear_num_v_heads;
             const int D = desc->D;
+            const int L_ssm_padded = (L + 127) / 128 * 128;
             float* alpha_ptr = alpha_beta.data();
             float* beta_ptr  = alpha_ptr + (size_t)L_padded * H;
-            // Activate over the full 128-chunk padding the deltanet consumes, not L.
-            // The kernel reads ceil(L/128)*128 rows of alpha/beta, so the tail rows
-            // sharing the last chunk with real tokens must be activated. Leaving them
-            // raw (alpha == 0, an invalid decay) produces NaN in the chunked
-            // delta-rule scan at the end of the sequence.
-            const int L_ssm_padded = (L + 127) / 128 * 128;
+            if (ab_hm) {
+                if (ab_tmp_a.size() < (size_t)L_ssm_padded * H) {
+                    ab_tmp_a.resize((size_t)L_ssm_padded * H);
+                    ab_tmp_b.resize((size_t)L_ssm_padded * H);
+                }
+                alpha_ptr = ab_tmp_a.data();
+                beta_ptr  = ab_tmp_b.data();
+            }
             if (L_ssm_padded > L) {
                 memset(alpha_ptr + (size_t)L * H, 0, (size_t)(L_ssm_padded - L) * H * sizeof(float));
                 memset(beta_ptr  + (size_t)L * H, 0, (size_t)(L_ssm_padded - L) * H * sizeof(float));
@@ -714,6 +822,18 @@ struct qwen3_5vl_linear_block_prefill_context{
                 cpu_func::_activate_a(alpha_ptr, A, dt, L_ssm_padded, H);
                 cpu_func::_activate_b(beta_ptr, L_ssm_padded, H);
             }
+            if (ab_hm) {
+                float* dst_a = alpha_beta.data();
+                float* dst_b = dst_a + (size_t)L_padded * H;
+                for (int r = 0; r < L_ssm_padded; r++) {
+                    const float* sa = alpha_ptr + (size_t)r * H;
+                    const float* sb = beta_ptr  + (size_t)r * H;
+                    for (int h = 0; h < H; h++) {
+                        dst_a[(size_t)h * L_ssm_padded + r] = sa[h];
+                        dst_b[(size_t)h * L_ssm_padded + r] = sb[h];
+                    }
+                }
+            }
             const size_t ab_bytes = (size_t)L_ssm_padded * H * sizeof(float);
             alpha_beta.sync_range_to_device_exact(0, ab_bytes);
             alpha_beta.sync_range_to_device_exact((size_t)L_padded * H * sizeof(float), ab_bytes);
@@ -730,9 +850,13 @@ struct qwen3_5vl_linear_block_prefill_context{
             && qwen3_5vl_acc16::supports_conv(L, desc->D, desc->Linear_DQKV, l2_rounds);
 #endif
         buffer<u8>* taps = nullptr;
+        const bool host_conv_tail = use_conv_mm && qwen3_5vl_acc16::conv_needs_host_tail(L);
         if (use_conv_mm) {
             if (conv_mm_L != L) {
-                qwen3_5vl_acc16::gen_mm_conv(linear_conv_mm.seq(), L_padded, L - (L_padded - qwen3_5vl_acc16::ROUND_M),
+                const uint32_t valid_last = (L % qwen3_5vl_acc16::ROUND_M == 0)
+                    ? qwen3_5vl_acc16::ROUND_M
+                    : (uint32_t)(L % qwen3_5vl_acc16::ROUND_M);
+                qwen3_5vl_acc16::gen_mm_conv(linear_conv_mm.seq(), L_padded, valid_last,
                                              desc->D, desc->Linear_DQKV, l2_rounds, desc->get_linear_qkv_offset(), 0, 0);
                 conv_mm_L = L;
             }
@@ -751,7 +875,7 @@ struct qwen3_5vl_linear_block_prefill_context{
         const bool gm = gn_overlap && use_conv_mm && pipe && gn_fuse && !o_chunk.empty() && hd_v % 16 == 0
             && hd_v <= 256 && desc->linear_num_v_heads % 8 == 0;
         if (dn_L != L || dn_gm != gm) {
-            generate_gate_delta_net_prefill_sequence(
+            generate_gate_delta_net_prefill_sequence_ex(
                 *deltanet.seq(),
                 8, 4,
                 desc->linear_num_v_heads/desc->linear_num_qk_heads, desc->linear_num_v_heads,
@@ -762,7 +886,8 @@ struct qwen3_5vl_linear_block_prefill_context{
                 // because kvcache is used to store (conv_kernel_size-1) )* (Linear_DQ + Linear_DK + Linear_DV)
                 ((desc->conv_kernel_size - 1) * (desc->Linear_DQKV) ) /2,
                 (L_padded * desc->linear_num_v_heads),
-                gm
+                gm,
+                ab_hm
             );
             dn_L = L;
             dn_gm = gm;
@@ -782,8 +907,9 @@ struct qwen3_5vl_linear_block_prefill_context{
 #else
         (void)taps; (void)ab_ahead; (void)tail_r0; (void)tail_r1;
 #endif
-        // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
+        // z chunks [0, z_n) started ahead (z_start / z_start2; queued before this layer's window)
         const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
+        const bool z_c2 = z_n > 0 && z_is_c2;
         z_for = nullptr;
         if (!z_n) z_drain();
 
@@ -809,7 +935,7 @@ struct qwen3_5vl_linear_block_prefill_context{
 
 #if !defined(FLM_USE_HRX)
         if (merged) {
-            common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
+            if (!host_conv_tail) common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
             cache.sync_range_from_device_exact(0, conv_state_bytes);
             qwen3_5vl_acc16::conv_fill(taps->data(), nullptr, cache.data(), desc->Linear_DQKV);
             taps->sync_to_device();
@@ -817,7 +943,8 @@ struct qwen3_5vl_linear_block_prefill_context{
             if (tail_r1 > tail_r0) {
                 if (z_n) {
                     const int R = (int)qwen3_5vl_acc16::ROUND_M;
-                    for (int c = z_n; c < (L + R - 1) / R; c++) {
+                    const int z_rows_done = z_n * (z_c2 ? 2 * R : R);
+                    for (int c = z_rows_done / R; c < (L + R - 1) / R; c++) {
                         z_pending.push_back(z_chunk_app(c).create_run(common_bufs->gate, common_bufs->xq, proj_weights));
                         z_pending.back().start();
                     }
@@ -825,8 +952,25 @@ struct qwen3_5vl_linear_block_prefill_context{
                     z_pending.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
                     z_pending.back().start();
                 }
-                z_pending.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
-                z_pending.back().start();
+                if (L_padded <= 2048) {
+                    if (cmm_run_out != conv_qkv.data() || cmm_run_xq != common_bufs->xq.data() || cmm_run_L != L) {
+                        cmm_run_cache.clear();
+                        cmm_run_out = conv_qkv.data();
+                        cmm_run_xq = common_bufs->xq.data();
+                        cmm_run_L = L;
+                    }
+                    auto cit = cmm_run_cache.find((const void*)proj_weights.data());
+                    if (cit == cmm_run_cache.end()) {
+                        cit = cmm_run_cache.emplace((const void*)proj_weights.data(),
+                            linear_conv_mm.create_run(conv_qkv, common_bufs->xq, proj_weights, *taps)).first;
+                    }
+                    cit->second.start();
+                    z_pending.push_back(cit->second);
+                } else {
+                    cmm_run_cache.clear();
+                    z_pending.push_back(linear_conv_mm.create_run(conv_qkv, common_bufs->xq, proj_weights, *taps));
+                    z_pending.back().start();
+                }
                 ab_rows(common_bufs->xh.data(), tail_r0, tail_r1, L, alpha_proj_cpu, beta_proj_cpu, ssm_weights, true);
                 ab_for = nullptr;
                 ab_started_for = nullptr;
@@ -835,7 +979,8 @@ struct qwen3_5vl_linear_block_prefill_context{
                 hops_ab[0].to = nullptr;
                 if (z_n) {
                     const int R = (int)qwen3_5vl_acc16::ROUND_M;
-                    for (int c = z_n; c < (L + R - 1) / R; c++)
+                    const int z_rows_done = z_n * (z_c2 ? 2 * R : R);
+                    for (int c = z_rows_done / R; c < (L + R - 1) / R; c++)
                         hops_ab[0].runs.push_back(z_chunk_app(c).create_run(common_bufs->gate, common_bufs->xq, proj_weights));
                 } else
                     hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
@@ -845,7 +990,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             // x rows L .. L + 2 repeat the last 3, so the conv mm's raw output rows there are the next conv state; the
             // previous chunk's conv state goes into the taps, then the z projection and the conv mm run as one
             // submission (no switch) while the host computes alpha / beta
-            common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
+            if (!host_conv_tail) common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
             cache.sync_range_from_device_exact(0, conv_state_bytes);
             qwen3_5vl_acc16::conv_fill(taps->data(), nullptr, cache.data(), desc->Linear_DQKV);
             taps->sync_to_device();
@@ -935,11 +1080,11 @@ struct qwen3_5vl_linear_block_prefill_context{
             std::vector<qwen3_5vl_launch::hop> hops(1);
             hops[0].to = sw_mm_to_gdn.c_str();
             hops[0].runs.push_back(deltanet.create_run(cache, conv_qkv, alpha_beta, common_bufs->after_mix));
-            bool cold = true;
+            bool cold = cold_mm_first;
 #ifdef QWEN3_5VL_PREFILL_PROFILE
             // QWEN35_PROF_NOCOLD=1: the delta net window without cold_mm (measures its cost)
             static const bool nocold = [] { const char* e = std::getenv("QWEN35_PROF_NOCOLD"); return e && e[0] == '1'; }();
-            cold = !nocold;
+            if (nocold) cold = false;
 #endif
             if (gm) {
                 // group t of G (heads 8t ..) is the block of Lp rows x gw at t * Lp * gw of after_mix. Group t is done
@@ -969,12 +1114,49 @@ struct qwen3_5vl_linear_block_prefill_context{
                     hops_ab.push_back(std::move(hops[0]));
                     hops = std::move(hops_ab);
                 }
-                xrt::runlist rl = ll->submit(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
+                xrt::runlist rl_local;
+                xrt::runlist* rl_ptr = nullptr;
+                if (cache_lin_rl && merged && L_padded <= 2048) {
+                    const bool has_tail = (tail_r1 > tail_r0);
+                    if (lin_rl_xq != common_bufs->xq.data() || lin_rl_conv != conv_qkv.data() ||
+                        lin_rl_ab != alpha_beta.data() || lin_rl_am != common_bufs->after_mix.data() || lin_rl_L != L) {
+                        lin_rl_cache.clear();
+                        lin_rl_xq = common_bufs->xq.data();
+                        lin_rl_conv = conv_qkv.data();
+                        lin_rl_ab = alpha_beta.data();
+                        lin_rl_am = common_bufs->after_mix.data();
+                        lin_rl_L = L;
+                    }
+                    auto key = std::make_tuple((const void*)proj_weights.data(), (const void*)cache.data(), z_n, cold, has_tail);
+                    auto it = lin_rl_cache.find(key);
+                    if (it == lin_rl_cache.end()) {
+                        it = lin_rl_cache.emplace(key, ll->build(gemm_mgr, hops, sw_from_gdn.c_str(), cold)).first;
+                    }
+                    rl_ptr = &it->second;
+                    rl_ptr->execute();
+                } else {
+                    rl_local = ll->submit(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
+                    rl_ptr = &rl_local;
+                }
+                xrt::runlist& rl = *rl_ptr;
                 // pack the previous tapped layer's residual into the drafter while the NPU runs conv_mm + group 0
                 // (~6.5 ms window; residual is untouched until post_attn_rms_norm)
                 if (pending_tap && *pending_tap) {
                     (*pending_tap)();
                     *pending_tap = {};
+                }
+                // When L % 512 in {0, 510, 511}, compute the 3 raw conv-state rows on CPU while NPU runs conv_mm + group 0
+                // (into a private host buffer so cache BO is untouched while deltanet runs)
+                if (host_conv_tail) {
+                    const int nr = (int)desc->conv_kernel_size - 1;
+                    if (conv_tail_buf.size() < (size_t)nr * desc->Linear_DQKV)
+                        conv_tail_buf.resize((size_t)nr * desc->Linear_DQKV);
+                    qwen3_5vl_acc16::conv_state_tail_q4k(
+                        conv_tail_buf.data(),
+                        common_bufs->xh.data() + (size_t)(L - nr) * desc->D,
+                        nr,
+                        proj_weights.data() + desc->get_linear_qkv_offset(),
+                        desc->D, desc->Linear_DQKV);
                 }
                 // merged: the z projection is done once the first group is
                 const size_t gate_bytes = (size_t)L * DV * sizeof(bf16);
@@ -993,7 +1175,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                         }
                         if (all) break;
                         if (spin % 16 == 15 && rl.poll()) done = true;
-                        else _mm_pause();
+                        else for (int p = 0; p < 128; p++) _mm_pause();
                     }
                     if (merged && t == 0) {
                         common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
@@ -1032,29 +1214,74 @@ struct qwen3_5vl_linear_block_prefill_context{
                 }
                 PREFILL_PROF_TICK("linear:gn_overlap(groups)");
                 rl.wait();
-                z_drain();
                 if (merged && G == 1) common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
                 PREFILL_PROF_TICK("linear:conv_mm+deltanet");
                 const uint32_t t = G - 1;
                 std::vector<qwen3_5vl_run> runs;
-                for (int c = 0; c < packed_chunks; c++) {
-                    runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
-                    runs.back().start();
-                }
-                for (int c = packed_chunks; c < chunks; c++) {
-                    const int r0 = c * R, r1 = std::min(L, r0 + R);
-                    common_bufs->after_mix.sync_range_from_device_exact((t * gsz + (size_t)r0 * gw) * sizeof(bf16),
-                                                                        (size_t)(r1 - r0) * gw * sizeof(bf16));
-                    common_bufs->fill_pack_gated_rows(common_bufs->mixq, r0, r1, DV, am + t * gsz, gate_rows, w, hd_v,
-                                                      t * gw, DV, gw);
-                    common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c == chunks - 1);
-                    runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
-                    runs.back().start();
+                static const bool no_c1024 = std::getenv("QWEN35_NO_CHUNK1024") != nullptr;
+                const bool use_o2 = !no_c1024 && seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0 && (int)o_chunk2.size() >= L_padded / 1024;
+                if (use_o2) {
+                    const int R2 = 2 * R, nchunks2 = L_padded / R2;
+                    for (int c2 = 0; c2 < nchunks2; c2++) {
+                        const int ca = 2 * c2, cb = ca + 1;
+                        if (cb < packed_chunks) {
+                            // Both 512-row halves were already packed and flushed during group G-1 overlap
+                        } else {
+                            const int first_c = std::max(ca, packed_chunks);
+                            const int r0 = first_c * R, r1 = std::min(L, (cb + 1) * R);
+                            common_bufs->after_mix.sync_range_from_device_exact((t * gsz + (size_t)r0 * gw) * sizeof(bf16),
+                                                                                (size_t)(r1 - r0) * gw * sizeof(bf16));
+                            common_bufs->fill_pack_gated_rows(common_bufs->mixq, r0, r1, DV, am + t * gsz, gate_rows, w, hd_v,
+                                                              t * gw, DV, gw);
+                            common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c2 == nchunks2 - 1);
+                        }
+                        if (L_padded <= 2048) {
+                            if (o2_run_x != common_bufs->x.data() || o2_run_mixq != common_bufs->mixq.data()) {
+                                o2_run_cache.clear();
+                                o2_run_x = common_bufs->x.data();
+                                o2_run_mixq = common_bufs->mixq.data();
+                            }
+                            auto okey = std::make_pair((const void*)proj_weights.data(), c2);
+                            auto oit = o2_run_cache.find(okey);
+                            if (oit == o2_run_cache.end()) {
+                                oit = o2_run_cache.emplace(okey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
+                            }
+                            oit->second.start();
+                            runs.push_back(oit->second);
+                        } else {
+                            o2_run_cache.clear();
+                            runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                            runs.back().start();
+                        }
+                    }
+                    // Drain already-completed z/conv_mm runs while o_chunk2 executes on the NPU
+                    z_drain();
+                } else {
+                    z_drain();
+                    for (int c = 0; c < packed_chunks; c++) {
+                        runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                        runs.back().start();
+                    }
+                    for (int c = packed_chunks; c < chunks; c++) {
+                        const int r0 = c * R, r1 = std::min(L, r0 + R);
+                        common_bufs->after_mix.sync_range_from_device_exact((t * gsz + (size_t)r0 * gw) * sizeof(bf16),
+                                                                            (size_t)(r1 - r0) * gw * sizeof(bf16));
+                        common_bufs->fill_pack_gated_rows(common_bufs->mixq, r0, r1, DV, am + t * gsz, gate_rows, w, hd_v,
+                                                          t * gw, DV, gw);
+                        common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c == chunks - 1);
+                        runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                        runs.back().start();
+                    }
                 }
                 // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
-                conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
-                memcpy(cache.data(), (u8*)conv_qkv.data() + qkv_tail_bytes, conv_state_bytes);
-                cache.sync_range_to_device_exact(0, conv_state_bytes);
+                if (host_conv_tail) {
+                    memcpy(cache.data(), conv_tail_buf.data(), conv_state_bytes);
+                    cache.sync_range_to_device_exact(0, conv_state_bytes);
+                } else {
+                    conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
+                    memcpy(cache.data(), (u8*)conv_qkv.data() + qkv_tail_bytes, conv_state_bytes);
+                    cache.sync_range_to_device_exact(0, conv_state_bytes);
+                }
                 PREFILL_PROF_TICK("linear:gated_norm_fill");
                 if (defer_o) {
                     o_pending = std::move(runs);
@@ -1067,9 +1294,20 @@ struct qwen3_5vl_linear_block_prefill_context{
             }
             ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
             // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
-            conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
-            memcpy(cache.data(), (u8*)conv_qkv.data() + qkv_tail_bytes, conv_state_bytes);
-            cache.sync_range_to_device_exact(0, conv_state_bytes);
+            if (host_conv_tail) {
+                const int nr = (int)desc->conv_kernel_size - 1;
+                qwen3_5vl_acc16::conv_state_tail_q4k(
+                    cache.data(),
+                    common_bufs->xh.data() + (size_t)(L - nr) * desc->D,
+                    nr,
+                    proj_weights.data() + desc->get_linear_qkv_offset(),
+                    desc->D, desc->Linear_DQKV);
+                cache.sync_range_to_device_exact(0, conv_state_bytes);
+            } else {
+                conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
+                memcpy(cache.data(), (u8*)conv_qkv.data() + qkv_tail_bytes, conv_state_bytes);
+                cache.sync_range_to_device_exact(0, conv_state_bytes);
+            }
             common_bufs->after_mix.sync_range_from_device_exact(0, after_mix_valid_bytes);
             PREFILL_PROF_TICK("linear:conv_mm+deltanet");
         } else if (ll) {
@@ -1235,6 +1473,26 @@ struct qwen3_5vl_attn_block_prefill_context{
 
     // control-packet switches (qwen3_5vl_launch.hpp): attention runs as a guest in the mm context; null without them
     qwen3_5vl_launch* ll;
+    bool cold_mm_first = true;
+#if !defined(FLM_USE_HRX)
+    bool cache_attn_rl = std::getenv("QWEN35_NO_ATTN_RL") == nullptr;
+    const void* attn_rl_am = nullptr;
+    const void* attn_rl_qb = nullptr;
+    int attn_rl_L = -1;
+    std::map<std::tuple<int, int, int, int, bool>, xrt::runlist> attn_rl_cache;
+    // Cached xrt::run objects for kv_chunk2, qf_proj, g_proj, and attn o_chunk2
+    const void* kv2_run_c = nullptr;
+    const void* kv2_run_xq = nullptr;
+    std::map<std::pair<const void*, int>, qwen3_5vl_run> kv2_run_cache;
+    const void* qg_run_qkv = nullptr;
+    const void* qg_run_g = nullptr;
+    const void* qg_run_xq = nullptr;
+    int qg_run_L = -1;
+    std::map<const void*, std::pair<qwen3_5vl_run, qwen3_5vl_run>> qg_run_cache;
+    const void* ao2_run_x = nullptr;
+    const void* ao2_run_mixq = nullptr;
+    std::map<std::pair<const void*, int>, qwen3_5vl_run> ao2_run_cache;
+#endif
     npu_app_manager* gemm_mgr;
 
     // the bfp16 attention (app attnc of the switches, qwen3_5vl_attn_bfp16.hpp) when the switches have it: q and the
@@ -1246,7 +1504,7 @@ struct qwen3_5vl_attn_block_prefill_context{
     // acc16: the o projection per 512 rows, so a layer whose output rows before out_from (a multiple of 512) are not
     // needed (the last one: only its last row reaches lm_head) projects the chunks from out_from on only; x rows
     // before it are left stale. The caller sets out_from per call
-    std::vector<npu_app> o_chunk;
+    std::vector<npu_app> o_chunk, o_chunk2;
     int out_from = 0;
     // trim (kv_first, attnc, ovl): with out_from > 0 the q and g projections, q's rope and tiles and the attention
     // run for the query rows [out_from, L) only (qt_proj, gt_proj, mha_ct); k / v stay whole for the cache.
@@ -1271,20 +1529,51 @@ struct qwen3_5vl_attn_block_prefill_context{
 #else
     bool kv_ahead = std::getenv("QWEN35_NO_KV_AHEAD") == nullptr;
 #endif
-    std::vector<npu_app> kv_chunk;
+    std::vector<npu_app> kv_chunk, kv_chunk2;
     buffer<bf16> kv_c;
     int kv_c_cap = 0;
     std::vector<qwen3_5vl_run> kv_pending;
     int kv_pending_L = -1;
+    bool kv_is_c2 = false;
     bool kv_used_c = false;
+    buffer<bf16>* deferred_kv_cache = nullptr;
+    int deferred_kv_L_begin = 0, deferred_kv_L = 0;
+    void flush_deferred_kv() {
+        if (!deferred_kv_cache) return;
+        deferred_kv_cache->sync_range_to_device_exact((size_t)deferred_kv_L_begin * desc->DK * sizeof(bf16), (size_t)deferred_kv_L * desc->DK * sizeof(bf16));
+        deferred_kv_cache->sync_range_to_device_exact((deferred_kv_cache->size() / 2 + (size_t)deferred_kv_L_begin * desc->DV) * sizeof(bf16), (size_t)deferred_kv_L * desc->DV * sizeof(bf16));
+        deferred_kv_cache = nullptr;
+    }
     void kv_drain() {
         for (auto& r : kv_pending) flm::npu::wait_for_completion(r, "kv_chunk");
         kv_pending.clear();
         kv_pending_L = -1;
     }
+    std::vector<bf16> k_tmp, v_tmp;
+    /// True when K and V individually are not multiples of acc16's 1024-col round,
+    /// but K+V together are (e.g. qwen3.5:2b: DK=512, DV=512 -> 1024).
+    bool kv_interleaved() const {
+        return common_bufs->acc16
+            && desc->DK % qwen3_5vl_acc16::ROUND_N != 0
+            && (desc->DK + desc->DV) % qwen3_5vl_acc16::ROUND_N == 0;
+    }
+    /// De-interleave nr rows of [K (DK) | V (DV)] from kv_src into contiguous k_tmp / v_tmp.
+    void deinterleave_kv(const bf16* kv_src, int nr) {
+        const uint32_t DK = desc->DK, DV = desc->DV, stride = DK + DV;
+        if (k_tmp.size() < (size_t)nr * DK) k_tmp.resize((size_t)nr * DK);
+        if (v_tmp.size() < (size_t)nr * DV) v_tmp.resize((size_t)nr * DV);
+        const int nt = host_threads;
+        #pragma omp parallel for num_threads(nt) schedule(static) if(nr >= 64)
+        for (int r = 0; r < nr; r++) {
+            const bf16* s = kv_src + (size_t)r * stride;
+            std::memcpy(k_tmp.data() + (size_t)r * DK, s, DK * sizeof(bf16));
+            std::memcpy(v_tmp.data() + (size_t)r * DV, s + DK, DV * sizeof(bf16));
+        }
+    }
     bool kv_start(int c, int L, buffer<u8>& proj_weights) {
         if (!kv_ahead || !fuse || !kv_first || !common_bufs->acc16 || !ll) return false;
-        if (desc->DK % qwen3_5vl_acc16::ROUND_N != 0 || desc->DV % qwen3_5vl_acc16::ROUND_N != 0) return false;
+        const bool kvi = kv_interleaved();
+        if (!kvi && (desc->DK % qwen3_5vl_acc16::ROUND_N != 0 || desc->DV % qwen3_5vl_acc16::ROUND_N != 0)) return false;
         if (!qkv_weights_contiguous()) return false;
         namespace a = qwen3_5vl_acc16;
         const int R = (int)a::ROUND_M, nchunks = (L + R - 1) / R;
@@ -1292,6 +1581,7 @@ struct qwen3_5vl_attn_block_prefill_context{
         if (c == 0) {
             kv_drain();
             kv_pending_L = L;
+            kv_is_c2 = false;
         }
         if (nchunks * R > kv_c_cap) {
             kv_c = gemm_mgr->create_bo_buffer<bf16>((size_t)nchunks * chunk_stride);
@@ -1301,12 +1591,78 @@ struct qwen3_5vl_attn_block_prefill_context{
         while ((int)kv_chunk.size() < nchunks) {
             const int cc = (int)kv_chunk.size();
             kv_chunk.push_back(gemm_mgr->create_app());
-            a::gen_mm(kv_chunk.back().seq(), (uint32_t)R, desc->D,
-                      {{desc->DK, (size_t)cc * chunk_stride}, {desc->DV, (size_t)cc * chunk_stride + (size_t)R * desc->DK}},
-                      desc->get_attn_k_offset(), 0, a::x_bytes((size_t)cc * R, desc->D), false, seq_gen->mm_share);
+            if (kvi) {
+                a::gen_mm(kv_chunk.back().seq(), (uint32_t)R, desc->D,
+                          {{desc->DK + desc->DV, (size_t)cc * chunk_stride}},
+                          desc->get_attn_k_offset(), 0, a::x_bytes((size_t)cc * R, desc->D), false, seq_gen->mm_share);
+            } else {
+                a::gen_mm(kv_chunk.back().seq(), (uint32_t)R, desc->D,
+                          {{desc->DK, (size_t)cc * chunk_stride}, {desc->DV, (size_t)cc * chunk_stride + (size_t)R * desc->DK}},
+                          desc->get_attn_k_offset(), 0, a::x_bytes((size_t)cc * R, desc->D), false, seq_gen->mm_share);
+            }
         }
         kv_pending.push_back(kv_chunk[c].create_run(kv_c, common_bufs->xq, proj_weights));
         kv_pending.back().start();
+        return true;
+    }
+    /// 1024-row chunk variant of kv_start (reduces XRT submissions by 2x when L_padded % 1024 == 0)
+    bool kv_start2(int c2, int L, buffer<u8>& proj_weights) {
+        if (!kv_ahead || !fuse || !kv_first || !common_bufs->acc16 || !seq_gen->mm_share || !ll) return false;
+        const bool kvi = kv_interleaved();
+        if (!kvi && (desc->DK % qwen3_5vl_acc16::ROUND_N != 0 || desc->DV % qwen3_5vl_acc16::ROUND_N != 0)) return false;
+        if (!qkv_weights_contiguous()) return false;
+        namespace a = qwen3_5vl_acc16;
+        const int R2 = 2 * (int)a::ROUND_M;
+        const int L_padded = (L + (int)a::ROUND_M - 1) / (int)a::ROUND_M * (int)a::ROUND_M;
+        if (L_padded % R2 != 0) return false;
+        const int nchunks2 = L_padded / R2;
+        const size_t chunk_stride = (size_t)R2 * (desc->DK + desc->DV);
+        if (c2 == 0) {
+            kv_drain();
+            kv_pending_L = L;
+            kv_is_c2 = true;
+        }
+        if (nchunks2 * R2 > kv_c_cap) {
+            kv_c = gemm_mgr->create_bo_buffer<bf16>((size_t)nchunks2 * chunk_stride);
+            kv_c.sync_to_device();
+            kv_c_cap = nchunks2 * R2;
+        }
+        while ((int)kv_chunk2.size() < nchunks2) {
+            const int cc = (int)kv_chunk2.size();
+            kv_chunk2.push_back(gemm_mgr->create_app());
+            if (kvi) {
+                a::gen_mm(kv_chunk2.back().seq(), (uint32_t)R2, desc->D,
+                          {{desc->DK + desc->DV, (size_t)cc * chunk_stride}},
+                          desc->get_attn_k_offset(), 0, a::x_bytes((size_t)cc * R2, desc->D), false, seq_gen->mm_share);
+            } else {
+                a::gen_mm(kv_chunk2.back().seq(), (uint32_t)R2, desc->D,
+                          {{desc->DK, (size_t)cc * chunk_stride}, {desc->DV, (size_t)cc * chunk_stride + (size_t)R2 * desc->DK}},
+                          desc->get_attn_k_offset(), 0, a::x_bytes((size_t)cc * R2, desc->D), false, seq_gen->mm_share);
+            }
+        }
+#if !defined(FLM_USE_HRX)
+        if (L_padded <= 2048) {
+            if (kv2_run_c != kv_c.data() || kv2_run_xq != common_bufs->xq.data()) {
+                kv2_run_cache.clear();
+                kv2_run_c = kv_c.data();
+                kv2_run_xq = common_bufs->xq.data();
+            }
+            auto kkey = std::make_pair((const void*)proj_weights.data(), c2);
+            auto kit = kv2_run_cache.find(kkey);
+            if (kit == kv2_run_cache.end()) {
+                kit = kv2_run_cache.emplace(kkey, kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights)).first;
+            }
+            kit->second.start();
+            kv_pending.push_back(kit->second);
+        } else {
+            kv2_run_cache.clear();
+            kv_pending.push_back(kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights));
+            kv_pending.back().start();
+        }
+#else
+        kv_pending.push_back(kv_chunk2[c2].create_run(kv_c, common_bufs->xq, proj_weights));
+        kv_pending.back().start();
+#endif
         return true;
     }
     // the host steps between the attention's array runs (rope, KV copy, bfp16 tiles, sigmoid) are short bursts with
@@ -1485,16 +1841,28 @@ struct qwen3_5vl_attn_block_prefill_context{
         if (L_padded_old != L_padded){
             fuse = fuse && qkv_weights_contiguous();
             const bool alloc_bo = !bo_reuse || L_padded > bo_cap_L || bo_cap_fuse != fuse;
+            const bool kvi = kv_interleaved();
             if (fuse) {
                 const size_t rows = (size_t)L_padded;
                 if (kv_first && common_bufs->acc16) {
-                    seq_gen->gen_dequant_mm_512(this->kvf_proj.seq(), L_padded, desc->D,
-                        {{desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}}, desc->get_attn_k_offset(), 0);
+                    if (kvi) {
+                        seq_gen->gen_dequant_mm_512(this->kvf_proj.seq(), L_padded, desc->D,
+                            {{desc->DK + desc->DV, rows * desc->DQ}}, desc->get_attn_k_offset(), 0);
+                    } else {
+                        seq_gen->gen_dequant_mm_512(this->kvf_proj.seq(), L_padded, desc->D,
+                            {{desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}}, desc->get_attn_k_offset(), 0);
+                    }
                     seq_gen->gen_dequant_mm_512(this->qf_proj.seq(), L_padded, desc->D, {{desc->DQ, 0}}, desc->get_attn_q_offset(), 0);
                 } else {
-                    seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
-                        {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
-                        desc->get_attn_q_offset(), 0);
+                    if (kvi) {
+                        seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
+                            {{desc->DQ, 0}, {desc->DK + desc->DV, rows * desc->DQ}},
+                            desc->get_attn_q_offset(), 0);
+                    } else {
+                        seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
+                            {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
+                            desc->get_attn_q_offset(), 0);
+                    }
                     qkv_seq_L = L_padded;
                 }
                 if (alloc_bo) {
@@ -1522,6 +1890,17 @@ struct qwen3_5vl_attn_block_prefill_context{
                     qwen3_5vl_acc16::gen_mm(o_chunk[c].seq(), R, desc->DQ, {{desc->D, c * R * desc->D}},
                                             desc->get_attn_o_offset(), 0, qwen3_5vl_acc16::x_bytes(c * R, desc->DQ),
                                             false, seq_gen->mm_share);
+                }
+                if (seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0) {
+                    const uint32_t R2 = 2 * R;
+                    const int nchunks2 = L_padded / (int)R2;
+                    while ((int)o_chunk2.size() < nchunks2) {
+                        const size_t c = o_chunk2.size();
+                        o_chunk2.push_back(gemm_mgr->create_app());
+                        qwen3_5vl_acc16::gen_mm(o_chunk2[c].seq(), R2, desc->DQ, {{desc->D, c * R2 * desc->D}},
+                                                desc->get_attn_o_offset(), 0, qwen3_5vl_acc16::x_bytes(c * R2, desc->DQ),
+                                                false, seq_gen->mm_share);
+                    }
                 }
             }
             if (alloc_bo) {
@@ -1566,6 +1945,7 @@ struct qwen3_5vl_attn_block_prefill_context{
                 kv_c.sync_range_to_device_exact((size_t)c * chunk_stride * sizeof(bf16), (size_t)nr * desc->DK * sizeof(bf16));
             }
         };
+        const bool kvi = kv_interleaved();
         if (fuse) {
             const size_t rows = (size_t)L_padded;
             buffer<bf16> q_rows(qkv.data(), rows * desc->DQ);
@@ -1584,26 +1964,161 @@ struct qwen3_5vl_attn_block_prefill_context{
                     tail_from = qf;
                     tail_L_padded = L_padded;
                 }
-                const int R = (int)qwen3_5vl_acc16::ROUND_M, kv_chunks = (L + R - 1) / R;
+                const int R_kv = kv_is_c2 ? (2 * (int)qwen3_5vl_acc16::ROUND_M) : (int)qwen3_5vl_acc16::ROUND_M;
+                const int kv_chunks = (L + R_kv - 1) / R_kv;
                 const bool use_kv_c = !kv_pending.empty() && kv_pending_L == L && (int)kv_pending.size() == kv_chunks;
                 if (!use_kv_c && !kv_pending.empty()) kv_drain();
-                auto q_run = (qf ? qt_proj : qf_proj).create_run(qkv, common_bufs->xq, proj_weights);
-                auto g_run = (qf ? gt_proj : g_proj).create_run(g, common_bufs->xq, proj_weights);
+                static const bool no_last_cpu = std::getenv("QWEN35_NO_LAST_CPU") != nullptr;
+                // Last-layer 1-token fast path (out_from > 0): KV cache is still filled for all L tokens, while Q, G,
+                // causal attention, and O for the single last token (L - 1) run on CPU (~0.25 ms vs ~2.0 ms NPU).
+                if (!no_last_cpu && out_from > 0 && use_kv_c && kvi && common_bufs->acc16) {
+                    const size_t chunk_stride = (size_t)R_kv * (desc->DK + desc->DV);
+                    const uint32_t DK = desc->DK, DV = desc->DV, stride = DK + DV;
+                    for (int c = 0; c < kv_chunks; c++) {
+                        const int r0 = c * R_kv, r1 = std::min(L, r0 + R_kv), nr = r1 - r0;
+                        flm::npu::wait_for_completion(kv_pending[c], "kv_chunk");
+                        const size_t c_base = (size_t)c * chunk_stride;
+                        std::vector<int> idx_c(input_idx.begin() + (size_t)r0 * 3, input_idx.begin() + (size_t)r1 * 3);
+                        kv_c.sync_range_from_device_exact(c_base * sizeof(bf16), (size_t)nr * stride * sizeof(bf16));
+                        bf16* k_dst = cache.data() + (size_t)(L_begin + r0) * DK;
+                        bf16* v_dst = cache.data() + cache.size() / 2 + (size_t)(L_begin + r0) * DV;
+                        const bf16* src = kv_c.data() + c_base;
+                        const int nt = host_threads;
+                        #pragma omp parallel for num_threads(nt) schedule(static) if(nr >= 64)
+                        for (int r = 0; r < nr; r++) {
+                            const bf16* s = src + (size_t)r * stride;
+                            std::memcpy(k_dst + (size_t)r * DK, s, DK * sizeof(bf16));
+                            std::memcpy(v_dst + (size_t)r * DV, s + DK, DV * sizeof(bf16));
+                        }
+                        buffer<bf16> kc(k_dst, (size_t)nr * DK);
+                        cpu_func::_rope_rms_batch(kc, DK, idx_c, nr, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                    }
+                    // Defer last-layer KV cache sync to run in parallel with prefill_lm_head_window (~5.4 ms NPU window)
+                    deferred_kv_cache = &cache;
+                    deferred_kv_L_begin = L_begin;
+                    deferred_kv_L = L;
+                    kv_pending.clear();
+                    kv_pending_L = -1;
+                    kv_used_c = true;
+                    if (attnc) at.cache_changed(L_begin);
+                    // Compute Q[L-1] and G[L-1] from xh[L-1] (already RMS-normed on host!)
+                    const uint32_t DQ = desc->DQ, D = desc->D, DH = desc->DH;
+                    const int last = L - 1, total_kv = L_begin + L;
+                    std::vector<bf16> q1(DQ), g1(DQ), am1(DQ);
+                    const bf16* x_last = common_bufs->xh.data() + (size_t)last * D;
+                    qwen3_5vl_acc16::conv_state_tail_q4k(q1.data(), x_last, 1, proj_weights.data() + desc->get_attn_q_offset(), D, DQ);
+                    qwen3_5vl_acc16::conv_state_tail_q4k(g1.data(), x_last, 1, proj_weights.data() + desc->get_attn_g_offset(), D, DQ);
+                    buffer<bf16> q1_buf(q1.data(), DQ);
+                    std::vector<int> idx_last(input_idx.begin() + (size_t)last * 3, input_idx.begin() + (size_t)(last + 1) * 3);
+                    cpu_func::_rope_rms_batch(q1_buf, DQ, idx_last, 1, desc->num_heads, q_norm_weight, desc->RoPE_DIM, DH, desc->inv_freq, 1);
+                    // Causal GQA attention for single query row (8 Q heads, 2 KV heads, DH=256)
+                    const int n_heads = (int)desc->num_heads, n_kv = (int)desc->num_kv_heads, gqa = n_heads / n_kv;
+                    const float scale = 1.0f / std::sqrt((float)DH);
+                    const bf16* k_all = cache.data();
+                    const bf16* v_all = cache.data() + cache.size() / 2;
+                    #pragma omp parallel for num_threads(std::min(n_heads, host_threads)) schedule(static)
+                    for (int h = 0; h < n_heads; h++) {
+                        const int kvh = h / gqa;
+                        float qf_h[256];
+                        for (uint32_t d = 0; d < DH; d += 16)
+                            _mm512_storeu_ps(&qf_h[d], bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(q1.data() + (size_t)h * DH + d))));
+                        std::vector<float> scores(total_kv);
+                        float max_s = -1e30f;
+                        for (int t = 0; t < total_kv; t++) {
+                            const bf16* kt = k_all + (size_t)t * DK + (size_t)kvh * DH;
+                            __m512 acc = _mm512_setzero_ps();
+                            for (uint32_t d = 0; d < DH; d += 16)
+                                acc = _mm512_fmadd_ps(_mm512_loadu_ps(&qf_h[d]), bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(kt + d))), acc);
+                            const float sc = _mm512_reduce_add_ps(acc) * scale;
+                            scores[t] = sc;
+                            if (sc > max_s) max_s = sc;
+                        }
+                        float sum_e = 0.0f;
+                        for (int t = 0; t < total_kv; t++) { scores[t] = std::exp(scores[t] - max_s); sum_e += scores[t]; }
+                        const float inv_sum = 1.0f / sum_e;
+                        __m512 out_v[16];
+                        for (uint32_t i = 0; i < DH / 16; i++) out_v[i] = _mm512_setzero_ps();
+                        for (int t = 0; t < total_kv; t++) {
+                            const __m512 wt = _mm512_set1_ps(scores[t] * inv_sum);
+                            const bf16* vt = v_all + (size_t)t * DV + (size_t)kvh * DH;
+                            for (uint32_t i = 0; i < DH / 16; i++)
+                                out_v[i] = _mm512_fmadd_ps(wt, bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(vt + 16 * i))), out_v[i]);
+                        }
+                        float ov_tmp[256];
+                        for (uint32_t i = 0; i < DH / 16; i++) _mm512_storeu_ps(&ov_tmp[16 * i], out_v[i]);
+                        for (uint32_t d = 0; d < DH; d++) {
+                            const float gv = (float)g1[(size_t)h * DH + d];
+                            const float sig = 1.0f / (1.0f + std::exp(-gv));
+                            am1[(size_t)h * DH + d] = bf16(ov_tmp[d] * sig);
+                        }
+                    }
+                    qwen3_5vl_acc16::conv_state_tail_q4k(
+                        common_bufs->x.data() + (size_t)last * D,
+                        am1.data(), 1,
+                        proj_weights.data() + desc->get_attn_o_offset(),
+                        DQ, D);
+                    PREFILL_PROF_TICK("attn:o_proj");
+                    return buffer<bf16>(common_bufs->x.data(), (size_t)L * D);
+                }
+                qwen3_5vl_run q_run, g_run;
+#if !defined(FLM_USE_HRX)
+                if (!qf && L_padded <= 2048) {
+                    if (qg_run_qkv != qkv.data() || qg_run_g != g.data() || qg_run_xq != common_bufs->xq.data() || qg_run_L != L_padded) {
+                        qg_run_cache.clear();
+                        qg_run_qkv = qkv.data();
+                        qg_run_g = g.data();
+                        qg_run_xq = common_bufs->xq.data();
+                        qg_run_L = L_padded;
+                    }
+                    auto qgit = qg_run_cache.find((const void*)proj_weights.data());
+                    if (qgit == qg_run_cache.end()) {
+                        qgit = qg_run_cache.emplace((const void*)proj_weights.data(),
+                            std::make_pair(qf_proj.create_run(qkv, common_bufs->xq, proj_weights),
+                                           g_proj.create_run(g, common_bufs->xq, proj_weights))).first;
+                    }
+                    q_run = qgit->second.first;
+                    g_run = qgit->second.second;
+                } else
+#endif
+                {
+                    q_run = (qf ? qt_proj : qf_proj).create_run(qkv, common_bufs->xq, proj_weights);
+                    g_run = (qf ? gt_proj : g_proj).create_run(g, common_bufs->xq, proj_weights);
+                }
                 if (use_kv_c) {
                     q_run.start();
                     g_run.start();
-                    const size_t chunk_stride = (size_t)R * (desc->DK + desc->DV);
+                    const size_t chunk_stride = (size_t)R_kv * (desc->DK + desc->DV);
                     for (int c = 0; c < kv_chunks; c++) {
-                        const int r0 = c * R, r1 = std::min(L, r0 + R), nr = r1 - r0;
+                        const int r0 = c * R_kv, r1 = std::min(L, r0 + R_kv), nr = r1 - r0;
                         flm::npu::wait_for_completion(kv_pending[c], "kv_chunk");
                         const size_t c_base = (size_t)c * chunk_stride;
-                        kv_c.sync_range_from_device_exact(c_base * sizeof(bf16), (size_t)nr * desc->DK * sizeof(bf16));
-                        kv_c.sync_range_from_device_exact((c_base + (size_t)R * desc->DK) * sizeof(bf16), (size_t)nr * desc->DV * sizeof(bf16));
-                        buffer<bf16> kc(kv_c.data() + c_base, (size_t)nr * desc->DK);
-                        buffer<bf16> vc(kv_c.data() + c_base + (size_t)R * desc->DK, (size_t)nr * desc->DV);
                         std::vector<int> idx_c(input_idx.begin() + (size_t)r0 * 3, input_idx.begin() + (size_t)r1 * 3);
-                        cpu_func::_rope_rms_batch(kc, desc->DK, idx_c, nr, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
-                        fill_kv_cache(kc, vc, cache, L_begin + r0, nr, true);
+                        if (kvi) {
+                            kv_c.sync_range_from_device_exact(c_base * sizeof(bf16), (size_t)nr * (desc->DK + desc->DV) * sizeof(bf16));
+                            // De-interleave [K | V] directly into KV cache (zero k_tmp/v_tmp copy) and RoPE K in place
+                            const uint32_t DK = desc->DK, DV = desc->DV, stride = DK + DV;
+                            bf16* k_dst = cache.data() + (size_t)(L_begin + r0) * DK;
+                            bf16* v_dst = cache.data() + cache.size() / 2 + (size_t)(L_begin + r0) * DV;
+                            const bf16* src = kv_c.data() + c_base;
+                            const int nt = host_threads;
+                            #pragma omp parallel for num_threads(nt) schedule(static) if(nr >= 64)
+                            for (int r = 0; r < nr; r++) {
+                                const bf16* s = src + (size_t)r * stride;
+                                std::memcpy(k_dst + (size_t)r * DK, s, DK * sizeof(bf16));
+                                std::memcpy(v_dst + (size_t)r * DV, s + DK, DV * sizeof(bf16));
+                            }
+                            buffer<bf16> kc(k_dst, (size_t)nr * DK);
+                            cpu_func::_rope_rms_batch(kc, DK, idx_c, nr, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                            cache.sync_range_to_device_exact((size_t)(L_begin + r0) * DK * sizeof(bf16), (size_t)nr * DK * sizeof(bf16));
+                            cache.sync_range_to_device_exact((cache.size() / 2 + (size_t)(L_begin + r0) * DV) * sizeof(bf16), (size_t)nr * DV * sizeof(bf16));
+                        } else {
+                            kv_c.sync_range_from_device_exact(c_base * sizeof(bf16), (size_t)nr * desc->DK * sizeof(bf16));
+                            kv_c.sync_range_from_device_exact((c_base + (size_t)R_kv * desc->DK) * sizeof(bf16), (size_t)nr * desc->DV * sizeof(bf16));
+                            buffer<bf16> kc(kv_c.data() + c_base, (size_t)nr * desc->DK);
+                            buffer<bf16> vc(kv_c.data() + c_base + (size_t)R_kv * desc->DK, (size_t)nr * desc->DV);
+                            cpu_func::_rope_rms_batch(kc, desc->DK, idx_c, nr, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                            fill_kv_cache(kc, vc, cache, L_begin + r0, nr, true);
+                        }
                     }
                     kv_pending.clear();
                     kv_pending_L = -1;
@@ -1617,11 +2132,21 @@ struct qwen3_5vl_attn_block_prefill_context{
                     q_run.start();
                     g_run.start();
                     flm::npu::wait_for_completion(kv_run, "kv_run");
-                    qkv.sync_range_from_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
-                    qkv.sync_range_from_device_exact(rows * (desc->DQ + desc->DK) * sizeof(bf16), (size_t)L * desc->DV * sizeof(bf16));
-                    PREFILL_PROF_TICK("attn:kv");
-                    cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
-                    fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+                    if (kvi) {
+                        qkv.sync_range_from_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * (desc->DK + desc->DV) * sizeof(bf16));
+                        PREFILL_PROF_TICK("attn:kv");
+                        deinterleave_kv(qkv.data() + rows * desc->DQ, L);
+                        buffer<bf16> kc(k_tmp.data(), (size_t)L * desc->DK);
+                        buffer<bf16> vc(v_tmp.data(), (size_t)L * desc->DV);
+                        cpu_func::_rope_rms_batch(kc, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                        fill_kv_cache(kc, vc, cache, L_begin, L, true);
+                    } else {
+                        qkv.sync_range_from_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                        qkv.sync_range_from_device_exact(rows * (desc->DQ + desc->DK) * sizeof(bf16), (size_t)L * desc->DV * sizeof(bf16));
+                        PREFILL_PROF_TICK("attn:kv");
+                        cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                        fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+                    }
                     if (attnc) at.update_kv(mha_c, layer_idx, cache, L_begin, L, L_padded, host_threads);
                     PREFILL_PROF_TICK("attn:kv_host");
                 }
@@ -1640,10 +2165,16 @@ struct qwen3_5vl_attn_block_prefill_context{
                 qkv_flush_late = late_flush && attnc && ll;
                 if (!qkv_flush_late) {
                     qkv.sync_range_to_device_exact((size_t)qf * desc->DQ * sizeof(bf16), (size_t)(L - qf) * desc->DQ * sizeof(bf16));
-                    if (kv_used_c) flush_kv_c_k(L);
-                    else qkv.sync_range_to_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                    if (!kvi) {
+                        if (kv_used_c) flush_kv_c_k(L);
+                        else qkv.sync_range_to_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                    }
                 }
-                if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded, false, qf);
+                if (attnc) {
+                    // On the last layer (out_from > 0), only row L-1 is needed, so mha_ct only needs the last 256-row block!
+                    const int q_r0 = (qf > 0 && L >= 256) ? ((L - 1) / 256 * 256) : qf;
+                    prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded, false, q_r0);
+                }
                 PREFILL_PROF_TICK("attn:q_host");
                 flm::npu::wait_for_completion(g_run, "g_run");
                 g.sync_range_from_device_exact((size_t)qf * desc->DQ * sizeof(bf16), (size_t)(L - qf) * desc->DQ * sizeof(bf16));
@@ -1653,9 +2184,15 @@ struct qwen3_5vl_attn_block_prefill_context{
             } else {
             if (!kv_pending.empty()) kv_drain();
             if (qkv_seq_L != L_padded) {
-                seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
-                    {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
-                    desc->get_attn_q_offset(), 0);
+                if (kvi) {
+                    seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
+                        {{desc->DQ, 0}, {desc->DK + desc->DV, rows * desc->DQ}},
+                        desc->get_attn_q_offset(), 0);
+                } else {
+                    seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
+                        {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
+                        desc->get_attn_q_offset(), 0);
+                }
                 qkv_seq_L = L_padded;
             }
             common_bufs->mm_x([&](auto& xb) { return qkv_proj(qkv, xb, proj_weights); });
@@ -1665,13 +2202,24 @@ struct qwen3_5vl_attn_block_prefill_context{
             auto g_run = common_bufs->mm_x([&](auto& xb) { return g_proj.create_run(g, xb, proj_weights); });
             g_run.start();
             cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
-            cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
-            PREFILL_PROF_TICK("attn:rope");
-            // q for attention; k was written on the host too, flushed before the array writes this bo again
-            qkv.sync_range_to_device_exact(0, (size_t)L * desc->DQ * sizeof(bf16));
-            qkv.sync_range_to_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
-            PREFILL_PROF_TICK("attn:qkv_flush");
-            fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+            if (kvi) {
+                deinterleave_kv(qkv.data() + rows * desc->DQ, L);
+                buffer<bf16> kc(k_tmp.data(), (size_t)L * desc->DK);
+                buffer<bf16> vc(v_tmp.data(), (size_t)L * desc->DV);
+                cpu_func::_rope_rms_batch(kc, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                PREFILL_PROF_TICK("attn:rope");
+                qkv.sync_range_to_device_exact(0, (size_t)L * desc->DQ * sizeof(bf16));
+                PREFILL_PROF_TICK("attn:qkv_flush");
+                fill_kv_cache(kc, vc, cache, L_begin, L, true);
+            } else {
+                cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                PREFILL_PROF_TICK("attn:rope");
+                // q for attention; k was written on the host too, flushed before the array writes this bo again
+                qkv.sync_range_to_device_exact(0, (size_t)L * desc->DQ * sizeof(bf16));
+                qkv.sync_range_to_device_exact(rows * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                PREFILL_PROF_TICK("attn:qkv_flush");
+                fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+            }
             PREFILL_PROF_TICK("attn:kv_fill");
             if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded);
             PREFILL_PROF_TICK("attn:attnc_prep");
@@ -1728,11 +2276,33 @@ struct qwen3_5vl_attn_block_prefill_context{
                 hops[0].to = "mm_then_attn";
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
             }
-            xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            xrt::runlist rl_local;
+            xrt::runlist* rl_ptr = nullptr;
+            if (cache_attn_rl && attnc && L_begin == 0 && L_padded <= 2048) {
+                if (attn_rl_am != common_bufs->after_mix.data() || attn_rl_qb != at.qb.data() || attn_rl_L != L_padded) {
+                    attn_rl_cache.clear();
+                    attn_rl_am = common_bufs->after_mix.data();
+                    attn_rl_qb = at.qb.data();
+                    attn_rl_L = L_padded;
+                }
+                auto key = std::make_tuple(layer_idx, L_begin, at.kv_rows, mha_row0, cold_mm_first);
+                auto it = attn_rl_cache.find(key);
+                if (it == attn_rl_cache.end()) {
+                    it = attn_rl_cache.emplace(key, ll->build(gemm_mgr, hops, "attnc_then_mm", cold_mm_first)).first;
+                }
+                rl_ptr = &it->second;
+                rl_ptr->execute();
+            } else {
+                rl_local = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm", cold_mm_first);
+                rl_ptr = &rl_local;
+            }
+            xrt::runlist& rl = *rl_ptr;
             if (qkv_flush_late) {
                 qkv.sync_range_to_device_exact((size_t)qkv_flush_qf * desc->DQ * sizeof(bf16), (size_t)(L - qkv_flush_qf) * desc->DQ * sizeof(bf16));
-                if (kv_used_c) flush_kv_c_k(L);
-                else qkv.sync_range_to_device_exact((size_t)L_padded * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                if (!kvi) {
+                    if (kv_used_c) flush_kv_c_k(L);
+                    else qkv.sync_range_to_device_exact((size_t)L_padded * desc->DQ * sizeof(bf16), (size_t)L * desc->DK * sizeof(bf16));
+                }
             }
             qkv_flush_late = false;
             if (ov) sigmoid_g();
@@ -1748,6 +2318,23 @@ struct qwen3_5vl_attn_block_prefill_context{
         PREFILL_PROF_TICK("attn:mha");
 
         if (common_bufs->acc16 && out_from > 0) {
+            static const bool no_last_cpu = std::getenv("QWEN35_NO_LAST_CPU") != nullptr;
+            if (!no_last_cpu) {
+                // Only row L - 1 reaches lm_head: compute 1-row gated o_proj on CPU (~0.06 ms vs 0.37 ms NPU)
+                const uint32_t DQ = desc->DQ, D = desc->D;
+                const int last = L - 1;
+                std::vector<bf16> mix_row(DQ);
+                const bf16* am_row = common_bufs->after_mix.data() + (size_t)last * DQ;
+                const bf16* gs_row = g_sigmoid.data() + (size_t)last * DQ;
+                for (uint32_t j = 0; j < DQ; j++) mix_row[j] = bf16((float)am_row[j] * (float)gs_row[j]);
+                qwen3_5vl_acc16::conv_state_tail_q4k(
+                    common_bufs->x.data() + (size_t)last * D,
+                    mix_row.data(), 1,
+                    proj_weights.data() + desc->get_attn_o_offset(),
+                    DQ, D);
+                PREFILL_PROF_TICK("attn:o_proj");
+                return buffer<bf16>(common_bufs->x.data(), (size_t)L * D);
+            }
             const uint32_t DQ = desc->DQ;
             const int R = (int)qwen3_5vl_acc16::ROUND_M;
             common_bufs->fill_pack_mul_rows(common_bufs->mixq, out_from, L, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
@@ -1765,16 +2352,51 @@ struct qwen3_5vl_attn_block_prefill_context{
         }
         if (ov) {
             const uint32_t DQ = desc->DQ;
-            const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+            static const bool no_c1024 = std::getenv("QWEN35_NO_CHUNK1024") != nullptr;
+            const bool use_o2 = !no_c1024 && seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0 && (int)o_chunk2.size() >= L_padded / 1024;
+            const int R = use_o2 ? (2 * (int)qwen3_5vl_acc16::ROUND_M) : (int)qwen3_5vl_acc16::ROUND_M;
+            const int chunks = (L + R - 1) / R;
             std::vector<qwen3_5vl_run> runs;
-            for (int c = 0; c < chunks; c++) {
-                const int r0 = c * R, r1 = std::min(L, r0 + R);
-                common_bufs->after_mix.sync_range_from_device_exact((size_t)r0 * DQ * sizeof(bf16), (size_t)(r1 - r0) * DQ * sizeof(bf16));
-                common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
-                common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c == chunks - 1);
-                runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
-                runs.back().start();
-            }
+                if (use_o2) {
+                    for (int c2 = 0; c2 < chunks; c2++) {
+                        const int r0 = c2 * R, r1 = std::min(L, r0 + R);
+                        common_bufs->after_mix.sync_range_from_device_exact((size_t)r0 * DQ * sizeof(bf16), (size_t)(r1 - r0) * DQ * sizeof(bf16));
+                        common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
+                        common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c2 == chunks - 1);
+#if !defined(FLM_USE_HRX)
+                        if (L_padded <= 2048) {
+                            if (ao2_run_x != common_bufs->x.data() || ao2_run_mixq != common_bufs->mixq.data()) {
+                                ao2_run_cache.clear();
+                                ao2_run_x = common_bufs->x.data();
+                                ao2_run_mixq = common_bufs->mixq.data();
+                            }
+                            auto akey = std::make_pair((const void*)proj_weights.data(), c2);
+                            auto ait = ao2_run_cache.find(akey);
+                            if (ait == ao2_run_cache.end()) {
+                                ait = ao2_run_cache.emplace(akey, o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights)).first;
+                            }
+                            ait->second.start();
+                            runs.push_back(ait->second);
+                        } else {
+                            ao2_run_cache.clear();
+                            runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                            runs.back().start();
+                        }
+#else
+                        runs.push_back(o_chunk2[c2].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                        runs.back().start();
+#endif
+                    }
+                } else {
+                    for (int c = 0; c < chunks; c++) {
+                        const int r0 = c * R, r1 = std::min(L, r0 + R);
+                        common_bufs->after_mix.sync_range_from_device_exact((size_t)r0 * DQ * sizeof(bf16), (size_t)(r1 - r0) * DQ * sizeof(bf16));
+                        common_bufs->fill_pack_mul_rows(common_bufs->mixq, r0, r1, DQ, g_sigmoid.data(), common_bufs->after_mix.data());
+                        common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c == chunks - 1);
+                        runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                        runs.back().start();
+                    }
+                }
             PREFILL_PROF_TICK("attn:o_pack");
             if (defer_o) {
                 o_pending = std::move(runs);
@@ -1869,7 +2491,21 @@ struct qwen3_5vl_mlp_prefill_context{
     // layer once the post-attention norm has packed its rows; QWEN35_NO_PIPE=1 keeps one run each
     bool pipe = std::getenv("QWEN35_NO_PIPE") == nullptr;
     std::vector<npu_app> up_chunk, down_chunk;
+    std::vector<npu_app> up_chunk2, down_chunk2;
     std::vector<qwen3_5vl_run> up_runs, down_runs;
+#if !defined(FLM_USE_HRX)
+    bool use_ud_rl = std::getenv("QWEN35_NO_UD_RL") == nullptr;
+    const void* ud_rl_hidq = nullptr;
+    const void* ud_rl_xq = nullptr;
+    const void* ud_rl_x = nullptr;
+    std::map<std::pair<const void*, int>, xrt::runlist> ud_rl_cache;
+    std::vector<xrt::runlist*> ud_rl_active;
+#endif
+    bool chunk1024 = std::getenv("QWEN35_NO_CHUNK1024") == nullptr;
+    // compact act==7 GLU via mm <-> mm_glu y-DMA-only TXN switch (zero 92 KB y2_bd scratch drain);
+    // QWEN35_NO_MM_GLU=1 keeps act==5 with y2_bd drain.
+    bool use_glu7 = false;
+    std::vector<uint32_t> txn_to_glu, txn_from_glu;
     npu_app_manager* mgr;
 
     // grow-only BO reuse across L_padded sizes; QWEN35_NO_BO_REUSE=1 reallocates on every L_padded change
@@ -1953,6 +2589,37 @@ struct qwen3_5vl_mlp_prefill_context{
         down_runs.push_back(down_chunk[c].create_run(common_bufs->x, hidq, proj_weights));
         down_runs.back().start();
     }
+    /// start up/gate over 1024-row chunk c ([1024 c, 1024 (c + 1)))
+    void start_up_chunk2(int c, buffer<u8>& proj_weights) {
+        up_runs.push_back(up_chunk2[c].create_run(hidq, common_bufs->xq, proj_weights));
+        up_runs.back().start();
+    }
+    /// start down over 1024-row chunk c ([1024 c, 1024 (c + 1)))
+    void start_down_chunk2(int c, buffer<u8>& proj_weights) {
+        down_runs.push_back(down_chunk2[c].create_run(common_bufs->x, hidq, proj_weights));
+        down_runs.back().start();
+    }
+#if !defined(FLM_USE_HRX)
+    /// execute pre-built [up_chunk2[c], down_chunk2[c]] runlist (cached per layer/chunk; invalidated on BO grow)
+    void start_ud_chunk2(int c, buffer<u8>& proj_weights) {
+        if (ud_rl_hidq != hidq.data() || ud_rl_xq != common_bufs->xq.data() || ud_rl_x != common_bufs->x.data()) {
+            ud_rl_cache.clear();
+            ud_rl_hidq = hidq.data();
+            ud_rl_xq = common_bufs->xq.data();
+            ud_rl_x = common_bufs->x.data();
+        }
+        auto key = std::make_pair((const void*)proj_weights.data(), c);
+        auto it = ud_rl_cache.find(key);
+        if (it == ud_rl_cache.end()) {
+            xrt::runlist rl(*mgr->get_context());
+            rl.add(up_chunk2[c].create_run(hidq, common_bufs->xq, proj_weights));
+            rl.add(down_chunk2[c].create_run(common_bufs->x, hidq, proj_weights));
+            it = ud_rl_cache.emplace(key, std::move(rl)).first;
+        }
+        it->second.execute();
+        ud_rl_active.push_back(&it->second);
+    }
+#endif
 
     buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rms_weights, bool prepare_only = false) {
         PREFILL_PROF_INIT();
@@ -1963,9 +2630,12 @@ struct qwen3_5vl_mlp_prefill_context{
             const uint32_t inter = desc->intermediate_size;
             // (the share layout fills the same bytes: per 512 rows 2 regions of HID_REGION_BYTES_S per channel slice)
             const bool sh = seq_gen->mm_share;
+            const int glu_act = (sh && use_glu7) ? 7 : 5;
             if (!prepare_only || !pipe) {
-                qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), 5, 0, false, sh);
+                qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), glu_act, 0, false, sh);
+                if (glu_act == 7) this->upgate_proj.seq()->prepend_raw_txn(txn_to_glu);
                 qwen3_5vl_acc16::gen_mm(this->down_proj.seq(), L_padded, inter, {{desc->D, 0}}, desc->get_down_offset(), 0, 0, true, sh);
+                if (glu_act == 7) this->down_proj.seq()->prepend_raw_txn(txn_from_glu);
                 full_seq_L = L_padded;
             }
             if (pipe) {
@@ -1979,10 +2649,27 @@ struct qwen3_5vl_mlp_prefill_context{
                     // up_chunk[c] and down_chunk[c] are queued strictly in pairs on the single NPU queue, so each
                     // chunk can reuse offset 0 of hidq (keeping the ~6.9 MB intermediate hot in L3 across chunks).
                     const size_t hid_off = sh ? 0 : c * 4 * (inter / qwen3_5vl_acc16::K_SLICE) * qwen3_5vl_acc16::HID_REGION_BYTES;
-                    qwen3_5vl_acc16::gen_mm(up_chunk[c].seq(), R, desc->D, {{2 * inter, hid_off / 2}}, desc->get_upgate_offset(), 5,
+                    qwen3_5vl_acc16::gen_mm(up_chunk[c].seq(), R, desc->D, {{2 * inter, hid_off / 2}}, desc->get_upgate_offset(), glu_act,
                                             qwen3_5vl_acc16::x_bytes(c * R, desc->D), false, sh);
+                    if (glu_act == 7) up_chunk[c].seq()->prepend_raw_txn(txn_to_glu);
                     qwen3_5vl_acc16::gen_mm(down_chunk[c].seq(), R, inter, {{desc->D, c * R * desc->D}}, desc->get_down_offset(), 0,
                                             hid_off, true, sh);
+                    if (glu_act == 7) down_chunk[c].seq()->prepend_raw_txn(txn_from_glu);
+                }
+                if (chunk1024 && sh && L_padded >= 1024 && L_padded % 1024 == 0) {
+                    const uint32_t R2 = 2 * R;
+                    const int nchunks2 = L_padded / (int)R2;
+                    while ((int)up_chunk2.size() < nchunks2) {
+                        const size_t c = up_chunk2.size();
+                        up_chunk2.push_back(mgr->create_app());
+                        down_chunk2.push_back(mgr->create_app());
+                        qwen3_5vl_acc16::gen_mm(up_chunk2[c].seq(), R2, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), glu_act,
+                                                qwen3_5vl_acc16::x_bytes(c * R2, desc->D), false, sh);
+                        if (glu_act == 7) up_chunk2[c].seq()->prepend_raw_txn(txn_to_glu);
+                        qwen3_5vl_acc16::gen_mm(down_chunk2[c].seq(), R2, inter, {{desc->D, c * R2 * desc->D}}, desc->get_down_offset(), 0,
+                                                0, true, sh);
+                        if (glu_act == 7) down_chunk2[c].seq()->prepend_raw_txn(txn_from_glu);
+                    }
                 }
             }
             L_old = L_padded;
@@ -2020,8 +2707,11 @@ struct qwen3_5vl_mlp_prefill_context{
             if (full_seq_L != L_padded) {
                 const uint32_t inter = desc->intermediate_size;
                 const bool sh = seq_gen->mm_share;
-                qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), 5, 0, false, sh);
+                const int glu_act = (sh && use_glu7) ? 7 : 5;
+                qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), glu_act, 0, false, sh);
+                if (glu_act == 7) this->upgate_proj.seq()->prepend_raw_txn(txn_to_glu);
                 qwen3_5vl_acc16::gen_mm(this->down_proj.seq(), L_padded, inter, {{desc->D, 0}}, desc->get_down_offset(), 0, 0, true, sh);
+                if (glu_act == 7) this->down_proj.seq()->prepend_raw_txn(txn_from_glu);
                 full_seq_L = L_padded;
             }
             this->upgate_proj(hidq, common_bufs->xq, proj_weights);
@@ -2103,12 +2793,15 @@ struct qwen3_5vl_prefill_context{
         const std::string acc16_mm = utils::path_join(xdir, "mm_acc16.xclbin");
         const char* no_acc16 = std::getenv("QWEN35_NO_BF16ACC");
         const uint32_t inter = desc->intermediate_size;
+        const bool allow_kv_interleave = std::getenv("QWEN35_NO_KV_INTERLEAVE") == nullptr;
+        const bool kv_ok = (desc->DK % 1024 == 0 && desc->DV % 1024 == 0)
+            || (allow_kv_interleave && (desc->DK + desc->DV) % 1024 == 0);
         const bool use_acc16 = std::filesystem::exists(acc16_mm) && !(no_acc16 && no_acc16[0] == '1')
             && desc->Linear_DV == desc->DQ
             && qwen3_5vl_acc16::supports(512, desc->D, desc->Linear_DQKV, 0)
             && qwen3_5vl_acc16::supports(512, desc->D, desc->Linear_DV, 1)
             && qwen3_5vl_acc16::supports(512, desc->Linear_DV, desc->D, 0)
-            && desc->DQ % 1024 == 0 && desc->DK % 1024 == 0 && desc->DV % 1024 == 0
+            && desc->DQ % 1024 == 0 && kv_ok
             && qwen3_5vl_acc16::supports(512, desc->D, 2 * inter, 5)
             && inter % qwen3_5vl_acc16::K_SLICE == 0 && inter / qwen3_5vl_acc16::K_SLICE <= 64
             && qwen3_5vl_acc16::supports(512, inter, desc->D, 0);
@@ -2149,6 +2842,19 @@ struct qwen3_5vl_prefill_context{
         const char* no_conv_mm = std::getenv("QWEN35_NO_CONV_MM");
         const bool try_conv_mm = use_share && !(no_conv_mm && no_conv_mm[0] == '1');
         if (try_conv_mm) ll.optional.push_back("mm_then_" + gdn_app);
+        // mm_acc16s's compact act==7 GLU (mm_glu, zero 92 KB scratch drain) via lightweight y-DMA TXN switches;
+        // QWEN35_NO_MM_GLU=1 keeps act==5
+        const char* no_mm_glu = std::getenv("QWEN35_NO_MM_GLU");
+        const bool try_mm_glu = use_share && !(no_mm_glu && no_mm_glu[0] == '1');
+        if (try_mm_glu) {
+            ll.optional.push_back("mm_then_mm_glu");
+            ll.optional.push_back("mm_glu_then_mm");
+        }
+        const char* no_lm_sw = std::getenv("QWEN35_NO_PREFILL_LM_SW");
+        if (use_share && !(no_lm_sw && no_lm_sw[0] == '1')) {
+            ll.optional.push_back("mm_then_lm");
+            ll.optional.push_back("lm_then_mm");
+        }
 #ifdef QWEN3_5VL_PREFILL_PROFILE
         if (const char* e = std::getenv("QWEN35_PROF_SPLIT"); e && e[0] == '1') {
             ll.names.push_back("conv_then_mm");
@@ -2213,6 +2919,15 @@ struct qwen3_5vl_prefill_context{
             &common_bufs,
             gemm_app_manager
         );
+#if !defined(FLM_USE_HRX)
+        if (sw && try_mm_glu && ll.has("mm_then_mm_glu") && ll.has("mm_glu_then_mm")
+            && !ll.raw_txn("mm_then_mm_glu").empty() && !ll.raw_txn("mm_glu_then_mm").empty()) {
+            header_print("qwen3.5", "prefill mlp: compact act==7 GLU (mm_glu y-DMA TXN switches, zero scratch drain)");
+            this->mlp->use_glu7 = true;
+            this->mlp->txn_to_glu = ll.raw_txn("mm_then_mm_glu");
+            this->mlp->txn_from_glu = ll.raw_txn("mm_glu_then_mm");
+        }
+#endif
     }
 
     /// layer 0 a linear layer on the pipelined acc16 path: per 512-row chunk, embed(r0, r1) writes rows [r0, r1) of
@@ -2229,15 +2944,27 @@ struct qwen3_5vl_prefill_context{
 #if defined(FLM_USE_HRX)
         next_ssm = false;
 #endif
-        const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+        const int R = (int)qwen3_5vl_acc16::ROUND_M;
+        const int L_padded = (L + R - 1) / R * R;
+        const bool use_e2 = mlp->chunk1024 && seq_gen->mm_share && L_padded >= 1024 && L_padded % 1024 == 0;
+        const int step = use_e2 ? 2 * R : R;
+        const int chunks = (L + step - 1) / step;
         memset(common_bufs.xh.data() + (size_t)L * desc->D, 0, (size_t)(8 * ((L + 7) / 8) - L) * desc->D * sizeof(bf16));
         for (int c = 0; c < chunks; c++) {
-            const int r0 = c * R, r1 = std::min(L, r0 + R);
+            const int r0 = c * step, r1 = std::min(L, r0 + step);
             embed(r0, r1);
             common_bufs.norm_pack_rows(residual.data(), rms_weights.data(), r0, r1, desc->D, nullptr, true, c == chunks - 1);
             if (next_ssm) {
-                linear_block->z_start(c, L, proj, ssm);
-                linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, alpha, beta, ssm, c == chunks - 1);
+                if (use_e2) {
+                    if (!linear_block->z_start2(c, L, proj, ssm)) {
+                        linear_block->z_start(2 * c, L, proj, ssm);
+                        linear_block->z_start(2 * c + 1, L, proj, ssm);
+                    }
+                } else {
+                    linear_block->z_start(c, L, proj, ssm);
+                }
+                if (!(c == chunks - 1 && linear_block->defer_ab_tail(r0, r1, L, ssm)))
+                    linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, alpha, beta, ssm, c == chunks - 1);
             }
         }
         L_old_norm = L;
@@ -2336,15 +3063,19 @@ struct qwen3_5vl_prefill_context{
         const int R = (int)qwen3_5vl_acc16::ROUND_M;
         if (!(common_bufs.acc16 && fuse_norm && mlp->pipe && desc->is_attn_layer(layer_idx)) || out_from % R != 0
             || out_from >= L) out_from = 0;
+        static const bool always_cold = std::getenv("QWEN35_ALWAYS_COLD") != nullptr;
+        const bool need_cold = always_cold || (layer_idx == 0);
         if (desc->is_attn_layer(layer_idx)) {
             attn_block->out_from = out_from;
             attn_block->defer_o = common_bufs.acc16 && fuse_norm && mlp->pipe;
+            attn_block->cold_mm_first = need_cold;
             block_output = this->attn_block->forward(layer_idx, L, all_proj_weights, rope_weights, kv_cache, input_idx, L_begin);
             attn_block->out_from = 0;
             PREFILL_PROF_TICK("layer:attn_block_total");
         }
         else {
             linear_block->defer_o = common_bufs.acc16 && fuse_norm && mlp->pipe;
+            linear_block->cold_mm_first = need_cold;
             block_output = this->linear_block->forward(L, all_proj_weights, rope_weights, kv_cache, alpha_proj_cpu, beta_proj_cpu, pending_tap);
             PREFILL_PROF_TICK("layer:linear_block_total");
         }
@@ -2355,46 +3086,136 @@ struct qwen3_5vl_prefill_context{
         }
 
         if (common_bufs.acc16 && fuse_norm && mlp->pipe) {
+            static const bool no_last_cpu = std::getenv("QWEN35_NO_LAST_CPU") != nullptr;
+            if (!no_last_cpu && out_from > 0 && next_in_norm == nullptr && !tap_chunk) {
+                // Last layer: only row L - 1 reaches lm_head; run 1-row post-attn norm + MLP (up/gate + SiLU + down)
+                // on CPU (~0.3 ms vs 1.25 ms NPU 512-row round).
+                const uint32_t D = desc->D, I = desc->intermediate_size;
+                const int last = L - 1;
+                bf16* res = residual.data() + (size_t)last * D;
+                const bf16* bo = block_output.data() + (size_t)last * D;
+                cpu_func::_add_row(res, bo, D);
+                std::vector<bf16> xn(D), ug(2 * I), hid(I), down(D);
+                cpu_func::_rms_norm_row(xn.data(), res, rms_weights.data() + D, D);
+                qwen3_5vl_acc16::conv_state_tail_q4k(ug.data(), xn.data(), 1, all_proj_weights.data() + desc->get_upgate_offset(), D, 2 * I);
+                // up/gate weights are interleaved in 512-row slabs: [up 512 | gate 512]
+                for (uint32_t s = 0; s < I / 512; s++) {
+                    const bf16* up_p = ug.data() + (size_t)s * 1024;
+                    const bf16* gt_p = up_p + 512;
+                    bf16* h_p = hid.data() + (size_t)s * 512;
+                    for (uint32_t j = 0; j < 512; j++) {
+                        const float g = (float)gt_p[j];
+                        const float sg = g / (1.0f + std::exp(-g));
+                        h_p[j] = bf16(sg * (float)up_p[j]);
+                    }
+                }
+                qwen3_5vl_acc16::conv_state_tail_q4k(down.data(), hid.data(), 1, all_proj_weights.data() + desc->get_down_offset(), I, D);
+                cpu_func::_add_row(res, down.data(), D);
+                PREFILL_PROF_TICK("layer:mlp_residual");
+                return residual;
+            }
             // per 512 rows: (the o projection's rows done) residual add + post-attention norm, then up/gate and down
             // of those rows start while the host norms the next; the MLP residual per chunk as its down completes
             mlp->forward(L, all_proj_weights, rms_weights, true);
+            const int L_padded = (L + R - 1) / R * R;
+            const bool use_c2 = mlp->chunk1024 && seq_gen->mm_share && out_from == 0 && L_padded >= 1024 && L_padded % 1024 == 0;
             const int chunks = (L + R - 1) / R, c0 = out_from / R;
             const size_t row_bytes = (size_t)desc->D * sizeof(bf16);
             // empty: the block synced x whole
             auto& pend = desc->is_attn_layer(layer_idx) ? attn_block->o_pending : linear_block->o_pending;
-            for (int c = c0; c < chunks; c++) {
-                const int r0 = c * R, r1 = std::min(L, r0 + R);
-                if (!pend.empty()) {
-                    flm::npu::wait_for_completion(pend[c], "linear_o_proj");
-                    common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+            if (use_c2) {
+                const int nchunks2 = L_padded / (2 * R);
+                const bool pend_is_c2 = (int)pend.size() == nchunks2;
+                const bool pend_is_split0 = (int)pend.size() == nchunks2 + 1;
+                for (int c2 = 0; c2 < nchunks2; c2++) {
+                    const int ca = 2 * c2, cb = ca + 1;
+                    const int r0 = ca * R, r1 = std::min(L, (cb + 1) * R);
+                    if (!pend.empty()) {
+                        if (pend_is_c2) {
+                            flm::npu::wait_for_completion(pend[c2], "linear_o_proj");
+                        } else if (pend_is_split0) {
+                            if (c2 == 0) {
+                                flm::npu::wait_for_completion(pend[0], "linear_o_proj");
+                                flm::npu::wait_for_completion(pend[1], "linear_o_proj");
+                            } else {
+                                flm::npu::wait_for_completion(pend[c2 + 1], "linear_o_proj");
+                            }
+                        } else {
+                            flm::npu::wait_for_completion(pend[ca], "linear_o_proj");
+                            flm::npu::wait_for_completion(pend[cb], "linear_o_proj");
+                        }
+                        common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+                    }
+                    common_bufs.norm_pack_rows(residual.data(), rms_weights.data() + desc->D, r0, r1, desc->D,
+                                               block_output.data(), false, c2 == nchunks2 - 1);
+#if !defined(FLM_USE_HRX)
+                    if (mlp->use_ud_rl && L_padded <= 2048) mlp->start_ud_chunk2(c2, all_proj_weights);
+                    else {
+                        mlp->ud_rl_cache.clear();
+                        mlp->start_up_chunk2(c2, all_proj_weights);
+                        mlp->start_down_chunk2(c2, all_proj_weights);
+                    }
+#else
+                    mlp->start_up_chunk2(c2, all_proj_weights);
+                    mlp->start_down_chunk2(c2, all_proj_weights);
+#endif
                 }
-                common_bufs.norm_pack_rows(residual.data(), rms_weights.data() + desc->D, r0, r1, desc->D,
-                                           block_output.data(), false, c == chunks - 1);
-                mlp->start_up_chunk(c, all_proj_weights);
-                mlp->start_down_chunk(c, all_proj_weights);
+            } else {
+                for (int c = c0; c < chunks; c++) {
+                    const int r0 = c * R, r1 = std::min(L, r0 + R);
+                    if (!pend.empty()) {
+                        flm::npu::wait_for_completion(pend[c], "linear_o_proj");
+                        common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+                    }
+                    common_bufs.norm_pack_rows(residual.data(), rms_weights.data() + desc->D, r0, r1, desc->D,
+                                               block_output.data(), false, c == chunks - 1);
+                    mlp->start_up_chunk(c, all_proj_weights);
+                    mlp->start_down_chunk(c, all_proj_weights);
+                }
             }
             pend.clear();
             PREFILL_PROF_TICK("layer:post_attn_rms_norm");
             // the next layer's input norm in the residual add's pass, per chunk as its down lands (up/gate of chunk c
             // read only xq's chunk c, done before its down); only linear layers read xh
             const bool next_keep_xh = next_in_norm != nullptr
-                && !(layer_idx + 1 < (int)desc->num_hidden_layers && desc->is_attn_layer(layer_idx + 1));
+                && (!(layer_idx + 1 < (int)desc->num_hidden_layers && desc->is_attn_layer(layer_idx + 1))
+                    || layer_idx + 1 == (int)desc->num_hidden_layers - 1);
             if (next_keep_xh) memset(common_bufs.xh.data() + (size_t)L * desc->D, 0, (size_t)(8 * ((L + 7) / 8) - L) * desc->D * sizeof(bf16));
-            for (int c = c0; c < chunks; c++) {
-                const int r0 = c * R, r1 = std::min(L, r0 + R);
-                const bool is_last = (c == chunks - 1);
-                flm::npu::wait_for_completion(mlp->down_runs[c - c0], "mlp_down_proj");
+            const int n_mlp = use_c2 ? (L_padded / (2 * R)) : (chunks - c0);
+            for (int mi = 0; mi < n_mlp; mi++) {
+                const int r0 = use_c2 ? (mi * 2 * R) : ((c0 + mi) * R);
+                const int r1 = std::min(L, r0 + (use_c2 ? 2 * R : R));
+                const bool is_last = (mi == n_mlp - 1);
+#if !defined(FLM_USE_HRX)
+                if (use_c2 && mlp->use_ud_rl && L_padded <= 2048) mlp->ud_rl_active[mi]->wait();
+                else
+#endif
+                flm::npu::wait_for_completion(mlp->down_runs[mi], "mlp_down_proj");
                 if (is_last) PREFILL_PROF_TICK("layer:mlp_residual");
                 common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
                 if (next_in_norm) {
                     common_bufs.norm_pack_rows(residual.data(), next_in_norm, r0, r1, desc->D, common_bufs.x.data(), next_keep_xh, is_last);
                     if (is_last) PREFILL_PROF_TICK("layer:last_norm_idle");
                     if (next_ssm && c0 == 0) {
-                        if (next_proj) linear_block->z_start(c, L, *next_proj, *next_ssm);
+                        if (use_c2) {
+                            if (next_proj && !linear_block->z_start2(mi, L, *next_proj, *next_ssm)) {
+                                linear_block->z_start(2 * mi, L, *next_proj, *next_ssm);
+                                linear_block->z_start(2 * mi + 1, L, *next_proj, *next_ssm);
+                            }
+                        } else {
+                            if (next_proj) linear_block->z_start(mi, L, *next_proj, *next_ssm);
+                        }
                         if (!(is_last && linear_block->defer_ab_tail(r0, r1, L, *next_ssm)))
                             linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, *next_alpha, *next_beta, *next_ssm, is_last);
                     } else if (!next_ssm && next_proj && c0 == 0 && layer_idx + 1 < (int)desc->num_hidden_layers && desc->is_attn_layer(layer_idx + 1)) {
-                        attn_block->kv_start(c, L, *next_proj);
+                        if (use_c2) {
+                            if (!attn_block->kv_start2(mi, L, *next_proj)) {
+                                attn_block->kv_start(2 * mi, L, *next_proj);
+                                attn_block->kv_start(2 * mi + 1, L, *next_proj);
+                            }
+                        } else {
+                            attn_block->kv_start(mi, L, *next_proj);
+                        }
                     }
                     if (is_last) PREFILL_PROF_TICK("layer:last_ab_idle");
                     if (tap_chunk) tap_chunk(r0, r1, is_last);
@@ -2409,6 +3230,9 @@ struct qwen3_5vl_prefill_context{
             for (auto& r : mlp->up_runs) flm::npu::wait_for_completion(r, "mlp_upgate");
             mlp->up_runs.clear();
             mlp->down_runs.clear();
+#if !defined(FLM_USE_HRX)
+            mlp->ud_rl_active.clear();
+#endif
             in_norm_ready = next_in_norm != nullptr;
             PREFILL_PROF_TICK("layer:mlp_residual");
             return residual;
