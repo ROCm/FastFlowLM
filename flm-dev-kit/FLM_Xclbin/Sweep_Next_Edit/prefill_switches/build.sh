@@ -16,8 +16,15 @@
 # switch between (kernel builds are not byte-reproducible, and nothing checks a mismatch at run time).
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design, aiecc with the unit's
-# bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the toolchain is the one on
+# bitstream.mk flags) plus --get-txn, so the units' own build trees are left alone; the toolchain is the one on
 # PATH (the aie-build image, or the environment of FLM_Xclbin/README.md).
+#
+# Ported to upstream Xilinx/mlir-aie:
+#   1. aiecc.py -> aiecc; --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#   2. Drop --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge (defaults upstream)
+#   3. Add --get-input-with-addresses (file now lands beside the xclbin, not inside design.mlir.prj/)
+#   4. Drop --alloc-scheme=basic-sequential (both leaf units pin their RTP addresses explicitly)
+#   5. Drop the core ELF symlink loop (make_package.py finds elfs_*/*.elf directly)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
@@ -25,7 +32,7 @@ LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 ATTN_UNIT=${2:-generic_prefill_attention/attention_DH_128_GQA_1_3}
 WORK=$(dirname "$OUT")/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 CT_RTP_ADDR=58112   # FLM_DLL/detail/sweep_next_edit_npu/sweep_next_edit_mm_bfp16.hpp
 # the engine writes the attention RTPs (L_begin, L_end, window_size) here: sweep_next_edit_prefill.hpp sne_mha
 case "$ATTN_UNIT" in
@@ -48,18 +55,16 @@ build_one() {
     (cd "$unit" && python3 "iron/$script") > "$out/design.mlir"
     find "$copy" \( -path '*build/kernel/*' -o -path '*build/*/kernel/*' \) -name '*.o' -exec cp {} "$out/" \;
     # shellcheck disable=SC2086
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm MiniCPM_V_BF16 bfp16_mm gemm_aie.py "--alloc-scheme=basic-sequential"
+build_one mm MiniCPM_V_BF16 bfp16_mm gemm_aie.py ""
 # the host sequence programs the memtile weight path on descriptors / locks the design leaves free (the unit's own rule)
 python3 "$X/MiniCPM_V_BF16/bfp16_mm/check_memtile_bds.py" "$WORK/mm"
 # the engine writes the core RTPs at a fixed address
-grep "%rtp_" "$WORK"/mm/design.mlir.prj/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
+grep "%rtp_" "$WORK"/mm/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
     sed 's/%//g' | sort > "$OUT/rtp_addresses.txt" || true
 if [ ! -s "$OUT/rtp_addresses.txt" ] || awk -v a=$CT_RTP_ADDR '$2 != a { bad = 1 } END { exit !bad }' "$OUT/rtp_addresses.txt"; then
     echo "GEMM RTPs not all at $CT_RTP_ADDR:" >&2; cat "$OUT/rtp_addresses.txt" >&2; exit 1
@@ -67,7 +72,7 @@ fi
 build_one attn "$(dirname "$ATTN_UNIT")" "$(basename "$ATTN_UNIT")" attn_aie.py ""
 read -r L_BEGIN L_END WINDOW <<< "$ATTN_RTP_ADDR"
 printf 'L_begin_attn %s\nL_end_attn %s\nwindow_size_attn %s\n' "$L_BEGIN" "$L_END" "$WINDOW" > "$WORK/attn_rtp_expected.txt"
-grep -E "%(L_begin|L_end|window_size)_attn_core_" "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir |
+grep -E "%(L_begin|L_end|window_size)_attn_core_" "$WORK"/attn/input_with_addresses.mlir |
     grep "aie.buffer" | awk '{n = $1; sub(/^%/, "", n); sub(/_core_[0-9]+_[0-9]+$/, "", n); print n, $6}' |
     sort -u > "$WORK/attn_rtp_addresses.txt" || true
 if ! cmp -s "$WORK/attn_rtp_expected.txt" "$WORK/attn_rtp_addresses.txt"; then

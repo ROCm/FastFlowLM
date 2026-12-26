@@ -9,9 +9,8 @@ from aie.extras.context import mlir_mod_ctx
 
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -25,15 +24,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 import numpy.typing as npt
 def setup_MT(
@@ -161,54 +160,54 @@ def setup_MT(
             s1 = dma_start(DMAChannelDir.S2MM, QKV_alpha_beta_in_port, dest=block[4], chain=block[14])
         with block[4]:
             use_lock(MT_alpha_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=DK, len= MT_L_size *2, dimensions=alpha_beta_SHM_to_MT)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=DK, transfer_len= MT_L_size *2, sizes = [dim[0] for dim in alpha_beta_SHM_to_MT], strides = [dim[1] for dim in alpha_beta_SHM_to_MT])
             use_lock(MT_beta_prod_lock, LockAction.Release, value=1)
             next_bd(block[5])
         with block[5]:
             use_lock(MT_beta_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset = MT_L_size*Q_K_V_size_bf16 + DV, len=MT_L_size*2, dimensions=alpha_beta_SHM_to_MT  )
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset = MT_L_size*Q_K_V_size_bf16 + DV, transfer_len=MT_L_size*2, sizes = [dim[0] for dim in alpha_beta_SHM_to_MT], strides = [dim[1] for dim in alpha_beta_SHM_to_MT])
             use_lock(MT_k_prod_lock, LockAction.Release, value=1)
             next_bd(block[6])
         with block[6]:
             use_lock(MT_k_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=MT_L_size*Q_K_V_size_bf16*2, len=MT_L_size*DQ, dimensions=q_SHM_to_MT)            
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=MT_L_size*Q_K_V_size_bf16*2, transfer_len=MT_L_size*DQ, sizes = [dim[0] for dim in q_SHM_to_MT], strides = [dim[1] for dim in q_SHM_to_MT])            
 
             use_lock(MT_v_prod_lock, LockAction.Release, value=1)
             next_bd(block[7])
         with block[7]:
             use_lock(MT_v_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=0, len=MT_L_size* DK, dimensions=k_SHM_to_MT)            
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=0, transfer_len=MT_L_size* DK, sizes = [dim[0] for dim in k_SHM_to_MT], strides = [dim[1] for dim in k_SHM_to_MT])            
 
             use_lock(MT_q_prod_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[8]:
             use_lock(MT_q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=MT_L_size* Q_K_V_size_bf16, len=MT_L_size*DV, dimensions=v_SHM_to_MT)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0], offset=MT_L_size* Q_K_V_size_bf16, transfer_len=MT_L_size*DV, sizes = [dim[0] for dim in v_SHM_to_MT], strides = [dim[1] for dim in v_SHM_to_MT])
             use_lock(MT_a_b_qkv_con_lock, LockAction.Release, value=1)
             next_bd(block[9])
         with block[9]:
             use_lock(MT_alpha_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=DK, len= MT_L_size *2, dimensions=alpha_beta_SHM_to_MT)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=DK, transfer_len= MT_L_size *2, sizes = [dim[0] for dim in alpha_beta_SHM_to_MT], strides = [dim[1] for dim in alpha_beta_SHM_to_MT])
             use_lock(MT_beta_prod_lock, LockAction.Release, value=1)
             next_bd(block[10])
         with block[10]:
             use_lock(MT_beta_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset = MT_L_size*Q_K_V_size_bf16 + DV, len=MT_L_size*2, dimensions=alpha_beta_SHM_to_MT)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset = MT_L_size*Q_K_V_size_bf16 + DV, transfer_len=MT_L_size*2, sizes = [dim[0] for dim in alpha_beta_SHM_to_MT], strides = [dim[1] for dim in alpha_beta_SHM_to_MT])
             use_lock(MT_k_prod_lock, LockAction.Release, value=1)
             next_bd(block[11])
         with block[11]:
             use_lock(MT_k_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=MT_L_size*Q_K_V_size_bf16*2, len=MT_L_size*DQ, dimensions=q_SHM_to_MT)            
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=MT_L_size*Q_K_V_size_bf16*2, transfer_len=MT_L_size*DQ, sizes = [dim[0] for dim in q_SHM_to_MT], strides = [dim[1] for dim in q_SHM_to_MT])            
             use_lock(MT_v_prod_lock, LockAction.Release, value=1)
             next_bd(block[12])
         with block[12]:
             use_lock(MT_v_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=0, len=MT_L_size* DK, dimensions=k_SHM_to_MT)            
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=0, transfer_len=MT_L_size* DK, sizes = [dim[0] for dim in k_SHM_to_MT], strides = [dim[1] for dim in k_SHM_to_MT])            
             use_lock(MT_q_prod_lock, LockAction.Release, value=1)
             next_bd(block[13])
         with block[13]:
             use_lock(MT_q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=MT_L_size* Q_K_V_size_bf16, len=MT_L_size*DV, dimensions=v_SHM_to_MT)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1], offset=MT_L_size* Q_K_V_size_bf16, transfer_len=MT_L_size*DV, sizes = [dim[0] for dim in v_SHM_to_MT], strides = [dim[1] for dim in v_SHM_to_MT])
             use_lock(MT_a_b_qkv_con_lock, LockAction.Release, value=1)
             next_bd(block[4])
         
@@ -218,12 +217,12 @@ def setup_MT(
             s1 = dma_start(DMAChannelDir.MM2S, QKV_alpha_beta_out_port, dest=block[15], chain=block[17])
         with block[15]:
             use_lock(MT_a_b_qkv_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0],offset=0, len=MT_qkv_alpha_beta_in_size_bf16, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0],offset=0, transfer_len=MT_qkv_alpha_beta_in_size_bf16, sizes = [dim[0] for dim in MT_to_CT_MT_qkv_alpha_beta_in_buffer], strides = [dim[1] for dim in MT_to_CT_MT_qkv_alpha_beta_in_buffer])
             use_lock(MT_alpha_prod_lock, LockAction.Release, value=1)
             next_bd(block[16])
         with block[16]:
             use_lock(MT_a_b_qkv_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1],offset=0, len=MT_qkv_alpha_beta_in_size_bf16, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1],offset=0, transfer_len=MT_qkv_alpha_beta_in_size_bf16, sizes = [dim[0] for dim in MT_to_CT_MT_qkv_alpha_beta_in_buffer], strides = [dim[1] for dim in MT_to_CT_MT_qkv_alpha_beta_in_buffer])
             use_lock(MT_alpha_prod_lock, LockAction.Release, value=1)
             next_bd(block[15])
             
@@ -237,13 +236,13 @@ def setup_MT(
             with block[cur_BD]:
                 cur_BD = cur_BD+1
                 use_lock(MT_S_IN_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-                dma_bd(MT_S_IN_buffer[0], offset=row*DV_chunk_per_CT, len=CT_S_chunk_len_fp32, dimensions=S_MT_TO_CT)
+                dma_bd(MT_S_IN_buffer[0], offset=row*DV_chunk_per_CT, transfer_len=CT_S_chunk_len_fp32, sizes = [dim[0] for dim in S_MT_TO_CT], strides = [dim[1] for dim in S_MT_TO_CT])
                 use_lock(MT_S_IN_prod_lock_ping, LockAction.Release, value=1)
                 next_bd(block[cur_BD])
             with block[cur_BD]:
                 cur_BD+= 1
                 use_lock(MT_S_IN_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-                dma_bd(MT_S_IN_buffer[1], offset=row*DV_chunk_per_CT, len=CT_S_chunk_len_fp32, dimensions=S_MT_TO_CT)
+                dma_bd(MT_S_IN_buffer[1], offset=row*DV_chunk_per_CT, transfer_len=CT_S_chunk_len_fp32, sizes = [dim[0] for dim in S_MT_TO_CT], strides = [dim[1] for dim in S_MT_TO_CT])
                 use_lock(MT_S_IN_prod_lock_pong, LockAction.Release, value=1)
                 next_bd(block[cur_BD-2])
 
@@ -256,19 +255,19 @@ def setup_MT(
         for row in range(NUM_CT_PER_COLUMN):
             with block[cur_BD]:
                 cur_BD += 1
-                s1 = dma_start(DMAChannelDir.S2MM, channel_index=CT_to_MT_port_idx[row],
+                s1 = dma_start(DMAChannelDir.S2MM, channel=CT_to_MT_port_idx[row],
                                dest=block[cur_BD], chain=block[cur_BD+2]
                                )
             with block[cur_BD]:
                 cur_BD += 1
                 use_lock(MT_S_Out_prod_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-                dma_bd( MT_Out_buffer[0], offset = row*MT_output_size_per_CT_bf16, len=MT_output_size_per_CT_bf16)
+                dma_bd( MT_Out_buffer[0], offset = row*MT_output_size_per_CT_bf16, transfer_len=MT_output_size_per_CT_bf16)
                 use_lock(MT_S_Out_con_lock_ping, LockAction.Release, value=1)
                 next_bd(block[cur_BD])
             with block[cur_BD]:
                 cur_BD +=1
                 use_lock(MT_S_Out_prod_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-                dma_bd(MT_Out_buffer[1], offset=row*MT_output_size_per_CT_bf16, len=MT_output_size_per_CT_bf16)
+                dma_bd(MT_Out_buffer[1], offset=row*MT_output_size_per_CT_bf16, transfer_len=MT_output_size_per_CT_bf16)
                 use_lock(MT_S_Out_con_lock_pong, LockAction.Release, value=1)
                 next_bd(block[cur_BD -2])
 

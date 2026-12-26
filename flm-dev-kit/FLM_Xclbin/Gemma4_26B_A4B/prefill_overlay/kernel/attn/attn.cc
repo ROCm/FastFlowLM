@@ -203,6 +203,12 @@ extern "C" {
                 aie::store_v(m + 64,  neg_inf_64);
                 aie::store_v(m + 128, neg_inf_64);
                 aie::store_v(m + 192, neg_inf_64);
+                // Rolled on purpose: a core has 16 KB of program memory, and the
+                // even rows' program (dequant_mm_e + attn + this) is 336 B over
+                // it when this loop is unrolled. The body is one _attn_qk call
+                // over a 16 key tile, so the loop overhead is tiny beside it.
+                // The odd rows run attn_g_pv instead, so only they had room.
+                ATTN_NO_UNROLL
                 for (int j = 0; j < 8; j++){
                     const int pointer_block_inner_k_current = pointer_block_k + (block_idx * 8 + j) * 16;
                     _lock_acquire(in_cons_lock);

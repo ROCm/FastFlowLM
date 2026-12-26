@@ -20,16 +20,31 @@
 # unit's default build, the other models' audio_gemm.xclbin, keeps y out in the design.
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS, aiecc
-# with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
+# with the unit's bitstream.mk flags) plus --get-txn, so the units' own build trees are left alone; the
 # toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md).
+#
+# Ported to upstream Xilinx/mlir-aie. Six toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/, so the RTP grep below reads it from there.
+#   5. --alloc-scheme=basic-sequential is gone with no replacement. The GEMM pins its own
+#      RTP in iron/gemm_tile.py (core_layout: 60160 for the GLU build), and the check
+#      below still proves it.
+#   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 CT_RTP_ADDR=60160   # FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp
+ATTN_RTP_ADDR=6144  # FLM_DLL/detail/d1o_npu/d1o_attn.cpp:32
 
 # build_one APP COPY_ROOT UNIT_SUBDIR IRON_SCRIPT EXTRA_AIECC_FLAGS [PREP] [MAKE_VARS]
 #   COPY_ROOT is copied whole (VisionAttention units include ../makefiles and ../kernel); PREP runs in the copy first;
@@ -54,10 +69,8 @@ build_one() {
     (cd "$unit" && python3 "iron/$script" $args) > "$out/design.mlir"
     find "$copy" \( -path '*build/kernel/*' -o -path '*build/*/kernel/*' \) -name '*.o' -exec cp {} "$out/" \;
     # shellcheck disable=SC2086
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 # the d1-omni-600M changes to the copy of the attention unit
@@ -66,18 +79,26 @@ attn_prep() {
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm bfp16_gemm . gemm_aie.py "--alloc-scheme=basic-sequential" "" "GLU=1"
+build_one mm bfp16_gemm . gemm_aie.py "" "" "GLU=1"
 # the host sequence programs the memtile weight path and y out on descriptors / locks the design leaves free (the unit's
 # own rule)
 python3 "$X/bfp16_gemm/check_memtile_bds.py" "$WORK/mm" --glu
 # the engine writes the core RTPs at a fixed address
-grep "%rtp_" "$WORK"/mm/design.mlir.prj/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
+grep "%rtp_" "$WORK"/mm/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
     sed 's/%//g' | sort > "$OUT/rtp_addresses.txt"
 if [ ! -s "$OUT/rtp_addresses.txt" ] || awk -v a=$CT_RTP_ADDR '$2 != a { bad = 1 } END { exit !bad }' "$OUT/rtp_addresses.txt"; then
     echo "GEMM RTPs not all at $CT_RTP_ADDR:" >&2; cat "$OUT/rtp_addresses.txt" >&2; exit 1
 fi
 build_one attn VisionAttention hostAttention_whoel_array attention_bf16_aie.py "" attn_prep \
     "LQ_PER_CT=64 LK_PER_CT=64 LQ_internal=64 lk_lv_internal=64 CU_MODE=3"
+# The attention's RTP is not pinned: it sits directly above the stack, which attn_prep.py
+# sizes for that reason. Nothing else checks it, and upstream mlir-aie places buffers with
+# its own search, so say so out loud rather than ship a silently moved RTP.
+grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "rtp_config_buffer_[0-9_]+"' \
+    "$WORK"/attn/input_with_addresses.mlir |
+    sed -E 's/address = ([0-9]+) .*sym_name = "([^"]*)"/\1 \2/' |
+    awk -v want=$ATTN_RTP_ADDR '{ n++ } $1 != want { printf "error: %s is at %s, FLM_DLL expects %s\n", $2, $1, want; bad = 1 }
+         END { if (n == 0) { print "error: no rtp_config_buffer found"; exit 1 } exit bad ? 1 : 0 }'
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
 

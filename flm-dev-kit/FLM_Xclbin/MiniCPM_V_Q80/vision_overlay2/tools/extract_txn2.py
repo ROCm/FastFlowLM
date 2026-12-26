@@ -3,7 +3,7 @@
 
 """Turn each op's load-time configuration into a C++ table the host can replay.
 
-aiecc --aie-generate-txn writes a design's whole configuration as register
+aiecc --get-txn writes a design's whole configuration as register
 writes. For every op variant we keep what changes between ops:
 
   sw     stream switch registers (core / shim 0x3F000.., mem tile 0xB0000..)
@@ -54,10 +54,24 @@ def parse_globals(text):
     return out
 
 
+def parse_consts(text):
+    """%name -> value, for every arith.constant of integer type.
+
+    Upstream mlir-aie prints aiex.npu.write32 / maskwrite32 with SSA operands
+    (`write32(%c123_i32, %c0_i32)`) instead of the old `{address = 123 : ui32,
+    value = 0 : ui32}` attributes, so the numbers now have to be looked up.
+    """
+    out = {}
+    for name, value in re.findall(r'(%[\w-]+)\s*=\s*arith\.constant\s+(-?\d+)\s*:\s*u?i\d+', text):
+        out[name] = int(value) & 0xFFFFFFFF
+    return out
+
+
 def parse_txn(path):
     text = open(path).read()
     glob = parse_globals(text)
     ssa = dict(re.findall(r'(%\w+)\s*=\s*memref\.get_global\s+@(\w+)', text))
+    consts = parse_consts(text)
     cfg = dict(sw={}, mux=[], bds=[], locks={}, starts=[], ctrls=set())
     pending = {}
     lock_writes = {}
@@ -68,6 +82,14 @@ def parse_txn(path):
             words = glob[ssa[m.group(1)]]
             r = RANGES[kind_of(row)]
             if in_range(off, r.get("bd")):
+                # Upstream mlir-aie merges the writes of neighbouring BDs into
+                # one blockwrite (a mem tile BD is 8 words, 0x20 bytes apart).
+                # Split it back into one entry per BD.
+                if len(words) > 8:
+                    assert len(words) % 8 == 0, (path, hex(off), len(words))
+                    for i in range(0, len(words), 8):
+                        cfg["bds"].append((col, row, off + 4 * i, words[i:i + 8]))
+                    continue
                 cfg["bds"].append((col, row, off, words))
             elif in_range(off, r.get("sw")):
                 for i, w in enumerate(words):
@@ -75,18 +97,28 @@ def parse_txn(path):
             continue
         m = re.search(r'aiex\.npu\.maskwrite32 \{address = (\d+) : ui32, mask = (\d+) : ui32, value = (\d+)', line)
         if m:
-            col, row, off = split_addr(int(m.group(1)))
+            addr, mask, value = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        else:
+            m = re.search(r'aiex\.npu\.maskwrite32\((%[\w-]+), (%[\w-]+), (%[\w-]+)\)', line)
+            if m:
+                addr, mask, value = (consts[g] for g in m.groups())
+        if m:
+            col, row, off = split_addr(addr)
             r = RANGES[kind_of(row)]
             if in_range(off, r.get("mux")):
-                cfg["mux"].append((col, row, off, int(m.group(2)), int(m.group(3))))
+                cfg["mux"].append((col, row, off, mask, value))
             elif in_range(off, r.get("ctrl")):
                 cfg["ctrls"].add((col, row, off))
             continue
         m = re.search(r'aiex\.npu\.write32 \{address = (\d+) : ui32, value = (\d+)', line)
-        if not m:
-            continue
-        col, row, off = split_addr(int(m.group(1)))
-        value = int(m.group(2))
+        if m:
+            addr, value = int(m.group(1)), int(m.group(2))
+        else:
+            m = re.search(r'aiex\.npu\.write32\((%[\w-]+), (%[\w-]+)\)', line)
+            if not m:
+                continue
+            addr, value = consts[m.group(1)], consts[m.group(2)]
+        col, row, off = split_addr(addr)
         r = RANGES[kind_of(row)]
         if in_range(off, r.get("sw")):
             cfg["sw"][(col, row, off)] = value
@@ -114,6 +146,19 @@ def rtp_address(path, sym):
     return int(m.group(1))
 
 
+# A buffer descriptor is 8 words, and consecutive BDs sit 0x20 bytes apart.
+BD_WORDS = 8
+BD_BYTES = 0x20
+
+
+def block_shared(col, row, offset, words, shared_bds):
+    """True when any BD this block covers is also written by another op."""
+    for bd in range(max(1, len(words) // BD_WORDS)):
+        if (col, row, offset + BD_BYTES * bd) in shared_bds:
+            return True
+    return False
+
+
 def emit(cfg, name, shared_bds):
     L = [f"inline const op_config {name} = {{",
          "    // stream switch registers: (col, row, offset, value)",
@@ -125,7 +170,7 @@ def emit(cfg, name, shared_bds):
         L.append(f"        {{{c}, {r}, 0x{o:05X}, 0x{mask:08X}, 0x{v:08X}}},")
     L += ["    },", "    // BD registers: (col, row, offset, shared, words)", "    {"]
     for c, r, o, words in cfg["bds"]:
-        sh = "true" if (c, r, o) in shared_bds else "false"
+        sh = "true" if block_shared(c, r, o, words, shared_bds) else "false"
         L.append(f"        {{{c}, {r}, 0x{o:05X}, {sh}, {{{', '.join(f'0x{w:08X}' for w in words)}}}}},")
     L += ["    },", "    // lock values: (col, row, offset, value)", "    {"]
     for (c, r, o), v in sorted(cfg["locks"].items()):
@@ -151,7 +196,7 @@ def main():
         name, path = spec.split("=")
         ops.append((name, parse_txn(path)))
 
-    L = ["// Generated by tools/extract_txn2.py from aiecc --aie-generate-txn. Do not edit.",
+    L = ["// Generated by tools/extract_txn2.py from aiecc --get-txn. Do not edit.",
          "#pragma once",
          "#include <cstdint>",
          "#include <vector>",
@@ -183,15 +228,21 @@ def main():
     for c, r, o in ctrls:
         L.append(f"    {{{c}, {r}, 0x{o:05X}, 0}},")
     L += ["};", ""]
-    # BD registers more than one op writes
+    # BD registers more than one op writes. One block can cover several BDs:
+    # upstream merges adjacent BD writes into a single blockwrite. Count every
+    # BD a block covers, not just the block's own offset, or a BD inside a
+    # merged block looks unwritten, gets marked "not shared", and the engine
+    # never refreshes it when switching ops.
     seen = {}
     for _, cfg in ops:
-        for c, r, o, _w in cfg["bds"]:
-            seen[(c, r, o)] = seen.get((c, r, o), 0) + 1
+        for c, r, o, words in cfg["bds"]:
+            for bd in range(max(1, len(words) // BD_WORDS)):
+                key = (c, r, o + BD_BYTES * bd)
+                seen[key] = seen.get(key, 0) + 1
     shared_bds = {key for key, n in seen.items() if n > 1}
     for name, cfg in ops:
         L += emit(cfg, f"op_{name}", shared_bds)
-        n_sh = sum(1 for c, r, o, _w in cfg["bds"] if (c, r, o) in shared_bds)
+        n_sh = sum(1 for c, r, o, w in cfg["bds"] if block_shared(c, r, o, w, shared_bds))
         print(f"op {name}: {len(cfg['sw'])} switch regs, {len(cfg['mux'])} mux writes, {len(cfg['bds'])} BDs ({n_sh} shared) "
               f"({sum(len(b[3]) for b in cfg['bds'])} words), {len(cfg['locks'])} locks, {len(cfg['starts'])} channels")
     L += [f"}}  // namespace {args.ns}", ""]

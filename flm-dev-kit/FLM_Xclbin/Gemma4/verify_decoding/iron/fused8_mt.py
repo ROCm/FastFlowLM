@@ -85,9 +85,9 @@ class memtile_hub(AIE_MT_IP):
                         if bd.pkt is not None:
                             aie.dma_bd_packet(0, bd.pkt)
                         if bd.dims is None:
-                            aie.dma_bd(bd.buf, offset = bd.offset, len = bd.length)
+                            aie.dma_bd(bd.buf, offset = bd.offset, transfer_len = bd.length)
                         else:
-                            aie.dma_bd(bd.buf, offset = bd.offset, len = bd.length, dimensions = bd.dims)
+                            aie.dma_bd(bd.buf, offset = bd.offset, transfer_len = bd.length, sizes = [dim[0] for dim in bd.dims], strides = [dim[1] for dim in bd.dims])
                         lock_release(bd.rel, bd.rel_n)
                         aie.next_bd(block[start + 1 + (k + 1) % len(bds)])
             with block[end]:
@@ -261,9 +261,9 @@ class proj_x_replay_mt_f8(proj_x_replay_mt_glu):
                             lock_acquire(arg["prod_lock"] if j == 0 else chain_lock, ph[k - 1].credits if j == 0 else 1)
                             if n_bds(p) > 1:
                                 chunk = KL * p.x_dim // n_bds(p)
-                                aie.dma_bd(arg["buffer"], offset = j * chunk, len = chunk)
+                                aie.dma_bd(arg["buffer"], offset = j * chunk, transfer_len = chunk)
                             else:
-                                aie.dma_bd(arg["buffer"], offset = 0, len = KL * p.x_dim)
+                                aie.dma_bd(arg["buffer"], offset = 0, transfer_len = KL * p.x_dim)
                             if j == c - 1:
                                 lock_release(p.chan["cons_locks"][0], p.credits)
                             else:
@@ -277,13 +277,15 @@ class proj_x_replay_mt_f8(proj_x_replay_mt_glu):
                             lock_acquire(arg["cons_locks"][k], 1)
                             aie.dma_bd_packet(0, self.x_pkt_id)
                             if glu_fed:
-                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, len = KL * arg["x_dim"],
-                                           dimensions = [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
-                                                         (KL, self.x_slice_size), (8, 1)])
+                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, transfer_len = KL * arg["x_dim"],
+                                           sizes = [dim[0] for dim in [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, self.x_slice_size), (8, 1)]], strides = [dim[1] for dim in [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, self.x_slice_size), (8, 1)]])
                             else:
-                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, len = KL * arg["x_dim"],
-                                           dimensions = [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
-                                                         (KL, arg["x_dim"]), (8, 1)])
+                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, transfer_len = KL * arg["x_dim"],
+                                           sizes = [dim[0] for dim in [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, arg["x_dim"]), (8, 1)]], strides = [dim[1] for dim in [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, arg["x_dim"]), (8, 1)]])
                             if k + 1 < f:
                                 lock_release(arg["cons_locks"][k + 1], 1)
                             else:

@@ -51,8 +51,19 @@ endif
 
 
 
+# Upstream mlir-aie port: aie_api's aie_adf.hpp pulls in <adf.h>, a Vitis-only
+# header Peano does not have. Pre-tripping its include guard skips it.
+# -ffunction-sections -fdata-sections -fstack-size-section let aiecc measure
+# each core's stack itself (it now does this check internally).
+# These two must sit OUTSIDE the conditional below. Both branches use them, and
+# when they were defined inside the first branch the -HIGH MODEL_TYPEs (which
+# set ENABLE_EMULATION_IN_COMPILER=0 and so take the else branch) expanded them
+# to nothing: adf.h was not found, and -fstack-size-section went missing too.
+NO_ADF_FLAGS = -D__AIE_API_AIE_ADF_HPP__
+PEANO_SECTION_FLAGS = -ffunction-sections -fdata-sections -fstack-size-section
+
 ifneq ($(ENABLE_EMULATION_IN_COMPILER),0)
-PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 $(MM_PEANO_EXTRA_FLAGS)
+PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 $(MM_PEANO_EXTRA_FLAGS) ${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS}
 else
-PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include $(MM_PEANO_EXTRA_FLAGS)
+PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include $(MM_PEANO_EXTRA_FLAGS) ${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS}
 endif

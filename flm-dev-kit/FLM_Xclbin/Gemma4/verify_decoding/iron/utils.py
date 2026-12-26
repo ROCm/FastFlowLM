@@ -5,10 +5,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -96,10 +96,11 @@ class mlir_context:
             return self.buffers[name]
 
 
-    def func(self, name: str, inputs: List[Any]):
+    def func(self, name: str, inputs: List[Any], link_with: str = None):
+        # Upstream mlir-aie moved link_with from aie.core() to external_func().
         # this should be unique
         if not hasattr(self, name):
-            this_func = aie.external_func(name, inputs)
+            this_func = aie.external_func(name, inputs, link_with = link_with)
             self.funcs[name] = this_func
             setattr(self, name, this_func)
             return this_func
@@ -140,6 +141,14 @@ def dma_s2mm_ch(ch: int):
         "dest_port": WireBundle.DMA,
         "dest_channel": ch
     }
+
+def dma_s2mm_dest(dest_tile, ch: int):
+    # Upstream mlir-aie's aie.packetflow takes one `dests` list of dicts in
+    # place of the old dest / dest_port / dest_channel keywords.
+    return {
+        "dests": [{"dest": dest_tile, "port": WireBundle.DMA, "channel": ch}]
+    }
+
 
 def flow_mm2s_ch(ch: int):
     return {
@@ -185,19 +194,14 @@ def generate_tile_map(total_rows: int, total_cols: int) -> Tuple[List[tile_with_
     for row in range(total_rows - 2):
         ComputeTilesRow = []
         for col in range(total_cols):
-            # Peano's ldscript only grants a .data/.bss tail above the highest
-            # buffer. Core (2,3) (attn_kv/global attention) packs buffers to the
-            # very top under the default bank-aware scheme, leaving no tail, so its
-            # kernel statics overflow the (zero-length) data region. basic-sequential
-            # packs that ONE tile's buffers from the bottom to leave a tail. It is
-            # applied ONLY to (col=2,row=3): repacking the SWA tiles shifts buffers
-            # the host addresses via hardcoded RTP offsets and breaks the sliding
-            # window path, so they are left on the default scheme.
-            if ENABLE_CHESSCC:
-                t = tile(col, row + 2)
-            else:
-                scheme = "basic-sequential" if (row == 1 and col == 2) else None
-                t = tile(col, row + 2, allocation_scheme=scheme)
+            # Core (2,3) (attn_kv/global attention) used to carry
+            # allocation_scheme="basic-sequential" so its buffers packed from the
+            # bottom and left a .data/.bss tail above them for the kernel statics.
+            # Upstream mlir-aie removed that scheme and has no replacement, so the
+            # kwarg is gone. The tile does not need it: attn.py already pins every
+            # one of its buffers by hand, from ATTN_KV_STACK_BYTES upwards, which
+            # is the same bottom-up packing the scheme produced.
+            t = tile(col, row + 2)
             ComputeTilesRow.append(tile_with_location(t, row + 2, col))
 
         cores.append(ComputeTilesRow)
@@ -208,14 +212,14 @@ def connect_dma(src: tile_with_location, dst: tile_with_location, src_ch: int, d
     if pkt_id < 0:
         aie.flow(source = src.tile, **flow_mm2s_ch(src_ch), dest = dst.tile, **flow_s2mm_ch(dst_ch))
     else:
-        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), dest = dst.tile, **dma_s2mm_ch(dst_ch), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), **dma_s2mm_dest(dst.tile, dst_ch), keep_pkt_header = keep_pkt_header)
 
 def connect_port(src: dma_port, dst: dma_port, pkt_id: int = -1, keep_pkt_header: bool = False):
     if pkt_id < 0:
         aie.flow(source = src.tile.tile, **flow_mm2s_ch(src.channel), dest = dst.tile.tile, **flow_s2mm_ch(dst.channel))
     else:
         comment_print(f"Connecting port with pkt_id {pkt_id} from tile ({src.tile.row}, {src.tile.col}) channel {src.channel} to tile ({dst.tile.row}, {dst.tile.col}) channel {dst.channel}")
-        aie.packetflow(pkt_id = pkt_id, source = src.tile.tile, **dma_mm2s_ch(src.channel), dest = dst.tile.tile, **dma_s2mm_ch(dst.channel), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile.tile, **dma_mm2s_ch(src.channel), **dma_s2mm_dest(dst.tile.tile, dst.channel), keep_pkt_header = keep_pkt_header)
 
 
 def lock_acquire(lock: Any, value: int):

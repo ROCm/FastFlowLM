@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from iron.model_config import ModelConfig
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, comment_print, lock_acquire, lock_release
 from utils import AIE_CT_IP
@@ -38,12 +38,12 @@ class router_helper(AIE_CT_IP):
             router.up_neighbor_hidden_state_in_buffer_ty,
             router.weight_ty, router.weight_ty,
             router.up_neighbor_top_k_expert_score_buffer_ty,
-        ])
+        ], link_with = self.link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.router_helper(

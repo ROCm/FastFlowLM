@@ -46,6 +46,19 @@ static inline aie::vector<float, 8> exp8(const aie::vector<float, 8>& x) {
     return e.template to_vector<float>().extract<8>(0);
 }
 
+/// Lazy running max: the max a row normalises with only moves when a new score exceeds it by more than LAZY (P values then stay below
+/// e^LAZY, harmless in bf16/f32), so the correction c is exactly 1 for nearly every sub-chunk and the PV tiles skip the y rescale (an
+/// fp32 x fp32 multiply is emulated with bf16 limbs on AIE2P: it was the most expensive op of the PV loop).
+/// noinline is load-bearing: a whole-row_softmax body is miscompiled by Peano 22.0.0.2026121001 (UPSTREAM_PORT.md 6.6).
+static __attribute__((noinline)) void lazy_max(const aie::vector<float, 8>& rm, float* m,
+                                               aie::vector<float, 8>& mo, aie::vector<float, 8>& mn, aie::mask<8>& up) {
+    constexpr float LAZY = 8.0f;
+    mo = aie::load_v<8>(m);
+    up = aie::gt(rm, aie::add(mo, LAZY));
+    mn = aie::select(mo, rm, up);
+    aie::store_v(m, mn);
+}
+
 /// one row set (8 rows) with NB score blocks [8 rows][8 keys]: masked online softmax.  m: running max of the 8 rows (updated);
 /// P: exp(S - m_new) (masked lanes 0); returns c = exp(m_old - m_new).
 template <int NB>
@@ -56,14 +69,9 @@ static inline aie::vector<float, 8> row_softmax(aie::vector<float, 64>* S, float
     }
     aie::vector<float, 8> rm = rowmax8(S[0]);
     if constexpr (NB == 2) rm = aie::max(rm, rowmax8(S[1]));
-    // Lazy running max: the max a row normalises with only moves when a new score exceeds it by more than LAZY (P values then stay below
-    // e^LAZY, harmless in bf16/f32), so the correction c is exactly 1 for nearly every sub-chunk and the PV tiles skip the y rescale (an
-    // fp32 x fp32 multiply is emulated with bf16 limbs on AIE2P: it was the most expensive op of the PV loop).
-    constexpr float LAZY = 8.0f;
-    aie::vector<float, 8> mo = aie::load_v<8>(m);
-    const aie::mask<8> up = aie::gt(rm, aie::add(mo, LAZY));
-    aie::vector<float, 8> mn = aie::select(mo, rm, up);
-    aie::store_v(m, mn);
+    aie::vector<float, 8> mo, mn;
+    aie::mask<8> up;
+    lazy_max(rm, m, mo, mn, up);
     aie::vector<float, 64> M = rows64(mn);
     for (int b = 0; b < NB; b++) {
         aie::vector<bf16, 64> e = exp64(aie::sub(S[b], M));

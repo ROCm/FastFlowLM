@@ -43,16 +43,21 @@ def flow_arch():
             mel_ty = mctx.data_ty('mel_ty', (MEL, ), bf)
             rtp_ty = mctx.data_ty('rtp_ty', (16,), np.dtype[np.int32])
 
-            mctx.func("subsample", [o_ty, o_ty, x_in_ty, x_in_ty, b_ty, ring_ty, params_ty, mel_ty, rtp_ty, T.i32()])
+            mctx.func("subsample", [o_ty, o_ty, x_in_ty, x_in_ty, b_ty, ring_ty, params_ty, mel_ty, rtp_ty, T.i32()], link_with = "subsample.o")
 
             for j in range(total_cols):
                 memref.global_(f"x_{j}", T.memref(X_PX * 4 * CH, T.bf16()), sym_visibility = "public")
                 memref.global_(f"b_{j}", T.memref(BLOCK, T.bf16()), sym_visibility = "public")
                 memref.global_(f"o_{j}", T.memref(O_PX * 4 * CH, T.bf16()), sym_visibility = "public")
 
+            # The engine writes this RTP at a fixed address: package_rtp() in
+            # FLM_DLL/detail/cohere_asr_npu/npu/cohere_asr_chain.cpp ("sub", 57728),
+            # also locked in rtp_addresses.lock.txt. Upstream mlir-aie has no
+            # --alloc-scheme=basic-sequential, so pin it explicitly.
+            rtp_address = 57728
             for i in range(total_rows):
                 for j in range(total_cols):
-                    mctx.buffer(f"rtp_subsample_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True)
+                    mctx.buffer(f"rtp_subsample_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True, address = rtp_address)
 
             for j in range(total_cols):
                 for i in range(total_rows):

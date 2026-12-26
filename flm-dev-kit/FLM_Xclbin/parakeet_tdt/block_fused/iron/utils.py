@@ -38,6 +38,7 @@ class dma_port:
 # CI:    link_with lives on the core and dma_bd takes dimensions/len.
 NEW_LINK_API = "link_with" in inspect.signature(aie.external_func.__init__).parameters
 NEW_DMA_BD_API = "transfer_len" in inspect.signature(aie.dma_bd).parameters
+NEW_PACKETFLOW_API = "dests" in inspect.signature(aie.packetflow.__init__).parameters
 
 
 def core_link_kwargs(obj_name: str):
@@ -120,6 +121,17 @@ def dma_s2mm_ch(ch: int):
         "dest_channel": ch
     }
 
+
+def dma_s2mm_dest(dest_tile, ch: int):
+    """The destination keywords of aie.packetflow, on either API.
+
+    Upstream mlir-aie takes one `dests` list of dicts so a packet flow can fan
+    out; the CI toolchain took dest / dest_port / dest_channel.
+    """
+    if NEW_PACKETFLOW_API:
+        return {"dests": [{"dest": dest_tile, "port": WireBundle.DMA, "channel": ch}]}
+    return {"dest": dest_tile, **dma_s2mm_ch(ch)}
+
 def flow_mm2s_ch(ch: int):
     return {
         "source_bundle": WireBundle.DMA,
@@ -154,13 +166,13 @@ def connect_dma(src: tile_with_location, dst: tile_with_location, src_ch: int, d
     if pkt_id < 0:
         aie.flow(source = src.tile, **flow_mm2s_ch(src_ch), dest = dst.tile, **flow_s2mm_ch(dst_ch))
     else:
-        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), dest = dst.tile, **dma_s2mm_ch(dst_ch), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), **dma_s2mm_dest(dst.tile, dst_ch), keep_pkt_header = keep_pkt_header)
 
 def connect_port(src: dma_port, dst: dma_port, pkt_id: int = -1, keep_pkt_header: bool = False):
     if pkt_id < 0:
         aie.flow(source = src.tile, **flow_mm2s_ch(src.channel), dest = dst.tile, **flow_s2mm_ch(dst.channel))
     else:
-        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src.channel), dest = dst.tile, **dma_s2mm_ch(dst.channel), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src.channel), **dma_s2mm_dest(dst.tile, dst.channel), keep_pkt_header = keep_pkt_header)
 
 
 def lock_acquire(lock: Any, value: int):

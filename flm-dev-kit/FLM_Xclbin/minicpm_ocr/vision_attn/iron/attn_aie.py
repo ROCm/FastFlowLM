@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -59,7 +59,7 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, y_ty, L_ty, T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_slice_ty, q_slice_ty, q_ty, in_ty, in_ty, s_ty, y_ty, L_ty, T.i32()], link_with = "attn.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_mt * 2 * d, T.bf16()), sym_visibility = "public")
@@ -70,7 +70,13 @@ def flow_arch():
             L_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    # The engines hard-code this RTP address: 57344 (L_pad) and
+                    # 57348 (L_valid). See FLM_DLL/detail/minicpm_v_4_7_npu/
+                    # image/npu/vision_attn_sequence.hpp:97 and .cpp:63-64; the
+                    # other three serving engines carry the same constant.
+                    # The old build kept it in place with
+                    # --alloc-scheme=basic-sequential, which upstream removed.
+                    L_buffers.append(mctx.buffer(f"L_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = 57344))
 
             for j in range(total_cols):
                 for i in range(total_rows):

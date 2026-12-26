@@ -14,12 +14,16 @@ IRON_BOTH_INSTS_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_DI
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -30,7 +34,7 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/
@@ -38,15 +42,21 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	@# part of the contract and have to be re-read after every relink.  This
 	@# design names its RTP buffers by role rather than with an %RTP prefix, so
 	@# the filter is on the names use_write_rtp was given in iron/.
-	cat ${@D}/*.prj/input_with_addresses.mlir | grep "aie.buffer" \
+	@# Upstream aiecc writes input_with_addresses.mlir beside the xclbin, not
+	@# one level down in <design>.mlir.prj/. The `[ -s ]` guard turns "the
+	@# scrape matched nothing" into a failure: this file is what the lock
+	@# check compares against, so an empty one would pass while checking
+	@# nothing.
+	cat ${@D}/input_with_addresses.mlir | grep "aie.buffer" \
 	  | grep -E "K_div_k|rtp_act|q_type|L_begin_attn|L_end_attn|window_size_attn" \
 	  | sed 's/.*address = \([0-9]*\).*sym_name = "\([^"]*\)".*/\2 \1/' \
 	  | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt > /dev/null
+	@[ -s build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt ] || { echo "error: no RTP buffers scraped from ${@D}/input_with_addresses.mlir"; exit 1; }
 	@echo "RTP addresses -> build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt"
 
 ${BITSTREAM_O_DIR}/from_iron/%.txt: ${MLIR_O_DIR}/%.mlir
 	mkdir -p ${@D}
-	cd ${@D} && aiecc.py -n ${AIECC_FLAGS} --aie-generate-npu-insts \
+	cd ${@D} && aiecc -n ${AIECC_FLAGS} --get-npu-insts \
 		--npu-insts-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/insts
 	cp ${@} build/$(MODEL_TYPE)/insts/

@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from constants import L_TOKENS, to_proj_x_in_pkt_id
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print, AIE_CT_IP, AIE_MT_IP
@@ -51,7 +51,10 @@ class attnx_score_tile(AIE_CT_IP):
         self.k = ctx.buffer(tile = self.located_tile, dtype = self.k_ty, name = f"attnx_k_{r}_{c}")
         self.pa = ctx.buffer(tile = self.located_tile, dtype = self.p_ty, name = f"attnx_pa_{r}_{c}")
         self.pb = ctx.buffer(tile = self.located_tile, dtype = self.p_ty, name = f"attnx_pb_{r}_{c}")
-        self.rtp = ctx.buffer(f"RTP_attnx_score_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True)
+        # Pinned: the gemma4e_dflash engine compiles this address in
+        # (rtp_expected/fused8x_GEMMA4_E4B.txt is the committed copy).
+        attnx_score_rtp_address = 59904
+        self.rtp = ctx.buffer(f"RTP_attnx_score_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True, use_address = attnx_score_rtp_address)
         self.q_prod = aie.lock(self.ct, lock_id = 0, init = 1)
         self.q_cons = aie.lock(self.ct, lock_id = 1, init = 0)
         self.k_prod = aie.lock(self.ct, lock_id = 2, init = 2)
@@ -61,11 +64,11 @@ class attnx_score_tile(AIE_CT_IP):
         self.pb_prod = aie.lock(self.ct, lock_id = 6, init = 2)
         self.pb_cons = aie.lock(self.ct, lock_id = 7, init = 0)
         self.q_chain = aie.lock(self.ct, lock_id = 8, init = 0)
-        self.func = ctx.func("attnx_score", [self.q_ty, self.k_ty, self.p_ty, self.p_ty, ctx.data_tys["RTP_ty"]])
+        self.func = ctx.func("attnx_score", [self.q_ty, self.k_ty, self.p_ty, self.p_ty, ctx.data_tys["RTP_ty"]], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.func(self.q, self.k, self.pa, self.pb, self.rtp)
@@ -76,7 +79,7 @@ class attnx_score_tile(AIE_CT_IP):
             for i in range(4):
                 with block[1 + i]:
                     lock_acquire(self.q_prod if i == 0 else self.q_chain, 1)
-                    aie.dma_bd(self.q, offset = i * QBD, len = QBD, dimensions = TILE_DIMS)
+                    aie.dma_bd(self.q, offset = i * QBD, transfer_len = QBD, sizes = [dim[0] for dim in TILE_DIMS], strides = [dim[1] for dim in TILE_DIMS])
                     lock_release(self.q_cons if i == 3 else self.q_chain, 1)
                     aie.next_bd(block[1 + (i + 1) % 4])
             with block[10]:
@@ -84,7 +87,7 @@ class attnx_score_tile(AIE_CT_IP):
             for i in range(2):
                 with block[11 + i]:
                     lock_acquire(self.k_prod, 1)
-                    aie.dma_bd(self.k, offset = i * SUB, len = SUB)   # linear: a 16-byte-run S2MM pattern ran at ~1/4 of the stream rate
+                    aie.dma_bd(self.k, offset = i * SUB, transfer_len = SUB)   # linear: a 16-byte-run S2MM pattern ran at ~1/4 of the stream rate
                     lock_release(self.k_cons, 1)
                     aie.next_bd(block[11 + (i + 1) % 2])
             for ch, buf, prod, cons, base in ((0, self.pa, self.pa_prod, self.pa_cons, 20), (1, self.pb, self.pb_prod, self.pb_cons, 30)):
@@ -93,7 +96,7 @@ class attnx_score_tile(AIE_CT_IP):
                 for i in range(2):
                     with block[base + 1 + i]:
                         lock_acquire(cons, 1)
-                        aie.dma_bd(buf, offset = i * MSG, len = MSG)
+                        aie.dma_bd(buf, offset = i * MSG, transfer_len = MSG)
                         lock_release(prod, 1)
                         aie.next_bd(block[base + 1 + (i + 1) % 2])
             with block[40]:
@@ -126,7 +129,9 @@ class attnx_pv_tile(AIE_CT_IP):
         self.v = ctx.buffer(tile = self.located_tile, dtype = self.v_ty, name = f"attnx_v_{r}_{c}")
         self.p = ctx.buffer(tile = self.located_tile, dtype = self.p_ty, name = f"attnx_p_{r}_{c}")
         self.y = ctx.buffer(tile = self.located_tile, dtype = self.y_ty, name = f"attnx_y_{r}_{c}")
-        self.rtp = ctx.buffer(f"RTP_attnx_pv_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True)
+        # Pinned, same reason as attnx_score above.
+        attnx_pv_rtp_address = 54528
+        self.rtp = ctx.buffer(f"RTP_attnx_pv_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True, use_address = attnx_pv_rtp_address)
         self.v_prod = aie.lock(self.ct, lock_id = 0, init = 2)
         self.v_cons = aie.lock(self.ct, lock_id = 1, init = 0)
         self.p_prod = aie.lock(self.ct, lock_id = 2, init = 2)
@@ -136,11 +141,11 @@ class attnx_pv_tile(AIE_CT_IP):
         self.o_sent = aie.lock(self.ct, lock_id = 6, init = 0)
         self.og_chain = aie.lock(self.ct, lock_id = 7, init = 0)
         self.os_chain = aie.lock(self.ct, lock_id = 8, init = 0)
-        self.func = ctx.func("attnx_pv", [self.v_ty, self.p_ty, self.y_ty, ctx.data_tys["RTP_ty"]])
+        self.func = ctx.func("attnx_pv", [self.v_ty, self.p_ty, self.y_ty, ctx.data_tys["RTP_ty"]], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.func(self.v, self.p, self.y, self.rtp)
@@ -151,7 +156,7 @@ class attnx_pv_tile(AIE_CT_IP):
             for i in range(2):
                 with block[1 + i]:
                     lock_acquire(self.v_prod, 1)
-                    aie.dma_bd(self.v, offset = i * SUB, len = SUB)
+                    aie.dma_bd(self.v, offset = i * SUB, transfer_len = SUB)
                     lock_release(self.v_cons, 1)
                     aie.next_bd(block[1 + (i + 1) % 2])
             with block[10]:
@@ -159,7 +164,7 @@ class attnx_pv_tile(AIE_CT_IP):
             for i in range(2):
                 with block[11 + i]:
                     lock_acquire(self.p_prod, 1)
-                    aie.dma_bd(self.p, offset = i * MSG, len = MSG)
+                    aie.dma_bd(self.p, offset = i * MSG, transfer_len = MSG)
                     lock_release(self.p_cons, 1)
                     aie.next_bd(block[11 + (i + 1) % 2])
             # o (circuits to the assembly memtile): global MM2S0 (tl2, h) x 2048: (hql 4, stride 16), (kd 64, stride 128), (d8 8, 1);
@@ -175,7 +180,7 @@ class attnx_pv_tile(AIE_CT_IP):
                 for i, (off, dims, n) in enumerate(bds):
                     with block[base + 1 + i]:
                         lock_acquire(cons if i == 0 else chain, 1)
-                        aie.dma_bd(self.y, offset = off, len = n, dimensions = dims)
+                        aie.dma_bd(self.y, offset = off, transfer_len = n, sizes = [dim[0] for dim in dims], strides = [dim[1] for dim in dims])
                         lock_release(self.o_sent if i == len(bds) - 1 else chain, 1)
                         aie.next_bd(block[base + 1 + (i + 1) % len(bds)])
             with block[40]:
@@ -238,7 +243,7 @@ class attnx_qpark(AIE_MT_IP):
                     aie.dma_start(aie.DMAChannelDir.S2MM, ch, dest = block[base + 1], chain = block[base + 2])
                 with block[base + 1]:
                     lock_acquire(prod, 8)
-                    aie.dma_bd(buf, offset = 0, len = n)
+                    aie.dma_bd(buf, offset = 0, transfer_len = n)
                     lock_release(cons, 8)
                     aie.next_bd(block[base + 1])
                 with block[base + 2]:
@@ -248,9 +253,9 @@ class attnx_qpark(AIE_MT_IP):
                         lock_acquire(cons, 1)
                         aie.dma_bd_packet(0, pkt)
                         if dims is None:
-                            aie.dma_bd(buf, offset = 0, len = QBD)
+                            aie.dma_bd(buf, offset = 0, transfer_len = QBD)
                         else:
-                            aie.dma_bd(buf, offset = off, len = QBD, dimensions = dims)
+                            aie.dma_bd(buf, offset = off, transfer_len = QBD, sizes = [dim[0] for dim in dims], strides = [dim[1] for dim in dims])
                         lock_release(prod, 1)
                         aie.next_bd(block[base + 3 + (i + 1) % len(reads)])
             with block[40]:
@@ -305,7 +310,7 @@ class attnx_oasm(AIE_MT_IP):
                     aie.dma_start(aie.DMAChannelDir.S2MM, ch, dest = block[n + 1], chain = block[n + 2])
                 with block[n + 1]:
                     lock_acquire(prod, 1)
-                    aie.dma_bd(buf, offset = off, len = ln)
+                    aie.dma_bd(buf, offset = off, transfer_len = ln)
                     lock_release(cons, 1)
                     aie.next_bd(block[n + 1])
                 n += 2
@@ -317,7 +322,7 @@ class attnx_oasm(AIE_MT_IP):
                     with block[n + 1 + t]:
                         lock_acquire(cons if t == 0 else chain, k if t == 0 else 1)
                         aie.dma_bd_packet(0, pkt)
-                        aie.dma_bd(buf, offset = t * w, len = w)
+                        aie.dma_bd(buf, offset = t * w, transfer_len = w)
                         lock_release(prod if t == L - 1 else chain, k if t == L - 1 else 1)
                         aie.next_bd(block[n + 1 + (t + 1) % L])
                 n += 1 + L

@@ -9,10 +9,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -74,17 +74,34 @@ def flow_arch(m = 128):
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.glu_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.glu_ty])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.glu_ty], link_with = "dequant_mm_e.o")
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.glu_ty], link_with = "dequant_mm_o.o")
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             K_div_k_buffers = []
             rtp_activate_buffers = []
 
+            # The gemma_npu engine writes these two RTPs while the kernel runs,
+            # at addresses compiled into it. Rows 2 and 4 take the "even" pair,
+            # rows 3 and 5 the "odd" pair.
+            #   FLM_DLL/detail/gemma_npu/gemma_bfp_gemm.hpp:46-47
+            #     VARIANT_M64_GLU = {64, 56576, 9216, 49664, 49728}
+            #     VARIANT_M32_GLU = {32, 14592, 23552, 39424, 39488}
+            #     (rows_per_core, ct_even, act_even, ct_odd, act_odd)
+            #   written by write_rtps(), same file :216-232
+            # The old build kept them in place with --alloc-scheme=basic-
+            # sequential, which upstream mlir-aie removed, so pin them. These
+            # are the numbers in FLM_Xclbin/rtp_addresses.lock.txt too.
+            rtp_variant = {
+                64: {"K_div_k_even": 56576, "rtp_act_even": 9216,  "K_div_k_odd": 49664, "rtp_act_odd": 49728},
+                32: {"K_div_k_even": 14592, "rtp_act_even": 23552, "K_div_k_odd": 39424, "rtp_act_odd": 39488},
+            }[m]
+
             for i in range(total_rows):
                 for j in range(total_cols):
-                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
-                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    parity = "even" if mm_core[i][j].row % 2 == 0 else "odd"
+                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = rtp_variant[f"K_div_k_{parity}"]))
+                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = rtp_variant[f"rtp_act_{parity}"]))
 
             for j in range(total_cols):
                 for i in range(total_rows // 2):

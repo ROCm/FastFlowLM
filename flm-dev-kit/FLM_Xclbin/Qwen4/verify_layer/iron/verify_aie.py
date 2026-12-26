@@ -16,7 +16,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 try:  # mlir-aie as pinned by CI
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:  # newer mlir-aie moved it
     from aie.helpers.dialects.scf import _for as range_
 
@@ -52,7 +52,7 @@ def stream_core(ct, unit_ty, y_ty, wrap_ty, fn, sc, scp, xt, tk, row, obj):
 
     @aie.mem(ct.tile)
     def mem_body(block):
-        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=1, dest=block[1], chain=block[1 + RING])
+        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=1, dest=block[1], chain=block[1 + RING])
         for i in range(RING):
             with block[1 + i]:
                 lock_acquire(w_prod, 1)
@@ -60,7 +60,7 @@ def stream_core(ct, unit_ty, y_ty, wrap_ty, fn, sc, scp, xt, tk, row, obj):
                 lock_release(w_cons, 1)
                 aie.next_bd(block[1 + (i + 1) % RING])
         with block[1 + RING]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[2 + RING], chain=block[4 + RING])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[2 + RING], chain=block[4 + RING])
         for i in range(2):
             with block[2 + RING + i]:
                 lock_acquire(y_cons, 1)
@@ -114,24 +114,24 @@ def hub_core(ct):
 
     @aie.mem(ct.tile)
     def mem_body(block):
-        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=1, dest=block[1], chain=block[2])
+        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=1, dest=block[1], chain=block[2])
         with block[1]:
             lock_acquire(in_prod, 1)
-            aie.dma_bd(inp, offset=0, len=1, bd_id=11)
+            aie.dma_bd(inp, offset=0, transfer_len=1, bd_id=11)
             lock_release(in_cons, 1)
             aie.next_bd(block[1])
         with block[2]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=1, dest=block[3], chain=block[4])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=1, dest=block[3], chain=block[4])
         with block[3]:
             lock_acquire(out_cons, 1)
-            aie.dma_bd(out, offset=0, len=1, bd_id=10)   # length set per packet by the kernel
+            aie.dma_bd(out, offset=0, transfer_len=1, bd_id=10)   # length set per packet by the kernel
             lock_release(out_prod, 1)
             aie.next_bd(block[3])
         with block[4]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[5], chain=block[6])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[5], chain=block[6])
         with block[5]:
             lock_acquire(tr_cons, 1)
-            aie.dma_bd(tr, offset=0, len=1)
+            aie.dma_bd(tr, offset=0, transfer_len=1)
             lock_release(tr_prod, 1)
             aie.next_bd(block[5])
         with block[6]:
@@ -175,10 +175,11 @@ def design():
                     connect_dma(IT[j], st[r], r, 1)
                     connect_dma(st[r], IT[j], 0, r)
             for j in range(COLS):
+                # Upstream mlir-aie takes one `dests` list in place of dest / dest_port / dest_channel.
                 aie.packetflow(pkt_id=CTRL_IDS[j], source=hub.tile, source_port=aie.WireBundle.DMA, source_channel=1,
-                               dest=IT[j].tile, dest_port=aie.WireBundle.TileControl, dest_channel=0)
+                               dests=[{"dest": IT[j].tile, "port": aie.WireBundle.TileControl, "channel": 0}])
             aie.packetflow(pkt_id=RESP_ID, source=IT[0].tile, source_port=aie.WireBundle.TileControl, source_channel=0,
-                           dest=hub.tile, dest_port=aie.WireBundle.DMA, dest_channel=1)
+                           dests=[{"dest": hub.tile, "port": aie.WireBundle.DMA, "channel": 1}])
         print(ctx.module)
 
 

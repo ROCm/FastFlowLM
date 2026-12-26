@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
@@ -80,12 +80,12 @@ class Conv(AIE_CT_IP):
 
         self.y_prod_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.y_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
-        self.conv = ctx.func("conv", [self.window_ty, self.window_ty, self.window_ty, self.window_ty, self.conv_result_ty, self.y_ty, self.y_ty])
+        self.conv = ctx.func("conv", [self.window_ty, self.window_ty, self.window_ty, self.window_ty, self.conv_result_ty, self.y_ty, self.y_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.conv(self.x_buffer_0, self.x_buffer_1, self.w_buffer_0, self.w_buffer_1, self.conv_buffer, self.y_buffer_0, self.y_buffer_1)
@@ -130,13 +130,13 @@ class Conv(AIE_CT_IP):
 
             with block[9]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 0, len = self.triplet_size)
+                aie.dma_bd(self.y_buffer_0, offset = 0, transfer_len = self.triplet_size)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[10])
 
             with block[10]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 0, len = self.triplet_size)
+                aie.dma_bd(self.y_buffer_1, offset = 0, transfer_len = self.triplet_size)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[9])
 

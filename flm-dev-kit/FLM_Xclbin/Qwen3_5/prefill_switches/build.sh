@@ -17,9 +17,23 @@
 #                             qwen3_5_acc16s_switches_base.xclbin (unit ../prefill_switches_acc16s)
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS,
-# aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
+# aiecc with the unit's bitstream.mk flags) plus --get-txn, so the units' own build trees are left alone; the
 # toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md). The switches load the
 # mm app cold (cold_mm), so the engine's base hardware context only has to be an xclbin with the same partition.
+#
+# Ported to upstream Xilinx/mlir-aie. Six toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/. make_package.py reads it from there.
+#   5. --alloc-scheme=basic-sequential is gone with no replacement. The acc16 matmul's
+#      load-bearing RTPs are pinned in its own IRON design and check_rtp.py below proves it;
+#      the attn and attnc designs pin theirs too (see their iron/attn_aie.py).
+#   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
@@ -28,7 +42,7 @@ OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 VARIANT=${2:-}
 # beside the output, so the two variants' units build apart
 WORK=$(dirname "$OUT")/work
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 case "$VARIANT" in
     "")    MM_UNIT=dequant_mm_bfp16_rtm2_glu_512x512x512; MM_VARS=""; MM_ARGS=(); NAME=qwen3_5 ;;
     acc16) MM_UNIT=dequant_mm_bfp16_acc16_512x1024; MM_VARS=MODEL_TYPE=TEXT; MM_ARGS=(TEXT); NAME=qwen3_5_acc16 ;;
@@ -48,14 +62,12 @@ build_one() {
     mkdir -p "$out"
     python3 "$unit/iron/$script" "$@" > "$out/design.mlir"
     cp "$unit"/build/*/kernel/*.o "$out/" 2>/dev/null || cp "$unit"/build/kernel/*.o "$out/"
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm   $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" "$MM_VARS" ${MM_ARGS[@]+"${MM_ARGS[@]}"}
+build_one mm   $MM_UNIT dequant_mm_aie.py "" "$MM_VARS" ${MM_ARGS[@]+"${MM_ARGS[@]}"}
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 if [ "$VARIANT" = acc16 ] || [ "$VARIANT" = share ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
 build_one conv Qwen3_5/conv1d_prefill conv_aie.py "" ""

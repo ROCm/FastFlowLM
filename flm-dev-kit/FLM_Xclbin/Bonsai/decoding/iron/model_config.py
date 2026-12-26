@@ -53,6 +53,24 @@ def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
                 explicit[guard] = _QUANT_TYPE_MACROS[match.group(1)]
     return explicit, declared
 
+# FLM_DLL writes these four run-time parameter buffers at addresses it
+# hard-codes while the kernel runs. The old build kept them in place with
+# aiecc's --alloc-scheme=basic-sequential, which upstream mlir-aie removed with
+# no replacement, so pin them explicitly instead.
+#
+# This unit builds exactly one shipped artifact, xclbins-Bonsai_decoding
+# (bonsai:8b's layer.xclbin), from MODEL_TYPE=BONSAI_8B. Two sources give the same
+# four numbers:
+#   FLM_Xclbin/rtp_addresses.lock.txt  [xclbins-Bonsai_decoding]
+#   FLM_DLL/detail/bonsai_npu/bonsai_npu_sequence.hpp:42-45 rms_addr, proj_addr, l_qk_address, l_kv_address
+#
+# Other MODEL_TYPEs are not loaded by any engine, so the allocator may place
+# their RTPs anywhere.
+_RTP_ADDRESSES: Dict[str, Dict[str, int]] = {
+    "BONSAI_8B": {"qk": 5632, "kv": 39424, "proj": 33280, "rms": 12352},
+}
+
+
 class ModelConfig(metaclass=ABCMeta):
     """
     Model configuration for the model.
@@ -215,6 +233,11 @@ class ModelConfig(metaclass=ABCMeta):
                 f"size and must agree; fix whichever is stale."
             )
     
+    def rtp_address(self, which: str) -> Optional[int]:
+        """Address FLM_DLL writes this RTP at, or None to let aiecc place it."""
+        model_type = getattr(type(self), "model_type", None)
+        return _RTP_ADDRESSES.get(model_type, {}).get(which)
+
     def __str__(self):
         return f"ModelConfig(name={self.name}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, intermediate_size={self.intermediate_size}, hidden_size={self.hidden_size}, vocab_size={self.vocab_size}, head_dim={self.head_dim}, q4nx_row_block_size={self.q4nx_row_block_size}, q4nx_col_block_size={self.q4nx_col_block_size}, q4nx_group_size={self.q4nx_group_size}, quant_type={self.quant_type.name}, W_BLOCK_SIZE={self.W_BLOCK_SIZE})"
 

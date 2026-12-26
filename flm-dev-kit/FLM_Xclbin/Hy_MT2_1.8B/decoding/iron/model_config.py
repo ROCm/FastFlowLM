@@ -52,6 +52,27 @@ def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
                 explicit[guard] = _QUANT_TYPE_MACROS[match.group(1)]
     return explicit, declared
 
+# FLM_DLL writes these four run-time parameter buffers at addresses it
+# hard-codes while the kernel runs. The old build kept them in place with
+# aiecc's --alloc-scheme=basic-sequential, which upstream mlir-aie removed with
+# no replacement, so pin them explicitly instead.
+#
+# This unit builds exactly one shipped artifact, xclbins-Hy_MT2_1.8B_decoding
+# (hy-mt2-flash:1.8b's layer.xclbin), from MODEL_TYPE=HUNYUAN_DENSE_1_8B. Two
+# sources give the same four numbers:
+#   FLM_Xclbin/rtp_addresses.lock.txt  [xclbins-Hy_MT2_1.8B_decoding]
+#   FLM_DLL/detail/hunyuan_npu/hunyuan_npu_sequence.cpp:332 l_qk_address,
+#       :334 l_kv_address, :338 proj_addr, :341 rms_addr
+#
+# The other MODEL_TYPEs this unit can build are development variants: no slot
+# in kernel_assignment.json names them, so no engine reads their RTPs and the
+# allocator may place them anywhere. Do not copy generic_decoding_layer's rows
+# here - that is a different unit with a different buffer layout.
+_RTP_ADDRESSES: Dict[str, Dict[str, int]] = {
+    "HUNYUAN_DENSE_1_8B": {"qk": 3328, "kv": 50176, "proj": 33280, "rms": 53248},
+}
+
+
 class ModelConfig(metaclass=ABCMeta):
     """
     Model configuration for the model.
@@ -214,6 +235,11 @@ class ModelConfig(metaclass=ABCMeta):
                 f"size and must agree; fix whichever is stale."
             )
     
+    def rtp_address(self, which: str) -> Optional[int]:
+        """Address FLM_DLL writes this RTP at, or None to let aiecc place it."""
+        model_type = getattr(type(self), "model_type", None)
+        return _RTP_ADDRESSES.get(model_type, {}).get(which)
+
     def __str__(self):
         return f"ModelConfig(name={self.name}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, intermediate_size={self.intermediate_size}, hidden_size={self.hidden_size}, vocab_size={self.vocab_size}, head_dim={self.head_dim}, q4nx_row_block_size={self.q4nx_row_block_size}, q4nx_col_block_size={self.q4nx_col_block_size}, q4nx_group_size={self.q4nx_group_size}, quant_type={self.quant_type.name}, W_BLOCK_SIZE={self.W_BLOCK_SIZE})"
 

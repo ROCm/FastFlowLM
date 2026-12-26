@@ -15,12 +15,16 @@ IRON_BOTH_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_D
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo
+# all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -31,27 +35,36 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	@# --get=input_physical.mlir asks for the routed design; upstream mlir-aie no
+	@# longer leaves it in the .prj directory and writes it beside the xclbin.
+	@# It must come from THIS aiecc call, so the routes checked are the routes built.
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin --get=input_physical.mlir \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 ifneq ($(ENABLE_CHESSCC),1)
 	@# FLM_DLL writes the attention context length to fixed RTP addresses. A
 	@# Peano-only layout change that moves either buffer leaves those cores
 	@# reading a stale length, so fail the build instead.
-	@grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
+	@grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/input_with_addresses.mlir \
 	  | sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' \
 	  | awk '{ want = ($$2 == "RTP_L_attn_qk") ? $(RTP_QK_ADDR) : $(RTP_KV_ADDR); n++ } \
 	         $$1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $$2, $$3, $$1, want; bad = 1 } \
 	         END { if (n == 0) { print "error: no attention RTP buffers found"; bad = 1 } exit bad }'
 	@# The host writes each projection core's mode RTP at a fixed address too (host qwen3_5vl_npu_sequence.hpp).
-	@n=$$(grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_proj_mode_[0-9_]+"' ${@D}/*/input_with_addresses.mlir | grep -vc 'address = 33280 '); \
+	@# Upstream mlir-aie prints input_with_addresses.mlir beside the xclbin, not
+	@# inside the .prj directory, and it prints other attributes besides mem_bank
+	@# between address and sym_name. With the old path and the old pattern these
+	@# three greps matched nothing and the first one passed while checking nothing.
+	@all=$$(grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_proj_mode_[0-9_]+"' ${@D}/input_with_addresses.mlir | wc -l); \
+	  if [ "$$all" = "0" ]; then echo "error: no RTP_proj_mode buffers found"; exit 1; fi; \
+	  n=$$(grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_proj_mode_[0-9_]+"' ${@D}/input_with_addresses.mlir | grep -vc 'address = 33280 '); \
 	  if [ "$$n" != "0" ]; then echo "error: $$n RTP_proj_mode buffers are not at 33280"; exit 1; fi
-	@grep -qE 'address = 34816 : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_rms_mode_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
+	@grep -qE 'address = 34816 : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_rms_mode_[0-9_]+"' ${@D}/input_with_addresses.mlir \
 	  || { echo "error: RTP_rms_mode is not at 34816"; exit 1; }
 endif
 	@# The router can order packet rules so one flow captures another's id (ANALYSIS.md section 17).
-	python3 ${HOME_DIR}/tools/check_packet_routes.py $< $$(ls ${@D}/*/input_physical.mlir)
+	python3 ${HOME_DIR}/tools/check_packet_routes.py $< ${@D}/input_physical.mlir
 	mkdir -p build/$(BUILD_NAME)/xclbins
 	cp ${@} build/$(BUILD_NAME)/xclbins/layer.xclbin
-	cat ${@D}/*/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(BUILD_NAME)/xclbins/rtp_addresses.txt
+	cat ${@D}/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(BUILD_NAME)/xclbins/rtp_addresses.txt
 
 XCLBIN_TARGETS += ${IRON_BOTH_XCLBIN_TARGET} 

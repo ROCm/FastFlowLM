@@ -5,7 +5,7 @@
 #
 #   make            kernel objects, base xclbin, txn dumps of both ops, op table, run.exe
 #   make bitstream  build/xclbins/overlay.xclbin
-#   make regs       host/op_configs.hpp (each op's configuration, from aiecc --aie-generate-txn)
+#   make regs       host/op_configs.hpp (each op's configuration, from aiecc --get-txn)
 #   make host       run.exe
 #
 # Needs the kernel env (AIETOOLS_ROOT, mlir-aie, PEANO_INSTALL_DIR). Peano by default;
@@ -21,14 +21,27 @@ AIEOPT_DIR ?= $(shell realpath $(dir $(shell which aie-opt))/..)
 
 WARNING_FLAGS = -Wno-parentheses -Wno-attributes -Wno-macro-redefined
 CHESSCCWRAP2P_FLAGS = aie2p $(AIETOOLS_CHECK)-I ${AIETOOLS_DIR}/include -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+# Upstream mlir-aie port: aie_api's aie_adf.hpp pulls in <adf.h>, a Vitis-only
+# header Peano does not have. Pre-tripping its include guard skips it.
+# -ffunction-sections -fdata-sections -fstack-size-section let aiecc measure
+# each core's stack itself (it now does this check internally).
+NO_ADF_FLAGS = -D__AIE_API_AIE_ADF_HPP__
+PEANO_SECTION_FLAGS = -ffunction-sections -fdata-sections -fstack-size-section
 PEANOWRAP2P_FLAGS = -O2 -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG \
-	-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -I ${AIEOPT_DIR}/include
+	-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -I ${AIEOPT_DIR}/include \
+	${NO_ADF_FLAGS} ${PEANO_SECTION_FLAGS}
 KERNEL_INCLUDES = -DNPU2 -I. -I${HOME_DIR}/kernel -I${HOME_DIR}/kernel/dq -I${HOME_DIR}/kernel/attn
 
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo all
+# simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by
+# default, and both the RTP check below and tools/extract_txn2.py read it.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ifeq ($(ENABLE_CHESSCC),1)
-AIECC_FLAGS := --no-compile-host --xchesscc --xbridge
-else
-AIECC_FLAGS := --no-compile-host --no-xchesscc --no-xbridge
+AIECC_FLAGS += --xchesscc --xbridge
 endif
 
 LAYOUT_H := build/kernel/overlay_layout.h
@@ -37,6 +50,8 @@ KERNEL_SRCS := $(wildcard kernel/*.h kernel/*.cc kernel/dq/* kernel/attn/*)
 IRON_SRC := $(wildcard iron/*.py)
 XCLBIN := build/xclbins/overlay.xclbin
 REGS := host/op_configs.hpp
+# Upstream aiecc writes this beside the xclbin, not inside <design>.mlir.prj/.
+BASE_ADDR := build/base/input_with_addresses.mlir
 
 .PHONY: all kernel bitstream regs host clean_all
 all: ${XCLBIN} ${REGS} run.exe
@@ -65,12 +80,21 @@ build/mlir/%.mlir: ${IRON_SRC}
 build/base/overlay.xclbin: build/mlir/base.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-cdo --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1
+	@# the host writes every core's RTP block at STACK + CT_ARENA_BYTES
+	@python3 -c "import re,sys; sys.path.insert(0,'iron'); import layout; \
+	want=str(layout.STACK + layout.CT_ARENA_BYTES); \
+	found=set(re.findall(r'\{address = ([0-9]+) : i32[^}]*sym_name = \"rtp_', open('${BASE_ADDR}').read())); \
+	assert found == {want}, f'RTP blocks at {found}, host expects {want}'; print('RTP block address OK:', want)"
 ifneq ($(ENABLE_CHESSCC),1)
-	@python3 tools/check_stack.py ${PEANO_INSTALL_DIR}/bin/llvm-objdump 4096 build/base/base.mlir.prj/*.elf
+	@# Upstream mlir-aie puts each core ELF one level deeper, in
+	@# <design>.mlir.prj/elfs_main_core_<col>_<row>/, beside a throw-away
+	@# probeElfs_* that it builds only to measure stack and static data size.
+	@# The elfs_ prefix picks the real ones.
+	@python3 tools/check_stack.py ${PEANO_INSTALL_DIR}/bin/llvm-objdump 4096 build/base/base.mlir.prj/elfs_*/elfs_*.elf
 endif
-build/base/base.mlir.prj/input_with_addresses.mlir: build/base/overlay.xclbin
+${BASE_ADDR}: build/base/overlay.xclbin
 
 ${XCLBIN}: build/base/overlay.xclbin
 	mkdir -p ${@D}
@@ -80,10 +104,10 @@ ${XCLBIN}: build/base/overlay.xclbin
 build/%/txn.mlir: build/mlir/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1
 
-${REGS}: tools/extract_txn2.py build/dq/txn.mlir build/attn/txn.mlir build/base/base.mlir.prj/input_with_addresses.mlir
-	python3 tools/extract_txn2.py --base build/base/base.mlir.prj/input_with_addresses.mlir \
+${REGS}: tools/extract_txn2.py build/dq/txn.mlir build/attn/txn.mlir ${BASE_ADDR}
+	python3 tools/extract_txn2.py --base ${BASE_ADDR} \
 		--op dq=build/dq/txn.mlir --op attn=build/attn/txn.mlir -o $@
 
 # ---- host ---------------------------------------------------------------------

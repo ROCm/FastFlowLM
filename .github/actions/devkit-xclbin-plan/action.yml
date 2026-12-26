@@ -12,7 +12,7 @@ description: >
 
 inputs:
   mode:
-    description: changed, assigned or all.
+    description: changed, assigned, all or unported.
     required: false
     default: changed
   base:
@@ -94,4 +94,14 @@ runs:
                 for b in shard:
                     print(f"| {i} | `{b['unit']}` | {b['model_type'] or '—'} |")
             print(f"\nModels using them: {len(plan['touched_models'])}; to bench: {len(plan['bench_models'])}")
+        unported = [b for b in plan["units"] if not b.get("ported", True)]
+        if unported:
+            print(f"\n{len(unported)} of them are not ported to upstream mlir-aie yet "
+                  "(not in `flm-dev-kit/FLM_Xclbin/upstream_ported.json`): built and reported, "
+                  "never a failure, never uploaded.\n")
+            print("<details><summary>Report-only builds</summary>\n")
+            print("| Unit | MODEL_TYPE |\n|---|---|")
+            for b in unported:
+                print(f"| `{b['unit']}` | {b['model_type'] or '—'} |")
+            print("\n</details>")
         PY

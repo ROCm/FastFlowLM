@@ -29,6 +29,9 @@ def nm_tool():
 def check_elfs(root, nm):
     bad, seen = 0, 0
     for elf in sorted(glob.glob(os.path.join(root, "**", "*.elf"), recursive=True)):
+        # Upstream aiecc also leaves probe ELFs, with every buffer at 0. Skip them.
+        if os.path.basename(elf).startswith("probeElfs"):
+            continue
         m = re.search(r"core_(\d+)_(\d+)", elf)
         if not m:
             continue
@@ -53,7 +56,7 @@ def check_elfs(root, nm):
 def check_legacy(root):
     bad, seen = 0, 0
     for f in glob.glob(os.path.join(root, "**", "input_with_addresses.mlir"), recursive=True):
-        for addr, name, row in re.findall(r'address = (\d+) : i32, sym_name = "(K_div_k|rtp_act)_(\d+)_\d+"', open(f).read()):
+        for addr, name, row in re.findall(r'address = (\d+) : i32(?:, [a-z_]+ = [^,]+)*, sym_name = "(K_div_k|rtp_act)_(\d+)_\d+"', open(f).read()):
             seen += 1
             want = EXPECTED[int(row)][0 if name == "K_div_k" else 1]
             if int(addr) != want:

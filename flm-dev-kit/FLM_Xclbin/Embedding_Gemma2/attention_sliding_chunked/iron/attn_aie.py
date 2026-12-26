@@ -61,11 +61,20 @@ def flow_arch():
 
             attn_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
+            # The engine writes these three RTPs at fixed addresses:
+            # FLM_DLL/detail/embedding_gemma2_npu/eg2_swa.hpp:33
+            # (L_VALID_ADDR, Q_CHUNKS_ADDR, WINDOW_ADDR), matching this
+            # artifact's rtp_addresses.lock.txt stanza. Upstream mlir-aie's
+            # allocator places them elsewhere, so pin them.
+            l_begin_rtp_address = 63744
+            l_chunks_rtp_address = 63776
+            window_size_rtp_address = 63808
+
             for i in range(total_rows):
                 for j in range(total_cols):
-                    mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True)
-                    mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True)
-                    mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True)
+                    mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_begin_rtp_address)
+                    mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_chunks_rtp_address)
+                    mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = window_size_rtp_address)
 
             for j in range(total_cols):
                 for i in range(total_rows):

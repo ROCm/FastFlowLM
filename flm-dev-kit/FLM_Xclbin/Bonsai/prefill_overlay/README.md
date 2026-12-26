@@ -57,6 +57,12 @@ engine`, and rebuild the engine**: the switch tables and the memory map come fro
 * `tools/check_stack.py`: the deepest call chain of each op (call graph, `jl` edges) within that op's own
   stack: matmul 4096 B, attention 6144 B. The base design declares the matmul's 4 KB stack; the attention
   path goes past it into `x_0`, which no run uses while the attention runs.
+  This is also why the Makefile passes `--no-measure-stack-size` to `aiecc` for the base design only.
+  `aiecc` knows one `stack_size` per core and measures the deepest path over the whole core program. Here
+  that is the attention's 4416 B against the matmul's declared 4096 B, so it would stop the build. The two
+  ops never run at once, so `check_stack.py` checks each one against its own budget instead, and it fails
+  the build on an indirect call, on recursion, or when the ELF glob matches nothing. Measured on this
+  toolchain: matmul path 1984 B of 4096 B, attention path 4416 B of 6144 B.
 * Program memory per core (both kernels): must stay under 16384 B (now ~15.4 KB with the default `Q1_W7=1`, ~16.3 KB with `Q1_W7=0`).
 * `check_engine`: the engine's copies of the tables equal this build's.
 

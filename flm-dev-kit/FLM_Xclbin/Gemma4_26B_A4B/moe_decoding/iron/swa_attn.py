@@ -13,10 +13,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from constants import *
 from utils import ENABLE_CHESSCC
@@ -44,7 +44,7 @@ class swa_qk_tile(AIE_CT_IP):
         self.attn_s_ty = s_ty
         self.RTP_ty = ctx.data_tys["RTP_ty"]
 
-        self.swa_attn_qk = ctx.func("swa_attn_qk", [self.attn_q_ty, self.attn_q_ty, self.attn_k_ty, self.attn_k_ty, self.attn_s_ty, self.attn_s_ty, self.RTP_ty])
+        self.swa_attn_qk = ctx.func("swa_attn_qk", [self.attn_q_ty, self.attn_q_ty, self.attn_k_ty, self.attn_k_ty, self.attn_s_ty, self.attn_s_ty, self.RTP_ty], link_with = self.link_with)
 
         self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
         self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
@@ -61,14 +61,14 @@ class swa_qk_tile(AIE_CT_IP):
         self.s_buffer_0 = shared_s_buffers[0]
         self.s_buffer_1 = shared_s_buffers[1]
 
-        self.L_buffer = ctx.buffer(f"RTP_L_swa_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True)
+        self.L_buffer = ctx.buffer(f"RTP_L_swa_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True, use_address = RTP_ADDRESS["swa_l_qk"])
         self.q_heads_len = self.Q_HEAD_PER_ROUND * self.DH
         self.q_in_order = [(self.Q_HEAD_PER_ROUND, 8), (self.DH // 8, self.Q_HEAD_PER_ROUND * 8), (8, 1)]
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.swa_attn_qk(self.q_buffer_0, self.q_buffer_1, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
@@ -76,22 +76,22 @@ class swa_qk_tile(AIE_CT_IP):
             
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
             with block[1]:
                 aie.use_lock(self.q_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.q_buffer_0, offset = 0, len = self.q_heads_len, dimensions = self.q_in_order)
+                aie.dma_bd(self.q_buffer_0, offset = 0, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_in_order], strides = [dim[1] for dim in self.q_in_order])
                 aie.use_lock(self.q_cons_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 aie.use_lock(self.q_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.q_buffer_1, offset = 0, len = self.q_heads_len, dimensions = self.q_in_order)
+                aie.dma_bd(self.q_buffer_1, offset = 0, transfer_len = self.q_heads_len, sizes = [dim[0] for dim in self.q_in_order], strides = [dim[1] for dim in self.q_in_order])
                 aie.use_lock(self.q_cons_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[1])
 
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
             
             with block[4]:
                 aie.use_lock(self.k_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
@@ -147,9 +147,9 @@ class swa_kv_tile(AIE_CT_IP):
             self.extra_args = [aie.buffer(self.ct, state_ty, name = f"kv_state_{self.ct_row}_{self.ct_col}",
                                           initial_value = np.zeros(4, dtype = np.int32))]
             kv_args.append(state_ty)
-        self.attn_kv = ctx.func("swa_attn_kv", kv_args)
+        self.attn_kv = ctx.func("swa_attn_kv", kv_args, link_with = self.link_with)
 
-        self.L_buffer = ctx.buffer(f"RTP_L_swa_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True)
+        self.L_buffer = ctx.buffer(f"RTP_L_swa_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True, use_address = RTP_ADDRESS["swa_l_kv"])
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.s_buffer_1 = ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
@@ -167,14 +167,14 @@ class swa_kv_tile(AIE_CT_IP):
         self.__call__()
     
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.y_buffer, self.o_buffer, self.L_buffer, *self.extra_args)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[1], chain=block[3])
             
             with block[1]:
                 aie.use_lock(self.v_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
@@ -189,11 +189,11 @@ class swa_kv_tile(AIE_CT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[4], chain=block[6])
 
             with block[4]:
                 aie.use_lock(self.o_cons_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.o_buffer, offset = 0, len = self.NQ_PER_CU * self.DH, dimensions = [(self.NQ_PER_CU, 8), (self.DH // 8, self.NQ_PER_CU * 8), (8, 1)])
+                aie.dma_bd(self.o_buffer, offset = 0, transfer_len = self.NQ_PER_CU * self.DH, sizes = [dim[0] for dim in [(self.NQ_PER_CU, 8), (self.DH // 8, self.NQ_PER_CU * 8), (8, 1)]], strides = [dim[1] for dim in [(self.NQ_PER_CU, 8), (self.DH // 8, self.NQ_PER_CU * 8), (8, 1)]])
                 aie.use_lock(self.o_prod_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[4])
                 

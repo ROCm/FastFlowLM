@@ -7,7 +7,7 @@ from aie.ir import IntegerAttr, IntegerType
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
 try:  # mlir-aie as pinned by CI
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:  # newer mlir-aie moved it
     from aie.helpers.dialects.scf import _for as range_
 from utils import core_link_kwargs, dma_bd_compat, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -112,7 +112,7 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
 
     @aie.mem(ct)
     def mem_body(block):
-        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
 
         with block[1]:
             lock_acquire(locks["x_prod"], x_credits)
@@ -127,7 +127,7 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
             aie.next_bd(block[1])
 
         with block[3]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[4], chain = block[5])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[4], chain = block[5])
 
         with block[4]:
             credits = qw_credits if qw_credits is not None else (1 if mctx.vision else 2)
@@ -137,7 +137,7 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
             aie.next_bd(block[4])
 
         with block[5]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[6], chain = block[10])
 
         if getattr(mctx, "q4_0_glu", False):
             # Disjoint core BD 10 (mm uses 0..6) so cold_mm / attn_then_mm pre-load both and mm <-> mm_glu writes ZERO BDs!
@@ -294,7 +294,7 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
         def ping_pong(channel_dir, channel_index, bodies):
             nonlocal nb
             start = nb
-            aie.dma_start(channel_dir = channel_dir, channel_index = channel_index, dest = block[start + 1], chain = block[start + 3])
+            aie.dma_start(channel_dir = channel_dir, channel = channel_index, dest = block[start + 1], chain = block[start + 3])
             for b in range(2):
                 with block[start + 1 + b]:
                     bodies[b]()

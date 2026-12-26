@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
@@ -148,12 +148,13 @@ class RoPE(AIE_CT_IP):
                       f"k pkt ids {self.k_pkt_base}..{self.k_pkt_base + self.num_attn_columns - 1}, "
                       f"v pkt ids {self.v_pkt_base}..{self.v_pkt_base + self.num_attn_columns - 1}")
 
-        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.q_in_ty, self.kv_in_ty, self.rope_ty]) # sometimes rope_phi4.o
+        # Upstream mlir-aie names the object on the declaration, not on the core.
+        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.q_in_ty, self.kv_in_ty, self.rope_ty], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.rope(self.q_buffer, self.k_buffer, self.v_buffer, self.q_in_buffer, self.kv_in_buffer, self.rope_buffer)
@@ -203,7 +204,7 @@ class RoPE(AIE_CT_IP):
                 with block[20 + cu]:
                     lock_acquire(self.q_cons_lock if first else self.q_pass_lock, 1)
                     aie.dma_bd_packet(0, cu)
-                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, len = self.q_sent)
+                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, transfer_len = self.q_sent)
                     lock_release(self.q_prod_lock if last else self.q_pass_lock, 1)
                     aie.next_bd(block[20 + (cu + 1) % self.num_attn_cus_total])
 
@@ -248,28 +249,28 @@ class RoPE(AIE_CT_IP):
             with block[5]:
                 lock_acquire(self.k_cons_lock, 1)
                 aie.dma_bd_packet(0, self.k_pkt_base + 0)
-                aie.dma_bd(self.k_buffer, offset = 0, len = self.kv_col_width)
+                aie.dma_bd(self.k_buffer, offset = 0, transfer_len = self.kv_col_width)
                 lock_release(self.k_pass_lock, 1)
                 aie.next_bd(block[6])
 
             with block[6]:
                 lock_acquire(self.k_pass_lock, 1)
                 aie.dma_bd_packet(0, self.k_pkt_base + 1)
-                aie.dma_bd(self.k_buffer, offset = self.kv_col_width, len = self.kv_col_width)
+                aie.dma_bd(self.k_buffer, offset = self.kv_col_width, transfer_len = self.kv_col_width)
                 lock_release(self.k_prod_lock, 1)
                 aie.next_bd(block[7])
 
             with block[7]:
                 lock_acquire(self.v_cons_lock, 1)
                 aie.dma_bd_packet(0, self.v_pkt_base + 0)
-                aie.dma_bd(self.v_buffer, offset = 0, len = self.kv_col_width)
+                aie.dma_bd(self.v_buffer, offset = 0, transfer_len = self.kv_col_width)
                 lock_release(self.v_pass_lock, 1)
                 aie.next_bd(block[8])
 
             with block[8]:
                 lock_acquire(self.v_pass_lock, 1)
                 aie.dma_bd_packet(0, self.v_pkt_base + 1)
-                aie.dma_bd(self.v_buffer, offset = self.kv_col_width, len = self.kv_col_width)
+                aie.dma_bd(self.v_buffer, offset = self.kv_col_width, transfer_len = self.kv_col_width)
                 lock_release(self.v_prod_lock, 1)
                 aie.next_bd(block[5])
 

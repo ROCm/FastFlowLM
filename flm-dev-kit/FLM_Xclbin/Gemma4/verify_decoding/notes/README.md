@@ -19,3 +19,4 @@ script, log and workspace names refer to the development workspace and are not p
 | `swa_linear_buffer.md` | the sliding-window K/V cache as a linear buffer with host compaction (engine contract) |
 | `hang_rootcause.md` | the dispatch-count hang: one unconsumed shim task-completion token per dispatch |
 | `phase8_results.md`, `al_and_host.md`, `e2e_results.md` | engine integration, acceptance length analysis, end-to-end speed and accuracy |
+| `attnx_score_miscompile.md` | December 2026, the upstream mlir-aie port: a Peano miscompile of `attnx_score` that no build check caught, and the reshape that avoids it |

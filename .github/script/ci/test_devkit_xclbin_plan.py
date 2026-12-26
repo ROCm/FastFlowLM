@@ -49,9 +49,11 @@ class Modes(unittest.TestCase):
     def test_all_builds_every_model_type(self):
         r = plan("all")
         self.assertEqual(len(r["units"]), 1 + 2 + 3 + 1 + 1)
-        self.assertIn({"unit": "MM/host", "model_type": "VISION", "artifact_name": "xclbins-MM_host_VISION"},
+        self.assertIn({"unit": "MM/host", "model_type": "VISION", "artifact_name": "xclbins-MM_host_VISION",
+                       "ported": True, "blocked": None}, r["units"])
+        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant",
+                       "ported": True, "blocked": None},
                       r["units"])
-        self.assertIn({"unit": "Dequant", "model_type": None, "artifact_name": "xclbins-Dequant"}, r["units"])
         self.assertEqual(r["touched_models"], ["m:1b", "m:3b"])
 
     def test_assigned_builds_only_assigned_artifacts(self):
@@ -261,6 +263,133 @@ class Canary(unittest.TestCase):
         for unit, mt in canary:
             self.assertIn(unit, units)
             self.assertTrue(mt is None or mt in units[unit])
+
+
+class Ported(unittest.TestCase):
+    """upstream_ported.json: builds it does not list are still built, as report only."""
+    PORTED = {"xclbins-Dequant", "xclbins-Fam_decoding_A", "xclbins-MM_host_GENERIC"}
+
+    def ported(self, result):
+        return [(b["unit"], b["model_type"]) for b in result["units"] if b["ported"]]
+
+    def test_no_list_marks_everything_ported(self):
+        r = plan("all")
+        self.assertEqual(r["unported"], 0)
+        self.assertTrue(all(b["ported"] for b in r["units"]))
+
+    def test_unported_mode_skips_the_ported_builds(self):
+        everything = plan("all", ported=self.PORTED)
+        r = plan("unported", ported=self.PORTED)
+        self.assertEqual(r["mode"], "unported")
+        self.assertEqual(len(r["units"]), len(everything["units"]) - 3)
+        self.assertFalse(any(b["ported"] for b in r["units"]))
+        self.assertEqual(r["unported"], len(r["units"]))
+        # Nothing it builds ships, so it serves and benches no model.
+        self.assertEqual((r["touched_models"], r["bench_models"]), ([], []))
+
+    def test_unported_mode_with_everything_ported_is_empty(self):
+        r = plan("unported")
+        self.assertEqual((r["units"], r["shards"]), ([], []))
+
+    def test_all_still_builds_everything(self):
+        r = plan("all", ported=self.PORTED)
+        self.assertEqual(len(r["units"]), 8)
+        self.assertEqual(sum(len(s) for s in r["shards"]), 8)
+        self.assertEqual(r["unported"], 5)
+        self.assertEqual(self.ported(r), [("Dequant", None), ("Fam/decoding", "A"), ("MM/host", "GENERIC")])
+        self.assertIn({"unit": "Fam/prefill", "model_type": None, "artifact_name": "xclbins-Fam_prefill",
+                       "ported": False, "blocked": None}, r["units"])
+        # m:3b uses only unported builds: they ship nothing, so it is not served.
+        self.assertEqual(r["touched_models"], ["m:1b"])
+
+    def test_assigned_and_changed_mark_too(self):
+        r = plan("assigned", ported=self.PORTED)
+        self.assertEqual(len(r["units"]), 5)
+        self.assertEqual(r["unported"], 2)
+        r = plan("changed", [f"{X}/Fam/prefill/kernel.cc", f"{X}/Dequant/k.cc"], ported=self.PORTED)
+        self.assertEqual(builds(r), [("Dequant", None), ("Fam/prefill", None)])
+        self.assertEqual(self.ported(r), [("Dequant", None)])
+        self.assertEqual(r["bench_models"], ["m:1b"])
+
+    def test_newly_ported_builds_are_built(self):
+        head = self.PORTED | {"xclbins-Fam_prefill"}
+        r = plan("changed", [xp.PORTED], base_ported=self.PORTED, ported=head)
+        self.assertEqual(builds(r), [("Fam/prefill", None)])
+        # Removing one builds nothing.
+        r = plan("changed", [xp.PORTED], base_ported=head, ported=self.PORTED)
+        self.assertEqual(builds(r), [])
+
+    def test_unknown_names_warn(self):
+        r = plan("all", ported=self.PORTED | {"xclbins-Nope"})
+        self.assertTrue(any("xclbins-Nope" in reason for reason in r["reasons"]))
+
+    def test_load_ported(self):
+        self.assertIsNone(xp.load_ported(None))
+        self.assertEqual(xp.load_ported('{"artifacts": ["a", "b"]}'), {"a", "b"})
+        for bad in ('[]', '{"artifacts": "a"}', '{"artifacts": [1]}', '{}', 'not json'):
+            with self.assertRaises(ValueError):
+                xp.load_ported(bad)
+
+    def test_real_list_names_real_builds(self):
+        text = xp.read(xp.REPO_ROOT, xp.PORTED)
+        if text is None:
+            self.skipTest("no upstream_ported.json")
+        units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
+        known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
+        self.assertEqual(sorted(xp.load_ported(text) - known), [])
+
+
+class BlockedBuilds(unittest.TestCase):
+    """upstream_blocked.json: known, waiting for hardware, so mode unported skips it."""
+    PORTED = {"xclbins-Dequant"}
+    BLOCKED = {"xclbins-Fam_prefill": "check_engine: needs make engine and an NPU run"}
+
+    def test_every_build_gets_a_blocked_field(self):
+        r = plan("all")
+        self.assertTrue(all(b["blocked"] is None for b in r["units"]))
+        self.assertEqual(r["blocked"], 0)
+
+    def test_the_reason_is_carried_through(self):
+        r = plan("all", blocked=self.BLOCKED)
+        got = {b["artifact_name"]: b["blocked"] for b in r["units"] if b["blocked"]}
+        self.assertEqual(got, self.BLOCKED)
+        self.assertEqual(r["blocked"], 1)
+
+    def test_unported_mode_skips_blocked_builds(self):
+        plain = plan("unported", ported=self.PORTED)
+        r = plan("unported", ported=self.PORTED, blocked=self.BLOCKED)
+        self.assertNotIn("xclbins-Fam_prefill", [b["artifact_name"] for b in r["units"]])
+        self.assertEqual(len(r["units"]), len(plain["units"]) - 1)
+        self.assertEqual(r["blocked"], 0)
+
+    def test_all_mode_still_builds_blocked_builds(self):
+        r = plan("all", ported=self.PORTED, blocked=self.BLOCKED)
+        self.assertIn("xclbins-Fam_prefill", [b["artifact_name"] for b in r["units"]])
+        self.assertEqual(sum(len(s) for s in r["shards"]), len(r["units"]))
+
+    def test_an_artifact_in_both_files_is_called_out(self):
+        r = plan("all", ported={"xclbins-Fam_prefill"}, blocked=self.BLOCKED)
+        self.assertTrue(any("in both" in reason and "xclbins-Fam_prefill" in reason
+                            for reason in r["reasons"]), r["reasons"])
+
+    def test_load_blocked(self):
+        self.assertEqual(xp.load_blocked(None), {})
+        self.assertEqual(xp.load_blocked('{"artifacts": {"a": "why"}}'), {"a": "why"})
+        for bad in ('{"artifacts": ["a"]}', '{"artifacts": {"a": 1}}', '[]'):
+            with self.assertRaises(ValueError):
+                xp.load_blocked(bad)
+
+    def test_the_repo_file_parses_and_names_real_builds(self):
+        blocked = xp.load_blocked(xp.read(xp.REPO_ROOT, xp.BLOCKED))
+        units = xp.load_units(xp.read(xp.REPO_ROOT, xp.BUILD_UNITS))
+        known = {b["artifact_name"] for u, mts in units.items() for b in xp.builds_of(u, mts)}
+        # Empty is the goal, and is where the file is today: every build is
+        # ported. What must hold either way is that a name it does list is a
+        # real build, and is not also claimed as ported.
+        self.assertEqual(sorted(set(blocked) - known), [])
+        ported = xp.load_ported(xp.read(xp.REPO_ROOT, xp.PORTED)) or set()
+        self.assertEqual(sorted(set(blocked) & ported), [],
+                         "an artifact cannot be both ported and blocked")
 
 
 class Cli(unittest.TestCase):

@@ -5,10 +5,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -53,8 +53,11 @@ class mlir_context:
 
         return new_buffer
 
-    def func(self, name: str, inputs: List[Any]):
-        this_func = aie.external_func(name, inputs)
+    def func(self, name: str, inputs: List[Any], link_with: str = None):
+        # Upstream mlir-aie moved link_with from aie.core() to external_func().
+        # The aie-assign-core-link-files pass walks the call edges from each
+        # core and collects the object files that way.
+        this_func = aie.external_func(name, inputs, link_with = link_with)
         self.funcs[name] = this_func
         if not hasattr(self, name):
             setattr(self, name, this_func)

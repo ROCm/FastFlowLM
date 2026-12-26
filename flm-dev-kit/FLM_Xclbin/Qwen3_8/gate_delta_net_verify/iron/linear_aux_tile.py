@@ -13,10 +13,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
@@ -160,11 +160,11 @@ class linear_aux_memtile(AIE_MT_IP):
             # that order.  conv_w and ssm_norm are adjacent in rope_rms_buffer,
             # so the first two are one shim transfer.
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[1], chain = block[3])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[1], chain = block[3])
 
             with block[1]:
                 lock_acquire(self.conv_w_free_lock, self.L)
-                aie.dma_bd(self.conv_w_buffer, offset = 0, len = window_len)
+                aie.dma_bd(self.conv_w_buffer, offset = 0, transfer_len = window_len)
                 lock_release(self.conv_w_ready_lock, self.L)
                 aie.next_bd(block[8])
 
@@ -200,7 +200,7 @@ class linear_aux_memtile(AIE_MT_IP):
             # hardware can actually express.
             with block[2]:
                 lock_acquire(self.conv_x_free_lock, self.L)
-                aie.dma_bd(self.conv_x_buffer, offset = 0, len = (self.CONV_SIZE - 1) * self.CONV_WIDTH)
+                aie.dma_bd(self.conv_x_buffer, offset = 0, transfer_len = (self.CONV_SIZE - 1) * self.CONV_WIDTH)
                 lock_release(self.conv_cache_done_lock, 1)
                 aie.next_bd(block[1])
 
@@ -210,14 +210,14 @@ class linear_aux_memtile(AIE_MT_IP):
             # is done here in the BD, so the conv core sees natural
             # [token][channel] order and the host needs no unpermute on readback.
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest = block[4], chain = block[5])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest = block[4], chain = block[5])
 
             with block[4]:
                 lock_acquire(self.conv_cache_done_lock, 1)
                 aie.dma_bd(self.conv_x_buffer,
                            offset = (self.CONV_SIZE - 1) * self.CONV_WIDTH,
-                           len = self.L * self.CONV_WIDTH,
-                           dimensions = [(self.CONV_WIDTH // self.m, self.m), (self.L, self.CONV_WIDTH), (self.m, 1)])
+                           transfer_len = self.L * self.CONV_WIDTH,
+                           sizes = [self.CONV_WIDTH // self.m, self.L, self.m], strides = [self.m, self.CONV_WIDTH, 1])
                 # L, not L + 1: the writeback waits on cache_out_ready, which the
                 # last window BD releases, so it is sequenced after these rather
                 # than competing with them for a count.
@@ -226,11 +226,11 @@ class linear_aux_memtile(AIE_MT_IP):
 
             # ---- MM2S ch1: the 4 weight taps, replayed once per token --------
             with block[5]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[6], chain = block[7])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[6], chain = block[7])
 
             with block[6]:
                 lock_acquire(self.conv_w_ready_lock, 1)
-                aie.dma_bd(self.conv_w_buffer, offset = 0, len = window_len, dimensions = window_dims)
+                aie.dma_bd(self.conv_w_buffer, offset = 0, transfer_len = window_len, sizes = [dim[0] for dim in window_dims], strides = [dim[1] for dim in window_dims])
                 lock_release(self.conv_w_free_lock, 1)
                 aie.next_bd(block[6])
 
@@ -239,7 +239,7 @@ class linear_aux_memtile(AIE_MT_IP):
             # 655 KB, past the memtile BD length limit (17-bit word count), so
             # the L windows are L chained BDs that differ only in their offset.
             with block[7]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest = block[10], chain = block[9])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 5, dest = block[10], chain = block[9])
 
             # The last window BD arms the writeback *instead of* releasing its
             # own conv_x_free count -- one release per BD, because that is all a
@@ -250,7 +250,7 @@ class linear_aux_memtile(AIE_MT_IP):
             for t in range(self.L):
                 with block[10 + t]:
                     lock_acquire(self.conv_x_ready_lock, 1)
-                    aie.dma_bd(self.conv_x_buffer, offset = t * self.CONV_WIDTH, len = window_len, dimensions = window_dims)
+                    aie.dma_bd(self.conv_x_buffer, offset = t * self.CONV_WIDTH, transfer_len = window_len, sizes = [dim[0] for dim in window_dims], strides = [dim[1] for dim in window_dims])
                     if t == self.L - 1:
                         lock_release(self.conv_cache_out_ready_lock, 1)
                     else:
@@ -260,7 +260,7 @@ class linear_aux_memtile(AIE_MT_IP):
             # ---- MM2S ch2: ssm_norm, replayed once per token -----------------
             # Column 5 to CT[3][2] is the one cross-column hop stage 7b adds.
             with block[9]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[18], chain = block[19])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest = block[18], chain = block[19])
 
             with block[18]:
                 lock_acquire(self.delta_norm_ready_lock, 1)
@@ -291,13 +291,13 @@ class linear_aux_memtile(AIE_MT_IP):
             # engine's row-block order on the way in, so the rows are in natural
             # [token][channel] layout and window j starts at row j - 1 of it.
             with block[19]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4, dest = block[20], chain = block[400])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 4, dest = block[20], chain = block[400])
 
             with block[20]:
                 lock_acquire(self.conv_cache_out_ready_lock, 1)
                 aie.dma_bd(self.conv_x_buffer,
                            offset = self.CONV_WIDTH,
-                           len = (self.L + self.CONV_SIZE - 2) * self.CONV_WIDTH)
+                           transfer_len = (self.L + self.CONV_SIZE - 2) * self.CONV_WIDTH)
                 lock_release(self.conv_x_free_lock, 1)
                 aie.next_bd(block[20])
 

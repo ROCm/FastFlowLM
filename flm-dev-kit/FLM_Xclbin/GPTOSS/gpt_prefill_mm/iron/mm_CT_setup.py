@@ -9,9 +9,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -25,15 +24,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 import numpy as np
 import numpy.typing as npt
@@ -53,7 +52,7 @@ def define_CT_for_MM(stack_size:int, col:int, row:int,
     assert row >= 2
 
    
-    CT= tile(col, row,allocation_scheme="basic-sequential")
+    CT= tile(col, row)
     rtp_buffer_name = f"CT_{row}_{col}_K_div_k"
     rtp_buffer = buffer(CT, datatype=rtp_ty, use_write_rtp=True, name=rtp_buffer_name, address=stack_size)
     rtp_sync_lock = lock(CT, lock_id=10, init=0)
@@ -92,7 +91,8 @@ def define_CT_for_MM(stack_size:int, col:int, row:int,
 
     #CT_logic
 
-    @core(CT, CT_link_o, stack_size=stack_size )     
+    # Upstream mlir-aie takes the object file on external_func, not here.
+    @core(CT, stack_size=stack_size )     
     def core_body():
         zero_int_1(ping_pong_buf[0])
         zero_int_1(ping_pong_buf[1])       
@@ -137,36 +137,36 @@ def define_CT_for_MM(stack_size:int, col:int, row:int,
         s0 = dma_start(DMAChannelDir.S2MM, 0, dest=block[1], chain=block[3])
         with block[1]:  # receive from MT
             use_lock(CT_a_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_a_buffer[0], offset=0, len=CT_a_ty_len)
+            dma_bd(CT_a_buffer[0], offset=0, transfer_len=CT_a_ty_len)
             use_lock(CT_a_con_lock, LockAction.Release, value=1)
             next_bd(block[2])
         with block[2]:
             use_lock(CT_a_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_a_buffer[1], offset=0, len=CT_a_ty_len)
+            dma_bd(CT_a_buffer[1], offset=0, transfer_len=CT_a_ty_len)
             use_lock(CT_a_con_lock, LockAction.Release, value=1)
             next_bd(block[1])
         with block[3]:
             s1 = dma_start(DMAChannelDir.S2MM, 1, dest=block[4], chain=block[6])
         with block[4]:
             use_lock(CT_b_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_b_buffer[0], offset=0, len=CT_b_ty_len)
+            dma_bd(CT_b_buffer[0], offset=0, transfer_len=CT_b_ty_len)
             use_lock(CT_b_con_lock, LockAction.Release, value=1)
             next_bd(block[5])
         with block[5]:
             use_lock(CT_b_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_b_buffer[1], offset=0, len=CT_b_ty_len)
+            dma_bd(CT_b_buffer[1], offset=0, transfer_len=CT_b_ty_len)
             use_lock(CT_b_con_lock, LockAction.Release, value=1)
             next_bd(block[4])
         with block[6]:
             s2 = dma_start(DMAChannelDir.MM2S, 0, dest=block[7], chain=block[9])
         with block[7]: #For now, do not do any reorder at CT yet
             use_lock(CT_out_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_out_buffer[0], offset=0, len=CT_out_ty_len)
+            dma_bd(CT_out_buffer[0], offset=0, transfer_len=CT_out_ty_len)
             use_lock(CT_out_prod_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[8]:
             use_lock(CT_out_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_out_buffer[1], offset=0, len=CT_out_ty_len)
+            dma_bd(CT_out_buffer[1], offset=0, transfer_len=CT_out_ty_len)
             use_lock(CT_out_prod_lock, LockAction.Release, value=1)
             next_bd(block[7])                
         with block[9]:

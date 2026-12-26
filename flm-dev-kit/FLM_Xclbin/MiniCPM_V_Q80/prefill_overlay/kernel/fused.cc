@@ -58,8 +58,16 @@ static inline void run_attn(int8_t* arena, int32_t row, int32_t col_parity) {
               at<int>(arena, CT_AT_WINDOW_SIZE_ATTN_CORE), row, col_parity);
 }
 
+// Upstream mlir-aie names the object on the external_func, and a symbol is
+// declared once, so the even and odd builds export different names.
+#if OVL_EVEN
+#define FUSED_SYMBOL fused_e
+#else
+#define FUSED_SYMBOL fused_o
+#endif
+
 extern "C" {
-void fused(int8_t* arena, int8_t* pair_arena, int32_t row, int32_t col_parity) {
+void FUSED_SYMBOL(int8_t* arena, int8_t* pair_arena, int32_t row, int32_t col_parity) {
     volatile int32_t* words = at<volatile int32_t>(arena, CT_DISPATCH);
     acquire_greater_equal(OP_LOCK + 48, 1);
     const int op = words[0];

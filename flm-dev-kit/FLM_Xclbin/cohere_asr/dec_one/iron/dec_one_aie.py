@@ -106,10 +106,10 @@ def flow_arch():
             r.data_ty('o_mem_ty', (1, d * 4), bf)
             rtp_ty = r.data_ty('rtp_ty', (16,), np.dtype[np.int32])
             r.parameter('d', d)
-            r.func("dec_rows", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()])
+            r.func("dec_rows", [o_ty, o_ty, x_in_ty, x_in_ty, work_ty, w_ty, rtp_ty, xs_ty, xs_ty, T.i32()], link_with = "dec_rows.o")
             for i in range(ROWS):
                 for j in range(GEMM_COLS, 8):
-                    r.buffer(f"rtp_dec_rows_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True)
+                    r.buffer(f"rtp_dec_rows_{CT[i][j].row}_{CT[i][j].col}", CT[i][j], rtp_ty, use_write_rtp = True, address = 21504)
             for j in range(GEMM_COLS, 8):
                 xs = [aie.buffer(tile = CT[i][j].tile, datatype = xs_ty, name = f"xs_{CT[i][j].row}_{CT[i][j].col}") for i in range(ROWS)]
                 for i in range(ROWS):

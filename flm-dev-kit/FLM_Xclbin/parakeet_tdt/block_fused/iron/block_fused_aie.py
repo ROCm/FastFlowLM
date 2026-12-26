@@ -68,7 +68,7 @@ def core_tile(ct, mctx):
 
     @aie.mem(tile)
     def mem_body(block):
-        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=0, dest=block[1], chain=block[3])
+        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=0, dest=block[1], chain=block[3])
         for i in range(2):   # x: one bfp16 strip per buffer
             with block[1 + i]:
                 lock_acquire(x_prod, 1)
@@ -76,7 +76,7 @@ def core_tile(ct, mctx):
                 lock_release(x_cons, 1)
                 aie.next_bd(block[2 - i])
         with block[3]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=1, dest=block[4], chain=block[6])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=1, dest=block[4], chain=block[6])
         for i in range(2):   # w: one 128-k chunk of the core's 64 columns per buffer
             with block[4 + i]:
                 lock_acquire(w_prod, 1)
@@ -86,7 +86,7 @@ def core_tile(ct, mctx):
         # y: accumulator slot s (16 rows x 64 columns) leaves as four 16 x 16 bf16 blocks re-tiled to 16 rows of 64;
         # a bfp16 y is placed by the kernel so that it leaves first, in order (kernel/gemm.h epilogue_bfp16)
         with block[6]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[7], chain=block[7 + MAX_STRIPS])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[7], chain=block[7 + MAX_STRIPS])
         for s in range(MAX_STRIPS):
             with block[7 + s]:
                 lock_acquire(y_cons, 1)

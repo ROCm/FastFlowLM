@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -51,12 +51,16 @@ def flow_arch():
             mctx.parameter("qw_size", qw_size)
             mctx.parameter("q_size", q_size)
 
-            mctx.func("dequant", [mctx.w_ty, mctx.w_ty, mctx.qw_ty, mctx.qw_ty])
+            mctx.func("dequant", [mctx.w_ty, mctx.w_ty, mctx.qw_ty, mctx.qw_ty], link_with = "dequant.o")
 
             for j in range(total_cols):
-                memref.global_(f"w_out_{j}", T.memref(qw_size * 2048 * 2048 // 16 // 128, T.ui32()), sym_visibility = "public")
-                memref.global_(f"wq_in_up_{j}", T.memref(2048 * 2048, T.bf16()), sym_visibility = "public")
-                memref.global_(f"wq_in_down_{j}", T.memref(2048 * 2048, T.bf16()), sym_visibility = "public")
+                # Upstream mlir-aie makes both memref.global and shim_dma_allocation
+                # symbols, so the two may no longer share a name. The allocation is
+                # the functional op; the global only declares a shape and nothing
+                # refers to it here, so the global takes the suffix.
+                memref.global_(f"w_out_{j}_decl", T.memref(qw_size * 2048 * 2048 // 16 // 128, T.ui32()), sym_visibility = "public")
+                memref.global_(f"wq_in_up_{j}_decl", T.memref(2048 * 2048, T.bf16()), sym_visibility = "public")
+                memref.global_(f"wq_in_down_{j}_decl", T.memref(2048 * 2048, T.bf16()), sym_visibility = "public")
 
             dequant_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
@@ -83,9 +87,11 @@ def flow_arch():
                 connect_dma(MT[j], IT[j], 5, 0)
 
             for j in range(total_cols):
-                aie.shim_dma_allocation(f"wq_in_up_{j}", aie.DMAChannelDir.MM2S, 0, j)
-                aie.shim_dma_allocation(f"wq_in_down_{j}", aie.DMAChannelDir.MM2S, 1, j)
-                aie.shim_dma_allocation(f"w_out_{j}", aie.DMAChannelDir.S2MM, 0, j)
+                # Upstream mlir-aie's shim_dma_allocation takes the shim tile itself in
+                # second place, in place of the trailing column number.
+                aie.shim_dma_allocation(f"wq_in_up_{j}", IT[j].tile, aie.DMAChannelDir.MM2S, 0)
+                aie.shim_dma_allocation(f"wq_in_down_{j}", IT[j].tile, aie.DMAChannelDir.MM2S, 1)
+                aie.shim_dma_allocation(f"w_out_{j}", IT[j].tile, aie.DMAChannelDir.S2MM, 0)
         print(ctx.module)
 
 if __name__ == '__main__':

@@ -7,12 +7,10 @@ import sys
 from ml_dtypes import bfloat16
 
 from aie.extras.context import mlir_mod_ctx
-from pyparsing import col
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -26,15 +24,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 
@@ -47,6 +45,7 @@ def setup_CT_configure(
     
     CT_lq_len:int, CT_lk_len:int, CT_lv_len:int,
     CT_O_len:int,
+    CT_S_pij_len:int,
 
     
     CT_lq_ty:MemRefType,
@@ -64,7 +63,7 @@ def setup_CT_configure(
     
     assert row >=2 
     
-    cur_CT = tile(col, row, allocation_scheme="basic-sequential") #TODO: maybe no need basic-sequential?
+    cur_CT = tile(col, row) #TODO: maybe no need basic-sequential?
         
     CT_lq_buffer= [
         buffer(cur_CT, CT_lq_ty, name=f"CT_lq_buffer_{row}_{col}_0"),
@@ -102,7 +101,8 @@ def setup_CT_configure(
     CT_debug_s_buffer_con_lock = lock(cur_CT, lock_id=12, init=0, sym_name=f"CT_debug_s_buffer_con_lock_{row}_{col}")
     
 
-    @core(cur_CT, link_o_name, stack_size=stack_size)
+    # Upstream mlir-aie takes the object file on external_func, not here.
+    @core(cur_CT, stack_size=stack_size)
     def core_body():
         zero_int_array_func(ping_pong_buffer, constant(32))
         for _ in range_(start=0xFFFFFFFF):
@@ -124,39 +124,39 @@ def setup_CT_configure(
         s0= dma_start(DMAChannelDir.S2MM, 0, dest=block[1], chain=block[7])
         with block[1]: # receive Q block from MT
             use_lock(CT_lq_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_lq_buffer[0], offset=0, len=CT_lq_len)
+            dma_bd(CT_lq_buffer[0], offset=0, transfer_len=CT_lq_len)
             use_lock(CT_lq_buffer_cons_lock, LockAction.Release, value=1)
             next_bd(block[2])
         with block[2]: # receive K/V block from MT
             use_lock(CT_lk_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_lk_buffer[0], offset=0, len=CT_lk_len)
+            dma_bd(CT_lk_buffer[0], offset=0, transfer_len=CT_lk_len)
             use_lock(CT_lk_buffer_cons_lock, LockAction.Release, value=1)    
             next_bd(block[3])
         with block[3]:
             use_lock(CT_lv_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1 )
-            dma_bd(CT_lv_buffer[0], offset=0, len=CT_lv_len)
+            dma_bd(CT_lv_buffer[0], offset=0, transfer_len=CT_lv_len)
             use_lock(CT_lv_buffer_cons_lock, LockAction.Release, value=1)
             next_bd(block[4])
         with block[4]:
             use_lock(CT_lq_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_lq_buffer[1], offset=0, len=CT_lq_len)
+            dma_bd(CT_lq_buffer[1], offset=0, transfer_len=CT_lq_len)
             use_lock(CT_lq_buffer_cons_lock, LockAction.Release, value=1)
             next_bd(block[5])            
         with block[5]:
             use_lock(CT_lk_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_lk_buffer[0], offset=0, len=CT_lk_len)
+            dma_bd(CT_lk_buffer[0], offset=0, transfer_len=CT_lk_len)
             use_lock(CT_lk_buffer_cons_lock, LockAction.Release, value=1)    
             next_bd(block[6])
         with block[6]:
             use_lock(CT_lv_buffer_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_lv_buffer[0], offset=0, len=CT_lv_len)
+            dma_bd(CT_lv_buffer[0], offset=0, transfer_len=CT_lv_len)
             use_lock(CT_lv_buffer_cons_lock, LockAction.Release, value=1)
             next_bd(block[1])
         with block[7]:
             s2 = dma_start(DMAChannelDir.MM2S, 0, dest=block[8], chain=block[9] )
         with block[8]:
             use_lock(CT_O_buffer_cons_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_O_buffer, offset=0, len=CT_O_len)
+            dma_bd(CT_O_buffer, offset=0, transfer_len=CT_O_len)
             use_lock(CT_O_buffer_prod_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[9]:
@@ -164,7 +164,13 @@ def setup_CT_configure(
             s3 = dma_start(DMAChannelDir.MM2S, 1, dest=block[10], chain=block[11])
         with block[10]:
             use_lock(CT_debug_s_buffer_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_S_pij_buffer, offset=0, len=64*64) # give the S matrix
+            # The length was hard-coded 64*64, which is right only when LQ = LK = 64.
+            # Upstream mlir-aie checks a dma_bd against its buffer and rejects the
+            # over-read (LQ = LK = 56 gives a 3136-element buffer). Use the real
+            # length, as the sibling hostAttention_whoel_array already does. This
+            # debug path is dead anyway: channel MM2S 1 of the compute tile is not
+            # routed, and CT_debug_s_buffer_con_lock is never released.
+            dma_bd(CT_S_pij_buffer, offset=0, transfer_len=CT_S_pij_len) # give the S matrix
             use_lock(CT_debug_s_buffer_prod_lock, LockAction.Release, value=1)
             next_bd(block[10])
         with block[11]:

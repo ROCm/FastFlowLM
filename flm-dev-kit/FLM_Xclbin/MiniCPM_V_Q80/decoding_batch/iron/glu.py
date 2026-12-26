@@ -12,10 +12,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import List
 from utils import dma_port, mlir_context, tile_with_location, connect_dma, lock_acquire, lock_release
@@ -36,6 +36,11 @@ class glu_tile(AIE_CT_IP):
         # 6+ sequences: one buffer = one sequence's up or gate round (glu_slice / 2), see kernels/glu.cc
         self.up_gate_ty = np.ndarray[(self.glu_slice // 2 if self.B > 5 else self.B * self.glu_slice,), self.dtype]
         self.hid_ty = np.ndarray[(self.B * self.intermediate_size,), self.dtype]
+        if self.B > 1:
+            # Upstream checks that each core-tile BD size is at most 255 elements.
+            # [14, B, 256] bf16 breaks that, so view the same bytes as int32
+            # (2 bf16 per word). Same size and address; the kernel still reads bf16.
+            self.hid_ty = np.ndarray[(self.B * self.intermediate_size // 2,), np.dtype[np.int32]]
         self.D = model_config.D
 
         self.repeats = self.D // (model_config.q4nx_row_block_size * 16) # 16 is a constant of 16 CTs in projection engine
@@ -51,19 +56,19 @@ class glu_tile(AIE_CT_IP):
         self.hid_prod_lock = aie.lock(self.ct, lock_id = 2, init = self.repeats)
         self.hid_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
 
-        self.glu = aie.external_func("glu", [self.hid_ty, self.up_gate_ty, self.up_gate_ty])
+        self.glu = aie.external_func("glu", [self.hid_ty, self.up_gate_ty, self.up_gate_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.glu(self.hid_buffer, self.x_buffer_0, self.x_buffer_1)
         
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
                 aie.dma_bd(self.x_buffer_0)
@@ -77,14 +82,16 @@ class glu_tile(AIE_CT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
                 
             with block[4]: # x, to mt
                 lock_acquire(self.hid_cons_lock, 1)
                 aie.dma_bd_packet(0, aux_to_proj_x_in_pkt_id.to_down_proj)
                 if self.B > 1:
-                    aie.dma_bd(self.hid_buffer, offset = 0, len = self.B * self.intermediate_size,
-                               dimensions = [(self.intermediate_size // self.x_slice, self.x_slice), (self.B, self.intermediate_size), (self.x_slice, 1)])
+                    # Counted in int32 words (2 bf16 each): same bytes as bf16
+                    # sizes [I/x_slice, B, x_slice], strides [x_slice, I, 1].
+                    aie.dma_bd(self.hid_buffer, offset = 0, transfer_len = self.B * self.intermediate_size // 2,
+                               sizes = [self.intermediate_size // self.x_slice, self.B, self.x_slice // 2], strides = [self.x_slice // 2, self.intermediate_size // 2, 1])
                 else:
                     aie.dma_bd(self.hid_buffer)
                 lock_release(self.hid_prod_lock, 1)

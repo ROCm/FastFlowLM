@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
@@ -49,44 +49,44 @@ def mm_bias_cttile(tile: tile_with_location, mctx: mlir_context):
     y_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
     l_prod_lock = aie.lock(ct, lock_id = 6, init = 0)
 
-    @aie.core(ct, link_with = "mm_bias.o", stack_size = 1024 * 3)
+    @aie.core(ct, stack_size = 1024 * 3)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             mm_bias(x_buffer_0, x_buffer_1, w_buffer_0, w_buffer_1, y_buffer_0, y_buffer_1, y_acc_buffer, b_buffer, rtp_buffer)
     
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
-            aie.dma_bd(x_buffer_0, offset = 0, len = m_slice * k_slice, dimensions = [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)])
+            aie.dma_bd(x_buffer_0, offset = 0, transfer_len = m_slice * k_slice, sizes = [dim[0] for dim in [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)]], strides = [dim[1] for dim in [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)]])
             lock_release(x_cons_lock, 1)
             aie.next_bd(block[2])
         
         with block[2]:
             lock_acquire(x_prod_lock, 1)
-            aie.dma_bd(x_buffer_1, offset = 0, len = m_slice * k_slice, dimensions = [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)])
+            aie.dma_bd(x_buffer_1, offset = 0, transfer_len = m_slice * k_slice, sizes = [dim[0] for dim in [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)]], strides = [dim[1] for dim in [(m_slice, 8), (k_slice // 8, m_slice * 8), (8, 1)]])
             lock_release(x_cons_lock, 1)
             aie.next_bd(block[1])
         
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(w_prod_lock, 1)
-            aie.dma_bd(w_buffer_0, offset = 0, len = n_slice * k_slice, dimensions = [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)])
+            aie.dma_bd(w_buffer_0, offset = 0, transfer_len = n_slice * k_slice, sizes = [dim[0] for dim in [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)]], strides = [dim[1] for dim in [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)]])
             lock_release(w_cons_lock, 1)
             aie.next_bd(block[5])
         
         with block[5]:
             lock_acquire(w_prod_lock, 1)
-            aie.dma_bd(w_buffer_1, offset = 0, len = n_slice * k_slice, dimensions = [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)])
+            aie.dma_bd(w_buffer_1, offset = 0, transfer_len = n_slice * k_slice, sizes = [dim[0] for dim in [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)]], strides = [dim[1] for dim in [(n_slice, 8), (k_slice // 8, n_slice * 8), (8, 1)]])
             lock_release(w_cons_lock, 1)
             aie.next_bd(block[4])
 
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
 
         with block[7]:
             lock_acquire(y_cons_lock, 1)
@@ -138,7 +138,7 @@ def mm_bias_memtile(tile: tile_with_location, mctx: mlir_context):
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
         # 0 is A
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -153,22 +153,22 @@ def mm_bias_memtile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(x_cons_lock, 1)
-            aie.dma_bd(x_buffer_0, offset = 0, len = m * k_bias, dimensions = [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)])
+            aie.dma_bd(x_buffer_0, offset = 0, transfer_len = m * k_bias, sizes = [dim[0] for dim in [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)]], strides = [dim[1] for dim in [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)]])
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[5])
 
         with block[5]:
             lock_acquire(x_cons_lock, 1)
-            aie.dma_bd(x_buffer_1, offset = 0, len = m * k_bias, dimensions = [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)])
+            aie.dma_bd(x_buffer_1, offset = 0, transfer_len = m * k_bias, sizes = [dim[0] for dim in [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)]], strides = [dim[1] for dim in [(k_bias // k_slice, k_slice), (m, k_bias), (k_slice, 1)]])
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[4])
         
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[7], chain=block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[7], chain=block[9])
         
         with block[7]:
             lock_acquire(w_prod_lock, 1)
@@ -183,92 +183,92 @@ def mm_bias_memtile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[7])
         
         with block[9]:
-            s3 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest=block[10], chain=block[12])
+            s3 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest=block[10], chain=block[12])
         
         with block[10]:
             lock_acquire(w_cons_lock, 1)
-            aie.dma_bd(w_buffer_0, offset = 0, len = n * k_bias, dimensions = [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)])
+            aie.dma_bd(w_buffer_0, offset = 0, transfer_len = n * k_bias, sizes = [dim[0] for dim in [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)]], strides = [dim[1] for dim in [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)]])
             lock_release(w_prod_lock, 1)
             aie.next_bd(block[11])
 
         with block[11]:
             lock_acquire(w_cons_lock, 1)
-            aie.dma_bd(w_buffer_1, offset = 0, len = n * k_bias, dimensions = [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)])
+            aie.dma_bd(w_buffer_1, offset = 0, transfer_len = n * k_bias, sizes = [dim[0] for dim in [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)]], strides = [dim[1] for dim in [(k_bias // k_slice, k_slice), (n, k_bias), (k_slice, 1)]])
             lock_release(w_prod_lock, 1)
             aie.next_bd(block[10])
         
         with block[12]:
-            s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[13], chain=block[15])
+            s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2, dest=block[13], chain=block[15])
         
         with block[13]:
             lock_acquire(y_prod_lock, 1)
-            aie.dma_bd(y_buffer_0, offset = 0, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_0, offset = 0, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_0, 1)
             aie.next_bd(block[14])
         
         with block[14]:
             lock_acquire(y_prod_lock, 1)
-            aie.dma_bd(y_buffer_1, offset = 0, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_1, offset = 0, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_0, 1)
             aie.next_bd(block[13])
         
         with block[15]:
-            s5 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[16], chain=block[18])
+            s5 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 3, dest=block[16], chain=block[18])
         
         with block[16]:
             lock_acquire(y_cons_lock_0, 1)
-            aie.dma_bd(y_buffer_0, offset = m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_0, offset = m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_1, 1)
             aie.next_bd(block[17])
         
         with block[17]:
             lock_acquire(y_cons_lock_0, 1)
-            aie.dma_bd(y_buffer_1, offset = m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_1, offset = m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_1, 1)
             aie.next_bd(block[16])
         
         with block[18]:
-            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 4, dest=block[19], chain=block[21])
+            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 4, dest=block[19], chain=block[21])
         
         with block[19]:
             lock_acquire(y_cons_lock_1, 1)
-            aie.dma_bd(y_buffer_0, offset = 2 * m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_0, offset = 2 * m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_2, 1)
             aie.next_bd(block[20])
         
         with block[20]:
             lock_acquire(y_cons_lock_1, 1)
-            aie.dma_bd(y_buffer_1, offset = 2 * m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_1, offset = 2 * m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_2, 1)
             aie.next_bd(block[19])
         
         with block[21]:
-            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 5, dest=block[22], chain=block[24])
+            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 5, dest=block[22], chain=block[24])
         
         with block[22]:
             lock_acquire(y_cons_lock_2, 1)
-            aie.dma_bd(y_buffer_0, offset = 3 * m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_0, offset = 3 * m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_3, 1)
             aie.next_bd(block[23])
         
         with block[23]:
             lock_acquire(y_cons_lock_2, 1)
-            aie.dma_bd(y_buffer_1, offset = 3 * m * n, len = m * n, dimensions = [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)])
+            aie.dma_bd(y_buffer_1, offset = 3 * m * n, transfer_len = m * n, sizes = [dim[0] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]], strides = [dim[1] for dim in [(m // 8, n * 8), (n // 8, 8), (8, n), (8, 1)]])
             lock_release(y_cons_lock_3, 1)
             aie.next_bd(block[22])
         
         with block[24]:
-            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest=block[25], chain=block[27])
+            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2, dest=block[25], chain=block[27])
         
         with block[25]:
             lock_acquire(y_cons_lock_3, 1)
-            aie.dma_bd(y_buffer_0, offset = 0, len = 4 * m * n, dimensions = [(m, n), (4, m * n), (n, 1)])
+            aie.dma_bd(y_buffer_0, offset = 0, transfer_len = 4 * m * n, sizes = [dim[0] for dim in [(m, n), (4, m * n), (n, 1)]], strides = [dim[1] for dim in [(m, n), (4, m * n), (n, 1)]])
             lock_release(y_prod_lock, 1)
             aie.next_bd(block[26])
         
         with block[26]:
             lock_acquire(y_cons_lock_3, 1)
-            aie.dma_bd(y_buffer_1, offset = 0, len = 4 * m * n, dimensions = [(m, n), (4, m * n), (n, 1)])
+            aie.dma_bd(y_buffer_1, offset = 0, transfer_len = 4 * m * n, sizes = [dim[0] for dim in [(m, n), (4, m * n), (n, 1)]], strides = [dim[1] for dim in [(m, n), (4, m * n), (n, 1)]])
             lock_release(y_prod_lock, 1)
             aie.next_bd(block[25])
         

@@ -14,13 +14,17 @@ IRON_BOTH_INSTS_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_DI
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET} 
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 PROGRAM_MEMORY_BYTES := 16384
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -31,12 +35,12 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
-	cat ${@D}/*/input_with_addresses.mlir | grep -E "%(K_div_k|rtp_act)_" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | sort > build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
+	cat ${@D}/input_with_addresses.mlir | grep -E "%(K_div_k|rtp_act)_" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | sort > build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
 ifneq ($(ENABLE_CHESSCC),1)
-	@for e in ${@D}/*/core_*.elf; do \
+	@for e in ${@D}/*/elfs_*_core_*/elfs_*_core_*.elf; do \
 	  s=$$(${PEANO_INSTALL_DIR}/bin/llvm-size -A $$e | awk '$$1 == ".text" { print $$2 }'); \
 	  echo "program $$(basename $$e) $$s bytes"; \
 	  if [ "$$s" -gt $(PROGRAM_MEMORY_BYTES) ]; then echo "error: $$e program is over $(PROGRAM_MEMORY_BYTES) bytes"; exit 1; fi; \
@@ -46,7 +50,7 @@ endif
 
 ${BITSTREAM_O_DIR}/from_iron/%.txt: ${MLIR_O_DIR}/%.mlir
 	mkdir -p ${@D}
-	cd ${@D} && aiecc.py -n ${AIECC_FLAGS} --aie-generate-npu-insts \
+	cd ${@D} && aiecc -n ${AIECC_FLAGS} --get-npu-insts \
 		--npu-insts-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/insts
 	cp ${@} build/$(MODEL_TYPE)/insts/

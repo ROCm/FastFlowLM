@@ -10,9 +10,14 @@ typedef bfloat16 bf16;
 // keep the schedule they had with compile-time bounds.
 #if defined(__chess__)
 #define ATTN_MIN_ITERS(n)
+#define ATTN_NO_UNROLL
 #else
 #define ATTN_PRAGMA(x) _Pragma(#x)
 #define ATTN_MIN_ITERS(n) ATTN_PRAGMA(clang loop min_iteration_count(n))
+// Keep a loop rolled. Used where the body is one call into a kernel that runs
+// for hundreds of cycles, so an unrolled copy buys almost nothing and costs
+// program memory that the core does not have.
+#define ATTN_NO_UNROLL ATTN_PRAGMA(clang loop unroll(disable))
 #endif
 
 inline void _lock_acquire(int lock_id){

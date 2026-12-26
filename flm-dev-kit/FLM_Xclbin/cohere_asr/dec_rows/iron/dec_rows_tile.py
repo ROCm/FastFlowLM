@@ -2,7 +2,7 @@
 # Portions of this file consist of AI-generated content.
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release
 
 # the parameter block: 3 rows of 1024 bf16 slots (a norm weight; the QK norm's weights, RoPE rows and nothing; the
@@ -37,14 +37,14 @@ def dec_rows_cu(tile: tile_with_location, mctx: mlir_context, xs_own, xs_south):
     aie.lock(ct, lock_id = 7, init = 0)   # exchange, up: this core's partial sum is in xs[0] for the core above
     aie.lock(ct, lock_id = 8, init = 0)   # exchange, down: the core above left the column's sum in xs[1]
 
-    @aie.core(ct, link_with = "dec_rows.o", stack_size = 1024*8)
+    @aie.core(ct, stack_size = 1024*8)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             dec_rows(o_buffer_0, o_buffer_1, x_buffer_0, x_buffer_1, work_buffer, w_buffer, rtp, xs_own, xs_south, ct_row - 2)
 
     @aie.mem(ct)
     def mem_body(block):
-        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -59,7 +59,7 @@ def dec_rows_cu(tile: tile_with_location, mctx: mlir_context, xs_own, xs_south):
             aie.next_bd(block[1])
 
         with block[3]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[5])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[5])
 
         with block[4]:
             lock_acquire(w_prod_lock, 1)
@@ -68,7 +68,7 @@ def dec_rows_cu(tile: tile_with_location, mctx: mlir_context, xs_own, xs_south):
             aie.next_bd(block[4])
 
         with block[5]:
-            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[6], chain=block[8])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[6], chain=block[8])
 
         with block[6]:
             lock_acquire(o_cons_lock, 1)
@@ -116,7 +116,7 @@ def dec_rows_memtile(tile: tile_with_location, mctx: mlir_context, shared = None
         def start(direction, ch, n_bds):
             # this channel's BDs are block[b + 1 .. b + n_bds]; the next dma_start sits in block[b + n_bds + 1]
             nonlocal b
-            aie.dma_start(channel_dir = direction, channel_index = ch, dest = block[b + 1], chain = block[b + n_bds + 1])
+            aie.dma_start(channel_dir = direction, channel = ch, dest = block[b + 1], chain = block[b + n_bds + 1])
             first = b + 1
             b += n_bds + 1
             return first
@@ -137,7 +137,7 @@ def dec_rows_memtile(tile: tile_with_location, mctx: mlir_context, shared = None
             for k in range(2):
                 with block[f + k]:
                     lock_acquire(x_cons[i], 1)
-                    aie.dma_bd(x_buffers[k], offset = i * d, len = 2 * d, dimensions = [(2, 4 * d), (d, 1)])
+                    aie.dma_bd(x_buffers[k], offset = i * d, transfer_len = 2 * d, sizes = [dim[0] for dim in [(2, 4 * d), (d, 1)]], strides = [dim[1] for dim in [(2, 4 * d), (d, 1)]])
                     lock_release(x_cons[i + 1] if i < 3 else x_prod_lock, 1)
                     aie.next_bd(block[f + 1 - k])
 
@@ -156,12 +156,12 @@ def dec_rows_memtile(tile: tile_with_location, mctx: mlir_context, shared = None
                 f = start(MM2S, 4, 2)               # parameters to the 4 cores: the column's rows 0, 1, then its row 2
             with block[f]:
                 lock_acquire(w_cons_lock, 1)
-                aie.dma_bd(w_buffer, offset = index * 2 * row, len = 2 * row)
+                aie.dma_bd(w_buffer, offset = index * 2 * row, transfer_len = 2 * row)
                 lock_release(w_mid_lock, 1)
                 aie.next_bd(block[f + 1])
             with block[f + 1]:
                 lock_acquire(w_mid_lock, 1)
-                aie.dma_bd(w_buffer, offset = columns * 2 * row + index * row, len = row)
+                aie.dma_bd(w_buffer, offset = columns * 2 * row + index * row, transfer_len = row)
                 lock_release(w_prod_lock, 1)
                 aie.next_bd(block[f])
         else:
@@ -179,7 +179,7 @@ def dec_rows_memtile(tile: tile_with_location, mctx: mlir_context, shared = None
             for k in range(2):
                 with block[f + k]:
                     lock_acquire(o_prod[i], 1)
-                    aie.dma_bd(o_buffers[k], offset = i * d, len = d)
+                    aie.dma_bd(o_buffers[k], offset = i * d, transfer_len = d)
                     lock_release(o_prod[i + 1] if i < 3 else o_cons_lock, 1)
                     aie.next_bd(block[f + 1 - k])
 
@@ -188,7 +188,7 @@ def dec_rows_memtile(tile: tile_with_location, mctx: mlir_context, shared = None
         for k in range(2):
             with block[f + k]:
                 lock_acquire(o_cons_lock, 1)
-                aie.dma_bd(o_buffers[k], offset = 0, len = 4 * d)
+                aie.dma_bd(o_buffers[k], offset = 0, transfer_len = 4 * d)
                 lock_release(o_prod[0], 1)
                 aie.next_bd(block[f + 1 - k])
 

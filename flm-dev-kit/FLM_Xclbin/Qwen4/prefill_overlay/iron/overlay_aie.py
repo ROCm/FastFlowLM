@@ -14,7 +14,7 @@ xclbin whose ops the host switches without a context switch (forked from the Min
     variant sx   : Q8_0 dense products with the acc16 structure (kernel/sx.h, iron/sx_tiles.py): 128 n per
                    column, y_acc in bf16, each unit streamed once per column and shared by the core pair
 
-The op variants are never run. aiecc --aie-generate-txn dumps their load-time
+The op variants are never run. aiecc --get-txn dumps their load-time
 configuration, tools/extract_txn2.py turns it into host/op_configs.hpp, and the
 host writes one op's configuration into the base xclbin when the op changes
 (stream switches, BDs, lock values, chain starts).
@@ -28,10 +28,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import generate_tile_map, connect_dma
-from layout import CT_ARENA_BYTES, MT_ARENA_BYTES, RTP_WORDS, OP_LOCK, STACK
+from layout import CT_ARENA_BYTES, MT_ARENA_BYTES, RTP_WORDS, OP_LOCK, STACK, RTP_ADDR
 from dq_tiles import dq_core_pair, dq_memtile
 from sx_tiles import sx_core, sx_memtile
 
@@ -54,7 +54,13 @@ def flow_arch(variant):
             # fused(arena, neighbour arena, rtp, row, col): even rows get the
             # north (odd) arena -- w slice 1 and the converted x -- and odd rows
             # the south (even) arena -- the weight units and w slice 0
-            fused = aie.external_func("fused", [ct_arena_ty, ct_arena_ty, rtp_ty, T.i32(), T.i32()])
+            # Upstream mlir-aie takes link_with on the external_func declaration
+            # instead of on the core, and the pass follows the call edges to work
+            # out which object each core needs. The two objects therefore export
+            # two names (kernel/dispatch.h FUSED_SYMBOL) rather than one.
+            fused_args = [ct_arena_ty, ct_arena_ty, rtp_ty, T.i32(), T.i32()]
+            fused_even = aie.external_func("fused_e", fused_args, link_with = "fused_e.o")
+            fused_odd = aie.external_func("fused_o", fused_args, link_with = "fused_o.o")
 
             # ---- arenas, RTP blocks, op locks: identical in every variant --------
             ct_arena = [[None] * COLS for _ in range(ROWS)]
@@ -62,8 +68,15 @@ def flow_arch(variant):
             for r in range(ROWS):
                 for c in range(COLS):
                     t = CT[r][c].tile
-                    ct_arena[r][c] = aie.buffer(t, ct_arena_ty, name=f"arena_{r + 2}_{c}")
-                    ct_rtp[r][c] = aie.buffer(t, rtp_ty, name=f"rtp_{r + 2}_{c}")
+                    # Pin both. The old build got this layout from aiecc's
+                    # --alloc-scheme=basic-sequential, which upstream mlir-aie
+                    # removed: the arena right above the stack, the RTP block
+                    # right after it. The engine writes the RTP block at
+                    # FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_overlay.hpp:34
+                    # RTP_ADDR = 64768, and iron/layout.py's byte offsets are
+                    # chosen against the arena starting at STACK.
+                    ct_arena[r][c] = aie.buffer(t, ct_arena_ty, name=f"arena_{r + 2}_{c}", address=STACK)
+                    ct_rtp[r][c] = aie.buffer(t, rtp_ty, name=f"rtp_{r + 2}_{c}", address=RTP_ADDR)
                     aie.lock(t, lock_id=OP_LOCK, init=0)
             mt_arena = [aie.buffer(MT[c].tile, mt_arena_ty, name=f"mt_arena_{c}") for c in range(COLS)]
 
@@ -72,9 +85,9 @@ def flow_arch(variant):
                 # would read default arguments as MLIR block arguments)
                 even = r % 2 == 0
                 other = ct_arena[r + 1][c] if even else ct_arena[r - 1][c]
-                obj = "fused_e.o" if even else "fused_o.o"
+                fused = fused_even if even else fused_odd
 
-                @aie.core(CT[r][c].tile, link_with=obj, stack_size=STACK)
+                @aie.core(CT[r][c].tile, stack_size=STACK)
                 def core_body():
                     for _ in range_(0xFFFFFFFF):
                         fused(ct_arena[r][c], other, ct_rtp[r][c], r, c)

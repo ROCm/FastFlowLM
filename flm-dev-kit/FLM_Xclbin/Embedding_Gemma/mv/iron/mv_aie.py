@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -53,7 +53,7 @@ def flow_arch():
             mctx.parameter("m", m)
             mctx.parameter("d", d)
 
-            mctx.func("mv", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty, mctx.x_ty, mctx.x_ty, mctx.y_acc_ty, mctx.M_div_m_ty, mctx.K_div_k_ty])
+            mctx.func("mv", [mctx.y_ty, mctx.y_ty, mctx.w_ty, mctx.w_ty, mctx.x_ty, mctx.x_ty, mctx.y_acc_ty, mctx.M_div_m_ty, mctx.K_div_k_ty], link_with = "mv.o")
             
             for j in range(total_cols):
                 memref.global_(f"w_in_{j}", T.memref(M * D, T.bf16()), sym_visibility = "public")
@@ -62,12 +62,25 @@ def flow_arch():
 
             mv_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
+            # The gemma_embedding engine writes these two RTPs while the kernel
+            # runs, at fixed addresses, on rows 2-5 of every column:
+            # FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:345
+            # writes M_div_m_rtp_address and :346 writes D_div_d_rtp_address
+            # (D/d is this design's K/k); both constants are at :331-332, inside
+            # gen_mvm_batch_engine_seq, which is the generator for mv.xclbin.
+            # The unpinned build already landed on both, but --alloc-scheme=
+            # basic-sequential is gone upstream, so pin them so nothing can move
+            # them silently later.
+            # NOT 18432 / 32896: those belong to gen_mv_engine_seq, a second
+            # generator in this unit's own host that no gemma_embedding slot uses.
+            m_div_m_address = 1600
+            k_div_k_address = 49856
             M_div_m_buffers = []
             K_div_k_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    M_div_m_buffers.append(mctx.buffer(f"M_div_m_buffer_{mv_core[i][j].row}_{mv_core[i][j].col}", mv_core[i][j], M_div_m_ty, use_write_rtp = True))
-                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_buffer_{mv_core[i][j].row}_{mv_core[i][j].col}", mv_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    M_div_m_buffers.append(mctx.buffer(f"M_div_m_buffer_{mv_core[i][j].row}_{mv_core[i][j].col}", mv_core[i][j], M_div_m_ty, use_write_rtp = True, address = m_div_m_address))
+                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_buffer_{mv_core[i][j].row}_{mv_core[i][j].col}", mv_core[i][j], K_div_k_ty, use_write_rtp = True, address = k_div_k_address))
 
 
             for j in range(total_cols):

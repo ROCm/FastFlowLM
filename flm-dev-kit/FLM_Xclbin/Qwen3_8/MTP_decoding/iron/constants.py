@@ -70,8 +70,12 @@ class aux_to_rms_pkt_id(IntEnum):
     so an id sharing a bit with either of those could swallow their packets --
     and the weight one lands on a *different* channel of the same tile, which is
     the case a mis-set mask gets wrong silently.
+
+    Upstream mlir-aie port: packet ids are 5 bits (0..31), and upstream's
+    verifier rejects 32 (the old fork did not check). 24 keeps the intent
+    above: it shares no bit with 0 or 1, and no other flow here uses it.
     """
-    to_residual = 32
+    to_residual = 24
 
 
 class it1_pkt_id(IntEnum):

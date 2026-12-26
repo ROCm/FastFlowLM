@@ -13,10 +13,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import List
 from utils import dma_port, mlir_context, tile_with_location, connect_dma, lock_acquire, lock_release
@@ -47,24 +47,24 @@ class proj_layer_merge(AIE_CT_IP):
     def __call__(self):
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[6])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[6])
             with block[1]:
                 lock_acquire(self.norm_w_i_prod_lock, 1)
-                aie.dma_bd(self.y_buffer, offset = 0, len = self.D + self.layer_D + 32)
+                aie.dma_bd(self.y_buffer, offset = 0, transfer_len = self.D + self.layer_D + 32)
                 lock_release(self.residual_gate_prod_lock, 1)
                 aie.next_bd(block[1])
 
             with block[6]:
-                s3 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[7], chain = block[9])
+                s3 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[7], chain = block[9])
 
             with block[7]:
                 lock_acquire(self.residual_gate_prod_lock, 1)
-                aie.dma_bd(self.y_buffer, offset = self.D + self.layer_D + 32, len = self.D + self.layer_D)
+                aie.dma_bd(self.y_buffer, offset = self.D + self.layer_D + 32, transfer_len = self.D + self.layer_D)
                 lock_release(self.cons_lock, 1)
                 aie.next_bd(block[7])
             
             with block[9]:
-                s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[10], chain = block[12])
+                s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[10], chain = block[12])
 
             with block[10]:
                 lock_acquire(self.cons_lock, 1)
@@ -120,19 +120,19 @@ class proj_layer_up(AIE_CT_IP):
         self.y_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
 
 
-        self.proj = ctx.func("per_layer_up", [self.dual_x_ty, self.w_block_ty, self.w_block_ty, self.y_ty]) # sometimes rope_phi4.o
+        self.proj = ctx.func("per_layer_up", [self.dual_x_ty, self.w_block_ty, self.w_block_ty, self.y_ty], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.proj(self.x_buffer, self.proj_w_buffer_0, self.proj_w_buffer_1, self.y_buffer)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[2])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[2])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
                 aie.dma_bd(self.x_buffer)
@@ -140,7 +140,7 @@ class proj_layer_up(AIE_CT_IP):
                 aie.next_bd(block[1])
 
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[3], chain=block[9])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[3], chain=block[9])
 
             with block[3]:
                 lock_acquire(self.proj_w_prod_lock, 1)
@@ -155,7 +155,7 @@ class proj_layer_up(AIE_CT_IP):
                 aie.next_bd(block[3])
             
             with block[9]:
-                s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[10], chain = block[12])
+                s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[10], chain = block[12])
 
             with block[10]:
                 lock_acquire(self.y_cons_lock, 1)

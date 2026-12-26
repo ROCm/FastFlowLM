@@ -21,7 +21,7 @@ from constants import *
 
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release
 from utils import AIE_CT_IP, AIE_MT_IP, comment_print
 
@@ -51,18 +51,18 @@ class ple8_gate_tile(AIE_CT_IP):
         self.w_cons = aie.lock(self.ct, lock_id = 3, init = 0)
         self.u_prod = aie.lock(self.ct, lock_id = 4, init = 1)
         self.u_cons = aie.lock(self.ct, lock_id = 5, init = 0)
-        self.func = ctx.func("ple8_gate", [x_ty, x_ty, x_ty, w_ty, w_ty, u_ty, u_ty])
+        self.func = ctx.func("ple8_gate", [x_ty, x_ty, x_ty, w_ty, w_ty, u_ty, u_ty], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.func(self.x[0], self.x[1], self.x[2], self.w[0], self.w[1], self.pli, self.u)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[4])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[4])
             for i in range(3):
                 with block[1 + i]:
                     lock_acquire(self.x_prod, 1)
@@ -70,7 +70,7 @@ class ple8_gate_tile(AIE_CT_IP):
                     lock_release(self.x_cons, 1)
                     aie.next_bd(block[1 + (i + 1) % 3])
             with block[4]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[5], chain = block[7])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[5], chain = block[7])
             for i in range(2):
                 with block[5 + i]:
                     lock_acquire(self.w_prod, 1)
@@ -78,7 +78,7 @@ class ple8_gate_tile(AIE_CT_IP):
                     lock_release(self.w_cons, 1)
                     aie.next_bd(block[5 + (i + 1) % 2])
             with block[7]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[8], chain = block[9])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[8], chain = block[9])
             with block[8]:
                 lock_acquire(self.u_cons, 1)
                 aie.dma_bd(self.u)
@@ -116,25 +116,25 @@ class ple8_up_tile(AIE_CT_IP):
         self.w_cons = aie.lock(self.ct, lock_id = 3, init = 0)
         self.y_prod = aie.lock(self.ct, lock_id = 4, init = 2)
         self.y_cons = aie.lock(self.ct, lock_id = 5, init = 0)
-        self.func = ctx.func("ple8_up", [u_ty, w_ty, w_ty, y_ty, y_ty])
+        self.func = ctx.func("ple8_up", [u_ty, w_ty, w_ty, y_ty, y_ty], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.func(self.u, self.w[0], self.w[1], self.y[0], self.y[1])
 
         @aie.mem(self.ct)
         def mem_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
             with block[1]:
                 lock_acquire(self.u_prod, 1)
                 aie.dma_bd(self.u)
                 lock_release(self.u_cons, 1)
                 aie.next_bd(block[1])
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[3], chain = block[5])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[3], chain = block[5])
             for i in range(2):
                 with block[3 + i]:
                     lock_acquire(self.w_prod, 1)
@@ -142,7 +142,7 @@ class ple8_up_tile(AIE_CT_IP):
                     lock_release(self.w_cons, 1)
                     aie.next_bd(block[3 + (i + 1) % 2])
             with block[5]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[8])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[6], chain = block[8])
             for i in range(2):
                 with block[6 + i]:
                     lock_acquire(self.y_cons, 1)
@@ -184,11 +184,11 @@ class ple8_norm_tile(AIE_CT_IP):
         self.h_cons = aie.lock(self.ct, lock_id = 5, init = 0)
         self.o_prod = aie.lock(self.ct, lock_id = 6, init = 2)
         self.o_cons = aie.lock(self.ct, lock_id = 7, init = 0)
-        self.func = ctx.func("ple8_norm", [wc_ty, row_ty, row_ty, row_ty, row_ty, row_ty, row_ty])
+        self.func = ctx.func("ple8_norm", [wc_ty, row_ty, row_ty, row_ty, row_ty, row_ty, row_ty], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.func(self.wc, self.up[0], self.up[1], self.h[0], self.h[1], self.o[0], self.o[1])
@@ -196,7 +196,7 @@ class ple8_norm_tile(AIE_CT_IP):
         @aie.mem(self.ct)
         def mem_body(block):
             # up rows from the memtile stage
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
             for i in range(2):
                 with block[1 + i]:
                     lock_acquire(self.up_prod, 1)
@@ -205,7 +205,7 @@ class ple8_norm_tile(AIE_CT_IP):
                     aie.next_bd(block[1 + (i + 1) % 2])
             # [w_post_pli | layer_scalar] once, then the 8 h rows: a 9 BD loop that restarts at every dispatch
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[4], chain = block[13])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[4], chain = block[13])
             with block[4]:
                 lock_acquire(self.w_prod, 1)
                 aie.dma_bd(self.wc)
@@ -218,7 +218,7 @@ class ple8_norm_tile(AIE_CT_IP):
                     lock_release(self.h_cons, 1)
                     aie.next_bd(block[5 + t + 1] if t < T - 1 else block[4])
             with block[13]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[14], chain = block[16])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[14], chain = block[16])
             for i in range(2):
                 with block[14 + i]:
                     lock_acquire(self.o_cons, 1)
@@ -268,7 +268,7 @@ class ple8_stage_mt(AIE_MT_IP):
             aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[2])
             with block[1]:
                 lock_acquire(self.prod, 1)
-                aie.dma_bd(self.buf, offset = 0, len = self.n)
+                aie.dma_bd(self.buf, offset = 0, transfer_len = self.n)
                 lock_release(self.cons, 1)
                 aie.next_bd(block[1])
             with block[2]:
@@ -276,7 +276,7 @@ class ple8_stage_mt(AIE_MT_IP):
             with block[3]:
                 lock_acquire(self.cons, 1)
                 # [rb][t][32] -> [t][rb][32]
-                aie.dma_bd(self.buf, offset = 0, len = self.n, dimensions = [(T, 32), (self.rbs, T * 32), (32, 1)])
+                aie.dma_bd(self.buf, offset = 0, transfer_len = self.n, sizes = [dim[0] for dim in [(T, 32), (self.rbs, T * 32), (32, 1)]], strides = [dim[1] for dim in [(T, 32), (self.rbs, T * 32), (32, 1)]])
                 lock_release(self.prod, 1)
                 aie.next_bd(block[3])
             with block[5]:

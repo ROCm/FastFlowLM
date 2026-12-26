@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -53,7 +53,7 @@ def flow_arch():
             mctx.parameter("qw_size", qw_size)
             mctx.parameter("q_size", q_size)
 
-            mctx.func("dequant", [mctx.w_ty, mctx.w_ty, mctx.qw_ty, mctx.qw_ty, mctx.L_ty])
+            mctx.func("dequant", [mctx.w_ty, mctx.w_ty, mctx.qw_ty, mctx.qw_ty, mctx.L_ty], link_with = "dequant.o")
 
             # for j in range(total_cols):
             #     memref.global_(f"w_out_{j}", T.memref(qw_size * 2048 * 2048 // 32 // 256, T.ui32()), sym_visibility = "public")
@@ -83,10 +83,12 @@ def flow_arch():
                 connect_dma(dequant_core[3][j], MT[j], 0, 5)
                 connect_dma(MT[j], IT[j], 5, 0)
 
+            # Upstream mlir-aie's shim_dma_allocation takes the shim tile itself in
+            # second place, in place of the trailing column number.
             for j in range(total_cols):
-                aie.shim_dma_allocation(f"wq_in_up_{j}", aie.DMAChannelDir.MM2S, 0, j)
-                aie.shim_dma_allocation(f"wq_in_down_{j}", aie.DMAChannelDir.MM2S, 1, j)
-                aie.shim_dma_allocation(f"w_out_{j}", aie.DMAChannelDir.S2MM, 0, j)
+                aie.shim_dma_allocation(f"wq_in_up_{j}", IT[j].tile, aie.DMAChannelDir.MM2S, 0)
+                aie.shim_dma_allocation(f"wq_in_down_{j}", IT[j].tile, aie.DMAChannelDir.MM2S, 1)
+                aie.shim_dma_allocation(f"w_out_{j}", IT[j].tile, aie.DMAChannelDir.S2MM, 0)
 
 
             # @aiex.runtime_sequence(

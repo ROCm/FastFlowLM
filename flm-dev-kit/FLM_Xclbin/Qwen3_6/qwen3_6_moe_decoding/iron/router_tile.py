@@ -1,6 +1,5 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
-from matplotlib.cbook import ls_mapper
 import numpy as np
 import sys
 import os
@@ -11,12 +10,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from constants import kv_out_pkt_id
 
 from utils import dma_port, mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
-from aie.extras.dialects.ext.arith import constant, index_cast
+from aie.extras.dialects.arith import constant, index_cast
 
 
 
@@ -127,7 +126,7 @@ class Router_tile(AIE_CT_IP):
             "zero_int32_1",[
                 self.ping_pong_ty
             ]
-        )
+        , link_with = link_with)
         self.router_func = ctx.func("router", [
            up_neighbor_hidden_state_in_buffer_ty, 
            up_neighbor_hidden_state_in_buffer_ty,
@@ -144,12 +143,12 @@ class Router_tile(AIE_CT_IP):
             np.int32, np.int32,
             np.int32, np.int32,
             self.ping_pong_ty
-        ])
+        ], link_with = link_with)
 
         self.__call__()
     
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             self.zero_func(self.router_weight_ping_pong_flag)
             for _ in range_(0xFFFFFFFF):
@@ -174,19 +173,19 @@ class Router_tile(AIE_CT_IP):
         def mem_dma_body(block):
 
 
-            s0 = aie.dma_start(aie.DMAChannelDir.S2MM, channel_index=self.CT_from_shimtile_control_bd_port, dest=block[1], chain=block[2])
+            s0 = aie.dma_start(aie.DMAChannelDir.S2MM, channel=self.CT_from_shimtile_control_bd_port, dest=block[1], chain=block[2])
             with block[1]:
                 lock_acquire(self.control_packet_in_prod_lock, value=1)
-                aie.dma_bd(self.CT_from_tile_control_buffer, offset=0, len=1,  # len=1 since we expect a single value per read to shimtile
+                aie.dma_bd(self.CT_from_tile_control_buffer, offset=0, transfer_len=1,  # len=1 since we expect a single value per read to shimtile
                         bd_id=self.CT_from_shimtile_control_bd_id)
                 lock_release(self.control_packet_in_con_lock,  value=1)
                 aie.next_bd(block[1])
             with block[2]:
-                s1 = aie.dma_start(aie.DMAChannelDir.MM2S, channel_index=self.CT_to_shimtile_control_bd_port, dest=block[3], chain=block[4])
+                s1 = aie.dma_start(aie.DMAChannelDir.MM2S, channel=self.CT_to_shimtile_control_bd_port, dest=block[3], chain=block[4])
             with block[3]:
                 lock_acquire(self.control_packet_out_con_lock,  value=1)
                 #NOTE: the len is something changes dynamicaly
-                aie.dma_bd(self.CT_to_tile_control_buffer, offset=0, len=1, #NOTE: for now
+                aie.dma_bd(self.CT_to_tile_control_buffer, offset=0, transfer_len=1, #NOTE: for now
                         bd_id=self.CT_to_shimtile_control_bd_id) 
                 lock_release(self.control_packet_out_prod_lock, value=1)
                 aie.next_bd(block[3])

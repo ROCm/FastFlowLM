@@ -173,10 +173,20 @@ bool DeepSeek_r1_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inp
         templated_text = this->apply_chat_template(messages);
     }
 
+    // The DeepSeek template writes a space for every non-system message before the BOS. A run of
+    // spaces is one token whose id grows with the turn count, so two turns of one conversation
+    // share no token prefix and the prefix cache never hits. Drop those spaces, keeping the BOS:
+    // that is the prompt this model has always seen, because the first token the code below used
+    // to remove was this whitespace, not the BOS. Text Completions does not render a template.
+    if (!meta_info.text_completion) {
+        const size_t first_char = templated_text.find_first_not_of(' ');
+        templated_text.erase(0, first_char == std::string::npos ? templated_text.size() : first_char);
+    }
     std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
-    // drop the leading BOS the template renders, as before; a Text Completions prompt
-    // that has none (add_bos_token false) keeps its first token
-    if (!tokens.empty() && tokens.front() == this->bos_token_id) tokens.erase(tokens.begin());
+    // a Text Completions prompt that carries no BOS (add_bos_token false) keeps its first token
+    if (meta_info.text_completion && !tokens.empty() && tokens.front() == this->bos_token_id) {
+        tokens.erase(tokens.begin());
+    }
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
     int restore_idx = -1;

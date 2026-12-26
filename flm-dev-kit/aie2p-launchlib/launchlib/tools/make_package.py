@@ -81,7 +81,7 @@ def txn_mlir(folder):
              if "runtime_sequence @configure" in open(p).read()]
     if len(found) != 1:
         sys.exit(f"{folder}: expected one MLIR with runtime_sequence @configure "
-                 f"(aiecc --aie-generate-txn), found {len(found)}")
+                 f"(aiecc --get-txn), found {len(found)}")
     return found[0]
 
 
@@ -105,7 +105,8 @@ def manifest(name, mlir):
     lines = [f"design {name}"]
     for ssa, col, row, attrs in re.findall(r"(%\w+) = aie\.tile\((\d+), (\d+)\)(.*)", text):
         tiles[ssa] = (int(col), int(row))
-        pkt = re.search(r"controller_id = #aie\.packet_info<pkt_type = \d+, pkt_id = (\d+)>", attrs)
+        # Upstream mlir-aie prints #aie.packet_info<pkt_id = N> (no pkt_type field).
+        pkt = re.search(r"controller_id = #aie\.packet_info<(?:pkt_type = \d+, )?pkt_id = (\d+)>", attrs)
         if pkt:
             lines.append(f"tile {col} {row} {pkt.group(1)}")
     for ssa in re.findall(r"= aie\.core\((%\w+)\)", text):
@@ -122,8 +123,14 @@ def manifest(name, mlir):
         if sym:
             lines.append("lock {} {} {} {} {}".format(sym.group(1), *tiles[ssa], lock_id,
                                                        init.group(1) if init else 0))
-    for sym, direction, channel, col in re.findall(r"aie\.shim_dma_allocation @(\w+)\((MM2S|S2MM), (\d+), (\d+)\)", text):
+    # Upstream mlir-aie: aie.shim_dma_allocation @sym(%tile, MM2S, chan) -- the tile is an
+    # operand and the column comes from it. The old form was @sym(MM2S, chan, col).
+    for sym, direction, channel, col in re.findall(
+            r"aie\.shim_dma_allocation @(\w+)\((MM2S|S2MM), (\d+), (\d+)\)", text):
         lines.append(f"alloc {sym} {direction.lower()} {channel} {col}")
+    for sym, ssa, direction, channel in re.findall(
+            r"aie\.shim_dma_allocation @(\w+)\((%\w+), (MM2S|S2MM), (\d+)\)", text):
+        lines.append(f"alloc {sym} {direction.lower()} {channel} {tiles[ssa][0]}")
     return "\n".join(lines) + "\n"
 
 
@@ -142,7 +149,7 @@ def objdump():
     return shutil.which("llvm-objdump")
 
 
-def census(prj, cores):
+def census(prj, cores, folder=None):
     """The manifest's census lines: per core, the locks its code acquires (see the top of this file)."""
     tool = objdump()
     if tool is None:
@@ -152,6 +159,15 @@ def census(prj, cores):
     lines = ["census objdump"]
     for col, row in cores:
         elf = os.path.join(prj, f"core_{col}_{row}.elf")
+        if not os.path.exists(elf):
+            # Upstream mlir-aie puts each core ELF in its own folder.
+            up = []
+            for root in (prj, folder):
+                if root:
+                    up += glob.glob(os.path.join(root, f"elfs_*_core_{col}_{row}",
+                                                 f"elfs_*_core_{col}_{row}.elf"))
+            if len(up) == 1:
+                elf = up[0]
         if not os.path.exists(elf):
             sys.exit(f"{prj}: no {os.path.basename(elf)} for the core ({col}, {row})")
         text = subprocess.run([tool, "-d", "--triple=aie2p", elf], capture_output=True, text=True, check=True).stdout
@@ -189,10 +205,14 @@ def package(name, folder, out):
         sys.exit(f"{folder}: expected at most one instruction stream (*insts*.bin), found {len(insts)}")
     if insts:
         shutil.copyfile(insts[0], os.path.join(dest, "insts.bin"))
-    text = manifest(name, os.path.join(prj, "input_with_addresses.mlir"))
+    iwa = os.path.join(prj, "input_with_addresses.mlir")
+    if not os.path.exists(iwa):
+        # Upstream aiecc writes it beside the xclbin (with --get-input-with-addresses).
+        iwa = os.path.join(folder, "input_with_addresses.mlir")
+    text = manifest(name, iwa)
     cores = [tuple(map(int, line.split()[1:])) for line in text.splitlines() if line.startswith("core ")]
     with open(os.path.join(dest, "manifest.txt"), "w") as f:
-        f.write(text + "".join(line + "\n" for line in census(prj, cores)))
+        f.write(text + "".join(line + "\n" for line in census(prj, cores, folder)))
     print(f"{name}: {dest}")
 
 

@@ -7,19 +7,20 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
-# Requested data-memory address of the per-core RTP buffer (see lm_head_tile below).
-# NOTE: this is only a hint. aie-assign-buffer-addresses re-packs the tile bank-aware
-# and overrides it -- with this hint the buffer actually lands at 49280. Always read the
-# real address back out of the build before setting final_scale_address in host/host.cpp:
-#   grep rtp_2_0 build/$(MODEL_TYPE)/bitstream/from_iron/lm_head.mlir.prj/input_with_addresses.mlir
-RTP_ADDRESS = 49152
+# Data-memory address of the per-core RTP buffer (see lm_head_tile below).
+# The engine writes final_scale here: FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:130
+# (lm_head_final_tune_address).
+# The old mlir-aie fork treated `address` as a hint and placed this buffer at
+# 49280 when asked for 49152. Upstream mlir-aie places a pinned buffer exactly,
+# so ask for 49280, the address the engine writes.
+RTP_ADDRESS = 49280
 
 # IT0's MM2S 0 carries two things, so both of its flows have to be packet-switched:
 # the x broadcast that every core needs, and column 0's second weight stream. Every
@@ -51,9 +52,8 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
     y_buffer_0 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_0_{ct_row}_{ct_col}")
     y_buffer_1 = aie.buffer(tile = ct, datatype = y_ty, name = f"y_1_{ct_row}_{ct_col}")
     # The host pokes final_scale straight into this buffer with seq->rtp_write(), so its
-    # address has to be known at host compile time. See RTP_ADDRESS above: the hint does
-    # not survive aie-assign-buffer-addresses, so host/host.cpp carries the address the
-    # allocator actually chose and must be re-checked whenever a buffer size changes.
+    # address has to be known at host compile time. See RTP_ADDRESS above; host/host.cpp
+    # and the engine carry the same number.
     rtp_buffer = aie.buffer(tile = ct, datatype = rtp_ty, name = f"rtp_{ct_row}_{ct_col}", address = RTP_ADDRESS)
     
     x_prod_lock = aie.lock(ct, lock_id = 0, init = 1)
@@ -63,14 +63,14 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
     y_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     y_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
     
-    @aie.core(ct, link_with = "qmm.o", stack_size = 1024 * 10)
+    @aie.core(ct, stack_size = 1024 * 10)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             qmm(y_buffer_0, y_buffer_1, w_buffer_0, w_buffer_1, x_buffer, rtp_buffer)
     
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -79,7 +79,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(w_prod_lock, 1)
@@ -94,7 +94,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
             
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
 
         with block[7]:
             lock_acquire(y_cons_lock, 1)
@@ -137,7 +137,7 @@ def _build_dma_chains(block, chains):
         def emit_start():
             aie.dma_start(
                 channel_dir = direction,
-                channel_index = channel,
+                channel = channel,
                 dest = block[bd_ids[ci][0]],
                 chain = nxt,
             )
@@ -155,7 +155,7 @@ def _build_dma_chains(block, chains):
                 if length is None:
                     aie.dma_bd(buf)
                 else:
-                    aie.dma_bd(buf, offset = offset, len = length)
+                    aie.dma_bd(buf, offset = offset, transfer_len = length)
                 lock_release(rel, 1)
                 aie.next_bd(block[bd_ids[ci][(bi + 1) % len(bds)]])
 

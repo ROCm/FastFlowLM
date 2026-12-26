@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -68,17 +68,25 @@ def flow_arch():
             mctx.parameter('DQ', DQ)
             mctx.parameter('G', G)
             mctx.parameter('HG', HG)
-            mctx.func("attn", [q_slice_ty, q_slice_ty, v_ty, v_ty, o_ty, o_ty, q_ty, s_ty, y_ty, L_ty, T.i32()])
+            mctx.func("attn", [q_slice_ty, q_slice_ty, v_ty, v_ty, o_ty, o_ty, q_ty, s_ty, y_ty, L_ty, T.i32()], link_with = "attn.o")
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(L * DQ, T.bf16()), sym_visibility = "public")
                 memref.global_(f"o_out_{j}", T.memref(L * DQ, T.bf16()), sym_visibility = "public")
 
             attn_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
+            # The gemma_embedding engine writes L into this RTP while the kernel
+            # runs, at a fixed address, on rows 2-4 of every column:
+            # FLM_DLL/detail/gemma_embedding/gemma_embedding_sequences.hpp:112
+            # writes lk_end_mha_address, declared 11776 at :105, inside
+            # gen_mha_engine_seq - the generator for attn_full_mask.xclbin.
+            # Without this pin upstream put it at 42848: a clean build on a stale
+            # L. --alloc-scheme=basic-sequential used to hold it in place.
+            lk_end_mha_address = 11776
             L_end_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_end_buffers.append(mctx.buffer(f"L_end_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    L_end_buffers.append(mctx.buffer(f"L_end_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = lk_end_mha_address))
 
             for j in range(total_cols):
                 for i in range(total_rows):

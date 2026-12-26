@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from ml_dtypes import bfloat16
 
 from utils import mlir_context, tile_with_location, connect_dma, dma_port, connect_port, lock_acquire, lock_release, comment_print, ShimTile
@@ -47,7 +47,9 @@ class proj_tile(AIE_CT_IP):
         self.x_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.x_slice_ty, name = f"x_1_{self.ct_row}_{self.ct_col}")
         self.w_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.linear_w_ty, name = f"w_1_{self.ct_row}_{self.ct_col}")
         self.y_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.m_pkt_ty, name = f"y_1_{self.ct_row}_{self.ct_col}")
-        self.L_buffer = ctx.buffer(f"RTP_PROJ_IS_ATTN_BUFFER_{self.ct_row}_{self.ct_col}", tile, ctx.data_tys["L_ty"], use_write_rtp = True)
+        # qwen2_npu_sequence.cpp:236 proj_addr (qwen2vl_npu_sequence.cpp:236 agrees).
+        proj_is_attn_rtp_address = 33280
+        self.L_buffer = ctx.buffer(f"RTP_PROJ_IS_ATTN_BUFFER_{self.ct_row}_{self.ct_col}", tile, ctx.data_tys["L_ty"], use_write_rtp = True, use_address = proj_is_attn_rtp_address)
         self.x_prod_lock = aie.lock(self.ct, lock_id = 0, init = 2)
         self.x_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
         self.w_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
@@ -56,19 +58,19 @@ class proj_tile(AIE_CT_IP):
         self.y_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
         self.rtp_available_lock = aie.lock(self.ct, lock_id = 6, init = 0)
          
-        self.proj = ctx.func("proj", [self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, ctx.L_ty])
+        self.proj = ctx.func("proj", [self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, ctx.L_ty], link_with = self.link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.proj(self.y_buffer_0, self.w_buffer_0, self.x_buffer_0, self.y_buffer_1, self.w_buffer_1, self.x_buffer_1, self.L_buffer)
         
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
                 aie.dma_bd(self.x_buffer_0)
@@ -82,7 +84,7 @@ class proj_tile(AIE_CT_IP):
                 aie.next_bd(block[1])
             
             with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
             
             with block[4]:
                 lock_acquire(self.w_prod_lock, 1)
@@ -97,17 +99,17 @@ class proj_tile(AIE_CT_IP):
                 aie.next_bd(block[4])
 
             with block[6]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[7], chain = block[9])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[7], chain = block[9])
                 
             with block[7]: # x, to mt
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 14, len = self.m + 2)
+                aie.dma_bd(self.y_buffer_0, offset = 14, transfer_len = self.m + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[8])
 
             with block[8]: # w, to mt
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 14, len = self.m + 2)
+                aie.dma_bd(self.y_buffer_1, offset = 14, transfer_len = self.m + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[7])
 
@@ -152,13 +154,13 @@ class proj_assemble_col(AIE_MT_IP):
             s0 = aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.y_prod_lock_0, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 0, len = self.m + 2)
+                aie.dma_bd(self.y_buffer_0, offset = 0, transfer_len = self.m + 2)
                 lock_release(self.y_prod_lock_1, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.y_prod_lock_0, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 0, len = self.m + 2)
+                aie.dma_bd(self.y_buffer_1, offset = 0, transfer_len = self.m + 2)
                 lock_release(self.y_prod_lock_1, 1)
                 aie.next_bd(block[1])
                 
@@ -167,13 +169,13 @@ class proj_assemble_col(AIE_MT_IP):
             
             with block[4]:
                 lock_acquire(self.y_prod_lock_1, 1)
-                aie.dma_bd(self.y_buffer_0, offset = self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_0, offset = self.m + 2, transfer_len = self.m)
                 lock_release(self.y_prod_lock_2, 1)
                 aie.next_bd(block[5])
                 
             with block[5]:
                 lock_acquire(self.y_prod_lock_1, 1)
-                aie.dma_bd(self.y_buffer_1, offset = self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_1, offset = self.m + 2, transfer_len = self.m)
                 lock_release(self.y_prod_lock_2, 1)
                 aie.next_bd(block[4])
                 
@@ -182,13 +184,13 @@ class proj_assemble_col(AIE_MT_IP):
             
             with block[7]:
                 lock_acquire(self.y_prod_lock_2, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 2 * self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_0, offset = 2 * self.m + 2, transfer_len = self.m)
                 lock_release(self.y_prod_lock_3, 1)
                 aie.next_bd(block[8])
 
             with block[8]:
                 lock_acquire(self.y_prod_lock_2, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 2 * self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_1, offset = 2 * self.m + 2, transfer_len = self.m)
                 lock_release(self.y_prod_lock_3, 1)
                 aie.next_bd(block[7])
 
@@ -197,13 +199,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[10]:
                 lock_acquire(self.y_prod_lock_3, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 3 * self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_0, offset = 3 * self.m + 2, transfer_len = self.m)
                 lock_release(self.y_cons_lock, 1)
                 aie.next_bd(block[11])
 
             with block[11]:
                 lock_acquire(self.y_prod_lock_3, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 3 * self.m + 2, len = self.m)
+                aie.dma_bd(self.y_buffer_1, offset = 3 * self.m + 2, transfer_len = self.m)
                 lock_release(self.y_cons_lock, 1)
                 aie.next_bd(block[10])
                 
@@ -212,13 +214,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[13]:
                 lock_acquire(self.w_p0_prod_lock, 1)
-                aie.dma_bd(self.w_buffer_0, offset = 0, len = 2 * self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = 0, transfer_len = 2 * self.w_block_size)
                 lock_release(self.w_p0_cons_lock_0, 1)
                 aie.next_bd(block[14])
                 
             with block[14]:
                 lock_acquire(self.w_p0_prod_lock, 1)
-                aie.dma_bd(self.w_buffer_1, offset = 0, len = 2 * self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = 0, transfer_len = 2 * self.w_block_size)
                 lock_release(self.w_p0_cons_lock_0, 1)
                 aie.next_bd(block[13])
 
@@ -227,13 +229,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[16]:
                 lock_acquire(self.w_p0_cons_lock_0, 1)
-                aie.dma_bd(self.w_buffer_0, offset = 0, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = 0, transfer_len = self.w_block_size)
                 lock_release(self.w_p0_cons_lock_1, 1)
                 aie.next_bd(block[17])
 
             with block[17]:
                 lock_acquire(self.w_p0_cons_lock_0, 1)
-                aie.dma_bd(self.w_buffer_1, offset = 0, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = 0, transfer_len = self.w_block_size)
                 lock_release(self.w_p0_cons_lock_1, 1)
                 aie.next_bd(block[16])
 
@@ -242,13 +244,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[19]:
                 lock_acquire(self.w_p0_cons_lock_1, 1)
-                aie.dma_bd(self.w_buffer_0, offset = self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p0_prod_lock, 1)
                 aie.next_bd(block[20])
                 
             with block[20]:
                 lock_acquire(self.w_p0_cons_lock_1, 1)
-                aie.dma_bd(self.w_buffer_1, offset = self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p0_prod_lock, 1)
                 aie.next_bd(block[19])
 
@@ -257,13 +259,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[22]:
                 lock_acquire(self.w_p1_cons_lock_0, 1)
-                aie.dma_bd(self.w_buffer_0, offset = 2 * self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = 2 * self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p1_cons_lock_1, 1)
                 aie.next_bd(block[23])
 
             with block[23]:
                 lock_acquire(self.w_p1_cons_lock_0, 1)
-                aie.dma_bd(self.w_buffer_1, offset = 2 * self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = 2 * self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p1_cons_lock_1, 1)
                 aie.next_bd(block[22])
                 
@@ -272,13 +274,13 @@ class proj_assemble_col(AIE_MT_IP):
 
             with block[25]:
                 lock_acquire(self.w_p1_cons_lock_1, 1)
-                aie.dma_bd(self.w_buffer_0, offset = 3 * self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = 3 * self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p1_prod_lock, 1)
                 aie.next_bd(block[26])
 
             with block[26]:
                 lock_acquire(self.w_p1_cons_lock_1, 1)
-                aie.dma_bd(self.w_buffer_1, offset = 3 * self.w_block_size, len = self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = 3 * self.w_block_size, transfer_len = self.w_block_size)
                 lock_release(self.w_p1_prod_lock, 1)
                 aie.next_bd(block[25])
 
@@ -302,13 +304,13 @@ class proj_assemble_col(AIE_MT_IP):
             
             with block[31]:
                 lock_acquire(self.w_p1_prod_lock, 1)
-                aie.dma_bd(self.w_buffer_0, offset = 2 * self.w_block_size, len = 2 * self.w_block_size)
+                aie.dma_bd(self.w_buffer_0, offset = 2 * self.w_block_size, transfer_len = 2 * self.w_block_size)
                 lock_release(self.w_p1_cons_lock_0, 1)
                 aie.next_bd(block[32])
                 
             with block[32]:
                 lock_acquire(self.w_p1_prod_lock, 1)
-                aie.dma_bd(self.w_buffer_1, offset = 2 * self.w_block_size, len = 2 * self.w_block_size)
+                aie.dma_bd(self.w_buffer_1, offset = 2 * self.w_block_size, transfer_len = 2 * self.w_block_size)
                 lock_release(self.w_p1_cons_lock_0, 1)
                 aie.next_bd(block[31])
 
@@ -351,13 +353,13 @@ class proj_assemble(AIE_MT_IP):
             s0 = aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.m_prod_lock_0, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 0, len = 4 * self.m + 2)
+                aie.dma_bd(self.y_buffer_0, offset = 0, transfer_len = 4 * self.m + 2)
                 lock_release(self.m_prod_lock_1, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.m_prod_lock_0, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 0, len = 4 * self.m + 2)
+                aie.dma_bd(self.y_buffer_1, offset = 0, transfer_len = 4 * self.m + 2)
                 lock_release(self.m_prod_lock_1, 1)
                 aie.next_bd(block[1])
 
@@ -366,13 +368,13 @@ class proj_assemble(AIE_MT_IP):
 
             with block[4]:
                 lock_acquire(self.m_prod_lock_1, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 4 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_0, offset = 4 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_prod_lock_2, 1)
                 aie.next_bd(block[5])
 
             with block[5]:
                 lock_acquire(self.m_prod_lock_1, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 4 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_1, offset = 4 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_prod_lock_2, 1)
                 aie.next_bd(block[4])
 
@@ -382,13 +384,13 @@ class proj_assemble(AIE_MT_IP):
 
             with block[7]:
                 lock_acquire(self.m_prod_lock_2, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 8 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_0, offset = 8 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_prod_lock_3, 1)
                 aie.next_bd(block[8])
 
             with block[8]:
                 lock_acquire(self.m_prod_lock_2, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 8 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_1, offset = 8 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_prod_lock_3, 1)
                 aie.next_bd(block[7])
 
@@ -398,13 +400,13 @@ class proj_assemble(AIE_MT_IP):
 
             with block[10]:
                 lock_acquire(self.m_prod_lock_3, 1)
-                aie.dma_bd(self.y_buffer_0, offset = 12 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_0, offset = 12 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_cons_lock, 1)
                 aie.next_bd(block[11])
 
             with block[11]:
                 lock_acquire(self.m_prod_lock_3, 1)
-                aie.dma_bd(self.y_buffer_1, offset = 12 * self.m + 2, len = 4 * self.m)
+                aie.dma_bd(self.y_buffer_1, offset = 12 * self.m + 2, transfer_len = 4 * self.m)
                 lock_release(self.m_cons_lock, 1)
                 aie.next_bd(block[10])
 

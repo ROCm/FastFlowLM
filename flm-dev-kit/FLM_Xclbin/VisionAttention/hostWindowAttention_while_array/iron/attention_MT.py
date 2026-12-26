@@ -7,13 +7,11 @@ import sys
 from ml_dtypes import bfloat16
 
 from aie.extras.context import mlir_mod_ctx
-from pyparsing import col
 
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -27,15 +25,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 
@@ -79,7 +77,7 @@ def setup_MT_configure(
     
     row = 1  #fixed for MT
     
-    MT_core = tile(col,row, allocation_scheme="basic-sequential")
+    MT_core = tile(col,row)
         
     MT_q_buffer = [
         buffer(MT_core, datatype=MT_q_ty),
@@ -166,24 +164,24 @@ def setup_MT_configure(
         s0 = dma_start(DMAChannelDir.S2MM, 0, dest=block[1], chain=block[3])
         with block[1]: # receive the q block from shimtile for all CTs in the column
             use_lock(MT_q_prod_lock_ping, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_q_buffer[0], offset=0, len= MT_q_len, dimensions=shm_to_mt_q_reorder)
+            dma_bd(MT_q_buffer[0], offset=0, transfer_len= MT_q_len, sizes = [dim[0] for dim in shm_to_mt_q_reorder], strides = [dim[1] for dim in shm_to_mt_q_reorder])
             use_lock(MT_q_con_lock_ping, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[2])
         with block[2]:
             use_lock(MT_q_prod_lock_pong, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_q_buffer[1], offset=0, len= MT_q_len, dimensions=shm_to_mt_q_reorder)
+            dma_bd(MT_q_buffer[1], offset=0, transfer_len= MT_q_len, sizes = [dim[0] for dim in shm_to_mt_q_reorder], strides = [dim[1] for dim in shm_to_mt_q_reorder])
             use_lock(MT_q_con_lock_pong, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[1])
         with block[3]:
             s1 = dma_start(DMAChannelDir.S2MM, 1, dest=block[4], chain=block[6])
         with block[4]:
             use_lock(MT_k_v_prod_lock_ping, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_k_v_buffer[0], offset=0, len=MT_k_len+MT_v_len, dimensions=shm_to_mt_k_v_reorder)
+            dma_bd(MT_k_v_buffer[0], offset=0, transfer_len=MT_k_len+MT_v_len, sizes = [dim[0] for dim in shm_to_mt_k_v_reorder], strides = [dim[1] for dim in shm_to_mt_k_v_reorder])
             use_lock(MT_k_v_con_lock_ping, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[5])
         with block[5]:
             use_lock(MT_k_v_prod_lock_pong, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_k_v_buffer[1], offset=0, len=MT_k_len+MT_v_len, dimensions=shm_to_mt_k_v_reorder)
+            dma_bd(MT_k_v_buffer[1], offset=0, transfer_len=MT_k_len+MT_v_len, sizes = [dim[0] for dim in shm_to_mt_k_v_reorder], strides = [dim[1] for dim in shm_to_mt_k_v_reorder])
             use_lock(MT_k_v_con_lock_pong, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[4])    
         with block[6]:
@@ -191,12 +189,12 @@ def setup_MT_configure(
             s2 = dma_start(DMAChannelDir.S2MM, 2, dest=block[7], chain=block[9])
         with block[7]:
             use_lock(MT_o_prod_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[0], offset=0, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[0], offset=0, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_ping, LockAction.Release, value=1)
             next_bd(block[8])
         with block[8]:
             use_lock(MT_o_prod_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[1], offset=0, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[1], offset=0, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_pong, LockAction.Release, value=1)
             next_bd(block[7])
         with block[9]:
@@ -204,12 +202,12 @@ def setup_MT_configure(
             s2 =dma_start(DMAChannelDir.S2MM, 3, dest=block[10], chain=block[12])
         with block[10]:
             use_lock(MT_o_prod_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_ping, LockAction.Release, value=1)
             next_bd(block[11])
         with block[11]:
             use_lock(MT_o_prod_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_pong, LockAction.Release, value=1)
             next_bd(block[10])
         with block[12]:
@@ -217,12 +215,12 @@ def setup_MT_configure(
             s2 =dma_start(DMAChannelDir.S2MM, 4, dest=block[13], chain=block[15])
         with block[13]:
             use_lock(MT_o_prod_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT*2, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT*2, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_ping, LockAction.Release, value=1)
             next_bd(block[14])
         with block[14]:
             use_lock(MT_o_prod_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT*2, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT*2, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_pong, LockAction.Release, value=1)
             next_bd(block[13])
         with block[15]:
@@ -230,114 +228,114 @@ def setup_MT_configure(
             s2 =dma_start(DMAChannelDir.S2MM, 5, dest=block[16], chain=block[18])
         with block[16]:
             use_lock(MT_o_prod_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT*3, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[0], offset=MT_o_len_per_CT*3, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_ping, LockAction.Release, value=1)
             next_bd(block[17])
         with block[17]:            
             use_lock(MT_o_prod_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT*3, len=MT_o_len_per_CT, dimensions=CT_to_mt_O_reorder)
+            dma_bd(MT_o_buffer[1], offset=MT_o_len_per_CT*3, transfer_len=MT_o_len_per_CT, sizes = [dim[0] for dim in CT_to_mt_O_reorder], strides = [dim[1] for dim in CT_to_mt_O_reorder])
             use_lock(MT_o_con_lock_pong, LockAction.Release, value=1)
             next_bd(block[16])                    
         with block[18]:
             # send O to shimtile as final output
-            s3 = dma_start(DMAChannelDir.MM2S, channel_index=0, dest=block[19], chain=block[21])
+            s3 = dma_start(DMAChannelDir.MM2S, channel=0, dest=block[19], chain=block[21])
         with block[19]:
             use_lock(MT_o_con_lock_ping, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_o_buffer[0], offset=0, len=MT_o_len)
+            dma_bd(MT_o_buffer[0], offset=0, transfer_len=MT_o_len)
             use_lock(MT_o_prod_lock_ping, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[20])
         with block[20]:
             use_lock(MT_o_con_lock_pong, LockAction.AcquireGreaterEqual, value=NUM_OF_CT)
-            dma_bd(MT_o_buffer[1], offset=0, len=MT_o_len)
+            dma_bd(MT_o_buffer[1], offset=0, transfer_len=MT_o_len)
             use_lock(MT_o_prod_lock_pong, LockAction.Release, value=NUM_OF_CT)
             next_bd(block[19])
         with block[21]:
             # Send Q, K, V to CT_0_2
-            s4 = dma_start(DMAChannelDir.MM2S, channel_index=2, dest=block[22], chain=block[26])
+            s4 = dma_start(DMAChannelDir.MM2S, channel=2, dest=block[22], chain=block[26])
         with block[22]:
             use_lock(MT_q_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[0], offset=0, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[0], offset=0, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_ping, LockAction.Release, value=1)
             next_bd(block[23])
         with block[23]:
             use_lock(MT_k_v_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[0], offset=0, len=MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[0], offset=0, transfer_len=MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_ping, LockAction.Release,value=1)
             next_bd(block[24])
         with block[24]:
             use_lock(MT_q_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[1], offset=0, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[1], offset=0, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[25])
         with block[25]:
             use_lock(MT_k_v_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[1], offset=0, len= MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[1], offset=0, transfer_len= MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[22])
         with block[26]:
-            s4 = dma_start(DMAChannelDir.MM2S, channel_index=3, dest=block[27], chain=block[31])
+            s4 = dma_start(DMAChannelDir.MM2S, channel=3, dest=block[27], chain=block[31])
         with block[27]:
             use_lock(MT_q_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[0], offset=MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[0], offset=MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_ping, LockAction.Release, value=1)
             next_bd(block[28])
         with block[28]:
             use_lock(MT_k_v_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[0], offset=MT_k_len_per_CT, len=MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[0], offset=MT_k_len_per_CT, transfer_len=MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_ping, LockAction.Release,value=1)
             next_bd(block[29])
         with block[29]:
             use_lock(MT_q_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[1], offset=MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[1], offset=MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[30])
         with block[30]:
             use_lock(MT_k_v_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[1], offset=MT_k_len_per_CT, len= MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[1], offset=MT_k_len_per_CT, transfer_len= MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[27])            
         with block[31]:
-            s4 = dma_start(DMAChannelDir.MM2S, channel_index=4, dest=block[32], chain=block[36])
+            s4 = dma_start(DMAChannelDir.MM2S, channel=4, dest=block[32], chain=block[36])
         with block[32]:
             use_lock(MT_q_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[0], offset=2*MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[0], offset=2*MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_ping, LockAction.Release, value=1)
             next_bd(block[33])
         with block[33]:
             use_lock(MT_k_v_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[0], offset=2*MT_k_len_per_CT, len=MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[0], offset=2*MT_k_len_per_CT, transfer_len=MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_ping, LockAction.Release,value=1)
             next_bd(block[34])
         with block[34]:
             use_lock(MT_q_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[1], offset=2*MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[1], offset=2*MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[35])
         with block[35]:
             use_lock(MT_k_v_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[1], offset=2*MT_k_len_per_CT, len= MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[1], offset=2*MT_k_len_per_CT, transfer_len= MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[32])                        
         with block[36]:
-            s4 = dma_start(DMAChannelDir.MM2S, channel_index=5,dest=block[37], chain=block[41])
+            s4 = dma_start(DMAChannelDir.MM2S, channel=5,dest=block[37], chain=block[41])
         with block[37]:
             use_lock(MT_q_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[0], offset=3*MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[0], offset=3*MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_ping, LockAction.Release, value=1)
             next_bd(block[38])
         with block[38]:
             use_lock(MT_k_v_con_lock_ping, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[0], offset=3*MT_k_len_per_CT, len=MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[0], offset=3*MT_k_len_per_CT, transfer_len=MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_ping, LockAction.Release,value=1)
             next_bd(block[39])
         with block[39]:
             use_lock(MT_q_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_q_buffer[1], offset=3*MT_q_len_per_CT, len=MT_q_len_per_CT)
+            dma_bd(MT_q_buffer[1], offset=3*MT_q_len_per_CT, transfer_len=MT_q_len_per_CT)
             use_lock(MT_q_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[40])
         with block[40]:
             use_lock(MT_k_v_con_lock_pong, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_k_v_buffer[1], offset=3*MT_k_len_per_CT, len= MT_k_v_len_per_CT, dimensions=mt_k_v_to_per_CT)
+            dma_bd(MT_k_v_buffer[1], offset=3*MT_k_len_per_CT, transfer_len= MT_k_v_len_per_CT, sizes = [dim[0] for dim in mt_k_v_to_per_CT], strides = [dim[1] for dim in mt_k_v_to_per_CT])
             use_lock(MT_k_v_prod_lock_pong, LockAction.Release, value=1)
             next_bd(block[37])
         with block[41]:

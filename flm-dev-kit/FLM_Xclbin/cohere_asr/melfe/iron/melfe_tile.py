@@ -2,7 +2,7 @@
 # Portions of this file consist of AI-generated content.
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release
 
 BLK_WORDS = 1024           # a DMA buffer: 4 KB
@@ -35,7 +35,7 @@ def melfe_cu(tile: tile_with_location, mctx: mlir_context):
     n_cons = aie.lock(ct, lock_id = 7, init = 0)
     aie.lock(ct, lock_id = 8, init = 0)   # rtp sync: the host sets it to 1 once the call's RTPs are written
 
-    @aie.core(ct, link_with = "melfe.o", stack_size = 1024*8)
+    @aie.core(ct, stack_size = 1024*8)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             melfe(a_buffers[0], a_buffers[1], b_buffers[0], b_buffers[1], x_buffers[0], x_buffers[1], n_buffers[0], n_buffers[1],
@@ -47,12 +47,12 @@ def melfe_cu(tile: tile_with_location, mctx: mlir_context):
         S2MM, MM2S = aie.DMAChannelDir.S2MM, aie.DMAChannelDir.MM2S
         chans = [(S2MM, 0, a_buffers, a_prod, a_cons), (S2MM, 1, b_buffers, b_prod, b_cons),
                  (MM2S, 0, x_buffers, x_cons, x_prod), (MM2S, 1, n_buffers, n_cons, n_prod)]
-        aie.dma_start(channel_dir = chans[0][0], channel_index = chans[0][1], dest = block[1], chain = block[3])
+        aie.dma_start(channel_dir = chans[0][0], channel = chans[0][1], dest = block[1], chain = block[3])
         for c, (direction, index, bufs, take, give) in enumerate(chans):
             base = 3 * c
             if c > 0:
                 with block[base]:
-                    aie.dma_start(channel_dir = direction, channel_index = index, dest = block[base + 1], chain = block[base + 3])
+                    aie.dma_start(channel_dir = direction, channel = index, dest = block[base + 1], chain = block[base + 3])
             for k in range(2):
                 with block[base + 1 + k]:
                     lock_acquire(take, 1)

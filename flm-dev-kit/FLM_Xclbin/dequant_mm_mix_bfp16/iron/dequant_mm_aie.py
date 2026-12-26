@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -72,17 +72,39 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_e.o")
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_o.o")
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             K_div_k_buffers = []
             rtp_activate_buffers = []
 
+            # The qwen3_asr engine writes these two RTPs while the kernel runs,
+            # at addresses compiled into it. Rows 2 and 4 take the "even" pair,
+            # rows 3 and 5 the "odd" pair. Three sources agree:
+            #   FLM_DLL/detail/qwen3_asr_npu/prefill/qwen3_asr_prefill_seq.hpp
+            #     :135-138 rtp_write(tile, base, ...) / rtp_write(tile, act, 0),
+            #     with base and act chosen by row parity at :133-134. The same
+            #     engine drives r2t2_switches' mm app (qwen3_asr_launch.hpp).
+            #   this unit's own host/seq_gen.hpp:13-16
+            #     CT_rtp_address_even_row  = 53760
+            #     act_rtp_address_even_row = 53824
+            #     CT_rtp_address_odd_row   = 61952
+            #     act_rtp_address_odd_row  = 62016
+            #   FLM_Xclbin/rtp_addresses.lock.txt, [xclbins-dequant_mm_mix_bfp16],
+            #     all 64 buffers, which is where the row parity is plainest.
+            # The old build kept them in place with --alloc-scheme=basic-
+            # sequential, which upstream mlir-aie removed, so pin them.
+            rtp_even_odd = {
+                "K_div_k_even": 53760, "rtp_act_even": 53824,
+                "K_div_k_odd":  61952, "rtp_act_odd":  62016,
+            }
+
             for i in range(total_rows):
                 for j in range(total_cols):
-                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
-                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    parity = "even" if mm_core[i][j].row % 2 == 0 else "odd"
+                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = rtp_even_odd[f"K_div_k_{parity}"]))
+                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = rtp_even_odd[f"rtp_act_{parity}"]))
 
             for j in range(total_cols):
                 for i in range(total_rows // 2):

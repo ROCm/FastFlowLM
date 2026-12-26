@@ -110,7 +110,11 @@ static inline __attribute__((always_inline)) void
 dq_q_g(aie::block_vector_output_buffer_stream<bfp16ebs8, 64> &wo, const uint4 *qs, const bf16 *__restrict tab) {
     const aie::vector<uint8, 64> bias = aie::broadcast<uint8, 64>(0x43);
     const aie::vector<bf16, 64> c128 = aie::broadcast<bf16, 64>(bfloat16(128.0f));
-#pragma clang loop unroll(full)
+    // Keep this loop rolled. Unrolled, all 16 tiles of a group are in flight at once and the
+    // bfp16 output stream's two block registers are pushed to the stack: 256 bytes that the
+    // tile has not got (dq_half2 wants 1216 bytes of stack instead of 960). The arithmetic and
+    // the store order are the same either way.
+#pragma clang loop unroll(disable)
     for (int kt = 0; kt < 4; kt++) {
         aie::vector<uint8, 128> p = aie::vector_cast<uint8>(aie::load_v<256>(qs + kt * 128));   // a uint4 pointer steps in bytes, as in qs += 128
         auto e = aie::interleave_unzip(p.extract<64>(0), p.extract<64>(1), 4);

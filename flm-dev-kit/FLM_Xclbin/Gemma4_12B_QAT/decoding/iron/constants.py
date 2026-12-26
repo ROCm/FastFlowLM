@@ -34,3 +34,16 @@ ModelArchNames: dict[ModelArch, str] = {
     ModelArch.GEMMA4_E4B: "GEMMA4_E4B",
     ModelArch.GEMMA4_12B: "GEMMA4_12B",
 }
+
+# RTP addresses the engine writes while layer.xclbin runs:
+# FLM_DLL/detail/gemma4_12b_npu/gemma4_12b_npu_sequence.hpp:120-131 (rtp_addresses).
+# The old build left them there by luck of the allocator. Upstream mlir-aie's
+# allocator places them elsewhere, so the IRON pins them.
+RTP_ADDRESS = {
+    "l_qk": 57344,
+    "l_kv": 14976,
+    "swa_l_qk": 9216,
+    "swa_l_kv": 40960,
+    "proj_swa": 33280,
+    "rms_swa": 11776,
+}

@@ -1,7 +1,6 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 from typing import ValuesView
-from matplotlib.pylab import uint
 import numpy as np
 import sys
 from ml_dtypes import bfloat16
@@ -9,9 +8,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -25,24 +23,24 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 import struct
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -241,19 +239,24 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
 
               
             #AIE CORE FUNCTION declaration
+            # Upstream mlir-aie names the kernel object on external_func, not on
+            # the core. zero_int32_1 and remove_hidden_state_padding get none
+            # on purpose: zero_int32_1 is defined in kernel/common_external.hpp
+            # so every object already has it, and no core calls
+            # remove_hidden_state_padding at all.
             ctx.func("rms_residual", [ctx.rms_residual_out_padded_ty, 
                                       ctx.x_ty, ctx.x_ty, ctx.x_ty,
                                       ctx.rms_w_ty, ctx.rms_w_ty,
                                       ctx.x_ty, ctx.x_ty, ctx.x_ty,
                                       np.int32, np.int32,
                                       ctx.ping_pong_ty, ctx.ping_pong_ty, ctx.proj_rtp_ty
-                                      ])
+                                      ], link_with = "rms_residual.o")
             ctx.func("zero_int32_1", [ctx.ping_pong_ty])
             ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, 
                               ctx.project_acc_ty, ctx.ping_pong_ty, ctx.ping_pong_ty, ctx.proj_rtp_ty]
                               # Peano: the MXFP4 LUTs are buffers, see proj_tile.py
-                              + ([] if ENABLE_CHESSCC else [ctx.mxfp4_lut_ty, ctx.mxfp4_lut_ty]))
-            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty])
+                              + ([] if ENABLE_CHESSCC else [ctx.mxfp4_lut_ty, ctx.mxfp4_lut_ty]), link_with = "proj.o")
+            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty], link_with = "rope.o")
             ctx.func("remove_hidden_state_padding", [ctx.x_ty, ctx.rms_residual_out_padded_ty])
             
             #router functions
@@ -266,7 +269,7 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
                         ctx.ping_pong_ty,
                         
  
-                     ])
+                     ], link_with = "gptoss_moe_router_master.o")
             
             ctx.func("MVM_bf16_block_32_64_16_with_bias_slave",[
                 ctx.router_weight_ty, ctx.router_weight_ty,
@@ -274,7 +277,7 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
                 ctx.router_score_acc_ty,
                 ctx.ping_pong_ty
                 
-            ])
+            ], link_with = "gptoss_moe_router_slave.o")
             ctx.func("select_top_k_with_index", [
                 ctx.router_top_k_value_ty,
                 ctx.router_score_ty,
@@ -289,16 +292,16 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
                 np.int32, np.int32,
                 np.int32,
                 ctx.down_res_ty, ctx.rms_residual_out_padded_ty
-            ])
+            ], link_with = "gptoss_moe_router_slave.o")
             
             ctx.func( "gelu", [
                 ctx.hid_ty, ctx.hid_ty,
                 ctx.ug_ty, ctx.ug_ty,
                 ctx.ping_pong_ty, ctx.ping_pong_ty,
                 np.int32
-            ])
-            ctx.func("attn_qk", [ctx.attn_q_ty, ctx.attn_q_ty, ctx.attn_k_ty, ctx.attn_k_ty, ctx.attn_s_ty, ctx.attn_s_ty, sink_ty, L_ty])
-            ctx.func("attn_kv", [ctx.attn_s_ty, ctx.attn_s_ty, ctx.attn_v_ty, ctx.attn_v_ty, ctx.attn_o_ty, ctx.attn_o_ty, ctx.attn_y_ty, sink_ty, L_ty])
+            ], link_with = "gelu.o")
+            ctx.func("attn_qk", [ctx.attn_q_ty, ctx.attn_q_ty, ctx.attn_k_ty, ctx.attn_k_ty, ctx.attn_s_ty, ctx.attn_s_ty, sink_ty, L_ty], link_with = "attn_qk.o")
+            ctx.func("attn_kv", [ctx.attn_s_ty, ctx.attn_s_ty, ctx.attn_v_ty, ctx.attn_v_ty, ctx.attn_o_ty, ctx.attn_o_ty, ctx.attn_y_ty, sink_ty, L_ty], link_with = "attn_kv.o")
 
             def floats_to_upper16_hex(float_list):
                 """
@@ -317,9 +320,15 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
             attn_qk_cores = [CT[0][0], CT[2][0], CT[0][7], CT[2][7]]
             attn_kv_cores = [CT[1][0], CT[3][0], CT[1][7], CT[3][7]]
             L_buffers = []
+            # FLM_DLL/detail/gpt_oss_npu/gpt_oss_npu_sequence.cpp:429-430 sets
+            # L_qk_addr = 20480 and L_kv_addr = 51200 and writes them at :533
+            # and :534. The old build kept the buffers there by luck of
+            # --alloc-scheme=basic-sequential, which upstream mlir-aie removed.
+            l_qk_address = 20480
+            l_kv_address = 51200
             for i in range(len(attn_qk_cores)):
-                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True))
-                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True))
+                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True, address = l_qk_address))
+                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True, address = l_kv_address))
                 
             attn_memtile(MT[0], ctx)
             attn_memtile(MT[7], ctx)
@@ -423,17 +432,19 @@ def flow_arch(model_type: str = "GPTOSS_20B"):
             # setup control packet for router to control
             for idx, val in enumerate(IT_CONTROL_packet_list):
                 if val != -1:
+                    # Upstream mlir-aie's packetflow takes one `dests` list of
+                    # dicts in place of the old dest / dest_port / dest_channel.
                     packetflow(
                         val, 
                         router_slave.tile, WireBundle.DMA, CT_to_shimtile_control_bd_port,
-                        IT[idx].tile, WireBundle.TileControl, 0
+                        [{"dest": IT[idx].tile, "port": WireBundle.TileControl, "channel": 0}]
                     )
             for idx, val in enumerate(IT_CONTRO_response_list):
                 if val != -1:
                     packetflow(
                         val, 
                         IT[idx].tile, WireBundle.TileControl, 0,
-                        router_slave.tile, WireBundle.DMA, CT_from_shimtile_control_bd_port
+                        [{"dest": router_slave.tile, "port": WireBundle.DMA, "channel": CT_from_shimtile_control_bd_port}]
                     )
      
      

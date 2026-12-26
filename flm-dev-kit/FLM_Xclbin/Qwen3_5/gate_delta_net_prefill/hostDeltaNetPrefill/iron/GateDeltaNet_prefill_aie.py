@@ -7,14 +7,12 @@ import sys
 from ml_dtypes import bfloat16
 
 from aie.extras.context import mlir_mod_ctx
-from pyparsing import C, col
 
 
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -28,15 +26,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 from GateDeltaNet_prefill_CT import setup_CT
 from GateDeltaNet_prefill_MT import setup_MT
@@ -157,12 +155,14 @@ def gateDeltaNetPrefill(
                 np.int32, np.int32, # K prod, con lock
                 np.int32, np.int32, # V prod, con lock
                 np.int32, np.int32 # output/S_out_chunk prod, con lock
-            ]
-            
+            ],
+            # Upstream mlir-aie takes the object file here, not on the core.
+            # Both of this unit's external functions live in the same object.
+            link_with = link_o_name
         )
         zero_int_func = external_func("zero_int32_array", inputs=[
             ping_pong_ty, np.int32
-        ])
+        ], link_with = link_o_name)
 
         
         CT_columns = []
@@ -255,13 +255,22 @@ def gateDeltaNetPrefill(
             
             
                 
-            memref.global_(S_IN_SHM_Str, T.memref(DK*DV, T.i32()), sym_visibility="public")
-            memref.global_(QKV_ALPHA_BETA_IN_SHM_Str, T.memref(Q_K_V_size_bf16*3, T.bf16()  ), sym_visibility="public")
-            memref.global_(O_S_OUTPUT_SHM_Str, T.memref(Q_K_V_size_bf16, T.bf16()  ), sym_visibility="public")
+            # Upstream mlir-aie rejects two symbols with one name, and
+            # aie.shim_dma_allocation is now a symbol too. These three globals only
+            # declare a shape; nothing refers to them (this design has no
+            # aiex.runtime_sequence - the host drives the shim DMAs). So give them a
+            # suffix and leave the shim allocation names, which are the functional
+            # ones, exactly as they were. Upstream's own lowering does the mirror of
+            # this: it suffixes the allocation with "__shim_alloc".
+            memref.global_(S_IN_SHM_Str + "_decl", T.memref(DK*DV, T.i32()), sym_visibility="public")
+            memref.global_(QKV_ALPHA_BETA_IN_SHM_Str + "_decl", T.memref(Q_K_V_size_bf16*3, T.bf16()  ), sym_visibility="public")
+            memref.global_(O_S_OUTPUT_SHM_Str + "_decl", T.memref(Q_K_V_size_bf16, T.bf16()  ), sym_visibility="public")
 
-            shim_dma_allocation(S_IN_SHM_Str, DMAChannelDir.MM2S, 0, SHIM_COL_IDX)
-            shim_dma_allocation(QKV_ALPHA_BETA_IN_SHM_Str, DMAChannelDir.MM2S, 1, SHIM_COL_IDX)
-            shim_dma_allocation(O_S_OUTPUT_SHM_Str, DMAChannelDir.S2MM, 0, SHIM_COL_IDX)
+            # Upstream mlir-aie's shim_dma_allocation takes the shim tile itself,
+            # where it used to take that tile's column number.
+            shim_dma_allocation(S_IN_SHM_Str, shimtile_core, DMAChannelDir.MM2S, 0)
+            shim_dma_allocation(QKV_ALPHA_BETA_IN_SHM_Str, shimtile_core, DMAChannelDir.MM2S, 1)
+            shim_dma_allocation(O_S_OUTPUT_SHM_Str, shimtile_core, DMAChannelDir.S2MM, 0)
             
             
             

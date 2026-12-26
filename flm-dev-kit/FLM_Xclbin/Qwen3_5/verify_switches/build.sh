@@ -19,15 +19,29 @@
 #   build.sh <out dir>        out/: qwen3_5_verify.switches, verify.xclbin (the gdn build's xclbin, the context's)
 #
 # Each app is built from a copy of its unit (`make kernel` with the unit's variables, its iron/ design with the unit's
-# IRON_ARGS, aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left
+# IRON_ARGS, aiecc with the unit's bitstream.mk flags) plus --get-txn, so the units' own build trees are left
 # alone; the toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md).
+#
+# Ported to upstream Xilinx/mlir-aie. Six toolchain changes, nothing else:
+#   1. aiecc.py -> aiecc                        upstream ships a C++ binary, no .py
+#   2. --aie-generate-xclbin -> --get-xclbin, --aie-generate-txn -> --get-txn
+#      (--xclbin-name= and --txn-name= are unchanged)
+#   3. --aie-generate-cdo / --no-compile-host / --no-xchesscc / --no-xbridge are gone.
+#      The CDO is an inner step of the xclbin, host building is opt-in, Peano is the default.
+#   4. --get-input-with-addresses is now needed, and the file lands beside the xclbin
+#      instead of inside design.mlir.prj/. The RTP grep below reads it from there.
+#   5. --alloc-scheme=basic-sequential is gone with no replacement, so the draft app drops it.
+#      Qwen3_5/dflash2_layer has no RTP guard of its own, so check it with
+#      mlir-aie-eval/rtp/verify_rtp.py after the build.
+#   6. The core ELF symlink loop is gone: upstream writes elfs_main_core_C_R/elfs_main_core_C_R.elf,
+#      and make_package.py now looks for that name itself.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work   # next to the output: ../verify_switches_9b builds from this script too
-FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+FLAGS="--no-progress --get-input-with-addresses"
 export ENABLE_CHESSCC=0
 
 # [KX="-D..."] build_one APP UNIT IRON_SCRIPT "MAKE_VARS" ["EXTRA_AIECC_FLAGS"]   KX: extra kernel defines
@@ -47,10 +61,8 @@ build_one() {
     (cd "$unit" && env $vars python3 "iron/$script" $args) > "$out/design.mlir"
     find "$unit/build" -name '*.o' -exec cp {} "$out/" \;
     # shellcheck disable=SC2086
-    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
-        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
-    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+    (cd "$out" && aiecc $FLAGS $extra --get-xclbin --xclbin-name="$app.xclbin" \
+        --get-txn --txn-name="${app}_txn.mlir" design.mlir)
 }
 
 case ${VERIFY_MODEL:-4b} in
@@ -70,12 +82,13 @@ build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE
 KX="${VERIFY_ATTN_KX:--DQ4K_V2 -DQ4K_XT}" \
 build_one attn2 Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=$MT L_TOKENS=8 ATTN_G=2 ATTN_PACK=1 FLM_Q4K_XT=1"
 build_one lm8   Qwen3_5/lm_head8               lm_head_aie.py        "MODEL_TYPE=${MT}_Q4K"
-build_one draft Qwen3_5/dflash2_layer          verify_aie.py         "$DRAFT_VARS" "--alloc-scheme=basic-sequential"
+build_one draft Qwen3_5/dflash2_layer          verify_aie.py         "$DRAFT_VARS"
 
 # The engine writes the attention context length to fixed RTP addresses (gated_attention_verify/makefiles/bitstream.mk):
 # every switch into attn (attn2) restores that build's attention, so its RTPs must be where the engine writes them.
-grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' \
-    "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir "$WORK"/attn2/design.mlir.prj/input_with_addresses.mlir |
+# (upstream may or may not print mem_bank, so the attribute list between address and sym_name is optional)
+grep -hoE 'address = [0-9]+ : i32(, [a-z_]+ = [^,]+)*, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' \
+    "$WORK"/attn/input_with_addresses.mlir "$WORK"/attn2/input_with_addresses.mlir |
     sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' |
     awk '{ want = ($2 == "RTP_L_attn_qk") ? 57344 : 36864; n++ }
          $1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $2, $3, $1, want; bad = 1 }
