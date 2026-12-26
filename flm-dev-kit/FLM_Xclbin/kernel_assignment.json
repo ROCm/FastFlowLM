@@ -785,7 +785,7 @@
       "kernels": {
         "attn.xclbin": "xclbins-LiquidAI_d1_set_attention",
         "d1.switches": "xclbins-LiquidAI_d1_switches",
-        "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16"
+        "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0"
       }
     },
     "d1-omni:600m": {
