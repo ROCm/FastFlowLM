@@ -451,9 +451,11 @@ which packs `sne_check.switches`, the switches that run the check pass in the de
 | `attn.xclbin` | `xclbins-Gemma4_attention_DH_512_prefill` | Peano |
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E2B` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E2B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E2B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |

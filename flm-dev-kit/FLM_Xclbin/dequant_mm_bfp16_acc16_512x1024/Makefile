@@ -34,6 +34,13 @@ ifneq ($(ENABLE_CHESSCC),1)
 KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
 endif
 endif
+# SHARE_Q4_1: SHARE build for Q4_1 blocks (5120 B: bf16 scale[8][32], bf16 min[8][32], uint4 q[2][256][8], GeGLU)
+ifeq ($(MODEL_TYPE),SHARE_Q4_1)
+KERNEL_ARGS += -DACC16_SHARE=1 -DACC16_Q4_0=1 -DACC16_Q4_1=1
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
+endif
+endif
 # SHARE_Q8_0: SHARE build for Qwen4 decode Q8_0 units (2 x 4736 B per core per k-slice: 16 rows x 256 k each)
 ifeq ($(MODEL_TYPE),SHARE_Q8_0)
 KERNEL_ARGS += -DACC16_SHARE=1 -DACC16_Q8_0=1

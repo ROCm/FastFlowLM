@@ -57,6 +57,106 @@ extern "C" {
         int block_location = 0;
         int pointer_block_inner_k_current = 0;
         do{
+#ifdef GEMMA4_ATTN_2H
+            // 2 Q heads per core in ONE KV pass (zero new buffers):
+            //   q_ty (16384 B) holds q_bfp0 (0..4608), q_bfp1 (4608..9216), s1 (9216..13312), m1 (13312..13824)
+            //   y_ty (16384 B) holds y0 bf16 (0..8192), y1 bf16 (8192..16384)
+            aie::set_rounding(aie::rounding_mode::conv_even);
+            alignas(aie::vector_decl_align) bf16 prev_m_h[2][lq];
+            alignas(aie::vector_decl_align) float l_h[2][lq];
+            bf16 *y_h[2] = {(bf16 *)y, (bf16 *)y + lq * dh};
+            bf16 *s_h[2] = {s, (bf16 *)((uint8 *)q + 9216)};
+            bf16 *m_h[2] = {m, (bf16 *)((uint8 *)q + 13312)};
+            uint8 *qb0 = (uint8 *)q;
+            uint8 *qb1 = (uint8 *)q + 4608;
+
+            // Load head 0 -> pack temporarily into y_h[0] (4608 B), release q_prod for head 1
+            _lock_acquire(q_cons_lock);
+            pack_q_bfp16_256((uint8 *)y_h[0], q + col * lq * dh);
+            _lock_release(q_prod_lock);
+
+            // Load head 1 -> pack into y_h[1] (4608 B), then copy both into q_ty[0..9216] (hold q_prod until end!)
+            _lock_acquire(q_cons_lock);
+            pack_q_bfp16_256((uint8 *)y_h[1], q + col * lq * dh);
+            for (int z = 0; z < 4608 / 64; z++) {
+                aie::store_v(qb0 + z * 64, aie::load_v<64>((uint8 *)y_h[0] + z * 64));
+                aie::store_v(qb1 + z * 64, aie::load_v<64>((uint8 *)y_h[1] + z * 64));
+            }
+            for (int h = 0; h < 2; h++) {
+                aie::store_v(prev_m_h[h], neg_inf);
+                zero_vectorized<float, lq>(l_h[h]);
+                zero_vectorized<bf16, lq * dh>(y_h[h]);
+            }
+
+            offset = (L_begin_buffer[0] >> 7);
+            pointer_block_q = L_begin_buffer[0] + i * 128;
+            pointer_block_inner_q = pointer_block_q + col * 16 + row * 32;
+            int window_size = window_size_buffer[0];
+            pointer_block_k = pointer_block_q - window_size;
+            pointer_block_k = pointer_block_k > 0 ? pointer_block_k : 0;
+            pointer_block_inner_k = pointer_block_inner_q - window_size;
+            pointer_block_inner_k = pointer_block_inner_k > -16 ? pointer_block_inner_k : -16;
+
+            // Build d_offset[64] = (p % 16) - (p / 16) once per Q-block (no static .data/.bss!)
+            alignas(aie::vector_decl_align) int16 d_off_arr[64];
+            for (int r = 0; r < 4; r++)
+                for (int k = 0; k < 16; k++)
+                    d_off_arr[r * 16 + k] = (int16)(k - r);
+            const aie::vector<int16, 64> D_off = aie::load_v<64>(d_off_arr);
+
+            for (int block_idx = 0; block_idx < ((pointer_block_q - pointer_block_k) / 128 + 1); block_idx++){
+                for (int h = 0; h < 2; h++)
+                    for (int j = 0; j < lq; j++)
+                        aie::store_v(m_h[h] + j * lk, aie::broadcast<bf16, lk>(prev_m_h[h][j]));
+                for (int j = 0; j < 8; j++){
+                    block_location = block_idx * 8 + j;
+                    pointer_block_inner_k_current = pointer_block_k + block_location * 16;
+                    _lock_acquire(in_cons_lock);
+                    is_in_ping = !is_in_ping;
+                    bf16 *k = is_in_ping ? in_ping : in_pong;
+                    pack_k_bfp16_inplace_256(k);
+                    _attn_qk_bfp16_256(s_h[0] + j * lq * lk, qb0, (const uint8 *)k);
+                    _attn_qk_bfp16_256(s_h[1] + j * lq * lk, qb1, (const uint8 *)k);
+                    _lock_release(in_prod_lock);
+                    const int hi = pointer_block_inner_q - pointer_block_inner_k_current;
+                    const int lo = pointer_block_inner_k - pointer_block_inner_k_current;
+                    mask_max_fast_256(s_h[0] + j * lq * lk, m_h[0], D_off, hi, lo);
+                    mask_max_fast_256(s_h[1] + j * lq * lk, m_h[1], D_off, hi, lo);
+                }
+                for (int h = 0; h < 2; h++) {
+                    for (int j = 0; j < lq; j++)
+                        new_m_local[j] = (bf16)aie::reduce_max(aie::load_v<lk>(m_h[h] + j * lk));
+                    calculate_c_fast_256(c, prev_m_h[h], new_m_local);
+                    softmax_reorder_l_fast_256(s_h[h], new_m_local, l_h[h], c);
+                    calculate_y_bf16_256(y_h[h], c);
+                    aie::store_v(prev_m_h[h], aie::load_v<lq>(new_m_local));
+                }
+                for (int j = 0; j < 8; j++){
+                    _lock_acquire(in_cons_lock);
+                    is_in_ping = !is_in_ping;
+                    bf16 *v = is_in_ping ? in_ping : in_pong;
+                    pack_v_bfp16_inplace_256(v);
+                    _attn_fv_bfp16_bf16_256(y_h[0], s_h[0] + j * lq * lk, (const uint8 *)v);
+                    _attn_fv_bfp16_bf16_256(y_h[1], s_h[1] + j * lq * lk, (const uint8 *)v);
+                    _lock_release(in_prod_lock);
+                }
+            }
+            _lock_release(q_prod_lock);
+            for (int h = 0; h < 2; h++) {
+                aie::accum<accfloat, lq> l_acc;
+                l_acc.from_vector(aie::inv(aie::load_v<lq>(l_h[h])));
+                aie::store_v(l_bf16, l_acc.template to_vector<bf16>());
+                for (int o_row = 0; o_row < lq / 8; o_row++){
+                    for (int o_col = 0; o_col < dh / 8; o_col++){
+                        _lock_acquire(o_prod_lock);
+                        is_o_ping = !is_o_ping;
+                        bf16 *o = is_o_ping ? o_ping : o_pong;
+                        scale_div_bf16_256(o, l_bf16 + o_row * 8, y_h[h] + o_row * 8 * dh + o_col * 64);
+                        _lock_release(o_cons_lock);
+                    }
+                }
+            }
+#else
             aie::store_v(prev_m_local, neg_inf);
             aie::store_v(new_m_local, neg_inf);
             aie::store_v(c, one);
@@ -64,6 +164,12 @@ extern "C" {
             zero_vectorized<float, lq * dh>(y);
 
             _lock_acquire(q_cons_lock);
+#ifdef GEMMA4_ATTN_FAST
+            aie::set_rounding(aie::rounding_mode::conv_even);
+            // Pack this core's Q half into the unused partner half of q_ty (disjoint 8 KB scratch per core)
+            uint8 *q_bfp = (uint8 *)(q + (1 - col) * lq * dh);
+            pack_q_bfp16_256(q_bfp, q + col * lq * dh);
+#endif
             // apply softmax
             offset = (L_begin_buffer[0] >> 7);
             // determine lq
@@ -88,7 +194,12 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
+#ifdef GEMMA4_ATTN_FAST
+                    pack_k_bfp16_inplace_256(k);
+                    _attn_qk_bfp16_256(s + j * lq * lk, q_bfp, (const uint8 *)k);
+#else
                     _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
+#endif
                     _lock_release(in_prod_lock);
                     apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
                 }
@@ -97,8 +208,13 @@ extern "C" {
                     bf16 vm = aie::reduce_max(m_vec);
                     *(new_m_local + j) = (bf16)vm;
                 }
+#ifdef GEMMA4_ATTN_FAST
+                apply_softmax_fast_256(s, new_m_local);
+                calculate_c_fast_256(c, prev_m_local, new_m_local);
+#else
                 apply_softmax(s, new_m_local);
                 calculate_c(c, prev_m_local, new_m_local);
+#endif
                 reorder_s(s);
                 calculate_l(l, c, s);
                 calculate_y(y, c);
@@ -106,7 +222,12 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
+#ifdef GEMMA4_ATTN_FAST
+                    pack_v_bfp16_inplace_256(v);
+                    _attn_fv_bfp16_256(y, s + j * lq * lk, (const uint8 *)v);
+#else
                     _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
+#endif
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);
@@ -128,6 +249,7 @@ extern "C" {
                     _lock_release(o_cons_lock);
                 }
             }
+#endif
             i++;
             L_div_l = L_end_buffer[0] >> 7;
             L_div_l -= offset;
