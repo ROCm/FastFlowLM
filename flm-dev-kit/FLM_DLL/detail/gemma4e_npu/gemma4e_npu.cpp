@@ -569,11 +569,6 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         print_error_metrics(get_error_metrics(embedding_valid, embedding_valid_ref), "Input Embedding Error: ");
     )
 
-    // fold the token embeddings into the per layer input stream, once for the batch
-    buffer<bf16> pli_input_norm(this->rope_rms_weights[0].data() + desc.get_pli_norm_offset(layer_types[0]), PLI_D);
-    this->prefill_ctx->pli->pre_pass(s, this->pli_down_weights, pli_input_norm);
-    PROF_TICK("pli_pre_pass");
-
     // The layers that share a kv cache only matter for the last token. With a text token last, they run as one decode
     // step on it (FLM_GEMMA4E_SHARED=tail picks the row-chunk path below instead, for comparison).
     static const bool shared_by_decode_enabled = []{ const char* e = std::getenv("FLM_GEMMA4E_SHARED"); return !(e && std::string(e) == "tail"); }();
@@ -581,39 +576,57 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
     const bool shared_by_decode = shared_by_decode_enabled && num_kv_shared_layers > 0 && last_id >= 0
                                && last_id != image_token_id && last_id != audio_token_id;
     const uint32_t n_batch_layers = shared_by_decode ? (uint32_t)non_skip_layers : num_hidden_layers;
-
-    // geometry the layers run over: the whole batch, then (see begin_tail) only its last chunk of rows
     gemma4e_prefill_shape s_run = s;
-    for (uint32_t layer_idx = 0; layer_idx < n_batch_layers; layer_idx++){
-        gemma4e_layer_type_t type = layer_types[layer_idx];
 
-        if (is_skip_layer(type) && !this->prefill_ctx->tail_active && this->prefill_ctx->tail_applies(s)){
-            PROF_SKIP();
-            s_run = this->prefill_ctx->begin_tail(s);
-            PROF_TICK("tail_begin");
-            PROF_GROUP("engine");
+    // Hold the system-wide array lock and run cold_mm once when control-packet switches are active.
+    const bool use_sw = this->prefill_ctx->sw_active();
+    {
+        gemma4e_acc16::host_pool::active_guard pool_guard(gemma4e_acc16::prefill_pool());
+        gemma4e_sw::array_lock arr_lk(use_sw);
+#if !defined(FLM_USE_HRX)
+        if (use_sw) this->prefill_ctx->sw.run_switch("cold_mm");
+#endif
+
+        // fold the token embeddings into the per layer input stream, once for the batch
+        buffer<bf16> pli_input_norm(this->rope_rms_weights[0].data() + desc.get_pli_norm_offset(layer_types[0]), PLI_D);
+        this->prefill_ctx->pli->pre_pass(s, this->pli_down_weights, pli_input_norm);
+        PROF_TICK("pli_pre_pass");
+
+        // geometry the layers run over: the whole batch, then (see begin_tail) only its last chunk of rows
+        for (uint32_t layer_idx = 0; layer_idx < n_batch_layers; layer_idx++){
+            gemma4e_layer_type_t type = layer_types[layer_idx];
+
+            if (is_skip_layer(type) && !this->prefill_ctx->tail_active && this->prefill_ctx->tail_applies(s)){
+                PROF_SKIP();
+                s_run = this->prefill_ctx->begin_tail(s);
+                PROF_TICK("tail_begin");
+                PROF_GROUP("engine");
+            }
+
+            DEBUG_BLOCK(2,
+            if (layer_idx > 0){
+                buffer<bf16> residual_overide;
+                reference->load_weights(residual_overide, "layer_" + std::to_string(layer_idx - 1));
+                memcpy(bufs.residual_buffer.data() + s.L_offset * D, residual_overide.data() + s.L_offset * D, (size_t)s.L_effective * D * sizeof(bf16));
+            }
+            )
+
+            const bf16* next_in_norm = (layer_idx + 1 < n_batch_layers && !is_skip_layer(layer_types[layer_idx + 1]))
+                                     ? this->rms_weights[layer_idx + 1].data() : nullptr;
+            this->prefill_ctx->forward(
+                layer_idx, type, s_run,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->rope_rms_weights[layer_idx],
+                this->pli_gate_up_weights[layer_idx],
+                this->kv_caches[is_skip_layer(type)
+                              ? (is_swa_layer(type) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
+                              : (int)layer_idx],
+                this->layer_scale[layer_idx],
+                reference.get(),
+                next_in_norm
+            );
         }
-
-        DEBUG_BLOCK(2,
-        if (layer_idx > 0){
-            buffer<bf16> residual_overide;
-            reference->load_weights(residual_overide, "layer_" + std::to_string(layer_idx - 1));
-            memcpy(bufs.residual_buffer.data() + s.L_offset * D, residual_overide.data() + s.L_offset * D, (size_t)s.L_effective * D * sizeof(bf16));
-        }
-        )
-
-        this->prefill_ctx->forward(
-            layer_idx, type, s_run,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->rope_rms_weights[layer_idx],
-            this->pli_gate_up_weights[layer_idx],
-            this->kv_caches[is_skip_layer(type)
-                          ? (is_swa_layer(type) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
-                          : (int)layer_idx],
-            this->layer_scale[layer_idx],
-            reference.get()
-        );
     }
 
     DEBUG_BLOCK(2,
@@ -627,17 +640,20 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         this->_decode_shared_layers(last_id, this->prefill_ctx->residual_row(s.L_effective - 1), s.L_end);
         PROF_TICK("shared_layers_decode");
         this->lm_head_run.start();
+        // Overlap next-token context setup (~7 ms) with LM head (~11 ms)!
+        this->set_context_length(this->current_context_length + s.L_effective);
         flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
         this->logits.sync_from_device();
+        PROF_TICK("lm_head_logits");
     }
     else{
         buffer<bf16> predict = this->prefill_ctx->residual_row(s_run.L_effective - 1);
         this->lm_head_weights.sync_to_device();
         get_logits(predict);
+        PROF_TICK("lm_head_logits");
+        this->set_context_length(this->current_context_length + s.L_effective);
+        PROF_TICK("set_context_length");
     }
-    PROF_TICK("lm_head_logits");
-    this->set_context_length(this->current_context_length + s.L_effective);
-    PROF_TICK("set_context_length");
     PROF_REPORT(std::chrono::duration<double>(std::chrono::steady_clock::now() - prof_wall0__).count());
 
     this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());

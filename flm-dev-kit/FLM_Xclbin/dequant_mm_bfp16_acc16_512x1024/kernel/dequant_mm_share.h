@@ -464,7 +464,7 @@ dq_block_way1(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
 }
 
 #if ACC16_Q4_0
-// One Q4_0 block (5120 B: bf16 scale[8][32], bf16 min[8][32] == 0, signed int4 q[2][256][8]) ->
+// One Q4_0 / Q4_1 block (5120 B: bf16 scale[8][32], bf16 min[8][32], int4/uint4 q[2][256][8]) ->
 // [nh 2][kh 2][kt 16][n2 2] bfp16 tiles in out0 (9216 B, local tile) and out1 (neighbour tile).
 // `unit` and `diag64` are hoisted once per dispatch in dequant_mm_share to avoid per-K-slice setup.
 template <bool SWAP_KH>
@@ -472,6 +472,9 @@ static __attribute__((noinline)) void
 dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__restrict blk,
               const v64bfp16ebs8 &unit, const aie::vector<bf16, 64> &diag64) {
     const bf16 *sc = (const bf16 *)blk;
+#if ACC16_Q4_1
+    const bf16 *mn = (const bf16 *)(blk + 512);
+#endif
     const uint8 *q0 = blk + 1024;
     const uint8 *q1 = blk + 3072;
     constexpr int KH_XOR = SWAP_KH ? 4 : 0;
@@ -482,6 +485,11 @@ dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
     for (int og = 0; og < 8; og++) {
         const int g = og ^ KH_XOR;
         const aie::vector<bf16, 32> s32 = aie::load_v<32>(sc + g * 32);
+#if ACC16_Q4_1
+        const aie::vector<bf16, 32> m32 = aie::load_v<32>(mn + g * 32);
+        const v64accfloat base0 = expand_m_8x_q(m32, 0);
+        const v64accfloat base1 = expand_m_8x_q(m32, 1);
+#endif
         const uint8 *qsg = q0 + g * 256;
         const v64bfp16ebs8 A0 = make_diag_s_q(s32, 0, diag64);
         const v64bfp16ebs8 A1 = make_diag_s_q(s32, 1, diag64);
@@ -491,9 +499,15 @@ dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
         for (int kt = 0; kt < 4; kt++) {
             aie::vector<int32, 16> raw = aie::load_v<16>((const int32 *)(qsg + kt * 64));
             aie::vector<int32, 16> tr = aie::transpose(raw, 8, 2);
+#if ACC16_Q4_1
+            v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_UNSIGNED);
+            v64accfloat r0 = ::mac_8x8_8x8T(A0, ::insert(unit, ::extract_v64int8(h, 0)), base0);
+            v64accfloat r1 = ::mac_8x8_8x8T(A1, ::insert(unit, ::extract_v64int8(h, 1)), base1);
+#else
             v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_SIGNED);
             v64accfloat r0 = ::mul_8x8_8x8T(A0, ::insert(unit, ::extract_v64int8(h, 0)));
             v64accfloat r1 = ::mul_8x8_8x8T(A1, ::insert(unit, ::extract_v64int8(h, 1)));
+#endif
             ::fifo_st_push(p0, ::to_v64bfp16ebs8(r0), st);
             ::fifo_st_push(p0, ::to_v64bfp16ebs8(r1), st);
         }
@@ -506,6 +520,11 @@ dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
     for (int og = 0; og < 8; og++) {
         const int g = og ^ KH_XOR;
         const aie::vector<bf16, 32> s32 = aie::load_v<32>(sc + g * 32);
+#if ACC16_Q4_1
+        const aie::vector<bf16, 32> m32 = aie::load_v<32>(mn + g * 32);
+        const v64accfloat base2 = expand_m_8x_q(m32, 2);
+        const v64accfloat base3 = expand_m_8x_q(m32, 3);
+#endif
         const uint8 *qsg = q1 + g * 256;
         const v64bfp16ebs8 A2 = make_diag_s_q(s32, 2, diag64);
         const v64bfp16ebs8 A3 = make_diag_s_q(s32, 3, diag64);
@@ -515,9 +534,15 @@ dq_block_q4_0(uint8 *__restrict out0, uint8 *__restrict out1, const uint8 *__res
         for (int kt = 0; kt < 4; kt++) {
             aie::vector<int32, 16> raw = aie::load_v<16>((const int32 *)(qsg + kt * 64));
             aie::vector<int32, 16> tr = aie::transpose(raw, 8, 2);
+#if ACC16_Q4_1
+            v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_UNSIGNED);
+            v64accfloat r2 = ::mac_8x8_8x8T(A2, ::insert(unit, ::extract_v64int8(h, 0)), base2);
+            v64accfloat r3 = ::mac_8x8_8x8T(A3, ::insert(unit, ::extract_v64int8(h, 1)), base3);
+#else
             v128int8 h = ::unpack((v128int4)(v64int8)tr, __SIGN_SIGNED);
             v64accfloat r2 = ::mul_8x8_8x8T(A2, ::insert(unit, ::extract_v64int8(h, 0)));
             v64accfloat r3 = ::mul_8x8_8x8T(A3, ::insert(unit, ::extract_v64int8(h, 1)));
+#endif
             ::fifo_st_push(p1, ::to_v64bfp16ebs8(r2), st);
             ::fifo_st_push(p1, ::to_v64bfp16ebs8(r3), st);
         }
@@ -627,8 +652,13 @@ static __attribute__((noinline)) void glu_inplace_s(bf16 *__restrict y) {
         for (int t = 0; t < 4; t += 2) {
             aie::vector<bf16, V> g0 = aie::load_v<V>(u + (t + 4) * V), u0 = aie::load_v<V>(u + t * V);
             aie::vector<bf16, V> g1 = aie::load_v<V>(u + (t + 5) * V), u1 = aie::load_v<V>(u + (t + 1) * V);
+#if ACC16_Q4_1
+            aie::vector<bf16, V> r0 = aie::mul(u0, getGeluBf16_nonLUT<V>(g0)).template to_vector<bf16>();
+            aie::vector<bf16, V> r1 = aie::mul(u1, getGeluBf16_nonLUT<V>(g1)).template to_vector<bf16>();
+#else
             aie::vector<bf16, V> r0 = aie::mul(u0, getSiluBf16_nonLUT<V>(g0)).template to_vector<bf16>();
             aie::vector<bf16, V> r1 = aie::mul(u1, getSiluBf16_nonLUT<V>(g1)).template to_vector<bf16>();
+#endif
             aie::store_v(u + t * V, r0);
             aie::store_v(u + (t + 1) * V, r1);
         }
@@ -665,8 +695,13 @@ static __attribute__((noinline)) void glu_bfp_pack4(bf16 *__restrict u, uint8 *_
     aie::vector<bf16, V> g1 = aie::load_v<V>(u + 5 * V), u1 = aie::load_v<V>(u + 1 * V);
     aie::vector<bf16, V> g2 = aie::load_v<V>(u + 6 * V), u2 = aie::load_v<V>(u + 2 * V);
     aie::vector<bf16, V> g3 = aie::load_v<V>(u + 7 * V), u3 = aie::load_v<V>(u + 3 * V);
+#if ACC16_Q4_1
+    aie::vector<bf16, V> s0 = getGeluBf16_nonLUT<V>(g0), s1 = getGeluBf16_nonLUT<V>(g1);
+    aie::vector<bf16, V> s2 = getGeluBf16_nonLUT<V>(g2), s3 = getGeluBf16_nonLUT<V>(g3);
+#else
     aie::vector<bf16, V> s0 = getSiluBf16_nonLUT<V>(g0), s1 = getSiluBf16_nonLUT<V>(g1);
     aie::vector<bf16, V> s2 = getSiluBf16_nonLUT<V>(g2), s3 = getSiluBf16_nonLUT<V>(g3);
+#endif
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> so((bfp16ebs8 *)s);
     so << ::to_v64bfp16ebs8(aie::mul(u0, s0));
     so << ::to_v64bfp16ebs8(aie::mul(u1, s1));
