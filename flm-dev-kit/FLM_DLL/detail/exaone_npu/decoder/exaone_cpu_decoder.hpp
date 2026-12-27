@@ -38,7 +38,7 @@ struct decoder_config {
 };
 
 /// The matrix products (and optionally the attention) of a decoder layer, done elsewhere for a prompt (the NPU prefill). Inputs
-/// are row-major floats holding bf16 values; results go, a block of rows at a time, to a sink of the decoder, which keeps the
+/// are row-major bf16; results go, a block of rows at a time, to a sink of the decoder, which keeps the
 /// norms, RoPE, the KV cache, the residual stream and the logits.
 class projections {
 public:
@@ -49,18 +49,17 @@ public:
     /// prompts of fewer positions stay on the CPU
     virtual int min_rows() const = 0;
     /// [k | v | pad | q] [n][qkv_stride()] of the normed input x [n][hidden]: k at 0, v at kv_heads * head_dim, q at q_offset()
-    virtual void qkv(int layer, const float* x, int n, const rows_sink& out) = 0;
+    virtual void qkv(int layer, const uint16_t* x, int n, const rows_sink& out) = 0;
     virtual int qkv_stride() const = 0;
     virtual int q_offset() const = 0;
     /// o_proj(att [n][heads * head_dim]), [n][hidden]
-    virtual void o(int layer, const float* att, int n, const rows_sink& out) = 0;
+    virtual void o(int layer, const uint16_t* att, int n, const rows_sink& out) = 0;
     /// down(silu(gate x) * up x) of the normed input x [n][hidden], [n][hidden]; out may write rows of x it was given
-    virtual void mlp(int layer, const float* x, int n, const rows_sink& out) = 0;
+    virtual void mlp(int layer, const uint16_t* x, int n, const rows_sink& out) = 0;
     /// causal attention of the n new positions pos0 .. over the cache rows [0, pos0 + n): q [n][heads * head_dim] after norm and
-    /// RoPE, k and v the layer's cache [pos0 + n][kv_heads * head_dim] (bf16), att [n][heads * head_dim]; false: the decoder does it
-    virtual bool attention(int /*layer*/, const float* /*q*/, int /*pos0*/, int /*n*/, const uint16_t* /*k*/, const uint16_t* /*v*/, float* /*att*/) {
-        return false;
-    }
+    /// RoPE, k and v the layer's cache [pos0 + n][kv_heads * head_dim], all bf16. Returns att [n][heads * head_dim], valid
+    /// until the next call
+    virtual const uint16_t* attention(int layer, const uint16_t* q, int pos0, int n, const uint16_t* k, const uint16_t* v) = 0;
     /// the decoder wrote (or is about to write) cache rows from `from` on: copies of them held elsewhere are stale
     virtual void kv_rewritten(int /*from*/) {}
     /// the cache was released: give the memory of the copies back
@@ -94,9 +93,9 @@ public:
     int context_length() const;
 
     /// K/V cache exchange with the NPU engine (rows of kv_heads*head_dim bf16 values, K after norm + rope).
-    /// export_kv: rows [from, from+rows) of one layer; import_kv: replace the layer's cache by `rows` rows (call
+    /// kv_data: one layer's cache from row `from` on (valid until the cache changes); import_kv: replace the layer's cache by `rows` rows (call
     /// set_context_length(rows) once all layers are in).
-    void export_kv(int layer, int from, int rows, uint16_t* k, uint16_t* v) const;
+    void kv_data(int layer, int from, const uint16_t*& k, const uint16_t*& v) const;
     void import_kv(int layer, int rows, const uint16_t* k, const uint16_t* v);
     void set_context_length(int rows);
 

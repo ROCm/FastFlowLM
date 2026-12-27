@@ -51,6 +51,49 @@ inline __m512 load_bf16x16(const uint16_t* p) {
     return _mm512_castsi512_ps(_mm512_slli_epi32(w, 16));
 }
 
+// 16 floats -> the nearest bf16 values, ties to even
+inline __m256i to_bf16x16(__m512 v) {
+    return _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(bf16_round_ps(v)), 16));
+}
+
+inline void store_bf16x16(uint16_t* p, __m512 v) { _mm256_storeu_si256((__m256i*)p, to_bf16x16(v)); }
+
+/// RoPE of one head (80 values, cos / sin repeat after 40): bf16(bf16(v cos) + bf16(rotate_half(v) sin))
+inline void rope_bf16(const uint16_t* v, const float* cos_t, const float* sin_t, uint16_t* out) {
+    uint16_t twice[160];
+    std::memcpy(twice, v, 80 * sizeof(uint16_t));
+    std::memcpy(twice + 80, v, 80 * sizeof(uint16_t));
+    const uint16_t* rot = twice + 40;   // v[40 ..], then v[0 .. 39]
+    for (int c = 0; c < 80; c += 16) {
+        const __mmask16 negate = c < 32 ? 0xFFFF : c == 32 ? 0x00FF : 0;
+        const __m512i r0 = _mm512_castps_si512(load_bf16x16(rot + c));
+        const __m512 r = _mm512_castsi512_ps(_mm512_mask_xor_epi32(r0, negate, r0, _mm512_set1_epi32((int)0x80000000u)));
+        const __m512 a = bf16_round_ps(_mm512_mul_ps(load_bf16x16(v + c), _mm512_loadu_ps(cos_t + c)));
+        const __m512 b = bf16_round_ps(_mm512_mul_ps(r, _mm512_loadu_ps(sin_t + c)));
+        store_bf16x16(out + c, _mm512_add_ps(a, b));
+    }
+}
+
+/// h = bf16(h + a) (no a: h as it is), then x = the RMSNorm of h with weight w (no w: no x); d is a multiple of 16
+inline void residual_norm_bf16(uint16_t* h, const uint16_t* a, const float* w, uint16_t* x, int d, float eps) {
+    __m512 ss = _mm512_setzero_ps();
+    for (int i = 0; i < d; i += 16) {
+        __m512 v = load_bf16x16(h + i);
+        if (a) {
+            v = bf16_round_ps(_mm512_add_ps(v, load_bf16x16(a + i)));
+            store_bf16x16(h + i, v);
+        }
+        ss = _mm512_fmadd_ps(v, v, ss);
+    }
+    if (!w)
+        return;
+    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(_mm512_reduce_add_ps(ss) / (float)d + eps));
+    for (int i = 0; i < d; i += 16) {
+        const __m512 t = bf16_round_ps(_mm512_mul_ps(load_bf16x16(h + i), r));
+        store_bf16x16(x + i, _mm512_mul_ps(_mm512_loadu_ps(w + i), t));
+    }
+}
+
 /// Y[t][row0 .. row0+31] = bf16( sum_c X[t][c] * W[row][c] ) for T tokens, one 32-row block row of a Q8_0 matrix.
 /// Per column: dequantize the 32 int8 of that column (2 zmm, exact in fp32: bf16 scale x int8), then one broadcast
 /// FMA per token. The dequantized column is reused by all T tokens, so the weight stream is read once per tile.
@@ -426,6 +469,9 @@ struct decoder::impl {
     // KV cache per layer: [context][kv_heads * head_dim], bf16 (the values are bf16-rounded, so this is exact), K after norm + rope
     std::vector<std::vector<uint16_t>> k_cache, v_cache;
     std::vector<float> kt_scratch;                 // attention_blocked's transposed keys
+    // the prompt path's rows (kept between prompts): residual stream, normed input, q after RoPE, RoPE tables
+    std::vector<uint16_t> h_rows, x_rows, q_rows;
+    std::vector<float> cos_rows, sin_rows;
     int ctx = 0;
     int peak_ctx = 0;                              // the longest context since release()
     projections* proj = nullptr;                   // the prompt's matrix products elsewhere (set_projections)
@@ -493,6 +539,67 @@ struct decoder::impl {
         std::memcpy(v, out, sizeof(float) * DH);
     }
 
+    /// the layers of a prompt with the products and the attention elsewhere, every row in bf16; leaves the last row of the
+    /// residual stream in last_h
+    void prompt_layers(projections& P, const float* embeds, int n, int pos0, float* last_h) {
+        const int D = cfg.hidden, DH = cfg.head_dim, H = cfg.heads, KV = cfg.kv_heads;
+        const int DQ = H * DH, DK = KV * DH;
+        h_rows.resize((size_t)n * D);
+        x_rows.resize((size_t)n * D);
+        q_rows.resize((size_t)n * DQ);
+        cos_rows.resize((size_t)n * DH);
+        sin_rows.resize((size_t)n * DH);
+        for (int t = 0; t < n; ++t) rope_tables(pos0 + t, &cos_rows[(size_t)t * DH], &sin_rows[(size_t)t * DH]);
+#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
+        for (int t = 0; t < n; ++t) {
+            uint16_t* h = &h_rows[(size_t)t * D];
+            for (int i = 0; i < D; i += 16) store_bf16x16(h + i, _mm512_loadu_ps(embeds + (size_t)t * D + i));
+            residual_norm_bf16(h, nullptr, layers[0].input_norm.data(), &x_rows[(size_t)t * D], D, cfg.rms_eps);
+        }
+        auto timed = [](auto&& f) { const double s = now_ms(); f(); g_prof.mm += now_ms() - s; };
+        for (int li = 0; li < cfg.layers; ++li) {
+            const layer_weights& L = layers[li];
+            const float* next_norm = li + 1 < cfg.layers ? layers[li + 1].input_norm.data() : nullptr;
+            std::vector<uint16_t>& Kc = k_cache[li];
+            std::vector<uint16_t>& Vc = v_cache[li];
+            Kc.resize((size_t)(pos0 + n) * DK);
+            Vc.resize((size_t)(pos0 + n) * DK);
+            timed([&] {
+                P.qkv(li, x_rows.data(), n, [&](const uint16_t* y, int r0, int rows) {
+#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
+                    for (int r = 0; r < rows; ++r) {
+                        const uint16_t* yr = y + (size_t)r * P.qkv_stride();
+                        const size_t t = (size_t)(r0 + r);
+                        const float* c = &cos_rows[t * DH];
+                        const float* s = &sin_rows[t * DH];
+                        uint16_t* kc = &Kc[(size_t)(pos0 + t) * DK];
+                        for (int hd = 0; hd < KV; ++hd) rope_bf16(yr + hd * DH, c, s, kc + hd * DH);
+                        std::memcpy(&Vc[(size_t)(pos0 + t) * DK], yr + DK, DK * sizeof(uint16_t));
+                        for (int hd = 0; hd < H; ++hd) rope_bf16(yr + P.q_offset() + hd * DH, c, s, &q_rows[t * DQ + hd * DH]);
+                    }
+                });
+            });
+
+            const double att_start = now_ms();
+            const uint16_t* att = P.attention(li, q_rows.data(), pos0, n, Kc.data(), Vc.data());
+            g_prof.att += now_ms() - att_start;
+
+            // a product's rows as the residual of h, then x = norm of h
+            const auto residual_sink = [&](const float* norm) {
+                return [&, norm](const uint16_t* y, int r0, int rows) {
+#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
+                    for (int r = 0; r < rows; ++r) {
+                        const size_t at = (size_t)(r0 + r) * D;
+                        residual_norm_bf16(&h_rows[at], y + (size_t)r * D, norm, &x_rows[at], D, cfg.rms_eps);
+                    }
+                };
+            };
+            timed([&] { P.o(li, att, n, residual_sink(L.post_norm.data())); });
+            timed([&] { P.mlp(li, x_rows.data(), n, residual_sink(next_norm)); });
+        }
+        for (int i = 0; i < D; i += 16) _mm512_storeu_ps(last_h + i, load_bf16x16(&h_rows[(size_t)(n - 1) * D + i]));
+    }
+
     void forward(const float* embeds, int n, std::vector<float>& last_logits) {
         const double fwd_start = now_ms();
         struct report { double s; int n; ~report() { if (std::getenv("EXAONE_PROF") && n > 8) std::fprintf(stderr, "[prof] n=%d total %.0f ms: matmul %.0f, attention %.0f, rest %.0f\n", n, now_ms() - s, g_prof.mm, g_prof.att, now_ms() - s - g_prof.mm - g_prof.att); } } rep{fwd_start, n};
@@ -503,13 +610,15 @@ struct decoder::impl {
         if (proj)
             proj->kv_rewritten(pos0);
         projections* P = (proj && n >= proj->min_rows()) ? proj : nullptr;
-        auto timed = [](auto&& f) { const double s = now_ms(); f(); g_prof.mm += now_ms() - s; };
+        std::vector<float> last(D), logits(cfg.vocab);
+        if (P) {
+            prompt_layers(*P, embeds, n, pos0, last.data());
+        } else {
 
         std::vector<float> h(embeds, embeds + (size_t)n * D);          // residual stream, bf16-valued
         std::vector<float> x((size_t)n * D), q((size_t)n * DQ), att((size_t)n * DQ);
-        // the CPU products' results; with P they go to the row sinks below instead
-        std::vector<float> k(P ? 0 : (size_t)n * DK), v(P ? 0 : (size_t)n * DK), o(P ? 0 : (size_t)n * D), dn(P ? 0 : (size_t)n * D);
-        std::vector<float> g(P ? 0 : (size_t)n * I), u(P ? 0 : (size_t)n * I);
+        std::vector<float> k((size_t)n * DK), v((size_t)n * DK), o((size_t)n * D), dn((size_t)n * D);
+        std::vector<float> g((size_t)n * I), u((size_t)n * I);
         std::vector<float> cos_t((size_t)n * DH), sin_t((size_t)n * DH);
         for (int t = 0; t < n; ++t) rope_tables(pos0 + t, &cos_t[(size_t)t * DH], &sin_t[(size_t)t * DH]);
 
@@ -530,10 +639,6 @@ struct decoder::impl {
             for (int i = 0; i < D; ++i) ht[i] = bf16r(ht[i] + a[i]);
             if (norm) rmsnorm_row(ht, norm, &x[(size_t)t * D], D, cfg.rms_eps);
         };
-        const auto to_float = [](const uint16_t* s, float* d, int count) {
-            for (int c = 0; c < count; c += 16) _mm512_storeu_ps(d + c, load_bf16x16(s + c));
-        };
-
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
         for (int t = 0; t < n; ++t) rmsnorm_row(&h[(size_t)t * D], layers[0].input_norm.data(), &x[(size_t)t * D], D, cfg.rms_eps);
         for (int li = 0; li < cfg.layers; ++li) {
@@ -544,36 +649,15 @@ struct decoder::impl {
             std::vector<uint16_t>& Vc = v_cache[li];
             Kc.resize((size_t)(pos0 + n) * DK);
             Vc.resize((size_t)(pos0 + n) * DK);
-            if (P) {
-                timed([&] {
-                    P->qkv(li, x.data(), n, [&](const uint16_t* y, int r0, int rows) {
-#pragma omp parallel num_threads(exaone_cpu::exaone_threads())
-                        {
-                            std::vector<float> kv((size_t)2 * DK);
-#pragma omp for
-                            for (int r = 0; r < rows; ++r) {
-                                const uint16_t* yr = y + (size_t)r * P->qkv_stride();
-                                float* qt = &q[(size_t)(r0 + r) * DQ];
-                                to_float(yr, kv.data(), 2 * DK);
-                                to_float(yr + P->q_offset(), qt, DQ);
-                                qkv_row(li, r0 + r, qt, kv.data(), kv.data() + DK);
-                            }
-                        }
-                    });
-                });
-            } else {
-                matmul_q8(L.q, x.data(), n, q.data());
-                matmul_q8(L.k, x.data(), n, k.data());
-                matmul_q8(L.v, x.data(), n, v.data());
+            matmul_q8(L.q, x.data(), n, q.data());
+            matmul_q8(L.k, x.data(), n, k.data());
+            matmul_q8(L.v, x.data(), n, v.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-                for (int t = 0; t < n; ++t) qkv_row(li, t, &q[(size_t)t * DQ], &k[(size_t)t * DK], &v[(size_t)t * DK]);
-            }
+            for (int t = 0; t < n; ++t) qkv_row(li, t, &q[(size_t)t * DQ], &k[(size_t)t * DK], &v[(size_t)t * DK]);
 
             const double att_start = now_ms();
             static const bool att_scalar = std::getenv("EXAONE_ATT_SCALAR") != nullptr;   // the per-(token, head) loop below, for A/B
-            if (P && P->attention(li, q.data(), pos0, n, Kc.data(), Vc.data(), att.data())) {
-                // done elsewhere
-            } else if (n >= 4 && !att_scalar) {   // one-token decode: the transpose would cost more than it saves
+            if (n >= 4 && !att_scalar) {   // one-token decode: the transpose would cost more than it saves
                 attention_blocked(q.data(), Kc, Vc, pos0, n, H, KV, DH, att.data(), kt_scratch);
             } else {
                 // causal attention; 32 query heads share 8 kv heads (4 per group); fp32 inside, bf16 out
@@ -614,33 +698,11 @@ struct decoder::impl {
                 }
             }
             g_prof.att += now_ms() - att_start;
-            // a product's rows as the residual of h, then x = norm of h (residual_row)
-            const auto residual_sink = [&](const float* norm) {
-                return [&, norm](const uint16_t* y, int r0, int rows) {
-#pragma omp parallel num_threads(exaone_cpu::exaone_threads())
-                    {
-                        std::vector<float> a(D);
-#pragma omp for
-                        for (int r = 0; r < rows; ++r) {
-                            to_float(y + (size_t)r * D, a.data(), D);
-                            residual_row(r0 + r, a.data(), norm);
-                        }
-                    }
-                };
-            };
-            if (P) {
-                timed([&] { P->o(li, att.data(), n, residual_sink(L.post_norm.data())); });
-            } else {
-                matmul_q8(L.o, att.data(), n, o.data());
+            matmul_q8(L.o, att.data(), n, o.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-                for (int t = 0; t < n; ++t) residual_row(t, &o[(size_t)t * D], L.post_norm.data());
-            }
+            for (int t = 0; t < n; ++t) residual_row(t, &o[(size_t)t * D], L.post_norm.data());
 
             // ---- MLP block (SwiGLU), then x = the next layer's input norm of h ----
-            if (P) {
-                timed([&] { P->mlp(li, x.data(), n, residual_sink(next_norm)); });
-                continue;
-            }
             matmul_q8(L.gate, x.data(), n, g.data());
             matmul_q8(L.up, x.data(), n, u.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
@@ -653,12 +715,13 @@ struct decoder::impl {
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
             for (int t = 0; t < n; ++t) residual_row(t, &dn[(size_t)t * D], next_norm);
         }
+        std::memcpy(last.data(), &h[(size_t)(n - 1) * D], D * sizeof(float));
+        }
         ctx = pos0 + n;
         peak_ctx = std::max(peak_ctx, ctx);
 
         // final norm + tied lm_head on the last position only
-        std::vector<float> last(D), logits(cfg.vocab);
-        rmsnorm_row(&h[(size_t)(n - 1) * D], final_norm.data(), last.data(), D, cfg.rms_eps);
+        rmsnorm_row(last.data(), final_norm.data(), last.data(), D, cfg.rms_eps);
         matmul_q8(lm_head, last.data(), 1, logits.data());
         last_logits = std::move(logits);
     }
@@ -695,6 +758,8 @@ void decoder::release() {
     for (auto& k : p_->k_cache) k.shrink_to_fit();
     for (auto& v : p_->v_cache) v.shrink_to_fit();
     std::vector<float>().swap(p_->kt_scratch);
+    for (auto* rows : {&p_->h_rows, &p_->x_rows, &p_->q_rows}) std::vector<uint16_t>().swap(*rows);
+    for (auto* rows : {&p_->cos_rows, &p_->sin_rows}) std::vector<float>().swap(*rows);
     p_->peak_ctx = 0;
 }
 int decoder::context_length() const { return p_->ctx; }
@@ -703,10 +768,10 @@ void decoder::set_context_length(int rows) {
     p_->peak_ctx = std::max(p_->peak_ctx, rows);
 }
 int decoder::peak_context_length() const { return p_->peak_ctx; }
-void decoder::export_kv(int layer, int from, int rows, uint16_t* k, uint16_t* v) const {
+void decoder::kv_data(int layer, int from, const uint16_t*& k, const uint16_t*& v) const {
     const size_t DK = (size_t)p_->cfg.kv_heads * p_->cfg.head_dim;
-    std::memcpy(k, &p_->k_cache[layer][(size_t)from * DK], sizeof(uint16_t) * rows * DK);
-    std::memcpy(v, &p_->v_cache[layer][(size_t)from * DK], sizeof(uint16_t) * rows * DK);
+    k = p_->k_cache[layer].data() + (size_t)from * DK;
+    v = p_->v_cache[layer].data() + (size_t)from * DK;
 }
 void decoder::import_kv(int layer, int rows, const uint16_t* k, const uint16_t* v) {
     const size_t DK = (size_t)p_->cfg.kv_heads * p_->cfg.head_dim;

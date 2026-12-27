@@ -124,21 +124,21 @@ public:
     int qkv_stride() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD + desc.DQ); }
     int q_offset() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD); }
 
-    void qkv(int layer, const float* in, int n, const rows_sink& out) override {
+    void qkv(int layer, const uint16_t* in, int n, const rows_sink& out) override {
         const uint32_t R = load_x(in, n);
         run(app_for(QKV, R), y, x, weights[layer], QKV, "exaone qkv");
         fetch_y((size_t)n * qkv_stride());
         timed(SINK, [&] { out(bits(y), 0, n); });
     }
 
-    void o(int layer, const float* att, int n, const rows_sink& out) override {
+    void o(int layer, const uint16_t* att, int n, const rows_sink& out) override {
         const uint32_t R = load_x(att, n);
         run(app_for(O, R), y, x, weights[layer], O, "exaone o_proj");
         fetch_y((size_t)n * desc.D);
         timed(SINK, [&] { out(bits(y), 0, n); });
     }
 
-    void mlp(int layer, const float* in, int n, const rows_sink& out) override {
+    void mlp(int layer, const uint16_t* in, int n, const rows_sink& out) override {
         const uint32_t R = load_x(in, n);
         run(app_for(GLU, R), hid, x, weights[layer], GLU, "exaone glu");
         run(app_for(DOWN, R), y, hid, weights[layer], DOWN, "exaone down");
@@ -156,7 +156,7 @@ public:
         att_bo = buffer<bf16>();
     }
 
-    bool attention(int layer, const float* q, int pos0, int n, const uint16_t* k, const uint16_t* v, float* att) override {
+    const uint16_t* attention(int layer, const uint16_t* q, int pos0, int n, const uint16_t* k, const uint16_t* v) override {
         using exaone_bfp16::GROUP_BYTES;
         using exaone_bfp16::ROW_BYTES;
         const uint32_t heads = desc.num_heads, kv_heads = desc.num_kv_heads, DH = desc.DH;
@@ -180,14 +180,13 @@ public:
         const uint32_t q_groups = L_wanted / 16;
 #pragma omp parallel num_threads(exaone_cpu::exaone_threads())
         {
-            const float q_zero[exaone_bfp16::DH] = {};
-            const uint16_t kv_zero[exaone_bfp16::DH] = {};
+            const uint16_t zero_row[exaone_bfp16::DH] = {};
 #pragma omp for nowait
             for (int i = 0; i < (int)(heads * q_groups); i++) {
                 const uint32_t h = (uint32_t)i / q_groups, g = (uint32_t)i % q_groups;
-                const float* rows[16];
+                const uint16_t* rows[16];
                 for (uint32_t r = 0; r < 16; r++)
-                    rows[r] = g * 16 + r < (uint32_t)n ? q + ((size_t)(g * 16 + r) * heads + h) * DH : q_zero;
+                    rows[r] = g * 16 + r < (uint32_t)n ? q + ((size_t)(g * 16 + r) * heads + h) * DH : zero_row;
                 exaone_bfp16::pack_rows(q_bo.data() + h * q_head + (size_t)g * GROUP_BYTES, rows);
             }
 #pragma omp for
@@ -197,8 +196,8 @@ public:
                 const uint16_t* vrows[16];
                 for (uint32_t r = 0; r < 16; r++) {
                     const size_t at = ((size_t)(g * 16 + r) * kv_heads + h) * DH;
-                    krows[r] = g * 16 + r < end ? k + at : kv_zero;
-                    vrows[r] = g * 16 + r < end ? v + at : kv_zero;
+                    krows[r] = g * 16 + r < end ? k + at : zero_row;
+                    vrows[r] = g * 16 + r < end ? v + at : zero_row;
                 }
                 exaone_bfp16::pack_rows(c.bo.data() + h * kv_head + (size_t)g * GROUP_BYTES, krows);
                 exaone_bfp16::pack_vt(c.bo.data() + (kv_heads + h) * kv_head, g, vrows);
@@ -227,21 +226,13 @@ public:
         sync(att_bo, 0, (size_t)n * o_row, false);
         add(SYNC, now_ms() - t3);
 
-        const double t4 = now_ms();
-        const uint16_t* od = reinterpret_cast<const uint16_t*>(att_bo.data());
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-        for (int t = 0; t < n; t++) {
-            for (size_t i = 0; i < o_row; i += 16)
-                _mm512_storeu_ps(att + (size_t)t * o_row + i, load_bf16(od + (size_t)t * o_row + i));
-        }
-        add(ATT_PACK, now_ms() - t4);
-        return true;
+        return reinterpret_cast<const uint16_t*>(att_bo.data());
     }
 
     /// EXAONE_PROF: time and dispatches per stage since the last report()
     void report() {
         static const char* const names[STAGES] = {"qkv run", "o run", "glu run", "down run", "att run",
-                                                  "x pack", "att pack/unpack", "bo sync", "result rows (CPU)"};
+                                                  "x pack", "att pack", "bo sync", "result rows (CPU)"};
         if (std::getenv("EXAONE_PROF")) {
             for (int i = 0; i < STAGES; i++)
                 if (calls[i])
@@ -279,9 +270,6 @@ private:
         timed(SYNC, [&] { sync(y, 0, elements, false); });
     }
 
-    static __m512 load_bf16(const uint16_t* p) {
-        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)p)), 16));
-    }
     static const uint16_t* bits(buffer<bf16>& b) { return reinterpret_cast<const uint16_t*>(b.data()); }
 
     template <typename T>
@@ -313,21 +301,21 @@ private:
     }
 
     /// pack rows [0, n) of the operand (zero rows up to the next multiple of 512) into the bfp16 tiles; returns that row count
-    uint32_t load_x(const float* in, int n) {
+    uint32_t load_x(const uint16_t* in, int n) {
         const uint32_t R = ((uint32_t)n + 511) / 512 * 512;
         const uint32_t Din = in_width;
         uint8_t* dst = x.data();
         const double t0 = now_ms();
 #pragma omp parallel num_threads(exaone_cpu::exaone_threads())
         {
-            const std::vector<float> zero(Din, 0.f);
+            const std::vector<uint16_t> zero(Din, 0);
 #pragma omp for
             for (int l = 0; l < (int)R; l++) {
-                const float* src = l < n ? in + (size_t)l * Din : zero.data();
+                const uint16_t* src = l < n ? in + (size_t)l * Din : zero.data();
                 uint8_t* d = exaone_acc16::row_dst(dst, l, Din);
                 for (uint32_t c = 0; c < Din; c += 16) {
                     uint8_t* d0 = d + (size_t)(c / 8) * exaone_acc16::TILE_BYTES;
-                    exaone_acc16::pack16u(_mm512_loadu_si512(src + c), d0, d0 + exaone_acc16::TILE_BYTES);
+                    exaone_acc16::pack16u(exaone_bfp16::load_bits(src + c), d0, d0 + exaone_acc16::TILE_BYTES);
                 }
             }
         }

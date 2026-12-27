@@ -192,10 +192,13 @@ buffer<bf16> exaone_npu::Impl::prefill(std::vector<int>& ids)
 
     // hand the new K/V rows to the NPU's cache
     const kv_row_layout layout = kv_layout();
-    std::vector<bf16> k((size_t)n * desc.DK), v((size_t)n * desc.DV);
-    for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
-        cpu_decoder->export_kv((int)li, start, n, reinterpret_cast<uint16_t*>(k.data()), reinterpret_cast<uint16_t*>(v.data()));
-        kv_rows_copy(kv_caches[li].data(), layout, start, n, k.data(), v.data(), false); // whole cache lines: no invalidate needed
+#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
+    for (int li = 0; li < (int)desc.num_hidden_layers; li++) {
+        const uint16_t *k, *v;
+        cpu_decoder->kv_data(li, start, k, v);
+        // to_state = false only reads k and v; whole cache lines are written: no invalidate needed
+        kv_rows_copy(kv_caches[li].data(), layout, start, n, reinterpret_cast<bf16*>(const_cast<uint16_t*>(k)),
+                     reinterpret_cast<bf16*>(const_cast<uint16_t*>(v)), false);
     }
     _kv_rows_sync(static_cast<size_t>(start), static_cast<size_t>(total), true);
     set_context_length(total);
