@@ -73,6 +73,12 @@
         "xclbins-Dequant_mix_chunk_reorder"
       ]
     },
+    "EXAONE3_5/attention_prefill": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-EXAONE3_5_attention_prefill"
+      ]
+    },
     "EXAONE3_5/decoding": {
       "model_types": [
         "EXAONE_2_4B"

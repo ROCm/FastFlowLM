@@ -2,6 +2,7 @@
 /// \brief Causal-generation frontends shipped with FastFlowLM
 #include "AutoModel/model_frontend.hpp"
 
+#include "AutoModel/modeling_exaone.hpp"
 #include "AutoModel/modeling_gemma3.hpp"
 #include "AutoModel/modeling_gemma3_text.hpp"
 #include "AutoModel/modeling_gemma4_12b.hpp"
@@ -135,6 +136,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Inkling2>(registry, "inkling-2-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Phi4>(registry, "phi4");
     Register<SweepNextEdit>(registry, "sweep-next-edit");
+    Register<Exaone>(registry, "exaone");
     Register<Laguna>(registry, "laguna");
     Register<NemotronH>(registry, "nemotron-h");
     Register<Step3_5>(registry, "step3.5");

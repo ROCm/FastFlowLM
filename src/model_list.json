@@ -1,6 +1,38 @@
 {
     "model_path": "models",
     "models": {
+        "exaone3.5-q80": {
+            "2.4b": {
+                "supported_platforms": ["aie2p"],
+                "name": "EXAONE-3.5-2.4B-Instruct-Q80-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/EXAONE-3.5-2.4B-Instruct-Q80-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/EXAONE-3.5-2.4B-Instruct-Q80-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/EXAONE-3.5-2.4B-Instruct-Q80-NPU2",
+                "modified_at": "2026-12-26T00:00:00Z",
+                "size": 3085156254,
+                "flm_min_version": "1.0.18",
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "tools": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "exaone",
+                    "think": false,
+                    "parameter_size": "2.4B",
+                    "quantization_level": "Q8_0"
+                },
+                "footprint": 7.6
+            }
+        },
         "sweep-next-edit": {
             "0.5b": {
                 "supported_platforms": ["aie2p"],

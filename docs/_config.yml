@@ -137,6 +137,8 @@ docs_nav:
         url: "/docs/models/phi/"
       - label: Nanbeige
         url: "/docs/models/nanbeige/"
+      - label: EXAONE
+        url: "/docs/models/exaone/"
       - label: Whisper
         url: "/docs/models/whisper/"
       - label: EmbeddingGemma

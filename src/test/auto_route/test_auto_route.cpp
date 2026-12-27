@@ -1188,7 +1188,7 @@ void test_wp71_capability_routing() {
         CHECK(!decision_can_change_winner(sig, {t3_b, t3_a}, {}, settings));
     }
 
-    // Complete 94-tag disposition snapshot (9/25/14/31/15) + non-scoped backend isolation.
+    // Complete 95-tag disposition snapshot (9/25/14/32/15) + non-scoped backend isolation.
     {
         const std::vector<std::string_view> t0 = {
             "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
@@ -1213,7 +1213,7 @@ void test_wp71_capability_routing() {
             "gpt-oss-oga-hipep:120b", "bonsai:8b",
         };
         const std::vector<std::string_view> t3 = {
-            "nanbeige4.1:3b", "qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
+            "exaone3.5-q80:2.4b", "nanbeige4.1:3b","qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
             "qwen3.5:4b", "qwen3.5-dflash2:4b", "minicpm-v-4.7:1b", "minicpm-v-4.7-bf16:1b",
             "minicpm-v-4.7-q80:1b", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:2.6b", "lfm3:1.7b",
             "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
@@ -1228,7 +1228,7 @@ void test_wp71_capability_routing() {
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
             "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 9 && t1.size() == 25 && t2.size() == 14 && t3.size() == 31 && excl.size() == 15);
+        CHECK(t0.size() == 9 && t1.size() == 25 && t2.size() == 14 && t3.size() == 32 && excl.size() == 15);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };
