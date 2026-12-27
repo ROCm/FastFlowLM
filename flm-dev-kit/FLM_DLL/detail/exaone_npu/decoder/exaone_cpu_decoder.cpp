@@ -550,12 +550,12 @@ struct decoder::impl {
         cos_rows.resize((size_t)n * DH);
         sin_rows.resize((size_t)n * DH);
         for (int t = 0; t < n; ++t) rope_tables(pos0 + t, &cos_rows[(size_t)t * DH], &sin_rows[(size_t)t * DH]);
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-        for (int t = 0; t < n; ++t) {
+        const std::shared_ptr<void> ready = P.ready();
+        P.for_rows(n, [&](int t) {
             uint16_t* h = &h_rows[(size_t)t * D];
             for (int i = 0; i < D; i += 16) store_bf16x16(h + i, _mm512_loadu_ps(embeds + (size_t)t * D + i));
             residual_norm_bf16(h, nullptr, layers[0].input_norm.data(), &x_rows[(size_t)t * D], D, cfg.rms_eps);
-        }
+        });
         auto timed = [](auto&& f) { const double s = now_ms(); f(); g_prof.mm += now_ms() - s; };
         for (int li = 0; li < cfg.layers; ++li) {
             const layer_weights& L = layers[li];
@@ -566,8 +566,7 @@ struct decoder::impl {
             Vc.resize((size_t)(pos0 + n) * DK);
             timed([&] {
                 P.qkv(li, x_rows.data(), n, [&](const uint16_t* y, int r0, int rows) {
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-                    for (int r = 0; r < rows; ++r) {
+                    P.for_rows(rows, [&](int r) {
                         const uint16_t* yr = y + (size_t)r * P.qkv_stride();
                         const size_t t = (size_t)(r0 + r);
                         const float* c = &cos_rows[t * DH];
@@ -576,7 +575,7 @@ struct decoder::impl {
                         for (int hd = 0; hd < KV; ++hd) rope_bf16(yr + hd * DH, c, s, kc + hd * DH);
                         std::memcpy(&Vc[(size_t)(pos0 + t) * DK], yr + DK, DK * sizeof(uint16_t));
                         for (int hd = 0; hd < H; ++hd) rope_bf16(yr + P.q_offset() + hd * DH, c, s, &q_rows[t * DQ + hd * DH]);
-                    }
+                    });
                 });
             });
 
@@ -587,11 +586,10 @@ struct decoder::impl {
             // a product's rows as the residual of h, then x = norm of h
             const auto residual_sink = [&](const float* norm) {
                 return [&, norm](const uint16_t* y, int r0, int rows) {
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-                    for (int r = 0; r < rows; ++r) {
+                    P.for_rows(rows, [&](int r) {
                         const size_t at = (size_t)(r0 + r) * D;
                         residual_norm_bf16(&h_rows[at], y + (size_t)r * D, norm, &x_rows[at], D, cfg.rms_eps);
-                    }
+                    });
                 };
             };
             timed([&] { P.o(li, att, n, residual_sink(L.post_norm.data())); });

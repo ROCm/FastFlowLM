@@ -48,6 +48,10 @@ public:
     virtual ~projections() = default;
     /// prompts of fewer positions stay on the CPU
     virtual int min_rows() const = 0;
+    /// body(i) for i in [0, n): the host's share of a prompt, between two runs
+    virtual void for_rows(int n, const std::function<void(int)>& body) = 0;
+    /// the threads of for_rows stay ready while the returned token lives
+    virtual std::shared_ptr<void> ready() = 0;
     /// [k | v | pad | q] [n][qkv_stride()] of the normed input x [n][hidden]: k at 0, v at kv_heads * head_dim, q at q_offset()
     virtual void qkv(int layer, const uint16_t* x, int n, const rows_sink& out) = 0;
     virtual int qkv_stride() const = 0;

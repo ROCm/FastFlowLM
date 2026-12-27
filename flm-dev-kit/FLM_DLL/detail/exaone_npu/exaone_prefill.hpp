@@ -28,6 +28,7 @@
 #include "exaone_bfp16.hpp"
 #include "exaone_launch.hpp"
 #include "exaone_npu_def.hpp"
+#include "exaone_team.hpp"
 #include "decoder/exaone_cpu_decoder.hpp"
 #include "omp_threads.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -116,6 +117,8 @@ public:
 
     /// prompts shorter than this stay on the host decoder
     int min_rows() const override { return 160; }
+    void for_rows(int n, const std::function<void(int)>& body) override { workers.run(n, body); }
+    std::shared_ptr<void> ready() override { return std::make_shared<exaone_team::team::hot>(workers); }
     int qkv_stride() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD + desc.DQ); }
     int q_offset() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD); }
 
@@ -173,31 +176,26 @@ public:
 
         const double t0 = now_ms();
         const uint32_t q_groups = L_wanted / 16;
-#pragma omp parallel num_threads(exaone_cpu::exaone_threads())
-        {
-            const uint16_t zero_row[exaone_bfp16::DH] = {};
-#pragma omp for nowait
-            for (int i = 0; i < (int)(heads * q_groups); i++) {
-                const uint32_t h = (uint32_t)i / q_groups, g = (uint32_t)i % q_groups;
-                const uint16_t* rows[16];
-                for (uint32_t r = 0; r < 16; r++)
-                    rows[r] = g * 16 + r < (uint32_t)n ? q + ((size_t)(g * 16 + r) * heads + h) * DH : zero_row;
-                exaone_bfp16::pack_rows(q_bo.data() + h * q_head + (size_t)g * GROUP_BYTES, rows);
+        static const uint16_t zero_row[exaone_bfp16::DH] = {};
+        workers.run((int)(heads * q_groups), [&](int i) {
+            const uint32_t h = (uint32_t)i / q_groups, g = (uint32_t)i % q_groups;
+            const uint16_t* rows[16];
+            for (uint32_t r = 0; r < 16; r++)
+                rows[r] = g * 16 + r < (uint32_t)n ? q + ((size_t)(g * 16 + r) * heads + h) * DH : zero_row;
+            exaone_bfp16::pack_rows(q_bo.data() + h * q_head + (size_t)g * GROUP_BYTES, rows);
+        });
+        workers.run((int)((last - first) * kv_heads), [&](int i) {
+            const uint32_t g = first + (uint32_t)i / kv_heads, h = (uint32_t)i % kv_heads;
+            const uint16_t* krows[16];
+            const uint16_t* vrows[16];
+            for (uint32_t r = 0; r < 16; r++) {
+                const size_t at = ((size_t)(g * 16 + r) * kv_heads + h) * DH;
+                krows[r] = g * 16 + r < end ? k + at : zero_row;
+                vrows[r] = g * 16 + r < end ? v + at : zero_row;
             }
-#pragma omp for
-            for (int i = 0; i < (int)((last - first) * kv_heads); i++) {
-                const uint32_t g = first + (uint32_t)i / kv_heads, h = (uint32_t)i % kv_heads;
-                const uint16_t* krows[16];
-                const uint16_t* vrows[16];
-                for (uint32_t r = 0; r < 16; r++) {
-                    const size_t at = ((size_t)(g * 16 + r) * kv_heads + h) * DH;
-                    krows[r] = g * 16 + r < end ? k + at : zero_row;
-                    vrows[r] = g * 16 + r < end ? v + at : zero_row;
-                }
-                exaone_bfp16::pack_rows(c.bo.data() + h * kv_head + (size_t)g * GROUP_BYTES, krows);
-                exaone_bfp16::pack_vt(c.bo.data() + (kv_heads + h) * kv_head, g, vrows);
-            }
-        }
+            exaone_bfp16::pack_rows(c.bo.data() + h * kv_head + (size_t)g * GROUP_BYTES, krows);
+            exaone_bfp16::pack_vt(c.bo.data() + (kv_heads + h) * kv_head, g, vrows);
+        });
         c.rows = end;
         const double t1 = now_ms();
         sync(q_bo, 0, heads * q_head, true);
@@ -301,19 +299,15 @@ private:
         const uint32_t Din = in_width;
         uint8_t* dst = x.data();
         const double t0 = now_ms();
-#pragma omp parallel num_threads(exaone_cpu::exaone_threads())
-        {
-            const std::vector<uint16_t> zero(Din, 0);
-#pragma omp for
-            for (int l = 0; l < (int)R; l++) {
-                const uint16_t* src = l < n ? in + (size_t)l * Din : zero.data();
-                uint8_t* d = exaone_acc16::row_dst(dst, l, Din);
-                for (uint32_t c = 0; c < Din; c += 16) {
-                    uint8_t* d0 = d + (size_t)(c / 8) * exaone_acc16::TILE_BYTES;
-                    exaone_acc16::pack16u(exaone_bfp16::load_bits(src + c), d0, d0 + exaone_acc16::TILE_BYTES);
-                }
+        const std::vector<uint16_t> zero(Din, 0);
+        workers.run((int)R, [&](int l) {
+            const uint16_t* src = l < n ? in + (size_t)l * Din : zero.data();
+            uint8_t* d = exaone_acc16::row_dst(dst, l, Din);
+            for (uint32_t c = 0; c < Din; c += 16) {
+                uint8_t* d0 = d + (size_t)(c / 8) * exaone_acc16::TILE_BYTES;
+                exaone_acc16::pack16u(exaone_bfp16::load_bits(src + c), d0, d0 + exaone_acc16::TILE_BYTES);
             }
-        }
+        });
         add(X_PACK, now_ms() - t0);
         timed(SYNC, [&] { sync(x, 0, exaone_acc16::x_bytes(R, Din), true); });
         return R;
@@ -365,6 +359,9 @@ private:
 
     double ms[STAGES] = {};
     int calls[STAGES] = {};
+
+    /// joined with the engine, not at library unload
+    exaone_team::team workers{exaone_cpu::exaone_threads()};
 };
 
 }  // namespace exaone_prefill
