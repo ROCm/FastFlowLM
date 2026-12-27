@@ -81,6 +81,18 @@
         "xclbins-EXAONE3_5_decoding_EXAONE_2_4B"
       ]
     },
+    "EXAONE3_5/prefill_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-EXAONE3_5_prefill_mm"
+      ]
+    },
+    "EXAONE3_5/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-EXAONE3_5_prefill_switches"
+      ]
+    },
     "Embedding_Gemma/MM": {
       "model_types": [],
       "artifacts": [

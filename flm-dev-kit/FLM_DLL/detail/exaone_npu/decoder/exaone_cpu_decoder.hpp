@@ -48,8 +48,10 @@ public:
     virtual ~projections() = default;
     /// prompts of fewer positions stay on the CPU
     virtual int min_rows() const = 0;
-    /// [k | v | q] [n][2 kv_heads * head_dim + heads * head_dim] of the normed input x [n][hidden]
+    /// [k | v | pad | q] [n][qkv_stride()] of the normed input x [n][hidden]: k at 0, v at kv_heads * head_dim, q at q_offset()
     virtual void qkv(int layer, const float* x, int n, const rows_sink& out) = 0;
+    virtual int qkv_stride() const = 0;
+    virtual int q_offset() const = 0;
     /// o_proj(att [n][heads * head_dim]), [n][hidden]
     virtual void o(int layer, const float* att, int n, const rows_sink& out) = 0;
     /// down(silu(gate x) * up x) of the normed input x [n][hidden], [n][hidden]; out may write rows of x it was given

@@ -42,6 +42,14 @@ exaone_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int m
     logits = layer.create_bo_buffer<bf16>(desc.vocab_size_padded);
     logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
 
+    if (!std::getenv("EXAONE_CPU_PREFILL")) {
+        const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+        npu_proj = std::make_unique<exaone_prefill::npu_projections>(npu, utils::path_join(dir, "dequant_mm.xclbin"),
+                                                                     utils::path_join(dir, "attn.xclbin"),
+                                                                     utils::path_join(dir, "exaone.switches"), desc,
+                                                                     proj_weights);
+    }
+
     set_context_length(0);
 
     sequence->gen_lm_head_seq(lm_head.seq());
@@ -54,6 +62,7 @@ void exaone_npu::Impl::load_weights(Q4NX& q4nx)
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
         desc.load_layer_weights(layer_idx, q4nx, proj_weights[layer_idx], rms_weights[layer_idx]);
     cpu_decoder = std::make_unique<exaone_cpu::decoder>(utils::path_join(config.model_path, "model.q4nx"));
+    cpu_decoder->set_projections(npu_proj.get());
     cpu_kv_length = 0;
     clear_context();
 }
@@ -162,13 +171,21 @@ buffer<bf16> exaone_npu::Impl::prefill(std::vector<int>& ids)
     if ((size_t)start + n > (size_t)MAX_L)
         throw std::runtime_error("exaone_npu: context would exceed the maximum length");
 
+    std::lock_guard<std::mutex> lock(npu_mu);
     std::vector<float> cpu_logits;
     {
-        std::vector<float> emb((size_t)n * D);
-        for (int i = 0; i < n; i++)
-            cpu_decoder->embed(ids[i], emb.data() + (size_t)i * D);
         _sync_cpu_kv_from_npu(start);
-        cpu_decoder->forward(emb.data(), n, cpu_logits);
+        // in pieces the NPU buffers hold; only the last piece's logits are the prompt's
+        const int piece = npu_proj ? (int)exaone_prefill::npu_projections::MAX_ROWS : n;
+        std::vector<float> emb((size_t)std::min(n, piece) * D);
+        for (int done = 0; done < n; done += piece) {
+            const int m = std::min(piece, n - done);
+            for (int i = 0; i < m; i++)
+                cpu_decoder->embed(ids[done + i], emb.data() + (size_t)i * D);
+            cpu_decoder->forward(emb.data(), m, cpu_logits);
+            if (npu_proj)
+                npu_proj->report();
+        }
     }
     const int total = start + n;
     cpu_kv_length = total;

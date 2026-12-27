@@ -550,10 +550,10 @@ struct decoder::impl {
                             std::vector<float> kv((size_t)2 * DK);
 #pragma omp for
                             for (int r = 0; r < rows; ++r) {
-                                const uint16_t* yr = y + (size_t)r * (2 * DK + DQ);   // [k | v | q]
+                                const uint16_t* yr = y + (size_t)r * P->qkv_stride();
                                 float* qt = &q[(size_t)(r0 + r) * DQ];
                                 to_float(yr, kv.data(), 2 * DK);
-                                to_float(yr + 2 * DK, qt, DQ);
+                                to_float(yr + P->q_offset(), qt, DQ);
                                 qkv_row(li, r0 + r, qt, kv.data(), kv.data() + DK);
                             }
                         }

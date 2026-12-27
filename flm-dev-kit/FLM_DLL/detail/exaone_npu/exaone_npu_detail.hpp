@@ -10,14 +10,15 @@
 #include "models/exaone/exaone_npu_sequence.hpp"
 #include "exaone_npu_def.hpp"
 #include "decoder/exaone_cpu_decoder.hpp"
+#include "exaone_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct exaone_npu::Impl {
     Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L);
 
     buffer<bf16> forward(int ids);
-    /// @brief the prompt runs through the host decoder; the K/V rows it produces are written into the NPU's striped KV cache,
-    ///        so decoding continues on the NPU
+    /// @brief the prompt runs through the host decoder, its matrix products and attention on the NPU (npu_proj); the K/V rows
+    ///        it produces are written into the NPU's striped KV cache, so decoding continues on the NPU
     buffer<bf16> prefill(std::vector<int>& ids);
     /// @brief make the host decoder's own K/V cache hold exactly the first `rows` rows of the NPU cache
     void _sync_cpu_kv_from_npu(int rows);
@@ -72,6 +73,8 @@ struct exaone_npu::Impl {
     std::vector<buffer<bf16>> rms_weights;
     std::vector<buffer<bf16>> rope_weights;
     std::vector<buffer<bf16>> kv_caches;
+    /// @brief the prompt's matrix products and attention (null with EXAONE_CPU_PREFILL=1: all on the host)
+    std::unique_ptr<exaone_prefill::npu_projections> npu_proj;
     buffer<bf16> x;
     buffer<u8> lm_head_weights;
     buffer<bf16> final_rms_weight;
