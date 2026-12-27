@@ -114,13 +114,8 @@ public:
         hid = mm_owner.create_bo_buffer<u8>(exaone_acc16::hid_bytes(MAX_ROWS, desc.intermediate_size));
     }
 
-    int min_rows() const override {
-        static const int rows = [] {
-            const char* e = std::getenv("EXAONE_NPU_MIN_ROWS");
-            return e ? std::atoi(e) : 64;
-        }();
-        return rows;
-    }
+    /// prompts shorter than this stay on the host decoder
+    int min_rows() const override { return 160; }
     int qkv_stride() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD + desc.DQ); }
     int q_offset() const override { return (int)(desc.DK + desc.DV + exaone_desc::QKV_PAD); }
 
