@@ -56,6 +56,7 @@ class ModelArch(IntEnum):
     SWEEP_NEXT_EDIT = auto()
     QWEN35_DFLASH2 = auto()
     MUSE_GLIMMER_DFLASH2 = auto()
+    EXAONE = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -142,6 +143,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN35_DFLASH2: [],
     # Read by convert_muse_glimmer_dflash2.py (QAT GGUF or HF safetensors), never auto-detected.
     ModelArch.MUSE_GLIMMER_DFLASH2: [],
+    # EXAONE 3.5 (LG). EXAONE 4 reports "exaone4" and is not supported by this converter.
+    ModelArch.EXAONE: ["exaone"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -193,4 +196,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.MUSE_GLIMMER: "muse_glimmer.json",
     ModelArch.QWEN35_DFLASH2: "qwen3.5_dflash2.json",
     ModelArch.MUSE_GLIMMER_DFLASH2: "muse_glimmer_dflash2.json",
+    ModelArch.EXAONE: "exaone.json",
 }

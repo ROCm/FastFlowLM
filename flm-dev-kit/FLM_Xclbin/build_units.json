@@ -73,6 +73,14 @@
         "xclbins-Dequant_mix_chunk_reorder"
       ]
     },
+    "EXAONE3_5/decoding": {
+      "model_types": [
+        "EXAONE_2_4B"
+      ],
+      "artifacts": [
+        "xclbins-EXAONE3_5_decoding_EXAONE_2_4B"
+      ]
+    },
     "Embedding_Gemma/MM": {
       "model_types": [],
       "artifacts": [
