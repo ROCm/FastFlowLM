@@ -41,8 +41,16 @@ inline void rms_norm(bf16* out, const bf16* x, const bf16* w, int L, int D, floa
         for (int64_t l = l0; l < l1; l++) {
             const bf16* xr = x + (size_t)l * D;
             bf16* o = out + (size_t)l * D;
-            double ss = 0.0;
-            for (int d = 0; d < D; d++) ss += (double)(float)xr[d] * (float)xr[d];
+            __m512d ss0 = _mm512_setzero_pd();
+            __m512d ss1 = _mm512_setzero_pd();
+            for (int d = 0; d < D; d += 16) {
+                const __m512 v = load_bfloat16_to_m512(xr + d);
+                const __m512d lo = _mm512_cvtps_pd(_mm512_castps512_ps256(v));
+                const __m512d hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1));
+                ss0 = _mm512_fmadd_pd(lo, lo, ss0);
+                ss1 = _mm512_fmadd_pd(hi, hi, ss1);
+            }
+            const double ss = _mm512_reduce_add_pd(_mm512_add_pd(ss0, ss1));
             const float r = 1.0f / std::sqrt((float)(ss / D) + eps);
             const __m512 rv = _mm512_set1_ps(r);
             for (int d = 0; d < D; d += 16) {
