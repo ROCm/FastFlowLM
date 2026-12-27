@@ -1193,6 +1193,17 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 | `layer.xclbin` | `xclbins-generic_decoding_layer_PHI4_4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
+### EXAONE
+
+#### `exaone3.5-q80:2.4b` → `EXAONE-3.5-2.4B-Instruct-Q80-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-EXAONE3_5_attention_prefill` | Peano |
+| `dequant_mm.xclbin` | `xclbins-EXAONE3_5_prefill_mm` | Peano |
+| `exaone.switches` | `xclbins-EXAONE3_5_prefill_switches` | Peano |
+| `layer.xclbin` | `xclbins-EXAONE3_5_decoding_EXAONE_2_4B` | Peano |
+
 ### Nanbeige
 
 #### `nanbeige4.1:3b` → `Nanbeige4.1-3B-NPU2`

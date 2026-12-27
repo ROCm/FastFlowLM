@@ -8,6 +8,7 @@
 ///       this build has it.
 #include "AutoModel/flm_backend.hpp"
 #include "AutoModel/model_backend.hpp"
+#include "models/exaone/flm/aie2p/exaone_npu.hpp"
 #include "models/gemma/flm/aie2p/gemma_npu.hpp"
 #include "models/gemma4_12b/flm/aie2p/gemma4_12b_npu.hpp"
 #include "models/gemma4_moe/flm/aie2p/gemma4_moe_npu.hpp"
@@ -151,6 +152,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<bonsai_npu>(registry, "bonsai");
     RegisterFlm<phi4_npu>(registry, "phi4");
     RegisterFlm<sweep_next_edit_npu>(registry, "sweep-next-edit");
+    RegisterFlm<exaone_npu>(registry, "exaone");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,
