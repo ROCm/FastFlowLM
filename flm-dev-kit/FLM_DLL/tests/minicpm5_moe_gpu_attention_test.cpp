@@ -28,6 +28,14 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+/// How a strict case differs from unit normal K and V. Its rows need a cosine of 0.99999, and their length
+/// within 0.3% too: a cosine does not see a wrong sum of the softmax.
+struct extremes {
+    float v_scale = 1.0f;
+    float qk_dim = 1.0f;    // one dimension of every q and k
+    float v_keys = 1.0f;    // V of every 97th key, the first one included
+};
+
 /// q rows and one layer's KV cache in the engine's layout, each model KV head stored twice.
 /// What the attention must not use is NaN: the k, v and gate around each q row, the cache after `rows`.
 struct inputs {
@@ -35,7 +43,7 @@ struct inputs {
     const bf16* q;
     int q_stride;
     minicpm5_moe_cpu::kv_cache_view kv;
-    inputs(const minicpm5_moe_desc& desc, int L, int rows, uint32_t MAX_L, float q_scale) {
+    inputs(const minicpm5_moe_desc& desc, int L, int rows, uint32_t MAX_L, float q_scale, const extremes& x = {}) {
         std::vector<bf16> values(1 << 16);
         std::mt19937 rnd(7);
         std::normal_distribution<float> unit;
@@ -56,11 +64,23 @@ struct inputs {
                 for (int j = 0; j < rows; j++)
                     for (int d = 0; d < (int)desc.DH; d++)
                         kv.row(part, h, j)[d] = values[((size_t)(part * 2 + h / 2) * 7919 + (size_t)j * 131 + (size_t)j / 509 + d * 3) & 0xffff];
+        if (x.qk_dim != 1.0f)
+            for (size_t i = 5; i < (size_t)L * desc.DQ; i += desc.DH) {
+                bf16& v = kvqg[desc.DK + desc.DV + i / desc.DQ * q_stride + i % desc.DQ];
+                v = (bf16)((float)v * x.qk_dim);
+            }
+        for (int h = 0; h < (int)desc.num_kv_heads; h++)
+            for (int j = 0; j < rows; j++) {
+                if (x.qk_dim != 1.0f) kv.row(0, h, j)[5] = (bf16)((float)kv.row(0, h, j)[5] * x.qk_dim);
+                const float s = x.v_scale * (j % 97 == 0 ? x.v_keys : 1.0f);
+                for (int d = 0; s != 1.0f && d < (int)desc.DH; d++) kv.row(1, h, j)[d] = (bf16)((float)kv.row(1, h, j)[d] * s);
+            }
     }
 };
 
-bool check(gpu_attention& gpu, const minicpm5_moe_desc& desc, int L, int pos0, uint32_t MAX_L, int head_begin, float q_scale) {
-    const inputs in(desc, L, pos0 + L, MAX_L, q_scale);
+bool check(gpu_attention& gpu, const minicpm5_moe_desc& desc, int L, int pos0, uint32_t MAX_L, int head_begin, float q_scale,
+           const extremes* strict = nullptr) {
+    const inputs in(desc, L, pos0 + L, MAX_L, q_scale, strict ? *strict : extremes());
     const bf16 untouched = (bf16)-123.0f;
     std::vector<bf16> out((size_t)L * desc.DQ, untouched), ref(out.size());
     if (!gpu.start(in.q, in.q_stride, in.kv, L, pos0, head_begin) || !gpu.finish(out.data())) {
@@ -69,7 +89,7 @@ bool check(gpu_attention& gpu, const minicpm5_moe_desc& desc, int L, int pos0, u
     }
     minicpm5_moe_cpu::attention(ref.data(), in.q, in.q_stride, in.kv, L, pos0, desc.num_heads, desc.num_kv_heads);
     // the worst single row of a head, so that one wrong row does not hide in the average
-    double worst = 1.0;
+    double worst = 1.0, length = 0.0;
     bool others = true;
     for (int l = 0; l < L; l++)
         for (int h = 0; h < (int)desc.num_heads; h++) {
@@ -82,10 +102,13 @@ bool check(gpu_attention& gpu, const minicpm5_moe_desc& desc, int L, int pos0, u
             }
             if (h >= head_begin) worst = std::min(worst, ab / std::sqrt(aa * bb));   // NaN fails below
             if (h >= head_begin && !(ab / std::sqrt(aa * bb) > -2)) worst = -2;
+            if (h >= head_begin) length = std::max(length, std::abs(std::sqrt(aa / bb) - 1));
         }
-    const bool ok = worst > 0.999 && others;
+    const bool ok = worst > 0.999 && others && (!strict || (worst >= 0.99999 && length < 0.003));
     printf("%s  L %4d pos0 %5d MAX_L %6u heads %2d..31 q x %-4g worst row cos %.6f%s\n", ok ? "ok  " : "FAIL", L, pos0, MAX_L,
            head_begin, q_scale, worst, others ? "" : ", other heads were written");
+    if (strict) printf("      strict: length off by %.3f%%, V x %g, one q and k dimension x %g, V of some keys x %g\n", length * 100,
+                       strict->v_scale, strict->qk_dim, strict->v_keys);
     return ok;
 }
 }  // namespace
@@ -151,6 +174,18 @@ int main(int argc, char** argv) {
     }
     gpu->trim();
     ok &= check(*gpu, desc, 256, 512, 4096, 20, 1.0f);      // the arrays are made again
+
+    const extremes none;
+    for (int L : {31, 32, 33, 127, 128, 129}) ok &= check(*gpu, desc, L, 0, 4096, 16, 1.0f, &none);   // around the block sizes
+    for (int L : {127, 128, 129}) ok &= check(*gpu, desc, L, 1983, 4096, 16, 1.0f, &none);
+    for (int pos0 : {31, 32, 33, 63, 64, 65, 4095}) ok &= check(*gpu, desc, 130, pos0, 8192, 16, 1.0f, &none);
+    for (int head_begin : {1, 13, 18, 31}) ok &= check(*gpu, desc, 129, 1983, 4096, head_begin, 1.0f, &none);
+    for (float q_scale : {0.0f, 0.1f, 16.0f, 256.0f}) ok &= check(*gpu, desc, 257, 4095, 8192, 16, q_scale, &none);   // all keys alike .. one key
+    // V stays within fp16: the kernel's P V needs that
+    const extremes extreme[] = {{10000.0f, 1.0f, 1.0f}, {0.001f, 1.0f, 1.0f}, {1.0f, 30.0f, 1.0f}, {1.0f, 1.0f, 1000.0f}, {10.0f, 10.0f, 100.0f}};
+    for (const extremes& x : extreme) ok &= check(*gpu, desc, 257, 4095, 8192, 16, 1.0f, &x);
+    ok &= check(*gpu, desc, 129, 130943, 131072, 4, 1.0f, &none);   // the last keys of the largest cache
+    ok &= check(*gpu, desc, 129, 130943, 131072, 16, 0.1f, &none);
     printf(ok ? "all passed\n" : "FAILED\n");
     return ok ? 0 : 1;
 }

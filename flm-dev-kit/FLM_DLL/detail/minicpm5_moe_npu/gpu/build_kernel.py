@@ -18,10 +18,13 @@ NAME = "minicpm5_moe_gpu_attention"
 TARGET = "gfx11-generic"  # every RDNA 3 / 3.5 GPU, which is every iGPU beside an XDNA2 NPU
 
 hipcc = sys.argv[1] if len(sys.argv) > 1 else "hipcc"
+# hip_runtime.h pulls in the host's STL. That of MSVC 14.51 and later refuses the clang of HIP SDK 7.2, and
+# its constexpr isgreater() etc. clash with clang's own for the GPU; the kernel uses none of it.
+HOST_STL = ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-Xclang", "-fno-cuda-host-device-constexpr"]
 with tempfile.TemporaryDirectory() as tmp:
     code = Path(tmp) / "kernel.co"
     subprocess.run([hipcc, "-O3", "-std=c++17", f"--offload-arch={TARGET}", "--offload-device-only",
-                    "--no-gpu-bundle-output", "-x", "hip", str(HERE / f"{NAME}.hip"), "-o", str(code)], check=True)
+                    "--no-gpu-bundle-output", *HOST_STL, "-x", "hip", str(HERE / f"{NAME}.hip"), "-o", str(code)], check=True)
     data = code.read_bytes()
 data += b"\0" * (-len(data) % 8)
 words = [int.from_bytes(data[i:i + 8], "little") for i in range(0, len(data), 8)]

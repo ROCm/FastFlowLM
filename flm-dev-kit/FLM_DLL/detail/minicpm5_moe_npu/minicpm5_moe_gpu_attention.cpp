@@ -23,8 +23,10 @@ using minicpm5_moe_cpu::copy_rows;
 using minicpm5_moe_cpu::kv_cache_view;
 
 namespace {
-constexpr int ROWS = 64;           // q rows of a workgroup, keys of one of its steps (T in the .hip file)
-constexpr int THREADS = 256;       // of a workgroup
+// of a workgroup, as in the .hip file
+constexpr int HEADS = 4, ROWS = 32;   // the q heads and the q rows of each
+constexpr int KEYS = 32;              // of one of its steps
+constexpr int THREADS = 256;
 constexpr int HIP_NOT_READY = 600, HOST_TO_GPU = 1;   // hipErrorNotReady, hipMemcpyHostToDevice
 
 double now_us() {
@@ -179,22 +181,16 @@ bool minicpm5_moe_gpu_attention::start(const bf16* q, int q_stride, const kv_cac
     const int q_per_kv = desc.num_heads / minicpm5_moe_desc::MODEL_KV_HEADS;
     const int copies = desc.num_kv_heads / minicpm5_moe_desc::MODEL_KV_HEADS;
     const int kv0 = head_begin / q_per_kv, kv_heads = (int)minicpm5_moe_desc::MODEL_KV_HEADS - kv0;
-    const int L_pad = round_up(L, ROWS), rows = pos0 + L, cap = round_up(pos0 + L_pad, ROWS);
+    const int L_pad = round_up(L, ROWS), rows = pos0 + L, cap = round_up(pos0 + L_pad, KEYS);
     // sized for the whole cache at once: a longer prompt later does not allocate again
-    const size_t kv_elems = (size_t)kv_heads * (kv.MAX_L + ROWS * 2) * DH, q_elems = (size_t)heads * L_pad * DH;
+    const size_t kv_elems = (size_t)kv_heads * (kv.MAX_L + ROWS + KEYS) * DH, q_elems = (size_t)heads * L_pad * DH;
     if (!_reserve(q_buf, q_elems, false) || !_reserve(o_buf, q_elems, false) || !_reserve(k_buf, kv_elems, true)
         || !_reserve(v_buf, kv_elems, true)) return false;
 
-    const size_t row_bytes = (size_t)DH * sizeof(bf16);
-    minicpm5_moe_cpu::prefill_pool().run(L, [&](int64_t r0, int64_t r1, int) {
-        for (int h = 0; h < heads; h++) {
-            const bf16* src = q + (size_t)(head_begin + h) * DH;
-            bf16* dst = q_buf.host + (size_t)h * L_pad * DH;
-            for (int64_t r = r0; r < r1; r++) memcpy(dst + (size_t)r * DH, src + (size_t)r * q_stride, row_bytes);
-        }
-    });
+    const size_t row_bytes = (size_t)DH * sizeof(bf16), q_row = (size_t)heads * DH;
+    copy_rows(q_buf.host, q_row, q + (size_t)head_begin * DH, (size_t)q_stride, L, heads * row_bytes);
     // rows past the last real one are masked or dropped, but have to be finite
-    for (int h = 0; h < heads; h++) memset((void*)(q_buf.host + ((size_t)h * L_pad + L) * DH), 0, (L_pad - L) * row_bytes);
+    memset((void*)(q_buf.host + L * q_row), 0, (L_pad - L) * heads * row_bytes);
     in_flight = true;   // from here on the GPU may be reading the arrays
     for (int part = 0; part < 2; part++) {
         array& a = part == 0 ? k_buf : v_buf;
@@ -208,18 +204,17 @@ bool minicpm5_moe_gpu_attention::start(const bf16* q, int q_stride, const kv_cac
     copy_us += now_us() - t0;
 
     // score and sum: 2 x 2 flop per q row, key and dimension
-    const double group_flop = (double)ROWS * (pos0 + L_pad / 2) * DH * 4;
-    const int groups = heads * (L_pad / ROWS);
+    const double group_flop = (double)HEADS * ROWS * (pos0 + L_pad / 2) * DH * 4;
+    const int groups = (round_up(desc.num_heads, HEADS) / HEADS - head_begin / HEADS) * (L_pad / ROWS);
     const int per_dispatch = std::max(1, (int)std::min<double>(groups, flops * DISPATCH_S / group_flop));
-    int first_head = head_begin, wg0 = 0, arg_L = L_pad, arg_pos0 = pos0, arg_cap = cap;
-    void* args[] = {&q_buf.host, &k_buf.gpu, &v_buf.gpu, &o_buf.host, &first_head, &wg0, &arg_L, &arg_pos0, &arg_cap};
+    int first_head = head_begin, wg0 = 0, arg_L = L_pad, arg_pos0 = pos0, arg_cap = cap, arg_heads = heads;
+    void* args[] = {&q_buf.host, &k_buf.gpu, &v_buf.gpu, &o_buf.host, &first_head, &wg0, &arg_L, &arg_pos0, &arg_cap, &arg_heads};
     for (; wg0 < groups; wg0 += per_dispatch) {
         const unsigned n = (unsigned)std::min(per_dispatch, groups - wg0);
         if (!_ok(hip->launch(kernel, n, 1, 1, THREADS, 1, 1, 0, stream, args, nullptr), "starting the attention kernel")) return false;
     }
     hip->stream_query(stream);   // hands the work to the GPU now, not when somebody waits for it
     cur_L = L;
-    cur_L_pad = L_pad;
     cur_head = head_begin;
     cur_flop = group_flop * groups;
     cur_start = t0;
@@ -236,14 +231,8 @@ bool minicpm5_moe_gpu_attention::finish(bf16* out) {
         return false;
     }
     flops = cur_flop / ((t1 - cur_start) * 1e-6);
-    const int DH = desc.DH, heads = (int)desc.num_heads - cur_head;
-    minicpm5_moe_cpu::prefill_pool().run(cur_L, [&](int64_t r0, int64_t r1, int) {
-        for (int64_t r = r0; r < r1; r++) {
-            bf16* dst = out + (size_t)r * desc.DQ + (size_t)cur_head * DH;
-            for (int h = 0; h < heads; h++)
-                memcpy(dst + (size_t)h * DH, o_buf.host + ((size_t)h * cur_L_pad + r) * DH, DH * sizeof(bf16));
-        }
-    });
+    const size_t DH = desc.DH, row = (desc.num_heads - cur_head) * DH;
+    copy_rows(out + cur_head * DH, desc.DQ, o_buf.host, row, cur_L, row * sizeof(bf16));
     copy_us += now_us() - t1;
     return true;
 }
