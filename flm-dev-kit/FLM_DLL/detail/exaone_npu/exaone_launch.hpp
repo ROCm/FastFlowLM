@@ -8,7 +8,7 @@
 ///
 ///        The switches are built offline by aie2p-launchlib (flm-dev-kit/FLM_Xclbin/EXAONE3_5/prefill_switches) from
 ///        the kernels' own configuration: per kernel K its instruction stream and control packets; XRT argument
-///        3 + packet_arg takes the packet buffer. They ship as ONE file, xclbins/<model>/exaone.switches:
+///        3 + packet_arg takes the packet buffer. They ship as ONE file, xclbins/MODEL_DIR/exaone.switches:
 ///            "Q35SW1\n", then per kernel a line "K <packet_arg> <txn bytes> <pkt bytes>\n", a line "END\n", then the
 ///            blobs in that order (K.txn, K.pkt, next kernel, ...).
 ///        Kernels used: cold_mm, mm_then_attn, attn_then_mm.

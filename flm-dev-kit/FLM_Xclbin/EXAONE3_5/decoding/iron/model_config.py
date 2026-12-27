@@ -25,7 +25,7 @@ _QUANT_TYPE_MACROS: Dict[str, QuantType] = {
 
 @lru_cache(maxsize=1)
 def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
-    """Read QUANT_TYPE out of models/<model>.h, keyed by MODEL_TYPE symbol.
+    """Read QUANT_TYPE out of models/*.h, keyed by MODEL_TYPE symbol.
 
     Resolved the way the preprocessor does it: each header's body sits inside
     `#if MODEL_TYPE == <symbol>`, so the `#define QUANT_TYPE` within that guard
@@ -75,7 +75,7 @@ class ModelConfig(metaclass=ABCMeta):
     q4nx_row_block_size: int
     q4nx_col_block_size: int
     q4nx_group_size: int
-    # Projection weight format. Must match QUANT_TYPE in kernels' models/<model>.h
+    # Projection weight format. Must match QUANT_TYPE in kernels' models/*.h
     # -- it sets the packed block size, i.e. every weight DMA length.
     quant_type: QuantType
 
@@ -201,7 +201,7 @@ class ModelConfig(metaclass=ABCMeta):
         _MODEL_CONFIG_REGISTRY[ModelArchNames[model_arch]] = cls
 
     def _check_quant_type_matches_kernel(self) -> None:
-        """Fail the build if this config and models/<model>.h disagree.
+        """Fail the build if this config and models/*.h disagree.
 
         The format is declared twice -- here for the DMA lengths, and in the
         kernel header for the block struct -- so it can drift, and a drift is a
@@ -215,7 +215,7 @@ class ModelConfig(metaclass=ABCMeta):
         if kernel_quant_type is not self.quant_type:
             raise ValueError(
                 f"{self.name}: quant_type is {self.quant_type.name} but "
-                f"models/<model>.h compiles MODEL_TYPE={model_type} as "
+                f"models/*.h compiles MODEL_TYPE={model_type} as "
                 f"__{kernel_quant_type.name}__. They set the same packed block "
                 f"size and must agree; fix whichever is stale."
             )

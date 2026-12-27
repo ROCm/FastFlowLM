@@ -183,7 +183,7 @@ extern "C" {
 
 ///@brief One unit of work for the RMS/residual tile.
 ///
-/// With SELF_SEQUENCED_LM_HEAD (models/<model>.h) one call is one whole token:
+/// With SELF_SEQUENCED_LM_HEAD (models/*.h) one call is one whole token:
 /// NUM_HIDDEN_LAYERS decoder layers followed by the LM head, so the core knows
 /// which phase it is in from its own position in the loop and IS_ATTN is unused
 /// -- the host writes no RTP_RMS_IS_ATTN_BUFFER and never releases lock 6.
