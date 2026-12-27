@@ -5,12 +5,13 @@
 /// \brief The prompt's matrix products and attention on the NPU: what the host decoder hands over as `projections`.
 ///
 /// Matrix products: the EXAONE3_5/prefill_mm unit, reading the decode layer's Q8_0 weights in place (exaone_acc16.hpp).
-/// Attention: the DH 128 GQA 1:4 unit (generic_prefill_attention); head_dim 80 is zero-padded to 128 and q is scaled by
-/// sqrt(128 / 80) to undo the kernel's 1/sqrt(128).
+/// Attention: the EXAONE3_5/attention_prefill unit (head_dim 80; bfp16 q, K and V^T), with a packed copy of each layer's
+/// K/V cache kept in buffers of its own.
 /// The attention runs in the matmul's hardware context through control-packet switches (exaone_launch.hpp); without them
 /// (HRX, preemption, EXAONE_NO_SWITCH=1) it uses attn.xclbin's own context.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <immintrin.h>
 
 #include "exaone_acc16.hpp"
+#include "exaone_bfp16.hpp"
 #include "exaone_launch.hpp"
 #include "exaone_npu_def.hpp"
 #include "decoder/exaone_cpu_decoder.hpp"
@@ -32,54 +34,51 @@
 
 namespace exaone_prefill {
 
-inline constexpr int DH_NPU = 128;
-/// rows per attention round, and the granularity of its positions
-inline constexpr uint32_t ATT_BLOCK = 128;
+/// query rows per attention round: 8 cores per head x 32 rows
+inline constexpr uint32_t ATT_BLOCK = 256;
 
-/// @brief the DH 128, 1:4 grouped attention sequence (the layout of MHA's mha_d128_q4) for queries [L_begin, L_end) over
-///        keys [0, their position]. q and o rows are relative to L_begin; the cache is [k 0-3 | k 4-7 | v 0-3 | v 4-7],
-///        each [max_l][4][128]
-inline void gen_attention(npu_sequence* seq, uint32_t L_begin, uint32_t L_end, uint32_t max_l, uint32_t heads, uint32_t kv_heads) {
-    constexpr int L_BEGIN_ADDR = 15360, L_END_ADDR = 25088, WINDOW_ADDR = 36992;   // the unit's RTP addresses
+/// @brief the sequence of the attention unit (EXAONE3_5/attention_prefill/host/seq_gen.hpp: keep the two in sync): queries
+///        [L_begin, L_begin + L_wanted) over keys [0, their position]. q and o rows are relative to L_begin. q is
+///        [head][L_wanted / 16] and the cache [K: kv head][max_l / 16], then [V^T: kv head][max_l / 16] bfp16 tile groups
+inline void gen_attention(npu_sequence* seq, uint32_t L_begin, uint32_t L_wanted, uint32_t max_l, uint32_t heads, uint32_t kv_heads,
+                          uint32_t DH) {
+    constexpr int L_BEGIN_ADDR = 25600, L_CHUNKS_ADDR = 36160, WINDOW_ADDR = 50720;   // the unit's RTP addresses
     constexpr int NUM_CU = 4;
     static constexpr npu_tiles IT[NUM_CU][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
-    constexpr uint32_t LC = ATT_BLOCK / 8;
-    const uint32_t kv_in_chunk = kv_heads / 2;
-    const size_t cache_size = (size_t)max_l * DH_NPU * kv_heads * 2;
+    constexpr uint32_t ROWS_PER_MEMTILE = ATT_BLOCK / 2;
+    const uint32_t row_bytes = (uint32_t)exaone_bfp16::ROW_BYTES;
+    const uint32_t rounds = L_wanted / ATT_BLOCK;
     seq->clear_cmds();
     for (int row = 2; row < 6; row++) {
         for (int col = 0; col < 8; col++) {
             npu_tiles tile = get_tile(row, col);
             seq->rtp_write(tile, L_BEGIN_ADDR, L_begin);
-            seq->rtp_write(tile, L_END_ADDR, L_end);
-            seq->rtp_write(tile, WINDOW_ADDR, L_end);
+            seq->rtp_write(tile, L_CHUNKS_ADDR, rounds);
+            seq->rtp_write(tile, WINDOW_ADDR, max_l);
         }
     }
-    const uint32_t rounds = (L_end - L_begin) / ATT_BLOCK;
     for (uint32_t head = 0; head < heads / NUM_CU; head++) {
-        const size_t kv_base = (size_t)(head / kv_in_chunk) * max_l * DH_NPU * kv_in_chunk + (head % kv_in_chunk) * DH_NPU;
         for (uint32_t round = 0; round < rounds; round++) {
-            const uint32_t kv_length = L_begin + (round + 1) * ATT_BLOCK;
+            const uint32_t kv_length = (L_begin + (round + 1) * ATT_BLOCK + 127) / 128 * 128;
             const int bd_offset = (round % 2) * 8;
             for (int cu = 0; cu < NUM_CU; cu++) {
                 const uint32_t head_offset = head * NUM_CU + cu;
                 for (uint32_t col = 0; col < 2; col++) {
-                    const size_t y_offset = head_offset * DH_NPU + (size_t)(round * ATT_BLOCK + col * LC * 4) * DH_NPU * heads;
+                    const size_t y_offset = head_offset * DH + (size_t)(round * ATT_BLOCK + col * ROWS_PER_MEMTILE) * DH * heads;
                     seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                        {0, 0, 0, (uint32_t)y_offset}, {1, 1, 4 * LC, DH_NPU}, {0, 0, DH_NPU * heads, 1}, -1, 0, true);
+                        {0, 0, 0, (uint32_t)y_offset}, {1, 1, ROWS_PER_MEMTILE, DH}, {0, 0, DH * heads, 1}, -1, 0, true);
                 }
-                const size_t q_offset = head_offset * DH_NPU + (size_t)round * ATT_BLOCK * DH_NPU * heads;
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
-                    {0, 0, 0, (uint32_t)q_offset}, {1, 1, LC * 4, DH_NPU}, {0, 0, DH_NPU * heads, 1}, -1, 0, false);
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + (size_t)LC * 4 * DH_NPU * heads)}, {1, 1, LC * 4, DH_NPU},
-                    {0, 0, DH_NPU * heads, 1}, -1, 0, false);
+                const uint32_t q_bytes = (head_offset * L_wanted + round * ATT_BLOCK) * row_bytes;
+                for (uint32_t half = 0; half < 2; half++) {
+                    seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1 + half), half ? it_channel_1 : it_channel_0,
+                        {0, 0, 0, q_bytes + half * ROWS_PER_MEMTILE * row_bytes}, {1, 1, 1, ROWS_PER_MEMTILE * row_bytes},
+                        {0, 0, 0, 1}, -1, 0, false);
+                }
             }
-            for (int kv = 0; kv < 2; kv++) {
-                const size_t offset = kv_base + (kv ? cache_size / 2 : 0);
-                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 3 + kv), kv ? it_channel_1 : it_channel_0,
-                    {0, 0, 0, (uint32_t)offset}, {1, kv_length / 128, 128, DH_NPU},
-                    {0, 128 * DH_NPU * kv_in_chunk, DH_NPU * kv_in_chunk, 1}, -1, 0, false);
+            for (uint32_t part = 0; part < 2; part++) {
+                const uint32_t kv_bytes = (part * kv_heads + head) * max_l * row_bytes;
+                seq->npu_dma_memcpy_nd(1, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 3 + part), part ? it_channel_1 : it_channel_0,
+                    {0, 0, 0, kv_bytes}, {1, 1, 1, kv_length * row_bytes}, {0, 0, 0, 1}, -1, 0, false);
             }
             if (round > 0) {
                 for (int cu = 0; cu < NUM_CU; cu++)
@@ -147,79 +146,93 @@ public:
         timed(SINK, [&] { out(bits(y), 0, n); });
     }
 
-    bool attention(int /*layer*/, const float* q, int pos0, int n, const uint16_t* k, const uint16_t* v, float* att) override {
+    void kv_rewritten(int from) override {
+        for (auto& c : kv_packed)
+            c.second.rows = std::min(c.second.rows, (uint32_t)from);
+    }
+    void kv_release() override {
+        kv_packed.clear();
+        q_bo = buffer<u8>();
+        att_bo = buffer<bf16>();
+    }
+
+    bool attention(int layer, const float* q, int pos0, int n, const uint16_t* k, const uint16_t* v, float* att) override {
+        using exaone_bfp16::GROUP_BYTES;
+        using exaone_bfp16::ROW_BYTES;
         const uint32_t heads = desc.num_heads, kv_heads = desc.num_kv_heads, DH = desc.DH;
-        const uint32_t L_begin = (uint32_t)pos0 / ATT_BLOCK * ATT_BLOCK;
-        const uint32_t L_end = ((uint32_t)(pos0 + n) + ATT_BLOCK - 1) / ATT_BLOCK * ATT_BLOCK;
-        const uint32_t lead = (uint32_t)pos0 - L_begin;
-        const size_t q_row = (size_t)heads * DH_NPU;
-        grow(q_bo, (size_t)(L_end - L_begin) * q_row);
-        grow(att_bo, (size_t)(L_end - L_begin) * q_row);
-        grow(kv_bo, (size_t)L_end * kv_heads * DH_NPU * 2);
+        const uint32_t L_wanted = ((uint32_t)n + ATT_BLOCK - 1) / ATT_BLOCK * ATT_BLOCK;
+        const uint32_t need = ((uint32_t)pos0 + L_wanted + 127) / 128 * 128;
+        const uint32_t end = (uint32_t)(pos0 + n);
+
+        // the packed cache of this layer: kept between prompts, repacked when its capacity (the layout) changes
+        kv_copy& c = kv_packed[layer];
+        if (need > c.cap) {
+            c.cap = (need + KV_GROW - 1) / KV_GROW * KV_GROW;
+            c.bo = att_app.create_bo_buffer<u8>((size_t)2 * kv_heads * c.cap * ROW_BYTES);
+            c.rows = 0;
+        }
+        const uint32_t first = std::min(c.rows, (uint32_t)pos0) / 16, last = (end + 15) / 16;
+        const size_t q_head = (size_t)L_wanted * ROW_BYTES, kv_head = (size_t)c.cap * ROW_BYTES;
+        grow(q_bo, heads * q_head);
+        grow(att_bo, (size_t)L_wanted * heads * DH);
 
         const double t0 = now_ms();
-        // q: scaled, padded to 128 per head; rows outside [pos0, pos0 + n) are zero
-        const float scale = std::sqrt((float)DH_NPU / (float)DH);
-        bf16* qd = q_bo.data();
-        std::memset(static_cast<void*>(qd), 0, (size_t)lead * q_row * sizeof(bf16));
-        std::memset(static_cast<void*>(qd + (size_t)(lead + n) * q_row), 0, (size_t)(L_end - L_begin - lead - n) * q_row * sizeof(bf16));
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-        for (int t = 0; t < n; t++) {
-            bf16* row = qd + (size_t)(lead + t) * q_row;
-            const float* src = q + (size_t)t * heads * DH;
-            const __m512 s = _mm512_set1_ps(scale);
-            for (uint32_t h = 0; h < heads; h++) {
-                uint16_t* d = reinterpret_cast<uint16_t*>(row + (size_t)h * DH_NPU);
-                for (uint32_t c = 0; c < DH; c += 16)
-                    store_bf16(d + c, _mm512_mul_ps(s, _mm512_loadu_ps(src + (size_t)h * DH + c)));
-                std::memset(d + DH, 0, (DH_NPU - DH) * sizeof(uint16_t));
+        const uint32_t q_groups = L_wanted / 16;
+#pragma omp parallel num_threads(exaone_cpu::exaone_threads())
+        {
+            const float q_zero[exaone_bfp16::DH] = {};
+            const uint16_t kv_zero[exaone_bfp16::DH] = {};
+#pragma omp for nowait
+            for (int i = 0; i < (int)(heads * q_groups); i++) {
+                const uint32_t h = (uint32_t)i / q_groups, g = (uint32_t)i % q_groups;
+                const float* rows[16];
+                for (uint32_t r = 0; r < 16; r++)
+                    rows[r] = g * 16 + r < (uint32_t)n ? q + ((size_t)(g * 16 + r) * heads + h) * DH : q_zero;
+                exaone_bfp16::pack_rows(q_bo.data() + h * q_head + (size_t)g * GROUP_BYTES, rows);
             }
-        }
-        // the cache: k then v, two chunks of kv_heads / 2 heads each, [L_end][chunk heads][128]
-        const uint32_t chunk_heads = kv_heads / 2;
-        uint16_t* kvd = reinterpret_cast<uint16_t*>(kv_bo.data());
-        const size_t chunk = (size_t)L_end * chunk_heads * DH_NPU;
-#pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
-        for (int j = 0; j < pos0 + n; j++) {
-            for (uint32_t h = 0; h < kv_heads; h++) {
-                const size_t at = (size_t)(h / chunk_heads) * chunk + ((size_t)j * chunk_heads + h % chunk_heads) * DH_NPU;
-                for (int m = 0; m < 2; m++) {
-                    uint16_t* d = kvd + (size_t)m * 2 * chunk + at;
-                    const uint16_t* src = (m ? v : k) + ((size_t)j * kv_heads + h) * DH;
-                    std::memcpy(d, src, DH * sizeof(uint16_t));
-                    std::memset(d + DH, 0, (DH_NPU - DH) * sizeof(uint16_t));
+#pragma omp for
+            for (int i = 0; i < (int)((last - first) * kv_heads); i++) {
+                const uint32_t g = first + (uint32_t)i / kv_heads, h = (uint32_t)i % kv_heads;
+                const uint16_t* krows[16];
+                const uint16_t* vrows[16];
+                for (uint32_t r = 0; r < 16; r++) {
+                    const size_t at = ((size_t)(g * 16 + r) * kv_heads + h) * DH;
+                    krows[r] = g * 16 + r < end ? k + at : kv_zero;
+                    vrows[r] = g * 16 + r < end ? v + at : kv_zero;
                 }
+                exaone_bfp16::pack_rows(c.bo.data() + h * kv_head + (size_t)g * GROUP_BYTES, krows);
+                exaone_bfp16::pack_vt(c.bo.data() + (kv_heads + h) * kv_head, g, vrows);
             }
         }
+        c.rows = end;
         const double t1 = now_ms();
-        sync(q_bo, 0, (size_t)(L_end - L_begin) * q_row, true);
-        for (int m = 0; m < 4; m++)   // the rows of each plane
-            sync(kv_bo, m * chunk, (size_t)(pos0 + n) * chunk_heads * DH_NPU, true);
+        sync(q_bo, 0, heads * q_head, true);
+        // the groups just packed, contiguous per head for K and per 128 keys (8 groups) for V^T
+        const size_t from = (size_t)(first / 8 * 8) * GROUP_BYTES, bytes = (size_t)((last + 7) / 8 * 8) * GROUP_BYTES - from;
+        for (uint32_t h = 0; h < 2 * kv_heads; h++)
+            sync(c.bo, h * kv_head + from, bytes, true);
         const double t2 = now_ms();
         add(ATT_PACK, t1 - t0);
         add(SYNC, t2 - t1);
 
-        const std::pair<uint32_t, uint32_t> shape{L_begin, L_end};
+        const std::array<uint32_t, 3> shape{(uint32_t)pos0, L_wanted, c.cap};
         if (shape != att_shape) {
             att_shape = {};
-            gen_attention(att_app.seq(), L_begin, L_end, L_end, heads, kv_heads);
+            gen_attention(att_app.seq(), (uint32_t)pos0, L_wanted, c.cap, heads, kv_heads, DH);
             att_shape = shape;
         }
-        run_attention();
+        run_attention(c.bo);
         const double t3 = now_ms();
-        sync(att_bo, (size_t)lead * q_row, (size_t)n * q_row, false);
+        const size_t o_row = (size_t)heads * DH;
+        sync(att_bo, 0, (size_t)n * o_row, false);
         add(SYNC, now_ms() - t3);
 
         const double t4 = now_ms();
         const uint16_t* od = reinterpret_cast<const uint16_t*>(att_bo.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
         for (int t = 0; t < n; t++) {
-            for (uint32_t h = 0; h < heads; h++) {
-                const uint16_t* src = od + (size_t)(lead + t) * q_row + (size_t)h * DH_NPU;
-                float* d = att + ((size_t)t * heads + h) * DH;
-                for (uint32_t c = 0; c < DH; c += 16)
-                    _mm512_storeu_ps(d + c, load_bf16(src + c));
-            }
+            for (size_t i = 0; i < o_row; i += 16)
+                _mm512_storeu_ps(att + (size_t)t * o_row + i, load_bf16(od + (size_t)t * o_row + i));
         }
         add(ATT_PACK, now_ms() - t4);
         return true;
@@ -269,9 +282,6 @@ private:
     static __m512 load_bf16(const uint16_t* p) {
         return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)p)), 16));
     }
-    static void store_bf16(uint16_t* p, __m512 v) {
-        _mm256_storeu_si256((__m256i*)p, (__m256i)_mm512_cvtneps_pbh(v));
-    }
     static const uint16_t* bits(buffer<bf16>& b) { return reinterpret_cast<const uint16_t*>(b.data()); }
 
     template <typename T>
@@ -289,7 +299,7 @@ private:
         });
     }
 
-    void run_attention() {
+    void run_attention(buffer<u8>& kv_bo) {
 #if !defined(FLM_USE_HRX)
         if (sw) {
             timed(ATT, [&] {
@@ -356,11 +366,19 @@ private:
     buffer<bf16> y;
     buffer<u8> hid;
 
+    /// one layer's K and V^T in the attention kernel's tiles
+    struct kv_copy {
+        buffer<u8> bo;
+        uint32_t cap = 0;    ///< rows the layout has room for
+        uint32_t rows = 0;   ///< rows that match the decoder's cache
+    };
+    static constexpr uint32_t KV_GROW = 2048;
+
     npu_app att_app;
-    std::pair<uint32_t, uint32_t> att_shape{};
-    buffer<bf16> q_bo;
+    std::array<uint32_t, 3> att_shape{};
+    buffer<u8> q_bo;
     buffer<bf16> att_bo;
-    buffer<bf16> kv_bo;
+    std::map<int, kv_copy> kv_packed;
 
     double ms[STAGES] = {};
     int calls[STAGES] = {};

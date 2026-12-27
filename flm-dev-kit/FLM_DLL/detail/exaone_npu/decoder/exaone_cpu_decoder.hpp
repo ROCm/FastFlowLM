@@ -61,6 +61,10 @@ public:
     virtual bool attention(int /*layer*/, const float* /*q*/, int /*pos0*/, int /*n*/, const uint16_t* /*k*/, const uint16_t* /*v*/, float* /*att*/) {
         return false;
     }
+    /// the decoder wrote (or is about to write) cache rows from `from` on: copies of them held elsewhere are stale
+    virtual void kv_rewritten(int /*from*/) {}
+    /// the cache was released: give the memory of the copies back
+    virtual void kv_release() {}
 };
 
 class decoder {

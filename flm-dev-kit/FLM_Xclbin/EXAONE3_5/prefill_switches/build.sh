@@ -27,7 +27,7 @@ build_one() {
     cp -r "$X/$2" "$unit"
     (cd "$unit" && rm -rf build && make kernel)
     python3 "$unit/iron/$script" $arg > "$out/design.mlir"
-    cp "$unit"/build/kernel/*.o "$out/"
+    find "$unit/build" -path '*/kernel/*.o' -exec cp {} "$out/" \;
     (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
         --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
     # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
@@ -37,7 +37,7 @@ build_one() {
 rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm   EXAONE3_5/prefill_mm dequant_mm_aie.py SHARE_Q8_0 --alloc-scheme=basic-sequential
 python3 "$X/EXAONE3_5/prefill_mm/check_rtp.py" "$WORK/mm"
-build_one attn generic_prefill_attention/attention_DH_128_GQA_1_4 attn_aie.py ""
+build_one attn EXAONE3_5/attention_prefill attn_aie.py final
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
 

@@ -500,6 +500,8 @@ struct decoder::impl {
         const int D = cfg.hidden, DH = cfg.head_dim, H = cfg.heads, KV = cfg.kv_heads;
         const int DQ = H * DH, DK = KV * DH, I = cfg.inter;
         const int pos0 = ctx;
+        if (proj)
+            proj->kv_rewritten(pos0);
         projections* P = (proj && n >= proj->min_rows()) ? proj : nullptr;
         auto timed = [](auto&& f) { const double s = now_ms(); f(); g_prof.mm += now_ms() - s; };
 
@@ -683,9 +685,13 @@ void decoder::reset() {
     p_->ctx = 0;
     for (auto& k : p_->k_cache) k.clear();
     for (auto& v : p_->v_cache) v.clear();
+    if (p_->proj)
+        p_->proj->kv_rewritten(0);
 }
 void decoder::release() {
     reset();
+    if (p_->proj)
+        p_->proj->kv_release();
     for (auto& k : p_->k_cache) k.shrink_to_fit();
     for (auto& v : p_->v_cache) v.shrink_to_fit();
     std::vector<float>().swap(p_->kt_scratch);
@@ -706,6 +712,8 @@ void decoder::import_kv(int layer, int rows, const uint16_t* k, const uint16_t* 
     const size_t DK = (size_t)p_->cfg.kv_heads * p_->cfg.head_dim;
     p_->k_cache[layer].assign(k, k + (size_t)rows * DK);
     p_->v_cache[layer].assign(v, v + (size_t)rows * DK);
+    if (p_->proj)
+        p_->proj->kv_rewritten(0);
 }
 void decoder::forward(const float* embeds, int n, std::vector<float>& last_logits) { p_->forward(embeds, n, last_logits); }
 
