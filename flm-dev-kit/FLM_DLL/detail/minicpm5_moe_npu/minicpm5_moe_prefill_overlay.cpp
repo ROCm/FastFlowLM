@@ -556,8 +556,9 @@ void minicpm5_moe_prefill_overlay::prepare_attention(int L, int pos0, uint32_t M
 void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache,
                                              int head_begin, int head_end) {
     const size_t DQ = desc.DQ;
+    const size_t first = (size_t)head_begin * desc.DH, width = (size_t)(head_end - head_begin) * desc.DH;
     stopwatch sw;
-    minicpm5_moe_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
+    minicpm5_moe_cpu::copy_rows(q_buf.data() + first, DQ, q + first, (size_t)q_stride, attn_L, width * sizeof(bf16));
     sw.lap(copy_us);
     q_buf.sync_to_device((size_t)attn_L_pad * DQ);   // the buffer holds MAX_ROWS, this chunk is smaller
     sw.lap(sync_us);
@@ -581,7 +582,6 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
     sw.lap(sync_us);
-    const size_t first = (size_t)head_begin * desc.DH, width = (size_t)(head_end - head_begin) * desc.DH;
     minicpm5_moe_cpu::copy_rows(out + first, DQ, o_buf.data() + first, DQ, attn_L, width * sizeof(bf16));
     sw.lap(copy_us);
 }
