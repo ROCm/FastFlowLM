@@ -225,6 +225,8 @@ docs_nav:
         url: "/docs/benchmarks/phi4_results/"
       - label: Nanbeige4.1
         url: "/docs/benchmarks/nanbeige4.1_results/"
+      - label: EXAONE
+        url: "/docs/benchmarks/exaone3.5_results/"
       - label: SmolVLA
         url: "/docs/benchmarks/smolvla_results/"
       - label: Hy-MT2

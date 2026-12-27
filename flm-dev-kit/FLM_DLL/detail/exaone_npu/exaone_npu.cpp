@@ -4,6 +4,8 @@
 #include "exaone_npu_detail.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #if defined(__GLIBC__)
@@ -99,9 +101,13 @@ void exaone_npu::Impl::set_context_length(int L)
 buffer<bf16> exaone_npu::Impl::forward(int ids)
 {
     std::lock_guard<std::mutex> lock(npu_mu);
+    static const bool prof = std::getenv("EXAONE_PROF") != nullptr;
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
     // the token's row of the bf16 embedding table, mapped from model.q4nx
     std::memcpy(static_cast<void*>(x.data()), cpu_decoder->embed_row(ids), desc.D * sizeof(bf16));
     x.sync_to_device();
+    const auto t1 = clock::now();
 
     if (!npu->is_preemption_enabled()) {
         layers_run.execute();
@@ -113,10 +119,24 @@ buffer<bf16> exaone_npu::Impl::forward(int ids)
             layer(x, proj_weights[i], rms_weights[i], rope_weights[i], kv_caches[i]);
     }
 
+    const auto t2 = clock::now();
     lm_head_run.start();
     set_context_length(current_context_length + 1);
     lm_head_run.wait();
+    const auto t3 = clock::now();
     logits.sync_from_device();
+    if (prof) { // EXAONE_PROF: the steps of a decode token, averaged over 32 tokens
+        static double sum[4];
+        static int n;
+        const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        sum[0] += ms(t0, t1), sum[1] += ms(t1, t2), sum[2] += ms(t2, t3), sum[3] += ms(t3, clock::now());
+        if (++n == 32) {
+            std::fprintf(stderr, "[prof] decode @%zu: embed+sync %.3f ms, layers %.3f, lm_head %.3f, logits sync %.3f\n",
+                         static_cast<size_t>(current_context_length), sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n);
+            std::fill(sum, sum + 4, 0.0);
+            n = 0;
+        }
+    }
     return logits_valid;
 }
 

@@ -49,5 +49,6 @@ The K/V rows the host computed are then copied into the NPU's cache, so decode a
 
 ## Debugging
 
-- `EXAONE_PROF=1`: time and dispatches per prefill stage, printed after each piece.
+- `EXAONE_PROF=1`: time and dispatches per prefill stage, printed after each piece; the steps of a decode token,
+  printed every 32 tokens.
 - `EXAONE_NO_SWITCH=1`: attention in its own hardware context.
