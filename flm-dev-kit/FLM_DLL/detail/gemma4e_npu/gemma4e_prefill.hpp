@@ -610,8 +610,12 @@ struct gemma4e_prefill_context {
             std::filesystem::exists(chosen_acc16)) {
             this->acc16_app_manager = npu->register_xclbin(chosen_acc16);
             this->acc16 = std::make_unique<gemma4e_acc16::gemma4e_acc16_block>(desc, npu, this->acc16_app_manager);
-            const std::string sw_file = utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4e_prefill.switches");
-            this->sw.ensure(this->acc16_app_manager, sw_file);
+            // Enable 5-app control-packet switches for E4B-class models (num_kv_heads >= 2);
+            // E2B (num_kv_heads == 1) uses mm_acc16s.xclbin with BF16 swa/pli for exact VLM prefix-cache parity.
+            if (desc->num_kv_heads >= 2) {
+                const std::string sw_file = utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4e_prefill.switches");
+                this->sw.ensure(this->acc16_app_manager, sw_file);
+            }
         }
 
         const std::string bfp_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp.xclbin");

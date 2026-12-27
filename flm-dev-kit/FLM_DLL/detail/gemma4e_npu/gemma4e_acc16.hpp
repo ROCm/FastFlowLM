@@ -1163,7 +1163,12 @@ public:
                 gen_seq(apps[slot][DN_H1].seq(), H, I, D, W.ffn_down.offset, (size_t)H * D, 0, 0, 0, true, 0, true);
             }
         }
+#if defined(FLM_USE_HRX)
+        // HRX tracks BO coherence per whole buffer; avoid overlapping O_H0 execution with x_attn flush_range.
+        has_half_pipe_ = false;
+#else
         has_half_pipe_ = (rows >= 1024 && (rows / 2) % ROUND_M == 0);
+#endif
         rows_ = rows;
         glu_act_ = glu_act;
     }
