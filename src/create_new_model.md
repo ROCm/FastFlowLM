@@ -509,4 +509,5 @@ flm serve gemma4-12b:12b     # then exercise /v1/chat/completions, streaming, an
 - [ ] Installer manifests updated (`inno/flm.iss`, `wix/flm.wxs`) for Windows releases
 - [ ] `test/<model>/` builds and runs; prompt-cache turn produces sane output
 - [ ] Under `FLM_USE_HRX`, no `create_bo_buffer()` / `reserve()` overlaps NPU dispatches or waits across threads (uses the same mutex as NPU runs, or runs on the calling thread; see `flm-dev-kit/AGENTS.md` §7.8)
+- [ ] Control-packet switch paths guard every dispatch/retry/`end()` state transition and wrap `xrt::runlist` errors as `npu_error`; large random-access `mmap` tables advise `MADV_RANDOM` on Linux (see `flm-dev-kit/AGENTS.md` §7.9–7.10)
 - [ ] Docs updated under `docs/docs/models/`

@@ -623,3 +623,11 @@ model.
   `alloc_mu`): HRX allocates on the single process-wide `rt().stream`, and racing it with
   `hrx_stream_dispatch` / `hrx_stream_wait` permanently poisons the stream for the whole
   `flm serve` process (`flm-dev-kit/AGENTS.md` §7.8).
+* When mixing an overlay with `aie2p-launchlib` control-packet-switched kernels on one
+  `hw_context`, guard every dispatch path (including fallback/host-MoE paths, queued-run retries,
+  and pass `end()`) to restore the required array state, avoid per-layer `OP_DQ` ↔ `cold_*`
+  bouncing, and wrap `xrt::runlist::execute()` / `.wait()` errors as `npu_error` so recovery
+  rebuilds backends instead of wedging `flm serve` (`flm-dev-kit/AGENTS.md` §7.9).
+* On Linux, advise `MADV_RANDOM` (page-aligned) on large random-access `mmap` tables (e.g.,
+  multi-GB engram/PLE tables); default `MADV_NORMAL` 128 KB readahead bloats `VmRSS` and trips
+  `pressure/hammer` RSS growth limits (`flm-dev-kit/AGENTS.md` §7.10).
