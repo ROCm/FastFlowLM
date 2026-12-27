@@ -27,6 +27,18 @@
 
 namespace exaone_cpu {
 
+/// \brief a part of a mapping that is read a few rows at a time: no readahead, so unused rows stay out of memory
+inline void advise_random_access(const void* p, size_t bytes) {
+#ifndef _WIN32
+    const uintptr_t page = (uintptr_t)::sysconf(_SC_PAGESIZE);
+    const uintptr_t begin = (uintptr_t)p & ~(page - 1);
+    ::madvise((void*)begin, (uintptr_t)p + bytes - begin, MADV_RANDOM);
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
 class file_map {
 public:
     explicit file_map(const std::string& path) {

@@ -76,6 +76,8 @@ public:
     void embed(int token, float* out) const;
     /// the row itself (bf16, `hidden` values, in the mapped file)
     const uint16_t* embed_row(int token) const;
+    /// the RoPE table of one position as the NPU kernel takes it: head_dim bf16 values, cos half then sin half
+    void rope_row(int pos, uint16_t* out) const;
 
     /// drop the KV cache
     void reset();

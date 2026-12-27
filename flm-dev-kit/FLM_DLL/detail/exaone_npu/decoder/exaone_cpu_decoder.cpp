@@ -450,7 +450,9 @@ struct decoder::impl {
             L.post_norm = load_bf16_vector(file.get(p + "post_attention_layernorm.weight"));
         }
         lm_head = load_q8(file, "lm_head.weight", cfg.vocab, D);
-        embed_table = (const uint16_t*)file.get("model.embed_tokens.weight").data;
+        const mapped_tensor& embed = file.get("model.embed_tokens.weight");
+        advise_random_access(embed.data, embed.bytes);
+        embed_table = (const uint16_t*)embed.data;
         final_norm = load_bf16_vector(file.get("model.norm.weight"));
         // inv_freq = 1 / theta^(2i/head_dim) with llama3 scaling, in fp32 like the reference
         inv_freq.resize(DH / 2);
@@ -669,6 +671,14 @@ void decoder::embed(int token, float* out) const {
     for (int i = 0; i < p_->cfg.hidden; ++i) out[i] = bf2f(row[i]);
 }
 const uint16_t* decoder::embed_row(int token) const { return p_->embed_table + (size_t)token * p_->cfg.hidden; }
+void decoder::rope_row(int pos, uint16_t* out) const {
+    const int half = p_->cfg.head_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float a = (float)pos * p_->inv_freq[i];
+        out[i] = f2bf(std::cos(a));
+        out[i + half] = f2bf(std::sin(a));
+    }
+}
 void decoder::reset() {
     p_->ctx = 0;
     for (auto& k : p_->k_cache) k.clear();
