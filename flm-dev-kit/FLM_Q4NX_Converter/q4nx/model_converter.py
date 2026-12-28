@@ -335,7 +335,8 @@ class __Q4NX_Converter(ABC):
                       "model.embed_tokens.weight",
                       "embed_tokens.weight",
                       "language_model.model.embed_tokens.weight",
-                      "model.language_model.embed_tokens.weight"]
+                      "model.language_model.embed_tokens.weight",
+                      "transformer.wte.weight"]        # EXAONE
         with safe_open(self.embed_bf16_path, framework="pt") as f:
             keys = set(f.keys())
             key = next((k for k in candidates if k in keys), None)

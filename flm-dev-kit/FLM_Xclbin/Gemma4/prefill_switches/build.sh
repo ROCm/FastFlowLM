@@ -2,12 +2,12 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 #
-# Control-packet switches for Gemma4e text prefill:
+# The control-packet switches of the Gemma4E text prefill pass:
 #   1. mm:     dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE SHARE_Q4_1)
-#   2. mm_glu: dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE SHARE_Q4_1_GLU, 72-row compact act==7, zero y2_bd drain)
-#   3. swa:    Gemma4_26B_A4B/prefill_overlay (variant attn: 32-core bfp16 sliding attention, DH=256)
-#   4. attn_g: Gemma4_26B_A4B/prefill_overlay (variant attn_g: 32-core bfp16 global attention, DH=512)
-#   5. pli:    MM/host7_mt_variant_bias (MODEL_TYPE GEMMA4-VISION-MM: BF16 PLI projections)
+#   2. mm_glu: dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE SHARE_Q4_1_GLU, 72-row compact GeGLU act==7)
+#   3. w16:    dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE TEXT_W16, pre-packed bf16 PLI projections)
+#   4. swa:    Gemma4/attention_DH_256_prefill (KV4: 4 independent KV shims, one per CU)
+#   5. attn:   Gemma4/attention_DH_512_prefill (KV2: 2 independent KV shims, one per CU)
 # Packed into gemma4e_prefill.switches (D1SW1 format) + gemma4e_prefill_switches_base.xclbin.
 #
 #   build.sh <out dir>
@@ -18,7 +18,6 @@ LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
-NAME=gemma4e_prefill
 
 rm -rf "$WORK" && mkdir -p "$WORK"
 
@@ -54,18 +53,34 @@ for f in "$MMG_OUT"/design.mlir.prj/main_core_*.elf; do
 done
 python3 "$X/dequant_mm_bfp16_acc16_512x1024/check_rtp.py" "$MMG_OUT"
 
-# 2 & 3. swa (attn, DH=256) and attn_g (DH=512) from Gemma4_26B_A4B/prefill_overlay
-echo "== swa & attn_g ($X/Gemma4_26B_A4B/prefill_overlay)"
-ATTN_SRC="$WORK/src_attn"
-SWA_OUT="$WORK/swa"
-GLB_OUT="$WORK/attn_g"
-mkdir -p "$ATTN_SRC" "$SWA_OUT" "$GLB_OUT"
-(cd "$X/Gemma4_26B_A4B/prefill_overlay" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) |
-    (cd "$ATTN_SRC" && tar xf -)
-(cd "$ATTN_SRC" && make -j"$(nproc)" kernel)
+# 2. w16: dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE=TEXT_W16, for BF16 PLI projections)
+echo "== w16 ($X/dequant_mm_bfp16_acc16_512x1024, TEXT_W16)"
+W16_SRC="$WORK/src_w16"
+W16_OUT="$WORK/w16"
+mkdir -p "$W16_SRC" "$W16_OUT"
+(cd "$X/dequant_mm_bfp16_acc16_512x1024" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) |
+    (cd "$W16_SRC" && tar xf -)
+(cd "$W16_SRC" && make -j"$(nproc)" kernel MODEL_TYPE=TEXT_W16)
+python3 "$W16_SRC/iron/dequant_mm_aie.py" TEXT_W16 > "$W16_OUT/design.mlir"
+cp "$W16_SRC"/build/*/kernel/*.o "$W16_OUT/" 2>/dev/null || cp "$W16_SRC"/build/kernel/*.o "$W16_OUT/"
+(cd "$W16_OUT" && aiecc.py $FLAGS --alloc-scheme=basic-sequential \
+    --aie-generate-xclbin --xclbin-name="w16.xclbin" \
+    --aie-generate-txn --txn-name="w16_txn.mlir" design.mlir)
+for f in "$W16_OUT"/design.mlir.prj/main_core_*.elf; do
+    ln -sf "$(basename "$f")" "$W16_OUT/design.mlir.prj/${f##*/main_}"
+done
+python3 "$X/dequant_mm_bfp16_acc16_512x1024/check_rtp.py" "$W16_OUT"
 
-(cd "$ATTN_SRC/iron" && python3 overlay_aie.py attn) > "$SWA_OUT/design.mlir"
-cp "$ATTN_SRC"/build/kernel/*.o "$SWA_OUT/"
+# 3. swa: Gemma4/attention_DH_256_prefill (KV4: 4 independent KV shims)
+echo "== swa ($X/Gemma4/attention_DH_256_prefill, KV4)"
+SWA_SRC="$WORK/src_swa"
+SWA_OUT="$WORK/swa"
+mkdir -p "$SWA_SRC" "$SWA_OUT"
+(cd "$X/Gemma4/attention_DH_256_prefill" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) |
+    (cd "$SWA_SRC" && tar xf -)
+(cd "$SWA_SRC" && make -j"$(nproc)" EXTRA_KERNEL_FLAGS="-DGEMMA4_ATTN_FAST -DGEMMA4_ATTN_2H -mllvm --aie-force-postpipeliner" kernel)
+python3 "$SWA_SRC/iron/attn_aie.py" KV4 > "$SWA_OUT/design.mlir"
+cp "$SWA_SRC"/build/*/kernel/*.o "$SWA_OUT/" 2>/dev/null || cp "$SWA_SRC"/build/kernel/*.o "$SWA_OUT/"
 (cd "$SWA_OUT" && aiecc.py $FLAGS \
     --aie-generate-xclbin --xclbin-name="swa.xclbin" \
     --aie-generate-txn --txn-name="swa_txn.mlir" design.mlir)
@@ -73,58 +88,52 @@ for f in "$SWA_OUT"/design.mlir.prj/main_core_*.elf; do
     ln -sf "$(basename "$f")" "$SWA_OUT/design.mlir.prj/${f##*/main_}"
 done
 
-(cd "$ATTN_SRC/iron" && python3 overlay_aie.py attn_g) > "$GLB_OUT/design.mlir"
-cp "$ATTN_SRC"/build/kernel/*.o "$GLB_OUT/"
-(cd "$GLB_OUT" && aiecc.py $FLAGS \
-    --aie-generate-xclbin --xclbin-name="attn_g.xclbin" \
-    --aie-generate-txn --txn-name="attn_g_txn.mlir" design.mlir)
-for f in "$GLB_OUT"/design.mlir.prj/main_core_*.elf; do
-    ln -sf "$(basename "$f")" "$GLB_OUT/design.mlir.prj/${f##*/main_}"
+# 4. attn: Gemma4/attention_DH_512_prefill (KV4: 4 independent KV shims, lk_mt=64, 2 heads/core = ALL 8 heads in 1 pass!)
+echo "== attn ($X/Gemma4/attention_DH_512_prefill, KV4)"
+ATTN_SRC="$WORK/src_attn"
+ATTN_OUT="$WORK/attn"
+mkdir -p "$ATTN_SRC" "$ATTN_OUT"
+(cd "$X/Gemma4/attention_DH_512_prefill" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) |
+    (cd "$ATTN_SRC" && tar xf -)
+(cd "$ATTN_SRC" && make -j"$(nproc)" EXTRA_KERNEL_FLAGS="-DGEMMA4_ATTN_FAST -DGEMMA4_ATTN_2H -DGEMMA4_ATTN_KV4 -mllvm --aie-force-postpipeliner" kernel)
+python3 "$ATTN_SRC/iron/attn_aie.py" KV4 > "$ATTN_OUT/design.mlir"
+cp "$ATTN_SRC"/build/*/kernel/*.o "$ATTN_OUT/" 2>/dev/null || cp "$ATTN_SRC"/build/kernel/*.o "$ATTN_OUT/"
+(cd "$ATTN_OUT" && aiecc.py $FLAGS \
+    --aie-generate-xclbin --xclbin-name="attn.xclbin" \
+    --aie-generate-txn --txn-name="attn_txn.mlir" design.mlir)
+for f in "$ATTN_OUT"/design.mlir.prj/main_core_*.elf; do
+    ln -sf "$(basename "$f")" "$ATTN_OUT/design.mlir.prj/${f##*/main_}"
 done
 
-# Print/verify RTP addresses of swa and attn_g (expected 65024 = 4096 + CT_ARENA_BYTES)
-python3 - "$SWA_OUT/design.mlir.prj/input_with_addresses.mlir" "$GLB_OUT/design.mlir.prj/input_with_addresses.mlir" <<'PY'
+# Verify SWA and ATTN RTP addresses match gemma4e_npu_sequence.cpp
+python3 - "$SWA_OUT/design.mlir.prj/input_with_addresses.mlir" "$ATTN_OUT/design.mlir.prj/input_with_addresses.mlir" <<'PY'
 import re, sys
-for path in sys.argv[1:]:
+def check(path, expected):
     text = open(path).read()
-    found = {}
-    for m in re.finditer(r'address\s*=\s*(\d+)\s*:\s*i32,\s*sym_name\s*=\s*"(rtp_\d+_\d+)"', text):
-        found[m.group(2)] = int(m.group(1))
-    for m in re.finditer(r'sym_name\s*=\s*"(rtp_\d+_\d+)"[^}]*?address\s*=\s*(\d+)', text):
-        found[m.group(1)] = int(m.group(2))
-    vals = set(found.values())
-    assert len(found) == 32 and len(vals) == 1, f"{path}: unexpected RTP map {len(found)} vals={vals}"
-    print(f"RTP check OK ({path}): all 32 cores at {next(iter(vals))}")
+    for prefix, addr in expected.items():
+        found = {}
+        for m in re.finditer(rf'address\s*=\s*(\d+)\s*:\s*i32[^}}]*?sym_name\s*=\s*"({prefix}_\d+_\d+)"', text):
+            found[m.group(2)] = int(m.group(1))
+        for m in re.finditer(rf'sym_name\s*=\s*"({prefix}_\d+_\d+)"[^}}]*?address\s*=\s*(\d+)', text):
+            found[m.group(1)] = int(m.group(2))
+        assert len(found) == 32, f"{path}: expected 32 {prefix}, got {len(found)}"
+        vals = set(found.values())
+        print(f"{path}: {prefix} -> {vals} (expected {addr})")
+        assert vals == {addr}, f"{path}: {prefix} drifted: {vals} != {addr}"
+
+check(sys.argv[1], {"L_begin_attn_core": 61568, "L_end_attn_core": 11904, "window_size_attn_core": 61600})
+check(sys.argv[2], {"L_begin_attn_core": 58496, "L_end_attn_core": 11520, "window_size_attn_core": 58528})
 PY
 
-# 4. pli: dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE=VISION: ~30+ TOPS BF16-in / pre-packed bfp16-weight GEMM)
-echo "== pli ($X/dequant_mm_bfp16_acc16_512x1024, VISION)"
-PLI_SRC="$WORK/src_pli"
-PLI_OUT="$WORK/pli"
-mkdir -p "$PLI_SRC" "$PLI_OUT"
-(cd "$X/dequant_mm_bfp16_acc16_512x1024" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) |
-    (cd "$PLI_SRC" && tar xf -)
-(cd "$PLI_SRC" && make -j"$(nproc)" kernel MODEL_TYPE=VISION)
-python3 "$PLI_SRC/iron/dequant_mm_aie.py" VISION > "$PLI_OUT/design.mlir"
-cp "$PLI_SRC"/build/*/kernel/*.o "$PLI_OUT/" 2>/dev/null || cp "$PLI_SRC"/build/kernel/*.o "$PLI_OUT/"
-(cd "$PLI_OUT" && aiecc.py $FLAGS --alloc-scheme=basic-sequential \
-    --aie-generate-xclbin --xclbin-name="pli.xclbin" \
-    --aie-generate-txn --txn-name="pli_txn.mlir" design.mlir)
-for f in "$PLI_OUT"/design.mlir.prj/main_core_*.elf; do
-    ln -sf "$(basename "$f")" "$PLI_OUT/design.mlir.prj/${f##*/main_}"
-done
-python3 "$X/dequant_mm_bfp16_acc16_512x1024/check_rtp.py" "$PLI_OUT"
-
-python3 "$LL/tools/make_package.py" -o "$WORK/pkg" \
-    mm="$MM_OUT" mm_glu="$MMG_OUT" swa="$SWA_OUT" attn_g="$GLB_OUT" pli="$PLI_OUT"
+python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$MM_OUT" mm_glu="$MMG_OUT" w16="$W16_OUT" swa="$SWA_OUT" attn="$ATTN_OUT"
 
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" \
-    "$HERE/switch_files_gemma4e.cpp" -o "$WORK/switch_files"
+    "$X/LiquidAI/lfm3_prefill_switches/switch_files_lfm3.cpp" -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" \
-    --apps mm,mm_glu,swa,attn_g,pli \
-    --pairs mm:swa,swa:mm,mm:attn_g,attn_g:mm,mm:pli,pli:mm \
+    --apps mm,mm_glu,w16,swa,attn \
+    --pairs mm:swa,swa:mm,mm:attn,attn:mm,mm:w16,w16:mm \
     --y-pairs mm:mm_glu,mm_glu:mm \
-    --file "$NAME.switches"
+    --file gemma4e_prefill.switches
 
-cp "$MM_OUT/mm.xclbin" "$OUT/${NAME}_switches_base.xclbin"
+cp "$MM_OUT/mm.xclbin" "$OUT/gemma4e_prefill_switches_base.xclbin"
 ls -lh "$OUT"

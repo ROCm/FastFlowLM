@@ -15,8 +15,8 @@
 #include "mmRuntimeSequence.hpp"
 #include "utils/error_measure.hpp"
 #include "gemma4e_bfp_gemm.hpp"
-#include "gemma4e_acc16.hpp"
-#include "gemma4e_launch.hpp"
+#include "gemma4e_e4b_acc16.hpp"
+#include "gemma4e_e4b_launch.hpp"
 #include "gemma4e_prof.hpp"
 
 /// @brief Row geometry of one prefill call.
@@ -37,6 +37,8 @@ struct gemma4e_prefill_shape {
     int L_padded_512 = 0;     ///< L_padded rounded up for the per-layer-input gemms
     int sliding_l_begin = 0;  ///< first position the sliding window still covers
 };
+
+#include "gemma4e_acc16.hpp"
 
 /// @brief Buffers shared by every block of a prefill layer.
 ///
@@ -193,7 +195,7 @@ struct gemma4e_attn_block_prefill_context {
     uint32_t kv_glb_bfp_rows = 0;
     npu_xclbin_manager* npu_mgr = nullptr;
     npu_app_manager* sw_mm_mgr = nullptr;
-    gemma4e_sw::launch* sw_launch = nullptr;
+    gemma4e_e4b_sw::launch* sw_launch = nullptr;
 #if !defined(FLM_USE_HRX)
     std::unique_ptr<xrt::runlist> sw_swa_rl;
     std::unique_ptr<xrt::runlist> sw_attn_g_rl;
@@ -309,22 +311,22 @@ struct gemma4e_attn_block_prefill_context {
             if (sw_launch && sw_launch->ready) {
                 const uint32_t kv_rows = (uint32_t)(((s.L_end_chunked + 127) / 128) * 128);
                 if (kv_rows > kv_swa_bfp_rows) {
-                    const size_t bytes_swa = 2 * (size_t)desc->num_kv_heads * gemma4e_sw::kv_bfp16_bytes(kv_rows, desc->SWA_DH);
+                    const size_t bytes_swa = 2 * (size_t)desc->num_kv_heads * gemma4e_e4b_sw::kv_bfp16_bytes(kv_rows, desc->SWA_DH);
                     kv_swa_bfp = npu_mgr->create_bo_buffer<uint8_t>(bytes_swa);
                     kv_swa_bfp_rows = kv_rows;
                 }
                 if (kv_rows > kv_glb_bfp_rows) {
-                    const size_t bytes_glb = 2 * (size_t)desc->num_kv_heads * gemma4e_sw::kv_bfp16_bytes(kv_rows, desc->DH);
+                    const size_t bytes_glb = 2 * (size_t)desc->num_kv_heads * gemma4e_e4b_sw::kv_bfp16_bytes(kv_rows, desc->DH);
                     kv_glb_bfp = npu_mgr->create_bo_buffer<uint8_t>(bytes_glb);
                     kv_glb_bfp_rows = kv_rows;
                 }
-                const size_t swa_v_base = (size_t)desc->num_kv_heads * kv_swa_bfp_rows * gemma4e_sw::kv_bfp16_row(desc->SWA_DH);
-                const size_t glb_v_base = (size_t)desc->num_kv_heads * kv_glb_bfp_rows * gemma4e_sw::kv_bfp16_row(desc->DH);
-                gemma4e_sw::gen_switched_swa_seq(
+                const size_t swa_v_base = (size_t)desc->num_kv_heads * kv_swa_bfp_rows * gemma4e_e4b_sw::kv_bfp16_row(desc->SWA_DH);
+                const size_t glb_v_base = (size_t)desc->num_kv_heads * kv_glb_bfp_rows * gemma4e_e4b_sw::kv_bfp16_row(desc->DH);
+                gemma4e_e4b_sw::gen_switched_swa_seq(
                     this->sw_swa_engine.seq(), s.L_begin_chunked, s.L_padded, desc->SLIDING_LENGTH,
                     desc->SWA_DQ, desc->SWA_DQ, kv_swa_bfp_rows, swa_v_base,
                     desc->num_attention_heads, desc->num_kv_heads, desc->SWA_DH);
-                gemma4e_sw::gen_switched_attn_g_seq(
+                gemma4e_e4b_sw::gen_switched_attn_g_seq(
                     this->sw_attn_g_engine.seq(), s.L_begin_chunked, s.L_padded, kv_glb_bfp_rows,
                     desc->DQ, desc->DQ, kv_glb_bfp_rows, glb_v_base,
                     desc->num_attention_heads, desc->num_kv_heads, desc->DH);
@@ -356,7 +358,7 @@ struct gemma4e_attn_block_prefill_context {
         SafeTensors* reference,
         gemma4e_bfp::gemma4e_bfp_block* bfp = nullptr,
         buffer<u8>* proj_weights = nullptr,
-        gemma4e_acc16::gemma4e_acc16_block* acc16 = nullptr
+        gemma4e_e4b_acc16::gemma4e_acc16_block* acc16 = nullptr
     ) {
         if (is_swa_layer(type)) {
             _forward_swa(s, type, qkv_weights, o_weights, kv_cache, q_norm, k_norm, reference, bfp, proj_weights, acc16);
@@ -399,12 +401,12 @@ private:
                       buffer<bf16>& qkv_weights, buffer<bf16>& o_weights, buffer<bf16>& kv_cache,
                       buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference,
                       gemma4e_bfp::gemma4e_bfp_block* bfp, buffer<u8>* proj_weights,
-                      gemma4e_acc16::gemma4e_acc16_block* acc16);
+                      gemma4e_e4b_acc16::gemma4e_acc16_block* acc16);
     void _forward_global(const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
                          buffer<bf16>& qkv_weights, buffer<bf16>& o_weights, buffer<bf16>& kv_cache,
                          buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference,
                          gemma4e_bfp::gemma4e_bfp_block* bfp, buffer<u8>* proj_weights,
-                         gemma4e_acc16::gemma4e_acc16_block* acc16);
+                         gemma4e_e4b_acc16::gemma4e_acc16_block* acc16);
 };
 
 /// @brief Feed-forward half of one prefill layer.
@@ -421,7 +423,7 @@ struct gemma4e_mlp_prefill_context {
     npu_app gate_proj, up_proj, down_proj;
     npu_app gate_skip_proj, up_skip_proj, down_skip_proj;
     npu_app_manager* sw_mm_mgr = nullptr;
-    gemma4e_sw::launch* sw_launch = nullptr;
+    gemma4e_e4b_sw::launch* sw_launch = nullptr;
 #if !defined(FLM_USE_HRX)
     std::vector<std::unique_ptr<xrt::runlist>> sw_ffn_rls;
     std::vector<std::unique_ptr<xrt::runlist>> sw_ffn_h0_rls;
@@ -478,7 +480,7 @@ struct gemma4e_mlp_prefill_context {
         gemma4e_layer_type_t type = e_gemma4e_swa_layer,
         gemma4e_bfp::gemma4e_bfp_block* bfp = nullptr,
         buffer<u8>* proj_weights = nullptr,
-        gemma4e_acc16::gemma4e_acc16_block* acc16 = nullptr,
+        gemma4e_e4b_acc16::gemma4e_acc16_block* acc16 = nullptr,
         int layer_idx = -1
     );
 };
@@ -496,7 +498,7 @@ struct gemma4e_pli_prefill_context {
     npu_app sw_pli_down_proj, sw_pli_gate_proj, sw_pli_up_proj;
     npu_xclbin_manager* sw_npu_mgr = nullptr;
     npu_app_manager* sw_mm_mgr = nullptr;
-    gemma4e_sw::launch* sw_launch = nullptr;
+    gemma4e_e4b_sw::launch* sw_launch = nullptr;
     // Lazily pre-packed acc16 VISION w16 weights for PLI (zero weight file change).
     buffer<uint8_t> w16_down;
     std::vector<buffer<uint8_t>> w16_gate;
@@ -565,11 +567,12 @@ struct gemma4e_prefill_context {
     /// The projections of the caching layers on the block-float kernel (null when that xclbin is not shipped or switched off with
     /// FLM_GEMMA4E_NO_BFP): they then skip the dequant and run straight from the packed weights.
     std::unique_ptr<gemma4e_bfp::gemma4e_bfp_block> bfp;
-    std::unique_ptr<gemma4e_acc16::gemma4e_acc16_block> acc16;
-    npu_app_manager* acc16_app_manager = nullptr;
-    gemma4e_sw::launch sw;
+    std::unique_ptr<gemma4e_acc16::gemma4e_acc16_runner> acc16;
+    std::unique_ptr<gemma4e_e4b_acc16::gemma4e_acc16_block> e4b_acc16;
+    npu_app_manager* e4b_acc16_app_manager = nullptr;
+    gemma4e_e4b_sw::launch e4b_sw;
 
-    bool sw_active() const { return this->acc16 && this->sw.ready; }
+    bool sw_active() const { return this->e4b_acc16 && this->e4b_sw.ready; }
 
     npu_app_manager* gemm_app_manager;
     npu_app_manager* dequant_app_manager;
@@ -603,23 +606,25 @@ struct gemma4e_prefill_context {
 
         this->gemm_seq_gen = std::make_unique<Gemm>(config);
 
+        this->acc16 = std::make_unique<gemma4e_acc16::gemma4e_acc16_runner>(
+            desc, npu, utils::path_join(config.exec_path, "xclbins", config.model_name), MAX_L);
+
         const std::string sw_base_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4e_prefill_switches_base.xclbin");
         const std::string acc16_xclbin   = utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_acc16s.xclbin");
         const std::string chosen_acc16   = std::filesystem::exists(sw_base_xclbin) ? sw_base_xclbin : acc16_xclbin;
-        if (!std::getenv("FLM_GEMMA4E_NO_ACC16") && gemma4e_acc16::gemma4e_acc16_block::supports(desc) &&
+        if (!(this->acc16 && this->acc16->ready) && !std::getenv("FLM_GEMMA4E_NO_ACC16") &&
+            gemma4e_e4b_acc16::gemma4e_acc16_block::supports(desc) &&
             std::filesystem::exists(chosen_acc16)) {
-            this->acc16_app_manager = npu->register_xclbin(chosen_acc16);
-            this->acc16 = std::make_unique<gemma4e_acc16::gemma4e_acc16_block>(desc, npu, this->acc16_app_manager);
-            // Enable 5-app control-packet switches for E4B-class models (num_kv_heads >= 2);
-            // E2B (num_kv_heads == 1) uses mm_acc16s.xclbin with BF16 swa/pli for exact VLM prefix-cache parity.
+            this->e4b_acc16_app_manager = npu->register_xclbin(chosen_acc16);
+            this->e4b_acc16 = std::make_unique<gemma4e_e4b_acc16::gemma4e_acc16_block>(desc, npu, this->e4b_acc16_app_manager);
             if (desc->num_kv_heads >= 2) {
                 const std::string sw_file = utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4e_prefill.switches");
-                this->sw.ensure(this->acc16_app_manager, sw_file);
+                this->e4b_sw.ensure(this->e4b_acc16_app_manager, sw_file);
             }
         }
 
         const std::string bfp_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp.xclbin");
-        if (!this->acc16 && !std::getenv("FLM_GEMMA4E_NO_BFP") && std::filesystem::exists(bfp_xclbin)) {
+        if (!(this->acc16 && this->acc16->ready) && !this->e4b_acc16 && !std::getenv("FLM_GEMMA4E_NO_BFP") && std::filesystem::exists(bfp_xclbin)) {
             this->bfp = std::make_unique<gemma4e_bfp::gemma4e_bfp_block>(desc, npu, npu->register_xclbin(bfp_xclbin));
         }
 
@@ -641,20 +646,20 @@ struct gemma4e_prefill_context {
 
         if (this->sw_active()) {
             this->attn_block->npu_mgr   = npu;
-            this->attn_block->sw_mm_mgr = this->acc16_app_manager;
-            this->attn_block->sw_launch = &this->sw;
-            this->attn_block->sw_swa_engine    = this->acc16_app_manager->create_app();
-            this->attn_block->sw_attn_g_engine = this->acc16_app_manager->create_app();
+            this->attn_block->sw_mm_mgr = this->e4b_acc16_app_manager;
+            this->attn_block->sw_launch = &this->e4b_sw;
+            this->attn_block->sw_swa_engine    = this->e4b_acc16_app_manager->create_app();
+            this->attn_block->sw_attn_g_engine = this->e4b_acc16_app_manager->create_app();
 
             this->pli->sw_npu_mgr       = npu;
-            this->pli->sw_mm_mgr        = this->acc16_app_manager;
-            this->pli->sw_launch        = &this->sw;
-            this->pli->sw_pli_down_proj = this->acc16_app_manager->create_app();
-            this->pli->sw_pli_gate_proj = this->acc16_app_manager->create_app();
-            this->pli->sw_pli_up_proj   = this->acc16_app_manager->create_app();
+            this->pli->sw_mm_mgr        = this->e4b_acc16_app_manager;
+            this->pli->sw_launch        = &this->e4b_sw;
+            this->pli->sw_pli_down_proj = this->e4b_acc16_app_manager->create_app();
+            this->pli->sw_pli_gate_proj = this->e4b_acc16_app_manager->create_app();
+            this->pli->sw_pli_up_proj   = this->e4b_acc16_app_manager->create_app();
 
-            this->mlp->sw_mm_mgr        = this->acc16_app_manager;
-            this->mlp->sw_launch        = &this->sw;
+            this->mlp->sw_mm_mgr        = this->e4b_acc16_app_manager;
+            this->mlp->sw_launch        = &this->e4b_sw;
         }
 
         this->attn_block_tail = std::make_unique<gemma4e_attn_block_prefill_context>(
@@ -672,6 +677,10 @@ struct gemma4e_prefill_context {
     void set_max_length(uint32_t MAX_L) {
         this->attn_block->set_max_length(MAX_L);
         this->attn_block_tail->borrow_caches_from(*this->attn_block);
+        if (this->acc16) {
+            this->acc16->MAX_L = MAX_L;
+            this->acc16->seq_l_begin = -1;
+        }
     }
 
     void zero_scratch() { this->attn_block->zero_scratch(); }
@@ -710,28 +719,33 @@ struct gemma4e_prefill_context {
             this->pli->sw_up_rls.clear();
 #endif
         }
-        if (this->acc16) this->acc16->x_hidden_ready = false;
+        if (this->e4b_acc16) this->e4b_acc16->x_hidden_ready = false;
         bufs.reset(desc, s);
         this->tail_active = false;
 
         // with the block-float kernel the caching layers need no bf16 gemm sequences for this geometry (the shared layers' tail pass
         // has its own block set and sets itself up in begin_tail)
-        const bool generic_gemms = !this->bfp && !this->acc16;
+        const bool generic_gemms = !this->bfp && !this->e4b_acc16;
         PROF_BEGIN();
-        this->attn_block->setup(s, generic_gemms);
-        PROF_TICK("setup.attn");
-        if (generic_gemms) this->mlp->setup(s);
-        this->pli->setup(s);
-        PROF_TICK("setup.pli");
-        if (this->acc16) {
-            if (this->sw.ready) {
-                this->acc16->setup(s.L_padded_512, 7);
-            } else {
-                this->acc16->setup(s.L_padded_512);
+        if (this->acc16 && this->acc16->ready) {
+            this->acc16->setup(s.L_padded_512, s.L_begin_chunked, s.L_end_chunked);
+            PROF_TICK("setup.acc16");
+        } else {
+            this->attn_block->setup(s, generic_gemms);
+            PROF_TICK("setup.attn");
+            if (generic_gemms) this->mlp->setup(s);
+            this->pli->setup(s);
+            PROF_TICK("setup.pli");
+            if (this->e4b_acc16) {
+                if (this->e4b_sw.ready) {
+                    this->e4b_acc16->setup(s.L_padded_512, 7);
+                } else {
+                    this->e4b_acc16->setup(s.L_padded_512);
+                }
             }
+            else if (this->bfp) this->bfp->setup(s.L_padded_512);
+            PROF_TICK("setup.bfp");
         }
-        else if (this->bfp) this->bfp->setup(s.L_padded_512);
-        PROF_TICK("setup.bfp");
         return s;
     }
 

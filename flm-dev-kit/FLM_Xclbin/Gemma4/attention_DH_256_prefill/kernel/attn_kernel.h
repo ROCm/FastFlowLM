@@ -330,4 +330,291 @@ void scale_div_aie(bf16* o, bf16 *l, float *y) {
     aie::accum<accfloat, vec_factor> AL00 = aie::mul(Y00_acc.template to_vector<bf16>(), LL00);
     aie::store_v(o, AL00.template to_vector<bf16>());
 }
+
+#ifdef GEMMA4_ATTN_FAST
+// ---- Fast native-bfp16 DH=256 attention helpers ----
+static __attribute__((noinline)) void
+pack_q_bfp16_256(uint8 *__restrict dst, const bf16 *__restrict src) {
+    // Interleave [k_tile 32][row_tile 2] so _attn_qk_bfp16_256 pops q0, q1 linearly
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)dst);
+    for (int i = 0; i < 32; i++)
+    chess_prepare_for_pipelining chess_loop_range(32, 32) {
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(src + i * 64)));
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(src + (32 + i) * 64)));
+    }
+}
+
+static __attribute__((noinline)) void
+pack_k_bfp16_inplace_256(bf16 *pK) {
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)pK);
+    const bf16 *src = pK;
+    for (int i = 0; i < 16; i++)
+    chess_prepare_for_pipelining chess_loop_range(16, 16) {
+        aie::accum<accfloat, 64> a0(aie::load_v<64>(src));
+        aie::accum<accfloat, 64> a1(aie::load_v<64>(src + 64));
+        aie::accum<accfloat, 64> a2(aie::load_v<64>(src + 128));
+        aie::accum<accfloat, 64> a3(aie::load_v<64>(src + 192));
+        src += 256;
+        wo << ::to_v64bfp16ebs8(a0);
+        wo << ::to_v64bfp16ebs8(a1);
+        wo << ::to_v64bfp16ebs8(a2);
+        wo << ::to_v64bfp16ebs8(a3);
+    }
+}
+
+static __attribute__((noinline)) void
+pack_v_bfp16_inplace_256(bf16 *pV) {
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)pV);
+    const bf16 *src = pV;
+    for (int i = 0; i < 16; i++)
+    chess_prepare_for_pipelining chess_loop_range(16, 16) {
+        aie::vector<bf16, 64> v0 = aie::transpose(aie::load_v<64>(src), 8, 8);
+        aie::vector<bf16, 64> v1 = aie::transpose(aie::load_v<64>(src + 64), 8, 8);
+        aie::vector<bf16, 64> v2 = aie::transpose(aie::load_v<64>(src + 128), 8, 8);
+        aie::vector<bf16, 64> v3 = aie::transpose(aie::load_v<64>(src + 192), 8, 8);
+        src += 256;
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(v0));
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(v1));
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(v2));
+        wo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(v3));
+    }
+}
+
+static __attribute__((noinline)) void
+_attn_qk_bfp16_256(bf16 *__restrict pS, const uint8 *__restrict pQ, const uint8 *__restrict pK) {
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qst((const bfp16ebs8 *)pQ);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> kst((const bfp16ebs8 *)pK);
+    v64bfp16ebs8 q0 = qst.pop(), q1 = qst.pop();
+    v64bfp16ebs8 k0 = kst.pop(), k1 = kst.pop();
+    v64accfloat c00 = ::mul_8x8_8x8T(q0, k0);
+    v64accfloat c01 = ::mul_8x8_8x8T(q0, k1);
+    v64accfloat c10 = ::mul_8x8_8x8T(q1, k0);
+    v64accfloat c11 = ::mul_8x8_8x8T(q1, k1);
+    for (int i = 1; i < 32; i++)
+    chess_prepare_for_pipelining chess_loop_range(31, 31) {
+        q0 = qst.pop(); q1 = qst.pop();
+        k0 = kst.pop(); k1 = kst.pop();
+        c00 = ::mac_8x8_8x8T(q0, k0, c00);
+        c01 = ::mac_8x8_8x8T(q0, k1, c01);
+        c10 = ::mac_8x8_8x8T(q1, k0, c10);
+        c11 = ::mac_8x8_8x8T(q1, k1, c11);
+    }
+    aie::accum<accfloat, 64> a00(c00), a01(c01), a10(c10), a11(c11);
+    auto mout0 = aie::interleave_zip(a00.template to_vector<bf16>(), a01.template to_vector<bf16>(), 8);
+    auto mout1 = aie::interleave_zip(a10.template to_vector<bf16>(), a11.template to_vector<bf16>(), 8);
+    aie::store_v(pS,       mout0.first);
+    aie::store_v(pS + 64,  mout0.second);
+    aie::store_v(pS + 128, mout1.first);
+    aie::store_v(pS + 192, mout1.second);
+}
+
+static __attribute__((noinline)) void
+apply_softmax_fast_256(bf16 *__restrict pS, const bf16 *__restrict new_m_local) {
+    const aie::vector<bf16, 64> ones = aie::broadcast<bf16, 64>((bf16)1.0f);
+    for (int h = 0; h < 4; h++) {
+        const aie::vector<bf16, 64> MB = aie::concat(
+            aie::broadcast<bf16, 16>(new_m_local[4 * h + 0]),
+            aie::broadcast<bf16, 16>(new_m_local[4 * h + 1]),
+            aie::broadcast<bf16, 16>(new_m_local[4 * h + 2]),
+            aie::broadcast<bf16, 16>(new_m_local[4 * h + 3]));
+        bf16 *p = pS + h * 64;
+        for (int b = 0; b < 8; b++)
+        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+            aie::vector<bf16, 64> x = aie::load_v<64>(p);
+            aie::vector<bf16, 64> diff = aie::msc(aie::mul(x, ones), MB, ones).template to_vector<bf16>();
+            aie::store_v(p, aie::exp2<bf16>(aie::mul(diff, exp_scale).template to_vector<float>()));
+            p += 256;
+        }
+    }
+}
+
+static __attribute__((noinline)) void
+calculate_c_fast_256(float *__restrict c, const bf16 *__restrict prev_m, const bf16 *__restrict new_m) {
+    aie::vector<bf16, 16> d = aie::sub(aie::load_v<16>(prev_m), aie::load_v<16>(new_m));
+    aie::vector<bf16, 16> ex = aie::exp2<bf16>(aie::mul(d, exp_scale).template to_vector<float>());
+    aie::accum<accfloat, 16> a(ex);
+    aie::store_v(c, a.template to_vector<float>());
+}
+
+static __attribute__((noinline)) void
+_attn_fv_bfp16_256(float *__restrict pY, const bf16 *__restrict pS, const uint8 *__restrict pV) {
+    const v64bfp16ebs8 S0 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS)));
+    const v64bfp16ebs8 S1 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 64)));
+    const v64bfp16ebs8 S2 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 128)));
+    const v64bfp16ebs8 S3 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 192)));
+
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vst((const bfp16ebs8 *)pV);
+    float *__restrict pY1r = pY,            *__restrict pY1w = pY;
+    float *__restrict pY2r = pY + 32 * 64,  *__restrict pY2w = pY + 32 * 64;
+    v64bfp16ebs8 V0 = vst.pop(), V1 = vst.pop();
+    aie::accum<accfloat, 64> a0, a1;
+    a0.from_vector(aie::load_v<64>(pY1r)); pY1r += 64;
+    a1.from_vector(aie::load_v<64>(pY2r)); pY2r += 64;
+    v64accfloat c0 = ::mac_8x8_8x8T(S0, V0, a0);
+    v64accfloat c1 = ::mac_8x8_8x8T(S2, V0, a1);
+    V0 = vst.pop();
+    c0 = ::mac_8x8_8x8T(S1, V1, c0);
+    c1 = ::mac_8x8_8x8T(S3, V1, c1);
+    V1 = vst.pop();
+    a0.from_vector(aie::load_v<64>(pY1r)); pY1r += 64;
+    a1.from_vector(aie::load_v<64>(pY2r)); pY2r += 64;
+
+    for (int k = 1; k < 31; k++)
+    chess_prepare_for_pipelining chess_loop_range(30, 30) {
+        v64accfloat t0 = ::mac_8x8_8x8T(S0, V0, a0);
+        v64accfloat t1 = ::mac_8x8_8x8T(S2, V0, a1);
+        V0 = vst.pop();
+        aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<float>()); pY1w += 64;
+        a0.from_vector(aie::load_v<64>(pY1r)); pY1r += 64;
+        aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<float>()); pY2w += 64;
+        a1.from_vector(aie::load_v<64>(pY2r)); pY2r += 64;
+        c0 = ::mac_8x8_8x8T(S1, V1, t0);
+        c1 = ::mac_8x8_8x8T(S3, V1, t1);
+        V1 = vst.pop();
+    }
+    aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<float>()); pY1w += 64;
+    aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<float>()); pY2w += 64;
+    c0 = ::mac_8x8_8x8T(S1, V1, ::mac_8x8_8x8T(S0, V0, a0));
+    c1 = ::mac_8x8_8x8T(S3, V1, ::mac_8x8_8x8T(S2, V0, a1));
+    aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<float>());
+    aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<float>());
+}
+
+#ifdef GEMMA4_ATTN_2H
+static __attribute__((noinline)) void
+calculate_y_bf16_256(bf16 *__restrict y, const float *__restrict c) {
+    for (int i = 0; i < 2; i++) {
+        const aie::vector<bf16, 64> C = aie::concat(
+            aie::broadcast<bf16, 8>((bf16)c[i * 8 + 0]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 1]),
+            aie::broadcast<bf16, 8>((bf16)c[i * 8 + 2]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 3]),
+            aie::broadcast<bf16, 8>((bf16)c[i * 8 + 4]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 5]),
+            aie::broadcast<bf16, 8>((bf16)c[i * 8 + 6]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 7]));
+        bf16 *pY = y + i * 8 * dh;
+        for (int j = 0; j < 32; j++)
+        chess_prepare_for_pipelining chess_loop_range(32, 32) {
+            aie::store_v(pY, aie::mul(C, aie::load_v<64>(pY)).template to_vector<bf16>());
+            pY += 64;
+        }
+    }
+}
+
+static __attribute__((noinline)) void
+_attn_fv_bfp16_bf16_256(bf16 *__restrict pY, const bf16 *__restrict pS, const uint8 *__restrict pV) {
+    const v64bfp16ebs8 S0 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS)));
+    const v64bfp16ebs8 S1 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 64)));
+    const v64bfp16ebs8 S2 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 128)));
+    const v64bfp16ebs8 S3 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 192)));
+
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vst((const bfp16ebs8 *)pV);
+    bf16 *__restrict pY1r = pY,            *__restrict pY1w = pY;
+    bf16 *__restrict pY2r = pY + 32 * 64,  *__restrict pY2w = pY + 32 * 64;
+    v64bfp16ebs8 V0 = vst.pop(), V1 = vst.pop();
+    aie::accum<accfloat, 64> a0(aie::load_v<64>(pY1r)); pY1r += 64;
+    aie::accum<accfloat, 64> a1(aie::load_v<64>(pY2r)); pY2r += 64;
+    v64accfloat c0 = ::mac_8x8_8x8T(S0, V0, a0);
+    v64accfloat c1 = ::mac_8x8_8x8T(S2, V0, a1);
+    V0 = vst.pop();
+    c0 = ::mac_8x8_8x8T(S1, V1, c0);
+    c1 = ::mac_8x8_8x8T(S3, V1, c1);
+    V1 = vst.pop();
+    a0.from_vector(aie::load_v<64>(pY1r)); pY1r += 64;
+    a1.from_vector(aie::load_v<64>(pY2r)); pY2r += 64;
+
+    for (int k = 1; k < 31; k++)
+    chess_prepare_for_pipelining chess_loop_range(30, 30) {
+        v64accfloat t0 = ::mac_8x8_8x8T(S0, V0, a0);
+        v64accfloat t1 = ::mac_8x8_8x8T(S2, V0, a1);
+        V0 = vst.pop();
+        aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<bf16>()); pY1w += 64;
+        a0.from_vector(aie::load_v<64>(pY1r)); pY1r += 64;
+        aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<bf16>()); pY2w += 64;
+        a1.from_vector(aie::load_v<64>(pY2r)); pY2r += 64;
+        c0 = ::mac_8x8_8x8T(S1, V1, t0);
+        c1 = ::mac_8x8_8x8T(S3, V1, t1);
+        V1 = vst.pop();
+    }
+    aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<bf16>()); pY1w += 64;
+    aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<bf16>()); pY2w += 64;
+    c0 = ::mac_8x8_8x8T(S1, V1, ::mac_8x8_8x8T(S0, V0, a0));
+    c1 = ::mac_8x8_8x8T(S3, V1, ::mac_8x8_8x8T(S2, V0, a1));
+    aie::store_v(pY1w, aie::accum<accfloat, 64>(c0).template to_vector<bf16>());
+    aie::store_v(pY2w, aie::accum<accfloat, 64>(c1).template to_vector<bf16>());
+}
+
+static inline void scale_div_bf16_256(bf16 *__restrict o, const bf16 *__restrict l, const bf16 *__restrict y) {
+    const aie::vector<bf16, 64> LL = aie::concat(
+        aie::broadcast<bf16, 8>(l[0]), aie::broadcast<bf16, 8>(l[1]),
+        aie::broadcast<bf16, 8>(l[2]), aie::broadcast<bf16, 8>(l[3]),
+        aie::broadcast<bf16, 8>(l[4]), aie::broadcast<bf16, 8>(l[5]),
+        aie::broadcast<bf16, 8>(l[6]), aie::broadcast<bf16, 8>(l[7]));
+    aie::store_v(o, aie::mul(aie::load_v<64>(y), LL).template to_vector<bf16>());
+}
+
+// Fast 64-wide mask + max for 16x16 S tile (4 rows per iter, precomputed d_offset[64] in registers!)
+static __attribute__((noinline)) void
+mask_max_fast_256(bf16 *__restrict pS, bf16 *__restrict pM,
+                  const aie::vector<int16, 64> &D, int hi, int lo) {
+    if (hi >= 31 && lo <= -31) {
+        // Completely unmasked interior block: just elementwise max!
+        for (int g = 0; g < 4; g++) {
+            aie::vector<bf16, 64> sv = aie::load_v<64>(pS + g * 64);
+            aie::store_v(pM + g * 64, aie::max(aie::load_v<64>(pM + g * 64), sv));
+        }
+        return;
+    }
+    const bf16 ninf = bf16(-0x1.FEp127f);
+    hi = hi > 64 ? 64 : (hi < -64 ? -64 : hi);
+    lo = lo > 64 ? 64 : (lo < -64 ? -64 : lo);
+    for (int g = 0; g < 4; g++) {
+        aie::mask<64> keep = aie::le(D, (int16)(hi + 4 * g)) & aie::gt(D, (int16)(lo + 4 * g));
+        aie::vector<bf16, 64> sv = aie::select(ninf, aie::load_v<64>(pS + g * 64), keep);
+        aie::store_v(pS + g * 64, sv);
+        aie::store_v(pM + g * 64, aie::max(aie::load_v<64>(pM + g * 64), sv));
+    }
+}
+
+// Fused softmax + 16x16->8x8x4 reorder + fp32 row-sum l = c*l + sum(f) in ONE pass!
+static __attribute__((noinline)) void
+softmax_reorder_l_fast_256(bf16 *__restrict pS, const bf16 *__restrict new_m_local,
+                           float *__restrict l, const float *__restrict c) {
+    const aie::vector<bf16, 64> ones = aie::broadcast<bf16, 64>((bf16)1.0f);
+    aie::vector<float, 8> rsum0, rsum1;
+    for (int h = 0; h < 2; h++) {
+        const aie::vector<bf16, 64> MB_A = aie::concat(
+            aie::broadcast<bf16, 16>(new_m_local[8 * h + 0]), aie::broadcast<bf16, 16>(new_m_local[8 * h + 1]),
+            aie::broadcast<bf16, 16>(new_m_local[8 * h + 2]), aie::broadcast<bf16, 16>(new_m_local[8 * h + 3]));
+        const aie::vector<bf16, 64> MB_B = aie::concat(
+            aie::broadcast<bf16, 16>(new_m_local[8 * h + 4]), aie::broadcast<bf16, 16>(new_m_local[8 * h + 5]),
+            aie::broadcast<bf16, 16>(new_m_local[8 * h + 6]), aie::broadcast<bf16, 16>(new_m_local[8 * h + 7]));
+        aie::accum<accfloat, 64> sum_acc(aie::zeros<bf16, 64>());
+        bf16 *p = pS + h * 128;
+        for (int b = 0; b < 8; b++)
+        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+            aie::vector<bf16, 64> dA = aie::msc(aie::mul(aie::load_v<64>(p),      ones), MB_A, ones).template to_vector<bf16>();
+            aie::vector<bf16, 64> dB = aie::msc(aie::mul(aie::load_v<64>(p + 64), ones), MB_B, ones).template to_vector<bf16>();
+            aie::vector<bf16, 64> A = aie::exp2<bf16>(aie::mul(dA, exp_scale).template to_vector<float>());
+            aie::vector<bf16, 64> B = aie::exp2<bf16>(aie::mul(dB, exp_scale).template to_vector<float>());
+            aie::vector<bf16, 64> E0 = aie::concat(aie::filter_even(A, 8), aie::filter_even(B, 8));
+            aie::vector<bf16, 64> E1 = aie::concat(aie::filter_odd(A, 8),  aie::filter_odd(B, 8));
+            aie::store_v(p,      E0);
+            aie::store_v(p + 64, E1);
+            sum_acc = aie::mac(sum_acc, E0, ones);
+            sum_acc = aie::mac(sum_acc, E1, ones);
+            p += 256;
+        }
+        aie::vector<float, 64> sv = sum_acc.template to_vector<float>();
+        aie::vector<float, 32> v32 = aie::concat(
+            aie::add(aie::filter_even(sv.extract<32>(0), 1), aie::filter_odd(sv.extract<32>(0), 1)),
+            aie::add(aie::filter_even(sv.extract<32>(1), 1), aie::filter_odd(sv.extract<32>(1), 1)));
+        aie::vector<float, 16> v16 = aie::add(aie::filter_even(v32, 1), aie::filter_odd(v32, 1));
+        aie::vector<float, 8> rs = aie::add(aie::filter_even(v16, 1), aie::filter_odd(v16, 1));
+        if (h == 0) rsum0 = rs; else rsum1 = rs;
+    }
+    aie::accum<accfloat, 16> sum;
+    sum.from_vector(aie::concat(rsum0, rsum1));
+    sum = aie::mac(sum, aie::load_v<16>(c), aie::load_v<16>(l));
+    aie::store_v(l, sum.template to_vector<float>());
+}
+#endif
+#endif
 #endif
