@@ -452,10 +452,30 @@ void gemm_nt(float* y, int ldy, const float* x, int ldx, const W* w, int ldw, in
 }
 
 // threads of the host work in a pass of one token: the delta rule, attention and the small projections (the other
-// loops run serial at T == 1). Between two NPU runs idle OpenMP threads go to sleep; waking all of them costs more than
-// the work (p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106; the indexer's key
+// loops run serial at T == 1). Between two NPU runs the idle threads sleep; waking all of them costs more than the work
+// (p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106; the indexer's key
 // projection alone: 32 threads 1 ms per layer)
 constexpr int DECODE_THREADS = 4;
+
+/// \brief the DECODE_THREADS threads of the calling thread's passes of one token, which sleep when idle
+/// \note Not OpenMP: libgomp's default team spins for 300,000 iterations after each region, longer than the gap between
+///       two host loops of a token, so its workers never slept and kept about three cores busy through every NPU run of
+///       a decode step (qwen4-lowmem:35b-a3b decoding at 14.2 tok/s on 5.2 cores and 56 W; with
+///       OMP_WAIT_POLICY=passive 14.6 tok/s on 2.8 cores and 48 W; FLM issue #1732). The policy is read at process
+///       start, before this library loads, so it cannot be set from here. One pool per calling thread, as OpenMP gives
+///       each its own team: a state's side thread (the PLE products) runs passes of one token beside the compute thread.
+host_pool& decode_pool() {
+    thread_local host_pool p(DECODE_THREADS);
+    return p;
+}
+
+/// \brief f(i) for i in [0, n) on decode_pool(), in static parts
+template <typename F>
+void decode_for(int64_t n, F&& f) {
+    decode_pool().run(n, [&](int64_t b, int64_t e, int) {
+        for (int64_t i = b; i < e; i++) f(i);
+    });
+}
 
 /// \brief y[T][N] = x[T][K] W^T for a bf16 or fp32 [N][K] matrix (the small projections)
 template <typename W>
@@ -469,9 +489,8 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
             y[i] = dot(w + (size_t)n * K, x + (size_t)t * K, K);
     };
     if (T > 1) return par_for((int64_t)T * N, row);
-    // flat: over t alone, a decode step would run on one thread under MSVC
-    #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-    for (int64_t i = 0; i < (int64_t)N; i++) row(i);
+    // flat: over t alone, a decode step would run on one thread
+    decode_for(N, row);
 }
 
 }  // namespace
@@ -1397,11 +1416,9 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
     part_o.resize((size_t)items * AB_G * DH);
     part_m.resize((size_t)items * AB_G);
     part_l.resize((size_t)items * AB_G);
-    #pragma omp parallel num_threads(DECODE_THREADS)
-    {
+    decode_pool().run(items, [&](int64_t b, int64_t e, int) {
         std::vector<float> sc;
-        #pragma omp for schedule(static)
-        for (int it = 0; it < items; it++) {
+        for (int it = (int)b; it < (int)e; it++) {
             const int kvh = it / NC, c = it % NC;
             const int j0 = (int)((int64_t)n * c / NC), j1 = (int)((int64_t)n * (c + 1) / NC), m = j1 - j0;
             const int ld = (m + 15) & ~15;
@@ -1448,8 +1465,9 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
                 part_l[r] = _mm512_reduce_add_ps(sum);
             }
         }
-        #pragma omp for schedule(static)
-        for (int h = 0; h < NH; h++) {
+    });
+    decode_pool().run(NH, [&](int64_t b, int64_t e, int) {
+        for (int h = (int)b; h < (int)e; h++) {
             const int kvh = h / AB_G, g = h % AB_G;
             float mx = -1e30f;
             for (int c = 0; c < NC; c++) mx = std::max(mx, part_m[(size_t)(kvh * NC + c) * AB_G + g]);
@@ -1469,7 +1487,7 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
             for (int d = 0; d < DH / 16; d++)
                 _mm512_storeu_ps(ot + d * 16, _mm512_mul_ps(_mm512_mul_ps(acc[d], inv), sigmoid16(_mm512_loadu_ps(gate + d * 16))));
         }
-    }
+    });
 }
 
 /// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
@@ -1660,12 +1678,11 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             });
         }
     } else {
-        #pragma omp parallel num_threads(DECODE_THREADS)
-        {
+        std::atomic<int> next{0};
+        decode_pool().run(DECODE_THREADS, [&](int64_t, int64_t, int) {
             std::vector<float> sc;
-            #pragma omp for schedule(dynamic)
-            for (int i = 0; i < NH; i++) head(i, sc);
-        }
+            for (int i = next.fetch_add(1); i < NH; i = next.fetch_add(1)) head(i, sc);
+        });
     }
     sp.lap("at_core");
     trace("attn_o", il, o, QD, T);
@@ -1954,10 +1971,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                 for (int t = a; t < a + n; t++) gate_one((int64_t)t * GV_H + j);
         };
         if (T > 1) par_for(GV_H, vhead);
-        else {
-            #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-            for (int j = 0; j < GV_H; j++) vhead(j);
-        }
+        else decode_for(GV_H, vhead);
     };
     auto gate = [&](int a, int n) { par_for((int64_t)n * GV_H, [&](int64_t k) { gate_one((int64_t)a * GV_H + k); }, n > 1); };
     // a short pass (Q4M_GDN_FUSE=0: off): conv, silu and the L2 norms in one round of token x 128-channel blocks (a block
