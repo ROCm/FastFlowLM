@@ -9,7 +9,7 @@
 /// Attention: the EXAONE3_5/attention_prefill unit (head_dim 80; bfp16 q, K and V^T), with a packed copy of each layer's
 /// K/V cache kept in buffers of its own.
 /// The attention runs in the matmul's hardware context through control-packet switches (exaone_launch.hpp); without them
-/// (preemption, EXAONE_NO_SWITCH=1) it uses attn.xclbin's own context.
+/// (HRX, preemption, EXAONE_NO_SWITCH=1) it uses attn.xclbin's own context.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -282,18 +282,15 @@ private:
     }
 
     void run_attention(buffer<u8>& kv_bo) {
+#if !defined(FLM_USE_HRX)
         if (sw) {
             timed(ATT, [&] {
-#if defined(FLM_USE_HRX)
-                npu_sequence* seq = att_app.seq();
-                sw->window(seq->sequence_version(), seq->dump(), {&att_bo, &q_bo, &kv_bo});
-#else
                 std::vector<xrt::run> guest{att_app.create_run(att_bo, q_bo, kv_bo)};
                 sw->window(mm_manager, guest);
-#endif
             });
             return;
         }
+#endif
         run(att_app, att_bo, q_bo, kv_bo, ATT, "exaone attention");
     }
 

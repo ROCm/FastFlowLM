@@ -35,8 +35,7 @@ stay on the host, which is faster than the NPU's fixed launch cost there.
   dropped past the point where a restore or a new conversation rewrites the cache.
 - Attention runs in the matmul's hardware context: one runlist of switch in, attention, switch back
   (`exaone_launch.hpp`). A window always starts with a cold load, so a failed one is not carried into the next.
-  On HRX the window is one executable whose entry points share the matmul's context (`CONTEXT_MODE_REUSE`).
-  Preemption and `EXAONE_NO_SWITCH=1` use `attn.xclbin`'s own context.
+  HRX, preemption and `EXAONE_NO_SWITCH=1` use `attn.xclbin`'s own context.
 
 The K/V rows the host computed are then copied into the NPU's cache, so decode and saved states see one cache
 (`cpu_kv_length` tracks how many rows the host copy still matches).
