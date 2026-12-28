@@ -21,9 +21,11 @@ skipped with FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when the
 selector side (the manifest, ci_select.py, platform_hunks.py, this file, the
 fixtures) did not change, and on a run with no base. While the selector runs
 in shadow, a pull request that only changes changes.py or adds a path
-somewhere new is not held up by the manifest: the step "Manifest selector
-drift" runs them on every run and only warns, the shadow summary shows the
-difference, and the manifest catches up. At the cutover they become
+somewhere new is not held up by the manifest: ci-checks' drift check runs
+them and only warns (started in the background by "Start the manifest
+selector drift check", reported by "Manifest selector drift") on every run,
+the shadow summary shows the difference, and the manifest catches up. At
+the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
@@ -206,6 +208,9 @@ class Coverage(unittest.TestCase):
             ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
+            # ci-checks' runner of the unit tests and its weights: that job alone reads them.
+            ".github/script/ci/run_unit_tests.py": "ci-unit",
+            ".github/script/ci/unit_test_seconds.json": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
             ".github/script/ci/changes.py": "workflow",
             ".github/script/ci/setup_windows_deps.ps1": "win-deps",

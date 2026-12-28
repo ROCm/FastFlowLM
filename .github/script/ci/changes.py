@@ -581,8 +581,8 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 # The path tables below also live in .github/ci/manifest.yml, which
 # ci_select.py runs in shadow until it replaces them: change a rule here and
 # there together. While in shadow, a difference fails a pull request only when
-# it changes the selector side; otherwise the changes job's "Manifest selector
-# drift" step warns (test_select.py decides a path both ways).
+# it changes the selector side; otherwise ci-checks' "Manifest selector drift"
+# step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
 # of these skips the NPU tests. THIRD_PARTY_NOTICES.txt is not here: the
@@ -1162,9 +1162,9 @@ BENCH_CI = re.compile(
 
 
 # Files no job of a pull request's Build and Test run builds, packages or
-# reads, beyond the ci-checks job's checks (the CI unit tests,
-# check_internal_refs.py), which run on every event, and the summary job's
-# merge_reports.py, which runs on every run whatever changed (an NPU suite
+# reads, beyond the ci-checks job's checks (the CI unit tests and their
+# runner, check_internal_refs.py), which run on every event, and the summary
+# job's merge_reports.py, which runs on every run whatever changed (an NPU suite
 # only feeds it reports; test_merge_reports.py tests it on reports the
 # npu_test harness writes, so a harness change, which runs every suite,
 # checks the contract both ways): a change made only of
@@ -1197,6 +1197,9 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
     r"|ci_alert\.py|mq_sweep\.py)$"
+    # ci-checks' runner of the CI unit tests and the class times it packs
+    # its processes by: as the tests they run, read by that job alone.
+    r"|\.github/script/ci/(run_unit_tests\.py|unit_test_seconds\.json)$"
     # The manifest selector in shadow (ci_select.py, its Windows hunk
     # detector, the manifest and the unit tests' fixtures): the changes job
     # runs it beside this file for its step summary only, and no job reads

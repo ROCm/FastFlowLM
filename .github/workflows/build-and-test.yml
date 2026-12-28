@@ -1204,6 +1204,27 @@ jobs:
         working-directory: .github/script
         run: python3 -m npu_test --help > /dev/null
 
+      # Shadow only: the manifest's checks against every tracked path, on
+      # every run, as a warning (the step "Manifest selector drift" below
+      # reports them). They start here, in the background, so they run
+      # beside the unit tests instead of after them: their log, exit code
+      # and process id go to files under RUNNER_TEMP, and nothing of the
+      # process holds this step's output open, so the step ends at once.
+      # timeout: the 10-minute bound the check has always had. Never fails
+      # the job.
+      - name: Start the manifest selector drift check
+        id: drift
+        if: ${{ vars.CI_SELECTOR != 'legacy' }}
+        continue-on-error: true
+        working-directory: .github/script
+        run: |
+          dir="${RUNNER_TEMP}/selector-drift"
+          mkdir -p "${dir}"
+          nohup bash -c 'FLM_CI_SELECTOR_TESTS=full timeout 600 python3 -m unittest discover -s ci -p test_select.py -t ci > "$1/log" 2>&1
+            echo "$?" > "$1/rc.tmp" && mv "$1/rc.tmp" "$1/rc"' drift "${dir}" < /dev/null > /dev/null 2>&1 &
+          echo "$!" > "${dir}/pid"
+          echo "Started the manifest selector drift check (process $!): its log and exit code go to ${dir}"
+
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
@@ -1212,7 +1233,13 @@ jobs:
       # platform_hunks.py, test_select.py, its fixtures) changed
       # (FLM_CI_SELECTOR_TESTS, test_select.py); a run with no base is quick.
       # While it runs in shadow, a change to changes.py alone is not held to
-      # the manifest: the next step runs those checks on every run and warns.
+      # the manifest: the drift check started above runs those checks on
+      # every run and warns.
+      # run_unit_tests.py runs exactly the tests `python3 -m unittest discover
+      # -s ci -p 'test_*.py' -t ci` would, in one process per CPU (four on
+      # the hosted runner), and fails when a test fails or when the tests it
+      # ran are not the ones discover finds; each process's output is
+      # printed whole as it ends. In one process they took 6-7 minutes.
       - name: Test change detection and the test plan
         working-directory: .github/script
         env:
@@ -1220,7 +1247,7 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         # While the selector runs in shadow, a run with no base (the nightly,
         # a dispatch) is quick too: drift from a changes.py-only pull request
-        # must not stop the nightly before its NPU suites. The next step
+        # must not stop the nightly before its NPU suites. The drift check
         # reports it instead.
         run: |
           FLM_CI_SELECTOR_TESTS=quick
@@ -1230,19 +1257,36 @@ jobs:
           fi
           echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
           export FLM_CI_SELECTOR_TESTS
-          python3 -m unittest discover -s ci -p 'test_*.py' -t ci
+          python3 ci/run_unit_tests.py
 
-      # Shadow only: the manifest's checks against every tracked path, on
-      # every run, as a warning. A failure shows in this step's log, as an
-      # annotation and in the step summary, without failing the job; at the
-      # cutover they move into the step above.
+      # Shadow only: waits for the drift check started above and reports it.
+      # A failure shows in this step's log, as an annotation and in the step
+      # summary, without failing the job; at the cutover the checks move into
+      # the step above. A check that ran out of its 10 minutes (timeout's exit
+      # 124), or whose process is gone without an exit code, fails this step,
+      # as a hang failed the step running it before; continue-on-error keeps
+      # the job green either way.
       - name: Manifest selector drift (shadow, warns only)
-        if: ${{ vars.CI_SELECTOR != 'legacy' }}
+        if: ${{ vars.CI_SELECTOR != 'legacy' && steps.drift.outcome == 'success' }}
         continue-on-error: true
-        working-directory: .github/script
         timeout-minutes: 10
         run: |
-          if ! FLM_CI_SELECTOR_TESTS=full python3 -m unittest discover -s ci -p test_select.py -t ci 2>&1; then
+          dir="${RUNNER_TEMP}/selector-drift"
+          until [ -f "${dir}/rc" ]; do
+            if ! kill -0 "$(cat "${dir}/pid")" 2> /dev/null && sleep 1 && [ ! -f "${dir}/rc" ]; then
+              cat "${dir}/log" 2> /dev/null
+              echo "::error::the manifest selector drift check ended without an exit code"
+              exit 1
+            fi
+            sleep 2
+          done
+          cat "${dir}/log"
+          rc=$(cat "${dir}/rc")
+          if [ "${rc}" = 124 ]; then
+            echo "::error::the manifest selector drift check did not end within 10 minutes"
+            exit 1
+          fi
+          if [ "${rc}" != 0 ]; then
             msg="the CI manifest (.github/ci/manifest.yml) fails its checks against the tracked paths (drift from changes.py, the Windows path rules or derived macros): see the step \"Manifest selector drift\" log; fix the manifest or the source it names"
             echo "::warning::${msg}"
             echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
