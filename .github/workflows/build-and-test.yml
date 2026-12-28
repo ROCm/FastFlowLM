@@ -606,7 +606,7 @@ jobs:
       # most of the checkout's minute): no step here reads them from disk.
       # devkit_swap.py hashes the ones a change touches through git cat-file,
       # which fetches just those. The checks that read the whole tree run in
-      # ci-checks, beside this job.
+      # ci-checks, once this job has ended (it reads swap-verified).
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1177,13 +1177,22 @@ jobs:
   # the dev-kit and swap scripts, which also check src/model_list.json and
   # the dev-kit JSON), the manifest drift while it is in shadow, the
   # internal-reference and sampler-default scans. They decide nothing the
-  # other jobs read, so they run beside changes instead of in it, and the
-  # builds and NPU tests start without waiting for them (about three
-  # minutes). They still count: summary fails the run when this job did not
+  # other jobs read, so the builds and NPU tests start without waiting for
+  # them. They wait for changes (about half a minute) for its swap-verified:
+  # a verified dev-kit swap commit runs only the unit tests that read the
+  # swapped binaries, and a change made only of documentation no unit test
+  # reads runs the scans alone (the step "Decide the CI unit-test scope").
+  # !cancelled(): they run whether changes passed or not. A changes job
+  # that failed before its swap check gives no swap-verified, so no swap
+  # scope; one that failed after it keeps the outputs it wrote, but
+  # summary's Dev-kit checks fails a pull request's run whose changes did
+  # not pass. They still count: summary fails the run when this job did not
   # pass, on every event, so a pull request, a merge queue entry and a
   # release cannot pass with them red. The whole work tree: the unit tests
   # read the repository as it is.
   ci-checks:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1196,6 +1205,50 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
+      # What of the CI unit tests the run needs (ci_checks_scope.py, whose
+      # docstring has the rules): full, all of them and the drift check;
+      # swap, for a head the changes job verified as a dev-kit swap commit
+      # (not one that carries a swap's verdict) whose base adds nothing but
+      # documentation to what its tested run had: only the unit tests that
+      # read the swapped binaries (its output tests), as the rest passed on
+      # that run's tree; docs, for a change made only of documentation no
+      # unit test reads, which cannot change their results, none. The scans
+      # run whatever it says. Main's copy decides, never the change's own, as
+      # main's changes.py judges the build and the NPU tests: git show reads
+      # that one file as origin/main has it (on a push, main is the push
+      # itself: as its base, main before it), and python3 -I runs it from
+      # RUNNER_TEMP on this checkout, so a change to the scope cannot skip
+      # its own tests. Main with no copy (the pull request that brings it),
+      # or a copy git cannot read, runs everything. It never fails the job:
+      # when it cannot tell, everything runs, and so it does when the step
+      # crashes (continue-on-error: no scope, which the steps below take as
+      # full). The repository variable CI_CHECKS_SCOPE "off" runs everything
+      # on every run (a D7 switch: .github/ci/manifest.yml switches: has its
+      # dates).
+      - name: Decide the CI unit-test scope
+        id: scope
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          SWITCH: ${{ vars.CI_CHECKS_SCOPE }}
+          SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}
+          SWAP_CARRIED: ${{ needs.changes.outputs.swap-carried }}
+        run: |
+          rev=origin/main
+          if [ "${EVENT}" = push ]; then rev="${BASE}"; fi
+          ci="${RUNNER_TEMP}/ci-checks-scope/.github/script/ci"
+          mkdir -p "${ci}"
+          if [ -z "${rev//0/}" ] || ! git show "${rev}:.github/script/ci/ci_checks_scope.py" > "${ci}/ci_checks_scope.py"; then
+            echo "scope=full: main's .github/script/ci/ci_checks_scope.py cannot be read (${rev:-no base}): every CI unit test runs"
+            exit 0
+          fi
+          echo "The scope, by ci_checks_scope.py as ${rev} has it:"
+          python3 -I "${ci}/ci_checks_scope.py" scope --repo "${GITHUB_WORKSPACE}" --base "${BASE}" --head "${HEAD}" \
+            --switch "${SWITCH}" --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}"
+
       # Every npu_test run imports every suite, but a change to the shutdown
       # suite or console.py runs Test Windows HIPEP alone. A Windows-only
       # import there would break the Linux NPU jobs unseen until a change that
@@ -1204,17 +1257,20 @@ jobs:
         working-directory: .github/script
         run: python3 -m npu_test --help > /dev/null
 
-      # Shadow only: the manifest's checks against every tracked path, on
-      # every run, as a warning (the step "Manifest selector drift" below
-      # reports them). They start here, in the background, so they run
-      # beside the unit tests instead of after them: their log, exit code
-      # and process id go to files under RUNNER_TEMP, and nothing of the
-      # process holds this step's output open, so the step ends at once.
-      # timeout: the 10-minute bound the check has always had. Never fails
-      # the job.
+      # Shadow only: the manifest's checks against every tracked path, as a
+      # warning (the step "Manifest selector drift" below reports them), on
+      # every run that runs the unit tests whole: not for a docs or swap
+      # scope, whose paths the next other run and the nightly check. They
+      # start here, in the background, so they run beside the unit tests
+      # instead of after them: their log, exit code and process id go to
+      # files under RUNNER_TEMP, and nothing of the process holds this
+      # step's output open, so the step ends at once. timeout: the 10-minute
+      # bound the check has always had. Never fails the job.
       - name: Start the manifest selector drift check
         id: drift
-        if: ${{ vars.CI_SELECTOR != 'legacy' }}
+        if: >-
+          ${{ vars.CI_SELECTOR != 'legacy' && steps.scope.outputs.scope != 'docs'
+          && steps.scope.outputs.scope != 'swap' }}
         continue-on-error: true
         working-directory: .github/script
         run: |
@@ -1234,17 +1290,21 @@ jobs:
       # (FLM_CI_SELECTOR_TESTS, test_select.py); a run with no base is quick.
       # While it runs in shadow, a change to changes.py alone is not held to
       # the manifest: the drift check started above runs those checks on
-      # every run and warns.
+      # every run with the full scope (a change to changes.py is one) and
+      # warns.
       # run_unit_tests.py runs exactly the tests `python3 -m unittest discover
       # -s ci -p 'test_*.py' -t ci` would, in one process per CPU (four on
       # the hosted runner), and fails when a test fails or when the tests it
       # ran are not the ones discover finds; each process's output is
-      # printed whole as it ends. In one process they took 6-7 minutes.
+      # printed whole as it ends. In one process they took 6-7 minutes. A
+      # verified swap commit runs only the classes the scope names (TESTS).
       - name: Test change detection and the test plan
+        if: ${{ steps.scope.outputs.scope != 'docs' }}
         working-directory: .github/script
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          TESTS: ${{ steps.scope.outputs.tests }}
         # While the selector runs in shadow, a run with no base (the nightly,
         # a dispatch) is quick too: drift from a changes.py-only pull request
         # must not stop the nightly before its NPU suites. The drift check
@@ -1257,7 +1317,8 @@ jobs:
           fi
           echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
           export FLM_CI_SELECTOR_TESTS
-          python3 ci/run_unit_tests.py
+          read -ra names <<< "${TESTS}"
+          python3 ci/run_unit_tests.py "${names[@]}"
 
       # Shadow only: waits for the drift check started above and reports it.
       # A failure shows in this step's log, as an annotation and in the step
@@ -1267,7 +1328,9 @@ jobs:
       # as a hang failed the step running it before; continue-on-error keeps
       # the job green either way.
       - name: Manifest selector drift (shadow, warns only)
-        if: ${{ vars.CI_SELECTOR != 'legacy' && steps.drift.outcome == 'success' }}
+        if: >-
+          ${{ vars.CI_SELECTOR != 'legacy' && steps.scope.outputs.scope != 'docs'
+          && steps.scope.outputs.scope != 'swap' && steps.drift.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10
         run: |
@@ -3936,11 +3999,11 @@ jobs:
 
       # The CI's own checks (ci-checks) count on every event, as they did
       # when they ran in changes, whose failure skipped every later job:
-      # nothing passes with them red. A skipped ci-checks (it has no if:, so
-      # only a cancelled run skips it) fails too. Verdict folds them into
-      # xrt-passed and hrx-passed, which release.yml publishes on; this step
-      # names the cause. After the gate step, so that step's message shows
-      # too when both fail.
+      # nothing passes with them red. A skipped ci-checks (its if: is
+      # !cancelled(), so only a cancelled run skips it) fails too. Verdict
+      # folds them into xrt-passed and hrx-passed, which release.yml
+      # publishes on; this step names the cause. After the gate step, so
+      # that step's message shows too when both fail.
       - name: CI checks
         if: ${{ !cancelled() }}
         env:

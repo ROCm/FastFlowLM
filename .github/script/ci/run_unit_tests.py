@@ -58,8 +58,9 @@ its issue by the first ::error:: line, which would otherwise list the
 tests after it that did not run.
 
 NAME ...: only the tests of these modules or classes (test_select,
-test_changes.Prebuilts); the checks above hold for those tests, and a name
-that matches none fails the run (a class renamed away).
+test_changes.Prebuilts), as ci-checks runs a verified dev-kit swap commit's
+(ci_checks_scope.py SWAP_TESTS); the checks above hold for those tests, and
+a name that matches none fails the run (a class renamed away).
 
 In unit_test_seconds.json a class weighs its "seconds", measured with
 FLM_CI_SELECTOR_TESTS=quick as most runs have it. In full mode

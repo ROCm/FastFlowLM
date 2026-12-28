@@ -16,7 +16,10 @@ more as the rollback, then deleted. These tests fail:
     the old path and the switch, or move the date in a pull request a code
     owner approves. The commit's date, not today's: an old commit or tag
     (a hotfix release) stays buildable, and every new pull request, push
-    and nightly fails. A week before, the run prints a ::warning::.
+    and nightly fails, but for one that runs no CI unit test or only a
+    verified swap commit's (ci_checks_scope.py: documentation alone, a
+    swap's binaries), which the next other run or the nightly then fails
+    for it. A week before, the run prints a ::warning::.
 CI_MQ_LIVE alone has no dates yet (null, with a note): they wait for P6d,
 the day it is set to "true". The comment above switches: in manifest.yml
 says what P6d waits for, where the merge queue's exit criteria are now and

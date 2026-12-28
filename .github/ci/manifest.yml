@@ -116,6 +116,7 @@ rules:
   - {paths: [".github/script/ci/test_*.py", ".github/script/ci/check_internal_refs.py",
              ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
              ".github/script/ci/mq_sweep.py", ".github/script/ci/{run_unit_tests.py,unit_test_seconds.json}",
+             ".github/script/ci/ci_checks_scope.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
@@ -579,6 +580,23 @@ switches:
     observe_until: "2027-01-02"
     delete_by: "2027-01-16"
     note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts) that its pull request's own run tested on the NPU (read from the GitHub API), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
+    owner: zaneni6
+  # Build and Test's ci-checks runs no CI unit test and no manifest drift
+  # check for a change whose every file is documentation no unit test reads,
+  # and for a verified dev-kit swap commit only the unit tests that read the
+  # swapped binaries (ci_checks_scope.py, the step "Decide the CI unit-test
+  # scope"); its scans still run. The dates are this change's placeholders:
+  # activated, observe_until and delete_by move to the day it merges (+14,
+  # +28 days).
+  # Rollback: gh variable set CI_CHECKS_SCOPE -R ROCm/FastFlowLM --body off.
+  CI_CHECKS_SCOPE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-28"
+    observe_until: "2027-01-11"
+    delete_by: "2027-01-25"
+    note: "on or unset: ci-checks runs no CI unit test and no manifest drift check for a pull request, merge queue entry or push whose every changed file is documentation no unit test reads, and for a pull request whose head the changes job verified as a dev-kit swap commit (on a base its tested run had, but for documentation) only the unit tests that read src/lib and src/xclbins (ci_checks_scope.py, as main's copy judges it; the nightly, a dispatch and a release run them all; a documentation push to main passes without them, so ci_alert.py's last green run of main may come after a break the nightly then shows); off: every run runs them all, as before"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

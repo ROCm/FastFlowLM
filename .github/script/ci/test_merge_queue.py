@@ -421,9 +421,10 @@ class MergeGroupRun(unittest.TestCase):
         for name in ("changes", "ci-checks"):
             sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
             heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
-        # detect-changes, the manifest selector, main's build and NPU judges, ci-checks.
-        self.assertEqual(len(sources), 5)
-        self.assertEqual(len(heads), 5)
+        # detect-changes, the manifest selector, main's build and NPU judges,
+        # ci-checks' scope and unit tests.
+        self.assertEqual(len(sources), 6)
+        self.assertEqual(len(heads), 6)
         want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",
                 "schedule": "", "workflow_dispatch": ""}
         for event, base in want.items():

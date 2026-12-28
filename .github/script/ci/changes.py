@@ -520,7 +520,8 @@ net for what a pull request's selection leaves out; the dev kit, which no
 merge queue run builds, is built by the push to main (devkit-engines-main:
 every engine for the engine build CI, the timings among it, a smoke build
 for the rest of the dev-kit CI) and whole by the nightly, and the CI unit
-tests run on every event.
+tests run on every event (for every change but one of documentation alone
+or a verified swap commit's binaries: ci-checks' scope).
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
 range git cannot diff (shallow clone, force-push), counts as "everything
@@ -1162,12 +1163,14 @@ BENCH_CI = re.compile(
 
 
 # Files no job of a pull request's Build and Test run builds, packages or
-# reads, beyond the ci-checks job's checks (the CI unit tests and their
-# runner, check_internal_refs.py), which run on every event, and the summary
-# job's merge_reports.py, which runs on every run whatever changed (an NPU suite
-# only feeds it reports; test_merge_reports.py tests it on reports the
-# npu_test harness writes, so a harness change, which runs every suite,
-# checks the contract both ways): a change made only of
+# reads, beyond the ci-checks job's checks (the CI unit tests, their runner
+# and what scopes them, check_internal_refs.py), which run on every event
+# (the unit tests for every change but one of documentation alone or a
+# verified swap commit's binaries, which these files never are), and the
+# summary job's merge_reports.py, which runs on every run whatever
+# changed (an NPU suite only feeds it reports; test_merge_reports.py tests
+# it on reports the npu_test harness writes, so a harness change, which
+# runs every suite, checks the contract both ways): a change made only of
 # these (and documentation) builds and tests nothing, and they select no
 # dev-kit area. Other workflows test them on the same pull request where
 # they can: cpu-tests.yml builds and runs the src/test and src/tests
@@ -1197,9 +1200,10 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
     r"|ci_alert\.py|mq_sweep\.py)$"
-    # ci-checks' runner of the CI unit tests and the class times it packs
-    # its processes by: as the tests they run, read by that job alone.
-    r"|\.github/script/ci/(run_unit_tests\.py|unit_test_seconds\.json)$"
+    # ci-checks' runner of the CI unit tests, the class times it packs its
+    # processes by and the scope that picks what it runs: as the tests they
+    # run, read by that job alone.
+    r"|\.github/script/ci/(run_unit_tests\.py|unit_test_seconds\.json|ci_checks_scope\.py)$"
     # The manifest selector in shadow (ci_select.py, its Windows hunk
     # detector, the manifest and the unit tests' fixtures): the changes job
     # runs it beside this file for its step summary only, and no job reads
@@ -2115,8 +2119,10 @@ def ci_closure(repo: Path, starts: tuple, gone: frozenset = frozenset()) -> Opti
     if not all((gh / "workflows" / s).is_file() for s in starts):
         return None
     ci = gh / "script" / "ci"
-    # The CI unit tests (test_*) run in the ci-checks job on every event and
-    # call no other script: they are neither followed nor collected.
+    # The CI unit tests (test_*) run in the ci-checks job on every event (but
+    # for a change of documentation alone or a verified swap commit's
+    # binaries: ci-checks' scope) and call no other script: they are neither
+    # followed nor collected.
     names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
     names = {n for n in names | set(gone) if not n.startswith("test_")}
     named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
@@ -3871,8 +3877,10 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # whose dev-kit build (devkit-engines-main) these files select (every engine
 # for the engine build CI, a smoke build for the rest of the dev-kit CI),
 # and the nightly, which builds every engine; before the merge, the CI unit
-# tests, which run on every event whatever changed (the ci-checks job has no if:;
-# test_devkit_engine_shards.py plans shards from the seconds file itself).
+# tests, which run for every change but one of documentation alone or a
+# verified swap commit's binaries (ci-checks runs on every run that is not
+# cancelled; test_devkit_engine_shards.py plans shards from the seconds
+# file itself).
 # The internal reference scan runs on every event too, and CPU Tests on
 # every change but one of documentation or of CI files none of its jobs
 # reads (cpu-tests.yml's paths filter), so a comment is still checked there. The

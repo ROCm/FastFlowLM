@@ -23,9 +23,10 @@ fixtures) did not change, and on a run with no base. While the selector runs
 in shadow, a pull request that only changes changes.py or adds a path
 somewhere new is not held up by the manifest: ci-checks' drift check runs
 them and only warns (started in the background by "Start the manifest
-selector drift check", reported by "Manifest selector drift") on every run,
-the shadow summary shows the difference, and the manifest catches up. At
-the cutover they become
+selector drift check", reported by "Manifest selector drift") on every run
+that runs the CI unit tests whole, not on a documentation-only or verified
+swap commit's run (ci_checks_scope.py), the shadow summary shows the
+difference, and the manifest catches up. At the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
@@ -208,9 +209,10 @@ class Coverage(unittest.TestCase):
             ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
-            # ci-checks' runner of the unit tests and its weights: that job alone reads them.
+            # ci-checks' runner of the unit tests, its weights and its scope: that job alone reads them.
             ".github/script/ci/run_unit_tests.py": "ci-unit",
             ".github/script/ci/unit_test_seconds.json": "ci-unit",
+            ".github/script/ci/ci_checks_scope.py": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
             ".github/script/ci/changes.py": "workflow",
             ".github/script/ci/setup_windows_deps.ps1": "win-deps",
