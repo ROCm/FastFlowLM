@@ -570,6 +570,15 @@ def render_markdown(report: dict) -> str:
             lines.append(f"| {name} | {s[PASS]} | {s[FAIL]} | {s[WARN]} | {s[SKIP]} "
                          f"| {s['s'] / 60:.1f} min |")
         lines.append("")
+    # A Windows job's pressure hammer left to Linux (suites/pressure.py
+    # hammer_skipped) is a SKIP, which the failures table leaves out: say
+    # which models, so a reader of "pressure passed" knows it held no hammer.
+    unhammered = [r["model"] for r in report["results"]
+                  if (r["suite"], r["case"], r["status"]) == ("pressure", "hammer", SKIP)
+                  and str(r.get("detail") or "").startswith("windows hammer skipped")]
+    if unhammered:
+        lines += [f"No pressure hammer on {', '.join(unhammered)} in this job: on a pull request and a push to "
+                  f"main the Windows jobs leave it to Linux (CI_PRESSURE_WIN_HAMMER; results.json says why).", ""]
     return "\n".join(lines)
 
 

@@ -1,6 +1,8 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
-"""Tests for npu_test/suites/pressure.py and run.py --pressure-day:
+"""Tests for npu_test/suites/pressure.py and run.py's pressure options
+(--pressure-day, --pressure-first, --pressure-hammer), and how the npu-test
+action and build-and-test.yml hand them on:
 python3 .github/script/ci/test_pressure_suite.py
 """
 
@@ -9,6 +11,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,11 +22,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import test_merge_queue as tmq  # noqa: E402
 from npu_test import run as npu_run  # noqa: E402
 from npu_test.client import HttpError  # noqa: E402
-from npu_test.harness import FAIL, PASS, SKIP, Context  # noqa: E402
-from npu_test.plan import Model, Plan  # noqa: E402
+from npu_test.harness import FAIL, PASS, SKIP, WARN, Context, KnownFailures  # noqa: E402
+from npu_test.plan import PRESSURE_NIGHTLY_ROTATION, PRESSURE_WEEKLY_SOAK_DAY, Model, Plan  # noqa: E402
 from npu_test.suites import pressure  # noqa: E402
 
 CATALOG = {m.id: m for m in (
@@ -402,6 +410,416 @@ class CliPressureDay(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 npu_run.parse_args(["--label", "t", "--tier", "full", "--pressure-day", "7"])
+
+
+# The chat models of the runs below, sized in bytes as the catalog sizes
+# them: qwen4-dflash2's draft loads the qwen4 target (its base).
+CHAT = {m.id: m for m in (
+    Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+    Model(id="gemma4-it:e2b", family="gemma4e", size=2.0e9),
+    Model(id="gemma4-it:e4b", family="gemma4e", size=4.0e9),
+    Model(id="qwen4:35b-a3b", family="qwen4", size=44.95e9),
+    Model(id="qwen4-lowmem:35b-a3b", family="qwen4", size=38.44e9),
+    Model(id="qwen4-dflash2:35b-a3b", family="qwen4-dflash2", size=0.43e9, base="qwen4:35b-a3b"),
+    Model(id="embed-gemma:300m", family="embed-gemma", labels=["embeddings"]),
+)}
+E2B, E4B = "gemma4-it:e2b", "gemma4-it:e4b"
+GOOD = "Natalia sold 72 clips altogether."
+CASES = ("reference", "perf", "hammer", "reference-after")
+
+
+def chat_reply(content: str):
+    return SimpleNamespace(reasoning="", content=content, usage={
+        "max_kv_token_capacity": 8192, "prefill_duration_ttft": 0.1, "decoding_speed_tps": 50.0,
+        "prefill_speed_tps": 500.0, "prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 0}})
+
+
+def line(models, **kw) -> Plan:
+    """A pull request's plan with a Test models line: its models required, and --models."""
+    return Plan(CHAT, "pr", [], required=list(models), only_models=list(models), **kw)
+
+
+class ChatRun:
+    """pressure.run on a fake server, as a job labelled label on os_name runs
+    it: the bad_reference models answer without the 72 (their reference
+    FAILs), the bad_hammer models' hammer finds errors; hammered lists the
+    models _hammer ran on, lengths each one's (min_seconds, max_seconds),
+    nonchat what _run_nonchat was given."""
+
+    def __init__(self, test, plan, *, label="linux-xrt-portable-chat", os_name="linux",
+                 bad_reference=(), bad_hammer=(), known=(), replies=None):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.ctx = Context(flm_bin="flm", label=label, tier=plan.tier, plan=plan, out_dir=Path(tmp.name),
+                           request_timeout=1)
+        # The test's entries alone, none of known_failures.json's.
+        self.ctx.known = KnownFailures(list(known))
+        self.os_name = os_name
+        self.bad_reference, self.bad_hammer = set(bad_reference), set(bad_hammer)
+        self.replies = replies
+        self.hammered: list[str] = []
+        self.lengths: dict[str, tuple] = {}
+        self.nonchat: list = []
+
+    def chat(self, model, messages, **kw):
+        if self.replies is not None:
+            return chat_reply(self.replies(model))
+        return chat_reply("no answer" if model in self.bad_reference else GOOD)
+
+    def hammer(self, session, ref, *, min_seconds, max_seconds, min_counts):
+        self.hammered.append(session.model.id)
+        self.lengths[session.model.id] = (min_seconds, max_seconds)
+        errors = ["greedy gsm changed: 'x'"] if session.model.id in self.bad_hammer else []
+        return dict(min_counts, busy=0), errors, 0.1
+
+    def run(self) -> list[tuple]:
+        server = _fake_server(SimpleNamespace(chat=self.chat))
+        with mock.patch.object(pressure, "_hammer", side_effect=self.hammer), \
+                mock.patch.object(pressure, "host", return_value={"os": self.os_name, "cpu": "AMD Ryzen AI 9"}), \
+                mock.patch.object(self.ctx, "server", side_effect=lambda *a, **kw: contextlib.nullcontext(server)), \
+                mock.patch.object(pressure, "_run_nonchat", side_effect=lambda ctx, models: self.nonchat.append(models)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            pressure.run(self.ctx)
+        return self.results()
+
+    def results(self) -> list[tuple]:
+        return [(r.case, r.model, r.status) for r in self.ctx.results]
+
+    def detail(self, case: str, model: str) -> str:
+        return next(r.detail for r in self.ctx.results if (r.case, r.model) == (case, model))
+
+
+class WindowsHammer(unittest.TestCase):
+    """--pressure-hammer off (the chat part of Build and Test's Windows XRT
+    and HRX jobs on a pull request from a branch of this repository and a
+    push to main): each chat model's reference, perf and reference-after
+    run, and its hammer is a SKIP that starts "windows hammer skipped" and
+    says why, but for the --pressure-hammer-keep models (the change's new
+    or republished ones: on Windows XRT, and on a push on Windows HRX)."""
+
+    def test_windows_skips_the_hammer_and_says_why(self):
+        r = ChatRun(self, line([E4B, E2B], pressure_hammer=False), label="windows-xrt-chat", os_name="windows")
+        self.assertEqual(r.run(), [(case, m, SKIP if case == "hammer" else PASS) for m in (E4B, E2B) for case in CASES])
+        self.assertEqual(r.hammered, [])
+        for model in (E4B, E2B):
+            detail = r.detail("hammer", model)
+            self.assertTrue(detail.startswith("windows hammer skipped: "), detail)
+            # Where the hammer runs instead, each as the condition it is,
+            # none promised for this model: Linux, and on Windows the merge
+            # queue, a push's new models, and the nightly's rotation and
+            # catch-up.
+            self.assertIn("on a pull request and a push to main Linux hammers the chat models (Linux XRT this one "
+                          "in this run); Windows hammers in a merge queue entry, on a push to main the models it "
+                          "adds or republishes, and in the nightly its weekday rotation", detail)
+            self.assertIn("and, first, up to 2 models a push to main hammered on Linux and not on Windows. The "
+                          "repository variable CI_PRESSURE_WIN_HAMMER set to on hammers here again", detail)
+        # The rotation's day for a model in it, and when the catch-up leaves it a slot.
+        self.assertIn(E4B, PRESSURE_NIGHTLY_ROTATION[0])
+        self.assertIn("its weekday rotation (this model on Mondays, when the catch-up leaves it a slot) and, first,",
+                      r.detail("hammer", E4B))
+        self.assertTrue(all(E2B not in ids for ids in PRESSURE_NIGHTLY_ROTATION.values()))
+        self.assertIn("its weekday rotation and, first,", r.detail("hammer", E2B))
+        # The reference and perf still feed the Windows vs Linux comparison (merge_reports.py).
+        perf = next(x for x in r.ctx.results if (x.case, x.model) == ("perf", E2B))
+        self.assertEqual((perf.data["os"], perf.data["runtime"]), ("windows", "xrt"))
+
+    def test_windows_hrx_names_its_runtime(self):
+        r = ChatRun(self, line([E2B], pressure_hammer=False), label="windows-hrx-chat", os_name="windows")
+        r.run()
+        self.assertIn("(Linux HRX this one in this run)", r.detail("hammer", E2B))
+
+    def test_the_models_the_change_adds_keep_it(self):
+        r = ChatRun(self, line([E4B, E2B], pressure_hammer=False, pressure_hammer_keep=[E2B]),
+                    label="windows-xrt-chat", os_name="windows")
+        results = r.run()
+        self.assertEqual(r.hammered, [E2B])
+        self.assertEqual([s for c, m, s in results if c == "hammer"], [SKIP, PASS])
+
+    def test_the_job_summary_names_the_models_left_unhammered(self):
+        """summary.md tables FAIL and WARN rows alone, so it says which
+        models this job did not hammer; a job that hammered all says nothing."""
+        r = ChatRun(self, line([E4B, E2B], pressure_hammer=False, pressure_hammer_keep=[E2B]),
+                    label="windows-xrt-chat", os_name="windows")
+        r.run()
+        summary = (r.ctx.write_report(["pressure"], 60.0).parent / "summary.md").read_text(encoding="utf-8")
+        self.assertIn(f"\nNo pressure hammer on {E4B} in this job: on a pull request and a push to main the Windows "
+                      f"jobs leave it to Linux (CI_PRESSURE_WIN_HAMMER; results.json says why).\n", summary)
+        r = ChatRun(self, line([E4B, E2B]), label="windows-xrt-chat", os_name="windows")
+        r.run()
+        summary = (r.ctx.write_report(["pressure"], 60.0).parent / "summary.md").read_text(encoding="utf-8")
+        self.assertNotIn("No pressure hammer", summary)
+
+    def test_on_it_hammers_as_before(self):
+        for label in ("windows-xrt-chat", "windows-hrx", "linux-hrx-portable-chat"):
+            with self.subTest(label=label):
+                r = ChatRun(self, line([E4B, E2B]), label=label, os_name=label.split("-")[0])
+                self.assertEqual(r.run(), [(case, m, PASS) for m in (E4B, E2B) for case in CASES])
+                self.assertEqual(r.hammered, [E4B, E2B])
+
+    def test_a_hand_run_elsewhere_says_what_it_was_told(self):
+        r = ChatRun(self, line([E2B], pressure_hammer=False))
+        r.run()
+        self.assertEqual(r.detail("hammer", E2B), "linux hammer skipped: --pressure-hammer off")
+
+    def test_reference_after_without_a_hammer(self):
+        """It checks the reference again all the same, after perf: 4 replies
+        for the reference (two prompts, plain and streamed), 6 for perf."""
+        calls = []
+
+        def replies(model):
+            calls.append(model)
+            return GOOD if len(calls) <= 10 else "Natalia sold 72 clips in all."
+        r = ChatRun(self, line([E2B], pressure_hammer=False), label="windows-xrt-chat", os_name="windows",
+                    replies=replies)
+        self.assertEqual(r.run(), [("reference", E2B, PASS), ("perf", E2B, PASS), ("hammer", E2B, SKIP),
+                                   ("reference-after", E2B, FAIL)])
+        self.assertTrue(r.detail("reference-after", E2B).startswith("changed after perf: gsm "))
+
+
+class PressureFirst(unittest.TestCase):
+    """--pressure-first: those models first, and one this run cannot hammer
+    a WARN; on the weekly soak day the soak model first, alone at the soak's
+    length; a model the cap leaves out says what took its slot."""
+
+    LINUX = "linux-xrt-portable-chat"
+    SOAK = PRESSURE_NIGHTLY_ROTATION[PRESSURE_WEEKLY_SOAK_DAY][0]
+    LOWMEM, DRAFT = "qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"
+
+    def test_the_models_named_first_and_a_warning_for_the_rest(self):
+        p = Plan(CHAT, "full", [], pressure_day=0, pressure_first=["gone:1b", "embed-gemma:300m", E2B])
+        r = ChatRun(self, p)
+        results = r.run()
+        self.assertEqual(results[:2], [("pressure-first", "gone:1b", WARN), ("pressure-first", "embed-gemma:300m", WARN)])
+        self.assertEqual(r.detail("pressure-first", "embed-gemma:300m"),
+                         "--pressure-first names it, but it is not a chat model: ignored")
+        # Monday's rotation as CHAT has it (qwen3.5:9b is not in it), after E2B.
+        self.assertEqual(r.hammered, [E2B, E4B])
+
+    def test_one_the_models_line_leaves_out_is_a_warning(self):
+        r = ChatRun(self, line([E2B], pressure_first=[E4B]))
+        r.run()
+        self.assertEqual(r.detail("pressure-first", E4B), "--pressure-first names it, but --models leaves it out: "
+                                                          "ignored")
+        self.assertEqual(r.hammered, [E2B])
+
+    def test_the_weekly_soak_keeps_its_model_and_length(self):
+        """Sunday on Windows (the nightly's catch-up names the models): the
+        soak's model first, for the soak's length, as on Linux, then the one
+        named first at the usual length; the second named is left out."""
+        catalog = dict(CHAT, **{self.SOAK: Model(id=self.SOAK, family="qwen3.5-dflash2", size=9.0e9)})
+        soak, usual = (pressure.SOAK_MIN_SECONDS, pressure.SOAK_MAX_SECONDS), (pressure.MIN_SECONDS,
+                                                                                pressure.MAX_SECONDS)
+        linux = ChatRun(self, Plan(catalog, "full", [], pressure_day=PRESSURE_WEEKLY_SOAK_DAY), label=self.LINUX)
+        linux.run()
+        self.assertEqual(linux.lengths, {self.SOAK: soak})
+        for first in ([self.DRAFT], [self.DRAFT, self.LOWMEM]):
+            with self.subTest(first=first):
+                plan = Plan(catalog, "full", [], pressure_day=PRESSURE_WEEKLY_SOAK_DAY, pressure_first=first)
+                r = ChatRun(self, plan, label="windows-xrt-chat", os_name="windows")
+                results = r.run()
+                self.assertEqual(r.hammered, [self.SOAK, self.DRAFT])
+                self.assertEqual(r.lengths, {self.SOAK: soak, self.DRAFT: usual})
+                left = [(c, m) for c, m, s in results if s == WARN]
+                self.assertEqual(left, [("not-hammered", self.LOWMEM)] if len(first) == 2 else [])
+                if left:
+                    self.assertEqual(r.detail("not-hammered", self.LOWMEM),
+                                     f"at most 2 models a job: --pressure-first names it, but {self.SOAK} and "
+                                     f"{self.DRAFT} took the slots, the weekly soak's model first")
+        # The soak's model named first is hammered once, for the soak's length.
+        r = ChatRun(self, Plan(catalog, "full", [], pressure_day=PRESSURE_WEEKLY_SOAK_DAY,
+                               pressure_first=[self.DRAFT, self.SOAK]), label="windows-xrt-chat", os_name="windows")
+        r.run()
+        self.assertEqual(r.hammered, [self.SOAK, self.DRAFT])
+        self.assertEqual(r.lengths, {self.SOAK: soak, self.DRAFT: usual})
+
+    def test_a_weekday_rotation_model_left_out_says_what_went_ahead(self):
+        r = ChatRun(self, Plan(CHAT, "full", [], pressure_day=0, pressure_first=[self.DRAFT, "qwen3:0.6b"]),
+                    label="windows-xrt-chat", os_name="windows")
+        r.run()
+        self.assertEqual(r.hammered, [self.DRAFT, "qwen3:0.6b"])
+        self.assertEqual(r.detail("not-hammered", E4B),
+                         f"at most 2 models a job: --pressure-first's {self.DRAFT} and qwen3:0.6b went ahead of it "
+                         f"(the nightly's Windows catch-up)")
+        # Without --pressure-first, the warning is as before.
+        r = ChatRun(self, line([E4B, E2B, "qwen3:0.6b"]))
+        r.run()
+        self.assertEqual(r.detail("not-hammered", "qwen3:0.6b"),
+                         "at most 2 models a job: name it first on the Test models line, or run the suite by hand")
+
+
+class CliPressureOptions(unittest.TestCase):
+    """run.py's --pressure-first, --pressure-hammer and --pressure-hammer-keep
+    reach the plan, and the log's header names them."""
+
+    def test_defaults_and_values(self):
+        args = npu_run.parse_args(["--label", "t"])
+        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep), ("", "on", ""))
+        args = npu_run.parse_args(["--label", "t", "--pressure-first", "a,b", "--pressure-hammer", "off",
+                                   "--pressure-hammer-keep", "c"])
+        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep), ("a,b", "off", "c"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            npu_run.parse_args(["--label", "t", "--pressure-hammer", "false"])
+
+    def main(self, *options) -> tuple:
+        plans = []
+        suite = SimpleNamespace(NAME="pressure", DESCRIPTION="records the plan", run=lambda ctx: plans.append(ctx.plan))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(npu_run, "load_catalog", return_value=CHAT), \
+                mock.patch.object(npu_run.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, "FLM v0.0.0", "")), \
+                mock.patch.object(npu_run.Context, "pull", lambda *a, **kw: None), \
+                mock.patch.dict(npu_run.SUITES, {"pressure": suite}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            npu_run.main(["--label", "windows-xrt-chat", "--suites", "pressure", "--output-dir", tmp, *options])
+        (plan,) = plans
+        return plan, out.getvalue().splitlines()[1]
+
+    def test_main_hands_them_to_the_plan_and_the_header(self):
+        plan, header = self.main("--pressure-first", f" {E2B} , gone:1b", "--pressure-hammer", "off",
+                                 "--pressure-hammer-keep", E4B)
+        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep),
+                         ([E2B, "gone:1b"], False, {E4B}))
+        self.assertTrue(header.endswith(f", pressure first: {E2B}, gone:1b, no pressure hammer but on {E4B}"), header)
+        plan, header = self.main()
+        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep), ([], True, set()))
+        self.assertTrue(header.endswith("suites: pressure"), header)
+
+
+BASH = shutil.which("bash")
+ACTION = REPO / ".github/actions/npu-test/action.yml"
+WINDOWS = ("test-win-xrt", "test-win-hrx")
+# The events that skip the Windows hammer while CI_PRESSURE_WIN_HAMMER is not
+# "on" (push-tag: a tag's push, which only a release makes, as release.yml
+# calls this with release: true), a pull request's only when it is from a
+# branch of this repository. Not merge_group: the push a merge queue entry
+# tested runs no NPU test job, so no nightly catch-up would follow its skip.
+CUT = ("pull_request", "push", "push-tag")
+
+
+class Wiring(unittest.TestCase):
+    """The npu-test action passes each option on both systems, only when it
+    is set; build-and-test.yml gives pressure-hammer to the Windows XRT and
+    HRX jobs alone, off in their chat part on a pull request from a branch
+    of this repository and a push to main while CI_PRESSURE_WIN_HAMMER is
+    not "on" (a merge queue entry, a fork's pull request and a release
+    never), and the new models' hammer to Windows XRT and, on a push,
+    Windows HRX. Never by the tier."""
+
+    OPTIONS = (("pressure-first", "PRESSURE_FIRST", '""'), ("pressure-hammer", "PRESSURE_HAMMER", '"on"'),
+               ("pressure-hammer-keep", "PRESSURE_HAMMER_KEEP", '""'))
+
+    @classmethod
+    def setUpClass(cls):
+        cls.action = tmq.read(ACTION)
+        cls.wf = tmq.read(tmq.WORKFLOW)
+        cls.jobs = re.findall(r"^  ([A-Za-z0-9_-]+):\n", cls.wf.split("\njobs:\n", 1)[1], re.M)
+
+    def test_the_action_declares_and_passes_them(self):
+        for name, env, default in self.OPTIONS:
+            with self.subTest(input=name):
+                self.assertRegex(self.action, rf"\n  {re.escape(name)}:\n    description: >\n(?:      .*\n)+"
+                                              rf"    required: false\n    default: {re.escape(default)}\n")
+                self.assertEqual(self.action.count(f"        {env}: ${{{{ inputs.{name} }}}}\n"), 2)
+        for passed in ('[ -n "${PRESSURE_FIRST}" ] && args+=(--pressure-first "${PRESSURE_FIRST}")',
+                       '[ "${PRESSURE_HAMMER}" = "off" ] && args+=(--pressure-hammer off)',
+                       '[ -n "${PRESSURE_HAMMER_KEEP}" ] && args+=(--pressure-hammer-keep "${PRESSURE_HAMMER_KEEP}")',
+                       'if ($env:PRESSURE_FIRST) { $cmdArgs += "--pressure-first=$env:PRESSURE_FIRST" }',
+                       "if ($env:PRESSURE_HAMMER -eq 'off') { $cmdArgs += '--pressure-hammer=off' }",
+                       'if ($env:PRESSURE_HAMMER_KEEP) { $cmdArgs += "--pressure-hammer-keep=$env:PRESSURE_HAMMER_KEEP" }'):
+            with self.subTest(passed=passed):
+                self.assertEqual(self.action.count(passed), 1)
+        # No environment fallback: the workflow env reaches the Linux jobs too.
+        self.assertNotIn("CI_PRESSURE_WIN_HAMMER }}", self.action)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_linux_step_builds_the_arguments(self):
+        block = self.action.split("    - name: Run tests (Linux)\n", 1)[1].split("\n    - name:", 1)[0]
+        lines = [l.strip() for l in block.splitlines() if re.search(r"\$\{PRESSURE_\w+\}.*args\+=", l)]
+        self.assertEqual(len(lines), 3)
+        script = "args=()\n" + "\n".join(lines) + '\nprintf "%s\\n" "${args[@]}"\n'
+        for env, want in (({}, []),
+                          ({"PRESSURE_HAMMER": "on"}, []),
+                          ({"PRESSURE_FIRST": "a:1b,b:2b", "PRESSURE_HAMMER": "off", "PRESSURE_HAMMER_KEEP": "c:3b"},
+                           ["--pressure-first", "a:1b,b:2b", "--pressure-hammer", "off", "--pressure-hammer-keep",
+                            "c:3b"])):
+            with self.subTest(env=env):
+                res = subprocess.run([BASH, "-eo", "pipefail", "-c", script], env={"PATH": "/usr/bin:/bin", **env},
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.split(), want)
+                self.assertEqual(npu_run.parse_args(["--label", "x", *want]).pressure_hammer,
+                                 "off" if want else "on")
+
+    def env_source(self) -> str:
+        env = self.wf.split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
+        return re.search(r"^  CI_PRESSURE_WIN_HAMMER: (\$\{\{.*\}\})$", env, re.M).group(1)
+
+    def context(self, event: str, variable=None, release: bool = False, part: str = "chat",
+                head_repo: str | None = "ROCm/FastFlowLM") -> dict:
+        """An event's context; a pull request's head is a branch of
+        head_repo (a fork's, or None when its repository was deleted)."""
+        ctx = tmq.context(event, outputs={"new-models": "qwen3.5:4b"},
+                          variables={} if variable is None else {"CI_PRESSURE_WIN_HAMMER": variable})
+        if event == "pull_request":
+            ctx["github"]["event"] = json.loads(json.dumps(ctx["github"]["event"]))
+            ctx["github"]["event"]["pull_request"]["head"]["repo"] = (
+                None if head_repo is None else {"full_name": head_repo})
+        if release:
+            ctx["inputs"] = {"release": True}
+        ctx["matrix"] = {"part": part}
+        ctx["env"] = {"CI_PRESSURE_WIN_HAMMER": tmq.text(tmq.evaluate(self.env_source(), ctx))}
+        return ctx
+
+    def test_the_workflow_env_per_event(self):
+        """off on a pull request from a branch of this repository and a push
+        while the variable is not "on" (GitHub compares strings ignoring
+        case); on for any other event (a merge queue entry too), for a
+        fork's pull request and for a release, whatever it says."""
+        source = self.env_source()
+        self.assertNotIn("tier", source)
+        self.assertNotIn("merge_group", source)
+        heads = {"pull_request": ("ROCm/FastFlowLM", "rocm/fastflowlm", "someone/FastFlowLM", None)}
+        for event in tmq.EVENTS:
+            for head in heads.get(event, ("ROCm/FastFlowLM",)):
+                for variable in (None, "", "off", "true", "on", "ON"):
+                    for release in (False, True):
+                        with self.subTest(event=event, head=head, variable=variable, release=release):
+                            ours = (head or "").lower() == "rocm/fastflowlm"
+                            cut = event in CUT and ours and not release and (variable or "").lower() != "on"
+                            env = self.context(event, variable, release, head_repo=head)["env"]
+                            self.assertEqual(env["CI_PRESSURE_WIN_HAMMER"], "off" if cut else "on")
+
+    def test_the_windows_jobs_alone_skip_the_hammer(self):
+        self.assertEqual([j for j in self.jobs if "CI_PRESSURE_WIN_HAMMER" in tmq.job(self.wf, j)], list(WINDOWS))
+        self.assertEqual([j for j in self.jobs if "pressure-hammer:" in tmq.job(self.wf, j)], list(WINDOWS))
+        self.assertEqual([j for j in self.jobs if "pressure-hammer-keep:" in tmq.job(self.wf, j)], list(WINDOWS))
+        for name in WINDOWS:
+            block = tmq.job(self.wf, name)
+            source = tmq.value(block, "pressure-hammer", 10)
+            # The chat part alone: the rest part, which runs pressure when a
+            # change selects non-chat suites alone, hammers as before.
+            self.assertEqual(source, "${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}")
+            keep = tmq.value(block, "pressure-hammer-keep", 10)
+            for event in tmq.EVENTS:
+                for variable in (None, "on"):
+                    for part in ("chat", "rest"):
+                        with self.subTest(job=name, event=event, variable=variable, part=part):
+                            ctx = self.context(event, variable, part=part)
+                            want = "off" if part == "chat" and event in CUT and variable != "on" else "on"
+                            self.assertEqual(tmq.render(source, ctx), want)
+                            # changes new-models: what the change adds or
+                            # republishes; Windows HRX keeps them on a push alone.
+                            push = ctx["github"]["event_name"] == "push"
+                            self.assertEqual(tmq.text(tmq.render(keep, ctx)),
+                                             "qwen3.5:4b" if name == "test-win-xrt" or push else "")
+            # A release (release.yml: a tag's push with release: true) hammers,
+            # and so does a fork's pull request.
+            self.assertEqual(tmq.render(source, self.context("push-tag", release=True)), "on")
+            self.assertEqual(tmq.render(source, self.context("pull_request", head_repo="someone/FastFlowLM")), "on")
+        self.assertEqual(tmq.value(tmq.job(self.wf, "test-win-xrt"), "pressure-hammer-keep", 10),
+                         "${{ needs.changes.outputs.new-models }}")
+        self.assertEqual(tmq.value(tmq.job(self.wf, "test-win-hrx"), "pressure-hammer-keep", 10),
+                         "${{ github.event_name == 'push' && needs.changes.outputs.new-models || '' }}")
+
 
 
 if __name__ == "__main__":

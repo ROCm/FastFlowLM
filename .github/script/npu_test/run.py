@@ -148,6 +148,28 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--pressure-day", type=int, default=None, choices=range(7),
                         help="Override UTC weekday (0=Mon..6=Sun) for nightly pressure rotation "
                              "and Sunday weekly soak (default: today's UTC weekday).")
+    # The pressure options (plan.py, below PRESSURE_PR_FALLBACK; suites/pressure.py).
+    # Unlike --mq-live and --case-tiers, none reads the environment: Build and
+    # Test gives each, as an npu-test input, to the jobs it is for, and its
+    # workflow env CI_PRESSURE_WIN_HAMMER, which every job sees, must not take
+    # the hammer from the Linux jobs.
+    parser.add_argument("--pressure-first", default="",
+                        help="Comma-separated chat models the pressure suite hammers ahead of its usual "
+                             "picks, within its cap (plan.py PRESSURE_MAX_MODELS), on the pr and full tiers, "
+                             "but after the Sunday soak's model, at the usual length: the nightly's Windows "
+                             "jobs name those whose Windows hammer a push to main skipped. One this run cannot "
+                             "hammer (no NPU chat model this job's backend serves, left out by --models or not "
+                             "pulled) is ignored, with a warning.")
+    parser.add_argument("--pressure-hammer", choices=("on", "off"), default="on",
+                        help="off: the pressure suite hammers no chat model but the --pressure-hammer-keep "
+                             "ones; the hammer is a SKIP saying why, and reference, perf and reference-after "
+                             "still run. Build and Test's Windows XRT and HRX test jobs pass it in their chat "
+                             "part on a pull request from a branch of this repository and on a push to main, "
+                             "unless the repository variable CI_PRESSURE_WIN_HAMMER is on (default: on).")
+    parser.add_argument("--pressure-hammer-keep", default="",
+                        help="Comma-separated chat models still hammered with --pressure-hammer off: the "
+                             "models the change adds or republishes (detect-changes new-models), on Windows "
+                             "XRT, and on a push on Windows HRX too.")
     parser.add_argument("--output-dir", default="npu-test-results")
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--pull-budget", type=float, default=None, metavar="MINUTES",
@@ -237,10 +259,13 @@ def with_pressure(names: list[str], part: str, selected: list[str] | None = None
     """The suites a job runs, with pressure after the others in the chat part
     of a portable test job (the jobs that pass --part): it hammers the chat
     and non-chat models a change requires or touches (suites/pressure.py), on
-    Linux and Windows, XRT and HRX. When a change selects only non-chat suites
-    (so the chat part does not run), the rest part runs pressure instead. Not
-    in ORDER: no other job runs it, nor does changes.py select it (a hand run
-    names it: --suites pressure)."""
+    Linux and Windows, XRT and HRX, but for the chat models' hammer in the
+    Windows jobs' chat part on a pull request and a push to main, which Build
+    and Test leaves to Linux (--pressure-hammer off). When a change selects
+    only non-chat suites (so the chat part does not run), the rest part runs
+    pressure instead, with the hammer on every system. Not in ORDER: no other
+    job runs it, nor does changes.py select it (a hand run names it: --suites
+    pressure)."""
     if "pressure" in names:
         return names
     if part == "chat" and ("chat" in names or any(s in PRESSURE_NONCHAT_SUITES for s in names)):
@@ -250,6 +275,18 @@ def with_pressure(names: list[str], part: str, selected: list[str] | None = None
             and any(s in PRESSURE_NONCHAT_SUITES for s in names)):
         return [*names, "pressure"]
     return names
+
+
+def pressure_header(plan: Plan) -> str:
+    """The log header's words for the pressure options this run was given
+    (--pressure-first, --pressure-hammer off), "" for none."""
+    out = ""
+    if plan.pressure_first:
+        out += f", pressure first: {', '.join(plan.pressure_first)}"
+    if not plan.pressure_hammer:
+        keep = sorted(plan.pressure_hammer_keep)
+        out += ", no pressure hammer" + (f" but on {', '.join(keep)}" if keep else "")
+    return out
 
 
 def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
@@ -337,10 +374,14 @@ def main(argv=None) -> int:
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     kernel = [m.strip() for m in args.kernel_models.split(",") if m.strip()]
+    first = [m.strip() for m in args.pressure_first.split(",") if m.strip()]
+    keep = [m.strip() for m in args.pressure_hammer_keep.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
-                asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day)
+                asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day,
+                pressure_first=first, pressure_hammer=args.pressure_hammer == "on",
+                pressure_hammer_keep=keep)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
@@ -374,7 +415,8 @@ def main(argv=None) -> int:
              if "api" in names and args.case_tiers != "off"
              and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
           + (f", backend: {args.backend}" if args.backend else "")
-          + (f", new models: {', '.join(required)}" if required else ""))
+          + (f", new models: {', '.join(required)}" if required else "")
+          + (pressure_header(plan) if "pressure" in names else ""))
     if plan.families_only and catalog and not plan.planned(names):
         # A green run with no case is not coverage: say why it tests nothing (a
         # family with no NPU model, e.g. an oga-hipep-only template family).

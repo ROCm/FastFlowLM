@@ -430,7 +430,10 @@ quarantine: []
 # D7: every dual-path switch (a repository variable choosing between the
 # old and new behaviour) with its deadline. Observed for at most two weeks
 # from activation (the day it merged), then the old path is kept at most
-# two more weeks as the rollback and deleted. ci/test_switches.py fails
+# two more weeks as the rollback and deleted; a switch whose risk only the
+# nightly and the Sunday soak show is observed four weeks instead
+# (ci/test_switches.py LONG_OBSERVE: CI_PRESSURE_WIN_HAMMER), and keeps
+# its old path the same two weeks after. ci/test_switches.py fails
 # once the commit under test is dated past delete_by (warning a week
 # before), and fails on a vars.X a workflow reads that
 # is in neither this list nor variables: below. A later delete_by needs a
@@ -598,6 +601,29 @@ switches:
     observe_until: "2027-01-11"
     delete_by: "2027-01-25"
     note: "on or unset: ci-checks runs no CI unit test and no manifest drift check for a pull request, merge queue entry or push whose every changed file is documentation no unit test reads, and for a pull request whose head the changes job verified as a dev-kit swap commit (on a base its tested run had, but for documentation) only the unit tests that read src/lib and src/xclbins (ci_checks_scope.py, as main's copy judges it; the nightly, a dispatch and a release run them all; a documentation push to main passes without them, so ci_alert.py's last green run of main may come after a break the nightly then shows); off: every run runs them all, as before"
+    owner: zaneni6
+  # The chat part of the Windows XRT and HRX test jobs runs no pressure
+  # hammer on a pull request from a branch of this repository or a push to
+  # main (build-and-test.yml's workflow env of this name, npu-test
+  # pressure-hammer off): each chat model's reference, perf and
+  # reference-after still run there, the Linux XRT and HRX jobs of the same
+  # run hammer the same models, and the models the change adds or
+  # republishes keep the hammer on Test Windows XRT, and on a push on Test
+  # Windows HRX too. Observed four weeks, not two (test_switches.py
+  # LONG_OBSERVE): only the merge queue, the nightly and the Sunday soak
+  # still hammer every model on Windows, so a Windows-only load or leak bug
+  # this lets through shows there first, and four weeks see four soaks. The
+  # dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+28, +42 days). Rollback: gh
+  # variable set CI_PRESSURE_WIN_HAMMER -R ROCm/FastFlowLM --body on.
+  CI_PRESSURE_WIN_HAMMER:
+    values: [unset, "on"]
+    default: unset
+    legacy: "on"
+    activated: "2026-12-28"
+    observe_until: "2027-01-25"
+    delete_by: "2027-02-08"
+    note: "unset (anything but on): on a pull request from a branch of this repository and on a push to main the chat part of the Windows XRT and HRX test jobs skips the pressure hammer, a SKIP whose detail starts 'windows hammer skipped' (reference, perf and reference-after still run; the change's new or republished catalog models keep it on Windows XRT, and on a push on Windows HRX too); a merge queue entry, a fork's pull request (whose run gets no repository variable), the nightly, the weekly run, a dispatch and a release hammer on Windows whatever the value, and the Linux jobs on every event. on: those Windows jobs hammer too, as before. Roll back (on) after any Windows-only hammer FAIL in the nightly or the Sunday soak (one the Linux job of that runtime did not have), or after a user report of a Windows-only load or leak bug"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

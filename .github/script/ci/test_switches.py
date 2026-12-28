@@ -6,12 +6,16 @@ the CI refactor plan.
 A switch is a repository variable that picks between an old and a new CI
 path. Each is registered with its deadline: observed for at most two weeks
 from activation (the day it merged), the old path kept at most two weeks
-more as the rollback, then deleted. These tests fail:
+more as the rollback, then deleted. A switch in LONG_OBSERVE is observed for
+exactly its days instead, at least four weeks, and keeps its old path the
+same two weeks after: its risk shows only in the nightly and the Sunday
+soak. These tests fail:
   - when a workflow or action reads a vars.X that is neither a registered
     switch nor a listed non-switch variable (variables:), so a new switch
     cannot slip in unregistered;
   - when a registered switch lacks a field, has dates out of order or
-    beyond the four weeks, or is read by no workflow (stale);
+    beyond the four weeks (LONG_OBSERVE's beyond theirs), or is read by no
+    workflow (stale);
   - once the commit under test is dated past a switch's delete_by: delete
     the old path and the switch, or move the date in a pull request a code
     owner approves. The commit's date, not today's: an old commit or tag
@@ -46,6 +50,12 @@ FIELDS = {"values", "default", "legacy", "activated", "observe_until", "delete_b
 DATELESS = {"CI_MQ_LIVE"}
 OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28
+# Switches observed longer, and for how many days: CI_PRESSURE_WIN_HAMMER
+# leaves a pull request's and a push's Windows pressure hammer to the
+# nightly and the Sunday soak, which two weeks would see only twice
+# (manifest.yml says when to roll it back). Each keeps LIFETIME_DAYS -
+# OBSERVE_DAYS after its observation.
+LONG_OBSERVE = {"CI_PRESSURE_WIN_HAMMER": 28}
 WARN_DAYS = 7
 VARS = re.compile(r"\bvars\.([A-Z][A-Z0-9_]*)\b")
 
@@ -132,8 +142,17 @@ class Switches(unittest.TestCase):
                 observe, delete = date(s["observe_until"]), date(s["delete_by"])
                 self.assertLessEqual(activated, observe)
                 self.assertLessEqual(observe, delete)
-                self.assertLessEqual((observe - activated).days, OBSERVE_DAYS)
-                self.assertLessEqual((delete - activated).days, LIFETIME_DAYS)
+                days = LONG_OBSERVE.get(name, OBSERVE_DAYS)
+                if name in LONG_OBSERVE:
+                    # Not shortened unnoticed: four Sunday soaks at least.
+                    self.assertGreaterEqual(days, 28)
+                    self.assertEqual((observe - activated).days, days)
+                self.assertLessEqual((observe - activated).days, days)
+                self.assertLessEqual((delete - activated).days, days + LIFETIME_DAYS - OBSERVE_DAYS)
+
+    def test_long_observations_are_dated_switches(self):
+        self.assertLessEqual(set(LONG_OBSERVE), set(self.switches))
+        self.assertFalse(set(LONG_OBSERVE) & DATELESS)
 
     def test_only_one_switch_is_dateless(self):
         dateless = {n for n, s in self.switches.items() if s.get("delete_by") is None}

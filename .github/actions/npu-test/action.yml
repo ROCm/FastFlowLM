@@ -145,6 +145,38 @@ inputs:
       of that name (unset: on).
     required: false
     default: ""
+  # The pressure suite's options (npu_test suites/pressure.py). No
+  # environment variable stands in for them, as one does for mq-live and
+  # case-tiers: build-and-test.yml's workflow env CI_PRESSURE_WIN_HAMMER
+  # reaches every job, and only the Windows ones may skip the hammer.
+  pressure-first:
+    description: >
+      Comma-separated chat models the pressure suite hammers ahead of its
+      usual picks, within its cap (npu_test plan.py PRESSURE_MAX_MODELS),
+      on the pr and full tiers, but after the Sunday soak's model and at
+      the usual length: the nightly's Windows test jobs name the models
+      whose Windows hammer a push to main skipped. One the job cannot
+      hammer (no NPU chat model its backend serves, left out by models or
+      not pulled) is ignored, with a warning.
+    required: false
+    default: ""
+  pressure-hammer:
+    description: >
+      "off": the pressure suite hammers no chat model but the
+      pressure-hammer-keep ones; the hammer is a SKIP saying why, and each
+      model's reference, perf and reference-after still run. Build and
+      Test's Windows XRT and HRX test jobs pass it in their chat part on a
+      pull request from a branch of this repository and on a push to main
+      (its workflow env CI_PRESSURE_WIN_HAMMER).
+    required: false
+    default: "on"
+  pressure-hammer-keep:
+    description: >
+      Comma-separated chat models still hammered with pressure-hammer
+      "off": the models the change adds or republishes (detect-changes
+      new-models), on Windows XRT, and on a push on Windows HRX too.
+    required: false
+    default: ""
   harness-dir:
     description: >
       Absolute path of a checkout whose .github/script/npu_test to run, with
@@ -245,6 +277,9 @@ runs:
         KERNEL_MODELS: ${{ inputs.kernel-models }}
         PANEL: ${{ inputs.panel }}
         PART: ${{ inputs.part }}
+        PRESSURE_FIRST: ${{ inputs.pressure-first }}
+        PRESSURE_HAMMER: ${{ inputs.pressure-hammer }}
+        PRESSURE_HAMMER_KEEP: ${{ inputs.pressure-hammer-keep }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -266,6 +301,9 @@ runs:
         [ -n "${KERNEL_MODELS}" ] && args+=(--kernel-models "${KERNEL_MODELS}")
         [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
         [ -n "${PART}" ] && args+=(--part "${PART}")
+        [ -n "${PRESSURE_FIRST}" ] && args+=(--pressure-first "${PRESSURE_FIRST}")
+        [ "${PRESSURE_HAMMER}" = "off" ] && args+=(--pressure-hammer off)
+        [ -n "${PRESSURE_HAMMER_KEEP}" ] && args+=(--pressure-hammer-keep "${PRESSURE_HAMMER_KEEP}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -316,6 +354,9 @@ runs:
         KERNEL_MODELS: ${{ inputs.kernel-models }}
         PANEL: ${{ inputs.panel }}
         PART: ${{ inputs.part }}
+        PRESSURE_FIRST: ${{ inputs.pressure-first }}
+        PRESSURE_HAMMER: ${{ inputs.pressure-hammer }}
+        PRESSURE_HAMMER_KEEP: ${{ inputs.pressure-hammer-keep }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -348,6 +389,9 @@ runs:
         if ($env:KERNEL_MODELS) { $cmdArgs += "--kernel-models=$env:KERNEL_MODELS" }
         if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
         if ($env:PART) { $cmdArgs += "--part=$env:PART" }
+        if ($env:PRESSURE_FIRST) { $cmdArgs += "--pressure-first=$env:PRESSURE_FIRST" }
+        if ($env:PRESSURE_HAMMER -eq 'off') { $cmdArgs += '--pressure-hammer=off' }
+        if ($env:PRESSURE_HAMMER_KEEP) { $cmdArgs += "--pressure-hammer-keep=$env:PRESSURE_HAMMER_KEEP" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

@@ -1545,5 +1545,115 @@ class Pressure(unittest.TestCase):
         self.assertEqual(with_pressure(["chat", "pressure"], "chat"), ["chat", "pressure"])
 
 
+class PressureOptions(unittest.TestCase):
+    """The pressure plan's run options (plan.py, below PRESSURE_PR_FALLBACK):
+    --pressure-first, and --pressure-hammer off with --pressure-hammer-keep,
+    on the real catalog."""
+
+    def setUp(self):
+        self.cat = runner_catalog(real_catalog())
+
+    def listed(self, models, **kw) -> Plan:
+        """A pull request's plan with a Test models line (required and --models)."""
+        return Plan(self.cat, "pr", [], required=list(models), only_models=list(models), **kw)
+
+    def test_pressure_first_goes_ahead_within_the_cap(self):
+        monday = list(PRESSURE_NIGHTLY_ROTATION[0])
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", monday[0]])
+        self.assertEqual(p.pressure_left_out(), monday[1:])
+        self.assertEqual(p.pressure_first_ignored(), [])
+        self.assertIn("qwen3:0.6b", p.planned(["pressure"]))
+        # Two take the cap: the rotation's models are left out (not-hammered),
+        # on any day but the soak's (test_the_weekly_soak_keeps_its_slot_and_length).
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b", "lfm2:1.2b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", "lfm2:1.2b"])
+        self.assertEqual(p.pressure_left_out(), monday)
+        # A rotation model named first is hammered once, first.
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=[monday[1]])
+        self.assertEqual(p.pressure(), [monday[1], monday[0]])
+        self.assertEqual(p.pressure_left_out(), [])
+        # On the pr tier too, ahead of the touched families' picks.
+        self.assertEqual(Plan(self.cat, "pr", ["qwen3"], pressure_first=["lfm2:1.2b"]).pressure(),
+                         ["lfm2:1.2b", "qwen3:0.6b"])
+        # Without it, the plan is as before.
+        self.assertEqual(Plan(self.cat, "full", [], pressure_day=0, pressure_first=[]).pressure(), monday)
+        # No pressure on the install tier or for a GPU backend, named first or not.
+        self.assertEqual(Plan(self.cat, "install", [], pressure_first=["qwen3:0.6b"]).pressure(), [])
+        self.assertEqual(Plan(self.cat, "pr", [], backend="oga-hipep", pressure_first=["qwen3:0.6b"]).pressure(), [])
+
+    def test_pressure_first_ignores_what_is_no_npu_chat_model_here(self):
+        embed = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "embedding")
+        gpu = next(m.id for m in self.cat.values() if m.backend == "oga-hipep" and is_chat(m))
+        p = Plan(self.cat, "full", [], pressure_day=0,
+                 pressure_first=["gone:1b", embed, gpu, "qwen3:0.6b", "qwen3:0.6b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", PRESSURE_NIGHTLY_ROTATION[0][0]])
+        ignored = dict(p.pressure_first_ignored())
+        self.assertEqual(list(ignored), ["gone:1b", embed, gpu])
+        self.assertIn("does not list it", ignored["gone:1b"])
+        self.assertEqual(ignored[embed], "it is not a chat model")
+        self.assertEqual(ignored[gpu], "another backend runs it")
+        # Nor does it reach the non-chat pressure.
+        self.assertEqual(p.pressure_nonchat(), list(PRESSURE_NIGHTLY_NONCHAT_ROTATION[0]))
+        self.assertNotIn(embed, p.pressure_nonchat())
+        # One the run cannot hammer for another reason is a warning too, not
+        # left out unsaid: --models leaves it out, it was not pulled, or the
+        # run hammers no chat model at all.
+        p = self.listed(["gemma4-it:e2b"], pressure_first=["qwen3:0.6b", "lfm2:1.2b"])
+        p.unavailable.add("lfm2:1.2b")
+        self.assertEqual(p.pressure(), ["gemma4-it:e2b"])
+        self.assertEqual(p.pressure_first_ignored(),
+                         [("qwen3:0.6b", "--models leaves it out"),
+                          ("lfm2:1.2b", "this run could not pull it, or it is larger than the runner holds")])
+        self.assertEqual(Plan(self.cat, "install", [], pressure_first=["qwen3:0.6b"]).pressure_first_ignored(),
+                         [("qwen3:0.6b", "the install tier hammers no chat model")])
+        self.assertEqual(Plan(self.cat, "pr", [], backend="oga-hipep", pressure_first=[gpu]).pressure_first_ignored(),
+                         [(gpu, "a --backend oga-hipep run hammers no chat model")])
+        # One the cap leaves out is pressure_left_out()'s, not ignored.
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b", "lfm2:1.2b", "llama3.2:1b"])
+        self.assertEqual(p.pressure_left_out(), ["llama3.2:1b", *PRESSURE_NIGHTLY_ROTATION[0]])
+        self.assertEqual(p.pressure_first_ignored(), [])
+
+    def test_the_weekly_soak_keeps_its_slot_and_length(self):
+        """On the soak day --pressure-first goes after the soak's model, so
+        both OSes soak the same model first on a fresh server, and only the
+        soak's model gets its length; the others the usual one."""
+        (soak,) = PRESSURE_NIGHTLY_ROTATION[PRESSURE_WEEKLY_SOAK_DAY]
+        sunday = dict(pressure_day=PRESSURE_WEEKLY_SOAK_DAY)
+        self.assertEqual(Plan(self.cat, "full", [], **sunday).pressure(), [soak])
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b"], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(p.pressure_left_out(), [])
+        self.assertEqual([p.pressure_soaks(m) for m in p.pressure()], [True, False])
+        # Two named: the second is left out (not-hammered), not the soak.
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b", "qwen4-lowmem:35b-a3b"], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(p.pressure_left_out(), ["qwen4-lowmem:35b-a3b"])
+        # The soak's model named too: once, first, still the soak.
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b", soak], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual([p.pressure_soaks(m) for m in p.pressure()], [True, False])
+        # No soak on another day, on the pr tier or for a GPU backend.
+        for plan in (Plan(self.cat, "full", [], pressure_day=day) for day in range(7) if day != PRESSURE_WEEKLY_SOAK_DAY):
+            self.assertFalse(any(plan.pressure_soaks(m) for m in plan.pressure()))
+        self.assertFalse(Plan(self.cat, "pr", [], required=[soak], **sunday).pressure_soaks(soak))
+        self.assertFalse(Plan(self.cat, "full", [], backend="oga-hipep", **sunday).pressure_soaks(soak))
+
+    def test_the_hammer_off_but_for_the_kept_models(self):
+        line = ["gemma4-it:e2b", "qwen3.5:4b"]
+        on = self.listed(line)
+        self.assertTrue(all(on.hammers(m) for m in line))
+        off = self.listed(line, pressure_hammer=False, pressure_hammer_keep=["qwen3.5:4b"])
+        self.assertEqual([off.hammers(m) for m in line], [False, True])
+        # The same models run reference, perf and reference-after either way.
+        self.assertEqual(off.pressure(), on.pressure())
+        # A partner only for a hammered model: no other case switches models.
+        self.assertEqual(on.planned(["pressure"]), line + ["qwen3:0.6b"])
+        self.assertEqual(off.planned(["pressure"]), line + ["qwen3:0.6b"])
+        none = self.listed(line, pressure_hammer=False)
+        self.assertEqual(none.planned(["pressure"]), line)
+        self.assertFalse(any(none.hammers(m) for m in line))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -436,9 +436,35 @@ concurrency:
 # the day it is merged, then deleted with the off path two weeks after that.
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
+#
+# CI_PRESSURE_WIN_HAMMER says whether the Windows XRT and HRX test jobs run
+# the pressure suite's hammer (npu_test/suites/pressure.py): "off" on a pull
+# request from a branch of this repository and on a push to main, unless the
+# repository variable of that name is "on" (unset is the cut; "on" is the
+# rollback, and .github/ci/manifest.yml says when to set it). Then each chat
+# model's reference, perf and reference-after still run on Windows, and its
+# hammer is a SKIP saying why: the Linux XRT and HRX jobs of the same run
+# hammer the same models, and the hammer was 15% of the Windows NPU runners'
+# time (12-22..12-27) while no bug of 12-17..12-28 was found by it alone. The
+# models the change adds or republishes (changes new-models) keep it on Test
+# Windows XRT, and on a push on Test Windows HRX too. Every other event gets
+# "on" whatever the variable says: a merge queue entry (the push it tested
+# runs no NPU test job, see CI_PUSH_RETEST, so the nightly's catch-up, which
+# reads pushes, would never see what its Windows jobs skipped), the nightly
+# (whose Windows jobs can name models a push skipped in the npu-test input
+# pressure-first, hammered first), the weekly run, a dispatch, and a
+# release, which release.yml starts on a tag push and runs the pr tier; so
+# the tier, which a push shares with a pull request, never decides it. A
+# fork's pull request gets "on" too: GitHub withholds repository variables
+# from its run (github.com/orgs/community/discussions/44322), so the
+# rollback could not reach it; forks are rare, and wait for npu-approve
+# anyway. The two jobs pass it as their npu-test input pressure-hammer, in
+# their chat part; it has no environment fallback, so every other job
+# keeps the hammer.
 env:
   CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
+  CI_PRESSURE_WIN_HAMMER: ${{ (inputs.release || vars.CI_PRESSURE_WIN_HAMMER == 'on' || !(github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && 'on' || 'off' }}
 
 jobs:
   changes:
@@ -3110,6 +3136,18 @@ jobs:
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
           api-modules: ${{ needs.changes.outputs.api-modules }}
+          # No pressure hammer in the chat part on a pull request from a
+          # branch of this repository or a push to main (the workflow env
+          # CI_PRESSURE_WIN_HAMMER). The chat part alone: the nightly's
+          # catch-up reads the chat parts' results, and the rest part, which
+          # runs pressure only when a change selects non-chat suites alone
+          # (run.py with_pressure), hammers as before. The models the change
+          # adds or republishes (changes new-models; not a Test models
+          # line's others) are still hammered here, so a new model gets a
+          # Windows load test before it merges (Test Windows HRX's comes on
+          # its push).
+          pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
+          pressure-hammer-keep: ${{ needs.changes.outputs.new-models }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,
@@ -3404,6 +3442,15 @@ jobs:
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx
+          # No pressure hammer in the chat part, as in test-win-xrt. The
+          # models the change adds or republishes keep the hammer here on a
+          # push alone: a pull request's runs leave them to Test Windows
+          # XRT, and the push to main (or a merge queue entry, which
+          # hammers every model) gives them their Windows HRX load test,
+          # which the nightly's catch-up would not, as Windows XRT hammered
+          # them on that push.
+          pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
+          pressure-hammer-keep: ${{ github.event_name == 'push' && needs.changes.outputs.new-models || '' }}
 
   test-win-source:
     name: Test Windows models-from-source

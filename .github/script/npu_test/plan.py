@@ -326,6 +326,8 @@ SUITE_MODELS = {
     #   touched/explicit non-chat models (ASR/embed/rerank/TTS) run a 2-3 min loop.
     # - full (nightly): rotates by UTC weekday (PRESSURE_NIGHTLY_ROTATION +
     #   PRESSURE_NIGHTLY_NONCHAT_ROTATION), with Sunday a 30-45 min weekly soak.
+    # - pr and full: --pressure-first's chat models ahead of those (below), but
+    #   after the Sunday soak's model.
     "pressure": {
         "install": [],
         "pr": [],
@@ -333,15 +335,53 @@ SUITE_MODELS = {
     },
 }
 
-# The pressure suite hammers at most this many chat models a job (the Test models
-# line's first, or touched families' picks), and switches each to the first of
-# PRESSURE_PARTNERS that is not the model itself: small models every runner keeps.
+# The pressure suite takes at most this many chat models a job (the Test models
+# line's first, or touched families' picks), and switches each one it hammers
+# (Plan.hammers) to the first of PRESSURE_PARTNERS that is not the model itself:
+# small models every runner keeps.
 PRESSURE_MAX_MODELS = 2
 PRESSURE_NONCHAT_MAX_MODELS = 2
 PRESSURE_PARTNERS = ("qwen3:0.6b", "llama3.2:1b")
 # Fallback chat model hammered on shared server/runtime/launchlib PRs that touch
 # no specific family and name no Test models line.
 PRESSURE_PR_FALLBACK = ("qwen3:0.6b",)
+
+# Two run options shape the chat models' pressure beyond the picks above
+# (run.py; build-and-test.yml decides where each is given, never by the tier,
+# which a push to main and a release share with a pull request):
+#   --pressure-first     chat models hammered ahead of the usual picks,
+#                        within PRESSURE_MAX_MODELS, on the pr and full
+#                        tiers: the nightly's Windows jobs name models whose
+#                        Windows hammer a push to main skipped (below), which
+#                        would otherwise get no Windows load test before the
+#                        weekday rotation reaches them, if it ever does; so
+#                        they can leave a weekday's rotation models out
+#                        (not-hammered), but not the weekly soak's: on that
+#                        day the soak model keeps its slot and runs first, at
+#                        the soak's length, on a fresh server as on Linux,
+#                        where no catch-up runs, and they take the slot left,
+#                        at the usual length (pressure_soaks). One this run
+#                        cannot hammer (no NPU chat model this backend
+#                        serves, left out by --models or not pulled, the
+#                        install tier) is ignored with a warning
+#                        (pressure_first_ignored).
+#   --pressure-hammer off
+#                        no hammer: a SKIP for each chat model but the
+#                        --pressure-hammer-keep ones (hammers()), whose
+#                        reference, perf and reference-after still run. The
+#                        chat part of the Windows XRT and HRX jobs on a pull
+#                        request from a branch of this repository and on a
+#                        push to main (the repository variable
+#                        CI_PRESSURE_WIN_HAMMER "on" hammers there again): the
+#                        Linux jobs of the same run hammer the same models.
+#                        The models the change adds or republishes (changes
+#                        new-models) keep the hammer on Windows XRT, and on a
+#                        push on Windows HRX too. A merge queue entry hammers
+#                        on Windows: the push it tested runs no NPU test job,
+#                        so the nightly's catch-up never sees that push. From
+#                        12-17 to 12-28 no bug was found by the Windows hammer
+#                        alone, and in 12-22..12-27 it took 15% of the Windows
+#                        NPU runners' time.
 
 # Nightly (full tier) pressure schedule by UTC weekday (0=Mon .. 6=Sun).
 # Mon-Sat rotate across diverse chat architectures (dense, VLM, MoE, DFlash2)
@@ -583,7 +623,8 @@ class Plan:
                  families_only: bool = False, panel: str = "",
                  one_model_families: list[str] | None = None, asr_full: bool = False,
                  kernel_models: list[str] | None = None,
-                 pressure_day: int | None = None):
+                 pressure_day: int | None = None, pressure_first: list[str] | None = None,
+                 pressure_hammer: bool = True, pressure_hammer_keep: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -593,6 +634,11 @@ class Plan:
         self.catalog = catalog
         self.tier = tier
         self.pressure_day = datetime.now(timezone.utc).weekday() if pressure_day is None else pressure_day
+        # The pressure options (see PRESSURE_PR_FALLBACK above): --pressure-first,
+        # --pressure-hammer and --pressure-hammer-keep.
+        self.pressure_first = list(dict.fromkeys(pressure_first or ()))
+        self.pressure_hammer = pressure_hammer
+        self.pressure_hammer_keep = set(pressure_hammer_keep or ())
         # --one-model-families (changes.py one_model_families, on a pull
         # request and its merge queue entry; devkit_stage.py's when it stages
         # the dev kit): families the change reaches only through code every
@@ -853,9 +899,57 @@ class Plan:
         """Whether this run uses the Sunday weekly longer soak (30-45 min)."""
         return not self.backend and self.tier == "full" and self.pressure_day == PRESSURE_WEEKLY_SOAK_DAY
 
+    def pressure_soaks(self, model_id: str) -> bool:
+        """Whether the pressure suite hammers model_id for the weekly soak's
+        length: on the soak day, its model alone (PRESSURE_NIGHTLY_ROTATION's
+        Sunday). Any other model a Sunday run hammers (a --pressure-first
+        one, one the run requires) gets the usual length."""
+        return (self.pressure_is_weekly_soak()
+                and model_id in PRESSURE_NIGHTLY_ROTATION.get(PRESSURE_WEEKLY_SOAK_DAY, ()))
+
     def _pressure_all(self) -> list[str]:
         if self.backend or self.tier == "install":
             return []
+        # --pressure-first ahead of the usual picks: the nightly's Windows
+        # catch-up (see PRESSURE_PR_FALLBACK above). On the weekly soak day
+        # after them instead: the soak model keeps its slot, so both OSes
+        # soak the same model, and runs first, on a fresh server, as on
+        # Linux, where no catch-up runs.
+        if self.pressure_is_weekly_soak():
+            return self._known(self._pressure_picks() + self._pressure_first())
+        return self._known(self._pressure_first() + self._pressure_picks())
+
+    def _pressure_first(self) -> list[str]:
+        """The --pressure-first models the suite can hammer: NPU chat models
+        of the catalog this backend serves, in their order."""
+        return [m for m in self.pressure_first
+                if m in self.catalog and is_chat(self.catalog[m]) and self.backend_serves(m)]
+
+    def pressure_first_ignored(self) -> list[tuple[str, str]]:
+        """(model, why) for each --pressure-first model this run cannot
+        hammer, whatever the cap: _pressure_first() leaves it out, or
+        _known() does (--models, a model not pulled), or the run hammers
+        no chat model; suites/pressure.py warns of each. One the cap leaves
+        out is pressure_left_out()'s."""
+        out = []
+        for model_id in self.pressure_first:
+            if model_id not in self.catalog:
+                out.append((model_id, "`flm list --json --filter all` does not list it on this machine"))
+            elif not is_chat(self.catalog[model_id]):
+                out.append((model_id, "it is not a chat model"))
+            elif not self.backend_serves(model_id):
+                out.append((model_id, "another backend runs it"))
+            elif self.backend or self.tier == "install":
+                out.append((model_id, f"{f'a --backend {self.backend} run' if self.backend else 'the install tier'} "
+                                      f"hammers no chat model"))
+            elif model_id in self.unavailable:
+                out.append((model_id, "this run could not pull it, or it is larger than the runner holds"))
+            elif not self._known([model_id]):
+                out.append((model_id, "--models leaves it out"))
+        return out
+
+    def _pressure_picks(self) -> list[str]:
+        """The chat models a run hammers without --pressure-first, in order."""
         explicit = [m for m in self.given if m in self.catalog and is_chat(self.catalog[m])]
         if self.only_models:
             explicit += [m for m in self.only_models if m in self.catalog and is_chat(self.catalog[m])]
@@ -886,6 +980,12 @@ class Plan:
     def pressure_left_out(self) -> list[str]:
         """The chat models pressure() leaves out for its cap."""
         return self._pressure_all()[PRESSURE_MAX_MODELS:]
+
+    def hammers(self, model_id: str) -> bool:
+        """Whether the pressure suite hammers this chat model in this run:
+        always, but with --pressure-hammer off only a --pressure-hammer-keep
+        model (see PRESSURE_PR_FALLBACK above)."""
+        return self.pressure_hammer or model_id in self.pressure_hammer_keep
 
     def pressure_partner(self, model_id: str) -> str:
         """The model the pressure suite switches model_id to and back, "" for none."""
@@ -972,7 +1072,9 @@ class Plan:
                 ids += self.suite("whisper") + self.suite("asr_chat")
             elif name == "pressure":
                 models = self.pressure()
-                ids += models + [p for p in map(self.pressure_partner, models) if p]
+                # A partner only for a model the run hammers: no other case
+                # switches models.
+                ids += models + [p for p in map(self.pressure_partner, filter(self.hammers, models)) if p]
                 ids += self.pressure_nonchat()
             elif name in SUITE_MODELS:
                 ids += self.suite(name)
