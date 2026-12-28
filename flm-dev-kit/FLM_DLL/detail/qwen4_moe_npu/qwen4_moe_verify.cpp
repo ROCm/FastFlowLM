@@ -488,8 +488,9 @@ struct npu_verify8::Impl {
             flush_lines(h, (size_t)r.xu * UNIT);
         };
         if (const int nt = rd_threads(); nt > 1 && r.S > 1) {
-            #pragma omp parallel for schedule(static) num_threads(std::min(nt, r.S))
-            for (int s = 0; s < r.S; s++) split(s);
+            pool().run(r.S, [&](int64_t i0, int64_t i1, int) {
+                for (int s = (int)i0; s < (int)i1; s++) split(s);
+            }, nt);
         } else
             for (int s = 0; s < r.S; s++) split(s);
         pphase p = proj_phase(r, wa);
@@ -520,13 +521,12 @@ struct npu_verify8::Impl {
         };
         const int nt = rd_threads();
         if (nt > 1 && T > 1) {
-            #pragma omp parallel num_threads(nt)
-            {
-                #pragma omp for schedule(static)
-                for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
-                #pragma omp for schedule(static)
-                for (int t = 0; t < T; t++) tok(t);
-            }
+            pool().run(CH, [&](int64_t i0, int64_t i1, int) {
+                for (int c = (int)i0; c < (int)i1; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
+            }, nt);
+            pool().run(T, [&](int64_t i0, int64_t i1, int) {
+                for (int t = (int)i0; t < (int)i1; t++) tok(t);
+            }, nt);
             return;
         }
         for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
@@ -571,8 +571,9 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
             if (r.K() != HCD || r.rows() != HC_RANK || CH % r.S) throw std::runtime_error("qwen4_moe verify: the split mHC down round");
             P.hcs_bytes = (size_t)CH * r.w_ch;
             P.hcbuf = P.bo((2 * NL + 1) * P.hcs_bytes);
-            #pragma omp parallel for schedule(dynamic)
-            for (int m = 0; m < 2 * NL + 1; m++) dec.pack_hc_down(S, m / 2, m % 2, P.hcbuf->data() + m * P.hcs_bytes);
+            par_dynamic(2 * NL + 1, [&](int64_t m, int) {
+                dec.pack_hc_down(S, (int)m / 2, (int)m % 2, P.hcbuf->data() + (size_t)m * P.hcs_bytes);
+            });
             P.hcbuf->sync_to_device();
             P.hc_split = true;
         }
@@ -1057,11 +1058,15 @@ void npu_verify8::lm_end(int T, float* logits) {
         }
     };
     const int nt = std::max(1, Impl::rd_threads());
-    #pragma omp parallel num_threads(nt)
-    {
-        #pragma omp for schedule(static)
+    if (nt > 1) {
+        pool().run(CH, [&](int64_t i0, int64_t i1, int) {
+            for (int c = (int)i0; c < (int)i1; c++) flush_lines(b + P.ych(c), (size_t)r.yu() * Y_BYTES);
+        }, nt);
+        pool().run(T, [&](int64_t i0, int64_t i1, int) {
+            for (int t = (int)i0; t < (int)i1; t++) tok(t);
+        }, nt);
+    } else {
         for (int c = 0; c < CH; c++) flush_lines(b + P.ych(c), (size_t)r.yu() * Y_BYTES);
-        #pragma omp for schedule(static)
         for (int t = 0; t < T; t++) tok(t);
     }
     P.pf[P_LM].rd_ms += Impl::ms_since(t2);
