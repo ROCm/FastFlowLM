@@ -1228,7 +1228,7 @@ void test_wp71_capability_routing() {
             "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
             "sweep-next-edit:0.5b", "sweep-next-edit:1.5b",
         };
-        CHECK(t0.size() == 9 && t1.size() == 25 && t2.size() == 14 && t3.size() == 32 && excl.size() == 15);
+        CHECK(t0.size() == 9 && t1.size() == 25 && t2.size() == 14 && t3.size() == 33 && excl.size() == 15);
         auto backend_for = [](std::string_view tag) {
             return tag.find("-oga-hipep:") != std::string_view::npos ? "oga-hipep" : "flm";
         };
