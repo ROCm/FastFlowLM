@@ -296,11 +296,11 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     const size_t v_bytes = (size_t)(L_begin + L_effective) * DV * sizeof(bf16);
     const size_t v_base  = (size_t)MAX_L * DK * sizeof(bf16);
     if (L_begin > 0) {
-        decoding_cache.sync_range_from_device(0, (size_t)L_begin * DK * sizeof(bf16));
-        decoding_cache.sync_range_from_device(v_base, (size_t)L_begin * DV * sizeof(bf16));
+        decoding_cache.sync_range_from_device_exact(0, (size_t)L_begin * DK * sizeof(bf16));
+        decoding_cache.sync_range_from_device_exact(v_base, (size_t)L_begin * DV * sizeof(bf16));
     }
-    prefill_cache.sync_range_from_device(0, k_bytes);
-    prefill_cache.sync_range_from_device(v_base, v_bytes);
+    prefill_cache.sync_range_from_device_exact(0, k_bytes);
+    prefill_cache.sync_range_from_device_exact(v_base, v_bytes);
     memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
     memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
 
@@ -319,10 +319,10 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     memcpy(decoding_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
     global_scratch_rows = std::max(global_scratch_rows, static_cast<size_t>(L_begin + L_effective));
 
-    decoding_cache.sync_range_to_device((size_t)L_begin * DK * sizeof(bf16), (size_t)L_effective * DK * sizeof(bf16));
-    decoding_cache.sync_range_to_device(v_base + (size_t)L_begin * DV * sizeof(bf16), (size_t)L_effective * DV * sizeof(bf16));
-    prefill_cache.sync_range_to_device(0, k_bytes);
-    prefill_cache.sync_range_to_device(v_base, v_bytes);
+    decoding_cache.sync_range_to_device_exact((size_t)L_begin * DK * sizeof(bf16), (size_t)L_effective * DK * sizeof(bf16));
+    decoding_cache.sync_range_to_device_exact(v_base + (size_t)L_begin * DV * sizeof(bf16), (size_t)L_effective * DV * sizeof(bf16));
+    prefill_cache.sync_range_to_device_exact(0, k_bytes);
+    prefill_cache.sync_range_to_device_exact(v_base, v_bytes);
 }
 
 void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
@@ -367,8 +367,8 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
     const size_t scratch_rows = (size_t)(L_end_chunked - sliding_l_begin);
     const size_t scratch_k_offset = (size_t)sliding_l_begin * DK * sizeof(bf16);
     const size_t scratch_v_offset = (size_t)MAX_L * DK * sizeof(bf16) + (size_t)sliding_l_begin * DV * sizeof(bf16);
-    prefill_cache.sync_range_from_device(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
-    prefill_cache.sync_range_from_device(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
+    prefill_cache.sync_range_from_device_exact(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
+    prefill_cache.sync_range_from_device_exact(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
 
     // part 1: padded, no actual data exists
     if (part_1_length > 0){
@@ -406,8 +406,8 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
     // memset(prefill_v_cache_ptr, 0, part_4_length * DV * sizeof(bf16));
     sliding_scratch_rows = std::max(sliding_scratch_rows, static_cast<size_t>(L_begin + L_effective));
     decoding_cache.sync_to_device();
-    prefill_cache.sync_range_to_device(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
-    prefill_cache.sync_range_to_device(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
+    prefill_cache.sync_range_to_device_exact(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
+    prefill_cache.sync_range_to_device_exact(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
 }
 
 // ---------------------------------------------------------------------------

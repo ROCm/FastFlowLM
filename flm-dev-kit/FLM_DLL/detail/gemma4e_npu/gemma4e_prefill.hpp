@@ -36,6 +36,8 @@ struct gemma4e_prefill_shape {
     int sliding_l_begin = 0;  ///< first position the sliding window still covers
 };
 
+#include "gemma4e_acc16.hpp"
+
 /// @brief Buffers shared by every block of a prefill layer.
 ///
 /// Allocated once per batch geometry and reused across prefill calls; only the
@@ -494,6 +496,7 @@ struct gemma4e_prefill_context {
     /// The projections of the caching layers on the block-float kernel (null when that xclbin is not shipped or switched off with
     /// FLM_GEMMA4E_NO_BFP): they then skip the dequant and run straight from the packed weights.
     std::unique_ptr<gemma4e_bfp::gemma4e_bfp_block> bfp;
+    std::unique_ptr<gemma4e_acc16::gemma4e_acc16_runner> acc16;
 
     npu_app_manager* gemm_app_manager;
     npu_app_manager* dequant_app_manager;
@@ -532,6 +535,9 @@ struct gemma4e_prefill_context {
             this->bfp = std::make_unique<gemma4e_bfp::gemma4e_bfp_block>(desc, npu, npu->register_xclbin(bfp_xclbin));
         }
 
+        this->acc16 = std::make_unique<gemma4e_acc16::gemma4e_acc16_runner>(
+            desc, npu, utils::path_join(config.exec_path, "xclbins", config.model_name), MAX_L);
+
         this->attn_block = std::make_unique<gemma4e_attn_block_prefill_context>(
             desc, gemm_seq_gen.get(), seq_gen, &bufs,
             gemm_app_manager, mha_app_manager, swa_app_manager
@@ -563,6 +569,10 @@ struct gemma4e_prefill_context {
     void set_max_length(uint32_t MAX_L) {
         this->attn_block->set_max_length(MAX_L);
         this->attn_block_tail->borrow_caches_from(*this->attn_block);
+        if (this->acc16) {
+            this->acc16->MAX_L = MAX_L;
+            this->acc16->seq_l_begin = -1;
+        }
     }
 
     void zero_scratch() { this->attn_block->zero_scratch(); }
@@ -599,13 +609,18 @@ struct gemma4e_prefill_context {
         // has its own block set and sets itself up in begin_tail)
         const bool generic_gemms = !this->bfp;
         PROF_BEGIN();
-        this->attn_block->setup(s, generic_gemms);
-        PROF_TICK("setup.attn");
-        if (generic_gemms) this->mlp->setup(s);
-        this->pli->setup(s);
-        PROF_TICK("setup.pli");
-        if (this->bfp) this->bfp->setup(s.L_padded_512);
-        PROF_TICK("setup.bfp");
+        if (this->acc16 && this->acc16->ready) {
+            this->acc16->setup(s.L_padded_512, s.L_begin_chunked, s.L_end_chunked);
+            PROF_TICK("setup.acc16");
+        } else {
+            this->attn_block->setup(s, generic_gemms);
+            PROF_TICK("setup.attn");
+            if (generic_gemms) this->mlp->setup(s);
+            this->pli->setup(s);
+            PROF_TICK("setup.pli");
+            if (this->bfp) this->bfp->setup(s.L_padded_512);
+            PROF_TICK("setup.bfp");
+        }
         return s;
     }
 

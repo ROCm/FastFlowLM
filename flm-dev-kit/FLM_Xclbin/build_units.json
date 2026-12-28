@@ -385,6 +385,12 @@
         "xclbins-Gemma4_mtp_assistant_ops"
       ]
     },
+    "Gemma4/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_prefill_switches"
+      ]
+    },
     "Gemma4/verify_decoding": {
       "model_types": [
         "GEMMA4_E4B"
@@ -1573,6 +1579,7 @@
       "model_types": [
         "SHARE",
         "SHARE_Q4_0",
+        "SHARE_Q4_1",
         "TEXT",
         "TEXT_W16",
         "VISION"
@@ -1580,6 +1587,7 @@
       "artifacts": [
         "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"

@@ -9,7 +9,7 @@
 include makefiles/common.mk
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} $(EXTRA_KERNEL_FLAGS)
 IRON_ARGS := ${MODEL_TYPE}
 
 ITERATION ?= 1
