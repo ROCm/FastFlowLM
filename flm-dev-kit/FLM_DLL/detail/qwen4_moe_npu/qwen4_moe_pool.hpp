@@ -4,11 +4,12 @@
 /// \file qwen4_moe_pool.hpp
 /// \brief the threads of the host steps of a prefill pass, which sleep when idle (a copy of minicpm5_moe_npu's
 ///        host_pool: inline code is not shared across engines)
-/// \note Not OpenMP: libgomp's default team keeps spinning for a while after each region, and in a prefill pass every
-///       region is followed by an NPU run: the spinning cores starve the threads that feed the NPU (the command writers,
-///       the driver) and slow the host steps around the runs too (2K prefill 5.43 s with the default policy, 3.86 s with
-///       OMP_WAIT_POLICY=passive). The policy is read at process start, before this library loads, so it cannot be set
-///       from here. A pass of one token keeps its few OpenMP threads (waking a whole pool costs more than its work).
+/// \note Not OpenMP: libgomp's default team keeps spinning for a while after each region, and in both prefill and decode
+///       every region is followed by an NPU run: the spinning cores starve the threads that feed the NPU (the command
+///       writers, the driver), burn power during decode (issue #1732), and slow the host steps around the runs too (2K
+///       prefill 5.43 s with the default policy, 3.86 s with OMP_WAIT_POLICY=passive). The policy is read at process
+///       start, before this library loads, so it cannot be set from here. Single-token decode and verify passes call
+///       run() with a small max_threads cap (4) so only those few workers wake, without keeping an OpenMP team spinning.
 ///       Results depend on the thread count at the rounding level (-ffast-math: vector and scalar tails of a part
 ///       round differently), as with OpenMP's static schedule.
 #pragma once
@@ -97,14 +98,16 @@ public:
     host_pool& operator=(const host_pool&) = delete;
     int threads() const { return T; }
 
-    /// \brief f(begin, end, part) over [0, n) in min(n, threads()) contiguous parts (part 0 on the caller), like an
-    ///        OpenMP static schedule; returns when all are done
+    /// \brief f(begin, end, part) over [0, n) in min(n, cap) contiguous parts (part 0 on the caller), like an OpenMP
+    ///        static schedule; returns when all are done. max_threads > 0 caps the active workers to min(T, max_threads)
+    ///        (with F > 0 only those workers are woken).
     /// \note One job at a time: callers on other threads wait; f must not call run().
     template <typename Fx>
-    void run(int64_t n, Fx&& f) {
+    void run(int64_t n, Fx&& f, int max_threads = 0) {
         using Fn = std::remove_reference_t<Fx>;
         if (n <= 0) return;
-        if (T == 1 || n == 1) {
+        const int cap = max_threads > 0 ? std::min(T, max_threads) : T;
+        if (cap <= 1 || n == 1) {
             f((int64_t)0, n, 0);
             return;
         }
@@ -112,11 +115,12 @@ public:
         job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
         job_ctx = (void*)std::addressof(f);
         job_n = n;
-        job_k = F > 0 ? (int)std::min<int64_t>(T, n) : T;
-        pending.store(job_k - 1, std::memory_order_relaxed);
+        job_k = (int)std::min<int64_t>(cap, n);
         if (F > 0) {
+            pending.store(job_k - 1, std::memory_order_relaxed);
             _wake(0);
         } else {
+            pending.store(T - 1, std::memory_order_relaxed);
             gen.fetch_add(1, std::memory_order_release);
             gen.notify_all();
         }
@@ -147,7 +151,7 @@ private:
             seen = w.load(std::memory_order_acquire);
             if (stop.load()) return;
             if (F > 0) _wake(t);
-            _part(t);
+            if (t < job_k) _part(t);
             if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) pending.notify_one();
         }
     }
