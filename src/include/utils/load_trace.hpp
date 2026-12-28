@@ -6,9 +6,10 @@
 ///       the variable is unset.
 /// \note FLM_LOAD_PACE_MS sleeps that many milliseconds after each traced phase (0..1000) so the
 ///       desktop can service input between heavy load steps.
-/// \note FLM_LOAD_PRIORITY selects the process priority while a model loads: `below` (default),
-///       `idle`, or `normal` (leave the priority alone). The previous priority is restored as soon
-///       as the load finishes, so steady-state decode runs at the normal priority.
+/// \note FLM_LOAD_PRIORITY selects the process priority while a model loads: `normal` (default,
+///       leave the priority alone), `below`, or `idle`. The previous priority is restored as soon
+///       as the load finishes, so steady-state decode runs at the normal priority. This is opt-in:
+///       unset means the load runs at the same priority as before this trace was added.
 /// \note FLM_LOAD_TRACE_MIN_BYTES (default 1048576) is the smallest NPU buffer allocation that is
 ///       logged individually; smaller ones are counted only.
 #pragma once
@@ -254,10 +255,10 @@ public:
     ScopedLoadPriority() {
 #if defined(_WIN32)
         const char* choice = env_string("FLM_LOAD_PRIORITY");
-        DWORD wanted = BELOW_NORMAL_PRIORITY_CLASS;
-        if (std::strcmp(choice, "normal") == 0 || std::strcmp(choice, "off") == 0) {
+        if (choice[0] == '\0' || std::strcmp(choice, "normal") == 0 || std::strcmp(choice, "off") == 0) {
             return;
         }
+        DWORD wanted = BELOW_NORMAL_PRIORITY_CLASS;
         if (std::strcmp(choice, "idle") == 0) wanted = IDLE_PRIORITY_CLASS;
         const DWORD previous = GetPriorityClass(GetCurrentProcess());
         if (previous == 0 || previous == wanted) return;
