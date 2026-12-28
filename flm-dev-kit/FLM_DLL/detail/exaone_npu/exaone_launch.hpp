@@ -230,8 +230,76 @@ struct switches {
 };
 
 #else
+/// \brief HRX takes a DDR patch only right after the block write of its buffer descriptor, and the switch streams write
+///        several descriptors in one block and patch them afterwards: the same writes, rewritten as one block per
+///        descriptor, each followed by its patch.
+inline std::vector<char> block_per_patch(const char* txn, size_t size) {
+    constexpr size_t HEADER = 16, BD = 32;
+    constexpr uint8_t WRITE = 0, BLOCKWRITE = 1, MASKWRITE = 3, DDR_PATCH = 129;
+    auto fail = []() { throw std::runtime_error("switch stream: not a transaction this loader reads"); };
+    auto u32 = [&](size_t at) {
+        if (at + 4 > size) fail();
+        uint32_t v;
+        std::memcpy(&v, txn + at, 4);
+        return v;
+    };
+    auto op_at = [&](size_t at) { return at < size ? (uint8_t)txn[at] : (uint8_t)255; };
+    auto op_size = [&](size_t at) {
+        const uint8_t op = op_at(at);
+        const size_t n = u32(at + (op == WRITE ? 20 : op == MASKWRITE ? 24 : op == BLOCKWRITE ? 12 : 4));
+        if (n < 8 || n > size - at) fail();
+        return n;
+    };
+    std::vector<char> out(txn, txn + std::min(size, HEADER));
+    const uint32_t ops = u32(8);
+    uint32_t written = 0;
+    size_t at = HEADER;
+    for (uint32_t i = 0; i < ops; i++) {
+        const size_t n = op_size(at);
+        std::vector<size_t> patches;   // of this block write
+        if (op_at(at) == BLOCKWRITE) {
+            const uint32_t reg = u32(at + 8);
+            for (size_t p = at + n; i + 1 + patches.size() < ops && op_at(p) == DDR_PATCH; p += op_size(p)) {
+                const uint32_t target = u32(p + 24);
+                if (target < reg || target - reg >= n - HEADER) break;
+                patches.push_back(p);
+            }
+        }
+        if (patches.empty()) {
+            out.insert(out.end(), txn + at, txn + at + n);
+            written++;
+            at += n;
+            continue;
+        }
+        const uint32_t reg = u32(at + 8);
+        for (size_t from = 0; from < n - HEADER; from += BD) {
+            const size_t bytes = std::min(BD, n - HEADER - from);
+            char head[HEADER];
+            std::memcpy(head, txn + at, HEADER);
+            const uint32_t at_reg = reg + (uint32_t)from, total = (uint32_t)(HEADER + bytes);
+            std::memcpy(head + 8, &at_reg, 4);
+            std::memcpy(head + 12, &total, 4);
+            out.insert(out.end(), head, head + HEADER);
+            out.insert(out.end(), txn + at + HEADER + from, txn + at + HEADER + from + bytes);
+            written++;
+            for (size_t p : patches)
+                if (const uint32_t target = u32(p + 24); target >= at_reg && target < at_reg + bytes) {
+                    out.insert(out.end(), txn + p, txn + p + op_size(p));
+                    written++;
+                }
+        }
+        at += n;
+        for (size_t p : patches) at += op_size(p);
+        i += (uint32_t)patches.size();
+    }
+    const uint32_t total = (uint32_t)out.size();
+    std::memcpy(out.data() + 8, &written, 4);
+    std::memcpy(out.data() + 12, &total, 4);
+    return out;
+}
+
 struct switches {
-    static constexpr int SWITCHES = 3, ENTRIES = 4, ATTENTION = 2;
+    static constexpr int ENTRIES = 4, ATTENTION = 2;
     /// the window's entry points in dispatch order
     static constexpr const char* NAMES[ENTRIES] = {"cold_mm", "mm_then_attn", "attention", "attn_then_mm"};
     struct Sw {
@@ -251,7 +319,7 @@ struct switches {
             const auto at = std::find(NAMES, NAMES + ENTRIES, e.name);
             if (at == NAMES + ENTRIES || at == NAMES + ATTENTION) continue;
             Sw& s = sw[at - NAMES];
-            s.txn.assign(e.txn, e.txn + e.txn_size);
+            s.txn = block_per_patch(e.txn, e.txn_size);
             s.arg = e.arg;
             s.pkt = std::make_unique<hrx::ext::bo>(hrx::device{}, std::max<size_t>(e.pkt_size, 4));
             std::memcpy(s.pkt->template map<void*>(), e.pkt, e.pkt_size);
