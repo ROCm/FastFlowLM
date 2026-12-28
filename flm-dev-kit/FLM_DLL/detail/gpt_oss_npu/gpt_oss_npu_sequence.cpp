@@ -126,6 +126,11 @@ void gpt_oss_npu_sequence::Impl::_move_weights(npu_sequence* seq,
             MM2S,
             it_channel_0
         );
+        seq->npu_dma_wait(
+            mvm_tiles[col],
+            MM2S,
+            it_channel_1
+        );
     }
 }
 void gpt_oss_npu_sequence::Impl::_move_kv_cache(npu_sequence* seq, const int L, bool is_sliding_window){
