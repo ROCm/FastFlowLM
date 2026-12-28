@@ -126,16 +126,25 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # panel, the HIPEP smoke test, devkit-stage's selection, the jobs' own
 # models): a test job none of whose models the list names tests nothing and
 # passes, and the model-extension jobs, whose model is in no catalog, test
-# nothing. The builds, the dev-kit builds, the staging and the swap are as
-# without it. The changes job reads the description through the API when
-# the run starts ("Read the pull request's description"), reports in its
-# summary what of the usual selection no listed model covers, and so does
-# devkit-stage for what it stages and the suites and engines that adds;
+# nothing. In api the XRT jobs run the whole contract on the first model of
+# each family on the line and a part of it on its later ones (their core
+# cases, or the response shape for one the nightly tests in full), but on
+# one the line marks "(full api)", a draft model, and one the change adds
+# or whose catalog entry it edits (changes test-models-api). CI_API_LINE_CAP
+# (repository variable; unset is on) "off" runs the whole contract on
+# every listed model, as before the cap (.github/ci/manifest.yml has its
+# dates). The builds, the dev-kit builds, the staging and the swap are as
+# without the line. The changes job reads the description through
+# the API when the run starts ("Read the pull request's description"),
+# reports in its summary what of the usual selection no listed model
+# covers, and the api cap family by family, and so does devkit-stage for
+# what it stages and the suites and engines that adds;
 # test-models-comment.yml posts both as one comment on the pull request,
 # which records the list the run tested. A merge queue entry with a line
-# fails unless its pull request's last run on its head tested the same list
-# ("Check the Test models line against the pull request's run"): an edit of
-# the description starts no run. Without a line, nothing here changes.
+# fails unless its pull request's last run on its head tested the same list,
+# in the same order with the same marks ("Check the Test models line
+# against the pull request's run"): an edit of the description starts no
+# run. Without a line, nothing here changes.
 #
 # Prebuilt binaries (flm-dev-kit/AGENTS.md, "Prebuilt binaries"): the engine
 # libraries in src/lib/{xrt,hrx}/ and the kernels in src/xclbins/ are never
@@ -563,9 +572,16 @@ jobs:
       # families-only, panel, hipep-smoke's, devkit-stage's): a job with none
       # of its models tests nothing. The builds, the dev-kit builds, the
       # staging and the swap are as without it. Empty without a line, and on
-      # every other event, so nothing changes then.
+      # every other event, so nothing changes then. test-models-list names
+      # the line's models in its order, each it marks "(full api)" followed
+      # by +api, as the merge queue's check compares them; test-models-api,
+      # test-models for the XRT jobs' api suite, which runs the whole
+      # contract on the first model of each family and the core cases on
+      # the later ones, those marked, new or edited and draft models aside
+      # (changes.py line_api_table); empty with CI_API_LINE_CAP off.
       test-models-list: ${{ steps.detect.outputs.test-models-list }}
       test-models: ${{ steps.detect.outputs.test-models }}
+      test-models-api: ${{ steps.detect.outputs.test-models-api }}
       test-models-hipep: ${{ steps.detect.outputs.test-models-hipep }}
       test-models-source: ${{ steps.detect.outputs.test-models-source }}
       test-models-bench: ${{ steps.detect.outputs.test-models-bench }}
@@ -769,6 +785,11 @@ jobs:
           swap-carried: ${{ steps.swap.outputs.swap-carried }}
           pr-body-file: ${{ steps.pr-body.outputs.file }}
           test-models-report: ${{ runner.temp }}/test-models/changes/report.json
+          # CI_API_LINE_CAP (repository variable; unset is on): "off" leaves
+          # test-models-api empty, so every model of a Test models line runs
+          # the whole api contract, as before the cap, and the report shows
+          # no cap (.github/ci/manifest.yml switches: has its dates).
+          api-line-cap: ${{ vars.CI_API_LINE_CAP }}
 
       # The Test models report of a pull request's run (changes.py
       # models_line_report: what each job tests, and what of the usual
@@ -1035,7 +1056,9 @@ jobs:
       # description names now. An edit of the description starts no run and
       # keeps the approvals, so the entry checks that its pull request's last
       # run on its head (the attempt of it that completed last) tested the
-      # same list, as that pull request's Test models comment records it
+      # same list, in the same order with the same (full api) marks, which
+      # pick what api runs on each model, as that pull request's Test models
+      # comment records it
       # (test-models-comment.yml posts it when the run completes; changes.py
       # models_line_guard waits up to ten minutes for it), and fails
       # otherwise: "the test list changed after the last PR run; re-run the
@@ -2603,6 +2626,11 @@ jobs:
           # tier, which they share with a pull request, never decides it.
           # In both parts and in all four portable test jobs.
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
+          # With a Test models line, its models for the api suite (changes
+          # test-models-api): the whole contract on the first model of each
+          # family, a part of it on the later ones (npu_test plan.py
+          # API_LINE_FULL_MARK). The HRX jobs run no api.
+          api-line: ${{ needs.changes.outputs.test-models-api }}
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable${{ matrix.part == 'chat' && ' (chat)' || '' }}
@@ -3162,6 +3190,8 @@ jobs:
           pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
           pressure-hammer-keep: ${{ needs.changes.outputs.new-models }}
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
+          # As Linux XRT's: a Test models line's models for the api suite.
+          api-line: ${{ needs.changes.outputs.test-models-api }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,

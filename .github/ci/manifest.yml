@@ -625,6 +625,24 @@ switches:
     delete_by: "2027-02-08"
     note: "unset (anything but on): on a pull request from a branch of this repository and on a push to main the chat part of the Windows XRT and HRX test jobs skips the pressure hammer, a SKIP whose detail starts 'windows hammer skipped' (reference, perf and reference-after still run; the change's new or republished catalog models keep it on Windows XRT, and on a push on Windows HRX too); a merge queue entry, a fork's pull request (whose run gets no repository variable), the nightly, the weekly run, a dispatch and a release hammer on Windows whatever the value, and the Linux jobs on every event. on: those Windows jobs hammer too, as before. Roll back (on) after any Windows-only hammer FAIL in the nightly or the Sunday soak (one the Linux job of that runtime did not have), or after a user report of a Windows-only load or leak bug"
     owner: zaneni6
+  # A pull request's Test models line runs the api suite's whole contract
+  # on the first model of each family it names that an XRT test job runs,
+  # and a part of it on the later ones (changes.py test_models_api, read by
+  # the detect step with --api-line-cap; npu_test plan.py line_api_caps).
+  # Its own switch, apart from FLM_CASE_TIERS, which would turn every
+  # case tier off with it. The dates are this change's placeholders:
+  # activated, observe_until and delete_by move to the day it merges (+14,
+  # +28 days).
+  # Rollback: gh variable set CI_API_LINE_CAP -R ROCm/FastFlowLM --body off.
+  CI_API_LINE_CAP:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-28"
+    observe_until: "2027-01-11"
+    delete_by: "2027-01-25"
+    note: "on or unset: on a pull request and its merge queue entry with a Test models line, the XRT test jobs' api suite runs the whole contract on the first model of each family on the line that the job runs, on every draft model and on one the line marks (full api) or the change adds, gives new weights or edits the catalog entry of, and on each later model its core cases, the job's sensitive ones and the changed modules (one of the nightly's api list: test_response_shape and the changed modules); off: changes.py's test_models_api is empty and every listed model runs the whole contract, as before. The (full api) marks are read and the merge queue's check compares them either way"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:

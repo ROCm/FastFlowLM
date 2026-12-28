@@ -115,6 +115,28 @@ inputs:
       ones on the pr tier, whatever its tier, besides the tiered selection.
     required: false
     default: ""
+  api-line:
+    description: >
+      A pull request's Test models line for the api suite (detect-changes
+      test-models-api): its NPU models in order, then those the change
+      adds, each that keeps the whole api contract wherever it stands
+      followed by +api (the line marks it "(full api)", or the change adds
+      it, gives it new weights or edits its catalog entry). On the pr tier
+      the api suite runs its whole contract on the first model of each
+      family this job runs and on every draft model, and on the later ones
+      its core cases, the sensitive ones and the api-modules (on one of the
+      nightly's api list, test_response_shape and the api-modules:
+      npu_test plan.py API_LINE_FULL_MARK). The XRT jobs pass it.
+    required: false
+    default: ""
+  api-extra-core:
+    description: >
+      Comma-separated chat models the api suite runs after its own models,
+      on any tier, with their core cases and the sensitive ones: those the
+      job's backend serves (an NPU run's NPU models; none for a GPU
+      backend), and not one the suite runs anyway.
+    required: false
+    default: ""
   part:
     description: >
       "chat" or "rest": run that part of the suites (npu_test run.py --part),
@@ -281,6 +303,8 @@ runs:
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
+        API_LINE: ${{ inputs.api-line }}
+        API_EXTRA_CORE: ${{ inputs.api-extra-core }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         KERNEL_MODELS: ${{ inputs.kernel-models }}
@@ -306,6 +330,8 @@ runs:
         [ "${MQ_LIVE}" = "true" ] && args+=(--mq-live true)
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
+        [ -n "${API_LINE}" ] && args+=(--api-line "${API_LINE}")
+        [ -n "${API_EXTRA_CORE}" ] && args+=(--api-extra-core "${API_EXTRA_CORE}")
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
         [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
         [ -n "${KERNEL_MODELS}" ] && args+=(--kernel-models "${KERNEL_MODELS}")
@@ -360,6 +386,8 @@ runs:
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
+        API_LINE: ${{ inputs.api-line }}
+        API_EXTRA_CORE: ${{ inputs.api-extra-core }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         KERNEL_MODELS: ${{ inputs.kernel-models }}
@@ -396,6 +424,8 @@ runs:
         if ($env:MQ_LIVE -eq 'true') { $cmdArgs += '--mq-live=true' }
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
+        if ($env:API_LINE) { $cmdArgs += "--api-line=$env:API_LINE" }
+        if ($env:API_EXTRA_CORE) { $cmdArgs += "--api-extra-core=$env:API_EXTRA_CORE" }
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
         if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
         if ($env:KERNEL_MODELS) { $cmdArgs += "--kernel-models=$env:KERNEL_MODELS" }

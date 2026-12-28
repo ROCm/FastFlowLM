@@ -64,6 +64,11 @@ only edits counts its family as touched (--families) instead. The kernel
 picks join them: on the NPU pr tier the --kernel-models models (above) bar
 one of a family in --families, which runs in full; on another tier, or with
 --models or --backend, every --kernel-models model the catalog lists.
+A pull request's Test models line requires the models it names, and api
+runs its whole contract on the first of each family the job runs and a
+part of it on the later ones: their core cases, or only the response
+shape for one the nightly tests in full (--api-line; API_LINE_FULL_MARK
+says which models keep the contract wherever they stand).
 """
 
 from __future__ import annotations
@@ -547,6 +552,37 @@ API_CAPPED_MODULES = ["test_response_shape"]
 # in family order make up the number, so no broad change runs it on none.
 API_BROAD_MIN_FULL = len(PANELS["server"])
 
+# A pull request's Test models line (changes.py "The Test models line") names
+# the models its test jobs require, which run every suite of their kind, and
+# so the whole api contract, about 230 cases. Several models of one family
+# repeat most of it: #1726's line (gemma4-it:e4b, gemma4-it:e2b,
+# gemma4-mtp:e4b, nemotron3.5-bolt:e4b) ran 1408 s of api on Linux XRT and
+# 1547 s on Windows XRT, 325 to 404 s a model. So in api, the first model of
+# each family on the line that this job runs keeps the whole contract (the
+# line's order is the author's: list the model the change targets first),
+# and each later one runs the core cases, those sensitive to what the job
+# names (--sensitive) and every case of the modules the change edits, about
+# 40% of its time (line_api_caps: "core"). One the nightly's api list
+# holds (SUITE_MODELS' full one), whose every case runs within a day, runs
+# only API_CAPPED_MODULES and the edited modules ("shape"), as a broad
+# change's capped pick does. Its other suites (chat, prefix_cache, asr,
+# pressure) are any required model's, every case. A draft model keeps the
+# contract, of any draft family (Model.base; API_EVERY_TOUCHED_MODEL's two
+# among them): each pairs a target of its own with its drafter, and
+# speculative decoding is where that contract broke before (#1252, #1347).
+# So does a model the change adds, gives new weights or whose catalog entry
+# it edits, and one the line marks "(full api)": #1708 listed qwen3.5:2b
+# first but fixed qwen3.5:4b and 9b. changes.py's
+# test_models_api (--api-line) names the line's NPU models in order, then
+# the new ones, each that keeps the contract wherever it stands followed by
+# this mark. Only among the models this job's api suite runs: a family's
+# first model that another backend runs, that is larger than the runner
+# holds or that did not pull stands for nothing here, and the next one
+# keeps the contract on this job. The NPU pr tier only, with the case tiers
+# on (FLM_CASE_TIERS). The repository variable CI_API_LINE_CAP "off" turns
+# the cap alone off: the changes job then gives no --api-line.
+API_LINE_FULL_MARK = "+api"
+
 INSTALL_CHAT = ["qwen3:0.6b"]
 
 
@@ -630,7 +666,9 @@ class Plan:
                  kernel_models: list[str] | None = None,
                  pressure_day: int | None = None, pressure_first: list[str] | None = None,
                  pressure_hammer: bool = True, pressure_hammer_keep: list[str] | None = None,
-                 pr_fail_fast: bool = False):
+                 pr_fail_fast: bool = False,
+                 api_line: list[str] | None = None,
+                 api_extra_core: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -719,6 +757,18 @@ class Plan:
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
+        # --api-line (changes.py test_models_api, with a pull request's Test
+        # models line): its NPU models in order, then the new ones, each that
+        # keeps the whole api contract wherever it stands followed by
+        # API_LINE_FULL_MARK (api_line_full). line_api_caps reads them.
+        line = [m for m in api_line or () if m]
+        self.api_line = list(dict.fromkeys(
+            m[:-len(API_LINE_FULL_MARK)] if m.endswith(API_LINE_FULL_MARK) else m for m in line))
+        self.api_line_full = {m[:-len(API_LINE_FULL_MARK)] for m in line if m.endswith(API_LINE_FULL_MARK)}
+        # --api-extra-core (build-and-test.yml: the nightly's Windows jobs):
+        # models the api suite runs after the job's own, with their core
+        # cases and those sensitive to what the job names (api_extra).
+        self.api_extra_core = list(dict.fromkeys(m for m in api_extra_core or () if m))
 
     def _serves(self, model_id: str) -> bool:
         """Whether the backend under test runs this model, and it is not unavailable."""
@@ -825,6 +875,74 @@ class Plan:
         full = [m for m in picks if m in keep]
         full += [m for m in picks if m not in keep][:max(0, API_BROAD_MIN_FULL - len(full))]
         return {m for m in picks if m not in full}
+
+    def line_api_caps(self) -> dict[str, str]:
+        """The api models a Test models line caps (--api-line, see
+        API_LINE_FULL_MARK): model -> "core" (its core cases, the job's
+        sensitive ones and the changed modules) or "shape" (one of the
+        nightly's api list: API_CAPPED_MODULES and the changed modules). Of
+        the line's models this job's api suite runs, in the line's order,
+        the second and later of each family, draft models aside, bar those
+        marked. Read when each model's turn comes, so a model that did not
+        pull leaves its family's contract to the next. Empty off the NPU pr
+        tier and without a line."""
+        if not self.api_line or self.tier != "pr" or self.backend:
+            return {}
+        runs = set(self._suite("api"))
+        first: set[str] = set()
+        caps: dict[str, str] = {}
+        for model in self.api_line:
+            if model not in runs:
+                continue
+            # A draft model (base: the package it loads on top of) pairs a
+            # target of its own with its drafter, whatever its family.
+            info = self.catalog[model]
+            family = info.family
+            if not family or family in API_EVERY_TOUCHED_MODEL or info.base:
+                continue
+            if family not in first:
+                first.add(family)
+            elif model not in self.api_line_full:
+                caps[model] = "shape" if model in SUITE_MODELS["api"]["full"] else "core"
+        return caps
+
+    def api_extra(self) -> list[str]:
+        """The --api-extra-core models the api suite runs after the job's own
+        list (suites/api.py: their core cases and the job's sensitive ones),
+        in their order: chat models of the catalog this backend serves, an
+        NPU run only, that the list does not hold (one it holds keeps its
+        own selection), whatever --models names."""
+        return self._api_extra(self._suite("api"))
+
+    def _api_extra(self, listed: list[str]) -> list[str]:
+        if self.backend:
+            return []
+        return [m for m in self.api_extra_core
+                if m in self.catalog and m not in listed and self._serves(m) and is_chat(self.catalog[m])]
+
+    def api_extra_ignored(self) -> list[tuple[str, str]]:
+        """(model, why) for each --api-extra-core model api_extra leaves
+        out, in their order: the run.py log header names them, so a model
+        the nightly net meant to run that runs nowhere shows."""
+        listed = self._suite("api")
+        out = []
+        for model_id in self.api_extra_core:
+            if self.backend:
+                why = f"the {self.backend} backend takes none"
+            elif model_id not in self.catalog:
+                why = "`flm list --json --filter all` does not list it on this machine"
+            elif not is_chat(self.catalog[model_id]):
+                why = "it is not a chat model"
+            elif not self.backend_serves(model_id):
+                why = "another backend runs it"
+            elif model_id in self.unavailable:
+                why = "it is not available here"
+            elif model_id in listed:
+                why = "the job's api list holds it, with its own cases"
+            else:
+                continue
+            out.append((model_id, why))
+        return out
 
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
@@ -1023,9 +1141,14 @@ class Plan:
                      if m != model_id and m in self.catalog and self._serves(m)), "")
 
     def suite(self, name: str) -> list[str]:
-        """Models for a suite with a fixed list in SUITE_MODELS."""
+        """Models for a suite with a fixed list in SUITE_MODELS; for api,
+        then the --api-extra-core models (api_extra)."""
         if name == "pressure":
             return list(dict.fromkeys(self.pressure() + self.pressure_nonchat()))
+        models = self._suite(name)
+        return models + self._api_extra(models) if name == "api" else models
+
+    def _suite(self, name: str) -> list[str]:
         if self.backend and name in BACKEND_SUITES:
             return self.chat()
         table = SUITE_MODELS[name]

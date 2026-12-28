@@ -17,7 +17,7 @@ import time
 
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
-from .plan import GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
+from .plan import API_LINE_FULL_MARK, GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
 from .suites import SUITES, ORDER
 
 # Per model. A GPU backend's models are large (qwen3.5-oga-hipep:9b is 7.5 GB)
@@ -94,6 +94,20 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated API test modules the change adds or edits "
                              "(changes.py api_modules): on the pr tier the api suite runs "
                              "every case of theirs but the manual ones, whatever its tier.")
+    parser.add_argument("--api-line", default="",
+                        help="A pull request's Test models line for the api suite (changes.py "
+                             "test_models_api): its NPU models in order, then the ones the change adds, "
+                             f"each that keeps the whole contract followed by {API_LINE_FULL_MARK} (marked "
+                             "(full api), or added, with new weights or an edited catalog entry). On the pr "
+                             "tier, of each family the first this job runs keeps the whole contract, and so "
+                             "does every draft model, and the later ones run the core cases, the sensitive "
+                             "ones and --api-modules (one of the nightly's api list: test_response_shape and "
+                             "--api-modules; plan.py API_LINE_FULL_MARK).")
+    parser.add_argument("--api-extra-core", default="",
+                        help="Comma-separated chat models the api suite runs after its own models, on any "
+                             "tier, with their core cases and the --sensitive ones; ignored for a model the "
+                             "backend does not serve, a GPU backend run and a model the suite runs anyway, "
+                             "each of which the log header names with why.")
     parser.add_argument("--one-model-families", default="",
                         help="Comma-separated families the change reaches only through code every "
                              "model of them runs, their frontend or engine (changes.py "
@@ -341,6 +355,26 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
             ctx.record(Result("setup", "new model", WARN, model, f"{where} ({', '.join(suites)}) tests it"))
 
 
+def line_caps_text(caps: dict[str, str]) -> str:
+    """The log header's account of the api models a Test models line caps
+    (plan.line_api_caps), in the line's order."""
+    return ", ".join(f"{model} ({'core cases' if depth == 'core' else 'response shape'})"
+                     for model, depth in caps.items())
+
+
+def extra_ignored_text(plan: Plan, names: list[str]) -> str:
+    """The log header's account of the --api-extra-core models this job
+    leaves out (plan.api_extra_ignored), each with why; all of them when it
+    runs no api. "" for none."""
+    if not plan.api_extra_core:
+        return ""
+    if "api" not in names:
+        return ", --api-extra-core ignored: this job runs no api"
+    ignored = plan.api_extra_ignored()
+    return (", --api-extra-core ignored: " + ", ".join(f"{model} ({why})" for model, why in ignored)
+            if ignored else "")
+
+
 def stamp(cache: ModelCache | None, plan: Plan, pulled: list[str]) -> None:
     """Remembers the models a GPU backend run just pulled, and so verified."""
     if cache is None:
@@ -389,7 +423,9 @@ def main(argv=None) -> int:
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
                 asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day,
                 pressure_first=first, pressure_hammer=args.pressure_hammer == "on",
-                pressure_hammer_keep=keep, pr_fail_fast=args.pr_fail_fast)
+                pressure_hammer_keep=keep, pr_fail_fast=args.pr_fail_fast,
+                api_line=[m.strip() for m in args.api_line.split(",") if m.strip()],
+                api_extra_core=[m.strip() for m in args.api_extra_core.split(",") if m.strip()])
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
@@ -403,6 +439,13 @@ def main(argv=None) -> int:
         ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
     ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
+    # What the api suite cuts for one model alone (suites/api.py
+    # case_selection), as planned before the downloads: a family's first
+    # model that then does not pull hands its whole contract to the next
+    # when the suite runs (plan.line_api_caps).
+    tiers_on = args.case_tiers != "off" and os.environ.get("FLM_CASE_TIERS", "on") != "off"
+    line_caps = plan.line_api_caps() if "api" in names and tiers_on else {}
+    extra = plan.api_extra() if "api" in names else []
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(sorted(plan.families))}"
@@ -420,8 +463,12 @@ def main(argv=None) -> int:
           + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
           + (f", broad change: api capped on {len(plan.api_capped())} picks"
-             if "api" in names and args.case_tiers != "off"
-             and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
+             if "api" in names and tiers_on and plan.api_capped() else "")
+          + (f", api capped by the Test models line on the later models of a family (as planned; the api "
+             f"suite names each when it runs): {line_caps_text(line_caps)}" if line_caps else "")
+          + (f", api {'core cases ' if tiers_on else ''}also on: {', '.join(extra)} (--api-extra-core)"
+             if extra else "")
+          + extra_ignored_text(plan, names)
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else "")
           + (pressure_header(plan) if "pressure" in names else ""))

@@ -466,6 +466,84 @@ class ApiCaseSelection(unittest.TestCase):
         ctx = _ctx(plan=plan, added=lambda m: True)
         self.assertIsNone(api.case_selection(ctx, "fam:1b").tiers)
 
+    @staticmethod
+    def line_plan(caps: dict, extra: list | None = None) -> SimpleNamespace:
+        """A plan whose Test models line caps these models (plan.line_api_caps),
+        and with these --api-extra-core models (plan.api_extra)."""
+        return SimpleNamespace(line_api_caps=lambda: dict(caps), api_extra=lambda: list(extra or []),
+                               api_capped=lambda: set())
+
+    def test_a_line_runs_the_core_cases_on_a_familys_later_models(self) -> None:
+        """A Test models line's models are all required (ctx.added), so each
+        runs every case, but a later model of a family (plan.line_api_caps):
+        its core cases, the job's sensitive cases and the changed modules
+        ("core"), or, one of the nightly's api list, the response shape
+        module's cases and the changed modules alone ("shape"). Its
+        left-out cases name the line, and the log names its cut as it
+        runs (selection_note)."""
+        plan = self.line_plan({"b:2b": "core", "c:3b": "shape"})
+        for label, sensitive in (("linux-xrt-portable", []), ("windows-xrt", ["--sensitive", "os"])):
+            with self.subTest(label=label):
+                ctx = _ctx(label=label, plan=plan, added=lambda m: True)
+                self.assertEqual(api.case_selection(ctx, "a:1b").args(), EVERY_CI_TIER)
+                self.assertEqual(api.selection_note(api.case_selection(ctx, "a:1b")), "")
+                core = api.case_selection(ctx, "b:2b")
+                self.assertEqual(core.args(), ["--tier", "core"] + sensitive)
+                self.assertEqual((core.why, core.partial, core.only_modules), (api.LINE_CORE_WHY, True, None))
+                self.assertTrue(core.runs_usage("core"))
+                self.assertEqual(api.selection_note(core), "the core cases, the sensitive ones and the changed "
+                                 "modules: a later model of its family on the Test models line (mark it (full api) "
+                                 "on the line for every case)")
+                shape = api.case_selection(ctx, "c:3b")
+                self.assertEqual(shape.args(),
+                                 ["--tier", "core,variant"] + sensitive + ["--modules", "test_response_shape"])
+                self.assertEqual((shape.why, shape.capped_why, shape.partial), ("", api.LINE_CAPPED_WHY, True))
+                self.assertFalse(shape.runs_usage("core"))
+                self.assertTrue(api.selection_note(shape).startswith("test_response_shape and the changed modules: "))
+        # A broad change's capped pick is no line's: the header counts those.
+        broad = api.CaseSelection(["core", "variant"], None, [], list(api.API_CAPPED_MODULES), partial=True)
+        self.assertEqual(api.selection_note(broad), "")
+        # The modules the change edits run every case on both.
+        ctx = _ctx(label="windows-xrt", plan=plan, added=lambda m: True, api_modules=["test_errors"])
+        self.assertEqual(api.case_selection(ctx, "b:2b").args(),
+                         ["--tier", "core", "--sensitive", "os", "--all-tiers", "test_errors"])
+        self.assertEqual(api.case_selection(ctx, "c:3b").args(),
+                         ["--tier", "core,variant", "--sensitive", "os", "--modules",
+                          "test_response_shape,test_errors", "--all-tiers", "test_errors"])
+        # Once the merge queue is live, the shape cap takes the job's tiers.
+        with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
+            self.assertEqual(api.case_selection(_ctx(label="windows-xrt", plan=plan, added=lambda m: True),
+                                                "c:3b").tiers, ["core"])
+        # The rollback switch: every case.
+        for extra, env in (({"case_tiers": False}, {}), ({}, {"FLM_CASE_TIERS": "off"})):
+            with self.subTest(extra=extra, env=env), mock.patch.dict(os.environ, env):
+                ctx = _ctx(plan=plan, added=lambda m: True, **extra)
+                for model in ("b:2b", "c:3b"):
+                    self.assertEqual(api.case_selection(ctx, model).args(), EVERY_CI_TIER)
+
+    def test_an_extra_model_runs_its_core_and_sensitive_cases_on_any_tier(self) -> None:
+        """--api-extra-core (plan.api_extra): the core cases and the job's
+        sensitive ones, on the pr and full tiers (the scheduled nightly's
+        Windows XRT job too); the job's other models keep theirs."""
+        plan = self.line_plan({}, ["x:4b"])
+        for tier in ("pr", "full"):
+            for label, sensitive in (("windows-xrt", ["--sensitive", "os"]), ("linux-xrt-portable", [])):
+                with self.subTest(tier=tier, label=label):
+                    sel = api.case_selection(_ctx(tier=tier, label=label, plan=plan), "x:4b")
+                    self.assertEqual(sel.args(), ["--tier", "core"] + sensitive)
+                    self.assertEqual((sel.why, sel.partial), (api.EXTRA_CORE_WHY, True))
+                    self.assertTrue(sel.runs_usage("core"))
+                    self.assertEqual(api.selection_note(sel), "the core cases and the sensitive ones "
+                                                              "(--api-extra-core)")
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+            ctx = _ctx(tier="full", label="windows-xrt", sensitive={"os"}, plan=plan)
+            self.assertEqual(api.case_selection(ctx, "x:4b").args(), ["--tier", "core", "--sensitive", "os"])
+            self.assertEqual(api.case_selection(ctx, "qwen3:0.6b").args(), EVERY_CI_TIER)
+            self.assertEqual(api.case_selection(ctx, "qwen3:4b").why, api.NIGHTLY_WINDOWS_WHY)
+        self.assertEqual(api.case_selection(_ctx(tier="full", plan=plan), "y:1b").args(), EVERY_CI_TIER)
+        self.assertEqual(api.case_selection(_ctx(tier="full", plan=plan, case_tiers=False), "x:4b").args(),
+                         EVERY_CI_TIER)
+
     def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
         """Windows HIPEP is the only job of its backend, so it is that backend's
         primary package: the variant cases it alone can run on oga-hipep (the
@@ -990,6 +1068,32 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertEqual({why for (model, _), why in self.once_rows(ctx).items()},
                                  {api.ONCE_WHY.format(model="second:2b")})
 
+    def test_a_lines_capped_model_leaves_out_the_cases_of_scope_once(self) -> None:
+        """Every model of a Test models line is added, but a capped one
+        runs fewer cases: it anchors none of scope once, and leaves out
+        those an earlier model ran, as any model does; its other left-out
+        cases name the line (LINE_CORE_WHY)."""
+        cases = self.selecting_run_all(self.ONCE_CASES)
+        models = ["first:1b", "second:2b", "third:3b"]
+        plan = SimpleNamespace(suite=lambda name: list(models), api_capped=lambda: set(),
+                               model=lambda m: SimpleNamespace(always_thinks=False, reasoning_budget=None),
+                               line_api_caps=lambda: {"first:1b": "core", "third:3b": "core"})
+        ctx, argv = self._run_models(cases, models, plan=plan, added=lambda m: True, label="linux-xrt-portable")
+        self.assertEqual(argv["first:1b"][-2:], ["--tier", "core"])
+        self.assertNotIn("--skip-once", argv["first:1b"])
+        self.assertEqual(argv["second:2b"][-2:], EVERY_CI_TIER)
+        once = sorted(n for n, (_, scope) in self.ONCE_CASES.items() if scope == "once")
+        self.assertEqual(argv["third:3b"][-2:], ["--skip-once", ",".join(once)])
+        self.assertEqual(self.once_rows(ctx), {("third:3b", n): api.ONCE_WHY.format(model="second:2b")
+                                               for n in once})
+        for model in ("first:1b", "third:3b"):
+            with self.subTest(model=model):
+                self.assertEqual({d["why"] for d in ctx.deselected if d["model"] == model}
+                                 - {api.ONCE_WHY.format(model="second:2b")}, {api.LINE_CORE_WHY})
+        self.assertFalse([d for d in ctx.deselected if d["model"] == "second:2b"])
+        # The usage script is core: every model runs it.
+        self.assertEqual(sorted({r.model for r in ctx.results if r.case.startswith("usage.")}), models)
+
     def test_an_added_model_and_a_changed_module_run_every_case(self) -> None:
         cases = self.selecting_run_all(self.ONCE_CASES)
         ctx, argv = self._run_models(cases, ["a:1b", "new:2b", "c:3b"], added=lambda m: m == "new:2b")
@@ -1193,6 +1297,52 @@ class ApiCaseSelection(unittest.TestCase):
                   "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
                   "deselected": ctx.deselected}
         self.assertIn("api capped on 1 models of a broad change", harness.render_markdown(report))
+
+    def test_a_lines_capped_models_report_their_left_out_cases_apart(self) -> None:
+        """On the real modules: a line's core-capped model leaves out its
+        variant and full cases with LINE_CORE_WHY; a shape-capped one the
+        other modules' with LINE_CAPPED_WHY; an extra model with
+        EXTRA_CORE_WHY. The summary counts each apart from the tiers'."""
+        from npu_test import harness
+        run_all = API_TESTS / "run_all.py"
+        every = api.list_cases(run_all, [])
+        ctx = _ctx(label="windows-xrt", deselected=[], added=lambda m: True,
+                   plan=self.line_plan({"core:1b": "core", "shape:2b": "shape"}, ["extra:3b"]))
+        sensitive = set(api.list_cases(run_all, ["--sensitive", "os"]))
+        for model in ("core:1b", "shape:2b", "extra:3b"):
+            sel = api.case_selection(ctx, model)
+            picked = api.list_cases(run_all, sel.args())
+            run_modules = None if sel.only_modules is None else set(sel.only_modules) | set(sel.modules)
+            api.deselect(ctx, model, every, picked, run_modules, sel.why, capped_why=sel.capped_why)
+            self.assertFalse(sensitive - set(picked) - {n for n in sensitive if run_modules is not None
+                                                        and n.split(".")[0] not in run_modules})
+        for d in ctx.deselected:
+            module = d["case"].split(".")[0]
+            with self.subTest(model=d["model"], case=d["case"]):
+                if d["tier"] == "manual":
+                    self.assertEqual(d["why"], api.MANUAL_WHY)
+                elif d["model"] == "core:1b":
+                    self.assertNotEqual(d["tier"], "core")
+                    self.assertEqual(d["why"], api.LINE_CORE_WHY)
+                elif d["model"] == "extra:3b":
+                    self.assertEqual(d["why"], api.EXTRA_CORE_WHY)
+                elif module == "test_response_shape":
+                    self.assertEqual(d["why"], f"{d['tier']} tier")
+                else:
+                    self.assertEqual(d["why"], api.LINE_CAPPED_WHY)
+        self.assertTrue(api.LINE_CORE_WHY.startswith(api.LINE_PREFIX))
+        self.assertTrue(api.LINE_CAPPED_WHY.startswith(api.LINE_PREFIX))
+        self.assertTrue(api.EXTRA_CORE_WHY.startswith(api.EXTRA_PREFIX))
+        report = {"label": "l", "tier": "pr", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": ctx.deselected}
+        summary = harness.render_markdown(report)
+        self.assertIn("api capped on 2 later models of their family on the Test models line and api core cases only "
+                      "on 1 extra models (results.json", summary)
+        # Only the shape-capped model's response shape cases are left to another tier.
+        left = {d["case"] for d in ctx.deselected if d["why"].endswith(" tier")}
+        self.assertTrue(all(n.startswith("test_response_shape.") for n in left))
+        self.assertEqual(f" {len(left)} cases left to another tier" in summary, bool(left))
 
     def test_the_nightly_measures_device_load_on_windows_xrt_and_hipep(self) -> None:
         """The #1160 guard (test_device_load.activity_belongs_to_the_serving_process)

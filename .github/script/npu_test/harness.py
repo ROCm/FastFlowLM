@@ -41,9 +41,12 @@ the same with the API tests' once cases (suites/api.py). The tier gates
 nothing on the install and full tiers, whose own selection (plan.py, the
 suites' install checks) is unchanged. A model the change adds
 (--required-models) runs every case, whatever its tier and scope: its own
-pull request is where it is tested in full. A case whose suite says the
-change touches what it runs (case.gate(changed=True)) runs whatever its
-tier.
+pull request is where it is tested in full (the api suite's own cases
+too, but for a later model of a family on a Test models line, which runs
+a part of them: its core cases, or only the response shape module for
+one the nightly tests in full; suites/api.py case_selection). A case
+whose suite says the change touches what it runs
+(case.gate(changed=True)) runs whatever its tier.
 --case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
 switch) turns the selection off, and every tier runs every case its suites
 reach, as before tiers. A case other than core calls case.gate() first,
@@ -531,6 +534,13 @@ def render_markdown(report: dict) -> str:
         # for that reason, not their tier: counted by model on their own.
         capped = sorted({d.get("model") for d in report["deselected"]
                          if str(d.get("why", "")).startswith("broad change:")})
+        # So do a Test models line's later models of a family
+        # (plan.line_api_caps; suites/api.py LINE_PREFIX) and the models a
+        # job adds for their api core cases (EXTRA_PREFIX).
+        line = sorted({d.get("model") for d in report["deselected"]
+                       if str(d.get("why", "")).startswith("Test models line:")})
+        extra = sorted({d.get("model") for d in report["deselected"]
+                        if str(d.get("why", "")).startswith("extra core:")})
         # The nightly's Windows XRT job leaves most api models' variant and
         # full cases to its Linux XRT job (suites/api.py NIGHTLY_WINDOWS_WHY),
         # not to another tier: counted on their own.
@@ -538,7 +548,7 @@ def render_markdown(report: dict) -> str:
         # A case of scope once ran in this job, with another model.
         once = {(d.get("suite"), d.get("case")) for d in report["deselected"]
                 if str(d.get("why", "")).startswith("scope once:")}
-        apart = ("broad change:", "nightly: Linux XRT", "scope once:")
+        apart = ("broad change:", "nightly: Linux XRT", "scope once:", "Test models line:", "extra core:")
         rows = [d for d in report["deselected"] if not str(d.get("why", "")).startswith(apart)]
         cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in rows}
         manual = sum(1 for tier in cases.values() if tier == "manual")
@@ -553,6 +563,10 @@ def render_markdown(report: dict) -> str:
             left.append(f"{len(once)} cases of scope once run with one model only")
         if capped:
             left.append(f"api capped on {len(capped)} models of a broad change")
+        if line:
+            left.append(f"api capped on {len(line)} later models of their family on the Test models line")
+        if extra:
+            left.append(f"api core cases only on {len(extra)} extra models")
         lines[-2] += f" {' and '.join(left)} (results.json lists them)."
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:

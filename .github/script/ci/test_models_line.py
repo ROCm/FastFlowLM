@@ -207,6 +207,55 @@ print(time.perf_counter() - start, tags[-2] == ["a" + "!" * 100000 + "b"], tags[
         self.assertLess(float(seconds), 5)
         self.assertEqual((long_tag, last.strip()), ("True", "['a:1']"))
 
+    def test_a_full_api_mark(self):
+        """"(full api)" after a tag marks it: its model keeps the whole api
+        contract wherever it stands on the line (line_api_table)."""
+        items = changes.models_line_marked_tags
+        self.assertEqual(items("Test models: qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b (Full-API)"),
+                         [("qwen3.5:2b", False), ("qwen3.5:4b", True), ("qwen3.5:9b", True)])
+        for line in ("- **Test models:** `qwen3.5:2b`, `qwen3.5:4b` (full api)",
+                     "Test models: qwen3.5:2b qwen3.5:4b(full api)",
+                     "Test models: qwen3.5:2b, qwen3.5:4b ( FULL_API )",
+                     "Test models: qwen3.5:2b, **qwen3.5:4b (full api)**",
+                     "> Test models: qwen3.5:2b, qwen3.5:4b, (fullapi).",
+                     "Test models: qwen3.5:2b, qwen3.5:4b (full\tapi)"):
+            with self.subTest(line=line):
+                self.assertEqual(items(f"Intro\n\n{line}\nOutro"), [("qwen3.5:2b", False), ("qwen3.5:4b", True)])
+        # The tags are as without the marks; a tag marked at one of its places is marked.
+        self.assertEqual(self.tags("Test models: a:1 (full api), b:1"), ["a:1", "b:1"])
+        self.assertEqual(items("Test models: a:1, b:1\n- Test models: c:1, a:1 (full api)"),
+                         [("a:1", True), ("b:1", False), ("c:1", False)])
+        self.assertIsNone(items("<!-- Test models: a:1 (full api) -->"))
+        # A mark that follows no model of its line is an error.
+        for body in ("Test models: (full api) a:1", "Test models: a:1 (full api) (full api)",
+                     "Test models: (full api)", "Test models: a:1\nTest models: (full api), b:1"):
+            with self.subTest(body=body):
+                with self.assertRaises(changes.ModelsLineError) as cm:
+                    items(body)
+                self.assertEqual(cm.exception.kind, "mark")
+                self.assertIn('qwen3.5:2b, qwen3.5:4b (full api)"', str(cm.exception))
+        # Any other words in brackets are tags, as before: no model of the catalog.
+        self.assertEqual(items("Test models: a:1 (full), b:1 (api)"),
+                         [("a:1", False), ("full", False), ("b:1", False), ("api", False)])
+
+    def test_marks_read_in_linear_time(self):
+        script = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import changes
+bodies = ["Test models: a:1 " + "(" * 100000, "Test models: a:1 " + "( " * 50000,
+          "Test models: a:1 (" + " " * 100000 + "full" + "_" * 100000 + "apix",
+          "Test models: a:1 " + "(full" * 30000, "Test models: " + "a:1 (full api) " * 20000]
+start = time.perf_counter()
+items = [changes.models_line_marked_tags(body) for body in bodies]
+print(time.perf_counter() - start, items[-1])
+"""
+        res = subprocess.run([sys.executable, "-c", script, str(HERE)], capture_output=True, text=True, timeout=60,
+                             check=True)
+        seconds, last = res.stdout.split(" ", 1)
+        self.assertLess(float(seconds), 5)
+        self.assertEqual(last.strip(), "[('a:1', True)]")
+
     def test_a_line_without_models_is_an_error(self):
         for body in ("Test models:", "Test models: `` , ;", "Test models: a:1\n**Test models:**"):
             with self.subTest(body=body):
@@ -272,8 +321,9 @@ class Outputs(unittest.TestCase):
                     out = d.outputs()
                     self.assertEqual(out, plain.outputs())
                     self.assertEqual({k: v for k, v in out.items() if k.startswith("test_models")},
-                                     dict.fromkeys(("test_models_list", "test_models", "test_models_hipep",
-                                                    "test_models_source", "test_models_bench"), ""))
+                                     dict.fromkeys(("test_models_list", "test_models", "test_models_api",
+                                                    "test_models_hipep", "test_models_source",
+                                                    "test_models_bench"), ""))
         self.assertTrue(cat)
 
     def test_with_a_line(self):
@@ -292,6 +342,40 @@ class Outputs(unittest.TestCase):
         for key, value in plain.outputs().items():
             if key != "summary" and not key.startswith("test_models"):
                 self.assertEqual(out[key], value, key)
+
+    def test_the_marks_and_the_api_line(self):
+        """test_models_list holds the line's marks (the merge queue's check
+        compares them); test_models_api marks the NPU models that keep the
+        whole api contract wherever they stand: marked, new, or with an
+        edited catalog entry."""
+        d = decision(new_models=["qwen3.5-dflash2:9b"])
+        with_line(d, "Test models: qwen3.5:2b, QWEN3.5:4b (full api), qwen3.5:9b, qwen3.5-oga-hipep:9b (full api)")
+        out = d.outputs()
+        self.assertEqual(d.test_full_api, ["qwen3.5:4b", "qwen3.5-oga-hipep:9b"])
+        self.assertEqual(out["test_models_list"], "qwen3.5:2b,qwen3.5:4b+api,qwen3.5:9b,qwen3.5-oga-hipep:9b+api")
+        self.assertEqual(out["test_models"], "qwen3.5:2b,qwen3.5:4b,qwen3.5:9b,qwen3.5-dflash2:9b")
+        self.assertEqual(out["test_models_api"], "qwen3.5:2b,qwen3.5:4b+api,qwen3.5:9b,qwen3.5-dflash2:9b+api")
+        self.assertIn("names qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b, qwen3.5-oga-hipep:9b (full api), and "
+                      "qwen3.5-dflash2:9b comes with new weights", " ".join(d.reasons))
+        # A new model the line names is marked there too, but not in the list.
+        d = with_line(decision(new_models=["qwen3.5:9b"]), "Test models: qwen3.5:2b, qwen3.5:9b")
+        self.assertEqual((d.outputs()["test_models_list"], d.outputs()["test_models_api"]),
+                         ("qwen3.5:2b,qwen3.5:9b", "qwen3.5:2b,qwen3.5:9b+api"))
+        # So is one whose catalog entry the change edits (its tools, thinking
+        # or context fields are what api checks); an edited one it does not
+        # list adds nothing.
+        d = with_line(decision(edited_models={"qwen3.5:9b", "qwen3:0.6b", "qwen3.5-oga-hipep:9b"}),
+                      "Test models: qwen3.5:2b, qwen3.5:9b, qwen3.5:4b, qwen3.5-oga-hipep:9b")
+        self.assertEqual((d.outputs()["test_models_list"], d.outputs()["test_models_api"]),
+                         ("qwen3.5:2b,qwen3.5:9b,qwen3.5:4b,qwen3.5-oga-hipep:9b",
+                          "qwen3.5:2b,qwen3.5:9b+api,qwen3.5:4b"))
+
+    def test_the_marks_mirror_npu_test(self):
+        from npu_test.plan import API_LINE_FULL_MARK, SUITE_MODELS
+        self.assertEqual(changes.FULL_API_MARK, API_LINE_FULL_MARK)
+        self.assertEqual(list(changes.NIGHTLY_API_MODELS), SUITE_MODELS["api"]["full"])
+        # No model id can hold the mark.
+        self.assertFalse(changes.MODEL_ID.fullmatch("qwen3.5:4b" + changes.FULL_API_MARK))
 
     def test_the_benches_bench_the_listed_picks(self):
         class Sel:
@@ -519,6 +603,85 @@ class Report(unittest.TestCase):
         self.assertTrue(rows[0].endswith("| `lfm3:1.7b` |"))
 
 
+    def test_api_on_a_familys_later_models(self):
+        """line_api_table: of each family on the line (models_npu, in its
+        order), the first, the marked, the new and the edited models run the
+        whole api contract and the later ones its core cases (one of the
+        nightly's api list the response shape), draft models, models of no
+        chat suite and oga-hipep ones aside; only where the XRT jobs run
+        api."""
+        cat = model_list(**ENTRIES, **{
+            "nemotron3.5-bolt__e4b": ("gemma4e", 4, {"asr": True}),
+            "gemma4-mtp__e4b": ("gemma4e-dflash", 0.16, {"base_model": "gemma4-it:e4b",
+                                                         "files": ["config.json", "mtp_weight.q4nx"]}),
+            "nemotron3.5-bolt-dflash__e4b": ("gemma4e-dflash", 0.27, {"base_model": "gemma4-it:e4b",
+                                                                      "files": ["dflash_weight.q4nx"]}),
+            "qwen3.5-dflash2__4b": ("qwen3.5-dflash2", 0.6, {"base_model": "qwen3.5:4b"})})
+        body = ("Test models: gemma4-it:e4b, gemma4-it:e2b, gemma4-mtp:e4b, nemotron3.5-bolt:e4b, "
+                "nemotron3.5-bolt-dflash:e4b, qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:0.8b, d3:edge, d3:lite, "
+                "qwen3.5-oga-hipep:9b")
+        report = self.report(decision(new_models=["qwen3.5:9b"]), body, catalog=cat)
+        self.assertEqual(report["api_line"], [
+            {"family": "gemma4e", "full": ["gemma4-it:e4b"], "core": ["nemotron3.5-bolt:e4b"],
+             "shape": ["gemma4-it:e2b"]},
+            {"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"], "core": ["qwen3.5:0.8b"],
+             "shape": []}])
+        self.assertEqual(report["full_api"], ["qwen3.5:4b"])
+        # An oga-hipep model listed first stands for nothing on the XRT jobs.
+        report = self.report(decision(), "Test models: qwen3.5-oga-hipep:9b, qwen3.5:4b, qwen3.5:9b")
+        self.assertEqual(report["api_line"], [{"family": "qwen3.5", "full": ["qwen3.5:4b"], "core": ["qwen3.5:9b"],
+                                               "shape": []}])
+        # Drafts of one kind each draft for their own target, and keep it all.
+        self.assertEqual(self.report(decision(), "Test models: qwen3.5-dflash2:4b, qwen3.5-dflash2:9b",
+                                     catalog=cat)["api_line"], [])
+        # A later model whose catalog entry the change edits keeps it too.
+        report = self.report(decision(edited_models={"qwen3.5:9b"}), "Test models: qwen3.5:2b, qwen3.5:9b, qwen3.5:4b")
+        self.assertEqual(report["api_line"], [{"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:9b"],
+                                               "core": ["qwen3.5:4b"], "shape": []}])
+        self.assertEqual(self.report(decision(edited_models={"qwen3.5:9b"}),
+                                     "Test models: qwen3.5:2b, qwen3.5:9b")["api_line"], [])
+        # No family with two models, no api suite, a verified swap: no rows.
+        self.assertEqual(self.report(decision(), "Test models: qwen3.5:4b, gemma4-it:e2b")["api_line"], [])
+        self.assertEqual(self.report(decision(suites={"chat"}), "Test models: qwen3.5:2b, qwen3.5:4b")["api_line"],
+                         [])
+        d = with_line(decision(), "Test models: qwen3.5:2b, qwen3.5:4b")
+        d.skip_for_swap()
+        self.assertEqual(changes.models_line_report(d, changes.load_catalog(CATALOG), None)["api_line"], [])
+        # The dev kit stages: its suites may add api.
+        d = decision(suites={"chat"}, devkit_areas={"dll"}, devkit_families={"qwen3.5"})
+        self.assertTrue(d.devkit_stage())
+        self.assertEqual(self.report(d, "Test models: qwen3.5:2b, qwen3.5:4b")["api_line"],
+                         [{"family": "qwen3.5", "full": ["qwen3.5:2b"], "core": ["qwen3.5:4b"], "shape": []}])
+
+    def test_the_table_is_what_each_job_caps(self):
+        """changes.py's table (line_api_table) is what npu_test's plan caps
+        on each XRT job (Plan.line_api_caps, from test_models_api), on the
+        real catalog: #1726's, #1727's and #1708's lines and others."""
+        import test_plan
+        text = (REPO / changes.MODEL_LIST).read_text(encoding="utf-8")
+        catalog = changes.load_catalog(text)
+        models = test_plan.runner_catalog(catalog)
+        for body, new, edited in (
+                ("Test models: gemma4-it:e4b, gemma4-it:e2b, gemma4-mtp:e4b, nemotron3.5-bolt:e4b", [], set()),
+                ("Test models: gemma4-it:e2b, gemma4-it:e4b", [], set()),
+                ("Test models: qwen3.5:2b, qwen3.5:4b, qwen3.5:9b", [], set()),
+                ("Test models: qwen3.5:2b, qwen3.5:4b, qwen3.5:9b", [], {"qwen3.5:9b"}),
+                ("Test models: qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b (full api)", [], set()),
+                ("Test models: qwen3.5-oga-hipep:9b, qwen3.5:9b, qwen3.5:0.8b, qwen3.5:2b", ["qwen3.5:0.8b"], set()),
+                ("Test models: qwen3.5:4b, qwen3.5-dflash2:4b, qwen3.5-dflash2:9b, qwen4-dflash2:35b-a3b, "
+                 "qwen4-lowmem-dflash2:35b-a3b", [], set()),
+                ("Test models: qwen4-lowmem:35b-a3b, qwen4:35b-a3b, d3:edge, d3:lite, qwen3:0.6b, qwen3:4b", [], set())):
+            d = with_line(decision(new_models=new, edited_models=edited), body, text)
+            table = changes.line_api_table(d.models_npu(), d.models_full_api(), catalog)
+            want = {m: depth for row in table for depth in ("core", "shape") for m in row[depth]}
+            for host in ("linux", "windows"):
+                with self.subTest(body=body, host=host):
+                    p = Plan(models, "pr", [], only_models=d.models_npu(), required=d.models_npu(), host_os=host,
+                             api_line=d.models_api())
+                    self.assertEqual(p.line_api_caps(), want)
+        self.assertEqual(want, {"qwen4:35b-a3b": "core", "qwen3:4b": "shape"})
+
+
 class CheckReport(unittest.TestCase):
     """The comment renders a pull request run's artifact: anyone's."""
 
@@ -537,6 +700,21 @@ class CheckReport(unittest.TestCase):
                   "items": [{"kind": "staged-kernel", "subject": "blob " + "a" * 40, "via": ["qwen3:0.6b"],
                              "cover": ["qwen3:0.6b"]}]}
         self.assertEqual(len(changes.check_models_report(staged, "devkit-stage")["items"]), 1)
+
+    def test_the_marks_and_the_api_table(self):
+        d = decision()
+        with_line(d, "Test models: qwen3.5:2b, qwen3.5:9b (full api), qwen3.5:4b, gemma4-it:e4b, gemma4-it:e2b")
+        report = changes.check_models_report(json.loads(json.dumps(
+            changes.models_line_report(d, changes.load_catalog(CATALOG), None))), "changes")
+        self.assertEqual(report["full_api"], ["qwen3.5:9b"])
+        self.assertEqual(report["api_line"], [
+            {"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:9b"], "core": ["qwen3.5:4b"], "shape": []},
+            {"family": "gemma4e", "full": ["gemma4-it:e4b"], "core": [], "shape": ["gemma4-it:e2b"]}])
+        # A report of a branch from before them holds neither.
+        older = self.good()
+        del older["full_api"], older["api_line"]
+        self.assertEqual({k: v for k, v in changes.check_models_report(older, "changes").items()
+                          if k in ("full_api", "api_line")}, {"full_api": [], "api_line": []})
 
     def test_anything_else_fails(self):
         def bad(change):
@@ -567,6 +745,19 @@ class CheckReport(unittest.TestCase):
             "an untested reason": lambda r: r["items"].append(
                 {"kind": "untested", "subject": "qwen3:0.6b", "via": ["text"], "cover": []}),
             "an error kind": lambda r: r.update(error={"kind": "boom", "suggestions": []}),
+            "a mark in full_api": lambda r: r.update(full_api=["qwen3:0.6b+api"]),
+            "html in full_api": lambda r: r.update(full_api=["<b>:1"]),
+            "api_line not a list": lambda r: r.update(api_line="qwen3.5"),
+            "html in an api_line family": lambda r: r.update(api_line=[
+                {"family": "<b>x</b>", "full": [], "core": [], "shape": []}]),
+            "a newline in an api_line family": lambda r: r.update(api_line=[
+                {"family": "qwen3.5\n| x |", "full": [], "core": [], "shape": []}]),
+            "a field in an api_line row": lambda r: r.update(api_line=[
+                {"family": "qwen3.5", "full": [], "core": [], "shape": [], "note": "hi"}]),
+            "a model in an api_line row": lambda r: r.update(api_line=[
+                {"family": "qwen3.5", "full": ["@x:1"], "core": [], "shape": []}]),
+            "too many api_line rows": lambda r: r.update(api_line=[
+                {"family": "f", "full": [], "core": [], "shape": []}] * 101),
         }.items():
             with self.subTest(case=name):
                 bad(change)
@@ -607,6 +798,34 @@ class Comment(unittest.TestCase):
         # No HTML but the two comment lines; links only to the run.
         self.assertEqual([l for l in lines if "<" in l], lines[:2])
         self.assertEqual(re.findall(r"\]\((\S+)\)", body), ["https://github.com/ROCm/FastFlowLM/actions/runs/123"])
+
+    def test_the_marks_and_the_api_table(self):
+        d = with_line(decision(), "Test models: qwen3.5:2b, qwen3.5:4b, qwen3.5:9b (full api)")
+        report = changes.check_models_report(
+            json.loads(json.dumps(changes.models_line_report(d, changes.load_catalog(CATALOG), None))), "changes")
+        body = self.body(report)
+        # The record holds the line as test_models_list does: its order, its marks.
+        self.assertEqual(changes.comment_record(body)["models"], ["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b+api"])
+        self.assertIn("| Listed | `qwen3.5:2b`, `qwen3.5:4b`, `qwen3.5:9b` (full api) |", body)
+        self.assertIn("**api on a family's later models.**", body)
+        self.assertIn("| `qwen3.5` | `qwen3.5:2b`, `qwen3.5:9b` | `qwen3.5:4b` | none |", body)
+        self.assertIn("in its order or its (full api) marks too", body)
+        # No HTML but the two comment lines; links only to the run.
+        lines = body.splitlines()
+        self.assertEqual([l for l in lines if "<" in l], lines[:2])
+        self.assertEqual(re.findall(r"\]\((\S+)\)", body), ["https://github.com/ROCm/FastFlowLM/actions/runs/123"])
+        # A verified swap's run carries the record before it, marks and all,
+        # and says so when the line now differs in order or marks.
+        d.skip_for_swap()
+        carried = changes.check_models_report(
+            json.loads(json.dumps(changes.models_line_report(d, changes.load_catalog(CATALOG), None))), "changes")
+        swap = self.body(carried, previous=body)
+        self.assertEqual(changes.comment_record(swap)["models"], ["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b+api"])
+        self.assertIn("that run tested `qwen3.5:2b`, `qwen3.5:4b`, `qwen3.5:9b` (full api).", swap)
+        self.assertNotIn("The description now names", swap)
+        swap = self.body(carried, previous=body.replace("qwen3.5:9b+api", "qwen3.5:9b"))
+        self.assertIn("The description now names `qwen3.5:2b`, `qwen3.5:4b`, `qwen3.5:9b` (full api), which no run",
+                      swap)
 
     def test_no_line_and_a_line_that_cannot_be_used(self):
         body = self.body(None)
@@ -721,9 +940,24 @@ class Guard(unittest.TestCase):
                                         sleep=sleeps.append, clock=lambda: next(clock))
         return why, sleeps
 
-    def test_the_same_list_in_any_order(self):
+    def test_the_same_list_in_the_same_order_with_the_same_marks(self):
         api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b,qwen3.5-dflash2:9b")]])
-        self.assertEqual(self.guard(api, ["qwen3.5-dflash2:9b", "qwen3.5:2b"]), (None, []))
+        self.assertEqual(self.guard(api, ["qwen3.5:2b", "qwen3.5-dflash2:9b"]), (None, []))
+        api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b,qwen3.5:4b+api")]])
+        self.assertEqual(self.guard(api, ["qwen3.5:2b", "qwen3.5:4b+api"]), (None, []))
+        # The order and the marks pick the models whose whole api contract
+        # runs (line_api_table): another order, a mark more or less, is
+        # another list (the record of a run before the marks has none).
+        for record, now in (("qwen3.5:2b,qwen3.5:4b", ["qwen3.5:4b", "qwen3.5:2b"]),
+                            ("qwen3.5:2b,qwen3.5:4b", ["qwen3.5:2b", "qwen3.5:4b+api"]),
+                            ("qwen3.5:2b,qwen3.5:4b+api", ["qwen3.5:2b", "qwen3.5:4b"])):
+            with self.subTest(record=record, now=now):
+                why, _ = self.guard(FakeApi(HEAD, [[comment(HEAD, record)]]), now)
+                self.assertTrue(why.startswith(self.LEAD))
+                self.assertIn("the order and the (full api) marks count", why)
+        why, _ = self.guard(FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b,qwen3.5:4b")]]), ["qwen3.5:2b", "qwen3.5:4b+api"])
+        self.assertIn("tested qwen3.5:2b, qwen3.5:4b, and its description now names qwen3.5:2b, qwen3.5:4b (full api)",
+                      why)
 
     def test_another_list(self):
         api = FakeApi(HEAD, [[comment(HEAD, "qwen3.5:2b")]])
@@ -818,6 +1052,51 @@ class Cli(unittest.TestCase):
         self.assertEqual((out["test_models_list"], out["test_models"]), ("qwen3:0.6b", "qwen3:0.6b"))
         self.assertEqual(report["list"], ["qwen3:0.6b"])
         self.assertIn("changes: Test models: not covered: | panel `server`", res.stdout)
+
+    def test_a_line_with_marks(self):
+        res, report = self.run_cli("Test models: qwen3.5:2b, qwen3.5:4b, qwen3.5:9b (full api), gemma4-it:e2b",
+                                   "--event", "pull_request")
+        out = outputs_of(res.stdout)
+        self.assertEqual((out["test_models_list"], out["test_models_api"]),
+                         ("qwen3.5:2b,qwen3.5:4b,qwen3.5:9b+api,gemma4-it:e2b",
+                          "qwen3.5:2b,qwen3.5:4b,qwen3.5:9b+api,gemma4-it:e2b"))
+        self.assertEqual(out["test_models"], "qwen3.5:2b,qwen3.5:4b,qwen3.5:9b,gemma4-it:e2b")
+        self.assertEqual((report["full_api"], report["api_line"]),
+                         (["qwen3.5:9b"], [{"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:9b"],
+                                            "core": ["qwen3.5:4b"], "shape": []}]))
+        self.assertIn("changes: Test models: api on the qwen3.5 family: the whole contract on qwen3.5:2b, "
+                      "qwen3.5:9b; core cases on qwen3.5:4b\n", res.stdout)
+        # An annotation too, which the run's checks show before the comment.
+        self.assertIn("::notice title=Test models::api on the qwen3.5 family: the whole contract on qwen3.5:2b, "
+                      "qwen3.5:9b; core cases on qwen3.5:4b. Mark a later model \"(full api)\" on the line for its "
+                      "whole contract.\n", res.stdout)
+        self.assertEqual(res.stdout.count("::notice title=Test models::"), 1)
+        res, report = self.run_cli("Test models: qwen3.5:2b (full api) (full api)", "--event", "pull_request",
+                                   check=False)
+        self.assertEqual((res.returncode, report["error"]["kind"]), (1, "mark"))
+        self.assertIn("a (full api) mark of it follows no model", changes.render_models_report(
+            changes.check_models_report(report, "changes")))
+
+    def test_the_cap_switch(self):
+        """--api-line-cap off (CI_API_LINE_CAP, through detect-changes): no
+        test_models_api, so the XRT jobs run the whole api contract on every
+        listed model, and the report shows no cap; the list and its marks,
+        which the merge queue's check compares, are as with it on."""
+        body = "Test models: qwen3.5:2b, qwen3.5:4b, qwen3.5:9b (full api)"
+        on, on_report = self.run_cli(body, "--event", "pull_request", "--api-line-cap", "on")
+        self.assertEqual(outputs_of(on.stdout), outputs_of(self.run_cli(body, "--event", "pull_request")[0].stdout))
+        off, report = self.run_cli(body, "--event", "pull_request", "--api-line-cap", "off")
+        out = outputs_of(off.stdout)
+        self.assertEqual((out["test_models_list"], out["test_models"], out["test_models_api"]),
+                         ("qwen3.5:2b,qwen3.5:4b,qwen3.5:9b+api", "qwen3.5:2b,qwen3.5:4b,qwen3.5:9b", ""))
+        self.assertEqual((report["full_api"], report["api_line"], on_report["api_line"][0]["core"]),
+                         (["qwen3.5:9b"], [], ["qwen3.5:4b"]))
+        self.assertNotIn("changes: Test models: api on the", off.stdout)
+        self.assertNotIn("::notice title=Test models::", off.stdout)
+        self.assertIn("every case of api too (the api line cap is off", off.stdout)
+        self.assertEqual({k: v for k, v in out.items() if k not in ("test_models_api", "summary")},
+                         {k: v for k, v in outputs_of(on.stdout).items() if k not in ("test_models_api", "summary")})
+        self.assertNotEqual(cli("--api-line-cap", "maybe", check=False).returncode, 0)
 
     def test_off_a_pull_request_the_line_is_not_read(self):
         res, report = self.run_cli("Test models: qwen3:0.6b", "--event", "push")
@@ -1091,7 +1370,7 @@ class StagedSelection(unittest.TestCase):
     """devkit_stage.py --test-models beyond the staged kernels: the panel and
     the suites' own models of the suites a staged run adds, the models it
     requires so that each staged engine loads once, and the listed models no
-    product test job loads (models_line_items)."""
+    product test job loads (devkit_stage.models_line_items)."""
 
     def items(self, outputs: dict, listed: list, panel: str = "", product: str = "none",
               unpicked: tuple = (), every: bool = False) -> dict:
@@ -1257,6 +1536,46 @@ class Workflow(unittest.TestCase):
     def part_runs(self, jid: str) -> str:
         source = job(jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
         return " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+
+    def test_the_xrt_jobs_hand_the_line_to_the_api_suite(self):
+        """test-models-api reaches the api suite of the jobs that run it,
+        the XRT ones, as their api-line; the HRX jobs run no api."""
+        for jid in PORTABLE:
+            block = job(jid)
+            with self.subTest(job=jid):
+                if "hrx" in jid:
+                    self.assertNotIn("api-line:", block)
+                    continue
+                expr = step_with(block, "api-line")
+                self.assertEqual(expr, "${{ needs.changes.outputs.test-models-api }}")
+                listed = {**LIST, "test-models-api": "qwen3.5-dflash2:9b+api,qwen3.5:2b"}
+                self.assertEqual(tmq.text(tmq.evaluate(expr, ctx(listed))), "qwen3.5-dflash2:9b+api,qwen3.5:2b")
+                self.assertEqual(tmq.text(tmq.evaluate(expr, ctx({}))), "")
+        self.assertEqual(tmq.read(WORKFLOW).count("api-line: ${{ needs.changes.outputs.test-models-api }}"), 2)
+        self.assertIn("      test-models-api: ${{ steps.detect.outputs.test-models-api }}\n", job("changes"))
+        self.assertIn("  test-models-api:\n", tmq.read(DETECT))
+
+    @unittest.skipUnless(tmq.BASH, "needs bash")
+    def test_the_api_line_cap_switch(self):
+        """CI_API_LINE_CAP reaches changes.py through detect-changes as
+        --api-line-cap off when the variable is "off", and not otherwise:
+        changes.py then leaves test-models-api empty."""
+        expr = step_with(tmq.step(job("changes"), "Detect changes"), "api-line-cap")
+        self.assertEqual(expr, "${{ vars.CI_API_LINE_CAP }}")
+        action = tmq.read(DETECT)
+        self.assertIn("  api-line-cap:\n", action)
+        self.assertIn("API_LINE_CAP: ${{ inputs.api-line-cap }}", action)
+        line = 'if [ "${API_LINE_CAP}" = "off" ]; then extra+=(--api-line-cap off); fi'
+        self.assertIn(f"        {line}\n", action)
+        for value, want in ((None, ""), ("", ""), ("on", ""), ("off", "--api-line-cap off"), ("OFF", "")):
+            with self.subTest(value=value):
+                c = tmq.context("pull_request", variables={} if value is None else {"CI_API_LINE_CAP": value})
+                cap = tmq.text(tmq.evaluate(expr, c))
+                res = subprocess.run([tmq.BASH, "-e", "-c", f'extra=(); {line}; echo "${{extra[*]}}"'],
+                                     env={**os.environ, "API_LINE_CAP": cap}, capture_output=True, text=True,
+                                     check=True)
+                self.assertEqual(res.stdout.strip(), want)
+        self.assertIn("    value: ${{ steps.changes.outputs.test_models_api }}\n", tmq.read(DETECT))
 
     def test_a_part_runs_with_a_listed_model_and_without_the_panels_split(self):
         from npu_test.run import part_suites

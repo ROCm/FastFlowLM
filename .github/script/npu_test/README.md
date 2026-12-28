@@ -33,6 +33,8 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
 | `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails the nightly instead, as its merge queue entry runs the same panel (`changes.py` gives the stand-in panel, `model`, only without it) |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
+| `--api-line a,b+api` | A pull request's Test models line for the `api` suite (`changes.py` `test_models_api`): its models in order, `+api` after one that keeps the whole contract (marked `(full api)`, or added, with new weights or an edited catalog entry); on the pr tier the later models of a family but draft models run a part of it (see the Test models line below) |
+| `--api-extra-core a,b` | Chat models the `api` suite runs after its own, on any tier, with their core cases and the `--sensitive` ones; a model the backend does not serve (any, with `--backend`) or the suite runs anyway is left out, and the log header names each it leaves out, with why |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
@@ -201,11 +203,12 @@ Its runs, and its merge queue entry's, then test exactly those models of
 `src/model_list.json` and the ones the change adds or gives new weights, in
 the suites the change reaches: each test job passes them as `--models` and
 `--required-models`, so a chat model runs `chat`, `prefix_cache` and `api`
-(not on HRX), an audio model `asr` too, a decision model `decision`, an
-oga-hipep model Test Windows HIPEP's suites, and nothing else loads: no
-family, panel, kernel pick, smoke model or job's own model. A job none of
-whose models the list names tests nothing and passes (the model-extension
-jobs always do: their model is the extension's own, in no catalog). The
+(not on HRX; a family's later models on the line a part of it, below),
+an audio model `asr` too, a decision model `decision`, an oga-hipep model
+Test Windows HIPEP's suites, and nothing else loads: no family, panel,
+kernel pick, smoke model or job's own model. A job none of whose models
+the list names tests nothing and passes (the model-extension jobs always
+do: their model is the extension's own, in no catalog). The
 builds, the dev-kit staging and the swap are as without the line, so the
 listed models run on the staged binaries. `.github/script/ci/changes.py`
 ("The Test models line") still works out the usual selection, and the
@@ -224,8 +227,43 @@ The description is read when a run starts and an edit of it starts none, so
 after editing the line re-run the pull request's checks with Re-run all
 jobs (Re-run failed jobs keeps the changes job, and the list it read): the
 merge queue fails an entry whose list differs from the one its pull
-request's last run tested ("the test list changed after the last PR run;
-re-run the PR").
+request's last run tested, in its order or its marks too ("the test list
+changed after the last PR run; re-run the PR").
+
+In `api`, several models of one family on the line do not each run the
+whole contract, about 230 cases, mostly the same ones (#1726's four gemma4e
+and draft models took 23 to 26 minutes of each XRT job). The XRT jobs
+(`--api-line`, `changes.py`'s `test_models_api`) run it on the first model
+of each family on the line that the job runs, and on each later one the
+core cases, those sensitive to the job (`--sensitive`) and every case of
+the modules the change edits; one of the nightly's `api` list
+(`SUITE_MODELS`' full one), whose every case runs within a day, runs only
+`test_response_shape` and the edited modules (`plan.py`
+`API_LINE_FULL_MARK`, `line_api_caps`). The order is the author's: list
+first the model the change targets. A model the line marks `(full api)`
+keeps the whole contract wherever it stands, and so does one the change
+adds, gives new weights or whose catalog entry it edits (its tools,
+thinking, vision or context fields are what `api` checks):
+
+    Test models: qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b (full api)
+
+(#1708 listed `qwen3.5:2b` first but fixed `qwen3.5:4b` and `qwen3.5:9b`.)
+Every draft model (one with a `base_model`, of any draft family:
+`qwen3.5-dflash2:4b` and `:9b` each draft for their own target) keeps the
+contract too. A family's first model that a job cannot run (another
+backend's, larger than the runner holds, one that did not pull) leaves the
+contract to the next on that job. The other suites test every listed
+model as before, and the capped models' left-out cases say why in
+`results.json`. The changes job's summary and the pull request's comment
+name, family by family, the models that run the whole contract and the
+capped ones, and so does a notice on the run's checks, there while the
+test jobs still run (the comment comes when the run completes). An NPU
+job's log header names the capped ones as planned, and the `api` suite's
+log each one's cut when its turn comes. The repository variable
+`CI_API_LINE_CAP` set to `off` turns the cap off (the changes job passes
+`--api-line-cap off`, and `test_models_api` is empty): every listed model
+then runs the whole contract, as before (`.github/ci/manifest.yml` has
+the switch's dates).
 
 ## HIPEP bench
 
