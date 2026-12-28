@@ -208,6 +208,7 @@ bool Qwen3VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // The generation prompt ("<|im_start|>assistant\n") is how the next turn renders this reply's header: the whole prompt
     // is saved (trim 0). After a resume token_history is the slot's tokens, so the skip count below is the match length.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine
@@ -402,6 +403,15 @@ bool Qwen3VL_Flash::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
         }
     }
 
+    qwen3vl_image_payload_t image_payload;
+    std::vector<int> tokens;
+    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info)) {
+        return false;
+    }
+
+    // Validate full prompt + requested output budget BEFORE mutating pinned system prefix or live KV.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
+
     // Re-pin only when the system text actually changed (or is being set for
     // the first time). The initial state has pinned_system_text == "" and
     // system_tokens == 0, so the first request with a system prompt triggers
@@ -411,18 +421,6 @@ bool Qwen3VL_Flash::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     }
 
     this->_reset_turn();
-
-    qwen3vl_image_payload_t image_payload;
-    std::vector<int> tokens;
-    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info)) {
-        return false;
-    }
-
-    if (tokens.size() >= this->MAX_L) {
-        header_print("WARNING", "Prompt does not fit in the context window, stopping prefilling...");
-        meta_info.error_message = "Prompt does not fit in the context window: " + std::to_string(tokens.size()) + " tokens, the context length is " + std::to_string(this->MAX_L);
-        return false;
-    }
 
     // When a system prefix is pinned the engine's kv cache already holds those
     // tokens (restored by _reset_turn). Strip them from the front of `tokens`

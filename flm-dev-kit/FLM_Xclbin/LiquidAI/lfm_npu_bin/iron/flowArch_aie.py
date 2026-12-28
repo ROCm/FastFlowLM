@@ -52,7 +52,8 @@ def flow_arch(model_type: str = "LFM_2_6B"):
     k = 256
     GLU_SLICE = 1024
     dtype = np.dtype[bfloat16]
-    w_block_size = m * k * 5 // 8 // 2 
+    # one m x k weight block in bf16 words: Q4_K is 4.625 bits a weight, Q4_1 5 bits
+    w_block_size = 4736 // 2 if model_type == "LFM_2_5_2_6B" else m * k * 5 // 8 // 2
 
 
     with mlir_mod_ctx() as mctx:

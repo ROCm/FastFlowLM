@@ -119,6 +119,49 @@ void load_w16(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t
     dst.sync_to_device();
 }
 
+/// SHARE_W16 variant of load_w16: repacks pre-packed TEXT_W16 `.w16` tiles in RAM when present (d1:2b),
+/// else calls fill(dst) to pack BF16 weights directly into SHARE_W16 tiles (d1-omni:2b).
+template <typename F>
+void load_w16_share(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout,
+                    const std::string& key, bool is_glu, F&& fill) {
+    const size_t n_share = d1_acc16::w16_share_bytes(Din, Dout);
+    dst = bo_maker.create_bo_buffer<uint8_t>(n_share);
+    if (st.has_tensor(key)) {
+        const size_t n_old = d1_acc16::w16_bytes(Din, Dout);
+        const tensor_metadata m = st.get_tensor_metadata(key);
+        if (m.dtype != "U8" || m.byte_size != n_old)
+            throw std::runtime_error("d1_npu: tensor " + key + " is " + m.dtype + " of " + std::to_string(m.byte_size) +
+                                     " bytes, expected U8 of " + std::to_string(n_old));
+        buffer<uint8_t> tmp(n_old);
+        st.load_weights(tmp, key);
+        d1_acc16::repack_w16_to_share(dst.data(), tmp.data(), Din, Dout, is_glu);
+    } else {
+        fill(dst);
+    }
+    dst.sync_to_device();
+}
+
+/// SHARE_Q4_0 variant of load_w16: packs `.w16` (d1:2b) or BF16 weights (d1-omni:2b) into SHARE_Q4_0 in RAM.
+template <typename F>
+void load_q4_0(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout,
+               const std::string& key, bool is_glu, F&& fill) {
+    const size_t n_q4 = d1_acc16::q4_0_bytes(Din, Dout);
+    dst = bo_maker.create_bo_buffer<uint8_t>(n_q4);
+    if (st.has_tensor(key)) {
+        const size_t n_old = d1_acc16::w16_bytes(Din, Dout);
+        const tensor_metadata m = st.get_tensor_metadata(key);
+        if (m.dtype != "U8" || m.byte_size != n_old)
+            throw std::runtime_error("d1_npu: tensor " + key + " is " + m.dtype + " of " + std::to_string(m.byte_size) +
+                                     " bytes, expected U8 of " + std::to_string(n_old));
+        buffer<uint8_t> tmp(n_old);
+        st.load_weights(tmp, key);
+        d1_acc16::repack_w16_to_q4_0(dst.data(), tmp.data(), Din, Dout, is_glu);
+    } else {
+        fill(dst);
+    }
+    dst.sync_to_device();
+}
+
 inline std::vector<float> to_f32(const buffer<bf16>& b) {
     std::vector<float> v(b.size());
     const uint16_t* p = u16p(b.data());

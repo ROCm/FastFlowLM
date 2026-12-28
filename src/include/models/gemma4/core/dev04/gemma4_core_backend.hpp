@@ -18,11 +18,7 @@ inline constexpr std::uint32_t kCoreDecodeLimit = kCoreContextLimit - 1;
 /// \note Inline: AutoModel reads it while assembling the BackendContext,
 ///       before any engine exists.
 inline flm::backend::BackendTraits core_traits() {
-    flm::backend::BackendTraits traits;
-    traits.needs_npu_xclbin = false;
-    traits.supports_preemption = false;
-    traits.max_context_length = kCoreContextLimit;
-    return traits;
+    return flm::backend::make_core_traits(kCoreContextLimit);
 }
 
 flm::backend::BackendFactory core_factory();

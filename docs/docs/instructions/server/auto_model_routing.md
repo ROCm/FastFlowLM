@@ -65,6 +65,27 @@ flm serve auto --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b,gemma3-oga-hipep:4
 
 > **Cold-load boundaries.** Auto-routed requests never download models (`allow_pull = false`) and recheck local `Ready` status before device preparation or eviction; on a cold NPU model switch where an existing resident must be unloaded before opening the new NPU package, a concurrent external deletion of the new package after the readiness check cannot restore the already-unloaded resident.
 
+## Auto and the models already loaded
+
+A `model: "auto"` request does not unload a loaded chat model that **holds 8,192 cached tokens or more and was used in the last 15 minutes**. Loading the model again and reading the conversation again takes from seconds to minutes. This holds on both devices: a model that fits in the free slot but cannot stay loaded next to the other device's model is not loaded either.
+
+So an `auto` request then does one of three things:
+
+1. **Uses a loaded model** that can serve it, waiting in the queue if that model is busy.
+2. **Loads another model** next to it, when there is room for both (`--max-loaded-models 2`).
+3. **Is refused with `400`**, when no loaded model can serve it (for example, it has an image and the loaded model reads only text) and there is no room. The message names the model in use and says how long it is still protected.
+
+`auto` chooses again when a request gets its turn and the model chosen before the wait is not loaded, so a request that arrives during another conversation's first turn still gets an answer.
+
+A request that **names** a model keeps the higher limits (32,768 tokens, 1 hour): you asked for that model. `--hot-context-protect-tokens` and `--hot-context-idle-ttl` change both kinds of request (see the [CLI reference](../cli.md)). A saved KV cache (`--kv-spill-dir`) does not lift the protection for `auto`.
+
+Limits:
+
+- A weaker loaded model answers new `auto` requests for up to 15 minutes after its last use, even when a stronger one is installed. Every request on it restarts the 15 minutes.
+- The server counts the longest context the model still holds and when the model was last used, not when that conversation was last used. Short requests to the same model therefore keep it protected while it still holds the long conversation.
+- A model keeps a limited number of conversations (`--prefix-slots`: 8 by default, 4 for `oga-hipep`, at most 32). Once newer ones have pushed the long conversation out, its tokens no longer count, and an `auto` request may unload the model before the 15 minutes are over. That conversation was already to be read again; it now also waits for the model to load.
+- Below 8,192 cached tokens a conversation can still lose its model to an `auto` request.
+
 ## Discovery (`GET /v1/models`)
 
 When `--auto-model` is enabled:

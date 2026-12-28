@@ -204,6 +204,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "when it is loaded again, so a long system prompt + tools is not read again; empty: off. Kept only while the server runs")
             ("kv-spill-max-gb", po::value<double>(&parsed_args.kv_spill_max_gb)->default_value(8),
              "Serve: most GB the snapshots in --kv-spill-dir may take on disk; the least recently unloaded model's go first")
+            ("hot-context-protect-tokens", po::value<int>(&parsed_args.hot_context_protect_tokens)->default_value(32768),
+             "Serve: protect a resident model with at least N cached tokens from eviction when KV spill recovery is unavailable (0 disables). Requests for model \"auto\" use 8192, with or without recovery, unless this is set")
+            ("hot-context-idle-ttl", po::value<int>(&parsed_args.hot_context_idle_ttl)->default_value(3600),
+             "Serve: seconds of inactivity after which hot-context eviction protection expires (0 expires immediately). Requests for model \"auto\" use 900 unless this is set")
             ("img-pre-resize,r", po::value<int>(&parsed_args.img_pre_resize)->default_value(2),
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
@@ -302,6 +306,31 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.allow_request_half_close && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --allow-request-half-close is only supported with serve\n";
             return false;
+        }
+        if (!vm["hot-context-protect-tokens"].defaulted() &&
+            (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --hot-context-protect-tokens is only supported with serve\n";
+            return false;
+        }
+        if (parsed_args.hot_context_protect_tokens < 0) {
+            std::cerr << "Error: --hot-context-protect-tokens must be >= 0\n";
+            return false;
+        }
+        if (!vm["hot-context-idle-ttl"].defaulted() &&
+            (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --hot-context-idle-ttl is only supported with serve\n";
+            return false;
+        }
+        if (parsed_args.hot_context_idle_ttl < 0) {
+            std::cerr << "Error: --hot-context-idle-ttl must be >= 0\n";
+            return false;
+        }
+        // "auto" requests start from lower numbers; a value the operator sets holds for them too.
+        if (!vm["hot-context-protect-tokens"].defaulted()) {
+            parsed_args.auto_hot_context_protect_tokens = parsed_args.hot_context_protect_tokens;
+        }
+        if (!vm["hot-context-idle-ttl"].defaulted()) {
+            parsed_args.auto_hot_context_idle_ttl = parsed_args.hot_context_idle_ttl;
         }
 
         // WP-75: 'flm serve auto' is shorthand for 'flm serve --auto-model' (normalized before

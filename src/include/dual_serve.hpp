@@ -31,20 +31,33 @@ inline SettingsEligibility requested_settings(const program_args_t& args) {
 
 /// \brief the host memory a model was measured to need while it loads on this backend with these settings
 /// \param settings requested_settings() of the command line
-/// \param ctx_length the --ctx-len the server applies, -1 for each model's default
+/// \param device_class resolved device class ("npu", "gpu", "cpu", or empty)
+/// \param effective_ctx resolved context length for the model
 /// \return MiB; 0 when it was not measured, so the model can only be loaded alone
 inline std::uint64_t calibrated_peak_mib(const nlohmann::json& info, const flm::backend::BackendSelection& selection,
-                                         std::string_view frontend_provider, SettingsEligibility settings, int ctx_length) {
+                                         std::string_view frontend_provider, SettingsEligibility settings,
+                                         std::string_view device_class, long long effective_ctx) {
     settings.builtin_frontend = frontend_provider == flm::backend::kBuiltinProviderId;
     settings.builtin_backend = selection.provider == flm::backend::kBuiltinProviderId;
-    settings.has_device = !flm::backend::device_for_backend(selection.backend).empty();
-    settings.effective_ctx = flm::context_length_for(info, ctx_length);
+    settings.has_device = !device_class.empty();
+    settings.effective_ctx = effective_ctx;
     settings.default_ctx = info.value("default_context_length", 0LL);
     if (!settings_calibrated(settings)) return 0;
     const auto estimates = info.find("residency_peak_mib");
     if (estimates == info.end() || !estimates->is_object()) return 0;
     const auto it = estimates->find(selection.backend);
     return it != estimates->end() && it->is_number_unsigned() ? it->get<std::uint64_t>() : 0;
+}
+
+/// \brief the host memory a model was measured to need while it loads on this backend with these settings
+/// \param settings requested_settings() of the command line
+/// \param ctx_length the --ctx-len the server applies, -1 for each model's default
+/// \return MiB; 0 when it was not measured, so the model can only be loaded alone
+inline std::uint64_t calibrated_peak_mib(const nlohmann::json& info, const flm::backend::BackendSelection& selection,
+                                         std::string_view frontend_provider, SettingsEligibility settings, int ctx_length) {
+    return calibrated_peak_mib(info, selection, frontend_provider, settings,
+                               flm::backend::device_for_backend(selection.backend),
+                               flm::context_length_for(info, ctx_length));
 }
 
 /// \brief check that args.model_tag and args.second_model_tag can stay loaded together, before anything is

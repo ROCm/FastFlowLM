@@ -134,11 +134,26 @@ inline long long offered_output_tokens(const ContextCapacityInput& in) {
     return (cap - effective_used) + (in.first_token_from_prefill ? 1 : 0);
 }
 
-/// \brief Whether a backend enforces prompt + requested output <= decode cap with HTTP 400
-///        (true for backends with a non-zero max_decode_length such as "oga-hipep" and "core";
-///         false for native NPU "flm", which caps decode at MAX_L with finish_reason="length").
-inline bool backend_enforces_output_budget(std::string_view backend) {
-    return backend == "oga-hipep" || backend == "core";
+struct OutputBudget {
+    long long effective_limit = 0;  ///< 0 when unavailable (prompt leaves no room)
+    bool capped = false;            ///< true when requested exceeded available or backend cap
+};
+
+/// \brief Resolve effective output cap when prompt fits (available_output > 0).
+/// \note Upper bounds (requested max_tokens and backend max_output_tokens) clamp instead of rejecting;
+///       callers return HTTP 400 only when effective_limit == 0.
+inline OutputBudget resolve_output_budget(long long available_output,
+                                          long long backend_max_output_tokens,
+                                          std::optional<long long> requested) {
+    if (available_output <= 0) return {};
+    long long cap = available_output;
+    if (backend_max_output_tokens > 0 && backend_max_output_tokens < cap) {
+        cap = backend_max_output_tokens;
+    }
+    if (requested.has_value() && *requested > 0) {
+        return {*requested <= cap ? *requested : cap, *requested > cap};
+    }
+    return {cap, false};
 }
 
 struct CandidateContextFit {
@@ -146,7 +161,6 @@ struct CandidateContextFit {
     std::optional<long long> prompt_tokens;
     std::optional<long long> max_output_tokens;
     std::string rejection_deficit;  ///< non-empty for candidate-specific non-context rejections (e.g. "prompt_incompatible")
-    std::optional<bool> enforces_output_budget = std::nullopt;  ///< overrides backend_enforces_output_budget(candidate.backend) when known from loaded engine
 };
 
 enum class Difficulty { Easy, Medium, Hard };
@@ -186,9 +200,12 @@ struct Candidate {
     bool supports_logprobs = true;        ///< from warm renderer when resident, else true
     bool supports_manual_thinking_budget = false;  ///< true only for Qwen3 native NPU (flm)
     long long context_length = 0;
+    long long max_output_tokens = 0; ///< 0 = bounded by context_length - prompt
     bool installed = false;          ///< locally Ready on disk
     bool warm = false;               ///< resident on its device with matching backend/provider
     bool is_default = false;         ///< most recently used resident (last_chat)
+    std::string residency_block_reason;   ///< non-empty when loading is disallowed (e.g. "hot_context", "context_limit")
+    std::string residency_block_detail;   ///< human-readable explanation of the residency/load refusal
     std::optional<CandidateContextFit> context_fit;
 };
 

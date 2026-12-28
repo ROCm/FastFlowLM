@@ -35,8 +35,9 @@ S_X0_ADDR = 3072         # 2304 B -> 5376 (BG0)
 S_Y0_ADDR = 5504         # 16 KB -> 21888 (BG0 + BG1)
 S_X1_ADDR = 21888        # 2304 B -> 24192 (BG1)
 S_Y1_ADDR = 24192        # 16 KB -> 40576 (BG1 + BG2)
-S_QW_ADDR = 40576        # 4736 B -> 45312 (BG2)
+S_QW_ADDR = 40576        # 4736 B (Q4_K -> 45312) or 5120 B (Q4_0 -> 45696) (BG2)
 S_TAB_B_ADDR = 45312     # 1 KB -> 46336 (BG2)
+S_TAB_B_Q4_0_ADDR = 45696  # 1 KB -> 46720 (BG2, leaves 384 B before S_W_ADDR)
 S_HX_ADDR = 46336        # 768 B -> 47104 (BG2, CV_HX = -768 from S_W_ADDR)
 S_W_ADDR = 47104         # 18432 B -> 65536 (BG2 2 KB + BG3 16 KB)
 # VISION: no qw / dequant tables, bf16 x chunks (4 KB); the RTPs stay where the text build has them
@@ -73,7 +74,7 @@ def _pinned_buffers(mctx, ct, row, col):
         x_1 = pinned(mctx.x_ty, "x_1", S_X1_ADDR)
         qw = pinned(mctx.qw_ty, "qw", S_QW_ADDR)
         tab_a = pinned(mctx.tab_ty, "tab_a", S_TAB_A_ADDR)
-        tab_b = pinned(mctx.tab_ty, "tab_b", S_TAB_B_ADDR)
+        tab_b = pinned(mctx.tab_ty, "tab_b", S_TAB_B_Q4_0_ADDR if mctx.q4_0 else S_TAB_B_ADDR)
         _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
         return (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
     y_acc = pinned(mctx.y_acc_ty, "y_acc", Y_ACC_ADDR)
@@ -138,15 +139,26 @@ def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx, x_credits = 1, qw_credits = 
         with block[5]:
             aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
 
-        for c in range(4):
-            with block[6 + c]:
+        if getattr(mctx, "q4_0_glu", False):
+            # Disjoint core BD 10 (mm uses 0..6) so cold_mm / attn_then_mm pre-load both and mm <-> mm_glu writes ZERO BDs!
+            with block[6]:
                 lock_acquire(locks["y_cons"], 1)
-                if y_acc1 is not None:
-                    dma_bd_compat(y_acc if c < 2 else y_acc1, offset = (c % 2) * y_chunk, len = y_chunk)
-                else:
-                    dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                dma_bd_compat(y_acc, offset = 0, len = y_chunk, bd_id = 10)
                 lock_release(locks["y_prod"], 1)
-                aie.next_bd(block[6 + (c + 1) % 4])
+                aie.next_bd(block[6])
+            for c in range(1, 4):
+                with block[6 + c]:
+                    aie.EndOp()
+        else:
+            for c in range(4):
+                with block[6 + c]:
+                    lock_acquire(locks["y_cons"], 1)
+                    if y_acc1 is not None:
+                        dma_bd_compat(y_acc if c < 2 else y_acc1, offset = (c % 2) * y_chunk, len = y_chunk)
+                    else:
+                        dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                    lock_release(locks["y_prod"], 1)
+                    aie.next_bd(block[6 + (c + 1) % 4])
 
         with block[10]:
             aie.EndOp()
@@ -218,8 +230,9 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
     PARTNER = (1, 0, 3, 2)
     QW_OTHER = (0, 2, 1, 3)
     bufs = [_pinned_buffers(mctx, t.tile, t.row, t.col) for t in tiles]   # (y_acc0, y_acc1), w, x_0, x_1, qw, tab_a, tab_b
-    for t in tiles:
-        aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = S_HX_ADDR)
+    if not mctx.q4_0 and not mctx.q8_0:
+        for t in tiles:
+            aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = S_HX_ADDR)
     for r, t in enumerate(tiles):
         qw_credits = 2 if r in (1, 2) else 1
         locks = dict(
@@ -229,7 +242,7 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
             x_cons = aie.lock(t.tile, lock_id = 1, init = 0),
             qw_prod = aie.lock(t.tile, lock_id = 2, init = qw_credits),
             qw_cons = aie.lock(t.tile, lock_id = 3, init = 0),
-            y_prod = aie.lock(t.tile, lock_id = 4, init = 4),
+            y_prod = aie.lock(t.tile, lock_id = 4, init = 1 if getattr(mctx, "q4_0_glu", False) else 4),
             y_cons = aie.lock(t.tile, lock_id = 5, init = 0),
             sync = aie.lock(t.tile, lock_id = 6, init = 0),
             bar = aie.lock(t.tile, lock_id = 7, init = 0),
@@ -320,25 +333,35 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
 
         # SHARE: 256 m x 256 n, core c = 2 jj + h (column jj of the pair, n half h of the column) has
         # 256 m x 64 n at n 128 jj + 64 h
-        if mctx.share:
+        if getattr(mctx, "q4_0_glu", False):
+            ym, yn, cm, cn = 72, 256, 72, 64
+            y_off = lambda c: 128 * (c // 2) + 64 * (c % 2)
+        elif mctx.share:
             ym, yn, cm, cn = 256, 256, 256, 64
             y_off = lambda c: 128 * (c // 2) + 64 * (c % 2)
         else:
             ym, yn, cm, cn = m_core, y_mem_n, m_core, n_core
             y_off = lambda c: c * n_core
 
+        glu_bd = getattr(mctx, "q4_0_glu", False)
+        # Disjoint memtile y BD IDs for mm_glu (even ch 2,4 -> 18..21; odd ch 1,3,y_out -> 40..45)
+        glu_yin_bd = [(40, 41), (18, 19), (42, 43), (20, 21)]
+        glu_yout_bd = (44, 45)
+
         def y_in(c, b):
             def f():
                 lock_acquire(y_prod[b], 1)
                 dma_bd_compat(y_buffers[b], offset = y_off(c), len = cm * cn,
-                              dimensions = [(cm // 8, 8 * yn), (cn // 8, 8), (8, yn), (8, 1)])
+                              dimensions = [(cm // 8, 8 * yn), (cn // 8, 8), (8, yn), (8, 1)],
+                              bd_id = glu_yin_bd[c][b] if glu_bd else None)
                 lock_release(y_cons[b], 1)
             return f
 
         def y_out(b):
             def f():
                 lock_acquire(y_cons[b], 4)
-                dma_bd_compat(y_buffers[b], offset = 0, len = ym * yn)
+                dma_bd_compat(y_buffers[b], offset = 0, len = ym * yn,
+                              bd_id = glu_yout_bd[b] if glu_bd else None)
                 lock_release(y_prod[b], 4)
             return f
 
@@ -353,12 +376,16 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                 lock_release(qw_cons[b], qw_readers)
             return f
 
-        # SHARE: block s to core row s
+        # SHARE: block s to core row s (SHARE_Q8_0: qw_block = 2 x 1184 = 2368 words, 8 x 296 <= 512)
         def qw_slot(s, b):
             def f():
                 lock_acquire(qw_cons[b], 1)
-                dma_bd_compat(qw_buffers[b], offset = s * qw_block, len = qw_block,
-                              dimensions = [(4, qw_block // 4), (qw_block // 4, 1)])
+                if mctx.q8_0:
+                    dma_bd_compat(qw_buffers[b], offset = s * qw_block, len = qw_block,
+                                  dimensions = [(8, qw_block // 8), (qw_block // 8, 1)])
+                else:
+                    dma_bd_compat(qw_buffers[b], offset = s * qw_block, len = qw_block,
+                                  dimensions = [(4, qw_block // 4), (qw_block // 4, 1)])
                 lock_release(qw_prod[b], 1)
             return f
 

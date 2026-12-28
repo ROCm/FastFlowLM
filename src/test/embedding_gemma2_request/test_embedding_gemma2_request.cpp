@@ -8,9 +8,12 @@
 #include "AutoEmbeddingModel/modeling_embedding_gemma2.hpp"
 #include "base64.hpp"
 #include "lodepng/lodepng.h"
+#include "oga/oga_image_bytes.hpp"
 #include "../phi4_core/test_support.hpp"
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 
 namespace {
@@ -282,6 +285,66 @@ void test_media_errors() {
     model.embed({{"input", {{"content", json::array({text_part("text")})}}}});
     TEST_REQUIRE(model.last.ids.size() == 6 && model.last.spans.empty());
 }
+
+// ImageReader::webp_to_png, which feeds the OGA image processors (oga_image_bytes.hpp): they read no WebP on Linux
+void test_webp_to_png() {
+    ImageReader reader;
+    // 64x64, one color; the same file as RED_WEBP in openai_api_test/test_images.py
+    const std::string webp = base64::from_base64("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ9Y/+B4CE8P+9FtH/1A8A");
+    image_data_t want, got;
+    TEST_REQUIRE(reader.load_image_bytes(webp, want));
+    std::string data = webp;
+    TEST_REQUIRE(reader.webp_to_png(data));
+    TEST_REQUIRE(data.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0);
+    TEST_REQUIRE(reader.load_image_bytes(data, got));
+    TEST_REQUIRE(got.width == want.width && got.height == want.height);
+    TEST_REQUIRE(std::memcmp(got.pixels.data(), want.pixels.data(), size_t(want.width) * want.height * 3) == 0);
+    // a PNG, and anything that is not a WebP, passes through unchanged
+    const std::string png = data;
+    TEST_REQUIRE(reader.webp_to_png(data) && data == png);
+    std::string other = "not an image";
+    TEST_REQUIRE(reader.webp_to_png(other) && other == "not an image");
+    std::string broken = webp.substr(0, 30);
+    TEST_REQUIRE(!reader.webp_to_png(broken));
+
+    // OGA wiring: ImageBytesFromBase64 and ImageBytesFromFile convert WebP and refuse bad files with HTTP 400
+    const std::string from_b64 = flm::oga::ImageBytesFromBase64(
+        "data:image/webp;base64,UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ9Y/+B4CE8P+9FtH/1A8A");
+    TEST_REQUIRE(from_b64.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0);
+    {
+        bool threw = false;
+        try {
+            (void)flm::oga::ImageBytesFromBase64(base64::to_base64(broken));
+        } catch (const ModelRequestError& e) {
+            threw = true;
+            TEST_REQUIRE(e.http_code() == 400);
+        }
+        TEST_REQUIRE(threw);
+    }
+    const auto tmp = std::filesystem::temp_directory_path() / "flm_test_oga_image_bytes.jpg";
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        out.write(webp.data(), static_cast<std::streamsize>(webp.size()));
+    }
+    TEST_REQUIRE(flm::oga::ImageBytesFromFile(tmp.string()).compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0);
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        const char gif[] = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        out.write(gif, sizeof(gif) - 1);
+    }
+    {
+        bool threw = false;
+        try {
+            (void)flm::oga::ImageBytesFromFile(tmp.string());
+        } catch (const ModelRequestError& e) {
+            threw = true;
+            TEST_REQUIRE(e.http_code() == 400);
+        }
+        TEST_REQUIRE(threw);
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+}
 }  // namespace
 
 SafeTensors::~SafeTensors() = default;
@@ -313,5 +376,6 @@ int main() {
     RunTest(test_text, "text: task prefixes, dimensions and the token limit");
     RunTest(test_media, "interleaved images and audio, spans and processor sizes");
     RunTest(test_media_errors, "media errors before inference");
+    RunTest(test_webp_to_png, "a WebP becomes a PNG of the same pixels");
     return FailureCount() == 0 ? 0 : 1;
 }

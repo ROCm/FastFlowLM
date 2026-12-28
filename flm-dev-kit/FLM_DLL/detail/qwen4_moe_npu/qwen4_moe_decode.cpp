@@ -32,6 +32,10 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "npu_utils/npu_utils.hpp"
 #include "npu_utils/runtime_wait.hpp"
@@ -58,6 +62,26 @@ constexpr size_t PK_SLACK = 2 * UNIT;
 constexpr int X_BYTES = 8192;   // a core's x buffer (OP_YX reads the first round's y into it)
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 const npu_tiles HUB = get_tile(5, 0);
+
+// Drop clean file-backed mmap pages of a weight tensor from this process's page
+// tables once its bytes have been packed into NPU BOs. On Linux, leaving ~20 GB
+// of unused model.q4nx pages in VmRSS causes large RSS swings when the kernel
+// reclaims clean file pages under memory pressure and a later model reload
+// faults them back in (tripping pressure/hammer's RSS growth guard).
+void release_qmat_pages(const qmat& m) {
+#ifndef _WIN32
+    if (!m.data || m.N <= 0 || m.K <= 0) return;
+    const size_t bytes = (size_t)m.row_blocks() * (size_t)m.col_blocks() * m.block_bytes();
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(m.data);
+    // Align inward so we never touch an adjacent small tensor sharing a page boundary.
+    const uintptr_t start = (p + page - 1) & ~(uintptr_t)(page - 1);
+    const uintptr_t end = (p + bytes) & ~(uintptr_t)(page - 1);
+    if (end > start) madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+#else
+    (void)m;
+#endif
+}
 constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
 constexpr size_t GU_HALF = (size_t)8 * 8 * 2 * UNIT;   // an expert half's gate_up units: [g 8][cb 8][gate, up]
 constexpr size_t DN_HALF = (size_t)16 * 2 * 2 * UNIT;  // its down units: [g 16][cb 2][2 row blocks]
@@ -968,6 +992,21 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
             for (int k = 0; k < D; k++) row[k] = L.router[(size_t)k * NE + e];
         }
         P.lbo.back()->sync_to_device();
+        release_qmat_pages(L.sh_gate);
+        release_qmat_pages(L.sh_up);
+        release_qmat_pages(L.sh_down);
+        if (is_attn(il)) {
+            release_qmat_pages(L.o);
+            release_qmat_pages(L.q);
+            release_qmat_pages(L.k);
+            release_qmat_pages(L.v);
+        } else {
+            release_qmat_pages(L.ssm_out);
+            release_qmat_pages(L.qkv);
+            release_qmat_pages(L.z);
+            release_qmat_pages(L.alpha);
+            release_qmat_pages(L.beta);
+        }
 
         // experts: skip allocating ~450 MiB pinned NPU BOs when this layer uses host-VNNI mixed-precision MoE!
         if (L.host_moe.valid()) {
@@ -997,6 +1036,9 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
             }
             P.gu.back()->sync_to_device();
             P.dn.back()->sync_to_device();
+            release_qmat_pages(L.gate_exps);
+            release_qmat_pages(L.up_exps);
+            release_qmat_pages(L.down_exps);
             P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
         }
 
@@ -1031,6 +1073,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.lm = P.bo(P.lmr.bytes() + PK_SLACK);
     pack(P.lmr, {w.lm_head}, P.lm->data());
     P.lm->sync_to_device();
+    release_qmat_pages(w.lm_head);
     P.weight_bytes += P.head->size() + P.lm->size();
     if (uf) {
         P.head_hcd = P.a_hcd_a->create_run(*P.io, *P.head);

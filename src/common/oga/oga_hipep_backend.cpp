@@ -423,6 +423,7 @@ public:
     bool keeps_state_on_restore() const override { return engine_->rewinds(); }
     std::uint64_t replayed_tokens() const override { return engine_->replayed_tokens(); }
     std::uint64_t reused_tokens() const override { return engine_->reused_tokens(); }
+    std::size_t cached_context_tokens() const override { return engine_->max_cached_context_tokens(); }
     void expect_prefill(const std::vector<int>& tokens) override { engine_->expect_prefill(tokens); }
     void skip_next_logits() override { engine_->skip_next_logits(); }
     bool matches_token_prefixes() const override { return true; }

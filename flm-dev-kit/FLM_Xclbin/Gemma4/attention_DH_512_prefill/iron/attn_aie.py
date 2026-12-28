@@ -16,16 +16,18 @@ from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
 from utils import dma_port, connect_port
-from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd
+from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd, attn_memtile_odd_kv4
 
-def flow_arch():
+def flow_arch(mode="DEFAULT"):
+    kv2 = (mode == "KV2")
+    kv4 = (mode == "KV4")
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
     d = 512
     lq = 8
-    lk = 8 
-    lk_mt = 128
+    lk = 8
+    lk_mt = 64 if kv4 else 128
     lq_mt = 32
 
     lq_ct = 16
@@ -82,30 +84,58 @@ def flow_arch():
                 for i in range(total_rows):
                     attn_cttile(attn_core[i][j], mctx)
             
-            for j in range(total_cols // 4):
-                attn_memtile_even(MT[j * 4], mctx)
-                attn_memtile_even(MT[j * 4 + 3], mctx)
-                attn_memtile_odd(MT[j * 4 + 2], MT[j * 4 + 1], mctx)
-        
-            # q_in
-            for j in range(total_cols // 4):
-                connect_dma(IT[j * 4], MT[j * 4], 0, 0)
-                connect_dma(IT[j * 4], MT[j * 4], 1, 1)
-                connect_dma(IT[j * 4 + 3], MT[j * 4 + 3], 0, 0)
-                connect_dma(IT[j * 4 + 3], MT[j * 4 + 3], 1, 1)
-                for i in range(total_rows):
-                    connect_dma(MT[j * 4], attn_core[i][j * 4], i, 0)
-                    connect_dma(MT[j * 4], attn_core[i][j * 4 + 1], i, 0)
-                    connect_dma(MT[j * 4 + 3], attn_core[i][j * 4 + 2], i, 0)
-                    connect_dma(MT[j * 4 + 3], attn_core[i][j * 4 + 3], i, 0)
+            if kv4:
+                for j in range(4):
+                    attn_memtile_even(MT[j * 2], mctx)
+                    attn_memtile_odd_kv4(MT[j * 2 + 1], mctx)
 
-            # sharing k and v between 2 CUs
-            # k_in & v_in
-            connect_dma(IT[2], MT[2], 0, 0)
-            connect_dma(IT[2], MT[2], 1, 1)
-            for j in range(total_cols):
-                for i in range(total_rows):
-                    connect_dma(MT[2], attn_core[i][j], 0, 1)
+                for cu in range(4):
+                    connect_dma(IT[cu * 2], MT[cu * 2], 0, 0)
+                    connect_dma(IT[cu * 2], MT[cu * 2], 1, 1)
+                    for i in range(total_rows):
+                        connect_dma(MT[cu * 2], attn_core[i][cu * 2], i, 0)
+                        connect_dma(MT[cu * 2], attn_core[i][cu * 2 + 1], i, 0)
+
+                for cu in range(4):
+                    connect_dma(IT[cu * 2 + 1], MT[cu * 2 + 1], 0, 0)
+                    connect_dma(IT[cu * 2 + 1], MT[cu * 2 + 1], 1, 1)
+                    for i in range(total_rows):
+                        connect_dma(MT[cu * 2 + 1], attn_core[i][cu * 2], 0, 1)
+                        connect_dma(MT[cu * 2 + 1], attn_core[i][cu * 2 + 1], 0, 1)
+            else:
+                for j in range(total_cols // 4):
+                    attn_memtile_even(MT[j * 4], mctx)
+                    attn_memtile_even(MT[j * 4 + 3], mctx)
+                    attn_memtile_odd(MT[j * 4 + 2], MT[j * 4 + 1], mctx)
+
+                # q_in
+                for j in range(total_cols // 4):
+                    connect_dma(IT[j * 4], MT[j * 4], 0, 0)
+                    connect_dma(IT[j * 4], MT[j * 4], 1, 1)
+                    connect_dma(IT[j * 4 + 3], MT[j * 4 + 3], 0, 0)
+                    connect_dma(IT[j * 4 + 3], MT[j * 4 + 3], 1, 1)
+                    for i in range(total_rows):
+                        connect_dma(MT[j * 4], attn_core[i][j * 4], i, 0)
+                        connect_dma(MT[j * 4], attn_core[i][j * 4 + 1], i, 0)
+                        connect_dma(MT[j * 4 + 3], attn_core[i][j * 4 + 2], i, 0)
+                        connect_dma(MT[j * 4 + 3], attn_core[i][j * 4 + 3], i, 0)
+
+                # sharing k and v between 2 CUs
+                # k_in & v_in
+                if kv2:
+                    # 2 independent KV shims (IT[2], IT[6]), one per CU -> 2x KV DMA bandwidth
+                    for cu in range(2):
+                        connect_dma(IT[cu * 4 + 2], MT[cu * 4 + 2], 0, 0)
+                        connect_dma(IT[cu * 4 + 2], MT[cu * 4 + 2], 1, 1)
+                        for c in range(4):
+                            for i in range(total_rows):
+                                connect_dma(MT[cu * 4 + 2], attn_core[i][cu * 4 + c], 0, 1)
+                else:
+                    connect_dma(IT[2], MT[2], 0, 0)
+                    connect_dma(IT[2], MT[2], 1, 1)
+                    for j in range(total_cols):
+                        for i in range(total_rows):
+                            connect_dma(MT[2], attn_core[i][j], 0, 1)
     
             # o_out
             for j in range(total_cols // 2):
@@ -124,4 +154,4 @@ def flow_arch():
         print(ctx.module)
 
 if __name__ == "__main__":
-    flow_arch()
+    flow_arch(sys.argv[1] if len(sys.argv) > 1 else "DEFAULT")

@@ -9,8 +9,10 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <mutex>
+#include "model_residency.hpp"
 
 #include "AutoModel/all_models.hpp"
 #ifndef FLM_NO_AUDIO
@@ -129,6 +131,11 @@ public:
     static std::vector<std::string> validate_auto_model_config(const model_list& models,
                                                                const program_args_t& args,
                                                                int effective_ctx_length);
+    /// What the first auto choice learned from the decision model, kept for a second choice.
+    struct AutoDecision {
+        std::optional<flm::route::DecisionAnswer> answer;
+        std::string fallback_reason;
+    };
     /// Pre-admission auto-routing hook for POST /v1/chat/completions, /v1/messages, and /v1/responses
     /// (only active for exact model "auto"). Returns true if an optional d3 decision turn was posted
     /// asynchronously on turn_workers_.
@@ -143,10 +150,13 @@ public:
         bool& wire_stream;
         bool& show_local_thinking;
         int& thinking_budget;
+        std::function<std::optional<json>()>& choose_again;
     };
+    /// \param earlier set for a second choice (state.choose_again), which does not ask the decision model again
     bool prepare_auto_request(AutoPrepareState state,
                               const std::shared_ptr<CancellationToken>& cancellation_token,
-                              std::function<void(std::optional<json>, bool)> done);
+                              std::function<void(std::optional<json>, bool)> done,
+                              const AutoDecision* earlier = nullptr);
     /// POST /v1/route: side-effect-free routing preview (no chat lease, load, or generation).
     void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
@@ -226,7 +236,7 @@ private:
         std::string backend_id;
         long long max_length = 0;
         long long decode_cap = 0;
-        bool enforces_output_budget = false;
+        bool has_backend_decode_cap = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
@@ -239,6 +249,11 @@ private:
         bool active_tool_reasoning = false;
         bool calibrated = false;
         std::string residency_group;
+        std::uint64_t peak_mib = 0;
+        std::string device_class;
+        std::atomic<std::size_t> hot_context_tokens{0};
+        std::atomic<bool> can_spill{false};
+        std::atomic<std::int64_t> last_used_ns{0};
         /// \brief --kv-spill-dir: what the model's spill file is for (tag, backend, context length, FLM version); empty = no spill
         std::string spill_identity;
         PromptCache prompt_cache;
@@ -248,6 +263,7 @@ private:
         std::mutex batch_mutex;
         std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
     };
+    /// \param allow_pull false only for an auto-routed request, which also follows auto_eviction_policy_
     /// \param keep_peer fail instead of unloading the other device's model to make room (`flm serve A B`)
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
@@ -257,6 +273,34 @@ private:
     void load_both_models(const std::string& default_tag, const std::string& second_tag);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
+    struct ResidencyStatsGuard {
+        RestHandler* self = nullptr;
+        ChatModel* chat = nullptr;
+        bool touched = false;
+        bool skip_engine_read = false;
+        ~ResidencyStatsGuard() {
+            if (self && chat) self->refresh_residency_stats(*chat, touched, skip_engine_read);
+        }
+    };
+    void refresh_residency_stats(ChatModel& chat, bool touch_activity = true,
+                                 bool skip_engine_read = false);
+    flm::residency::SlotSnapshot make_slot_snapshot(const ChatModel* chat,
+                                                    std::chrono::steady_clock::time_point now) const;
+    std::uint64_t calibrated_peak_mib(const json& info, const std::string& family,
+                                      const flm::backend::BackendSelection& sel,
+                                      std::string_view device_class,
+                                      long long effective_ctx) const;
+    flm::residency::EvictionDecision check_slot_eviction(const ChatModel& chat,
+                                                         std::chrono::steady_clock::time_point now,
+                                                         const flm::residency::EvictionPolicy& policy) const;
+    /// \brief whether a slot holds the model (and backend) this chat body names
+    /// \param backend_field whether this route reads the body's `backend` (only Chat Completions does)
+    bool chat_is_loaded(const json& body, bool backend_field);
+    static std::string format_eviction_refusal(std::string_view resident_tag,
+                                               std::size_t resident_tokens,
+                                               std::string_view requested_tag,
+                                               const flm::residency::EvictionDecision& decision,
+                                               const flm::residency::EvictionPolicy& policy);
     std::optional<json> generation_model_error(const std::string& model_tag, bool supports_auto_hint = false);
     std::optional<json> chat_model_error(const std::string& model_tag, bool supports_auto_hint = true);
     nlohmann::json build_auto_model_inventory_row();
@@ -288,7 +332,8 @@ private:
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,
                              std::function<void(AutoRouteOutcome, bool)> on_complete,
-                             bool needs_manual_thinking_budget = false);
+                             bool needs_manual_thinking_budget = false,
+                             const AutoDecision* earlier = nullptr);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_rerank_model_loaded(const std::string& model_tag);
@@ -377,6 +422,9 @@ private:
     int prefix_min_boundary = -1;
     /// \brief --kv-spill-dir / --kv-spill-max-gb: where an unloaded model's prompt snapshots wait for its reload
     flm::kv_spill::SpillDir kv_spill_;
+    flm::residency::EvictionPolicy eviction_policy_{};
+    /// \brief what an auto-routed request may unload: less than a request that names its model
+    flm::residency::EvictionPolicy auto_eviction_policy_{};
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

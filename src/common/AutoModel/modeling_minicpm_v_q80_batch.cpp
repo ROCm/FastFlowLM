@@ -228,8 +228,8 @@ void engine_view::clear(int slot) {
 
 // ---------------------------------------------------------------- batcher
 
-batcher::batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open)
-    : model_(model), engine_(model.lm_engine, model.sampler->in_features), on_open_(std::move(on_open)) {
+batcher::batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open, std::function<void(bool)> on_close)
+    : model_(model), engine_(model.lm_engine, model.sampler->in_features), on_open_(std::move(on_open)), on_close_(std::move(on_close)) {
     this->slots_ = std::max(1, std::min(slots, this->engine_.max_slots()));
     this->decode_cap_ = model.decode_cap();
     this->max_len_ = model.MAX_L;
@@ -375,10 +375,12 @@ void batcher::open() {
 
 void batcher::close() {
     if (this->ahead_ > 0) this->engine_.vision_drop(nullptr);
+    bool cleared = false;
     if (!this->poisoned()) {
         try {
             for (int s = 0; s < this->slots_; s++) this->engine_.clear(s);
             this->engine_.select(0);
+            cleared = true;
         } catch (const std::exception& e) {
             header_print("ERROR", "batch session close: " << e.what());
         }
@@ -399,6 +401,10 @@ void batcher::close() {
         this->stats_.sessions += s.sessions;
     }
     this->open_ = false;
+    if (this->on_close_) {
+        auto host = this->lock_host();
+        this->on_close_(cleared);
+    }
 }
 
 void batcher::fail_job(job& j, int code, bool session_cleared, const std::string& message) {

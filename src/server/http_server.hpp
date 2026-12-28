@@ -160,6 +160,9 @@ public:
         int thinking_budget = 0;
         bool show_local_thinking = true;
         bool wire_stream = false;
+        /// An auto request only: run again on an exclusive turn, it replaces the choice made before the wait when
+        /// that model is not loaded. Returns the refusal to send when no model is left to choose.
+        std::function<std::optional<json>()> choose_again;
     };
     // Prepare a chat request before admission. Invokes `done(early_error, is_async)` either
     // synchronously (is_async=false, returns false) or asynchronously on turn_workers_

@@ -205,8 +205,19 @@ public:
 
     size_t slot_count() const { return slots_table_.size(); }
 
+    /// \brief largest token count held in the live context or any saved snapshot slot
+    size_t max_cached_tokens() const {
+        size_t best = live_tokens_.size();
+        for (const auto& s : slots_table_) {
+            if (s.tokens.size() > best) best = s.tokens.size();
+        }
+        return best;
+    }
+
     /// \brief whether spill() can write this engine's slots: its library has state_save / state_load (flm_state_api version 2)
     bool can_spill() const;
+    /// \brief longest saved snapshot token count that spill() would actually keep within max_bytes (0 if none)
+    size_t max_spillable_tokens(size_t max_bytes) const;
     /// \brief result of spill() / restore()
     struct spill_t {
         int slots = 0;      ///< slots written / read back

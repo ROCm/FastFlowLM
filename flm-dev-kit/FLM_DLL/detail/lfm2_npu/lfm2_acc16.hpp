@@ -4,7 +4,7 @@
 /// \file lfm2_acc16.hpp
 /// \brief Building blocks of the prefill matmuls on mm_acc16s.xclbin
 ///        (FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024, SHARE): the control sequence, the bfp16
-///        x operand, the Q4_1 -> Q4_K weight repack and the host thread pool.
+///        x operand, the Q4_1 -> Q4_K weight conversion and the host thread pool.
 ///
 ///   args   y  bf16 [rows][Dout], or for the GLU (act 5) the next matmul's x (hid_bytes)
 ///          x  bfp16, per 8 rows x 8 columns one 72-byte tile (per row: exponent byte + 8 int8)
@@ -197,6 +197,7 @@ inline void pack_row(uint8_t* row, const bf16* src, size_t n) {
 // ---------------------------------------------------------------------------
 /// \brief One 32 x 256 block. The Q4_1 weight d * q (q signed, no min) becomes
 ///        S * s * u - 8 S * m with a power-of-two S per row, so the kernel's bf16 steps are exact.
+///        m < s marks a negative d (m == s a positive one): layer.xclbin gets q back from it.
 /// \return false (nothing written) if the block has a min, which Q4_K cannot take from here
 inline bool repack_block(const uint8_t* src, uint8_t* dst) {
     uint16_t scales[256], mins[256];
@@ -218,7 +219,8 @@ inline bool repack_block(const uint8_t* src, uint8_t* dst) {
         for (int g = 0; g < 8; g++) {
             const float d = value(scales[g * 32 + r]);
             const float s = std::min(std::nearbyint(std::fabs(d) / S), 255.0f);
-            const float m = d >= 0.0f ? s : std::min(std::nearbyint(7.0f * std::fabs(d) / (8.0f * S)), 255.0f);
+            float m = s;
+            if (d < 0.0f && s > 0.0f) m = std::min(std::nearbyint(7.0f * std::fabs(d) / (8.0f * S)), s - 1.0f);
             s_out[g * 32 + r] = (uint8_t)s;
             m_out[g * 32 + r] = (uint8_t)m;
         }
@@ -248,17 +250,58 @@ inline bool repack_block(const uint8_t* src, uint8_t* dst) {
     return true;
 }
 
-/// \brief Row pair `src_pair` of a Q4_1 tensor (blocks row by row, `slices` per row) to pair
-///        `dst_pair` of a Q4_K matrix, where each k slice holds the two row blocks together.
-inline bool repack_pair(const uint8_t* src, uint8_t* dst, size_t src_pair, size_t dst_pair, size_t slices) {
-    for (size_t s = 0; s < slices; s++) {
-        for (size_t v = 0; v < 2; v++) {
-            const uint8_t* in = src + ((2 * src_pair + v) * slices + s) * Q41_BLOCK_BYTES;
-            uint8_t* out = dst + ((dst_pair * slices + s) * 2 + v) * Q4K_BLOCK_BYTES;
-            if (!repack_block(in, out)) return false;
+/// \brief One block of a true Q4_1 tensor (w = scale * u + min with scale >= 0 >= min): the
+///        nibbles stay, scale and -min become 8 bit with a power-of-two S and -M per row.
+/// \return false if a group has a negative scale or a positive min
+inline bool requantize_block(const uint8_t* src, uint8_t* dst) {
+    uint16_t scales[256], mins[256];
+    std::memcpy(scales, src, sizeof(scales));
+    std::memcpy(mins, src + sizeof(scales), sizeof(mins));
+    auto value = [](uint16_t b) { return std::bit_cast<float>((uint32_t)b << 16); };
+    auto step = [](float top) { return std::ldexp(1.0f, (top > 0.0f ? std::ilogb(top) : 0) - 7); };
+    auto bits = [](float v) { return (uint16_t)(std::bit_cast<uint32_t>(v) >> 16); };
+
+    uint8_t* s_out = dst;
+    uint8_t* m_out = dst + 256;
+    uint16_t* S_out = reinterpret_cast<uint16_t*>(dst + 512 + 4096);
+    uint16_t* M_out = S_out + BLOCK_ROWS;
+    for (int r = 0; r < 32; r++) {
+        float top_s = 0.0f, top_m = 0.0f;
+        for (int g = 0; g < 8; g++) {
+            const float scale = value(scales[g * 32 + r]), low = value(mins[g * 32 + r]);
+            if (!(scale >= 0.0f && low <= 0.0f)) return false;
+            top_s = std::max(top_s, scale);
+            top_m = std::max(top_m, -low);
         }
+        const float S = step(top_s), M = step(top_m);
+        for (int g = 0; g < 8; g++) {
+            s_out[g * 32 + r] = (uint8_t)std::min(std::nearbyint(value(scales[g * 32 + r]) / S), 255.0f);
+            m_out[g * 32 + r] = (uint8_t)std::min(std::nearbyint(-value(mins[g * 32 + r]) / M), 255.0f);
+        }
+        S_out[r] = bits(S);
+        M_out[r] = bits(-M);
+    }
+
+    const uint8_t* plane0 = src + 1024;
+    const uint8_t* plane1 = plane0 + 256 * 8;
+    uint8_t* q_out = dst + 512;
+    for (int c = 0; c < 256; c++) {
+        std::memcpy(q_out + c * 16, plane0 + c * 8, 8);
+        std::memcpy(q_out + c * 16 + 8, plane1 + c * 8, 8);
     }
     return true;
+}
+
+/// \brief Converts `blocks` Q4_1 blocks to Q4_K, in the same order, with `convert` on each.
+/// \return false if `convert` refused a block
+inline bool to_q4k(const uint8_t* src, uint8_t* dst, size_t blocks, bool (*convert)(const uint8_t*, uint8_t*)) {
+    std::atomic<bool> ok{true};
+    prefill_pool().run((int64_t)blocks, [&](int64_t b0, int64_t b1) {
+        for (int64_t b = b0; b < b1; b++) {
+            if (!convert(src + b * Q41_BLOCK_BYTES, dst + b * Q4K_BLOCK_BYTES)) ok = false;
+        }
+    });
+    return ok;
 }
 
 // ---------------------------------------------------------------------------

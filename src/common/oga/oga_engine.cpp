@@ -402,6 +402,14 @@ void OgaEngine::update_max_length(std::uint32_t max_length) {
     Trim();
 }
 
+std::size_t OgaEngine::max_cached_context_tokens() const noexcept {
+    std::size_t best = logical_.size();
+    for (const Live& slot : slots_) {
+        if (slot.ran.size() > best) best = slot.ran.size();
+    }
+    return best;
+}
+
 void OgaEngine::clear_context() {
     skip_next_logits_ = false;
     logical_.clear();
