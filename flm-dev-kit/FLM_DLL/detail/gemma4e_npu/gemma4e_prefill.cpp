@@ -45,6 +45,12 @@ void gemma4e_attn_block_prefill_context::_forward_swa(
             acc16->app(gemma4e_acc16::gemma4e_acc16_block::QKV, type)(acc16->kv_tmp, acc16->x_hidden, *proj_weights);
             PROF_TICK("attn.q.npu");
             acc16->kv_tmp.sync_range_from_device_exact(0, (size_t)s.L_padded_512 * stride * sizeof(bf16));
+            // Clear padding rows of q_buffer so stale values from earlier requests never poison attention.
+            if (s.L_offset > 0)
+                std::memset(bufs->q_buffer.data(), 0, (size_t)s.L_offset * SWA_DQ * sizeof(bf16));
+            if (s.L_offset + s.L_effective < s.L_padded_512)
+                std::memset(bufs->q_buffer.data() + (size_t)(s.L_offset + s.L_effective) * SWA_DQ, 0,
+                            (size_t)(s.L_padded_512 - s.L_offset - s.L_effective) * SWA_DQ * sizeof(bf16));
             for (int r = s.L_offset; r < s.L_offset + s.L_effective; r++) {
                 const bf16* src = acc16->kv_tmp.data() + (size_t)r * stride;
                 std::memcpy(bufs->q_buffer.data() + (size_t)r * SWA_DQ, src, (size_t)SWA_DQ * sizeof(bf16));
