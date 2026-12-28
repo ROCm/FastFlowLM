@@ -170,6 +170,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated chat models still hammered with --pressure-hammer off: the "
                              "models the change adds or republishes (detect-changes new-models), on Windows "
                              "XRT, and on a push on Windows HRX too.")
+    parser.add_argument("--pr-fail-fast", action="store_true",
+                        help="A pull request's run (Build and Test passes it on pull_request alone): the "
+                             "pressure suite hammers its chat models smallest first (catalog size plus the "
+                             "base's), a model whose reference fails gets no hammer and no reference-after, "
+                             "and after the first failure the models left run only reference and perf; each "
+                             "case skipped is a SKIP, which the next run tests.")
     parser.add_argument("--output-dir", default="npu-test-results")
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--pull-budget", type=float, default=None, metavar="MINUTES",
@@ -279,13 +285,15 @@ def with_pressure(names: list[str], part: str, selected: list[str] | None = None
 
 def pressure_header(plan: Plan) -> str:
     """The log header's words for the pressure options this run was given
-    (--pressure-first, --pressure-hammer off), "" for none."""
+    (--pressure-first, --pressure-hammer off, --pr-fail-fast), "" for none."""
     out = ""
     if plan.pressure_first:
         out += f", pressure first: {', '.join(plan.pressure_first)}"
     if not plan.pressure_hammer:
         keep = sorted(plan.pressure_hammer_keep)
         out += ", no pressure hammer" + (f" but on {', '.join(keep)}" if keep else "")
+    if plan.pr_fail_fast:
+        out += ", pressure fails fast (pull request)"
     return out
 
 
@@ -381,7 +389,7 @@ def main(argv=None) -> int:
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
                 asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day,
                 pressure_first=first, pressure_hammer=args.pressure_hammer == "on",
-                pressure_hammer_keep=keep)
+                pressure_hammer_keep=keep, pr_fail_fast=args.pr_fail_fast)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,

@@ -346,7 +346,7 @@ PRESSURE_PARTNERS = ("qwen3:0.6b", "llama3.2:1b")
 # no specific family and name no Test models line.
 PRESSURE_PR_FALLBACK = ("qwen3:0.6b",)
 
-# Two run options shape the chat models' pressure beyond the picks above
+# Three run options shape the chat models' pressure beyond the picks above
 # (run.py; build-and-test.yml decides where each is given, never by the tier,
 # which a push to main and a release share with a pull request):
 #   --pressure-first     chat models hammered ahead of the usual picks,
@@ -382,6 +382,11 @@ PRESSURE_PR_FALLBACK = ("qwen3:0.6b",)
 #                        12-17 to 12-28 no bug was found by the Windows hammer
 #                        alone, and in 12-22..12-27 it took 15% of the Windows
 #                        NPU runners' time.
+#   --pr-fail-fast       a pull request's run: the hammered models smallest
+#                        first (pressure(): the capped list sorted by
+#                        size_with_base(), so which models run is
+#                        unchanged), and suites/pressure.py stops hammering
+#                        after a FAIL.
 
 # Nightly (full tier) pressure schedule by UTC weekday (0=Mon .. 6=Sun).
 # Mon-Sat rotate across diverse chat architectures (dense, VLM, MoE, DFlash2)
@@ -624,7 +629,8 @@ class Plan:
                  one_model_families: list[str] | None = None, asr_full: bool = False,
                  kernel_models: list[str] | None = None,
                  pressure_day: int | None = None, pressure_first: list[str] | None = None,
-                 pressure_hammer: bool = True, pressure_hammer_keep: list[str] | None = None):
+                 pressure_hammer: bool = True, pressure_hammer_keep: list[str] | None = None,
+                 pr_fail_fast: bool = False):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -635,10 +641,11 @@ class Plan:
         self.tier = tier
         self.pressure_day = datetime.now(timezone.utc).weekday() if pressure_day is None else pressure_day
         # The pressure options (see PRESSURE_PR_FALLBACK above): --pressure-first,
-        # --pressure-hammer and --pressure-hammer-keep.
+        # --pressure-hammer and --pressure-hammer-keep, --pr-fail-fast.
         self.pressure_first = list(dict.fromkeys(pressure_first or ()))
         self.pressure_hammer = pressure_hammer
         self.pressure_hammer_keep = set(pressure_hammer_keep or ())
+        self.pr_fail_fast = pr_fail_fast
         # --one-model-families (changes.py one_model_families, on a pull
         # request and its merge queue entry; devkit_stage.py's when it stages
         # the dev kit): families the change reaches only through code every
@@ -974,12 +981,35 @@ class Plan:
         return []
 
     def pressure(self) -> list[str]:
-        """The chat models the pressure suite hammers (up to PRESSURE_MAX_MODELS)."""
-        return self._pressure_all()[:PRESSURE_MAX_MODELS]
+        """The chat models the pressure suite hammers (up to PRESSURE_MAX_MODELS).
+
+        With --pr-fail-fast (a pull request's run) the same models,
+        smallest first by size_with_base() (ties keep their order): a
+        failure of the smaller one shows sooner, and suites/pressure.py then
+        stops hammering. Only the capped list is sorted, so which models
+        run, and pressure_left_out(), are the same either way (the Test
+        models line's first ones); sorted before the cap, a smaller model
+        listed later would push the one the change is about out."""
+        models = self._pressure_all()[:PRESSURE_MAX_MODELS]
+        if self.pr_fail_fast:
+            models = sorted(models, key=self.size_with_base)
+        return models
 
     def pressure_left_out(self) -> list[str]:
         """The chat models pressure() leaves out for its cap."""
         return self._pressure_all()[PRESSURE_MAX_MODELS:]
+
+    def size_with_base(self, model_id: str) -> float:
+        """A model's catalog size plus its base's: a draft (DFlash or MTP)
+        loads its target too, so qwen4-dflash2:35b-a3b is 0.43 GB of draft
+        on a 45 GB target. The same sum as missing()'s download cost when
+        neither is installed, but whatever is installed (and not the
+        catalog's footprint field, which load_catalog does not read)."""
+        model = self.catalog.get(model_id)
+        if model is None:
+            return 0.0
+        base = self.catalog.get(model.base) if model.base else None
+        return model.size + (base.size if base is not None else 0.0)
 
     def hammers(self, model_id: str) -> bool:
         """Whether the pressure suite hammers this chat model in this run:

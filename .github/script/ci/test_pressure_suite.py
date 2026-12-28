@@ -1,8 +1,8 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 """Tests for npu_test/suites/pressure.py and run.py's pressure options
-(--pressure-day, --pressure-first, --pressure-hammer), and how the npu-test
-action and build-and-test.yml hand them on:
+(--pressure-day, --pressure-first, --pressure-hammer, --pr-fail-fast), and
+how the npu-test action and build-and-test.yml hand them on:
 python3 .github/script/ci/test_pressure_suite.py
 """
 
@@ -28,7 +28,7 @@ sys.path.insert(0, str(HERE))
 import test_merge_queue as tmq  # noqa: E402
 from npu_test import run as npu_run  # noqa: E402
 from npu_test.client import HttpError  # noqa: E402
-from npu_test.harness import FAIL, PASS, SKIP, WARN, Context, KnownFailures  # noqa: E402
+from npu_test.harness import FAIL, PASS, SKIP, WARN, Context, KnownFailures, ServerGone  # noqa: E402
 from npu_test.plan import PRESSURE_NIGHTLY_ROTATION, PRESSURE_WEEKLY_SOAK_DAY, Model, Plan  # noqa: E402
 from npu_test.suites import pressure  # noqa: E402
 
@@ -505,12 +505,13 @@ class WindowsHammer(unittest.TestCase):
             detail = r.detail("hammer", model)
             self.assertTrue(detail.startswith("windows hammer skipped: "), detail)
             # Where the hammer runs instead, each as the condition it is,
-            # none promised for this model: Linux, and on Windows the merge
-            # queue, a push's new models, and the nightly's rotation and
-            # catch-up.
+            # none promised for this model: Linux unless its fail-fast
+            # skipped it there, and on Windows the merge queue, a push's new
+            # models, and the nightly's rotation and catch-up.
             self.assertIn("on a pull request and a push to main Linux hammers the chat models (Linux XRT this one "
-                          "in this run); Windows hammers in a merge queue entry, on a push to main the models it "
-                          "adds or republishes, and in the nightly its weekday rotation", detail)
+                          "in this run, unless a pull request's fail-fast skips it); Windows hammers in a merge "
+                          "queue entry, on a push to main the models it adds or republishes, and in the nightly "
+                          "its weekday rotation", detail)
             self.assertIn("and, first, up to 2 models a push to main hammered on Linux and not on Windows. The "
                           "repository variable CI_PRESSURE_WIN_HAMMER set to on hammers here again", detail)
         # The rotation's day for a model in it, and when the catch-up leaves it a slot.
@@ -526,7 +527,7 @@ class WindowsHammer(unittest.TestCase):
     def test_windows_hrx_names_its_runtime(self):
         r = ChatRun(self, line([E2B], pressure_hammer=False), label="windows-hrx-chat", os_name="windows")
         r.run()
-        self.assertIn("(Linux HRX this one in this run)", r.detail("hammer", E2B))
+        self.assertIn("(Linux HRX this one in this run, unless", r.detail("hammer", E2B))
 
     def test_the_models_the_change_adds_keep_it(self):
         r = ChatRun(self, line([E4B, E2B], pressure_hammer=False, pressure_hammer_keep=[E2B]),
@@ -574,6 +575,97 @@ class WindowsHammer(unittest.TestCase):
         self.assertEqual(r.run(), [("reference", E2B, PASS), ("perf", E2B, PASS), ("hammer", E2B, SKIP),
                                    ("reference-after", E2B, FAIL)])
         self.assertTrue(r.detail("reference-after", E2B).startswith("changed after perf: gsm "))
+
+
+class PullRequestFailFast(unittest.TestCase):
+    """--pr-fail-fast (Build and Test's pull_request runs alone): smallest
+    first, no hammer or reference-after after a FAILed reference, reference
+    and perf alone for the models after a FAIL, each skip a SKIP and one
+    WARN for them all. A known failure stops nothing; without the option (a
+    push, a merge queue entry, the nightly) every case runs."""
+
+    WHY = f"pull-request fail-fast after FAIL on {E2B}; the next run tests it"
+
+    def test_smallest_first_on_a_pull_request_alone(self):
+        for fast, order in ((True, [E2B, E4B]), (False, [E4B, E2B])):
+            with self.subTest(fast=fast):
+                r = ChatRun(self, line([E4B, E2B], pr_fail_fast=fast))
+                self.assertEqual(r.run(), [(case, m, PASS) for m in order for case in CASES])
+                self.assertEqual(r.hammered, order)
+
+    def test_a_draft_goes_by_its_target(self):
+        r = ChatRun(self, line(["qwen4-dflash2:35b-a3b", "qwen4-lowmem:35b-a3b"], pr_fail_fast=True))
+        r.run()
+        self.assertEqual(r.hammered, ["qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"])
+
+    def test_a_failed_reference_skips_its_hammer_and_the_models_left_too(self):
+        r = ChatRun(self, line([E4B, E2B], pr_fail_fast=True), bad_reference=[E2B])
+        self.assertEqual(r.run(), [
+            ("reference", E2B, FAIL), ("perf", E2B, PASS), ("hammer", E2B, SKIP), ("reference-after", E2B, SKIP),
+            ("reference", E4B, PASS), ("perf", E4B, PASS), ("hammer", E4B, SKIP), ("reference-after", E4B, SKIP),
+            ("fail-fast", E2B, WARN)])
+        self.assertEqual(r.hammered, [])
+        for case in ("hammer", "reference-after"):
+            for model in (E2B, E4B):
+                self.assertEqual(r.detail(case, model), self.WHY)
+        self.assertEqual(r.detail("fail-fast", E2B),
+                         f"pull-request fail-fast after FAIL on {E2B}: skipped hammer [{E2B}], reference-after "
+                         f"[{E2B}], hammer [{E4B}], reference-after [{E4B}]; the next run tests them")
+        # Never ctx.not_attempted, which records a FAIL for a model that did not fail.
+        self.assertNotIn("not-attempted", [c for c, _, _ in r.results()])
+
+    def test_after_a_failed_hammer_the_models_left_run_reference_and_perf(self):
+        r = ChatRun(self, line([E4B, E2B], pr_fail_fast=True), bad_hammer=[E2B])
+        self.assertEqual(r.run(), [
+            ("reference", E2B, PASS), ("perf", E2B, PASS), ("hammer", E2B, FAIL), ("reference-after", E2B, PASS),
+            ("reference", E4B, PASS), ("perf", E4B, PASS), ("hammer", E4B, SKIP), ("reference-after", E4B, SKIP),
+            ("fail-fast", E2B, WARN)])
+        self.assertEqual(r.hammered, [E2B])
+        self.assertEqual(r.detail("hammer", E4B), self.WHY)
+
+    def test_a_known_failure_does_not_trigger_it(self):
+        known = [{"suite": "pressure", "case": "hammer", "models": [E2B], "labels": ["*"], "owner": "someone",
+                  "issue": "https://github.com/ROCm/FastFlowLM/issues/1", "expires": "2099-12-31", "why": "a test"}]
+        r = ChatRun(self, line([E4B, E2B], pr_fail_fast=True), bad_hammer=[E2B], known=known)
+        results = r.run()
+        self.assertEqual([(c, m, s) for c, m, s in results if s != PASS], [("hammer", E2B, WARN)])
+        self.assertEqual(r.hammered, [E2B, E4B])
+
+    def test_a_push_runs_every_case(self):
+        """No --pr-fail-fast (a push to main, a merge queue entry, the
+        nightly, a release): the plan's order, and a model whose reference
+        FAILed is hammered all the same, and so is the one after it."""
+        r = ChatRun(self, line([E4B, E2B]), bad_reference=[E4B])
+        self.assertEqual(r.run(), [
+            ("reference", E4B, FAIL), ("perf", E4B, PASS), ("hammer", E4B, PASS), ("reference-after", E4B, FAIL),
+            ("reference", E2B, PASS), ("perf", E2B, PASS), ("hammer", E2B, PASS), ("reference-after", E2B, PASS)])
+        self.assertEqual(r.hammered, [E4B, E2B])
+
+    def test_the_non_chat_models_still_run(self):
+        r = ChatRun(self, line([E2B, "embed-gemma:300m"], pr_fail_fast=True), bad_reference=[E2B])
+        r.run()
+        self.assertEqual(r.nonchat, [["embed-gemma:300m"]])
+
+    def test_server_gone_is_as_before(self):
+        r = ChatRun(self, line([E4B, E2B], pr_fail_fast=True))
+        gone = ServerGone("server for pressure could not be restarted")
+        with mock.patch.object(pressure, "_model_cases", side_effect=gone), self.assertRaises(ServerGone):
+            r.run()
+        self.assertEqual(r.results(), [("not-attempted", E4B, FAIL)])
+
+    def test_on_windows_without_the_hammer(self):
+        """Both options: the hammer's SKIP stays the Windows one, which the
+        nightly's catch-up reads, and reference-after's is the fail-fast's."""
+        r = ChatRun(self, line([E4B, E2B], pr_fail_fast=True, pressure_hammer=False), label="windows-xrt-chat",
+                    os_name="windows", bad_reference=[E2B])
+        self.assertEqual(r.run(), [
+            ("reference", E2B, FAIL), ("perf", E2B, PASS), ("hammer", E2B, SKIP), ("reference-after", E2B, SKIP),
+            ("reference", E4B, PASS), ("perf", E4B, PASS), ("hammer", E4B, SKIP), ("reference-after", E4B, SKIP),
+            ("fail-fast", E2B, WARN)])
+        for model in (E2B, E4B):
+            self.assertTrue(r.detail("hammer", model).startswith("windows hammer skipped: "))
+            self.assertEqual(r.detail("reference-after", model), self.WHY)
+        self.assertIn(f": skipped reference-after [{E2B}], reference-after [{E4B}];", r.detail("fail-fast", E2B))
 
 
 class PressureFirst(unittest.TestCase):
@@ -648,15 +740,17 @@ class PressureFirst(unittest.TestCase):
 
 
 class CliPressureOptions(unittest.TestCase):
-    """run.py's --pressure-first, --pressure-hammer and --pressure-hammer-keep
-    reach the plan, and the log's header names them."""
+    """run.py's --pressure-first, --pressure-hammer, --pressure-hammer-keep
+    and --pr-fail-fast reach the plan, and the log's header names them."""
 
     def test_defaults_and_values(self):
         args = npu_run.parse_args(["--label", "t"])
-        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep), ("", "on", ""))
+        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep, args.pr_fail_fast),
+                         ("", "on", "", False))
         args = npu_run.parse_args(["--label", "t", "--pressure-first", "a,b", "--pressure-hammer", "off",
-                                   "--pressure-hammer-keep", "c"])
-        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep), ("a,b", "off", "c"))
+                                   "--pressure-hammer-keep", "c", "--pr-fail-fast"])
+        self.assertEqual((args.pressure_first, args.pressure_hammer, args.pressure_hammer_keep, args.pr_fail_fast),
+                         ("a,b", "off", "c", True))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             npu_run.parse_args(["--label", "t", "--pressure-hammer", "false"])
 
@@ -676,17 +770,20 @@ class CliPressureOptions(unittest.TestCase):
 
     def test_main_hands_them_to_the_plan_and_the_header(self):
         plan, header = self.main("--pressure-first", f" {E2B} , gone:1b", "--pressure-hammer", "off",
-                                 "--pressure-hammer-keep", E4B)
-        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep),
-                         ([E2B, "gone:1b"], False, {E4B}))
-        self.assertTrue(header.endswith(f", pressure first: {E2B}, gone:1b, no pressure hammer but on {E4B}"), header)
+                                 "--pressure-hammer-keep", E4B, "--pr-fail-fast")
+        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep, plan.pr_fail_fast),
+                         ([E2B, "gone:1b"], False, {E4B}, True))
+        self.assertTrue(header.endswith(f", pressure first: {E2B}, gone:1b, no pressure hammer but on {E4B}, "
+                                        f"pressure fails fast (pull request)"), header)
         plan, header = self.main()
-        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep), ([], True, set()))
+        self.assertEqual((plan.pressure_first, plan.pressure_hammer, plan.pressure_hammer_keep, plan.pr_fail_fast),
+                         ([], True, set(), False))
         self.assertTrue(header.endswith("suites: pressure"), header)
 
 
 BASH = shutil.which("bash")
 ACTION = REPO / ".github/actions/npu-test/action.yml"
+PORTABLE = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-win-xrt", "test-win-hrx")
 WINDOWS = ("test-win-xrt", "test-win-hrx")
 # The events that skip the Windows hammer while CI_PRESSURE_WIN_HAMMER is not
 # "on" (push-tag: a tag's push, which only a release makes, as release.yml
@@ -702,11 +799,12 @@ class Wiring(unittest.TestCase):
     HRX jobs alone, off in their chat part on a pull request from a branch
     of this repository and a push to main while CI_PRESSURE_WIN_HAMMER is
     not "on" (a merge queue entry, a fork's pull request and a release
-    never), and the new models' hammer to Windows XRT and, on a push,
-    Windows HRX. Never by the tier."""
+    never), the new models' hammer to Windows XRT and, on a push, Windows
+    HRX, and pr-fail-fast to the four portable test jobs on pull_request
+    alone. Never by the tier."""
 
     OPTIONS = (("pressure-first", "PRESSURE_FIRST", '""'), ("pressure-hammer", "PRESSURE_HAMMER", '"on"'),
-               ("pressure-hammer-keep", "PRESSURE_HAMMER_KEEP", '""'))
+               ("pressure-hammer-keep", "PRESSURE_HAMMER_KEEP", '""'), ("pr-fail-fast", "PR_FAIL_FAST", '"false"'))
 
     @classmethod
     def setUpClass(cls):
@@ -723,9 +821,11 @@ class Wiring(unittest.TestCase):
         for passed in ('[ -n "${PRESSURE_FIRST}" ] && args+=(--pressure-first "${PRESSURE_FIRST}")',
                        '[ "${PRESSURE_HAMMER}" = "off" ] && args+=(--pressure-hammer off)',
                        '[ -n "${PRESSURE_HAMMER_KEEP}" ] && args+=(--pressure-hammer-keep "${PRESSURE_HAMMER_KEEP}")',
+                       '[ "${PR_FAIL_FAST}" = "true" ] && args+=(--pr-fail-fast)',
                        'if ($env:PRESSURE_FIRST) { $cmdArgs += "--pressure-first=$env:PRESSURE_FIRST" }',
                        "if ($env:PRESSURE_HAMMER -eq 'off') { $cmdArgs += '--pressure-hammer=off' }",
-                       'if ($env:PRESSURE_HAMMER_KEEP) { $cmdArgs += "--pressure-hammer-keep=$env:PRESSURE_HAMMER_KEEP" }'):
+                       'if ($env:PRESSURE_HAMMER_KEEP) { $cmdArgs += "--pressure-hammer-keep=$env:PRESSURE_HAMMER_KEEP" }',
+                       "if ($env:PR_FAIL_FAST -eq 'true') { $cmdArgs += '--pr-fail-fast' }"):
             with self.subTest(passed=passed):
                 self.assertEqual(self.action.count(passed), 1)
         # No environment fallback: the workflow env reaches the Linux jobs too.
@@ -734,14 +834,15 @@ class Wiring(unittest.TestCase):
     @unittest.skipUnless(BASH, "needs bash")
     def test_the_linux_step_builds_the_arguments(self):
         block = self.action.split("    - name: Run tests (Linux)\n", 1)[1].split("\n    - name:", 1)[0]
-        lines = [l.strip() for l in block.splitlines() if re.search(r"\$\{PRESSURE_\w+\}.*args\+=", l)]
-        self.assertEqual(len(lines), 3)
+        lines = [l.strip() for l in block.splitlines() if re.search(r"\$\{(PRESSURE_\w+|PR_FAIL_FAST)\}.*args\+=", l)]
+        self.assertEqual(len(lines), 4)
         script = "args=()\n" + "\n".join(lines) + '\nprintf "%s\\n" "${args[@]}"\n'
         for env, want in (({}, []),
-                          ({"PRESSURE_HAMMER": "on"}, []),
-                          ({"PRESSURE_FIRST": "a:1b,b:2b", "PRESSURE_HAMMER": "off", "PRESSURE_HAMMER_KEEP": "c:3b"},
+                          ({"PRESSURE_HAMMER": "on", "PR_FAIL_FAST": "false"}, []),
+                          ({"PRESSURE_FIRST": "a:1b,b:2b", "PRESSURE_HAMMER": "off", "PRESSURE_HAMMER_KEEP": "c:3b",
+                            "PR_FAIL_FAST": "true"},
                            ["--pressure-first", "a:1b,b:2b", "--pressure-hammer", "off", "--pressure-hammer-keep",
-                            "c:3b"])):
+                            "c:3b", "--pr-fail-fast"])):
             with self.subTest(env=env):
                 res = subprocess.run([BASH, "-eo", "pipefail", "-c", script], env={"PATH": "/usr/bin:/bin", **env},
                                      capture_output=True, text=True, check=True)
@@ -789,7 +890,9 @@ class Wiring(unittest.TestCase):
                             self.assertEqual(env["CI_PRESSURE_WIN_HAMMER"], "off" if cut else "on")
 
     def test_the_windows_jobs_alone_skip_the_hammer(self):
-        self.assertEqual([j for j in self.jobs if "CI_PRESSURE_WIN_HAMMER" in tmq.job(self.wf, j)], list(WINDOWS))
+        # The jobs that read the workflow env, and pass the inputs (a
+        # comment naming the switch elsewhere is no use of it).
+        self.assertEqual([j for j in self.jobs if "env.CI_PRESSURE_WIN_HAMMER" in tmq.job(self.wf, j)], list(WINDOWS))
         self.assertEqual([j for j in self.jobs if "pressure-hammer:" in tmq.job(self.wf, j)], list(WINDOWS))
         self.assertEqual([j for j in self.jobs if "pressure-hammer-keep:" in tmq.job(self.wf, j)], list(WINDOWS))
         for name in WINDOWS:
@@ -820,6 +923,20 @@ class Wiring(unittest.TestCase):
         self.assertEqual(tmq.value(tmq.job(self.wf, "test-win-hrx"), "pressure-hammer-keep", 10),
                          "${{ github.event_name == 'push' && needs.changes.outputs.new-models || '' }}")
 
+    def test_fail_fast_on_a_pull_request_alone(self):
+        self.assertEqual([j for j in self.jobs if "pr-fail-fast:" in tmq.job(self.wf, j)], list(PORTABLE))
+        for name in PORTABLE:
+            source = tmq.value(tmq.job(self.wf, name), "pr-fail-fast", 10)
+            self.assertEqual(source, "${{ github.event_name == 'pull_request' }}")
+            for event in tmq.EVENTS:
+                for part in ("chat", "rest"):
+                    with self.subTest(job=name, event=event, part=part):
+                        self.assertEqual(tmq.text(tmq.render(source, self.context(event, part=part))),
+                                         tmq.text(event == "pull_request"))
+            # A release: release.yml's run on a tag's push, or a dispatch of it.
+            for event in ("push-tag", "workflow_dispatch"):
+                with self.subTest(job=name, release=event):
+                    self.assertEqual(tmq.text(tmq.render(source, self.context(event, release=True))), "false")
 
 
 if __name__ == "__main__":

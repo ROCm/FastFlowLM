@@ -10,12 +10,15 @@ run(ctx). It records each check as a case:
 
 An AssertionError (or expect()) in the block records FAIL, skip() records
 SKIP, warn() records WARN, and any other exception records FAIL with its type.
-The block never raises, so one broken model cannot stop the suite. When the
-server dies under a case, it is restarted for the next one; once restarts run
-out, ServerGone ends the suite and its remaining models are reported as not
-attempted. A request that times out restarts the server the same way: flm
-keeps working on a request its client gave up on, and every later request
-would only queue behind it.
+The block never raises, so one broken model cannot stop the suite. Only a
+pull request's pressure suite stops on purpose: once a case recorded FAIL,
+it skips the hammer and reference-after of the models left, each a SKIP
+(suites/pressure.py, run.py --pr-fail-fast). When the server dies under a
+case, it is restarted for the next one; once restarts run out, ServerGone
+ends the suite and its remaining models are reported as not attempted. A
+request that times out restarts the server the same way: flm keeps working
+on a request its client gave up on, and every later request would only
+queue behind it.
 
 Every case names its tier, which decides where it runs (ci/test_case_tiers.py
 fails on a case that does not):

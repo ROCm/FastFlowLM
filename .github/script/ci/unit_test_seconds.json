@@ -243,6 +243,7 @@
     "test_pressure_suite.GreedyPrefixCacheComparison": 0.0,
     "test_pressure_suite.NonChatProbesAndHammer": 0.05,
     "test_pressure_suite.PressureFirst": 0.02,
+    "test_pressure_suite.PullRequestFailFast": 0.02,
     "test_pressure_suite.ServerArgsAndSoak": 0.08,
     "test_pressure_suite.WindowsHammer": 0.02,
     "test_pressure_suite.Wiring": 0.12,

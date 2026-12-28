@@ -177,6 +177,15 @@ inputs:
       new-models), on Windows XRT, and on a push on Windows HRX too.
     required: false
     default: ""
+  pr-fail-fast:
+    description: >
+      "true" on a pull request's run alone: the pressure suite hammers its
+      chat models smallest first, a model whose reference fails gets no
+      hammer and no reference-after, and after the first failure the
+      models left run only reference and perf; each case skipped is a
+      SKIP, which the next run tests.
+    required: false
+    default: "false"
   harness-dir:
     description: >
       Absolute path of a checkout whose .github/script/npu_test to run, with
@@ -280,6 +289,7 @@ runs:
         PRESSURE_FIRST: ${{ inputs.pressure-first }}
         PRESSURE_HAMMER: ${{ inputs.pressure-hammer }}
         PRESSURE_HAMMER_KEEP: ${{ inputs.pressure-hammer-keep }}
+        PR_FAIL_FAST: ${{ inputs.pr-fail-fast }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -304,6 +314,7 @@ runs:
         [ -n "${PRESSURE_FIRST}" ] && args+=(--pressure-first "${PRESSURE_FIRST}")
         [ "${PRESSURE_HAMMER}" = "off" ] && args+=(--pressure-hammer off)
         [ -n "${PRESSURE_HAMMER_KEEP}" ] && args+=(--pressure-hammer-keep "${PRESSURE_HAMMER_KEEP}")
+        [ "${PR_FAIL_FAST}" = "true" ] && args+=(--pr-fail-fast)
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -357,6 +368,7 @@ runs:
         PRESSURE_FIRST: ${{ inputs.pressure-first }}
         PRESSURE_HAMMER: ${{ inputs.pressure-hammer }}
         PRESSURE_HAMMER_KEEP: ${{ inputs.pressure-hammer-keep }}
+        PR_FAIL_FAST: ${{ inputs.pr-fail-fast }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -392,6 +404,7 @@ runs:
         if ($env:PRESSURE_FIRST) { $cmdArgs += "--pressure-first=$env:PRESSURE_FIRST" }
         if ($env:PRESSURE_HAMMER -eq 'off') { $cmdArgs += '--pressure-hammer=off' }
         if ($env:PRESSURE_HAMMER_KEEP) { $cmdArgs += "--pressure-hammer-keep=$env:PRESSURE_HAMMER_KEEP" }
+        if ($env:PR_FAIL_FAST -eq 'true') { $cmdArgs += '--pr-fail-fast' }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

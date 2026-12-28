@@ -2593,6 +2593,16 @@ jobs:
           asr-expected-key: linux
           primary-variant: "true"
           api-modules: ${{ needs.changes.outputs.api-modules }}
+          # A pull request's pressure fails fast (npu_test/suites/pressure.py):
+          # its hammered chat models smallest first, no hammer after a FAILed
+          # reference, and after the first FAIL only reference and perf on
+          # the models left, each case skipped a SKIP the next run tests. The
+          # red X comes sooner (about 14 minutes on #1726's first run). Every
+          # other event (a push to main, a merge queue entry, the nightly, a
+          # dispatch, a release) runs every case in the plan's order; the
+          # tier, which they share with a pull request, never decides it.
+          # In both parts and in all four portable test jobs.
+          pr-fail-fast: ${{ github.event_name == 'pull_request' }}
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable${{ matrix.part == 'chat' && ' (chat)' || '' }}
@@ -2684,6 +2694,8 @@ jobs:
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
           sensitive: runtime
+          # A pull request's pressure fails fast (see test-lin-xrt-portable).
+          pr-fail-fast: ${{ github.event_name == 'pull_request' }}
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
@@ -3145,9 +3157,11 @@ jobs:
           # adds or republishes (changes new-models; not a Test models
           # line's others) are still hammered here, so a new model gets a
           # Windows load test before it merges (Test Windows HRX's comes on
-          # its push).
+          # its push). A pull request's pressure fails fast (see
+          # test-lin-xrt-portable).
           pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
           pressure-hammer-keep: ${{ needs.changes.outputs.new-models }}
+          pr-fail-fast: ${{ github.event_name == 'pull_request' }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,
@@ -3442,15 +3456,16 @@ jobs:
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx
-          # No pressure hammer in the chat part, as in test-win-xrt. The
-          # models the change adds or republishes keep the hammer here on a
-          # push alone: a pull request's runs leave them to Test Windows
-          # XRT, and the push to main (or a merge queue entry, which
-          # hammers every model) gives them their Windows HRX load test,
-          # which the nightly's catch-up would not, as Windows XRT hammered
-          # them on that push.
+          # No pressure hammer in the chat part, and a pull request's
+          # fail-fast, as in test-win-xrt. The models the change adds or
+          # republishes keep the hammer here on a push alone: a pull
+          # request's runs leave them to Test Windows XRT, and the push to
+          # main (or a merge queue entry, which hammers every model) gives
+          # them their Windows HRX load test, which the nightly's catch-up
+          # would not, as Windows XRT hammered them on that push.
           pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
           pressure-hammer-keep: ${{ github.event_name == 'push' && needs.changes.outputs.new-models || '' }}
+          pr-fail-fast: ${{ github.event_name == 'pull_request' }}
 
   test-win-source:
     name: Test Windows models-from-source

@@ -1547,8 +1547,11 @@ class Pressure(unittest.TestCase):
 
 class PressureOptions(unittest.TestCase):
     """The pressure plan's run options (plan.py, below PRESSURE_PR_FALLBACK):
-    --pressure-first, and --pressure-hammer off with --pressure-hammer-keep,
-    on the real catalog."""
+    --pressure-first, --pressure-hammer off with --pressure-hammer-keep, and
+    --pr-fail-fast's order, on the real catalog."""
+
+    # #1726's Test models line: two models hammered, two left out.
+    LINE_1726 = ["gemma4-it:e4b", "gemma4-it:e2b", "gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"]
 
     def setUp(self):
         self.cat = runner_catalog(real_catalog())
@@ -1638,6 +1641,58 @@ class PressureOptions(unittest.TestCase):
             self.assertFalse(any(plan.pressure_soaks(m) for m in plan.pressure()))
         self.assertFalse(Plan(self.cat, "pr", [], required=[soak], **sunday).pressure_soaks(soak))
         self.assertFalse(Plan(self.cat, "full", [], backend="oga-hipep", **sunday).pressure_soaks(soak))
+
+    def test_fail_fast_sorts_the_capped_list_and_keeps_who_is_hammered(self):
+        plain, fast = self.listed(self.LINE_1726), self.listed(self.LINE_1726, pr_fail_fast=True)
+        self.assertEqual(plain.pressure(), ["gemma4-it:e4b", "gemma4-it:e2b"])
+        self.assertEqual(fast.pressure(), ["gemma4-it:e2b", "gemma4-it:e4b"])
+        # Sorted after the cap: the same models, and the same ones left out.
+        self.assertEqual(fast.pressure_left_out(), plain.pressure_left_out())
+        self.assertEqual(fast.pressure_left_out(), ["gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"])
+        self.assertEqual(set(fast.planned(["pressure"])), set(plain.planned(["pressure"])))
+        # Sorted before it, the drafter, smaller than both, would be hammered
+        # and the line's first model left out.
+        self.assertLess(self.cat["gemma4-mtp:e4b"].size, self.cat["gemma4-it:e2b"].size)
+        # Kernel picks and touched families: the same set, smallest first.
+        kw = dict(kernel_models=["qwen3.5:4b"])
+        plain = Plan(self.cat, "pr", ["qwen3", "llama3.2", "gemma4e"], **kw)
+        fast = Plan(self.cat, "pr", ["qwen3", "llama3.2", "gemma4e"], pr_fail_fast=True, **kw)
+        self.assertEqual(plain.pressure()[0], "qwen3.5:4b")
+        self.assertEqual(set(fast.pressure()), set(plain.pressure()))
+        self.assertEqual(fast.pressure(), sorted(plain.pressure(), key=fast.size_with_base))
+        self.assertEqual(fast.pressure_left_out(), plain.pressure_left_out())
+
+    def test_fail_fast_orders_a_draft_by_its_target_too(self):
+        """qwen4-dflash2's 0.43 GB draft loads the 45 GB qwen4 target: it goes
+        after qwen4-lowmem (38 GB), which raw catalog size would reverse."""
+        line = ["qwen4-dflash2:35b-a3b", "qwen4-lowmem:35b-a3b"]
+        draft, lowmem = (self.cat[m] for m in line)
+        self.assertLess(draft.size, lowmem.size)
+        p = self.listed(line, pr_fail_fast=True)
+        self.assertEqual(p.size_with_base("qwen4-dflash2:35b-a3b"), draft.size + self.cat[draft.base].size)
+        self.assertEqual(p.size_with_base("qwen4-lowmem:35b-a3b"), lowmem.size)
+        self.assertEqual(p.size_with_base("gone:1b"), 0.0)
+        self.assertEqual(p.pressure(), ["qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(self.listed(line).pressure(), line)
+        # Whether the target is installed does not matter (missing() counts
+        # the base only when it is not).
+        self.cat[draft.base].installed = True
+        self.assertEqual(self.listed(line, pr_fail_fast=True).pressure(), line[::-1])
+        # A tie keeps the line's order.
+        twins = ["nemotron3.5-bolt-dflash-flash:e4b", "nemotron3.5-bolt-dflash:e4b"]
+        self.assertEqual(p.size_with_base(twins[0]), p.size_with_base(twins[1]))
+        for line in (twins, twins[::-1]):
+            with self.subTest(line=line):
+                self.assertEqual(self.listed(line, pr_fail_fast=True).pressure(), line)
+
+    def test_the_nightly_and_a_push_keep_the_plans_order(self):
+        """Only --pr-fail-fast reorders: the nightly's rotation and a push's
+        picks (the pr tier too) come as they always did."""
+        for day in range(7):
+            with self.subTest(day=day):
+                self.assertEqual(Plan(self.cat, "full", [], pressure_day=day).pressure(),
+                                 list(PRESSURE_NIGHTLY_ROTATION[day]))
+        self.assertEqual(self.listed(self.LINE_1726).pressure(), self.LINE_1726[:PRESSURE_MAX_MODELS])
 
     def test_the_hammer_off_but_for_the_kept_models(self):
         line = ["gemma4-it:e2b", "qwen3.5:4b"]
