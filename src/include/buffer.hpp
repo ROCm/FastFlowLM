@@ -25,6 +25,7 @@
 #endif
 
 #include "utils/debug_utils.hpp"
+#include "utils/load_trace.hpp"
 
 /// \brief bytes class
 /// \note This is a buffer wrapper that maps to a bo_buffer or other memory without performing a deep copy.
@@ -173,6 +174,7 @@ public:
         //     bo_address = reinterpret_cast<uintptr_t>(owned_bo_->map<uint8_t*>());
         // }
 
+        load_trace::allocation_small(padded_size);
         data_ = owned_bo_->map<uint8_t*>();
         bo_ = owned_bo_.get();
     }
