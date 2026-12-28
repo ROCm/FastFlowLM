@@ -3,9 +3,9 @@
 # Portions of this file consist of AI-generated content.
 """Plans the dev kit's kernel builds (flm-dev-kit/FLM_Xclbin) for CI.
 
-    devkit_xclbin_plan.py --mode changed --base <sha> [--head <sha>] [--shards N] [--per-shard K]
+    devkit_xclbin_plan.py --mode changed --base <sha> [--head <sha>] [--shards N] [--target-seconds S]
     devkit_xclbin_plan.py --mode changed --files <path>... [--base <sha>]
-    devkit_xclbin_plan.py --mode assigned|all [--shards N] [--per-shard K]
+    devkit_xclbin_plan.py --mode assigned|all [--shards N] [--target-seconds S]
 
 Prints one JSON object (and, with --github-output, appends plan=, matrix=,
 count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
@@ -14,6 +14,7 @@ count=, empty=, touched-models=, bench-models= and mode= to $GITHUB_OUTPUT):
    "units": [{"unit", "model_type" (null when the unit does not fan out),
               "artifact_name" (xclbins-<unit, / as _>[_<MODEL_TYPE>])}, ...],
    "shards": [[<unit entry>, ...], ...],
+   "shard_seconds": [<each shard's estimated build seconds>, ...],
    "touched_models": [<kernel_assignment.json models using a built artifact>],
    "bench_models": [<the models worth benching: see below>]}
 
@@ -71,13 +72,28 @@ build_units.json ("make bitstream [MODEL_TYPE=...]" in that unit).
             An unknown base (empty, all zeros, or one git cannot diff, as in
             a shallow clone) plans mode all, as changes.py does, and shards
             it as mode all is: up to --fallback-shards shards (default 16),
-            filling each, whatever --shards and --per-shard say.
+            filling each, whatever --shards and --target-seconds say.
 
-Shards: the builds are split into at most --shards contiguous shards of
-nearly equal size, one per --per-shard builds (default: as many as
---shards), keeping a unit's MODEL_TYPEs together where the sizes allow.
-Every build counts the same: the measured cost (7-61 s per build) is small
-next to a runner's start-up time.
+Shards: at most --shards, one per --target-seconds of estimated build time
+(default 0: as many as --shards), packed by LPT: the longest item first,
+each onto the least loaded shard (ties by artifact name and by shard
+number, so the plan is the same every time), each shard's builds in the
+plan's order. A build's estimate is its measured seconds in
+devkit_xclbin_seconds.json, or the default there when it is not listed.
+Builds take from 3 s to about 6 minutes, and the slow ones sit together in
+the plan's order (a unit's MODEL_TYPEs), so shards of equal counts left
+one of 10-13 minutes beside others of 2-4. The builds of a family that
+file lists under shared (VisionAttention) share compiled kernel objects,
+which the first of them in a shard compiles (2-5 minutes) and the rest
+reuse: they are one item, weighing that compile and their own seconds, so
+they share a shard and the compile runs once. A devkit_xclbin_seconds.json
+that cannot be read, or holds anything but seconds (load_seconds), fails
+the plan, and with it the run's kernel builds, as devkit_engine_seconds.json
+fails devkit_engine_shards.py: no shards are guessed. Such an edit is more
+than timings (changes.timing_table_edit), so its pull request runs the
+dev-kit smoke build, whose plan reads the file, and the CI unit tests,
+which run for every change to it, read it too
+(test_devkit_xclbin_plan.RealSeconds).
 
 Standard library only.
 """
@@ -97,7 +113,7 @@ from typing import Optional
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
-from changes import DEVKIT_CI, OUTSIDE_BUILD_AND_TEST, SHIPPED_KERNEL, xclbin_no_bitstream  # noqa: E402
+from changes import DEVKIT_CI, OUTSIDE_BUILD_AND_TEST, SHIPPED_KERNEL, is_seconds, xclbin_no_bitstream  # noqa: E402
 from devkit_rtp_lock import LOCK_REL as RTP_LOCK, changed_artifacts  # noqa: E402
 
 XCLBIN = "flm-dev-kit/FLM_Xclbin"
@@ -105,6 +121,8 @@ BUILD_UNITS = f"{XCLBIN}/build_units.json"
 ASSIGNMENT = f"{XCLBIN}/kernel_assignment.json"
 PINS = "docker/aie-build.pdi.sha256"
 MODES = ("changed", "assigned", "all")
+# The measured build seconds the shards are packed by (shard).
+SECONDS = HERE / "devkit_xclbin_seconds.json"
 
 # The kernel toolchain: a change rebuilds the canary builds. changes.py
 # selects the xclbin area for toolchain.image only; toolchain.lock and
@@ -324,20 +342,68 @@ def add_shipped_kernel(plan: Plan, path: str) -> None:
                         "rebuilt to compare")
 
 
-def shard(builds: list[dict], max_shards: int, per_shard: int = 0) -> list[list[dict]]:
-    """Contiguous shards of nearly equal size: at most max_shards, one per
-    per_shard builds (0: as many as max_shards)."""
+def load_seconds(path: Path = SECONDS) -> dict:
+    """devkit_xclbin_seconds.json: default (a build not listed), shared
+    (family -> the seconds of the compile its builds share) and builds
+    (artifact name -> seconds), each value a number of seconds
+    (changes.is_seconds: what an edit of nothing but its timings may hold,
+    changes.timing_table_edit); ValueError when it is not that."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path.name}: {exc}") from exc
+    if not (isinstance(data, dict) and is_seconds(data.get("default"))
+            and all(isinstance(data.get(key), dict) and all(map(is_seconds, data[key].values()))
+                    for key in ("shared", "builds"))):
+        raise ValueError(f"{path.name}: default, shared and builds must hold seconds")
+    return data
+
+
+def shard_items(builds: list[dict], seconds: dict) -> list[tuple[float, list[dict]]]:
+    """The builds as the items shard packs, (estimated seconds, builds): a
+    build alone, by its seconds (the default when seconds lists none); the
+    builds of a family seconds lists under shared (a unit's first directory)
+    as one item, that family's compile and their own seconds."""
+    def own(build: dict) -> float:
+        return float(seconds["builds"].get(build["artifact_name"], seconds["default"]))
+
+    items, families = [], {}
+    for b in builds:
+        family = b["unit"].split("/", 1)[0]
+        if family in seconds["shared"]:
+            families.setdefault(family, []).append(b)
+        else:
+            items.append((own(b), [b]))
+    items += [(float(seconds["shared"][family]) + sum(map(own, group)), group)
+              for family, group in families.items()]
+    return items
+
+
+def shard(builds: list[dict], max_shards: int, seconds: dict, target_seconds: float = 0) -> list[list[dict]]:
+    """At most max_shards shards, one per target_seconds of estimated build
+    time (0: as many as max_shards), never more than there are items
+    (shard_items), packed by LPT: the heaviest item first (ties by its first
+    artifact name), each onto the least loaded shard (ties: the lowest
+    number). Each shard's builds in builds' order."""
     if not builds:
         return []
-    per = per_shard or math.ceil(len(builds) / max_shards)
-    n = max(1, min(max_shards, math.ceil(len(builds) / per)))
-    size, extra = divmod(len(builds), n)
-    out, i = [], 0
-    for k in range(n):
-        step = size + (1 if k < extra else 0)
-        out.append(builds[i:i + step])
-        i += step
-    return out
+    items = shard_items(builds, seconds)
+    wanted = math.ceil(sum(w for w, _ in items) / target_seconds) if target_seconds else len(items)
+    n = max(1, min(max_shards, len(items), wanted))
+    loads = [0.0] * n
+    out: list[list[dict]] = [[] for _ in range(n)]
+    for weight, group in sorted(items, key=lambda item: (-item[0], item[1][0]["artifact_name"])):
+        i = min(range(n), key=lambda s: (loads[s], s))
+        loads[i] += weight
+        out[i] += group
+    order = {b["artifact_name"]: k for k, b in enumerate(builds)}
+    # Items of no seconds can leave a shard empty: no job for it.
+    return [sorted(s, key=lambda b: order[b["artifact_name"]]) for s in out if s]
+
+
+def shard_seconds(shards: list[list[dict]], seconds: dict) -> list[int]:
+    """Each shard's estimated build seconds (shard_items)."""
+    return [round(sum(w for w, _ in shard_items(s, seconds))) for s in shards]
 
 
 def touched_models(assignment: dict[str, dict], builds: list[dict]) -> list[str]:
@@ -349,13 +415,15 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
               files: Optional[list[str]] = None, base_units: Optional[dict] = None,
               base_assignment: Optional[dict] = None, canary: Optional[list] = None,
               base_lock: Optional[str] = None, head_lock: Optional[str] = None,
-              max_shards: int = 4, per_shard: int = 0, fallback_shards: int = 16) -> dict:
+              max_shards: int = 4, target_seconds: float = 0, fallback_shards: int = 16,
+              seconds: Optional[dict] = None) -> dict:
+    """seconds: devkit_xclbin_seconds.json's content (load_seconds when None)."""
     plan = Plan(units, assignment)
     if mode == "changed" and files is None:
         # Sharded as mode all is, not as the small change the caller expected.
         plan.reasons.append("changed files unknown: planning mode all")
         mode = "all"
-        max_shards, per_shard = max(max_shards, fallback_shards), 0
+        max_shards, target_seconds = max(max_shards, fallback_shards), 0
     if mode == "changed":
         changed_plan(plan, files, base_units or {}, base_assignment,
                      canary if canary is not None else load_canary(None, units),
@@ -369,7 +437,9 @@ def make_plan(mode: str, units: dict[str, list], assignment: dict[str, dict], *,
                        if m in plan.assign_models or plan.source & set((e.get("kernels") or {}).values()))
     else:
         bench = touched
-    return {"mode": mode, "units": builds, "shards": shard(builds, max_shards, per_shard),
+    seconds = load_seconds() if seconds is None else seconds
+    shards = shard(builds, max_shards, seconds, target_seconds)
+    return {"mode": mode, "units": builds, "shards": shards, "shard_seconds": shard_seconds(shards, seconds),
             "touched_models": touched, "bench_models": bench, "reasons": plan.reasons}
 
 
@@ -387,16 +457,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--files", nargs="*", help="Changed files, instead of diffing base...head.")
     parser.add_argument("--shards", type=int, default=4, help="Most shards (default 4).")
-    parser.add_argument("--per-shard", type=int, default=0,
-                        help="Builds per shard before another shard is added (default: fill --shards).")
+    parser.add_argument("--target-seconds", type=int, default=0,
+                        help="Estimated build seconds per shard before another shard is added "
+                             "(devkit_xclbin_seconds.json; default 0: fill --shards).")
     parser.add_argument("--fallback-shards", type=int, default=16,
                         help="Most shards when mode changed falls back to all (default 16).")
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
     args = parser.parse_args(argv)
-    if args.shards < 1 or args.fallback_shards < 1 or args.per_shard < 0:
-        parser.error("--shards and --fallback-shards must be at least 1 and --per-shard not negative")
+    if args.shards < 1 or args.fallback_shards < 1 or args.target_seconds < 0:
+        parser.error("--shards and --fallback-shards must be at least 1 and --target-seconds not negative")
+    try:
+        seconds = load_seconds()
+    except (OSError, ValueError) as exc:
+        print(f"devkit_xclbin_plan: error: {exc}", file=sys.stderr)
+        return 1
 
     git = None
     if args.mode == "changed" and args.base.strip("0 "):
@@ -435,13 +511,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     result = make_plan(args.mode, units, assignment, files=files, base_units=base_units,
                        base_assignment=base_assignment, canary=canary,
                        base_lock=base_lock, head_lock=head_lock,
-                       max_shards=args.shards, per_shard=args.per_shard,
-                       fallback_shards=args.fallback_shards)
+                       max_shards=args.shards, target_seconds=args.target_seconds,
+                       fallback_shards=args.fallback_shards, seconds=seconds)
     for reason in result.pop("reasons"):
         print(f"devkit_xclbin_plan: {reason}", file=sys.stderr)
     print(f"devkit_xclbin_plan: mode {result['mode']}: {len(result['units'])} builds in "
-          f"{len(result['shards'])} shards, {len(result['touched_models'])} models served, "
-          f"{len(result['bench_models'])} to bench", file=sys.stderr)
+          f"{len(result['shards'])} shards (estimated {max(result['shard_seconds'], default=0)} s the longest), "
+          f"{len(result['touched_models'])} models served, {len(result['bench_models'])} to bench", file=sys.stderr)
     text = json.dumps(result, separators=(",", ":"))
     print(text)
     if args.github_output:

@@ -16,13 +16,22 @@ name: Dev-kit xclbins
 #             artifact assigned to each shipped kernel it replaces
 #             (src/xclbins/<folder>/<slot>, so the compare below reports
 #             it), or for a toolchain or CI change two canary kernels. assigned: every
-#             kernel the product ships; all: every build. A shard per 8
-#             builds, at most 16 (a pull request touching many kernels, as the
-#             import did with 137, spreads them instead of packing ~34 per
-#             shard). Each build gets 20 minutes (on a
-#             4-core hosted runner the slowest take ~5: VisionAttention
-#             units, 286 s and more), so hung builds cannot run
-#             the job into its own limit before the shard uploads
+#             kernel the product ships; all: every build. In mode changed a
+#             shard per 300 s of build time, at most 16 (a pull request
+#             touching many kernels, as the import did with 137, spreads
+#             them); assigned and all fill 16. The builds are packed into
+#             the shards by their measured seconds, in
+#             .github/script/ci/devkit_xclbin_seconds.json: most take under
+#             a minute and a few 2-6, and those sit together in the plan's
+#             order, so shards of equal counts left one at 10-13 minutes
+#             beside others at 2-4, and devkit-stage, the product builds and
+#             their NPU tests all wait for the last shard. 300 s keeps a
+#             shard's builds well above its job's own 40-80 s (setup,
+#             checkout, image, upload) and near the longest single item (a
+#             6-minute build; the VisionAttention builds, one item as they
+#             share a compile). Each build gets 20 minutes (on a 4-core
+#             hosted runner the slowest take 4-8.5), so hung builds cannot
+#             run the job into its own limit before the shard uploads
 #   image     the image to build in: the digest in
 #             flm-dev-kit/FLM_Xclbin/toolchain.image when that file exists;
 #             else ghcr.io/rocm/fastflowlm/aie-build:<toolchain hash>
@@ -48,10 +57,10 @@ name: Dev-kit xclbins
 #             from flm-dev-kit/FLM_Xclbin/rtp_addresses.lock.txt fails the
 #             job, as the engines hard-code those addresses
 #
-# No build cache: a build takes 7-61 s, under a runner's start-up time, and
-# some units (generic_decoding_layer) do not build bit for bit the same
-# twice, so a cached kernel would not be known to equal a rebuilt one. Pull
-# requests restore nothing and save nothing.
+# No build cache: most builds take under a minute, near a runner's start-up
+# time, and some units (generic_decoding_layer) do not build bit for bit the
+# same twice, so a cached kernel would not be known to equal a rebuilt one.
+# Pull requests restore nothing and save nothing.
 #
 # Build and Test (build-and-test.yml) calls this with mode changed when a pull
 # request selects the dev kit's xclbin area, with assigned on a push to main
@@ -139,7 +148,7 @@ jobs:
           base: ${{ inputs.base }}
           head: ${{ inputs.head || github.sha }}
           shards: '16'
-          per-shard: ${{ (inputs.mode || 'changed') == 'changed' && '8' || '0' }}
+          target-seconds: ${{ (inputs.mode || 'changed') == 'changed' && '300' || '0' }}
           fallback-shards: '16'
 
   image:
@@ -309,7 +318,8 @@ jobs:
           image: ${{ needs.image.outputs.ref }}
           units: ${{ toJSON(fromJSON(needs.plan.outputs.plan).shards[matrix.shard]) }}
           shard: ${{ matrix.shard }}
-          # The longest measured build takes about a minute.
+          # The longest measured builds take about 6 minutes (8.5 on a slow
+          # runner; devkit_xclbin_seconds.json).
           timeout-minutes: '20'
 
   assemble:

@@ -156,6 +156,7 @@
     "test_devkit_xclbin_plan.Changed": 0.0,
     "test_devkit_xclbin_plan.Cli": 0.4,
     "test_devkit_xclbin_plan.Modes": 0.0,
+    "test_devkit_xclbin_plan.RealSeconds": 0.01,
     "test_devkit_xclbin_plan.Sharding": 0.01,
     "test_hipep_bench.BenchOne": 10.12,
     "test_hipep_bench.Command": 0.0,

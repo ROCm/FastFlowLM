@@ -31,7 +31,7 @@ selection (devkit_bench_select.py), the headers the from-source build
 includes, the audio wording of shared server lines, the swap-commit rules,
 and what a pull request and its merge queue entry read by content rather
 than path (a new model's wiring, changes.model_wiring; comment-only Python
-and engine build timings, changes.drop_unchanged). Until the cutover the two
+and dev-kit build timings, changes.drop_unchanged). Until the cutover the two
 must agree;
 test_select.py replays the last 100 merged pull requests through both.
 
@@ -674,7 +674,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             return d
 
     # changes.py's content rules for a pull request and its merge queue entry
-    # (changes.drop_unchanged): comment-only Python and engine build timings
+    # (changes.drop_unchanged): comment-only Python and dev-kit build timings
     # are no change.
     if pull_request:
         unchanged = len(d.inert)

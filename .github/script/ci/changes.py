@@ -416,7 +416,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              models alone. A new model's lines in the shared registries and
              engine link list count as confined to its families
              (model_wiring; a speech family's do not), and comment-only
-             Python and engine build timings as no change (drop_unchanged):
+             Python and dev-kit build timings as no change (drop_unchanged):
              see below
   panel      "server" on a pull request or its merge queue entry whose
              change reaches beyond the families it names (code no family
@@ -506,7 +506,8 @@ a family with an oga-hipep entry) or the models-from-source jobs (but for a
 library they build or link against it) as code no family owns. A change
 that leaves what every build, test and dev-kit job runs the same counts as
 none (drop_unchanged): a Python file's comments or formatting (the same
-syntax tree and tokens), the seconds in devkit_engine_seconds.json.
+syntax tree and tokens), the seconds in devkit_engine_seconds.json and
+devkit_xclbin_seconds.json.
 Anything else in those files, a wiring change that reaches no family the
 head catalog lists, and no git base (--files without --base) keep the
 path's rules (a registry or the link list is then code no family owns:
@@ -718,7 +719,10 @@ DEVKIT_ONLY = (
 # build shows (an engine the change breaks) shows on the nightly, which
 # builds every engine and kernel whatever changed (devkit-engines-main,
 # devkit-xclbins-main); dev-kit source keeps the builds it had
-# (devkit_engines).
+# (devkit_engines). On a pull request, an edit of nothing but the seconds
+# in devkit_xclbin_seconds.json (a new kernel build's row), by which
+# devkit_xclbin_plan.py only packs the kernel builds into shards, is no
+# change at all (drop_unchanged), as for the engine build timings below.
 #
 # The code that only decides what a run tests, or reports on it, is no part
 # of it, so it selects no dev-kit area by itself (DECIDERS): no dev-kit job
@@ -2245,7 +2249,8 @@ NO_BINARY = re.compile(
 # bare name is no path the walk follows, so test_changes.py BuildJudge
 # checks that every file the judged closure names outside comments and
 # docstrings is in it (devkit_engine_shards.py reads
-# devkit_engine_seconds.json, which this file names by its path). The walk
+# devkit_engine_seconds.json and devkit_xclbin_plan.py reads
+# devkit_xclbin_seconds.json, which this file names by their paths). The walk
 # follows every import of a file it takes in, so what this file imports
 # stays a build input: devkit_check.py, and the bench selection
 # (devkit_bench_select.py), which only decide() runs. The pull request's
@@ -2893,9 +2898,9 @@ class Decision:
     # Changed files whose change no package reads: src/model_info.json when
     # only records of files no catalog entry downloads changed
     # (inert_model_info), and on a pull request a Python file whose change is
-    # comments or formatting alone (comment_only_python) and the engine build
-    # timings (timing_table_edit; drop_unchanged). Nothing is built or tested
-    # for them.
+    # comments or formatting alone (comment_only_python) and the dev-kit
+    # build timings (timing_table_edit; drop_unchanged). Nothing is built or
+    # tested for them.
     inert: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
@@ -3094,7 +3099,7 @@ class Decision:
         the rest of the file, and link order and symbol interposition between
         engine libraries (devkit_check's -Bsymbolic-functions rule and
         devkit_symbol_clash.py cover part of that, on the engines a model
-        pull request builds). Comment-only Python and engine build timings
+        pull request builds). Comment-only Python and dev-kit build timings
         (drop_unchanged) count as no change. Both on a pull request and its
         merge queue entry (pr_selection) only: the nightly's full tier is
         their net."""
@@ -3444,7 +3449,7 @@ class Decision:
                         "developer scripts): NPU tests, HIPEP and dev-kit jobs skipped")
             if self.inert:
                 what = ([f"{MODEL_INFO} records no download reads"] if MODEL_INFO in self.inert else []) + (
-                    ["comment-only Python or engine build timings"] if set(self.inert) - {MODEL_INFO} else [])
+                    ["comment-only Python or dev-kit build timings"] if set(self.inert) - {MODEL_INFO} else [])
                 return f"{', '.join(what)}, or documentation: NPU tests skipped" + devkit
             return "documentation only: NPU tests skipped" + devkit
         return self._product_summary() + devkit
@@ -3858,13 +3863,15 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # and dev-kit job runs the same, beside a new model's own files
 # (drop_unchanged): a Python file's comments or formatting
 # (comment_only_python: the same syntax tree and tokens), and the measured
-# engine build seconds devkit_engine_seconds.json holds (timing_table_edit),
-# which a new engine gains a row of and by which devkit_engine_shards.py
-# only splits an every-engine build into shards and picks a smoke build's
-# engines (the fastest of each build). As files they are dev-kit CI
-# (DEVKIT_CI: every dev-kit area, a smoke build; ENGINE_BUILD_CI, the
-# timings among it: every engine), shared code (every suite and the server
-# panel), the harness or a test, so a comment edited in
+# build seconds devkit_engine_seconds.json and devkit_xclbin_seconds.json
+# hold (timing_table_edit), which a new engine or kernel build gains a row
+# of: by the engine seconds devkit_engine_shards.py only splits an
+# every-engine build into shards and picks a smoke build's engines (the
+# fastest of each build), by the kernel seconds devkit_xclbin_plan.py only
+# packs the kernel builds it planned into shards. As files they are dev-kit
+# CI (DEVKIT_CI: every dev-kit area, a smoke build; ENGINE_BUILD_CI, the
+# engine timings among it: every engine), shared code (every suite and the
+# server panel), the harness or a test, so a comment edited in
 # devkit_symbol_clash.py ran the whole tier and rebuilt every engine. On a
 # pull request, with both sides readable, they count as no change for every
 # NPU test, dev-kit and HIPEP decision (inert): nothing is built, tested or
@@ -3874,19 +3881,22 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # runs the NPU and HIPEP tiers whole, and the nightly every family. No merge
 # queue run builds the dev kit (build-and-test.yml's devkit-engines* and
 # devkit-xclbins* jobs), so for the dev kit their net is the push to main,
-# whose dev-kit build (devkit-engines-main) these files select (every engine
-# for the engine build CI, a smoke build for the rest of the dev-kit CI),
-# and the nightly, which builds every engine; before the merge, the CI unit
+# whose dev-kit builds (devkit-engines-main, devkit-xclbins-main) these
+# files select (every engine for the engine build CI, a smoke build for the
+# rest of the dev-kit CI; the kernels the product ships), and the nightly,
+# which builds every engine and kernel; before the merge, the CI unit
 # tests, which run for every change but one of documentation alone or a
 # verified swap commit's binaries (ci-checks runs on every run that is not
-# cancelled; test_devkit_engine_shards.py plans shards from the seconds
-# file itself).
+# cancelled; test_devkit_engine_shards.py and test_devkit_xclbin_plan.py
+# plan shards from the seconds files themselves).
 # The internal reference scan runs on every event too, and CPU Tests on
 # every change but one of documentation or of CI files none of its jobs
 # reads (cpu-tests.yml's paths filter), so a comment is still checked there. The
 # packaging files (BUILD_ONLY: msi_smoke.py), which select no suite anyway,
 # keep their rule.
 ENGINE_SECONDS = ".github/script/ci/devkit_engine_seconds.json"
+XCLBIN_SECONDS = ".github/script/ci/devkit_xclbin_seconds.json"
+TIMING_TABLES = (ENGINE_SECONDS, XCLBIN_SECONDS)
 # PEP 263's coding declaration, on a Python file's first or second line: a
 # comment that decides how the file's bytes read (comment_only_python).
 PY_CODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
@@ -4003,23 +4013,29 @@ def comment_only_python(git, path: str) -> Optional[str]:
 
 
 def is_seconds(value) -> bool:
-    """A build time devkit_engine_seconds.json can hold: a finite number of
-    seconds, not negative (no JSON true or false)."""
+    """A build time a timing table (TIMING_TABLES) can hold: a finite number
+    of seconds, not negative (no JSON true or false)."""
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and value >= 0)
 
 
 def timing_table_edit(base_text: Optional[str], head_text: Optional[str]) -> Optional[str]:
-    """Why a change to devkit_engine_seconds.json is more than an edit of its
-    timings, or None when it is no more: both sides parse as JSON and have the
-    same shape, and differ only in seconds (is_seconds) and in the keys of a
-    map of seconds below the top (a runtime's "units": an engine added or
-    removed). A new runtime, setup or tail key, an edited _doc, a value
-    that is no longer seconds: a reason. devkit_engine_shards.py splits an
-    every-engine build by these numbers, and picks a smoke build's engines
-    by them (the fastest of each build); nothing is built from them, so
-    such an edit changes no engine, package or test, at most which engines
-    a smoke build compiles."""
+    """Why a change to a timing table (TIMING_TABLES) is more than an edit of
+    its timings, or None when it is no more: both sides parse as JSON and
+    have the same shape, and differ only in seconds (is_seconds) and in the
+    keys of a map of seconds below the top (a runtime's "units" in
+    devkit_engine_seconds.json: an engine added or removed; "builds" or
+    "shared" in devkit_xclbin_seconds.json: a kernel build, or a family
+    whose builds share a compile, which test_devkit_xclbin_plan.RealSeconds
+    checks against the Makefiles in the CI unit tests, which run for any
+    change to either). A new runtime, setup or tail key, an edited _doc, a
+    value that is no longer seconds: a reason.
+    devkit_engine_shards.py splits an every-engine build by the engine
+    seconds, and picks a smoke build's engines by them (the fastest of each
+    build); devkit_xclbin_plan.py packs the kernel builds it planned into
+    shards by the kernel seconds. Nothing is built from them, so such an
+    edit changes no engine, kernel, package or test, at most which engines
+    a smoke build compiles and which shard builds a kernel."""
     if base_text is None or head_text is None:
         return "a side cannot be read"
     try:
@@ -4047,25 +4063,26 @@ def timing_table_edit(base_text: Optional[str], head_text: Optional[str]) -> Opt
 def drop_unchanged(d: Decision, files: list[str], git) -> list[str]:
     """files without those whose change no package, test or dev-kit build
     reads on a pull request (see ENGINE_SECONDS): a timing-table edit of
-    devkit_engine_seconds.json and comment-only Python, which d then records
-    (inert, and why). Only for a pull request (_decide); without git every
-    file stays."""
+    devkit_engine_seconds.json or devkit_xclbin_seconds.json (TIMING_TABLES)
+    and comment-only Python, which d then records (inert, and why). Only for
+    a pull request (_decide); without git every file stays."""
     if git is None:
         return files
     python = sorted({f for f in files if f.endswith(".py") and not is_non_code(f) and not BUILD_ONLY.match(f)})
     if hasattr(git, "prefetch"):
-        git.prefetch(python + [f for f in files if f == ENGINE_SECONDS])
+        git.prefetch(python + [f for f in files if f in TIMING_TABLES])
     sides = python_sides(git, python)
     keep = []
     for path in files:
-        if path == ENGINE_SECONDS:
+        if path in TIMING_TABLES:
+            what, builds = ("engine", "every-engine build") if path == ENGINE_SECONDS else ("kernel", "kernel build")
             why = timing_table_edit(git.show("base", path), git.show("head", path))
             if why is None:
                 d.inert.append(path)
-                d.reasons.append(f"{path}: only engine build timings changed (timing_table_edit): on a pull "
-                                 "request no dev-kit area, every-engine build or suite for it")
+                d.reasons.append(f"{path}: only {what} build timings changed (timing_table_edit): on a pull "
+                                 f"request no dev-kit area, {builds} or suite for it")
                 continue
-            d.reasons.append(f"{path}: more than engine build timings changed ({why}): dev-kit CI as before")
+            d.reasons.append(f"{path}: more than {what} build timings changed ({why}): dev-kit CI as before")
         elif path in sides and not isinstance(sides[path], str) and python_change(*sides[path]) is None:
             d.inert.append(path)
             d.reasons.append(f"{path}: only comments or formatting changed (the same Python syntax tree and "
@@ -5603,7 +5620,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     devkit_engines is the head engines.json; None reads the checkout's.
     engine_libs is engine_library_files' answer; None reads the checkout.
     pull_request: a pull request's change or its merge queue entry's,
-    whose comment-only Python and engine build timings count as no change
+    whose comment-only Python and dev-kit build timings count as no change
     (drop_unchanged) and whose model's wiring reaches that model's families
     alone (model_wiring); both need git, and every other event decides those
     files by their paths.
@@ -5677,7 +5694,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
-    # A pull request's comment-only Python and engine build timings change
+    # A pull request's comment-only Python and dev-kit build timings change
     # nothing a build or test reads (see ENGINE_SECONDS).
     if pull_request:
         unchanged = len(d.inert)

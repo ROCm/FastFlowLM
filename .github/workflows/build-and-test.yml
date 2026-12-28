@@ -497,7 +497,7 @@ jobs:
       # the pr tier's one model of every family. A new model's lines in the
       # shared registries and engine link list count as its own
       # (model_wiring; a speech model's, as its speech code, run the whole
-      # ASR set and the server panel too), comment-only Python and engine
+      # ASR set and the server panel too), comment-only Python and dev-kit
       # build timings as no change (drop_unchanged). A merge queue entry gets
       # its pull request's answer (changes.py Decision.pr_selection), one model
       # of a family its code reaches and the models its changed kernels run on

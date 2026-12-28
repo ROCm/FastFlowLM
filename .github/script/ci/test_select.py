@@ -811,7 +811,7 @@ class Rules(unittest.TestCase):
     def test_a_models_wiring_and_unchanged_files_agree(self):
         # changes.model_wiring and changes.drop_unchanged decide for both, from
         # git: on a pull request a new model's registrations and link line
-        # reach its family alone, and comment-only Python and engine build
+        # reach its family alone, and comment-only Python and dev-kit build
         # timings are no change; anything else in those files, and every
         # other event, keep the path's rule (test_changes.ModelWiring). The
         # unconfined files' kinds agree too (differing): beside code no family
@@ -824,7 +824,8 @@ class Rules(unittest.TestCase):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
         repo, s = tc.WiringRepo(root), Shared.load()
-        clash, seconds = ".github/script/ci/devkit_symbol_clash.py", changes.ENGINE_SECONDS
+        clash = ".github/script/ci/devkit_symbol_clash.py"
+        seconds, kernels = changes.ENGINE_SECONDS, changes.XCLBIN_SECONDS
         edits = {
             "a new model": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n'),
@@ -832,9 +833,11 @@ class Rules(unittest.TestCase):
                              '    Register<Alpha>(registry, "alpha");\n    Register<NewM>(registry, "newm");\n'),
                             (changes.PRODUCT_CMAKE, "    gpufam_npu\n)\n", "    gpufam_npu\n    newm_npu\n)\n"),
                             (seconds, '"newm_npu": 12', '"newm_npu": 13'),
+                            (kernels, '"xclbins-Alpha_decoding": 30', '"xclbins-Alpha_decoding": 31'),
                             (clash, "# The symbols every", "# The symbols that every")],
             "more than that": [(changes.PRODUCT_CMAKE, "VERSION 3.22", "VERSION 3.24"),
                                (seconds, "Measured build", "Measured median build"),
+                               (kernels, "Measured seconds", "Measured median seconds"),
                                (clash, '"flm::npu::ert_failure_detail",', '"flm::npu::ert_failure_detail", "x",')],
             # Comments alone and a line moved into the #ifndef block keep the
             # path's rule; a speech engine's lines run the whole ASR set and
