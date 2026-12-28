@@ -2,8 +2,9 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file exaone_acc16.hpp
-/// \brief The prefill matmuls on mm_q8.xclbin (FLM_Xclbin/EXAONE3_5/prefill_mm): Q8_0 weights read in place from the
-///        decode buffers (the `pairs` order, no second copy), the x operand in bfp16 packed by the host, bf16 y.
+/// \brief The prefill matmuls on dequant_mm.xclbin (FLM_Xclbin/EXAONE3_5/prefill_mm for Q8_0 weights,
+///        FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024 SHARE for Q4_K): weights read in place from the decode buffers
+///        (the `pairs` order, no second copy), the x operand in bfp16 packed by the host, bf16 y.
 ///          arg 0: y  bf16 [rows][Dout] (act 5: the GLU's hidden channels as the next matmul's x, hid_bytes)
 ///          arg 1: x  bfp16 [rows / 8][Din / 8] tiles of 72 B (8 rows x 8 k: per row one exponent byte + 8 int8),
 ///                    or an act 5 output (x_hid)
@@ -28,7 +29,6 @@ static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 5 GLU -> bfp16 x
 
 static constexpr uint32_t ROUND_M = 512, ROUND_N = 1024, K_SLICE = 256;
 static constexpr uint32_t TILE_BYTES = 72;
-static constexpr uint32_t QW_BLOCK_WORDS = 8704 / 4;   // Q8_0 block: 32 rows x 256 k
 static constexpr uint32_t MAX_ITER = 63;               // a shim BD's iteration count
 
 // act 5 output: 72 KB per (256 rows, 256-channel k slice), 8 compact 9 KB quarters (first 72 of 256 S2MM rows),
@@ -74,6 +74,7 @@ inline uint8_t* row_dst(uint8_t* x, size_t l, uint32_t Din) {
 /// \param y_base act 0: y element offset (rows of Dout bf16); act 5: element offset of the hid_bytes(rows, Dout / 2)
 ///        output
 /// \param w_offset bytes into the weight buffer of the matrix
+/// \param block_words 32-bit words of one 32 x 256 weight block (8704 B Q8_0, 4736 B Q4_K; the unit is built for one)
 /// \param glu_piece act 5: rows per [up | gate] piece of the weights
 /// \param x_hid x is an act 5 output of Din channels
 /// act 5: core column c of round n gets the up pair and the gate pair of hidden channels 512 n + 64 c.
@@ -81,7 +82,7 @@ inline uint8_t* row_dst(uint8_t* x, size_t l, uint32_t Din) {
 /// columns 4-7 repeat that work and memtiles 4-7 write it to columns 1024-1535, which the same shim channel
 /// overwrites in the next round. The full rounds then cover columns 512 ..
 inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout, const size_t y_base,
-                   const size_t w_offset, const int act, const uint32_t glu_piece = 0, const bool x_hid = false) {
+                   const size_t w_offset, const uint32_t block_words, const int act,const uint32_t glu_piece = 0, const bool x_hid = false) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const uint32_t slices = Din / K_SLICE;
     const bool glu = act == 5, half = Dout % ROUND_N == 512;
@@ -89,7 +90,7 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
     assert(act == 0 || (act == 5 && glu_piece == 512));
     assert(Dout % ROUND_N == 0 || (half && act == 0 && Dout >= 3 * 512));
     assert(w_offset % 4 == 0 && y_base % 2 == 0);
-    const uint32_t pair_words = 2 * QW_BLOCK_WORDS;       // two vertically interleaved blocks of one k slice
+    const uint32_t pair_words = 2 * block_words;          // two vertically interleaved blocks of one k slice
     const uint32_t pair_all_k = slices * pair_words;      // one pair of row blocks (64 weight rows), all k slices
     const uint32_t x_row8_words = Din / 8 * TILE_BYTES / 4;
 

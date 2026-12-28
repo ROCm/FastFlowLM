@@ -4,7 +4,8 @@
 /// \file exaone_prefill.hpp
 /// \brief The prompt's matrix products and attention on the NPU: what the host decoder hands over as `projections`.
 ///
-/// Matrix products: the EXAONE3_5/prefill_mm unit, reading the decode layer's Q8_0 weights in place (exaone_acc16.hpp).
+/// Matrix products: the EXAONE3_5/prefill_mm unit (Q8_0 packages) or the shared dequant_mm_bfp16_acc16_512x1024 SHARE
+/// build (Q4_K), reading the decode layer's weights in place (exaone_acc16.hpp).
 /// Attention: the EXAONE3_5/attention_prefill unit (head_dim 80; bfp16 q, K and V^T), with a packed copy of each layer's
 /// K/V cache kept in buffers of its own.
 /// The attention runs in the matmul's hardware context through control-packet switches (exaone_launch.hpp); without them
@@ -320,11 +321,12 @@ private:
             return it->second;
         const uint32_t D = desc.D, FF = desc.intermediate_size, w_qkv = (uint32_t)qkv_stride();
         npu_app app = mm_manager->create_app();
+        const uint32_t block = (uint32_t)get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, desc.body) / 4;
         switch (which) {
-        case QKV:  exaone_acc16::gen_mm(app.seq(), R, D, w_qkv, 0, desc.get_qkv_offset(), 0); break;
-        case O:    exaone_acc16::gen_mm(app.seq(), R, desc.DQ, D, 0, desc.layer.attn_output.offset, 0); break;
-        case GLU:  exaone_acc16::gen_mm(app.seq(), R, D, 2 * FF, 0, desc.layer.ffn_up.offset, 5, exaone_desc::UP_GATE_OUTDIM_REORDER); break;
-        case DOWN: exaone_acc16::gen_mm(app.seq(), R, FF, D, 0, desc.layer.ffn_down.offset, 0, 0, true); break;
+        case QKV:  exaone_acc16::gen_mm(app.seq(), R, D, w_qkv, 0, desc.get_qkv_offset(), block, 0); break;
+        case O:    exaone_acc16::gen_mm(app.seq(), R, desc.DQ, D, 0, desc.layer.attn_output.offset, block, 0); break;
+        case GLU:  exaone_acc16::gen_mm(app.seq(), R, D, 2 * FF, 0, desc.layer.ffn_up.offset, block, 5, exaone_desc::UP_GATE_OUTDIM_REORDER); break;
+        case DOWN: exaone_acc16::gen_mm(app.seq(), R, FF, D, 0, desc.layer.ffn_down.offset, block, 0, 0, true); break;
         default: break;
         }
         return apps.emplace(std::make_pair(which, R), std::move(app)).first->second;

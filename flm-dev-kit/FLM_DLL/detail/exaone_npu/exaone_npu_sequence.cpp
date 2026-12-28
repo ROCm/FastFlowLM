@@ -27,14 +27,15 @@ struct exaone_npu_sequence::Impl {
     static constexpr int m = 32;        // rows of one weight block
     static constexpr int L_CHUNK = 16;  // KV rows the attention tiles take at a time
 
-    // runtime parameter addresses (build/EXAONE_2_4B/xclbins/rtp_addresses.txt)
+    // runtime parameter addresses (build/EXAONE_2_4B{,_Q4K}/xclbins/rtp_addresses.txt)
     static constexpr uint32_t l_qk_address = 6144;
     static constexpr uint32_t l_kv_address = 34048;
-    static constexpr uint32_t proj_addr = 49664;
     static constexpr uint32_t rms_addr = 54272;
 
     const exaone_desc& desc;
     const uint32_t D, DH, DQ;
+    /// the projection tiles' buffers follow the weight block size, and the runtime parameter with them
+    const uint32_t proj_addr = desc.body == flm_q4k ? 33280 : 49664;
     uint32_t MAX_L = 0;
     size_t K03_offset = 0, K47_offset = 0, V03_offset = 0, V47_offset = 0;
 
@@ -61,14 +62,14 @@ struct exaone_npu_sequence::Impl {
                                -1, 0, true);
     }
 
-    /// stream a [Din -> Dout] Q8_0 matrix to the 16 matrix-vector cores, 512 output rows per round
-    void move_weights(npu_sequence* seq, size_t Dout, size_t Din, size_t byte_offset, flm_dtype_t dtype) {
+    /// stream a [Din -> Dout] matrix of `block_bytes` per 32 x 256 block to the 16 matrix-vector cores, 512 output rows
+    /// per round
+    void move_weights(npu_sequence* seq, size_t Dout, size_t Din, size_t byte_offset, size_t block_bytes) {
         const size_t w_offset = byte_offset / sizeof(bf16);
         constexpr uint32_t columns = 4;
         constexpr uint32_t cores = columns * 4;
         // one 32-row block row, in bf16 elements
-        const size_t row_elems = Din / QXNX_COL_BLOCK_SIZE *
-                                 get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, dtype) / sizeof(bf16);
+        const size_t row_elems = Din / QXNX_COL_BLOCK_SIZE * block_bytes / sizeof(bf16);
         assert(Dout % (m * cores) == 0);
         const size_t rounds = Dout / m / cores;
         for (size_t round = 0; round < rounds; round++) {
@@ -123,7 +124,8 @@ struct exaone_npu_sequence::Impl {
         receive(seq, kv_cache_arg_idx, attn_tiles[0], bd_1, it_channel_0, row + K47_offset, 4 * DH);
         receive(seq, kv_cache_arg_idx, attn_tiles[1], bd_1, it_channel_0, row + V47_offset, 4 * DH);
         // the K|V|pad|Q projection
-        move_weights(seq, desc.get_qkv_out_dim(), D, desc.get_qkv_offset(), flm_q80);
+        const size_t block = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, desc.body);
+        move_weights(seq, desc.get_qkv_out_dim(), D, desc.get_qkv_offset(), block);
         for (int i = 0; i < 2; i++) {
             seq->npu_dma_wait(attn_tiles[0], S2MM, it_channel_0);
             seq->npu_dma_wait(attn_tiles[1], S2MM, it_channel_0);
@@ -136,10 +138,10 @@ struct exaone_npu_sequence::Impl {
         send(seq, kv_cache_arg_idx, attn_tiles[0], bd_1, it_channel_1, V03_offset, kv_len, -1);
         send(seq, kv_cache_arg_idx, attn_tiles[1], bd_1, it_channel_1, V47_offset, kv_len, -1);
 
-        move_weights(seq, D, DQ, desc.layer.attn_output.offset, flm_q80);
+        move_weights(seq, D, DQ, desc.layer.attn_output.offset, block);
         // up and gate are interleaved into one band based at ffn_up
-        move_weights(seq, 2 * desc.intermediate_size, D, desc.layer.ffn_up.offset, flm_q80);
-        move_weights(seq, D, desc.intermediate_size, desc.layer.ffn_down.offset, flm_q80);
+        move_weights(seq, 2 * desc.intermediate_size, D, desc.layer.ffn_up.offset, block);
+        move_weights(seq, D, desc.intermediate_size, desc.layer.ffn_down.offset, block);
 
         seq->npu_dma_wait(xyr_tile, S2MM, it_channel_1);
         seq->cmds2seq();
@@ -158,7 +160,7 @@ struct exaone_npu_sequence::Impl {
         send(seq, x_arg, xyr_tile, bd_0, it_channel_0, 0, D, 0);
         send(seq, rms_arg, xyr_tile, bd_1, it_channel_1, 0, D, 0);
         // the weights are argument 1, as in the layer kernel
-        move_weights(seq, desc.vocab_size_padded, D, 0, desc.lm_head.dtype);
+        move_weights(seq, desc.vocab_size_padded, D, 0, desc.lm_head_chunk_bytes());
         seq->npu_dma_wait(IT3, S2MM, it_channel_1);
         seq->cmds2seq();
     }
