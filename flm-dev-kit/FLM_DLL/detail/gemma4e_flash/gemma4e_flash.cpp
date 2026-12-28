@@ -255,7 +255,7 @@ void gemma4e_flash::Impl::_set_rope_rms_weights(int idx){
             memcpy(w_rope_ptr, cos_buf.data(), DH * sizeof(bf16) / 2);
             memcpy(w_rope_ptr + DH / 2, sin_buf.data(), DH * sizeof(bf16) / 2);
         }
-        this->rope_rms_weights[i].sync_to_device();
+        this->rope_rms_weights[i].sync_range_to_device(0, (is_swa_layer(layer_types[i]) ? SWA_DH : DH) * sizeof(bf16));
     }
 }
 
@@ -301,12 +301,12 @@ void gemma4e_flash::Impl::set_context_length(int L){
 }
 
 buffer<bf16> gemma4e_flash::Impl::forward(int ids){
+    // Overlap host embedding lookup and buffer syncs with the background decode preload.
+    _process_embedding(ids);
     if (is_preload_launched){
         is_preload_launched = false;
         flm::npu::wait_for_completion(this->pre_load_run, "pre_load_run");
     }
-
-    _process_embedding(ids);
     if (!this->npu->is_preemption_enabled()){
         this->layers_run.execute();
         flm::npu::wait_for_completion(this->layers_run, "layers_run");
@@ -538,7 +538,14 @@ buffer<bf16> gemma4e_flash::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     // fprintf(stderr,"[time] pli pre_pass %.2f ms\n", std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-_t).count()); 
     }
 
-    for (uint32_t layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
+    // KV-shared layers write no KV cache and logits only consume the final token.
+    // When the prompt ends on a text token, run them as a single decode step instead of full-batch prefill.
+    const int last_id = ids.empty() ? -1 : ids.back();
+    const bool shared_by_decode = num_kv_shared_layers > 0 && last_id >= 0
+                               && last_id != image_token_id && last_id != audio_token_id;
+    const uint32_t n_batch_layers = shared_by_decode ? static_cast<uint32_t>(non_skip_layers) : static_cast<uint32_t>(num_hidden_layers);
+
+    for (uint32_t layer_idx = 0; layer_idx < n_batch_layers; layer_idx++){
         gemma4e_layer_type_t type = layer_types[layer_idx];
 
         DEBUG_BLOCK(2,
@@ -568,15 +575,42 @@ buffer<bf16> gemma4e_flash::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
             header_print_r("info", "DEBUG EXIT");
             exit(0);
     )
-    buffer<bf16> predict = this->prefill_ctx->residual_row(s.L_effective - 1);
-    this->lm_head_weights.sync_to_device();
-    get_logits(predict);
+    if (shared_by_decode){
+        this->_decode_shared_layers(last_id, this->prefill_ctx->residual_row(s.L_effective - 1), s.L_end);
+        this->lm_head_run.start();
+        flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+        this->logits.sync_from_device();
+    }
+    else{
+        buffer<bf16> predict = this->prefill_ctx->residual_row(s.L_effective - 1);
+        this->lm_head_weights.sync_to_device();
+        get_logits(predict);
+    }
     this->set_context_length(this->current_context_length + s.L_effective);
 
     this->pre_load_run = this->layer_pre_load.create_run();
     this->pre_load_run.start();
     is_preload_launched = true;
     return logits_valid;
+}
+
+void gemma4e_flash::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end){
+    this->_process_embedding(token_id);
+    memcpy(this->x.data(), hidden.data(), D * sizeof(bf16));
+    this->x.sync_to_device();
+
+    this->sequence->gen_layer_seq(this->global_skip_layer.seq(), L_end, e_gemma4e_global_layer_skip);
+    this->sequence->gen_layer_seq(this->swa_skip_layer.seq(),    L_end, e_gemma4e_swa_layer_skip);
+    this->_set_rope_rms_weights(L_end - 1);
+
+    for (int i = non_skip_layers; i < num_hidden_layers; i++){
+        if (is_swa_layer(layer_types[i])){
+            this->swa_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_swa_kv_cache_layer_idx]);
+        }
+        else{
+            this->global_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_global_kv_cache_layer_idx]);
+        }
+    }
 }
 
 buffer<bf16> gemma4e_flash::Impl::get_k_cache(int layer_idx, int idx){

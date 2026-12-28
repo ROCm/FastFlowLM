@@ -18,6 +18,8 @@ class Gemma4e_ImageEncoder{
         Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_flash* parent_npu_ptr);
 
         std::vector<bf16> encode(  void* image_payload_ptr);
+        void build_position_table(int seq_len_padded);
+        std::vector<bf16> pos_table_rm_;
 
         LM_Config config;
         npu_xclbin_manager *npu;
@@ -77,6 +79,13 @@ class Gemma4e_ImageEncoder{
         npu_app down_proj_app;
 
         npu_app vision_to_language_input_projection_app;
+
+        // Per-layer cached projection apps (0:q, 1:k, 2:v, 3:o, 4:gate, 5:up, 6:down).
+        std::vector<npu_app> q_proj_apps, k_proj_apps, v_proj_apps, o_proj_apps, gate_proj_apps, up_proj_apps, down_proj_apps;
+        int pre_seq_built_ = -1;
+        std::vector<int> attn_seq_built_;
+        int final_proj_seq_built_ = -1;
+        std::vector<int> proj_seq_len_built[7];
 
         // The weights
 

@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <omp.h> // OpenMP for multi-threading
 
+constexpr int kVisionThreads = 8;
+
 void simd_add(
     bf16* input1,
     bf16* input2,
@@ -31,7 +33,7 @@ void simd_add(
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
     // Process full chunks with OpenMP (chunked distribution for cache locality)
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t i = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -107,7 +109,7 @@ void transpose_2d(
     size_t cols
 ){
     int signed_rows = static_cast<int>(rows);
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(rows >= 8)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(rows >= 8)
     for(int r = 0; r < signed_rows; r++){
         for(int c = 0; c < static_cast<int>(cols); c++){
             output[c * rows + r] = input[r * cols + c];
@@ -130,7 +132,7 @@ void simd_add(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t base = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -174,7 +176,7 @@ void simd_add(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t base = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -224,7 +226,7 @@ void simd_add(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t base = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -282,7 +284,7 @@ void simd_bias_add_gelu(
 
     // Parallelize over sequence positions with OpenMP (max 4 threads)
     // Each thread processes different sequence positions independently
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static)
     for (int seq = 0; seq < signed_seq_len; ++seq) {
         size_t seq_offset = static_cast<size_t>(seq) * hidden_dim;
         size_t i = 0;
@@ -413,7 +415,7 @@ void simd_rms_norm(
 
     int signed_seq_len = static_cast<int>(seq_len);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(seq_len >= 8)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(seq_len >= 8)
     for (int row = 0; row < signed_seq_len; ++row) {
         const bf16* row_in  = input  + static_cast<size_t>(row) * X_padded;
         bf16*       row_out = output + static_cast<size_t>(row) * X_padded;
@@ -487,7 +489,7 @@ void simd_rms_norm(
 
     int signed_seq_len = static_cast<int>(seq_len);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(seq_len >= 8)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(seq_len >= 8)
     for (int row = 0; row < signed_seq_len; ++row) {
         const bf16* row_in  = input  + static_cast<size_t>(row) * X_padded;
         bf16*       row_out = output + static_cast<size_t>(row) * X_padded;
@@ -567,7 +569,7 @@ void simd_clamp(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t i = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -618,7 +620,7 @@ void simd_mul(
     constexpr size_t UNROLL_FACTOR = 4;
     constexpr size_t CHUNK_SIZE = SIMD_WIDTH * UNROLL_FACTOR;
     constexpr size_t min_elements_per_thread = CHUNK_SIZE * 8;
-    constexpr int max_threads = max_prefill_threads;
+    constexpr int max_threads = kVisionThreads;
 
     const bool use_parallel = size >= (min_elements_per_thread * 2);
     const size_t num_chunks = size / CHUNK_SIZE;
@@ -669,7 +671,7 @@ void simd_mul(
     constexpr size_t UNROLL_FACTOR = 4;
     constexpr size_t CHUNK_SIZE = SIMD_WIDTH * UNROLL_FACTOR;
     constexpr size_t min_elements_per_thread = CHUNK_SIZE * 8;
-    constexpr int max_threads = max_prefill_threads;
+    constexpr int max_threads = kVisionThreads;
 
     // Broadcast scalar to all 16 lanes once
     const __m512 scalar_vec = _mm512_set1_ps(static_cast<float>(input2_scalar));
@@ -728,7 +730,7 @@ void simd_relu(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t i = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -776,7 +778,7 @@ void simd_silu(
     const size_t num_chunks = size / CHUNK_SIZE;
     const int signed_num_chunks = static_cast<int>(num_chunks);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) if(use_parallel) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) if(use_parallel) schedule(static)
     for (int chunk_idx = 0; chunk_idx < signed_num_chunks; ++chunk_idx) {
         size_t i = static_cast<size_t>(chunk_idx) * CHUNK_SIZE;
 
@@ -826,7 +828,7 @@ void simd_layernorm(
     constexpr size_t SIMD_WIDTH = 16;
     const float inv_D = 1.0f / static_cast<float>(D);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(seq_len >= 8)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(seq_len >= 8)
     for (int row = 0; row < seq_len; ++row) {
         bf16* row_in  = input  + static_cast<size_t>(row) * D_padded;
         bf16* row_out = output + static_cast<size_t>(row) * D_padded;
@@ -989,7 +991,7 @@ void simd_conv2d(
     constexpr size_t SIMD_WIDTH = 16;
 
     // Parallelize over output channels — each thread works on independent output channels
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(C_out >= max_prefill_threads)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(C_out >= kVisionThreads)
     for (int oc = 0; oc < C_out; ++oc) {
         const bf16* oc_kernel = kernel + static_cast<size_t>(oc) * kernel_size;
         bf16* oc_output = output + static_cast<size_t>(oc) * H_out * W_out;
@@ -1105,7 +1107,7 @@ void simd_conv2d(
 // Uses float32 accumulation to match PyTorch's LayerNorm internal precision.
 // ============================================================================
 void layernorm_relu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps) {
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static)
     for(int hw = 0; hw < HW; hw++){
         float mean = 0.0f;
         for(int c = 0; c < C; c++){
@@ -1134,7 +1136,7 @@ void layernorm_relu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, flo
 // layernorm_gelu_nchw: Applies LayerNorm over C dimension + GELU (tanh approx)
 // ============================================================================
 void layernorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps) {
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static)
     for(int hw = 0; hw < HW; hw++){
         double mean = 0.0;
         for(int c = 0; c < C; c++){
@@ -1169,7 +1171,7 @@ void layernorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, flo
 // rmsnorm_gelu_nchw: Applies RMSNorm over C dimension + GELU (tanh approx)
 // ============================================================================
 void rmsnorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps) {
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static)
     for(int hw = 0; hw < HW; hw++){
         double sq_sum = 0.0;
         for(int c = 0; c < C; c++){
@@ -1201,7 +1203,7 @@ void simd_gemm_abt_bf16(
     // C[i][j] = sum_k A[i*lda + k] * B[j*ldb + k]
     constexpr size_t SIMD_WIDTH = 16;
 
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(M * N > 64)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(M * N > 64)
     for (int i = 0; i < M; i++) {
         const bf16* a_row = A + (size_t)i * lda;
         for (int j = 0; j < N; j++) {
@@ -1250,7 +1252,7 @@ void simd_glu(
 
     int signed_seq_len = static_cast<int>(seq_len);
 
-    #pragma omp parallel for num_threads(max_prefill_threads) schedule(static) if(seq_len >= 4)
+    #pragma omp parallel for num_threads(kVisionThreads) schedule(static) if(seq_len >= 4)
     for (int s = 0; s < signed_seq_len; ++s) {
         const bf16* val_ptr  = input + (size_t)s * stride;               // first half
         const bf16* gate_ptr = input + (size_t)s * stride + hidden_dim;  // second half

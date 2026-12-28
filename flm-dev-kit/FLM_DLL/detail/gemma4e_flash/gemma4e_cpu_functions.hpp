@@ -19,7 +19,7 @@
 namespace gemma4e_cpu_func {
 
 /// @brief Threads the batched kernels fan out over.
-static constexpr int MAX_PREFILL_THREAD = 4;
+static constexpr int MAX_PREFILL_THREAD = 8;
 
 /// @brief Rope frequency tables, one per attention flavour.
 /// @note  Both are zero-padded up to the head dim the kernels stride over.

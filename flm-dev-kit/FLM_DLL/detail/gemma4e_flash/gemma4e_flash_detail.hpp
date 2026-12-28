@@ -154,6 +154,7 @@ struct gemma4e_flash::Impl{
     int get_current_context_length();
 
     void _set_rope_rms_weights(int idx);
+    void _decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end);
 
     inline bool is_global_layer_idx(int layer_idx) {return (layer_idx % global_layer_period) == (global_layer_period - 1); }
     inline void _process_embedding(int idx){
@@ -174,9 +175,10 @@ struct gemma4e_flash::Impl{
 
         bf16* p_pli = pli_embedding_output.data();
         for (int i = 0; i < num_hidden_layers; i++) {
-            memcpy(this->rope_rms_weights[i].data() + desc.get_pli_embed_offset(layer_types[i]), p_pli, PLI_D * sizeof(bf16));
+            const size_t pli_offset = desc.get_pli_embed_offset(layer_types[i]);
+            memcpy(this->rope_rms_weights[i].data() + pli_offset, p_pli, PLI_D * sizeof(bf16));
             p_pli += PLI_D;
-            this->rope_rms_weights[i].sync_to_device();
+            this->rope_rms_weights[i].sync_range_to_device(pli_offset * sizeof(bf16), PLI_D * sizeof(bf16));
         }
     }
 

@@ -183,7 +183,7 @@ void gemma4e_attn_block_prefill_context::_forward_global(
         print_error_metrics(get_error_metrics(v_valid, v_valid_ref), "V Projection Error: ");
     )
     if (!is_skip){
-        sync_kv_cache(bufs->k_buffer, bufs->v_buffer, kv_cache_global_prefill, kv_cache, s.L_offset, s.L_begin, s.L_effective, DK, DV);
+        sync_kv_cache(bufs->k_buffer, bufs->v_buffer, kv_cache_global_prefill, kv_cache, s.L_offset, s.L_begin, s.L_effective, s.L_end_chunked, DK, DV);
     }
     else {
         kv_cache_global_prefill.sync_from_device();
@@ -226,24 +226,32 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     int L_offset,
     int L_begin,
     int L_effective,
+    int L_end_chunked,
     int DK, int DV
 ){
     bf16* prefill_k_cache_ptr = prefill_cache.data();
     bf16* prefill_v_cache_ptr = prefill_cache.data() + (size_t)MAX_L * DK;
     bf16* decoding_k_cache_ptr = decoding_cache.data();
     bf16* decoding_v_cache_ptr = decoding_cache.data() + (size_t)MAX_L * DK;
-    // copy the existing cache up to L_begin from decoding_cache to prefill_cache, and then copy the new k cache from buffer_k and v cache from buffer_v to prefill_cache at the appropriate location, then sync the prefill_cache to device for the attention run
-    decoding_cache.sync_from_device();
-    prefill_cache.sync_from_device();
-    memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
-    memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
+    const size_t k_bytes = (size_t)L_end_chunked * DK * sizeof(bf16);
+    const size_t v_bytes = (size_t)L_end_chunked * DV * sizeof(bf16);
+    const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
+    if (L_begin > 0) {
+        decoding_cache.sync_range_from_device(0, (size_t)L_begin * DK * sizeof(bf16));
+        decoding_cache.sync_range_from_device(v_base, (size_t)L_begin * DV * sizeof(bf16));
+    }
+    prefill_cache.sync_range_from_device(0, k_bytes);
+    prefill_cache.sync_range_from_device(v_base, v_bytes);
+    if (L_begin > 0) {
+        memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16));
+        memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16));
+    }
 
     prefill_k_cache_ptr += L_begin * DK;
     prefill_v_cache_ptr += L_begin * DV;
     decoding_k_cache_ptr += L_begin * DK;
     decoding_v_cache_ptr += L_begin * DV;
 
-    // copy the new k cache and v cache to the appropriate location in prefill_cache and decoding_cache
     bf16* new_k_cache_ptr = buffer_k.data() + L_offset * DK;
     bf16* new_v_cache_ptr = buffer_v.data() + L_offset * DV;
 
@@ -252,8 +260,17 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     memcpy(decoding_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
     memcpy(decoding_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
 
-    decoding_cache.sync_to_device();
-    prefill_cache.sync_to_device();
+    // Zero chunk-padded tail rows read by the attention kernel so shorter prompts do not see stale KV.
+    const int tail_rows = L_end_chunked - L_begin - L_effective;
+    if (tail_rows > 0) {
+        memset(prefill_k_cache_ptr + (size_t)L_effective * DK, 0, (size_t)tail_rows * DK * sizeof(bf16));
+        memset(prefill_v_cache_ptr + (size_t)L_effective * DV, 0, (size_t)tail_rows * DV * sizeof(bf16));
+    }
+
+    decoding_cache.sync_range_to_device((size_t)L_begin * DK * sizeof(bf16), (size_t)L_effective * DK * sizeof(bf16));
+    decoding_cache.sync_range_to_device(v_base + (size_t)L_begin * DV * sizeof(bf16), (size_t)L_effective * DV * sizeof(bf16));
+    prefill_cache.sync_range_to_device(0, k_bytes);
+    prefill_cache.sync_range_to_device(v_base, v_bytes);
 }
 
 void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
@@ -292,9 +309,12 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
     bf16* decoding_k_cache_ptr = decoding_cache.data();
     bf16* decoding_v_cache_ptr = decoding_cache.data() + SLIDING_LENGTH * DK;
 
-    // copy the existing cache up to L_begin from decoding_cache to prefill_cache, and then copy the new k cache from buffer_k and v cache from buffer_v to prefill_cache at the appropriate location, then sync the prefill_cache to device for the attention run
     decoding_cache.sync_from_device();
-    prefill_cache.sync_from_device();
+    const size_t scratch_rows = (size_t)(L_end_chunked - sliding_l_begin);
+    const size_t scratch_k_offset = (size_t)sliding_l_begin * DK * sizeof(bf16);
+    const size_t scratch_v_offset = (size_t)MAX_L * DK * sizeof(bf16) + (size_t)sliding_l_begin * DV * sizeof(bf16);
+    prefill_cache.sync_range_from_device(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
+    prefill_cache.sync_range_from_device(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
 
     // part 1: padded, no actual data exists
     if (part_1_length > 0){
@@ -327,11 +347,13 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
         prefill_v_cache_ptr += DV;
     }
 
-    // // part 4: padded, no actual data exists
-    // memset(prefill_k_cache_ptr, 0, part_4_length * DK * sizeof(bf16));
-    // memset(prefill_v_cache_ptr, 0, part_4_length * DV * sizeof(bf16));
+    if (part_4_length > 0) {
+        memset(prefill_k_cache_ptr, 0, (size_t)part_4_length * DK * sizeof(bf16));
+        memset(prefill_v_cache_ptr, 0, (size_t)part_4_length * DV * sizeof(bf16));
+    }
     decoding_cache.sync_to_device();
-    prefill_cache.sync_to_device();
+    prefill_cache.sync_range_to_device(scratch_k_offset, scratch_rows * DK * sizeof(bf16));
+    prefill_cache.sync_range_to_device(scratch_v_offset, scratch_rows * DV * sizeof(bf16));
 }
 
 // ---------------------------------------------------------------------------

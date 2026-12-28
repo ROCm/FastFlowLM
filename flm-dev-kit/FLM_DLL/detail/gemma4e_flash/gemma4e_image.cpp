@@ -2,6 +2,7 @@
 
 #include "gemma4e_image.hpp"
 
+#include <omp.h>
 #include <thread>
 #include <vector>
 #include <algorithm>
@@ -84,6 +85,19 @@ Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager 
     this->down_proj_app = this->proj->create_app();
 
     this->vision_to_language_input_projection_app = this->proj->create_app();
+
+    for (int layer = 0; layer < this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer++){
+        this->q_proj_apps.push_back(this->proj->create_app());
+        this->k_proj_apps.push_back(this->proj->create_app());
+        this->v_proj_apps.push_back(this->proj->create_app());
+        this->o_proj_apps.push_back(this->proj->create_app());
+        this->gate_proj_apps.push_back(this->proj->create_app());
+        this->up_proj_apps.push_back(this->proj->create_app());
+        this->down_proj_apps.push_back(this->proj->create_app());
+    }
+    for (int op = 0; op < 7; op++){
+        this->proj_seq_len_built[op].assign(this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS, -1);
+    }
 
     // // attempting to read the info that vision model needs from config.sub("vision_config")
 
@@ -414,6 +428,64 @@ void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
     );
 }
 
+// Compute all x/y position embedding rows once through the NPU path and keep them in host memory.
+void Gemma4e_ImageEncoder::build_position_table(int seq_len_padded){
+    const size_t POS = this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
+    const size_t H = Padded_GEMMA4E_VISION_HIDDEN_SIZE;
+
+    generate_mm_sequence<bf16, bf16>(*this->patch_embedder_posisiton_embedding_dim_0_app.seq(),
+        seq_len_padded, (uint32_t)POS, (uint32_t)H,
+        MM_tile_M, MM_tile_K, MM_tile_N,
+        8, 8, 8,
+        rtp_address, rtp_sync_lock_id,
+        MM_ROW_SIZE, MM_COL_SIZE,
+        0, 0, 0,
+        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+        false, 0,
+        0, -10000.0, 1000000.0,
+        ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
+    );
+    generate_mm_sequence<bf16, bf16>(*this->patch_embedder_posisiton_embedding_dim_1_app.seq(),
+        seq_len_padded, (uint32_t)POS, (uint32_t)H,
+        MM_tile_M, MM_tile_K, MM_tile_N,
+        8, 8, 8,
+        rtp_address, rtp_sync_lock_id,
+        MM_ROW_SIZE, MM_COL_SIZE,
+        (uint32_t)((size_t)seq_len_padded * POS),
+        (uint32_t)(POS * H),
+        (uint32_t)((size_t)seq_len_padded * H),
+        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+        false, 0,
+        0, -10000.0, 1000000.0,
+        ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
+    );
+
+    buffer<bf16> one_shot_buffer = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>((size_t)seq_len_padded * 2 * POS);
+    buffer<bf16> position_embedding_table_output = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>((size_t)seq_len_padded * 2 * H);
+    bf16* one_shot_x = one_shot_buffer.data();
+    bf16* one_shot_y = one_shot_x + (size_t)seq_len_padded * POS;
+    const bf16* out_x = position_embedding_table_output.data();
+    const bf16* out_y = out_x + (size_t)seq_len_padded * H;
+    std::vector<bf16> table(2 * POS * H);
+    patch_embedder_position_embedding_table.sync_to_device();
+    for (size_t base = 0; base < POS; base += (size_t)seq_len_padded){
+        const size_t rows = std::min<size_t>((size_t)seq_len_padded, POS - base);
+        memset(one_shot_buffer.data(), 0, one_shot_buffer.size() * sizeof(bf16));
+        for (size_t t = 0; t < rows; t++){
+            one_shot_x[t * POS + base + t] = 1.0f;
+            one_shot_y[t * POS + base + t] = 1.0f;
+        }
+        one_shot_buffer.sync_to_device();
+        patch_embedder_posisiton_embedding_dim_0_app(one_shot_buffer, patch_embedder_position_embedding_table, position_embedding_table_output);
+        position_embedding_table_output.sync_from_device();
+        patch_embedder_posisiton_embedding_dim_1_app(one_shot_buffer, patch_embedder_position_embedding_table, position_embedding_table_output);
+        position_embedding_table_output.sync_from_device();
+        memcpy(table.data() + base * H, out_x, rows * H * sizeof(bf16));
+        memcpy(table.data() + (POS + base) * H, out_y, rows * H * sizeof(bf16));
+    }
+    this->pos_table_rm_ = std::move(table);
+}
+
 std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 {
 
@@ -540,103 +612,62 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
-    //[2, seq_len_padded, GEMMA4E_POSITION_EMBEDDING_SIZE]
-    buffer<bf16> one_shot_buffer = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded* 2* this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE
-    );
-    //[2, seq_len_padded, PADDED_GEMMA4E_VISION_HIDDEN_SIZE]
-    buffer<bf16> position_embedding_table_output = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded* 2* Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-
-    //     // memset the buffer to zero
-
     {
-
-        uint32_t ADD_BIAS = false;// no bias at all for all the mm
-        generate_mm_sequence<bf16, bf16>(*this->patch_embedding_app.seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                ADD_BIAS, 0,
-                0,  -10000.0, 1000000.0, // do not clamp on output
-                ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
-        );
-
-        generate_mm_sequence<bf16, bf16>(*this->patch_embedder_posisiton_embedding_dim_0_app.seq(),
-                    seq_len_padded, this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE   ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                    MM_tile_M,MM_tile_K,MM_tile_N,
-                    8,8,8,
+        uint32_t ADD_BIAS = false;
+        if (this->pre_seq_built_ != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->patch_embedding_app.seq(),
+                    seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE, Padded_GEMMA4E_VISION_HIDDEN_SIZE,
+                    MM_tile_M, MM_tile_K, MM_tile_N,
+                    8, 8, 8,
                     rtp_address, rtp_sync_lock_id,
-                    MM_ROW_SIZE,MM_COL_SIZE,
-                    0,0,0,
+                    MM_ROW_SIZE, MM_COL_SIZE,
+                    0, 0, 0,
                     IS_B_ROW_MAJOR, ENABLE_AXI4, true,
                     ADD_BIAS, 0,
-                    0,  -10000.0, 1000000.0, // do not clamp on output
+                    0, -10000.0, 1000000.0,
                     ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
-        );
+            );
+            this->pre_seq_built_ = (int)seq_len_padded;
+        }
 
-        generate_mm_sequence<bf16, bf16>(*this->patch_embedder_posisiton_embedding_dim_1_app.seq(),
-                    seq_len_padded, this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE   ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                    MM_tile_M,MM_tile_K,MM_tile_N,
-                    8,8,8,
-                    rtp_address, rtp_sync_lock_id,
-                    MM_ROW_SIZE,MM_COL_SIZE,
-
-                    seq_len_padded* this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE,
-                    this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE* Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                    seq_len_padded* Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-
-                    IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                    ADD_BIAS, 0,
-                    0,  -10000.0, 1000000.0, // do not clamp on output
-                    ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
-        );
-
-        gen_mha_vision_attention(
-
-            this->flash_attention_app.seq(),
-            seq_len_per_image,
-            vision_L_padded_requirement_for_attention,
-            vision_S_padded_requirement_for_attention,
-            vision_num_of_columns,
-            vision_num_of_rows,
-            vision_CU_mode,
-            vision_LQ_per_CT,
-            vision_LK_per_CT,
-            vision_LQ_internal,
-            vision_LK_internal,
-            ENABLE_QKV_REORDER,
-            this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE,
-            this->Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-            this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM,
-            this->parent_npu_ptr->GEMMA4E_VISION_NUM_ATTENTION_HEADS
-
-        );
+        if (this->attn_seq_built_ != seq_len_per_image) {
+            gen_mha_vision_attention(
+                this->flash_attention_app.seq(),
+                seq_len_per_image,
+                vision_L_padded_requirement_for_attention,
+                vision_S_padded_requirement_for_attention,
+                vision_num_of_columns,
+                vision_num_of_rows,
+                vision_CU_mode,
+                vision_LQ_per_CT,
+                vision_LK_per_CT,
+                vision_LQ_internal,
+                vision_LK_internal,
+                ENABLE_QKV_REORDER,
+                this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE,
+                this->Padded_GEMMA4E_VISION_HIDDEN_SIZE,
+                this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM,
+                this->parent_npu_ptr->GEMMA4E_VISION_NUM_ATTENTION_HEADS
+            );
+            this->attn_seq_built_ = seq_len_per_image;
+        }
     }
 
-    // now, apply the    pixel_values = 2 * (pixel_values - 0.5) to all valye in patch_emb_input
-    std::vector<bf16> temp_pixel_values(patch_emb_input.size());
-    memset(temp_pixel_values.data(), 0, temp_pixel_values.size() * sizeof(bf16));
-    for(int i = 0, seq_len_offset = 0; i < image_payload->num_images; i++){
-
-        bf16* raw_pixel_values_ptr = image_payload->pixel_values[i].data();
-        bf16* patch_emb_input_ptr = (bf16*)temp_pixel_values.data() + (seq_len_offset* Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-
+    // Apply pixel_values = 2 * (pixel_values - 0.5) directly into the NPU input buffer.
+    memset(patch_emb_input.data(), 0, patch_emb_input.size() * sizeof(bf16));
+    for(int i = 0; i < image_payload->num_images; i++){
+        const bf16* raw_pixel_values_ptr = image_payload->pixel_values[i].data();
+        bf16* patch_emb_input_ptr = patch_emb_input.data() + ((size_t)start_seq_len_index_per_image[i] * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+        const int hidden = this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE;
+        #pragma omp parallel for num_threads(8) schedule(static)
         for(int l = 0; l < seq_len_per_image[i]; l++){
-            for(int d = 0; d < this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE; d++){
-                float pixel_value = (float)raw_pixel_values_ptr[l*this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE + d];
+            for(int d = 0; d < hidden; d++){
+                float pixel_value = (float)raw_pixel_values_ptr[(size_t)l * hidden + d];
                 pixel_value = 2.0f * (pixel_value - 0.5f);
-                patch_emb_input_ptr[l*Padded_GEMMA4E_VISION_HIDDEN_SIZE + d] = (bf16)pixel_value;
+                patch_emb_input_ptr[(size_t)l * Padded_GEMMA4E_VISION_HIDDEN_SIZE + d] = (bf16)pixel_value;
             }
         }
-        seq_len_offset += seq_len_per_image[i];
     }
-    memcpy(patch_emb_input.data(), temp_pixel_values.data(), temp_pixel_values.size()*sizeof(bf16));
 
     patch_emb_input.sync_to_device();
 
@@ -715,130 +746,31 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
     // #endif
 
-    {
-        // now the _position_embeddings
-
-        ///torch.Size([3, 2, 2520, 10240])
-        // first, zero out all one_shot_buffer  [2, seq_len_padded, GEMMA4E_POSITION_EMBEDDING_SIZE]
-        memset(one_shot_buffer.data(), 0, one_shot_buffer.size()*sizeof(bf16));
-
-        bf16* one_shot_buffer_x_base = (bf16*)one_shot_buffer.data();
-        bf16* one_shot_buffer_y_base = one_shot_buffer_x_base + seq_len_padded* this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
-
-        for(int i = 0; i < image_payload->num_images; i++){
-            bf16* x_ptr = one_shot_buffer_x_base + start_seq_len_index_per_image[i] * this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
-            bf16* y_ptr = one_shot_buffer_y_base + start_seq_len_index_per_image[i] * this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
-
-            for(int s = 0; s< seq_len_per_image[i]; s++){
-                auto x_val = image_payload->image_grid_pairs_per_image[i][s*2];
-                auto y_val = image_payload->image_grid_pairs_per_image[i][s*2 + 1];
-
-                x_ptr[s * this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE + x_val] = 1.0f;
-                y_ptr[s * this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE + y_val] = 1.0f;
-            }
-        }
+    if (this->pos_table_rm_.empty()) {
+        this->build_position_table(seq_len_padded);
     }
-    #if DEBUG_PRINT_ENCODE_ERROR_METRICS
-        {
-
-            bf16* one_shot_buffer_x_ptr = (bf16*)one_shot_buffer.data();
-            bf16* one_shot_buffer_y_ptr = one_shot_buffer_x_ptr + seq_len_padded* this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
-
-            std::cout << "Error  for Gemma4VisionPatchEmbedder_one_hot_positions:" << std::endl;
-            buffer<bf16> Gemma4VisionPatchEmbedder_one_hot_positions;
-            reference_tensor.load_weights(
-                Gemma4VisionPatchEmbedder_one_hot_positions,  // shape of [num_image, 2, seq_len_per_image, GEMMA4E_POSITION_EMBEDDING_SIZE]
-                "Gemma4VisionPatchEmbedder_one_hot_positions"
-            );
-
-            for(int i = 0, ref_offset=0; i < image_payload->num_images; i++){
-                print_error_metrics<bf16, bf16>(
-                    one_shot_buffer_x_ptr + start_seq_len_index_per_image[i]*this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE,
-                    Gemma4VisionPatchEmbedder_one_hot_positions.data() + ref_offset,
-                    1,
-                    seq_len_per_image[i], this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE,
-                    image_payload->image_patch__element_per_patch[i].first, this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE
-
-                );
-
-                print_error_metrics<bf16, bf16>(
-                    one_shot_buffer_y_ptr + start_seq_len_index_per_image[i]*this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE,
-                    Gemma4VisionPatchEmbedder_one_hot_positions.data() + ref_offset + image_payload->image_patch__element_per_patch[i].first*this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE ,
-                    1,
-                    seq_len_per_image[i], this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE,
-                    image_payload->image_patch__element_per_patch[i].first, this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE
-
-                );
-
-                ref_offset+= image_payload->image_patch__element_per_patch[i].first*this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE*2; // times 2 is for x and y;
-            }
-        }
-
-    #endif
-
-    // now, we do the
-    one_shot_buffer.sync_to_device();
-    patch_embedder_position_embedding_table.sync_to_device();
-    patch_embedder_posisiton_embedding_dim_0_app(one_shot_buffer, patch_embedder_position_embedding_table, position_embedding_table_output);
-    position_embedding_table_output.sync_from_device();
-
-    // dim2
-    one_shot_buffer.sync_to_device();
-    patch_embedder_position_embedding_table.sync_to_device();
-    patch_embedder_posisiton_embedding_dim_1_app(one_shot_buffer, patch_embedder_position_embedding_table, position_embedding_table_output);
-    position_embedding_table_output.sync_from_device();
-
-    // now, compare with the python reference
-    #if DEBUG_PRINT_ENCODE_ERROR_METRICS
-    {
-
-        bf16* position_embedding_table_output_x_ptr = (bf16*)position_embedding_table_output.data();
-        bf16* position_embedding_table_output_y_ptr = position_embedding_table_output_x_ptr + seq_len_padded* Padded_GEMMA4E_VISION_HIDDEN_SIZE;
-
-        std::cout << "Error Gemma4VisionPatchEmbedder_position_embeddings_before_sum:" << std::endl;
-        buffer<bf16> Gemma4VisionPatchEmbedder_position_embeddings_before_sum;
-        reference_tensor.load_weights(
-            Gemma4VisionPatchEmbedder_position_embeddings_before_sum,  // shape of [num_image, 2, seq_len_per_image, GEMMA4E_VISION_HIDDEN_SIZE] (unpadded)
-            "Gemma4VisionPatchEmbedder_position_embeddings_before_sum"
-        );
-
-        for(int i = 0, ref_offset=0; i < image_payload->num_images; i++){
-            const int patches = image_payload->image_patch__element_per_patch[i].first;
-            const int ref_hidden = this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE; // Python ref is unpadded [seq_len, 768]
-
-            print_error_metrics<bf16, bf16>(
-                position_embedding_table_output_x_ptr + start_seq_len_index_per_image[i]*Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                Gemma4VisionPatchEmbedder_position_embeddings_before_sum.data() + ref_offset,
-                1,
-                seq_len_per_image[i], ref_hidden,          // cols to compare = ref row stride (unpadded)
-                patches, Padded_GEMMA4E_VISION_HIDDEN_SIZE // cpp row stride (padded)
-            );
-
-            print_error_metrics<bf16, bf16>(
-                position_embedding_table_output_y_ptr + start_seq_len_index_per_image[i]*Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                Gemma4VisionPatchEmbedder_position_embeddings_before_sum.data() + ref_offset + patches * ref_hidden,
-                1,
-                seq_len_per_image[i], ref_hidden,          // cols to compare = ref row stride (unpadded)
-                patches, Padded_GEMMA4E_VISION_HIDDEN_SIZE // cpp row stride (padded)
-            );
-
-            ref_offset += patches * ref_hidden * 2; // times 2 for x and y, use unpadded ref stride
-        }
-    }
-    #endif
 
     hidden_state.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
     memset(hidden_state.data(), 0, hidden_state.size() * sizeof(bf16));
 
-    // now, we sum the two dim
-    //TODO: use avx512 for it later
-
     {
-
-        bf16* position_embedding_table_output_x_ptr = (bf16*)position_embedding_table_output.data();
-        bf16* position_embedding_table_output_y_ptr = position_embedding_table_output_x_ptr + seq_len_padded* Padded_GEMMA4E_VISION_HIDDEN_SIZE;
-        for(int i = 0; i < seq_len* Padded_GEMMA4E_VISION_HIDDEN_SIZE; i++){
-            hidden_state[i] = position_embedding_table_output_x_ptr[i] + position_embedding_table_output_y_ptr[i] + patch_emb_output[i];
+        const size_t H = Padded_GEMMA4E_VISION_HIDDEN_SIZE;
+        const size_t POS = this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
+        const bf16* table_x = this->pos_table_rm_.data();
+        const bf16* table_y = this->pos_table_rm_.data() + POS * H;
+        for(int img = 0; img < image_payload->num_images; img++){
+            const int first = start_seq_len_index_per_image[img];
+            const auto& grid = image_payload->image_grid_pairs_per_image[img];
+            #pragma omp parallel for num_threads(8) schedule(static)
+            for(int t = 0; t < seq_len_per_image[img]; t++){
+                const bf16* px = table_x + (size_t)grid[t * 2] * H;
+                const bf16* py = table_y + (size_t)grid[t * 2 + 1] * H;
+                const bf16* pe = patch_emb_output.data() + (size_t)(first + t) * H;
+                bf16* dst = hidden_state.data() + (size_t)(first + t) * H;
+                for(size_t d = 0; d < H; d++){
+                    dst[d] = px[d] + py[d] + pe[d];
+                }
+            }
         }
     }
 
@@ -1005,7 +937,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         // }
         // #endif
 
-            generate_mm_sequence<bf16, bf16>(*this->q_proj_app.seq(),
+        if (this->proj_seq_len_built[0][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->q_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1018,6 +951,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_q_min[layer_idx],(float) this->output_q_max[layer_idx], // clamp output to quantization range for q_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[0][layer_idx] = (int)seq_len_padded;
+        }
 
             simd_clamp(
                 hidden_state.data(),
@@ -1028,7 +963,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
             memset(q_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
             q_projection_input.sync_to_device();
 
-        auto q_proj_run = this->q_proj_app.create_run(
+        auto q_proj_run = this->q_proj_apps[layer_idx].create_run(
             q_projection_input, q_proj_weight[layer_idx], q_projection_output
         );
 
@@ -1036,7 +971,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         this->q_proj_weight[layer_idx].sync_to_device();
         q_proj_run.start();
 
-            generate_mm_sequence<bf16, bf16>(*this->k_proj_app.seq(),
+        if (this->proj_seq_len_built[1][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->k_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1049,6 +985,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_k_min[layer_idx],(float) this->output_k_max[layer_idx], // clamp output to quantization range for k_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[1][layer_idx] = (int)seq_len_padded;
+        }
             simd_clamp(
                 hidden_state.data(),
                 k_projection_input.data(),
@@ -1063,12 +1001,13 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
         k_projection_input.sync_to_device();
         this->k_proj_weight[layer_idx].sync_to_device();
-        auto k_proj_run = this->k_proj_app.create_run(
+        auto k_proj_run = this->k_proj_apps[layer_idx].create_run(
             k_projection_input, k_proj_weight[layer_idx], k_projection_output
         );
         k_proj_run.start();
 
-            generate_mm_sequence<bf16, bf16>(*this->v_proj_app.seq(),
+        if (this->proj_seq_len_built[2][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->v_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1081,6 +1020,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_v_min[layer_idx],(float) this->output_v_max[layer_idx], // clamp output to quantization range for v_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[2][layer_idx] = (int)seq_len_padded;
+        }
             simd_clamp(
                 hidden_state.data(),
                 v_projection_input.data(),
@@ -1095,7 +1036,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
         v_projection_input.sync_to_device();
         this->v_proj_weight[layer_idx].sync_to_device();
-        auto v_proj_run = this->v_proj_app.create_run(
+        auto v_proj_run = this->v_proj_apps[layer_idx].create_run(
             v_projection_input, v_proj_weight[layer_idx], v_projection_output
         );
         v_proj_run.start();
@@ -1202,7 +1143,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         v_projection_output.sync_to_device();
         attention_run.start();
 
-            generate_mm_sequence<bf16, bf16>(*this->o_proj_app.seq(),
+        if (this->proj_seq_len_built[3][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->o_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1215,6 +1157,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_o_min[layer_idx],(float) this->output_o_max[layer_idx], // clamp output to quantization range for v_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[3][layer_idx] = (int)seq_len_padded;
+        }
 
         flm::npu::wait_for_completion(attention_run, "attention_run");
         attention_output.sync_from_device();
@@ -1262,7 +1206,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
         attention_output.sync_to_device();
         this->o_proj_weight[layer_idx].sync_to_device();
-        o_proj_app(attention_output, this->o_proj_weight[layer_idx], o_projection_output );
+        this->o_proj_apps[layer_idx](attention_output, this->o_proj_weight[layer_idx], o_projection_output);
         o_projection_output.sync_from_device();
 
         simd_rms_norm(
@@ -1386,7 +1330,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
             );
             gate_input.sync_to_device();
 
-            generate_mm_sequence<bf16, bf16>(*this->gate_proj_app.seq(),
+        if (this->proj_seq_len_built[4][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->gate_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1399,10 +1344,12 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_gate_min[layer_idx],(float) this->output_gate_max[layer_idx], // clamp output to quantization range for v_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[4][layer_idx] = (int)seq_len_padded;
+        }
 
         gate_input.sync_to_device();
         this->gate_proj_weight[layer_idx].sync_to_device();
-        auto gate_proj_run = this->gate_proj_app.create_run(
+        auto gate_proj_run = this->gate_proj_apps[layer_idx].create_run(
             gate_input, gate_proj_weight[layer_idx], gate_output
         );
         gate_proj_run.start();
@@ -1414,7 +1361,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE
             );
             up_input.sync_to_device();
-            generate_mm_sequence<bf16, bf16>(*this->up_proj_app.seq(),
+        if (this->proj_seq_len_built[5][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->up_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1427,6 +1375,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_up_min[layer_idx],(float) this->output_up_max[layer_idx], // clamp output to quantization range for v_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[5][layer_idx] = (int)seq_len_padded;
+        }
 
         flm::npu::wait_for_completion(gate_proj_run, "gate_proj_run");
         gate_output.sync_from_device();
@@ -1455,12 +1405,13 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
         up_input.sync_to_device();
         this->up_proj_weight[layer_idx].sync_to_device();
-        auto up_proj_run = this->up_proj_app.create_run(
+        auto up_proj_run = this->up_proj_apps[layer_idx].create_run(
             up_input, up_proj_weight[layer_idx], up_output
         );
         up_proj_run.start();
 
-            generate_mm_sequence<bf16, bf16>(*this->down_proj_app.seq(),
+        if (this->proj_seq_len_built[6][layer_idx] != (int)seq_len_padded) {
+            generate_mm_sequence<bf16, bf16>(*this->down_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,
                 MM_tile_M,MM_tile_K,MM_tile_N,
                 8,8,8,
@@ -1473,6 +1424,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
                 1,  (float)this->output_down_min[layer_idx],(float) this->output_down_max[layer_idx], // clamp output to quantization range for v_proj
                 ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
             );
+            this->proj_seq_len_built[6][layer_idx] = (int)seq_len_padded;
+        }
 
         flm::npu::wait_for_completion(up_proj_run, "up_proj_run");
         up_output.sync_from_device();
@@ -1537,7 +1490,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
         gate_output.sync_to_device();
         this->down_proj_weight[layer_idx].sync_to_device();
-        this->down_proj_app(gate_output, this->down_proj_weight[layer_idx], down_output);
+        this->down_proj_apps[layer_idx](gate_output, this->down_proj_weight[layer_idx], down_output);
         down_output.sync_from_device();
 
         #if DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -1805,18 +1758,21 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
     );
 
-    generate_mm_sequence<bf16, bf16>(*this->vision_to_language_input_projection_app.seq(),
-        padded_vision_output_token_size, Padded_GEMMA4E_VISION_HIDDEN_SIZE,this->parent_npu_ptr->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE,  //TODO: FIXME:
-        MM_tile_M,MM_tile_K,MM_tile_N,
-        8,8,8,
-        rtp_address, rtp_sync_lock_id,
-        MM_ROW_SIZE,MM_COL_SIZE,
-        0,0,0,
-        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-        false, 0, /// no biase
-        0,  -10000.0, 1000000.0, // do not clamp on output
-        ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
-    );
+    if (this->final_proj_seq_built_ != (int)padded_vision_output_token_size) {
+        generate_mm_sequence<bf16, bf16>(*this->vision_to_language_input_projection_app.seq(),
+            padded_vision_output_token_size, Padded_GEMMA4E_VISION_HIDDEN_SIZE,this->parent_npu_ptr->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE,  //TODO: FIXME:
+            MM_tile_M,MM_tile_K,MM_tile_N,
+            8,8,8,
+            rtp_address, rtp_sync_lock_id,
+            MM_ROW_SIZE,MM_COL_SIZE,
+            0,0,0,
+            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+            false, 0, /// no biase
+            0,  -10000.0, 1000000.0, // do not clamp on output
+            ENABLE_QKV_REORDER, this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
+        );
+        this->final_proj_seq_built_ = (int)padded_vision_output_token_size;
+    }
 
     language_embed_input.sync_to_device();
     this->vision_to_language_input_projection_weight.sync_to_device();
