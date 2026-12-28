@@ -67,6 +67,10 @@ jobs:
 
       - name: Test oga-hipep on Linux
         uses: ./.github/actions/npu-test
+        env:
+          # The runner user's home is a small NFS quota: install hip-ep (about 3 GiB with its zip)
+          # on the runner's own disk, from scratch every run, as a new user would.
+          XDG_DATA_HOME: ${{ runner.temp }}/xdg-data
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: linux-hipep-smoke
