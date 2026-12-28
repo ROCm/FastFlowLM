@@ -15,6 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import changes  # noqa: E402
 import devkit_xclbin_plan as xp  # noqa: E402
 
 X = xp.XCLBIN
@@ -395,6 +396,62 @@ class Canary(unittest.TestCase):
         for unit, mt in canary:
             self.assertIn(unit, units)
             self.assertTrue(mt is None or mt in units[unit])
+
+
+class CheckoutRetry(unittest.TestCase):
+    """The checkouts on the way to devkit-stage give up after 5 minutes, the
+    git they started is stopped, and an identical step tries once more
+    (devkit-xclbins.yml, Checkouts)."""
+
+    JOBS = {".github/workflows/devkit-xclbins.yml": ("plan", "build", "assemble"),
+            ".github/workflows/build-and-test.yml": ("devkit-stage",)}
+    # Every git process: what a checkout cut off at its limit left running.
+    STOP = ("      - name: Stop the first checkout's git\n"
+            "        if: steps.checkout.outcome == 'failure'\n"
+            "        run: pkill -KILL -x 'git|git-remote-http' || true\n")
+
+    @staticmethod
+    def steps(text: str, job: str) -> list[str]:
+        """The job's steps, each its lines without comments or blank lines."""
+        lines = [line for line, j in zip(text.splitlines(), changes.workflow_job_of_lines(text))
+                 if j == job and line.strip() and not line.strip().startswith("#")]
+        out: list[list[str]] = []
+        for line in lines[next(i for i, line in enumerate(lines) if line == "    steps:") + 1:]:
+            if line.startswith("      - "):
+                out.append([])
+            out[-1].append(line)
+        return ["\n".join(step) + "\n" for step in out]
+
+    def test_each_checkout_is_tried_twice(self):
+        for workflow, jobs in self.JOBS.items():
+            text = (xp.REPO_ROOT / workflow).read_text(encoding="utf-8")
+            for job in jobs:
+                with self.subTest(workflow=workflow, job=job):
+                    steps = self.steps(text, job)
+                    checkouts = [i for i, step in enumerate(steps) if "uses: actions/checkout@" in step]
+                    self.assertEqual(len(checkouts), 2, steps)
+                    first, retry = (steps[i] for i in checkouts)
+                    # Between the two, the step that stops the first try's git.
+                    self.assertEqual(checkouts[1], checkouts[0] + 2)
+                    self.assertEqual(steps[checkouts[0] + 1], self.STOP)
+                    self.assertTrue(first.startswith("      - name: Checkout code\n        id: checkout\n"
+                                                     "        continue-on-error: true\n        timeout-minutes: 5\n"),
+                                    first)
+                    self.assertTrue(retry.startswith("      - name: Checkout code (retry)\n"
+                                                     "        if: steps.checkout.outcome == 'failure'\n"
+                                                     "        timeout-minutes: 15\n"), retry)
+                    # The same action and the same with: options, persist-credentials: false among them.
+                    self.assertEqual(first[first.index("        uses: "):], retry[retry.index("        uses: "):])
+                    self.assertIn("          persist-credentials: false\n", first)
+                    # The job's time limit allows for both tries.
+                    job_lines = [line for line, j in zip(text.splitlines(), changes.workflow_job_of_lines(text))
+                                 if j == job]
+                    limit = next(line for line in job_lines if line.startswith("    timeout-minutes: "))
+                    self.assertGreater(int(limit.split(":")[1]), 5 + 15)
+                    # A hosted runner, which runs this job alone: every git
+                    # process on it is the job's own.
+                    self.assertIn("    runs-on: ubuntu-latest", job_lines,
+                                  "the stop step kills every git process on the runner: hosted runners only")
 
 
 class Cli(unittest.TestCase):

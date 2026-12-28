@@ -154,6 +154,7 @@
     "test_devkit_xclbin_compare.Trees": 0.0,
     "test_devkit_xclbin_plan.Canary": 0.0,
     "test_devkit_xclbin_plan.Changed": 0.0,
+    "test_devkit_xclbin_plan.CheckoutRetry": 0.0,
     "test_devkit_xclbin_plan.Cli": 0.4,
     "test_devkit_xclbin_plan.Modes": 0.0,
     "test_devkit_xclbin_plan.RealSeconds": 0.01,

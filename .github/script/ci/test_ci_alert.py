@@ -56,6 +56,21 @@ class Parse(unittest.TestCase):
         self.assertEqual(fs[0].suite, "job")
         self.assertIn("MiniCPM#/moe_decoding", fs[0].case)
 
+    def test_a_checkout_tried_again_names_no_failure(self):
+        # The first try of a checkout timed out and an identical step tried
+        # again (devkit-xclbins.yml, Checkouts): what failed later names the
+        # failure; a retry that timed out too names itself.
+        log = TS + "##[error]The action 'Checkout code' has timed out after 5 minutes.\n" + BUILD_LOG
+        fs = ca.parse_log("devkit-xclbins-main / build (shard 6)", log, "Build kernels")
+        self.assertIn("MiniCPM#/moe_decoding", fs[0].case)
+        self.assertEqual(ca.error_lines(log), ["MiniCPM5/moe_decoding: make bitstream failed (exit 2)",
+                                               "Kernel builds that failed: xclbins-MiniCPM5_moe_decoding"])
+        log = "\n".join(TS + line for line in [
+            "##[error]The action 'Checkout code' has timed out after 5 minutes.",
+            "##[error]The action 'Checkout code (retry)' has timed out after 15 minutes."])
+        fs = ca.parse_log("devkit-xclbins-main / build (shard 6)", log, "Checkout code (retry)")
+        self.assertIn("'Checkout code (retry)' has timed out", fs[0].case)
+
     def test_empty_log(self):
         fs = ca.parse_log("j", "", "Test")
         self.assertEqual(fs[0].case, "Test: failed")

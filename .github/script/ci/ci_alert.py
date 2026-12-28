@@ -164,9 +164,14 @@ ERROR_LINE = re.compile(r"^##\[error\](?P<text>.*)$")
 UNITTEST_LINE = re.compile(r"^(?:FAIL|ERROR): (?P<test>\S+) \((?P<cls>[^)]+)\)")
 COMPILER_LINE = re.compile(r"(?:\berror C\d{4}\b|: (?:fatal )?error: |\berror LNK\d{4}\b|undefined reference to)")
 TRACEBACK_END = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Exit)\b.*")
-# Errors every failed job prints at its end: they say nothing new.
+# Errors every failed job prints at its end: they say nothing new. And the
+# time limit of a checkout's first try, which an identical step then tries
+# again (devkit-xclbins.yml, Checkouts): the job went on, so a later error
+# names its failure (a retry that times out too names itself, "Checkout
+# code (retry)").
 GENERIC_ERRORS = re.compile(r"^(Process completed with exit code \d+\.?"
-                            r"|NPU tests failed; see the summary.*)$")
+                            r"|NPU tests failed; see the summary.*"
+                            r"|The action 'Checkout code' has timed out after \d+ minutes?\.)$")
 INFRA_ANNOTATIONS = re.compile(r"lost communication with the server|runner has received a shutdown signal", re.I)
 PR_IN_MESSAGE = re.compile(r"\(#(\d+)\)|Merge pull request #(\d+)")
 # A merge queue entry's ref: the pull request and the commit the entry is

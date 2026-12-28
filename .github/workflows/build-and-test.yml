@@ -1733,8 +1733,32 @@ jobs:
 
       # src/lib and src/xclbins (the ABI check, the replaced files, what is
       # pending), the dev kit's engines.json, Makefiles and
-      # kernel_assignment.json, and the catalog.
+      # kernel_assignment.json, and the catalog. Every product build and NPU
+      # test waits for this job: a checkout that stalls gives up after 5
+      # minutes, its git is stopped and an identical step tries once more,
+      # as in devkit-xclbins.yml's plan, build and assemble (Checkouts there;
+      # its image job and devkit-engines.yml's jobs keep a single try).
       - name: Checkout code
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script
+            flm-dev-kit/FLM_DLL
+            flm-dev-kit/FLM_Xclbin
+            src/lib
+            src/xclbins
+
+      - name: Stop the first checkout's git
+        if: steps.checkout.outcome == 'failure'
+        run: pkill -KILL -x 'git|git-remote-http' || true
+
+      - name: Checkout code (retry)
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 15
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

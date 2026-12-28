@@ -62,6 +62,22 @@ name: Dev-kit xclbins
 # same twice, so a cached kernel would not be known to equal a rebuilt one.
 # Pull requests restore nothing and save nothing.
 #
+# Checkouts: a hosted runner's checkout now and then stalls: 5 of 961
+# hosted checkouts between 2026-12-26 and 12-28 took 546-1289 s, against
+# at most 238 s for the rest. actions/checkout retries a fetch that fails,
+# not one that stalls, nor the checkout after it, in which a blob:none
+# clone fetches its files (two of the five stalled there). So in plan,
+# build and assemble, three of the jobs Build and Test's devkit-stage (and
+# through it the product builds and their NPU tests) waits for, the
+# checkout gives up after 5 minutes and an identical step tries once more,
+# for up to 15; the jobs' time limits allow for both. At the limit the
+# runner stops the action's node process, not the git it started, which
+# would go on writing into the retry's repository, so a step between the
+# two stops every git process first (a hosted runner runs one job: they
+# are all that checkout's). devkit-stage's own checkout does the same.
+# image, between plan and build, and devkit-engines.yml's jobs, which
+# devkit-stage also waits for, keep a single try for now.
+#
 # Build and Test (build-and-test.yml) calls this with mode changed when a pull
 # request selects the dev kit's xclbin area, with assigned on a push to main
 # or a dispatch that selects it, and all on the nightly run.
@@ -122,7 +138,8 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The two checkout tries (Checkouts, above) and the plan.
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
@@ -132,7 +149,26 @@ jobs:
       touched-models: ${{ steps.plan.outputs.touched-models }}
       bench-models: ${{ steps.plan.outputs.bench-models }}
     steps:
+      # Up to 5 minutes; then its git is stopped and an identical step
+      # tries once more (Checkouts, above).
       - name: Checkout code
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The history between base and head, for mode changed only.
+          fetch-depth: ${{ (inputs.mode || 'changed') != 'changed' && 1 || 0 }}
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Stop the first checkout's git
+        if: steps.checkout.outcome == 'failure'
+        run: pkill -KILL -x 'git|git-remote-http' || true
+
+      - name: Checkout code (retry)
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 15
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The history between base and head, for mode changed only.
@@ -283,7 +319,23 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
+      # Up to 5 minutes; then its git is stopped and an identical step
+      # tries once more (Checkouts, above).
       - name: Checkout code
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Stop the first checkout's git
+        if: steps.checkout.outcome == 'failure'
+        run: pkill -KILL -x 'git|git-remote-http' || true
+
+      - name: Checkout code (retry)
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 15
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -327,13 +379,30 @@ jobs:
     # Also after a failed shard: the others' kernels still assemble.
     if: ${{ !cancelled() && needs.plan.outputs.empty == 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The two checkout tries (Checkouts, above), the assembly and its checks.
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
       touched-models: ${{ steps.assemble.outputs.touched-models }}
     steps:
+      # Up to 5 minutes; then its git is stopped and an identical step
+      # tries once more (Checkouts, above).
       - name: Checkout code
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Stop the first checkout's git
+        if: steps.checkout.outcome == 'failure'
+        run: pkill -KILL -x 'git|git-remote-http' || true
+
+      - name: Checkout code (retry)
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 15
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
