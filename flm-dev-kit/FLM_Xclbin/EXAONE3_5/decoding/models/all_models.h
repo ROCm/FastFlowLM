@@ -20,7 +20,7 @@
 #define A_GELU 1
 
 /// @brief Projection weight formats (values shared with the generic decoding layer).
-///        This unit builds the Q8_0 kernel only.
+///        This unit builds the Q8_0 and Q4_K kernels.
 #define __Q4_1__           0
 #define __Q8_0__           1
 #define __Q4_K__           2
@@ -32,11 +32,13 @@
 // _pack_q8nx emits it.
 
 #define EXAONE_2_4B          0
+#define EXAONE_2_4B_Q4K      1
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE EXAONE_2_4B
 #endif
 
 #include "../models/exaone-2.4b.h"
+#include "../models/exaone-2.4b-q4k.h"
 
 #endif // __ALL_MODELS_H__

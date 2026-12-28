@@ -6,6 +6,9 @@
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
 #include "qmm_core.h"
+#if QUANT_TYPE == __Q4_K__
+#include "q8_core.h"   // the lm_head's Q8_0 half blocks
+#endif
 
 
 
@@ -286,6 +289,55 @@ static void proj_decoder_layer(
 }
 
 
+#if QUANT_TYPE == __Q4_K__
+///@brief The Q8_0 lm_head of a Q4_K build: every x buffer (256 columns) comes with
+///       two weight buffers, each one Q8_0 half block (128 columns) padded to
+///       QUANT_BLOCK_BYTES; see q80_half_block_t.
+static void proj_lm_head_q80_halves(
+    int M,
+    bf16 * y_ping, QUANT_BLOCK * w_ping, bf16 * x_ping,
+    bf16 * y_pong, QUANT_BLOCK * w_pong, bf16 * x_pong,
+    float* y_acc, int send_x_output, const uint32 pkt_id
+){
+    constexpr int m = Q4NX_ROW_BLOCK_SIZE;
+    constexpr int k = Q4NX_COL_BLOCK_SIZE;
+
+    uint32* pkt_id_ping = reinterpret_cast<uint32*>(y_ping + PKT_ID_OFFSET);
+    uint32* pkt_id_pong = reinterpret_cast<uint32*>(y_pong + PKT_ID_OFFSET);
+
+    for (int i = 0; i < M / m; i++) {
+        zero_vectorized<float, m>(y_acc);
+        for (AIE_LOCK_LOOP_CTR j = 0; j < MODEL_DIM / k; j++) {
+            is_x_ping = !is_x_ping;
+            bf16* x_using = is_x_ping ? x_ping : x_pong;
+            _lock_acquire(x_cons_lock);
+            for (int half = 0; half < 2; half++) {
+                is_w_ping = !is_w_ping;
+                const q80_half_block_t* w_using =
+                    reinterpret_cast<const q80_half_block_t*>(is_w_ping ? w_ping : w_pong);
+                _lock_acquire(w_cons_lock);
+                _Q80_half_x_bf16(y_acc, x_using + half * Q80_HALF_COLS, w_using);
+                _lock_release(w_prod_lock);
+            }
+            _lock_release(x_prod_lock);
+        }
+        is_y_ping = !is_y_ping;
+
+        bf16* y_using = is_y_ping ? y_ping : y_pong;
+        if (send_x_output != 0) {
+            *(is_y_ping ? pkt_id_ping : pkt_id_pong) = pkt_id;
+            if (is_y_ping) _lock_acquire(y_prod_ping_lock); else _lock_acquire(y_prod_pong_lock);
+            copy_float_to_bf16<m>(y_using + PKT_PAYLOAD_OFFSET, y_acc);
+            if (is_y_ping) _lock_release(y_cons_ping_lock); else _lock_release(y_cons_pong_lock);
+        } else {
+            if (is_y_ping) _down_lock_acquire(y_prod_ping_lock); else _down_lock_acquire(y_prod_pong_lock);
+            copy_float_to_bf16<m>(y_using + PKT_PAYLOAD_OFFSET + m, y_acc);
+            if (is_y_ping) _down_lock_release(y_cons_ping_lock); else _down_lock_release(y_cons_pong_lock);
+        }
+    }
+}
+#endif
+
 ///@brief The LM head projection, D -> padded vocab.
 static void proj_lm_head(
     bf16 * y_ping, QUANT_BLOCK * w_ping, bf16 * x_ping,
@@ -295,6 +347,8 @@ static void proj_lm_head(
 #if QUANT_TYPE == __Q41_Q80_MIX__
     linear_proj_mix(VOCAB_SIZE_PADDED / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_rms_norm,
                     0, MIX_HEAD_Q8 ? (1 << 20) : 0);
+#elif QUANT_TYPE == __Q4_K__
+    proj_lm_head_q80_halves(VOCAB_SIZE_PADDED / MVM_CORES, y_ping, w_ping, x_ping, y_pong, w_pong, x_pong, y_acc, send_x_output, pkt_id_to_rms_norm);
 #else
     linear_proj_iD(VOCAB_SIZE_PADDED / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_rms_norm);
 #endif
