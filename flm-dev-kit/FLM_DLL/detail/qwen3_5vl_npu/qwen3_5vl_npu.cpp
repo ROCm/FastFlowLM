@@ -18,6 +18,7 @@ static const bool DP_SPLIT = dp_env("QWEN35_DPROF_SPLIT"), DP_LMX2 = dp_env("QWE
 static std::chrono::steady_clock::time_point dp_last_end{};
 #endif
 #include "qwen3_5vl_npu_detail.hpp"
+#include "utils/load_trace.hpp"
 #include "qwen3_5vl_speculate.hpp"
 #include "lm_head_q4k.hpp"
 #include "metrices.hpp"
@@ -50,17 +51,21 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
     this->V_offset = this->sequence->get_V_offset();
 
     if (is_vlm){
+        flm::load_trace::Scope vision_scope("qwen35.vision_ctor");
         this->qwen3_5vl_image_encoder = std::make_unique<Qwen3_5VLImageEncoder>(config, npu, this->parent_ptr);
     }
 
-    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+    {
+        flm::load_trace::Scope layer_scope("qwen35.layer_app");
+        layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
 
-    this->layer = layer_app_manager->create_app();
-    this->linear_layer = layer_app_manager->create_app();
-    this->first_linear_layer = layer_app_manager->create_app();
-    this->set_layer_rtp = layer_app_manager->create_app();
-    if (!this->npu->is_preemption_enabled()){
-        this->layers_run = layer_app_manager->create_runlist();
+        this->layer = layer_app_manager->create_app();
+        this->linear_layer = layer_app_manager->create_app();
+        this->first_linear_layer = layer_app_manager->create_app();
+        this->set_layer_rtp = layer_app_manager->create_app();
+        if (!this->npu->is_preemption_enabled()){
+            this->layers_run = layer_app_manager->create_runlist();
+        }
     }
 
     // lm_head_q4k.xclbin reads the tied lm_head re-quantized to q4_k at load: 4.625 instead of 8.5 bits per weight, and
@@ -85,6 +90,7 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
     this->lm_head = lm_head_app_manager->create_app();
 
     // allocate all buffers
+    flm::load_trace::Scope alloc_scope("qwen35.alloc_buffers");
     rms_weights.resize(desc.num_hidden_layers);
     proj_weights.resize(desc.num_hidden_layers);
     kv_caches.resize(desc.num_hidden_layers);
@@ -133,7 +139,10 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
     // the embedding table is created in load_weights, once we know whether the
     // checkpoint stores model.embed_tokens or only the tied q8_0 lm_head.
 
-    pctx = std::make_unique<qwen3_5vl_prefill_context>(npu, &desc, sequence.get(), config);
+    {
+        flm::load_trace::Scope pctx_scope("qwen35.prefill_ctx");
+        pctx = std::make_unique<qwen3_5vl_prefill_context>(npu, &desc, sequence.get(), config);
+    }
 
     lm_head = this->lm_head_app_manager->create_app();
     this->sequence->gen_lm_head_seq(lm_head.seq(), desc.vocab_size_padded, desc.D, lm_head_q4k ? flm_q4k : flm_q80);
@@ -163,29 +172,37 @@ qwen3_5vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, qw
 }
 
 void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
+    flm::load_trace::Scope load_scope("qwen35.load_weights");
 
     // read qkv weights
     if(is_vlm){
+        flm::load_trace::Scope vision_weights_scope("qwen35.vision_weights");
         SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
         this->qwen3_5vl_image_encoder->init_weights(vision_weights);
     }
     // Newer converters tie the word embeddings and emit only the quantized
     // lm_head, so fall back to dequantizing the embedding out of it.
-    if (q4nx.has_tensor("model.embed_tokens.weight")){
-        this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
-        this->embedding->init_weights(&q4nx, "model.embed_tokens");
-    }
-    else{
-        this->embedding_q8 = std::make_unique<embedding_q8_0>(desc.vocab_size, desc.D);
-        this->embedding_q8->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "lm_head.weight");
-    }
-
-    for (int i = 0; i < desc.num_hidden_layers; i++){
-        if (desc.is_attn_layer(i)){
-            desc.load_attn_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+    {
+        flm::load_trace::Scope embedding_scope("qwen35.embedding");
+        if (q4nx.has_tensor("model.embed_tokens.weight")){
+            this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+            this->embedding->init_weights(&q4nx, "model.embed_tokens");
         }
         else{
-            desc.load_linear_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->alpha_proj_cpu[i], this->beta_proj_cpu[i]);
+            this->embedding_q8 = std::make_unique<embedding_q8_0>(desc.vocab_size, desc.D);
+            this->embedding_q8->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "lm_head.weight");
+        }
+    }
+
+    {
+        flm::load_trace::Scope layer_weights_scope("qwen35.layer_weights");
+        for (int i = 0; i < desc.num_hidden_layers; i++){
+            if (desc.is_attn_layer(i)){
+                desc.load_attn_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+            }
+            else{
+                desc.load_linear_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->alpha_proj_cpu[i], this->beta_proj_cpu[i]);
+            }
         }
     }
 
@@ -196,6 +213,7 @@ void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
         this->x.sync_to_device();
     }
     {
+        flm::load_trace::Scope lm_head_scope("qwen35.lm_head");
         buffer<u8> lm_head_w;
         q4nx.load_weights(lm_head_w, "lm_head.weight");
         if (lm_head_q4k) {
@@ -213,7 +231,10 @@ void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
         }
         this->lm_head_weights.sync_to_device();
         // qwen3.5-dflash2: the drafter's head rows come from the Q8_0 lm_head
-        spec_load(lm_head_w);
+        {
+            flm::load_trace::Scope spec_scope("qwen35.spec_load");
+            spec_load(lm_head_w);
+        }
     }
 
     this->clear_context();

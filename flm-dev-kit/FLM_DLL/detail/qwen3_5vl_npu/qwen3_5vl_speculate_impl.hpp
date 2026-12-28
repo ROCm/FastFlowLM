@@ -9,6 +9,7 @@
 #pragma once
 #include "qwen3_5vl_npu_detail.hpp"
 #include "qwen3_5vl_speculate.hpp"
+#include "utils/load_trace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -242,10 +243,16 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         std::vector<bool> attn(desc.num_hidden_layers);
         for (int i = 0; i < (int)attn.size(); i++) attn[i] = is_attn_layer(i);
         if (!make_slots(s, attn)) throw std::runtime_error("no verify slot layout for the tap layers");
-        this->spec_make_verify();
+        {
+            flm::load_trace::Scope verify_scope("qwen35.spec_verify");
+            this->spec_make_verify();
+        }
 
         auto dr = std::make_unique<dq::drafter>();
-        dr->load(wfile);
+        {
+            flm::load_trace::Scope drafter_scope("qwen35.drafter_load");
+            dr->load(wfile);
+        }
         if (dr->dims().D != s.D || dr->dims().NTAP != s.NTAP) throw std::runtime_error("the drafter's hidden size or taps disagree with the target");
         std::vector<int> ids;
         if (std::ifstream f(vfile); f) {
@@ -269,12 +276,18 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
                 for (int c = 0; c < 256; c++) dst[256 * cb + c] = bf_bits(sc[(c / 32) * 32 + r]) * (float)qs[c * 32 + r];
             }
         };
-        dr->set_vocab(ids, row, true);
+        {
+            flm::load_trace::Scope vocab_scope("qwen35.drafter_vocab");
+            dr->set_vocab(ids, row, true);
+        }
         head_rows = ids.size();
         auto mm = std::make_unique<dq::npu_matmul>(s.vmgr);
         dr->set_backend(mm.get());
         buffer<bf16> e(s.D);
-        this->embed_forward(mask_id, e);
+        {
+            flm::load_trace::Scope embed_scope("qwen35.drafter_mask_embed");
+            this->embed_forward(mask_id, e);
+        }
         s.mask_emb.resize(s.D);
         s.anchor_emb.resize(s.D);
         for (int i = 0; i < s.D; i++) s.mask_emb[i] = (float)e[i];
