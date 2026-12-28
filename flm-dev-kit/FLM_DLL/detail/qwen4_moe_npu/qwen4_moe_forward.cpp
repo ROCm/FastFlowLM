@@ -457,29 +457,39 @@ void gemm_nt(float* y, int ldy, const float* x, int ldx, const W* w, int ldw, in
 // projection alone: 32 threads 1 ms per layer)
 constexpr int DECODE_THREADS = 4;
 
-/// \brief the DECODE_THREADS threads of the calling thread's passes of one token, which sleep when idle
+/// \brief the DECODE_THREADS threads of the host loops of a pass of one token, which sleep when idle
 /// \note Not OpenMP: libgomp's default team spins for 300,000 iterations after each region, longer than the gap between
 ///       two host loops of a token, so its workers never slept and kept about three cores busy through every NPU run of
 ///       a decode step (qwen4-lowmem:35b-a3b decoding at 14.2 tok/s on 5.2 cores and 56 W; with
 ///       OMP_WAIT_POLICY=passive 14.6 tok/s on 2.8 cores and 48 W; FLM issue #1732). The policy is read at process
-///       start, before this library loads, so it cannot be set from here. One pool per calling thread, as OpenMP gives
-///       each its own team: a state's side thread (the PLE products) runs passes of one token beside the compute thread.
+///       start, before this library loads, so it cannot be set from here.
+///       Made on first use and kept for the process, like host_moe_decode_pool() and pool(). Not thread_local: a
+///       thread's pool would be destroyed when the thread exits (the compute thread, when the model is unloaded), and on
+///       Windows that destructor runs in the loader's thread-detach callback, where joining the workers deadlocks.
 host_pool& decode_pool() {
-    thread_local host_pool p(DECODE_THREADS);
+    static host_pool p(DECODE_THREADS);
     return p;
 }
 
-/// \brief f(i) for i in [0, n) on decode_pool(), in static parts
+/// \brief the pool of the PLE products of a pass of one token: a state's side thread runs them beside the compute
+///        thread's passes, which would otherwise wait for each other on decode_pool()
+host_pool& ple_pool() {
+    static host_pool p(DECODE_THREADS);
+    return p;
+}
+
+/// \brief f(i) for i in [0, n) on a pool (decode_pool() unless given), in static parts
 template <typename F>
-void decode_for(int64_t n, F&& f) {
-    decode_pool().run(n, [&](int64_t b, int64_t e, int) {
+void decode_for(int64_t n, F&& f, host_pool& p = decode_pool()) {
+    p.run(n, [&](int64_t b, int64_t e, int) {
         for (int64_t i = b; i < e; i++) f(i);
     });
 }
 
-/// \brief y[T][N] = x[T][K] W^T for a bf16 or fp32 [N][K] matrix (the small projections)
+/// \brief y[T][N] = x[T][K] W^T for a bf16 or fp32 [N][K] matrix (the small projections); dp: the pool of a pass of one
+///        token
 template <typename W>
-void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
+void dense_mm(float* y, const W* w, int N, int K, const float* x, int T, host_pool& dp = decode_pool()) {
     if (T >= 16 && K % 16 == 0) return gemm_nt(y, N, x, K, w, K, T, N, K);
     auto row = [&](int64_t i) {
         const int t = (int)(i / N), n = (int)(i % N);
@@ -490,7 +500,7 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
     };
     if (T > 1) return par_for((int64_t)T * N, row);
     // flat: over t alone, a decode step would run on one thread
-    decode_for(N, row);
+    decode_for(N, row, dp);
 }
 
 }  // namespace
@@ -1108,8 +1118,8 @@ void ple_products(const layer_weights& L, const ple_table& tab, state& s, const 
         tab.gather(rows, s.ple_emb.data() + (size_t)t * PLE_DIM);
     }, T > 1);
     if (mm) return mm->ple(s.ple_emb.data(), T, s.ple_key.data(), s.ple_value.data());
-    dense_mm(s.ple_key.data(), L.ple_key, HCD, PLE_DIM, s.ple_emb.data(), T);
-    dense_mm(s.ple_value.data(), L.ple_value, D, PLE_DIM, s.ple_emb.data(), T);
+    dense_mm(s.ple_key.data(), L.ple_key, HCD, PLE_DIM, s.ple_emb.data(), T, ple_pool());
+    dense_mm(s.ple_value.data(), L.ple_value, D, PLE_DIM, s.ple_emb.data(), T, ple_pool());
 }
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the

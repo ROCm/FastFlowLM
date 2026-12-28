@@ -8,7 +8,8 @@
 ///       region is followed by an NPU run: the spinning cores starve the threads that feed the NPU (the command writers,
 ///       the driver) and slow the host steps around the runs too (2K prefill 5.43 s with the default policy, 3.86 s with
 ///       OMP_WAIT_POLICY=passive). The policy is read at process start, before this library loads, so it cannot be set
-///       from here. A pass of one token keeps its few OpenMP threads (waking a whole pool costs more than its work).
+///       from here. A pass of one token runs its host loops on a pool of its own with few threads (decode_pool() in
+///       qwen4_moe_forward.cpp: waking a whole pool costs more than its work).
 ///       Results depend on the thread count at the rounding level (-ffast-math: vector and scalar tails of a part
 ///       round differently), as with OpenMP's static schedule.
 #pragma once
