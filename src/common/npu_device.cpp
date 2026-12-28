@@ -80,7 +80,7 @@ static flm_rt::device* open_npu_device() {
 /// and is given kWaitMs; it normally returns in ~0.15 s. A failure or a timeout costs only the power
 /// mode: the NPU keeps its current mode and the model still loads (#1199).
 static void configure_power_mode(const std::string& power_mode) {
-    load_trace::Scope scope("xrt_smi.configure_pmode");
+    flm::load_trace::Scope scope("xrt_smi.configure_pmode");
     constexpr DWORD kWaitMs = 10000;
     wchar_t system_dir[MAX_PATH];
     const UINT length = GetSystemDirectoryW(system_dir, MAX_PATH);

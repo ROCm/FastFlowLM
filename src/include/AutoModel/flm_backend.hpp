@@ -36,21 +36,21 @@ public:
         // Load phases are traced (FLM_LOAD_TRACE=1) so a desktop stall can be lined up with
         // the step that caused it. Priority is lowered only for the duration of the load and
         // restored before the server answers its first request.
-        load_trace::ScopedLoadPriority load_priority;
+        flm::load_trace::ScopedLoadPriority load_priority;
         std::unique_ptr<Engine> engine;
         {
-            load_trace::Scope q4nx_scope("q4nx.load");
+            flm::load_trace::Scope q4nx_scope("q4nx.load");
             // Scoped: the packed weights are copied into the engine, and the
             // several hundred MB they occupy are freed before load_model returns.
             Q4NX q4nx(context.model_path);
-            load_trace::Scope weights_scope("engine.load_weights");
+            flm::load_trace::Scope weights_scope("engine.load_weights");
             engine = std::make_unique<Engine>(
                 *context.config, context.npu,
                 static_cast<int>(context.context_length));
             engine->load_weights(q4nx);
             engine->clear_context();
         }
-        load_trace::flush_allocation_totals();
+        flm::load_trace::flush_allocation_totals();
         engine_ = std::move(engine);
     }
 

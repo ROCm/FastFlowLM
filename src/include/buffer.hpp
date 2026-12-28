@@ -174,7 +174,7 @@ public:
         //     bo_address = reinterpret_cast<uintptr_t>(owned_bo_->map<uint8_t*>());
         // }
 
-        load_trace::allocation_small(padded_size);
+        flm::load_trace::allocation_small(padded_size);
         data_ = owned_bo_->map<uint8_t*>();
         bo_ = owned_bo_.get();
     }

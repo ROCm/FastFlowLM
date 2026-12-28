@@ -446,8 +446,8 @@ public:
         #endif
         LOG_VERBOSE(2, "Loading xclbin: " << xclbin_name);
         // Loading and registering an xclbin is one of the heaviest startup steps; time it.
-        const std::string trace_phase = load_trace::phase_token("xclbin.register", xclbin_name);
-        load_trace::Scope xclbin_scope(trace_phase);
+        const std::string trace_phase = flm::load_trace::phase_token("xclbin.register", xclbin_name);
+        flm::load_trace::Scope xclbin_scope(trace_phase);
         auto this_xclbin = xrt::xclbin(xclbin_name);
         // int verbosity = VERBOSE;
         std::string Node = "MLIR_AIE";
