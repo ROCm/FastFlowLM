@@ -1013,8 +1013,9 @@ class BypassTests(unittest.TestCase):
 
     def test_the_issue_says_what_to_check(self):
         """The issue body carries the steps for each push itself; what they
-        quote is build-and-test.yml's (the provenance step, its warning, any
-        tier they ask a dispatch for), and every file it names exists."""
+        quote is build-and-test.yml's (the provenance step, its warning,
+        summary's Carried push step, any tier they ask a dispatch for), and
+        every file it names exists."""
         body = ca.bypass_issue_body("- commit: x")
         self.assertIn("\n\n- commit: x\n\n", body)
         for n, step in enumerate(ca.BYPASS_STEPS, 1):
@@ -1023,6 +1024,10 @@ class BypassTests(unittest.TestCase):
         wf = self.WORKFLOWS.joinpath("build-and-test.yml").read_text(encoding="utf-8")
         self.assertIn("\n      - name: Merge queue provenance\n", wf)
         self.assertIn("::warning title=Merge queue bypass::merge queue bypass: ", wf)
+        # Step 2's carried push: summary's notice step of that name.
+        self.assertIn('summary\'s "Carried push" notice', ca.BYPASS_STEPS[1])
+        summary = wf.split("\n  summary:\n", 1)[1]
+        self.assertIn("\n      - name: Carried push\n", summary)
         tiers = re.search(r"(?m)^  workflow_dispatch:\n    inputs:\n      tier:\n(?:        .*\n)*?"
                           r"        options: \[(.*)\]$", wf)
         for tier in re.findall(r"-f tier=([\w-]+)", body):

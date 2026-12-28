@@ -293,13 +293,66 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # judged, none. The builds still run and keep their packages for reuse,
 # and summary names that merge_group run ("Queue-tested push").
 # A push that did not come through the queue (a bypass) runs them all as
-# before and says so in a warning ci_alert.py can read.
+# before and says so in a warning ci_alert.py can read, but for the Windows
+# ones it carries (the carried push, below): the Linux NPU test jobs run
+# the whole pr tier on every bypass push.
 # CI_PUSH_RETEST (repository variable; unset is false) set to "true"
 # re-tests a queue-tested push as well, the rollback.
 # This was CI_MQ_LIVE's until 2026-12-17: of the 50 pushes to main from the
 # queue going on (12-15) to then, 21 were queue-tested and re-ran every NPU
 # test job for nothing, and the provenance agreed with an independent check
 # on all 50.
+#
+# Carried push: a bypass push (provenance found no merge_group run on it;
+# not when the API could not tell) skips Test Windows XRT, HRX, HIPEP and
+# models-from-source, each on its own, when its pull request's last NPU run
+# (the anchor: its newest pull_request run that ran an NPU test job, at
+# most 7 days old, whose NPU test jobs all passed and whose summary passed
+# or failed only at "Dev-kit swap pending") passed that job on the tree the
+# push holds: each part of it and kind of machine the push runs, each
+# testing something there (a part with nothing to run vouches for none),
+# and, for Windows XRT and HRX, with the hammer of each model the push adds
+# or republishes in their chat part (no skip of the Windows pressure rule
+# in its report: such a model's Windows load test is the push's). Every
+# file that differs between the anchor's merge commit and the push is
+# documentation or a dev-kit file the anchor staged, byte for byte, and the
+# push holds all of them from the pull request's swap commit, which
+# verifies against the anchor as devkit_swap.py verify would. The push must
+# be one commit of a merged pull request from a branch of this repository
+# (a fork's keeps every job), on its first attempt (Re-run all jobs runs
+# them); no merge queue run of the pull request since the anchor failed,
+# was cancelled mid-test or is still running (one the queue failed and an
+# admin merged around carries nothing); and the carried verdict's rules
+# hold: no verdict input (known_failures.json, merge_reports.py) was the
+# pull request's own change, and no known failure expires since the
+# anchor. changes' "Carried push" step decides (push_carry.py judge, which
+# documents the rules; main's copy before the push judges, never the
+# pushed one), and summary's "Carried push" names the anchor, the jobs and
+# the models whose Windows run the push left to the nightly. A Windows job
+# the anchor did not run still runs, and so does every Linux job. What a
+# carried push no longer tests on Windows is its own selection beyond the
+# pull request's (the models a Test models line left out, the families a
+# shared engine or kernel reaches: #1657 was found that way) and a second
+# draw of intermittent failures. Those reach Windows in the nightly, whose
+# Windows reach is narrower than its full tier: chat on every model, every
+# api case on 2 models (npu_test suites/api.py NIGHTLY_WINDOWS_FULL_API)
+# and the core and os cases on the other 7 of its api list, and pressure
+# on 2 chat models a night, a weekday rotation of 12 (plan.py
+# PRESSURE_NIGHTLY_ROTATION). So the nightly's changes job reads the
+# reports of the pushes that completed since the last nightly (the nightly
+# net, push_carry.py nightly): Test Windows XRT's rest part also runs the
+# api core cases on up to 6 models a carried push ran api on in Linux XRT
+# (changes nightly-api-extra-core), and both Windows chat parts hammer
+# first up to 2 models a push hammered on Linux and not on Windows
+# (nightly-pressure-first), within those 2 slots: a weekday's rotation
+# models give theirs up to them. On Sunday the weekly soak's model keeps
+# its slot and its length and runs first, so the first of them takes the
+# slot left and a second is a not-hammered warning that no later nightly
+# takes up. Each list takes one model of a family before a second, and
+# last the models the carried push's pull request run already tested on
+# Windows. CI_PUSH_WIN_CARRY (repository variable; unset is on) "off" runs
+# every Windows job on every bypass push, as before (.github/ci/manifest.yml
+# has its dates and when to turn it off).
 #
 # CI_MQ_LIVE (repository variable; unset is false, today's behaviour)
 # narrows the pr tier's cases once the queue is required and its exit
@@ -319,9 +372,11 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 main's copy does not judge that it needs none.
 #   push to main  unchanged: a bypass push runs the variant cases on every
 #                 variant (the env below is true on a pull request and a
-#                 merge queue entry only); a queue-tested push runs no NPU
-#                 test job but Test Windows HIPEP on a kind the queue left
-#                 out, whatever the value (above).
+#                 merge queue entry only) in the jobs it runs (every Linux
+#                 one; a Windows one too unless it carried it, above); a
+#                 queue-tested push runs no NPU test job but Test Windows
+#                 HIPEP on a kind the queue left out, whatever the value
+#                 (above).
 #   anything else unchanged: the nightly, the weekly run, a dispatch (a
 #                 pr-tier one too), a tag and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
@@ -460,16 +515,16 @@ concurrency:
 # "on" whatever the variable says: a merge queue entry (the push it tested
 # runs no NPU test job, see CI_PUSH_RETEST, so the nightly's catch-up, which
 # reads pushes, would never see what its Windows jobs skipped), the nightly
-# (whose Windows jobs can name models a push skipped in the npu-test input
-# pressure-first, hammered first), the weekly run, a dispatch, and a
-# release, which release.yml starts on a tag push and runs the pr tier; so
-# the tier, which a push shares with a pull request, never decides it. A
-# fork's pull request gets "on" too: GitHub withholds repository variables
-# from its run (github.com/orgs/community/discussions/44322), so the
-# rollback could not reach it; forks are rare, and wait for npu-approve
-# anyway. The two jobs pass it as their npu-test input pressure-hammer, in
-# their chat part; it has no environment fallback, so every other job
-# keeps the hammer.
+# (whose Windows jobs hammer first, but after Sunday's soak model, the models
+# a push skipped: the nightly net's npu-test input pressure-first, see
+# "Carried push"), the weekly run, a dispatch, and a release, which
+# release.yml starts on a tag push and runs the pr tier; so the tier, which a
+# push shares with a pull request, never decides it. A fork's pull request
+# gets "on" too: GitHub withholds repository variables from its run
+# (github.com/orgs/community/discussions/44322), so the rollback could not
+# reach it; forks are rare, and wait for npu-approve anyway. The two jobs
+# pass it as their npu-test input pressure-hammer, in their chat part; it has
+# no environment fallback, so every other job keeps the hammer.
 env:
   CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
@@ -640,6 +695,24 @@ jobs:
       # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
       mq-run: ${{ steps.provenance.outputs.run }}
+      # The carried push (see "Carried push"): "true" for each Windows NPU
+      # test job a bypass push skips, its pull request's last NPU run having
+      # passed it on the tree the push holds (each job's if: reads its own,
+      # on a push only); empty otherwise and on every other event.
+      # win-carry-anchor and win-carry-pr: that run's id and the pull
+      # request's number, when a job is carried (summary's "Carried push").
+      win-carried-xrt: ${{ steps.win-carry.outputs.xrt }}
+      win-carried-hrx: ${{ steps.win-carry.outputs.hrx }}
+      win-carried-hipep: ${{ steps.win-carry.outputs.hipep }}
+      win-carried-source: ${{ steps.win-carry.outputs.source }}
+      win-carry-anchor: ${{ steps.win-carry.outputs.anchor }}
+      win-carry-pr: ${{ steps.win-carry.outputs.pr }}
+      # The nightly net (see "Nightly net"): on the nightly, the models the
+      # pushes since the last nightly left untested on Windows, which Test
+      # Windows XRT and HRX run first, but after Sunday's soak model
+      # (comma-separated; empty otherwise).
+      nightly-pressure-first: ${{ steps.nightly-net.outputs.pressure-first }}
+      nightly-api-extra-core: ${{ steps.nightly-net.outputs.api-extra-core }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -1131,7 +1204,11 @@ jobs:
       # warns with the words "merge queue bypass", for ci_alert.py, and
       # tests as before; so does any answer the API does not give. Main's
       # rules unreadable warns too and tests as before. While main requires
-      # no queue (today) this only logs.
+      # no queue (today) this only logs. bypass is "true" only when the API
+      # listed no merge_group run of this workflow on the push at all (found
+      # none): the one bypass the carried push may act on, not a run whose
+      # summary failed nor an answer the API did not give; only its warning
+      # names the step Carried push.
       - name: Merge queue provenance
         id: provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -1168,7 +1245,12 @@ jobs:
           else
             found=unreadable
           fi
-          echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests"
+          also=
+          if [ "${found}" = none ]; then
+            echo "bypass=true" >> "$GITHUB_OUTPUT"
+            also=", but for any Windows one the step Carried push carries"
+          fi
+          echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests${also}"
 
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
@@ -1221,6 +1303,106 @@ jobs:
           if [ "${QUEUE_TESTED}" = "true" ]; then mq=(--queue-tested); fi
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
             --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" "${mq[@]}" --github-output
+
+      # The carried push (see "Carried push" at the top; push_carry.py judge
+      # has the rules): on a bypass push (provenance's bypass, which is
+      # "true" only when no merge_group run is listed on it), whether each
+      # Windows NPU test job may skip it, its pull request's last NPU run
+      # having passed that job on the tree the push holds. The push's own
+      # selection (detect, the HIPEP machines above) says which Windows jobs
+      # and parts it runs at all; one that runs none (detect run "false":
+      # documentation, CI no build uses) is not judged. Its new models
+      # (detect new-models) must have been hammered in the anchor's chat part
+      # of each Windows XRT or HRX job it carries. It runs main's copy
+      # before the push (event.before's
+      # .github/script/ci, as a tree: git archive of a commit would fetch
+      # every prebuilt binary this clone left out), never the pushed one, so
+      # a pull request that changes the rules does not judge its own push;
+      # with python3 -I, as the other judges here. It reads the API (this
+      # job's actions: read and pull-requests: read) and git in this clone,
+      # fetching the anchor's merge commit and the pull request's head by
+      # their ids (trees only). Never fails the job: an error carries
+      # nothing, and so does the time limit, which leaves the outputs empty;
+      # every Windows job then runs. A main before the push without the
+      # script (the change that brings it) carries nothing.
+      #
+      # CI_PUSH_WIN_CARRY (repository variable) is the switch: unset or "on"
+      # judges; "off" skips this step, and every bypass push runs every
+      # Windows job, as before. Values off|on, default on, legacy off; its
+      # dates and the rule for turning it off are in .github/ci/manifest.yml.
+      - name: Carried push
+        id: win-carry
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && steps.provenance.outputs.bypass == 'true' && steps.detect.outputs.run == 'true'
+          && vars.CI_PUSH_WIN_CARRY != 'off'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          SUITES: ${{ steps.detect.outputs.suites }}
+          HRX_SUITES: ${{ steps.detect.outputs.hrx-suites }}
+          SOURCE: ${{ steps.detect.outputs.source }}
+          HIPEP: ${{ steps.detect.outputs.hipep }}
+          HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}
+          NEW_MODELS: ${{ steps.detect.outputs.new-models }}
+        run: |
+          judge="${RUNNER_TEMP}/push-carry"
+          mkdir -p "${judge}"
+          if [ -z "${BEFORE//0/}" ] || ! git archive --prefix=.github/script/ci/ "${BEFORE}:.github/script/ci" \
+              | tar -x -C "${judge}" || [ ! -f "${judge}/.github/script/ci/push_carry.py" ]; then
+            echo "carried push: main before this push (${BEFORE:-none}) has no .github/script/ci/push_carry.py to judge with: nothing is carried"
+            exit 0
+          fi
+          python3 -I "${judge}/.github/script/ci/push_carry.py" judge --repository "${GITHUB_REPOSITORY}" \
+            --sha "${GITHUB_SHA}" --before "${BEFORE}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --repo-root "${GITHUB_WORKSPACE}" --suites "${SUITES}" --hrx-suites "${HRX_SUITES}" \
+            --source "${SOURCE}" --hipep "${HIPEP}" --hipep-machines "${HIPEP_MACHINES}" \
+            --new-models "${NEW_MODELS}" --report "${RUNNER_TEMP}/win-carry/report.json" \
+            --summary "${GITHUB_STEP_SUMMARY}" --github-output
+
+      # The carried push's report (push_carry.py judge --report), whatever it
+      # decided: the nightly net reads from it which pushes carried Test
+      # Windows XRT or HRX, and what their anchors tested on Windows. Kept 7
+      # days; not a test report (summary downloads npu-test-* alone). A
+      # failed upload fails nothing.
+      - name: Upload the carried push's report
+        if: ${{ !cancelled() && steps.win-carry.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-carry
+          path: ${{ runner.temp }}/win-carry/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      # The nightly net (see "Carried push" at the top; push_carry.py nightly
+      # has the rules): on the nightly (a schedule run, not the weekly
+      # packaging run, which tests no product suite), what the push runs of
+      # main that completed since the last nightly left untested on Windows,
+      # from their reports (one still running is the next nightly's): up to
+      # 2 models a push hammered on Linux and not on Windows (the pr tier's
+      # Windows hammer skip, a carried push; then a cancel), which Test
+      # Windows XRT's and HRX's chat parts hammer first, but after Sunday's
+      # soak model, which leaves one slot (nightly-pressure-first), and up to
+      # 6 a carried push ran api on in Linux XRT, whose api core cases Test
+      # Windows XRT's rest part runs too (nightly-api-extra-core); one model
+      # of a family before a second, and those the carried push's pull
+      # request run tested on Windows last. The checkout's copy runs: it is
+      # main's. Never fails the job: an error, or the time limit, leaves both
+      # lists empty and the nightly runs as it would without them.
+      - name: Nightly net
+        id: nightly-net
+        if: github.event_name == 'schedule' && steps.packaging.outputs.weekly != 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I .github/script/ci/push_carry.py nightly --repository "${GITHUB_REPOSITORY}"
+          --run-id "${GITHUB_RUN_ID}" --summary "${GITHUB_STEP_SUMMARY}" --github-output
 
   # The CI's own checks: its unit tests (change detection, the test plan,
   # the dev-kit and swap scripts, which also check src/model_list.json and
@@ -2511,7 +2693,9 @@ jobs:
     # success() check would require. A push to main the merge queue tested
     # (changes mq-tested) runs no NPU test job unless CI_PUSH_RETEST is
     # "true": every self-hosted test job here says so too, but Test Windows
-    # HIPEP, which runs the kinds the queue left out (see it). A merge queue entry's
+    # HIPEP, which runs the kinds the queue left out (see it). A bypass push
+    # runs it whatever its pull request's run did: only the Windows jobs a
+    # push carries skip it ("Windows tests" below). A merge queue entry's
     # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
     # sweep when it is set (the reserved runners; see the top).
     if: >-
@@ -3017,6 +3201,30 @@ jobs:
   # a part with nothing to run (PART_RUNS "false") skips them, a job
   # without parts runs them. In test-win-hipep, a `- *name` step alias is
   # the only alias form changes.py's hipep_bat_view follows.
+  #
+  # A bypass push to main skips each of test-win-xrt, test-win-hrx,
+  # test-win-hipep and test-win-source it carries (changes
+  # win-carried-<xrt|hrx|hipep|source>: its pull request's last NPU run
+  # passed that job on the tree the push holds; see "Carried push" at the
+  # top), by the last condition of the job's if:, on a push to main alone
+  # (never a tag's, so never a release). A job its if: skips is never
+  # queued, so it takes no concurrency group and cancels no older push's
+  # run of the job, which then tests its own tree to the end. GitHub's
+  # documentation ties a group to a job being queued and says nothing of
+  # skipped ones; on main a skipped job left the group alone: docs push
+  # 52198524024's Windows jobs, skipped at 00:56:44Z on 2026-12-28 (a
+  # skipped matrix job is not even expanded, so its group, which names
+  # matrix.part, is never worked out), left push 52197687486's Test Windows
+  # HRX running (00:56:22Z to 00:57:03Z) and its queued XRT parts alone,
+  # and all three passed, while 52197687486's own Windows jobs, queued at
+  # 00:54:55Z and 00:56:11Z, had cancelled push 52197554230's.
+  # test-win-source's group names no matrix value, and its skipped job left
+  # the group alone too: docs push 51913259029's Test Windows
+  # models-from-source, skipped at 07:07:09Z on 2026-12-26, left push
+  # 51911963225's job of that group waiting (queued at 07:01:07Z), which ran
+  # from 07:59:56Z and passed. On the nightly, test-win-xrt and test-win-hrx
+  # take the nightly net's models (changes nightly-pressure-first,
+  # nightly-api-extra-core).
 
   # Two parts, chat and the rest, as each portable test job (see
   # test-lin-xrt-portable); windows-xrt-chat is still a windows-xrt label
@@ -3028,7 +3236,8 @@ jobs:
       matrix:
         part: [chat, rest]
     needs: [changes, devkit-stage, build-win-xrt, npu-gate, npu-approve]
-    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
+    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
+    # push skips it (win-carried-xrt; see "Windows tests" above).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3043,7 +3252,9 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.build-win-xrt.result == 'success'
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
-      && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
+      && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true')
+      && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
+           && needs.changes.outputs.win-carried-xrt == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
@@ -3192,6 +3403,13 @@ jobs:
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
           # As Linux XRT's: a Test models line's models for the api suite.
           api-line: ${{ needs.changes.outputs.test-models-api }}
+          # The nightly net (changes' "Nightly net"), on the nightly alone: the
+          # chat part hammers first (after Sunday's soak model) the models
+          # pushes hammered on Linux and not on Windows, and the rest part
+          # runs the api core cases on the models carried pushes ran api on
+          # in Linux XRT.
+          pressure-first: ${{ github.event_name == 'schedule' && matrix.part == 'chat' && needs.changes.outputs.nightly-pressure-first || '' }}
+          api-extra-core: ${{ github.event_name == 'schedule' && matrix.part == 'rest' && needs.changes.outputs.nightly-api-extra-core || '' }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,
@@ -3237,7 +3455,9 @@ jobs:
     # other NPU test jobs, a push to main the merge queue tested still gets
     # here: changes' "Pick HIPEP machines" gives it only the kinds its
     # merge_group run left out (--queue-tested), usually none, and an empty
-    # matrix skips the job (hipep-machines '[]', below).
+    # matrix skips the job (hipep-machines '[]', below). A carried push skips
+    # it (win-carried-hipep: the anchor passed it on every kind of machine
+    # the push picked; see "Windows tests" above).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3251,7 +3471,9 @@ jobs:
       && (needs.build-win-xrt.result == 'success'
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hipep == 'true')
-      && (needs.changes.outputs.hipep-machines != '[]') }}
+      && (needs.changes.outputs.hipep-machines != '[]')
+      && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
+           && needs.changes.outputs.win-carried-hipep == 'true') }}
     strategy:
       # Each kind of machine reports on its own; one failing must not cancel
       # the others.
@@ -3402,7 +3624,8 @@ jobs:
       matrix:
         part: [chat, rest]
     needs: [changes, devkit-stage, build-win-hrx, npu-gate, npu-approve]
-    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
+    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
+    # push skips it (win-carried-hrx; see "Windows tests" above).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3417,7 +3640,9 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.build-win-hrx.result == 'success'
           || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
-      && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
+      && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true')
+      && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
+           && needs.changes.outputs.win-carried-hrx == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
@@ -3496,11 +3721,16 @@ jobs:
           pressure-hammer: ${{ matrix.part == 'chat' && env.CI_PRESSURE_WIN_HAMMER || 'on' }}
           pressure-hammer-keep: ${{ github.event_name == 'push' && needs.changes.outputs.new-models || '' }}
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
+          # The nightly net (changes' "Nightly net"), on the nightly alone: the
+          # chat part hammers first (after Sunday's soak model) the models
+          # pushes hammered on Linux and not on Windows.
+          pressure-first: ${{ github.event_name == 'schedule' && matrix.part == 'chat' && needs.changes.outputs.nightly-pressure-first || '' }}
 
   test-win-source:
     name: Test Windows models-from-source
     needs: [changes, build-win-source, npu-gate, npu-approve]
-    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
+    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
+    # push skips it (win-carried-source; see "Windows tests" above).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3515,7 +3745,9 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-source.result == 'success'
       && (needs.changes.outputs.source == 'true')
-      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '') }}
+      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '')
+      && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
+           && needs.changes.outputs.win-carried-source == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
@@ -4030,10 +4262,41 @@ jobs:
           echo "::notice title=Queue-tested push::${msg}"
           { echo "> [!NOTE]"; echo "> ${msg}"; } >> "$GITHUB_STEP_SUMMARY"
 
+      # A bypass push that carried Windows NPU test jobs (changes
+      # win-carried-*: its pull request's last NPU run, win-carry-anchor,
+      # passed them on the tree it pushes; see "Carried push" at the top)
+      # skipped them, so the table above has no report of theirs. This says
+      # so, as a notice and in the job summary: that run, the jobs, and the
+      # models whose Windows run the push left to the nightly, those the
+      # Linux twins of the carried XRT and HRX jobs tested here (their
+      # reports above), and of them the nightly net's candidates
+      # (push_carry.py notice). Not when changes failed: nothing was carried
+      # then. It never fails the job.
+      - name: Carried push
+        if: >-
+          ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && needs.changes.result == 'success' && needs.changes.outputs.win-carry-anchor != '' }}
+        env:
+          ANCHOR: ${{ needs.changes.outputs.win-carry-anchor }}
+          PR: ${{ needs.changes.outputs.win-carry-pr }}
+          XRT: ${{ needs.changes.outputs.win-carried-xrt }}
+          HRX: ${{ needs.changes.outputs.win-carried-hrx }}
+          HIPEP: ${{ needs.changes.outputs.win-carried-hipep }}
+          SOURCE: ${{ needs.changes.outputs.win-carried-source }}
+        run: >-
+          python3 .github/script/ci/push_carry.py notice --reports reports --sha "${GITHUB_SHA}"
+          --anchor "${ANCHOR}" --pr "${PR}" --xrt "${XRT}" --hrx "${HRX}" --hipep "${HIPEP}"
+          --source "${SOURCE}" --summary "${GITHUB_STEP_SUMMARY}" || true
+
       # What release.yml publishes on: every package of a backend built and
       # passed its tests. A test job skipped because the change did not touch
       # its suites counts as passed; one skipped because its build failed does
-      # not, since the build's own failure is in the list too.
+      # not, since the build's own failure is in the list too. A Windows test
+      # job a carried push skipped (changes win-carried-*, above) counts as
+      # passed too: its pull request's last NPU run passed it on this tree.
+      # Only a push to main carries (never a tag, so never a release), and
+      # each carried job's own if: is what skips it, so no other skip counts
+      # as a pass for a carry's sake. The log names the carried jobs.
       - name: Verdict
         id: verdict
         env:
@@ -4058,6 +4321,13 @@ jobs:
           # jobs above, a skipped ci-checks does not pass (only a cancelled run
           # skips it).
           CI_CHECKS: ${{ needs.ci-checks.result }}
+          # A carried push's anchor and carried jobs, for the log alone.
+          ANCHOR: ${{ needs.changes.outputs.win-carry-anchor }}
+          CARRIED: >-
+            test-win-xrt=${{ needs.changes.outputs.win-carried-xrt || 'no' }}
+            test-win-hrx=${{ needs.changes.outputs.win-carried-hrx || 'no' }}
+            test-win-hipep=${{ needs.changes.outputs.win-carried-hipep || 'no' }}
+            test-win-source=${{ needs.changes.outputs.win-carried-source || 'no' }}
         run: |
           verdict() {
             [ "${CI_CHECKS}" = success ] || { echo false; return; }
@@ -4071,6 +4341,9 @@ jobs:
           echo "ci-checks: ${CI_CHECKS}"
           echo "XRT: ${XRT} -> $(verdict "${XRT}")"
           echo "HRX: ${HRX} -> $(verdict "${HRX}")"
+          if [ -n "${ANCHOR:-}" ]; then
+            echo "Carried from run ${ANCHOR} (skipped, so passed here): ${CARRIED:-}"
+          fi
 
       # Fails a gated run whose NPU jobs did not get to run (gate failed or
       # approval rejected) or whose packages did not pass, so the skipped test

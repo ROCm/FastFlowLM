@@ -207,6 +207,8 @@ class Coverage(unittest.TestCase):
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
             ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
+            # No pull request's run runs it, and a push to main runs main's copy before it.
+            ".github/script/ci/push_carry.py": "ci-unit",
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
             # ci-checks' runner of the unit tests, its weights and its scope: that job alone reads them.

@@ -193,9 +193,9 @@ BYPASS_LABEL = ("ci-mq:bypass", "5319e7", "A push to main that did not come thro
 BYPASS_MARKER = "<!-- ci-alert:bypass -->"
 BYPASS_TITLE = "push to main bypassed the merge queue"
 # What to check for each push in the bypass issue (its body carries these).
-# The step and warning they quote are build-and-test.yml's, step 2 asks for
-# no full-tier run while its workflow env CI_MQ_LIVE leaves a push every
-# variant, and step 3 is what mq_sweep.py's docstring says of a bypass
+# The step, warning and notice they quote are build-and-test.yml's, step 2
+# asks for no full-tier run while its workflow env CI_MQ_LIVE leaves a push
+# every variant, and step 3 is what mq_sweep.py's docstring says of a bypass
 # merge (test_ci_alert.py checks all three).
 BYPASS_STEPS = (
     "Find out why the queue did not test it: an admin merged its pull request outside the queue, main did "
@@ -203,7 +203,9 @@ BYPASS_STEPS = (
     "the queue's run on this commit had no summary job that concluded success.",
     "Read its own Build and Test run (the run above). A push the queue did not test runs its NPU tests, as "
     "the queue would have (its \"Merge queue provenance\" step warns \"merge queue bypass\"), and a failure "
-    "there is reported as on any push.",
+    "there is reported as on any push; but for each Windows NPU test job its pull request's last NPU run "
+    "passed on the tree it pushes, which it skips (a carried push: its summary's \"Carried push\" notice "
+    "names that run, whose result for those jobs is the one to read).",
     "While the merge queue holds entries, merge through it: a bypass merge moves main under every one of "
     "them, so the queue rebuilds them all and tests each again from the start (see "
     ".github/script/ci/mq_sweep.py, which cancels their old runs).",

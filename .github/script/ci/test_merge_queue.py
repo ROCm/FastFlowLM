@@ -10,7 +10,9 @@ not as text.
 What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
 ran before the merge_group trigger, but for a push to main the queue tested,
 which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
-out) unless CI_PUSH_RETEST is "true"; whatever CI_MQ_LIVE says, it narrows
+out) unless CI_PUSH_RETEST is "true", and for a bypass push's Windows jobs
+its pull request's run passed on the same tree (the carried push, whose
+conditions test_push_carry.py holds); whatever CI_MQ_LIVE says, it narrows
 only the cases of a pull request and its merge queue entry, which selects
 as the pull request does, so a bypass push and a dispatch test every
 variant; a merge queue entry (merge_group) is gated and judged by summary
@@ -738,11 +740,12 @@ class PushToMain(unittest.TestCase):
                     self.assertTrue(runs(self.wf, name, ctx))
 
     def test_a_bypass_push_runs_every_variant(self):
-        """A push the queue did not test runs every NPU test job with the
-        variant cases on every variant, whatever CI_MQ_LIVE says: the
-        workflow env the npu-test action reads is false on any push, so
-        none of them narrows the pr tier as a pull request's or a merge
-        queue entry's job does. A
+        """A push the queue did not test runs every NPU test job (but for
+        the Windows ones it carries from its pull request's run, changes
+        win-carried-*: test_push_carry.py) with the variant cases on every
+        variant, whatever CI_MQ_LIVE says: the workflow env the npu-test
+        action reads is false on any push, so none of them narrows the pr
+        tier as a pull request's or a merge queue entry's job does. A
         queue-tested push that CI_PUSH_RETEST re-tests runs them all too."""
         source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
         for live in LIVE_VALUES:
@@ -814,14 +817,17 @@ class PushToMain(unittest.TestCase):
         # would: the runs' ids, then per run the id of a passed summary job
         # (empty when summary failed or is missing). None: the call fails.
         # A tested push also names the run whose summary passed (run, which
-        # summary's "Queue-tested push" names).
+        # summary's "Queue-tested push" names). Of the bypasses, only one with
+        # no merge_group run listed at all says bypass=true, the one the
+        # carried push acts on (test_push_carry.py): not one whose run
+        # failed, nor an answer the API did not give.
         bypass, unknown = "bypass", "unknown"
         for name, queue, runs, jobs, want, warns in (
                 ("no queue (today)", "false", "11", {"11": "7"}, {}, None),
                 ("rules unreadable", None, "11", {"11": "7"}, {}, unknown),
                 ("summary passed", "true", "11", {"11": "7"}, {"tested": "true", "run": "11"}, None),
                 ("summary failed, run failed or passed", "true", "11", {"11": ""}, {}, bypass),
-                ("no merge_group run on the sha", "true", "", {}, {}, bypass),
+                ("no merge_group run on the sha", "true", "", {}, {"bypass": "true"}, bypass),
                 ("runs unreadable", "true", None, {}, {}, bypass),
                 ("jobs unreadable", "true", "11", {"11": None}, {}, bypass),
                 ("an earlier run failed, a later one passed", "true", "11\n12", {"11": "", "12": "7"},
@@ -852,6 +858,11 @@ class PushToMain(unittest.TestCase):
                                  warns == bypass, res.stdout)
                 self.assertEqual("::warning title=Merge queue provenance::" in res.stdout, warns == unknown,
                                  res.stdout)
+                # The warning names the carried push only where it may act.
+                self.assertEqual("this push runs the NPU tests, but for any Windows one the step Carried push "
+                                 "carries\n" in res.stdout, "bypass" in want, res.stdout)
+                if warns == bypass and "bypass" not in want:
+                    self.assertIn("); this push runs the NPU tests\n", res.stdout)
 
     def test_the_provenance_rule(self):
         """Exact SHA, the summary job's conclusion; no whole-run status."""

@@ -327,14 +327,16 @@ class JudgeStep(unittest.TestCase):
         # the checkout left out (about 1 GB, 50-60 s on every run); main's
         # script tree (origin/main:.github/script/ci) fetches the scripts
         # alone. The two judge steps and the carry-verdict job take main's
-        # code this way.
+        # code this way, and the carried push main's before the push
+        # (event.before's script tree, test_push_carry.py).
         text = WORKFLOW.read_text(encoding="utf-8")
         archives = [line.strip() for line in text.splitlines()
                     if "git archive" in line and not line.lstrip().startswith("#")]
-        self.assertEqual(len(archives), 3, archives)
+        self.assertEqual(len(archives), 4, archives)
         for line in archives:
             with self.subTest(line=line):
-                self.assertRegex(line, r"git archive --prefix=\.github/script/ci/ origin/main:\.github/script/ci ")
+                self.assertRegex(line, r"git archive --prefix=\.github/script/ci/ "
+                                       r"(origin/main:\.github/script/ci|\"\$\{BEFORE\}:\.github/script/ci\") ")
 
     def test_main_judges(self):
         self.assertIn("        id: judge\n", self.judge)

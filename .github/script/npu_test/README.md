@@ -148,8 +148,10 @@ the `http` panel, or `server` beside other code no family owns, and the
 suites their fixed models; the rest of the server code `serving` tests (the
 NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
 change, and no `serving` case. A push to main the queue did not test and
-the nightly keep the whole tier; the nightly's `full` tier is the only run
-that tests every family whatever changed. On a pull request and in the merge
+the nightly keep the whole tier (such a push skips a Windows job its pull
+request's last run passed on the same tree: `build-and-test.yml`'s carried
+push); the nightly's `full` tier is the only run that tests every family
+whatever changed. On a pull request and in the merge
 queue alike, a family the change reaches only through code every model of it
 runs, its frontend or engine (`one_model_families`), runs one model,
 `PR_CHAT`'s pick, else its smallest; one it reaches through kernels runs the

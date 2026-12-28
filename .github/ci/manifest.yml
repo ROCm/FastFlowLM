@@ -110,6 +110,10 @@ rules:
   # The carried verdict in shadow: Build and Test's carry-verdict job runs
   # main's copy, never the pull request's, and no job reads its answer.
   - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
+  # The carried push and the nightly net: no pull request's or merge queue
+  # entry's run runs it. A push to main runs main's copy before the push,
+  # the nightly and summary main's own, and any failure of it skips nothing.
+  - {paths: [".github/script/ci/push_carry.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
@@ -512,7 +516,9 @@ switches:
   # The carried verdict's shadow run in Build and Test's carry-verdict job
   # (carry_verdict.py: would a pull request's run carry an earlier run's
   # verdict). "off" skips it; the "on" mode, which skips what a carried run
-  # need not test again, is a later change, made on the shadow data.
+  # need not test again, is a later change, made on the shadow data. The
+  # carried push (push_carry.py, CI_PUSH_WIN_CARRY) judges with its rules:
+  # deleting the job keeps carry_verdict.py, or moves them there first.
   CI_CARRY_VERDICT:
     values: ["off", shadow]
     default: shadow
@@ -548,7 +554,29 @@ switches:
     activated: "2026-12-17"
     observe_until: "2026-12-31"
     delete_by: "2027-01-14"
-    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
+    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push runs them as before but for the Windows ones it carries (CI_PUSH_WIN_CARRY), and every other event as before. true: a queue-tested push runs them too, as before 2026-12-17"
+    owner: zaneni6
+  # A push to main that bypassed the merge queue skips each Windows NPU test
+  # job (Test Windows XRT, HRX, HIPEP, models-from-source) its pull
+  # request's last NPU run passed on the tree it pushes, but for that run's
+  # verified dev-kit swap and documentation (build-and-test.yml "Carried
+  # push", push_carry.py judge); its Linux jobs keep the whole pr tier, and
+  # the nightly net (push_carry.py nightly) puts first on Windows what such
+  # pushes left out. Checked weekly while observed: for each Windows-only
+  # failure of the nightly (a Windows job failed a case the Linux jobs
+  # passed), find its first bad commit and whether that push was carried
+  # (its summary's "Carried push" notice). The dates are this change's
+  # placeholders: activated, observe_until and delete_by move to the day it
+  # merges (+14, +28 days).
+  # Rollback: gh variable set CI_PUSH_WIN_CARRY -R ROCm/FastFlowLM --body off.
+  CI_PUSH_WIN_CARRY:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-28"
+    observe_until: "2027-01-11"
+    delete_by: "2027-01-25"
+    note: "on or unset: a bypass push (Merge queue provenance found no merge_group run on it) skips each of Test Windows XRT, HRX, HIPEP and models-from-source its pull request's newest NPU run (at most 7 days old, every NPU test job passed, summary failed at most at Dev-kit swap pending; no merge_group run of the pull request since it failed or still runs) passed on every part and kind of machine the push runs, each part testing and Windows XRT's and HRX's chat part hammering the models the push adds, when every file that differs between that run's merge commit and the push is documentation or a file it staged, byte for byte from a swap commit that verifies against it, and the carried verdict's rules hold; every Linux job runs, and so does Re-run all jobs. off: every bypass push runs every Windows job, as before. Roll back (off) after 1 or more Windows-only nightly failures within two weeks whose first bad commit was a carried push"
     owner: zaneni6
   # A pull request main's copy of changes.py judges CI only (npu false:
   # build-and-test.yml "Judge the NPU tests from main's copy") builds no

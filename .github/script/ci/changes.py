@@ -530,12 +530,26 @@ beside the families a pull request touches, the stand-in panel, model;
 beside a family speech code serves, speech code too, which its wiring
 read would be: the server panel and the whole ASR set, add_unread_wiring).
 A push to main and every other event always do: a push the queue did not
-test (a bypass) runs the NPU and HIPEP tiers whole, and the nightly's full
-tier, now the only run that tests every family whatever changed, is the
-net for what a pull request's selection leaves out; the dev kit, which no
-merge queue run builds, is built by the push to main (devkit-engines-main:
-every engine for the engine build CI, the timings among it, a smoke build
-for the rest of the dev-kit CI) and whole by the nightly, and the CI unit
+test (a bypass) runs the NPU tier whole on Linux, and the NPU and HIPEP
+tiers whole on Windows but for each Windows NPU test job (Test Windows
+HIPEP among them) its pull request's last NPU run passed on the tree it
+pushes (build-and-test.yml's carried push: the delta is documentation and
+that run's verified dev-kit swap), and the nightly's full tier, now the
+only run that tests every family whatever changed, is the net for what a
+pull request's selection leaves out. On Windows that net is narrower than
+the full tier: chat on every model, every api case on 2 models (npu_test
+suites/api.py NIGHTLY_WINDOWS_FULL_API) and the core and os cases on the
+other 7 of its api list, pressure on 2 chat models a night from a weekday
+rotation of 12 (npu_test plan.py PRESSURE_NIGHTLY_ROTATION), and what its
+nightly net adds from the pushes since the last nightly (the api core
+cases of up to 6 models a carried push ran api on in Linux XRT, and up to
+2 models a push hammered on Linux and not on Windows, hammered first in
+those 2 slots, so a weekday's rotation models give theirs up to them, and
+after Sunday's soak model, which keeps its slot, in the one left); the
+dev kit, which no merge queue run builds, is built by the push to main
+(devkit-engines-main: every engine for the engine build CI, the timings
+among it, a smoke build for the rest of the dev-kit CI) and whole by the
+nightly, and the CI unit
 tests run on every event (for every change but one of documentation alone
 or a verified swap commit's binaries: ci-checks' scope).
 
@@ -1235,6 +1249,13 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # runs main's copy, never the pull request's, and no job reads its
     # answer.
     r"|\.github/script/ci/carry_verdict\.py$"
+    # The carried push and the nightly net (Build and Test's "Carried push",
+    # "Nightly net" and summary's "Carried push"): no pull request's or merge
+    # queue entry's run runs the script; a push to main runs main's copy
+    # before the push, the nightly and summary main's own, and when it fails
+    # every Windows job runs and the nightly runs as without it. The CI unit
+    # tests test it.
+    r"|\.github/script/ci/push_carry\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
@@ -3111,6 +3132,17 @@ class Decision:
         in the nightly's full tier, the only run that tests every family
         whatever changed: the merge queue selects as the pull request does
         (pr_selection), and a push to main the queue tested runs no NPU test.
+        A push the queue did not test (a bypass) runs the whole tier on
+        Linux, but on Windows it skips each NPU test job its pull request's
+        last NPU run passed on the same tree (build-and-test.yml's carried
+        push), so Windows-only behaviour beyond the pull request's selection
+        reaches Windows in the nightly alone, whose Windows reach is chat on
+        every model, every api case on 2 models and the core and os cases on
+        7 more (npu_test suites/api.py), pressure on 2 chat models a night
+        from a weekday rotation of 12 (npu_test plan.py), and its nightly
+        net's models from the pushes since the last nightly, which take
+        those 2 pressure slots first, but for Sunday's soak (see the
+        docstring).
 
         So does a new model's wiring (model_wiring): its registrations and
         #includes in the frontend and backend registries and its library in
@@ -3218,9 +3250,13 @@ class Decision:
         keeps the whole tier. The nightly's full tier is then the only run
         that tests every family whatever changed: a push to main the queue
         tested runs no NPU test job, and one it did not (a bypass) the whole
-        pr tier. Only a pull request may test main's packages (builds); the
-        dev-kit staging, benches and swap checks are build-and-test.yml's,
-        for a pull request alone."""
+        pr tier, on Linux always and on Windows in each NPU test job its pull
+        request's last NPU run did not pass on the same tree (the carried
+        push of build-and-test.yml skips the others; the nightly net of the
+        module docstring is what Windows then gets of the rest). Only a pull
+        request may test main's packages (builds); the dev-kit staging,
+        benches and swap checks are build-and-test.yml's, for a pull request
+        alone."""
         return self.pull_request or self.merge_group
 
     def keep_swap(self, swap: str, since: "Decision") -> None:

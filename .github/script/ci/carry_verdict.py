@@ -113,6 +113,13 @@ after it merges) and what turns a carry back off (a label, a re-run).
 
 Never fails: a GitHub API or git failure reports "error" and exits 0.
 Standard library only; its tests are test_carry_verdict.py.
+
+The carried push (push_carry.py: a push to main that bypassed the merge
+queue skips each Windows NPU test job its pull request's last NPU run
+passed on the same tree) judges with this file's rules: its runs' checks
+(run_problems, merge_of, summary_of, cancelled_untested), VERDICT_INPUTS,
+the known failures' expiry (expiring) and MAX_AGE. They outlive
+CI_CARRY_VERDICT's job: deleting it keeps this file, or moves them there.
 """
 
 from __future__ import annotations

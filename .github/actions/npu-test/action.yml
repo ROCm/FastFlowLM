@@ -134,7 +134,10 @@ inputs:
       Comma-separated chat models the api suite runs after its own models,
       on any tier, with their core cases and the sensitive ones: those the
       job's backend serves (an NPU run's NPU models; none for a GPU
-      backend), and not one the suite runs anyway.
+      backend), and not one the suite runs anyway. The nightly's Test
+      Windows XRT names, in its rest part, the models a push to main that
+      carried it ran api on in Linux XRT alone (Build and Test's nightly
+      net).
     required: false
     default: ""
   part:
