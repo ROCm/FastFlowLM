@@ -97,9 +97,7 @@ struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     /// @brief decode control-packet switches (FLM_Xclbin/Qwen3_5/decode_switches): the q4_k lm_head runs as a guest
     ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer
     qwen3_5vl_launch dll{{"cold_layer", "layer_then_lm", "lm_then_layer"}, "QWEN35_DECODE"};
-#if !defined(FLM_USE_HRX)
-    xrt::runlist lm_head_window;
-#endif
+    qwen3_5vl_launch::runlist_t lm_head_window;
     /// @brief start lm_head on x (in its own context, or as a window in the layer context)
     void lm_head_start();
     /// @brief wait for lm_head_start's run

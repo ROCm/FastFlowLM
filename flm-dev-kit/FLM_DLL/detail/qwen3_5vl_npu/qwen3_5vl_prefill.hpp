@@ -723,12 +723,8 @@ struct qwen3_5vl_linear_block_prefill_context{
         const size_t qkv_tail_bytes = (size_t)L * desc->Linear_DQKV * sizeof(bf16);
         // act 6: q and k (the first l2_rounds x 1024 channels) l2 normed in the epilogue too
         const uint32_t l2_rounds = (desc->Linear_DQ + desc->Linear_DK) / qwen3_5vl_acc16::ROUND_N;
-#if defined(FLM_USE_HRX)
-        const bool use_conv_mm = false;   // windows only (below)
-#else
         const bool use_conv_mm = conv_mm && ll && common_bufs->acc16
             && qwen3_5vl_acc16::supports_conv(L, desc->D, desc->Linear_DQKV, l2_rounds);
-#endif
         buffer<u8>* taps = nullptr;
         if (use_conv_mm) {
             if (conv_mm_L != L) {
@@ -748,8 +744,12 @@ struct qwen3_5vl_linear_block_prefill_context{
         }
         const uint32_t hd_v = desc->Linear_DV / desc->linear_num_v_heads;
         // 8: the delta net's columns, one head each per transaction
+#if defined(FLM_USE_HRX)
+        const bool gm = false;   // its consumer polls the runlist (below), which hrx::runlist cannot do
+#else
         const bool gm = gn_overlap && use_conv_mm && pipe && gn_fuse && !o_chunk.empty() && hd_v % 16 == 0
             && hd_v <= 256 && desc->linear_num_v_heads % 8 == 0;
+#endif
         if (dn_L != L || dn_gm != gm) {
             generate_gate_delta_net_prefill_sequence(
                 *deltanet.seq(),
@@ -777,11 +777,7 @@ struct qwen3_5vl_linear_block_prefill_context{
         ab_for = nullptr;
         ab_started_for = nullptr;
         ab_tail_r0 = ab_tail_r1 = 0;
-#if !defined(FLM_USE_HRX)
         std::vector<qwen3_5vl_launch::hop> hops_ab;
-#else
-        (void)taps; (void)ab_ahead; (void)tail_r0; (void)tail_r1;
-#endif
         // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
         const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
         z_for = nullptr;
@@ -807,7 +803,6 @@ struct qwen3_5vl_linear_block_prefill_context{
         const size_t qkv_valid_bytes = (size_t)(L_padded + desc->conv_kernel_size - 1) * desc->Linear_DQKV * sizeof(bf16);
         const size_t conv_qkv_valid_bytes = (size_t)L_padded * desc->Linear_DQKV * sizeof(bf16);
 
-#if !defined(FLM_USE_HRX)
         if (merged) {
             common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
             cache.sync_range_from_device_exact(0, conv_state_bytes);
@@ -854,7 +849,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             hops[0].to = nullptr;
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
-            xrt::runlist rl = ll->submit(gemm_mgr, hops, nullptr);
+            qwen3_5vl_launch::runlist_t rl = ll->submit(gemm_mgr, hops, nullptr);
             if (!ab_ahead) host_alpha_beta();
             PREFILL_PROF_TICK("linear:alpha_beta(overlapped)");
             rl.wait();
@@ -862,7 +857,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             if (!gm) common_bufs->gate.sync_range_from_device_exact(0, gate_valid_bytes);
             PREFILL_PROF_TICK("linear:g+conv_mm+alpha_beta");
         } else
-#endif
         if (overlap) {
             // alpha / beta on the host while the array runs the qkv projection, the conv state swap while it runs the z
             // projection; only the conv state rows of qkv cross between host and device
@@ -904,7 +898,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             PREFILL_PROF_TICK("linear:alpha_beta");
         }
 
-#if !defined(FLM_USE_HRX)
 #ifdef QWEN3_5VL_PREFILL_PROFILE
         // QWEN35_PROF_SPLIT=1 (profiling builds, switches built with PREFILL_SW_EXTRA_PAIRS=conv:mm,mm:gdn): conv1d and
         // the delta net as two windows, plus one empty window (switches only)
@@ -941,6 +934,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             static const bool nocold = [] { const char* e = std::getenv("QWEN35_PROF_NOCOLD"); return e && e[0] == '1'; }();
             cold = !nocold;
 #endif
+#if !defined(FLM_USE_HRX)
             if (gm) {
                 // group t of G (heads 8t ..) is the block of Lp rows x gw at t * Lp * gw of after_mix. Group t is done
                 // once every column has started writing group t + 1: on each column's output channel the group's o
@@ -1065,6 +1059,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 PREFILL_PROF_TICK("linear:o_proj");
                 return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
             }
+#endif
             ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
             // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
             conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
@@ -1083,7 +1078,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             common_bufs->after_mix.sync_range_from_device_exact(0, after_mix_valid_bytes);
             PREFILL_PROF_TICK("linear:conv1d+deltanet");
         } else
-#endif
         {
             conv1d(conv_qkv, qkv, ssm_weights);
             conv_qkv.sync_range_from_device_exact(0, conv_qkv_valid_bytes);
@@ -1426,7 +1420,6 @@ struct qwen3_5vl_attn_block_prefill_context{
 
         this->mha = mha_app_manager->create_app();
         const char* no_c = std::getenv("QWEN35_NO_ATTN_BFP16");
-#if !defined(FLM_USE_HRX)
         if (ll && ll->has("mm_then_attnc") && ll->has("attnc_then_mm") && !(no_c && no_c[0] == '1')
             && desc->DH <= 256 && desc->DH % 32 == 0 && desc->DK == desc->DV && desc->num_heads % 4 == 0
             && desc->num_heads / 4 == desc->num_kv_heads) {
@@ -1437,9 +1430,6 @@ struct qwen3_5vl_attn_block_prefill_context{
             at.heads = desc->num_heads; at.kv_heads = desc->num_kv_heads;
             header_print("qwen3.5", "prefill attention: bfp16 q / K / V^T (attnc)");
         }
-#else
-        (void)no_c;
-#endif
     }
 
     /// the host changed the bf16 KV caches from row from_row on: the bfp16 copies convert those rows again
@@ -1717,7 +1707,6 @@ struct qwen3_5vl_attn_block_prefill_context{
         }
 
         buffer<bf16>& q_bo = fuse ? qkv : q;
-#if !defined(FLM_USE_HRX)
         if (ll) {
             // one submission: mm -> attention -> mm
             std::vector<qwen3_5vl_launch::hop> hops(1);
@@ -1728,7 +1717,7 @@ struct qwen3_5vl_attn_block_prefill_context{
                 hops[0].to = "mm_then_attn";
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
             }
-            xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            qwen3_5vl_launch::runlist_t rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
             if (qkv_flush_late) {
                 qkv.sync_range_to_device_exact((size_t)qkv_flush_qf * desc->DQ * sizeof(bf16), (size_t)(L - qkv_flush_qf) * desc->DQ * sizeof(bf16));
                 if (kv_used_c) flush_kv_c_k(L);
@@ -1738,9 +1727,6 @@ struct qwen3_5vl_attn_block_prefill_context{
             if (ov) sigmoid_g();
             rl.wait();
         } else
-#else
-        (void)qkv_flush_qf;
-#endif
         mha(common_bufs->after_mix, q_bo, cache);
 
         if (!(ov && out_from == 0))

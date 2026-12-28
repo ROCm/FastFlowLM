@@ -56,7 +56,9 @@
 #include <unistd.h>
 #endif
 
-#if !defined(FLM_USE_HRX)
+#if defined(FLM_USE_HRX)
+#include "hrx_cpp/hrx_cpp.hpp"
+#else
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_hw_context.h>
@@ -118,7 +120,23 @@ struct qwen3_5vl_launch {
     qwen3_5vl_launch() = default;
     qwen3_5vl_launch(std::vector<std::string> n, std::string e) : names(std::move(n)), env(std::move(e)) {}
 
-#if !defined(FLM_USE_HRX)
+#if defined(FLM_USE_HRX)
+    using dev_t = hrx::device;
+    using ctx_t = hrx::hw_context;
+    using run_t = hrx::run;
+    using runlist_t = hrx::runlist;
+
+    struct Sw {
+        hrx::executable_owner exe;
+        std::unique_ptr<hrx::ext::bo> pkt;
+        int arg = 0;
+    };
+#else
+    using dev_t = xrt::device;
+    using ctx_t = xrt::hw_context;
+    using run_t = xrt::run;
+    using runlist_t = xrt::runlist;
+
     struct Sw {
         std::unique_ptr<xrt::elf> elf;
         std::unique_ptr<xrt::module> mod;
@@ -126,13 +144,14 @@ struct qwen3_5vl_launch {
         xrt::bo pkt;
         int arg = 0;
     };
+#endif
     std::map<std::string, Sw> sw;
 
     /// @brief one hop of a window: the switch into a guest, then the guest's runs (to null: no switch, runs of the
     ///        app the array is in, e.g. mm right after cold_mm)
     struct hop {
         const char* to;
-        std::vector<xrt::run> runs;
+        std::vector<run_t> runs;
     };
 
     static std::vector<char> _read(const std::string& path) {
@@ -141,11 +160,115 @@ struct qwen3_5vl_launch {
         return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
 
-    /// @brief one switch: aiebu ELF of the instruction stream, an ext kernel in the mm context, the packet BO
+#if defined(FLM_USE_HRX)
+    // HRX's host patch-table builder (direct_command_buffer_planning.c) records
+    // one BD patch site per BLOCKWRITE at its start address. aie2p-launchlib
+    // emits multi-BD BLOCKWRITEs (e.g. 6 contiguous 32-byte BDs at 0x1d140)
+    // followed by per-BD DDR_PATCH ops. Splitting any multi-BD BLOCKWRITE in
+    // the Shim DMA BD register range (0x1d000..0x1d1ff) into 32-byte
+    // BLOCKWRITEs is semantically identical and lets every DDR_PATCH match.
+    static std::vector<uint8_t> _split_multi_bd_blockwrites(const char* txn, size_t txn_size) {
+        std::vector<uint8_t> out;
+        if (txn_size < 16) {
+            out.assign(reinterpret_cast<const uint8_t*>(txn),
+                       reinterpret_cast<const uint8_t*>(txn) + txn_size);
+            return out;
+        }
+        auto rd32 = [](const uint8_t* p) -> uint32_t {
+            uint32_t v = 0;
+            std::memcpy(&v, p, 4);
+            return v;
+        };
+        auto wr32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); };
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(txn);
+        const uint32_t op_count = rd32(b + 8);
+        out.reserve(txn_size + 4096);
+        out.insert(out.end(), b, b + 16);
+        uint32_t new_ops = 0;
+        size_t off = 16;
+        for (uint32_t i = 0; i < op_count && off < txn_size; ++i) {
+            const uint8_t op = b[off];
+            uint32_t sz = 4;
+            if (op == 0 && off + 24 <= txn_size) sz = rd32(b + off + 20);
+            else if (op == 1 && off + 16 <= txn_size) sz = rd32(b + off + 12);
+            else if ((op == 3 || op == 4) && off + 28 <= txn_size) sz = rd32(b + off + 24);
+            else if (op == 8 || op == 10) sz = 16;
+            else if (op == 11) sz = 8;
+            else if (op == 12) sz = 12;
+            else if (op == 13) sz = 4;
+            else if (op >= 128 && off + 8 <= txn_size) sz = rd32(b + off + 4);
+            if (sz == 0 || off + sz > txn_size) {
+                out.assign(b, b + txn_size);
+                return out;
+            }
+            const uint32_t reg = (op == 1 && sz >= 16) ? rd32(b + off + 8) : 0;
+            const uint32_t reg_low = reg & 0xFFFFFu;
+            const uint32_t payload = (op == 1 && sz > 16) ? (sz - 16) : 0;
+            if (op == 1 && sz < 28 && payload > 0 && (payload % 4 == 0)) {
+                // HRX rejects BLOCKWRITE with op_size < 28; lower 1-2 word BLOCKWRITE to WRITE32 (24B each).
+                const uint32_t nw = payload / 4;
+                for (uint32_t j = 0; j < nw; ++j) {
+                    const size_t pos = out.size();
+                    out.resize(pos + 24);
+                    wr32(out.data() + pos + 0, 0);
+                    wr32(out.data() + pos + 4, 0);
+                    wr32(out.data() + pos + 8, reg + j * 4);
+                    wr32(out.data() + pos + 12, 0);
+                    wr32(out.data() + pos + 16, rd32(b + off + 16 + j * 4));
+                    wr32(out.data() + pos + 20, 24);
+                    ++new_ops;
+                }
+            } else if (op == 1 && payload > 32 && (payload % 32 == 0) &&
+                reg_low >= 0x1d000u && reg_low < 0x1d200u) {
+                const uint32_t nbd = payload / 32;
+                for (uint32_t j = 0; j < nbd; ++j) {
+                    const size_t pos = out.size();
+                    out.resize(pos + 48);
+                    std::memcpy(out.data() + pos, b + off, 8);
+                    wr32(out.data() + pos + 8, reg + j * 32);
+                    wr32(out.data() + pos + 12, 48);
+                    std::memcpy(out.data() + pos + 16, b + off + 16 + j * 32, 32);
+                    ++new_ops;
+                }
+            } else {
+                out.insert(out.end(), b + off, b + off + sz);
+                ++new_ops;
+            }
+            off += sz;
+        }
+        wr32(out.data() + 8, new_ops);
+        wr32(out.data() + 12, static_cast<uint32_t>(out.size()));
+        return out;
+    }
+#endif
+
+    /// @brief one switch: instruction stream + packet BO in the mm context
     void _add(const std::string& name, int arg, const char* txn, size_t txn_size, const char* pkt, size_t pkt_size,
-              xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
+              dev_t* dev, ctx_t* ctx, const std::string& kernel_name) {
         if (std::find(names.begin(), names.end(), name) == names.end()
             && std::find(optional.begin(), optional.end(), name) == optional.end()) return;
+#if defined(FLM_USE_HRX)
+        (void)kernel_name;
+        if (!ctx || ctx->xclbin_bytes().empty())
+            throw std::runtime_error("qwen3_5vl_launch: missing xclbin bytes for " + name);
+        if (txn_size % sizeof(uint32_t) != 0)
+            throw std::runtime_error("qwen3_5vl_launch: unaligned txn size for " + name);
+        const std::vector<uint8_t> split_txn = _split_multi_bd_blockwrites(txn, txn_size);
+        uint32_t ord = 0;
+        hrx_executable_t exe = hrx::build_executable(
+            ctx->xclbin_bytes(),
+            reinterpret_cast<const uint32_t*>(split_txn.data()),
+            split_txn.size() / sizeof(uint32_t),
+            &ord);
+        if (!exe) throw std::runtime_error("qwen3_5vl_launch: hrx::build_executable failed on " + name);
+        Sw s;
+        s.exe.replace(exe, 0, ord);
+        s.arg = arg;
+        s.pkt = std::make_unique<hrx::ext::bo>(*dev, std::max<size_t>(pkt_size, 4));
+        if (pkt_size > 0) std::memcpy(s.pkt->map<void*>(), pkt, pkt_size);
+        s.pkt->flush();
+        sw.emplace(name, std::move(s));
+#else
         void* elf_buf = nullptr;
         const int elf_size = aiebu_assembler_get_elf(aiebu_assembler_buffer_type_blob_instr_transaction, txn, txn_size,
                                                      nullptr, 0, &elf_buf, nullptr, 0, "", "", nullptr, 0);
@@ -160,6 +283,7 @@ struct qwen3_5vl_launch {
         std::memcpy(s.pkt.map<void*>(), pkt, pkt_size);
         s.pkt.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         sw.emplace(name, std::move(s));
+#endif
     }
 
     void _finish(const std::string& from) {
@@ -170,7 +294,7 @@ struct qwen3_5vl_launch {
 
     /// @brief load the switches of a directory (K.txn, K.pkt, switches.txt) for the mm app manager's context
     ///        (throws on any failure)
-    void load(const std::string& dir, xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
+    void load(const std::string& dir, dev_t* dev, ctx_t* ctx, const std::string& kernel_name) {
         std::ifstream meta(dir + "/switches.txt");
         if (!meta) throw std::runtime_error("qwen3_5vl_launch: no switches.txt in " + dir);
         for (std::string line; std::getline(meta, line);) {
@@ -187,7 +311,7 @@ struct qwen3_5vl_launch {
     }
 
     /// @brief load the packed switches file (see the top) for the mm app manager's context (throws on any failure)
-    void load_file(const std::string& path, xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
+    void load_file(const std::string& path, dev_t* dev, ctx_t* ctx, const std::string& kernel_name) {
         const std::vector<char> buf = _read(path);
         const std::string where = path + ": ";
         size_t pos = 0;
@@ -218,14 +342,23 @@ struct qwen3_5vl_launch {
     }
 
     /// @brief one switch as a run, not started
-    xrt::run make_run(const std::string& name) {
+    run_t make_run(const std::string& name) {
         Sw& s = sw.at(name);
+#if defined(FLM_USE_HRX)
+        uint32_t ord = 0;
+        hrx_executable_t exe = s.exe.acquire(&ord);
+        hrx::run r(exe, ord);
+        for (int i = 0; i <= s.arg; ++i)
+            r.add_binding(s.pkt->handle(), s.pkt->size());
+        return r;
+#else
         xrt::run r(*s.kernel);
         r.set_arg(0, 3);
         r.set_arg(1, 0);
         r.set_arg(2, 0);
         r.set_arg(s.arg, s.pkt);
         return r;
+#endif
     }
 
     /// @brief the array's turn as ONE submission: cold_mm, then per hop the switch into its guest and the guest's
@@ -240,8 +373,8 @@ struct qwen3_5vl_launch {
 
     /// @brief window() without the wait: the submitted runlist, for the caller to wait on
     template <class Mgr>
-    xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
-        xrt::runlist rl = build(mgr, hops, back, cold);
+    runlist_t submit(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        runlist_t rl = build(mgr, hops, back, cold);
         rl.execute();
         return rl;
     }
@@ -249,33 +382,26 @@ struct qwen3_5vl_launch {
     /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again.
     ///        cold false (profiling only): no cold_mm, the array must still be in mm from the previous window
     template <class Mgr>
-    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
-        xrt::runlist rl = mgr->create_runlist();
+    runlist_t build(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        runlist_t rl = mgr->create_runlist();
         if (cold) rl.add(make_run(names[0]));
         for (hop& h : hops) {
             if (h.to) rl.add(make_run(h.to));
-            for (xrt::run& r : h.runs) rl.add(r);
+            for (run_t& r : h.runs) rl.add(r);
         }
         if (back) rl.add(make_run(back));   // null: the window stays in mm
         return rl;
     }
-#endif
 
     /// @brief whether a switch (one of names or optional) is loaded
     bool has(const std::string& name) const {
-#if !defined(FLM_USE_HRX)
         return ready && sw.count(name) > 0;
-#else
-        (void)name;
-        return false;
-#endif
     }
 
     /// @brief load the switches for the mm app manager's context: <env>_SWITCH_DIR (a directory, rig), else
     ///        `file`, unless <env>_NO_SWITCH=1. A failure is logged and leaves every kernel in its own context.
     template <class Mgr>
     bool ensure(Mgr* gemm, const std::string& file) {
-#if !defined(FLM_USE_HRX)
         const char* off = std::getenv((env + "_NO_SWITCH").c_str());
         if (!gemm || (off && off[0] == '1')) return false;
         const char* sw_dir = std::getenv((env + "_SWITCH_DIR").c_str());
@@ -290,9 +416,5 @@ struct qwen3_5vl_launch {
             header_print("qwen3.5", env << " control-packet switches off: " << e.what());
         }
         return ready;
-#else
-        (void)gemm; (void)file;
-        return false;
-#endif
     }
 };

@@ -253,7 +253,6 @@ void qwen3_5vl_npu::Impl::set_context_length(int L, int new_general_token_idx){
 }
 
 void qwen3_5vl_npu::Impl::lm_head_start(){
-#if !defined(FLM_USE_HRX)
     if (dll.ready) {
         // lm_head's arguments never change: the window is built once and executed every token
         if (!this->lm_head_window) {
@@ -265,17 +264,14 @@ void qwen3_5vl_npu::Impl::lm_head_start(){
         this->lm_head_window.execute();
         return;
     }
-#endif
     this->lm_head_run.start();
 }
 
 void qwen3_5vl_npu::Impl::lm_head_wait(){
-#if !defined(FLM_USE_HRX)
     if (dll.ready) {
         flm::npu::wait_for_completion(this->lm_head_window, "lm_head_window");
         return;
     }
-#endif
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
 }
 
