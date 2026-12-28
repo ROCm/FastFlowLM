@@ -58,6 +58,11 @@ struct program_args_t {
     int prefix_min_boundary = -1; // shortest shared head (system + tools) saved as a snapshot of its own; -1 = default (512), 0 = any
     std::string kv_spill_dir;     // serve: folder where an unloaded model's prompt snapshots wait for its reload; empty = off
     double kv_spill_max_gb = 8;   // serve: disk budget of those snapshots, in GB
+    int hot_context_protect_tokens = 32768; // serve: cached-token threshold protecting a non-spillable resident from eviction; 0 = off
+    int hot_context_idle_ttl = 3600;        // serve: idle seconds after which a protected resident may be evicted; 0 = immediate
+    // The same two numbers for a request with model "auto"; vm_args copies an option the operator set into them.
+    int auto_hot_context_protect_tokens = 8192;
+    int auto_hot_context_idle_ttl = 900;
 
     // handling input file
     std::string input_file_name = "";

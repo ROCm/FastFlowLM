@@ -7,6 +7,7 @@
 
 #include "AutoModel/automodel.hpp"
 #include "AutoModel/context_length.hpp"
+#include "route/auto_route.hpp"
 #include "tokenizer/special_token_ids.hpp"
 #include "modules/top_k.hpp"
 #include "chat/chat_continue.hpp"
@@ -345,18 +346,28 @@ void AutoModel::_shared_load_backend(std::string model_path, json model_info,
     }
     const int context_length =
         resolve_context_length(model_info, default_context_length);
-    if (traits.max_context_length != 0 &&
-        (context_length < 1 ||
-         static_cast<std::uint32_t>(context_length) > traits.max_context_length)) {
+    const std::uint32_t model_cfg_limit =
+        flm::read_model_max_context_length(std::filesystem::path(model_path));
+    const std::uint32_t effective_limit =
+        flm::backend::effective_context_limit(traits, model_cfg_limit);
+    if (context_length < 1) {
         throw std::out_of_range(
-            "Backend '" + id + "' context length must be in 1.." +
-            std::to_string(traits.max_context_length));
+            "Backend '" + id + "' context length " + std::to_string(context_length) +
+            " must be >= 1");
+    }
+    if (effective_limit != 0 &&
+        static_cast<std::uint32_t>(context_length) > effective_limit) {
+        throw std::out_of_range(
+            "Backend '" + id + "' context length " + std::to_string(context_length) +
+            " must be in 1.." + std::to_string(effective_limit));
     }
 
     // Tear the old model down before building the new one: the engines hold
     // device memory, and a half-loaded model must never look loaded.
     this->backend_.reset();
     this->backend_provider_.clear();
+    this->backend_traits_ = traits;
+    this->effective_context_limit_ = effective_limit;
     this->lm_engine = nullptr;
     this->is_model_loaded = false;
 
@@ -466,6 +477,7 @@ std::string AutoModel::generate_with_prompt(
 }
 
 size_t AutoModel::_prefix_resume(PrefixSlotCache& cache, const std::vector<int>& full_tokens, const std::vector<uint64_t>& image_hashes) {
+    this->pending_prefix_forget_ = false;
     std::vector<int> matched;
     cache.begin_report();
     const auto prof_lookup_start = flm_prof::now();
@@ -508,12 +520,27 @@ bool AutoModel::_prefix_slot_mode(const chat_meta_info_t& meta_info, size_t n_to
 
 void AutoModel::_prefix_legacy_path() {
     if (this->prefix_cache_.enabled()) {
-        this->prefix_cache_.forget_all();
+        // Defer forget_all() until after _shared_insert() validates capacity so a
+        // rejected HTTP 400 on /api/chat, /api/generate, or /v1/completions never wipes saved slots.
+        this->pending_prefix_forget_ = true;
     }
+}
+
+void AutoModel::_validate_prompt_capacity(const chat_meta_info_t& meta_info,
+                                          std::size_t rendered_tokens,
+                                          std::size_t trim_tokens,
+                                          std::optional<int> requested) const {
+    const auto effective_req = requested.has_value()
+        ? requested : meta_info.requested_max_new_tokens;
+    this->_shared_validate_capacity(
+        rendered_tokens, effective_req, trim_tokens,
+        this->generate_engine_lead(meta_info.preserve_prompt_tokens()));
 }
 
 bool AutoModel::_prefix_text_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, size_t trim, const std::string& boundary_marker,
                                     std::function<bool()> is_cancelled, std::optional<int> requested_max_new_tokens) {
+    // Validate capacity BEFORE _prefix_resume() mutates or clears the live KV cache.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), trim, requested_max_new_tokens);
     // _shared_insert erases the part the engine already holds from `tokens`; the cache needs the whole prompt
     const std::vector<int> full_tokens(tokens.begin(), tokens.end() - trim);
     const size_t match_len = this->_prefix_resume(this->prefix_cache_, full_tokens, {});
@@ -526,6 +553,8 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
                                const std::vector<uint64_t>& image_hashes, size_t match_len, const std::string& boundary_marker,
                                void* payload, int last_image_token_index, std::function<bool()> is_cancelled,
                                std::optional<int> requested_max_new_tokens) {
+    // Validate full prompt capacity before prefilling any boundary head or mutating slots.
+    this->_validate_prompt_capacity(meta_info, full_tokens.size(), 0, requested_max_new_tokens);
     bool success = true;
     const bool skip_end = std::exchange(cache.skip_end_once, false);
     uint64_t head_prefill_ns = 0;
@@ -586,17 +615,38 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
 }
 
 void AutoModel::_shared_validate_capacity(std::size_t rendered_tokens,
-                                          std::optional<int> requested) const {
-    if (!this->backend_ || this->backend_->max_decode_length() == 0) return;
-    const std::size_t cap = this->decode_cap();
+                                          std::optional<int> requested,
+                                          std::size_t trim_tokens,
+                                          std::size_t engine_lead) const {
+    const std::size_t max_len = static_cast<std::size_t>(this->MAX_L);
+    const std::size_t cap = static_cast<std::size_t>(this->decode_cap());
+    if (max_len == 0 || cap == 0) return;
+    const bool cap_uses_rendered =
+        this->backend_ && this->backend_->id() == flm::backend::kOgaHipepBackendId;
+    const bool has_backend_decode_cap =
+        this->backend_ && this->backend_->max_decode_length() > 0;
+    flm::route::ContextCapacityInput capacity_in;
+    capacity_in.rendered_tokens = static_cast<long long>(rendered_tokens);
+    capacity_in.trim_tokens = static_cast<long long>(trim_tokens);
+    capacity_in.engine_lead = static_cast<long long>(engine_lead);
+    capacity_in.max_length = static_cast<long long>(max_len);
+    capacity_in.decode_cap = static_cast<long long>(cap);
+    capacity_in.cap_uses_rendered_tokens = cap_uses_rendered;
+    capacity_in.first_token_from_prefill = (!has_backend_decode_cap && engine_lead == 0);
+    const long long offered = flm::route::offered_output_tokens(capacity_in);
+    const std::size_t available_output = offered > 0 ? static_cast<std::size_t>(offered) : 0;
     const auto normalized = normalize_requested_max_new_tokens(requested);
-    if (rendered_tokens >= cap ||
-        (normalized && static_cast<std::size_t>(*normalized) > cap - rendered_tokens)) {
+    const flm::route::OutputBudget budget = flm::route::resolve_output_budget(
+        static_cast<long long>(available_output),
+        static_cast<long long>(this->backend_traits_.capabilities.max_output_tokens),
+        normalized ? std::optional<long long>(*normalized) : std::nullopt);
+    if (budget.effective_limit <= 0) {
         std::ostringstream message;
         message << "Request exceeds the " << cap
-                << "-token limit of backend '" << this->backend_->id()
+                << "-token limit of backend '" << this->backend_id()
                 << "': rendered prompt has " << rendered_tokens << " tokens";
         if (normalized) message << " and requested output has " << *normalized << " tokens";
+        message << " (available output capacity: " << available_output << " tokens)";
         throw ModelRequestError(400, false, message.str());
     }
 }
@@ -663,7 +713,22 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
     const std::optional<size_t> planned_skip = sample_next ? std::exchange(this->planned_skip_, std::nullopt) : std::nullopt;
     std::optional<std::vector<prompt_media_t>> planned_media;
     if (sample_next) planned_media = std::exchange(this->planned_media_, std::nullopt);
-    this->_shared_validate_capacity(tokens.size(), requested_max_new_tokens);
+    const bool forget_prefix_slots = sample_next ? std::exchange(this->pending_prefix_forget_, false) : false;
+    if (sample_next) {
+        this->_validate_prompt_capacity(meta_info, tokens.size(), 0, requested_max_new_tokens);
+    } else {
+        this->_shared_validate_capacity(tokens.size(), std::nullopt, 0, 0);
+    }
+
+    if (forget_prefix_slots && this->prefix_cache_.enabled()) {
+        this->prefix_cache_.forget_all();
+    }
+    // Server-side prompt-cache miss clear is deferred until capacity validation passes,
+    // so a rejected HTTP 400 request never destroys the resident conversation's KV cache.
+    if (sample_next && meta_info.clear_context_on_miss) {
+        meta_info.clear_context_on_miss = false;
+        this->clear_context();
+    }
 
     // a prefill-only pass (sample_next false) is the head of a longer prompt: the
     // turn, its constraint and the sampler's penalty history all belong to the
@@ -1237,6 +1302,11 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
     this->profiler_list[TKOEN_DECODE_TIME].reset();
     // Some backends refuse to decode past a limit of their own, below MAX_L.
     const uint32_t decode_cap = this->decode_cap();
+    const uint32_t backend_out_cap = this->backend_traits_.capabilities.max_output_tokens;
+    if (backend_out_cap > 0 && (length_limit <= 0 || static_cast<uint32_t>(length_limit) > backend_out_cap)) {
+        length_limit = static_cast<int>(std::min<uint32_t>(
+            backend_out_cap, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+    }
     std::vector<int> batch;
     size_t next = 0;
     if (this->total_tokens >= decode_cap){
@@ -1434,6 +1504,17 @@ void AutoModel::restore_request_settings() {
 /// \note The function will set the max length
 /// \note The function will update the max length
 void AutoModel::set_max_length(unsigned int MAX_L) {
+    if (MAX_L < 1) {
+        throw std::out_of_range(
+            "Requested context length " + std::to_string(MAX_L) +
+            " must be >= 1");
+    }
+    if (this->effective_context_limit_ != 0 && MAX_L > this->effective_context_limit_) {
+        throw std::out_of_range(
+            "Requested context length " + std::to_string(MAX_L) +
+            " exceeds maximum supported context length " +
+            std::to_string(this->effective_context_limit_));
+    }
     this->MAX_L = std::max(MAX_L, this->MAX_L);
     if (this->lm_engine != nullptr) {
         this->lm_engine->update_max_length(MAX_L);

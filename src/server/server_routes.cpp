@@ -84,7 +84,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             return rest_handler->prepare_auto_request(
                 {chat.body, chat.route_path, chat.auto_routed, chat.preflighted,
                  chat.routed_rule, chat.warning_header, chat.effort_param,
-                 chat.wire_stream, chat.show_local_thinking, chat.thinking_budget},
+                 chat.wire_stream, chat.show_local_thinking, chat.thinking_budget, chat.choose_again},
                 token, std::move(done));
         });
     }

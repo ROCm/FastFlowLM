@@ -513,6 +513,32 @@ void test_backend_without_optional_capabilities() {
     TEST_REQUIRE(!backend->poisoned());
 }
 
+void test_extension_device_domain_auto_and_legacy() {
+    FrontendRegistry registry;
+    registry.load_extension(FLM_TEST_DEVICE_DOMAINS_EXTENSION_PATH, {});
+    auto& backends = BackendRegistry::instance();
+
+    const auto auto_traits = backends.traits(
+        "device-domain-auto-test", flm::backend::kOgaHipepBackendId, "plugin-provider");
+    TEST_REQUIRE(auto_traits.capabilities.device_domain == flm::backend::DeviceDomain::kUnknown);
+    TEST_REQUIRE(flm::backend::device_class_for_backend(
+                     auto_traits, flm::backend::kOgaHipepBackendId) == "gpu");
+
+    const auto legacy_traits = backends.traits(
+        "device-domain-legacy-test", flm::backend::kOgaHipepBackendId, "plugin-provider");
+    TEST_REQUIRE(legacy_traits.capabilities.device_domain == flm::backend::DeviceDomain::kUnknown);
+    TEST_REQUIRE(legacy_traits.capabilities.max_output_tokens == 0);
+    TEST_REQUIRE(flm::backend::device_class_for_backend(
+                     legacy_traits, flm::backend::kOgaHipepBackendId) == "gpu");
+
+    const auto gpu_traits = backends.traits(
+        "device-domain-gpu-test", "custom-gpu", "plugin-provider");
+    TEST_REQUIRE(gpu_traits.capabilities.device_domain == flm::backend::DeviceDomain::kGpuGeneric);
+    TEST_REQUIRE(!gpu_traits.needs_npu_device);
+    TEST_REQUIRE(gpu_traits.capabilities.max_output_tokens == 512);
+    TEST_REQUIRE(flm::backend::device_class_for_backend(gpu_traits, "custom-gpu") == "gpu");
+}
+
 void test_complete_model_registration_and_opaque_payload() {
     FrontendRegistry registry;
     registry.load_extension(FLM_TEST_COMPLETE_EXTENSION_PATH, {});
@@ -1004,6 +1030,8 @@ int main() {
             "registration error crosses stable C boundary");
     RunTest(test_backend_without_optional_capabilities,
             "backend without optional capabilities");
+    RunTest(test_extension_device_domain_auto_and_legacy,
+            "extension device_domain AUTO and legacy v1 struct fallback");
     RunTest(test_complete_model_registration_and_opaque_payload,
             "complete model registration and opaque payload");
     RunTest(test_duplicate_extension_registration_is_atomic,

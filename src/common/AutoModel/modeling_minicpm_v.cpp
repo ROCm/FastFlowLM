@@ -108,7 +108,7 @@ bool MiniCPM_V::render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& i
         layouts.push_back(this->preprocess_image(chw, image_payload, oga ? &oga_vision : nullptr, max_slice_nums));
         image_reader_.recycle(chw);
         picture_tokens += (size_t)layouts.back().tokens;
-        if (const size_t cap = this->decode_cap(); oga && picture_tokens >= cap) {
+        if (const size_t cap = this->decode_cap(); cap > 0 && picture_tokens >= cap) {
             throw ModelRequestError(400, false,
                 "Request exceeds the " + std::to_string(cap) + "-token limit of backend '" + this->backend_id() +
                 "': the first " + std::to_string(layouts.size()) + " image(s) alone have " +
@@ -267,11 +267,6 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     minicpm_v_image_payload_t& image_payload = rendered.image_payload;
     flm::oga::OgaVisionInput& oga_vision = rendered.oga_vision;
 
-    if (oga) {
-        // Checked here, before the generation prompt's think tokens are cut from the prefill.
-        this->_shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
-    }
-
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
@@ -279,6 +274,7 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     // the next turn does not render them, so they are left out of what is saved. A continued message has no generation
     // prompt: all its tokens are the client's text and stay.
     const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : (this->enable_think ? 2 : 4);
+    this->_validate_prompt_capacity(meta_info, tokens.size(), think_trim, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), think_trim);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

@@ -7,8 +7,61 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 namespace flm {
+
+/// \brief Read the model's native maximum context length from its directory on disk.
+/// Checks genai_config.json (model.context_length) and config.json
+/// (max_position_embeddings, falling back to text_config.max_position_embeddings).
+/// Returns 0 when neither file states a positive integer ceiling.
+inline std::uint32_t read_model_max_context_length(const std::filesystem::path& model_dir) {
+    if (model_dir.empty()) return 0;
+    auto read_positive_u32 = [](const nlohmann::json& obj, const char* key) -> std::uint32_t {
+        if (!obj.is_object()) return 0;
+        const auto it = obj.find(key);
+        if (it == obj.end() || !it->is_number_integer()) return 0;
+        const auto val = it->get<long long>();
+        return (val > 0 && val <= 0xFFFFFFFFLL) ? static_cast<std::uint32_t>(val) : 0;
+    };
+    auto parse_file = [](const std::filesystem::path& p, nlohmann::json& out) -> bool {
+        std::ifstream f(p, std::ios::binary);
+        if (!f.is_open()) return false;
+        try {
+            out = nlohmann::json::parse(f);
+            return out.is_object();
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    std::uint32_t limit = 0;
+    auto tighten = [&](std::uint32_t v) {
+        if (v == 0) return;
+        if (limit == 0 || v < limit) limit = v;
+    };
+    nlohmann::json genai;
+    if (parse_file(model_dir / "genai_config.json", genai)) {
+        const auto m = genai.find("model");
+        if (m != genai.end() && m->is_object()) {
+            tighten(read_positive_u32(*m, "context_length"));
+        }
+    }
+    nlohmann::json cfg;
+    if (parse_file(model_dir / "config.json", cfg)) {
+        std::uint32_t mpe = read_positive_u32(cfg, "max_position_embeddings");
+        if (mpe == 0) {
+            const auto tc = cfg.find("text_config");
+            if (tc != cfg.end() && tc->is_object()) {
+                mpe = read_positive_u32(*tc, "max_position_embeddings");
+            }
+        }
+        tighten(mpe);
+    }
+    return limit;
+}
 
 /// \brief whether an entry is a single-turn model (a dedicated translation
 ///        model, say), which keeps its own context whatever --ctx-len says

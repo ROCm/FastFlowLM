@@ -53,7 +53,9 @@ std::string LFM2::apply_chat_template(nlohmann::ordered_json& messages, nlohmann
     opt.polyfill_tool_responses = false;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
-    // inputs.tools = tools;
+    if (!tools.empty() && this->tools_enabled()) {
+        inputs.tools = tools;
+    }
     return this->_render_chat_template(inputs, continue_final_message, opt);
 }
 

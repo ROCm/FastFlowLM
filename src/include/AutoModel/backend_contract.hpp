@@ -76,6 +76,35 @@ struct BackendFeatures {
     }
 };
 
+enum class DeviceDomain : std::uint8_t {
+    kUnknown = 0,
+    kCpu,
+    kNpu,
+    kGpuHipEp,
+    kGpuGeneric,
+};
+
+constexpr std::string_view device_class_for(DeviceDomain domain) noexcept {
+    switch (domain) {
+        case DeviceDomain::kNpu:
+            return "npu";
+        case DeviceDomain::kGpuHipEp:
+        case DeviceDomain::kGpuGeneric:
+            return "gpu";
+        case DeviceDomain::kCpu:
+            return "cpu";
+        case DeviceDomain::kUnknown:
+            break;
+    }
+    return {};
+}
+
+struct BackendCapabilities {
+    DeviceDomain device_domain = DeviceDomain::kNpu;
+    std::uint32_t max_context_length = 0;  // 0 = defer to model config (max_position_embeddings / genai_config)
+    std::uint32_t max_output_tokens = 0;   // 0 = bounded by effective context - prompt
+};
+
 struct BackendTraits {
     bool needs_npu_xclbin = true;
     bool supports_preemption = true;
@@ -83,7 +112,41 @@ struct BackendTraits {
     bool needs_npu_device = true;
     /// \brief what this backend runs for this family beyond one conversation at a time
     BackendFeatures features;
+    /// \brief structured device and capacity contract (appended to preserve aggregate compat)
+    BackendCapabilities capabilities{};
 };
+
+constexpr std::uint32_t effective_context_limit(const BackendTraits& traits,
+                                                std::uint32_t model_config_limit = 0) noexcept {
+    std::uint32_t limit = 0;
+    auto tighten = [&](std::uint32_t candidate) {
+        if (candidate == 0) return;
+        if (limit == 0 || candidate < limit) limit = candidate;
+    };
+    tighten(traits.max_context_length);
+    tighten(traits.capabilities.max_context_length);
+    tighten(model_config_limit);
+    return limit;
+}
+
+inline BackendTraits make_flm_traits(std::uint32_t max_context_length = 0) {
+    BackendTraits traits;
+    traits.max_context_length = max_context_length;
+    traits.capabilities.device_domain = DeviceDomain::kNpu;
+    traits.capabilities.max_context_length = max_context_length;
+    return traits;
+}
+
+inline BackendTraits make_core_traits(std::uint32_t max_context_length) {
+    BackendTraits traits;
+    traits.needs_npu_xclbin = false;
+    traits.supports_preemption = false;
+    traits.max_context_length = max_context_length;
+    traits.needs_npu_device = true;
+    traits.capabilities.device_domain = DeviceDomain::kNpu;
+    traits.capabilities.max_context_length = max_context_length;
+    return traits;
+}
 
 inline constexpr const char* kNoNpuDevice = "No NPU device available";
 
@@ -103,6 +166,12 @@ constexpr std::string_view device_for_backend(std::string_view backend) {
     if (backend == kOgaHipepBackendId) return "gpu";
     if (backend == kFlmBackendId || backend == kCoreBackendId) return "npu";
     return {};
+}
+
+constexpr std::string_view device_class_for_backend(const BackendTraits& traits,
+                                                    std::string_view backend) noexcept {
+    const auto dc = device_class_for(traits.capabilities.device_domain);
+    return dc.empty() ? device_for_backend(backend) : dc;
 }
 
 using BackendProviderInventory =

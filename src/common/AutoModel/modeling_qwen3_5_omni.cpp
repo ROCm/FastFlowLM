@@ -3,6 +3,7 @@
 /// \author FastFlowLM Team
 
 #include "AutoModel/modeling_qwen3_5_omni.hpp"
+#include "AutoModel/context_length.hpp"
 
 Qwen3_5_Omni::Qwen3_5_Omni(flm_rt::device* npu_device_inst)
     : AutoModel(npu_device_inst) {}
@@ -97,6 +98,20 @@ void Qwen3_5_Omni::load_model(std::string model_path, json model_info, int defau
         this->MAX_L = default_context_length;
     } else {
         this->MAX_L = model_info.value("default_context_length", 4096);
+    }
+    const std::uint32_t model_cfg_limit =
+        flm::read_model_max_context_length(std::filesystem::path(this->model_path));
+    this->effective_context_limit_ =
+        flm::backend::effective_context_limit(this->backend_traits_, model_cfg_limit);
+    if (this->MAX_L < 1) {
+        throw std::out_of_range("Requested context length " + std::to_string(this->MAX_L) + " must be >= 1");
+    }
+    if (this->effective_context_limit_ != 0 &&
+        static_cast<std::uint32_t>(this->MAX_L) > this->effective_context_limit_) {
+        throw std::out_of_range(
+            "Requested context length " + std::to_string(this->MAX_L) +
+            " exceeds maximum supported context length " +
+            std::to_string(this->effective_context_limit_));
     }
 
     // vision config (thinker_config.vision_config) with VL fallbacks
@@ -365,6 +380,9 @@ bool Qwen3_5_Omni::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
     //     << " (images: " << image_payload.num_images << ", soft image tokens: " << total_image_tokens
     //     << "; audios: " << audio_payload.num_audios << ", soft audio tokens: " << total_audio_tokens << ")");
 
+    const std::size_t omni_trim = meta_info.preserve_prompt_tokens() ? 0 : 4;
+    this->_validate_prompt_capacity(meta_info, tokens.size(), omni_trim, input.requested_max_new_tokens);
+
     // Restore KV cache from checkpoint if caller allows it
     if (meta_info.restore_allowed) {
         int restore_idx = this->engine->restore();
@@ -374,7 +392,7 @@ bool Qwen3_5_Omni::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
 
     size_t n = tokens.size();
     // a continued message keeps all its tokens: they are the client's text, not the generation prompt
-    tokens.resize(n - (meta_info.preserve_prompt_tokens() ? 0 : 4));
+    tokens.resize(n - omni_trim);
     this->_begin_turn(meta_info, tokens);
 
     // where each image and audio clip sits in the prompt that is prefilled: images are runs of
@@ -727,6 +745,15 @@ void Qwen3_5_Omni::clear_context() {
 }
 
 void Qwen3_5_Omni::set_max_length(unsigned int new_max) {
+    if (new_max < 1) {
+        throw std::out_of_range("Requested context length " + std::to_string(new_max) + " must be >= 1");
+    }
+    if (this->effective_context_limit_ != 0 && new_max > this->effective_context_limit_) {
+        throw std::out_of_range(
+            "Requested context length " + std::to_string(new_max) +
+            " exceeds maximum supported context length " +
+            std::to_string(this->effective_context_limit_));
+    }
     this->MAX_L = std::max(new_max, this->MAX_L);
     if (this->engine != nullptr) this->engine->update_max_length(this->MAX_L);
 }

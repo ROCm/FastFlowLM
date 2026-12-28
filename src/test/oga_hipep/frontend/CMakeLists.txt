@@ -64,5 +64,9 @@ add_frontend_test(test_qwen_frontend modeling_qwen3_5vl.cpp modeling_qwen2.cpp m
 # without the engine library and sampler.cpp, the stubs define them (the fake backend never reaches them).
 target_sources(test_qwen_frontend PRIVATE
     "${FLM_SOURCE_DIR}/test/oga_hipep/qwen3_5vl_npu_stubs.cpp")
+# Same for the Qwen3.8 frontend and qwen3_8mtp_npu.
+add_frontend_test(test_qwen3_8mtp_frontend modeling_qwen3_8mtp.cpp)
+target_sources(test_qwen3_8mtp_frontend PRIVATE
+    "${FLM_SOURCE_DIR}/test/oga_hipep/qwen3_8mtp_npu_stubs.cpp")
 add_frontend_test(test_gpt_oss_frontend modeling_gpt_oss.cpp)
 add_frontend_test(test_template_chat_frontend modeling_template_chat.cpp)

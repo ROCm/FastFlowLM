@@ -47,6 +47,7 @@ set(FLM_TEST_EXTENSION_MODE_BACKEND 0)
 set(FLM_TEST_EXTENSION_MODE_COMPLETE 1)
 set(FLM_TEST_EXTENSION_MODE_REGISTRATION_FAILURE 2)
 set(FLM_TEST_EXTENSION_MODE_NO_CAPABILITIES 3)
+set(FLM_TEST_EXTENSION_MODE_DEVICE_DOMAINS 4)
 add_fake_model_extension(
     fake_model_extension "${FLM_TEST_NPU_RUNTIME}"
     "${FLM_TEST_EXTENSION_MODE_BACKEND}")
@@ -68,6 +69,9 @@ add_fake_model_extension(
 add_fake_model_extension(
     fake_no_capability_model_extension "${FLM_TEST_NPU_RUNTIME}"
     "${FLM_TEST_EXTENSION_MODE_NO_CAPABILITIES}")
+add_fake_model_extension(
+    fake_device_domains_model_extension "${FLM_TEST_NPU_RUNTIME}"
+    "${FLM_TEST_EXTENSION_MODE_DEVICE_DOMAINS}")
 add_fake_model_extension(
     fake_reserved_family_model_extension "${FLM_TEST_NPU_RUNTIME}"
     "${FLM_TEST_EXTENSION_MODE_BACKEND}" "whisper-v3")
@@ -100,6 +104,9 @@ file(GENERATE
 file(GENERATE
     OUTPUT "$<TARGET_FILE_DIR:fake_no_capability_model_extension>/fake-no-capability-model-extension.json"
     CONTENT "{\n  \"schema_version\": 1,\n  \"name\": \"fake-model-extension\",\n  \"version\": \"1.0.0\",\n  \"library\": \"$<TARGET_FILE_NAME:fake_no_capability_model_extension>\"\n}\n")
+file(GENERATE
+    OUTPUT "$<TARGET_FILE_DIR:fake_device_domains_model_extension>/fake-device-domains-model-extension.json"
+    CONTENT "{\n  \"schema_version\": 1,\n  \"name\": \"fake-model-extension\",\n  \"version\": \"1.0.0\",\n  \"library\": \"$<TARGET_FILE_NAME:fake_device_domains_model_extension>\"\n}\n")
 file(GENERATE
     OUTPUT "$<TARGET_FILE_DIR:fake_model_extension>/fake-model-catalog.json"
     CONTENT "{\n  \"schema_version\": 1,\n  \"models\": {\n    \"plugin-model\": {\n      \"1b\": {\n        \"name\": \"Plugin model\",\n        \"url\": \"https://huggingface.co/FastFlowLM/Plugin-Model\",\n        \"flm_min_version\": \"1.0.0\",\n        \"files\": [\"config.json\"],\n        \"supported_platforms\": [\"aie2p\"],\n        \"backend\": \"flm\",\n        \"backend_provider\": \"plugin-provider\",\n        \"default_context_length\": 4096,\n        \"max_prefill_len\": 512,\n        \"details\": {\"family\": \"plugin-test\"}\n      }\n    }\n  }\n}\n")
@@ -161,6 +168,7 @@ target_compile_definitions(test_model_frontend PRIVATE
     FLM_TEST_ALTERNATIVE_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_alternative_model_extension>/fake_alternative_model_extension.json"
     FLM_TEST_FAILING_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_failing_model_extension>/fake-failing-model-extension.json"
     FLM_TEST_NO_CAPABILITY_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_no_capability_model_extension>/fake-no-capability-model-extension.json"
+    FLM_TEST_DEVICE_DOMAINS_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_device_domains_model_extension>/fake-device-domains-model-extension.json"
     FLM_TEST_RESERVED_FAMILY_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_reserved_family_model_extension>/fake_reserved_family_model_extension.json"
     FLM_TEST_DOWNCAST_FAMILY_EXTENSION_PATH="$<TARGET_FILE_DIR:fake_downcast_family_model_extension>/fake_downcast_family_model_extension.json"
     FLM_TEST_EXTENSION_CLEANUP_PATH="${FLM_TEST_EXTENSION_CLEANUP_PATH}"
@@ -177,6 +185,7 @@ add_dependencies(test_model_frontend
     fake_model_extension fake_incompatible_model_extension
     fake_complete_model_extension fake_alternative_model_extension fake_failing_model_extension
     fake_no_capability_model_extension
+    fake_device_domains_model_extension
     fake_reserved_family_model_extension
     fake_downcast_family_model_extension)
 

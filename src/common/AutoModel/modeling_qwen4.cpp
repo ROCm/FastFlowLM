@@ -159,6 +159,7 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     if (!image_payload.images.empty()) {
         image_hashes = prefix_image_hashes(image_payload, eng->QWEN4_MOE_PATCH_SIZE, eng->QWEN4_MOE_TEMPORAL_PATCH_SIZE);
     }
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     std::vector<int> full_tokens;   // what this prompt leaves in the engine
     size_t match_len = 0;

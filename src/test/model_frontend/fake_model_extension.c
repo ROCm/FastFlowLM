@@ -26,6 +26,7 @@ void flm_test_record_event(int event);
 #define FLM_TEST_EXTENSION_MODE_COMPLETE 1
 #define FLM_TEST_EXTENSION_MODE_REGISTRATION_FAILURE 2
 #define FLM_TEST_EXTENSION_MODE_NO_CAPABILITIES 3
+#define FLM_TEST_EXTENSION_MODE_DEVICE_DOMAINS 4
 #ifndef FLM_TEST_EXTENSION_MODE
 #define FLM_TEST_EXTENSION_MODE FLM_TEST_EXTENSION_MODE_BACKEND
 #endif
@@ -35,6 +36,8 @@ void flm_test_record_event(int event);
 #define FLM_TEST_FAMILY "complete-plugin-test"
 #elif FLM_TEST_EXTENSION_MODE == FLM_TEST_EXTENSION_MODE_NO_CAPABILITIES
 #define FLM_TEST_FAMILY "no-capability-plugin-test"
+#elif FLM_TEST_EXTENSION_MODE == FLM_TEST_EXTENSION_MODE_DEVICE_DOMAINS
+#define FLM_TEST_FAMILY "device-domain-plugin-test"
 #else
 #define FLM_TEST_FAMILY "plugin-test"
 #endif
@@ -440,10 +443,52 @@ static int RegisterExtension(
         free(state);
         return status;
     }
+#if FLM_TEST_EXTENSION_MODE == FLM_TEST_EXTENSION_MODE_DEVICE_DOMAINS
+    (void)traits;
+    {
+        /* 1. Full traits struct with FLM_BACKEND_DEVICE_DOMAIN_AUTO (0) on oga-hipep */
+        const flm_backend_traits_v1 auto_traits = {
+            sizeof(flm_backend_traits_v1),
+            FLM_BACKEND_TRAIT_FORWARDS_PAST_EOS,
+            4096, 0, 0, 0, NULL, 0,
+            FLM_BACKEND_DEVICE_DOMAIN_AUTO,
+            0,
+        };
+        /* 2. Legacy v1 struct_size without the optional capability tail */
+        const flm_backend_traits_v1 legacy_traits = {
+            FLM_BACKEND_TRAITS_V1_MIN_SIZE,
+            FLM_BACKEND_TRAIT_FORWARDS_PAST_EOS,
+            4096, 0, 0, 0, NULL, 0,
+            FLM_BACKEND_DEVICE_DOMAIN_NPU, /* ignored when struct_size < CAPABILITIES_SIZE */
+            0,
+        };
+        /* 3. Explicit GPU_GENERIC on a custom backend id */
+        const flm_backend_traits_v1 gpu_traits = {
+            sizeof(flm_backend_traits_v1),
+            FLM_BACKEND_TRAIT_FORWARDS_PAST_EOS,
+            4096, 0, 0, 0, NULL, 0,
+            FLM_BACKEND_DEVICE_DOMAIN_GPU_GENERIC,
+            512,
+        };
+        status = registrar->register_backend_provider(
+            registrar->host_context, "device-domain-auto-test", "oga-hipep",
+            FLM_TEST_PROVIDER, &auto_traits, CreateBackend, state);
+        if (status != 0) return status;
+        status = registrar->register_backend_provider(
+            registrar->host_context, "device-domain-legacy-test", "oga-hipep",
+            FLM_TEST_PROVIDER, &legacy_traits, CreateBackend, state);
+        if (status != 0) return status;
+        status = registrar->register_backend_provider(
+            registrar->host_context, "device-domain-gpu-test", "custom-gpu",
+            FLM_TEST_PROVIDER, &gpu_traits, CreateBackend, state);
+        if (status != 0) return status;
+    }
+#else
     status = registrar->register_backend_provider(
         registrar->host_context, FLM_TEST_FAMILY, "flm",
         FLM_TEST_PROVIDER, &traits, CreateBackend, state);
     if (status != 0) return status;
+#endif
 #if FLM_TEST_EXTENSION_MODE == FLM_TEST_EXTENSION_MODE_COMPLETE
     if (registrar->struct_size <
             FLM_MODEL_EXTENSION_REGISTRAR_V1_FRONTEND_SIZE ||

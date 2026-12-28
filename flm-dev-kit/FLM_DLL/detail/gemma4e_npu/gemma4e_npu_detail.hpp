@@ -171,7 +171,7 @@ struct gemma4e_npu::Impl{
     /// @param token_id  the token whose hidden state `hidden` is (it also supplies the per-layer inputs)
     /// @param hidden    the token's hidden state after the last layer that owns a cache
     /// @param L_end     context length including this token; the token sits at position L_end - 1
-    void _decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end);
+    void _decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end, bool include_last_non_skip = false);
 
     inline bool is_global_layer_idx(int layer_idx) {return (layer_idx % global_layer_period) == (global_layer_period - 1); }
     inline void _process_embedding(int idx){

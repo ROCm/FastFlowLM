@@ -701,10 +701,17 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         auto* engine = dynamic_cast<flm::oga::OgaEngine*>(this->lm_engine);
         if (!engine)
             throw std::runtime_error("oga-hipep engine is not an OgaEngine");
-        this->_prefix_legacy_path();
         // The whole prompt, its closing empty thought channel included: generate() does not feed that channel.
         std::vector<int> image_tokens = engine->StagePromptImages(templated_text, oga_image_bytes);
         this->profiler_list[TKOEN_ENCODE_TIME].stop(image_tokens.size());
+        // Validate before mutating prefix slots or live KV cache so a 400 rejection never wipes resident history.
+        try {
+            this->_validate_prompt_capacity(meta_info, image_tokens.size(), 0, input.requested_max_new_tokens);
+        } catch (...) {
+            engine->DropStagedPrompt();
+            throw;
+        }
+        this->_prefix_legacy_path();
         // The processor already ran the whole prompt, so this prefill must not be chunked,
         // nor start after a cached prefix: the staged inputs are prefilled from token 0.
         if (!this->token_history.empty())
@@ -857,6 +864,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         }
         m.hash = h != 0 ? h : 1; // 0 means "not hashed"
     }
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const prompt_reuse_t plan = this->_plan_reuse(tokens, media);
 
     auto drop_front = [](auto& vec, size_t n) {

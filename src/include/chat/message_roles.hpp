@@ -29,6 +29,9 @@ struct message_role_support {
     /// \brief two user messages in a row are rendered as two turns (Gemma 4, Qwen); otherwise they are merged into one
     ///        (Gemma 3, whose template needs the roles to alternate)
     bool accepts_consecutive_user = false;
+    /// \brief a `tool` message followed by a `user` message renders without merging; otherwise, when
+    ///        `accepts_consecutive_user` is false, `tool` messages become `user` messages before merging
+    bool accepts_tool_role = true;
 };
 
 inline constexpr const char* system_reminder_open = "<system-reminder>";
@@ -80,6 +83,15 @@ inline message_role_support probe_message_roles(const message_renderer& render) 
     const auto at_first = twice.find(needle), at_second = twice.find(second);
     support.accepts_consecutive_user = at_first != std::string::npos && at_second != std::string::npos &&
                                        at_second > at_first + needle.size();
+    const std::string tool_then_user = rendered(json::array({
+        {{"role", "user"}, {"content", "Hello."}},
+        {{"role", "assistant"}, {"content", answer}},
+        {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", needle}},
+        {{"role", "user"}, {"content", second}},
+    }));
+    const auto at_tool = tool_then_user.find(needle), at_after_tool = tool_then_user.find(second);
+    support.accepts_tool_role =
+        at_tool != std::string::npos && at_after_tool != std::string::npos && at_after_tool > at_tool + needle.size();
     return support;
 }
 
@@ -175,6 +187,38 @@ inline void append_content_parts(nlohmann::ordered_json& parts, const nlohmann::
     for (const auto& part : added) parts.push_back(part);
 }
 
+/// \brief Rewrite a `tool` message as a `user` message in minja's `polyfill_tool_responses` shape so it can merge
+///        with adjacent `user` / `tool` messages on templates that require alternating roles
+inline void polyfill_tool_message(nlohmann::ordered_json& message) {
+    using json = nlohmann::ordered_json;
+    message["role"] = "user";
+    json obj = {{"tool_response", json::object()}};
+    if (message.contains("name")) obj["tool_response"]["tool"] = message.at("name");
+    json content = message.contains("content") ? message.at("content") : json("");
+    json media = json::array();
+    if (content.is_array()) {
+        std::string text;
+        for (const auto& part : content) {
+            if (part.is_object() && part.value("type", "") == "text") text += part.value("text", "");
+            else media.push_back(part);
+        }
+        content = std::move(text);
+    } else if (content.is_null()) {
+        content = "";
+    }
+    obj["tool_response"]["content"] = std::move(content);
+    if (message.contains("tool_call_id")) obj["tool_response"]["tool_call_id"] = message.at("tool_call_id");
+    if (media.empty()) {
+        message["content"] = obj.dump(2);
+    } else {
+        const json text_part = {{"type", "text"}, {"text", obj.dump(2)}};
+        media.insert(media.begin(), text_part);
+        message["content"] = std::move(media);
+    }
+    message.erase("name");
+    message.erase("tool_call_id");
+}
+
 }  // namespace detail
 
 /// \brief What place_instruction_messages did with a message
@@ -232,14 +276,20 @@ inline std::vector<placement> place_instruction_messages(nlohmann::ordered_json&
 /// \param original_indices if set, receives the request index of each normalized message
 /// \return the messages with instruction messages placed (place_instruction_messages), merged into one message with
 ///         typed content, a blank line between the texts: consecutive instruction messages of the same role, a
-///         <system-reminder> turn and the user messages next to it, and consecutive user messages when the template
-///         does not accept two in a row; earlier reasoning is removed from assistant messages
+///         <system-reminder> turn and the user messages next to it, `tool` messages rewritten as `user` messages when
+///         the template accepts neither consecutive user turns nor native `tool` turns, and consecutive user messages
+///         when the template does not accept two in a row; earlier reasoning is removed from assistant messages
 /// \throws message_error when a message cannot be placed (place_instruction_messages)
 inline nlohmann::ordered_json normalize_messages(nlohmann::ordered_json messages, const message_role_support& support,
                                                  std::vector<std::size_t>* original_indices = nullptr) {
     using json = nlohmann::ordered_json;
     if (messages.empty()) return messages;
     const std::vector<placement> placed = place_instruction_messages(messages, support);
+    if (!support.accepts_consecutive_user && !support.accepts_tool_role && messages.is_array()) {
+        for (auto& message : messages) {
+            if (message.is_object() && message.value("role", "") == "tool") detail::polyfill_tool_message(message);
+        }
+    }
     std::vector<std::size_t> kept;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         if (i >= placed.size() || placed[i] != placement::left_out) kept.push_back(i);

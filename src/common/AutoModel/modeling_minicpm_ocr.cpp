@@ -231,6 +231,7 @@ bool MiniCPM_OCR::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
     // the next turn does not render them, so they are left out of what is saved. A continued message has no generation
     // prompt: all its tokens are the client's text and stay.
     const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : (this->enable_think ? 2 : 4);
+    this->_validate_prompt_capacity(meta_info, tokens.size(), think_trim, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), think_trim);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

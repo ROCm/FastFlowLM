@@ -274,10 +274,23 @@ void TestRenderedPromptPlusExplicitBudgetMayEqual4095() {
     TEST_REQUIRE(model->insert(meta, input));
 }
 
-void TestRenderedPromptPlusExplicitBudgetAbove4095Is400() {
+void TestRenderedPromptPlusExplicitBudgetAbove4095IsClamped() {
     TempPackage package; FactoryScope scope; auto model = ReadyCore(package);
     g_encoded_tokens.assign(4000, 1);
-    auto meta = Meta(); auto input = Input(96);
+    auto meta = Meta(); auto input = Input(200); std::ostringstream output;
+    TEST_REQUIRE(model->insert(meta, input));
+    (void)model->generate(meta, 200, output);
+    // One token sampled from the prefill, then 95 forwards fill the window.
+    TEST_REQUIRE(g_factory.engine->forward_calls == 95);
+    TEST_REQUIRE(g_factory.engine->position == 4095);
+    TEST_REQUIRE(meta.generated_tokens == 96);
+    TEST_REQUIRE(meta.stop_reason == MAX_LENGTH_REACHED);
+}
+
+void TestRenderedPromptThatFillsTheWindowIs400() {
+    TempPackage package; FactoryScope scope; auto model = ReadyCore(package);
+    g_encoded_tokens.assign(4095, 1);
+    auto meta = Meta(); auto input = Input(1);
     ExpectRequestError([&] { (void)model->insert(meta, input); }, 400, false, "4095");
     TEST_REQUIRE(g_factory.engine->prefill_calls == 0);
 }
@@ -404,7 +417,8 @@ void TestEveryStopIdTheBackendStatesEndsTheTurn() {
 int main() {
 #define RUN(name) RunTest(&name, #name)
     RUN(TestRenderedPromptPlusExplicitBudgetMayEqual4095);
-    RUN(TestRenderedPromptPlusExplicitBudgetAbove4095Is400);
+    RUN(TestRenderedPromptPlusExplicitBudgetAbove4095IsClamped);
+    RUN(TestRenderedPromptThatFillsTheWindowIs400);
     RUN(TestTextCompletionRespectsDisabledBos);
     RUN(TestTextCompletionAddsBosOnceAndReportsPoisonedPrefill);
     RUN(TestAFailedPrefillReturns500AndClearsTheConversation);

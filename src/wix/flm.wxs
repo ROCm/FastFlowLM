@@ -244,6 +244,9 @@
       <Component Id="Comp_sweep_next_edit_npu.dll" Guid="*">
         <File Id="File_sweep_next_edit_npu.dll" Source="$(SourceDir)\sweep_next_edit_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_exaone_npu.dll" Guid="*">
+        <File Id="File_exaone_npu.dll" Source="$(SourceDir)\exaone_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_nanbeige_npu.dll" Guid="*">
         <File Id="File_nanbeige_npu.dll" Source="$(SourceDir)\nanbeige_npu.dll" KeyPath="yes" />
       </Component>

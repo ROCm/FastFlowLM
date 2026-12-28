@@ -566,6 +566,97 @@ _attn_qk_bfp16(bf16 *__restrict pS, const uint8 *__restrict pQ, const uint8 *__r
     _qk_mask_max<bf16>(pS + 192, pM + 192, D, mout1.second, hi + 12, lo + 12);
 }
 
+#ifdef D1_SET_MASK
+static __attribute__((noinline)) void
+_attn_qk_bfp16_unmasked(bf16 *__restrict pS, const uint8 *__restrict pQ, const uint8 *__restrict pK,
+                        bf16 *__restrict pM) {
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qst((const bfp16ebs8 *)pQ);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> kst((const bfp16ebs8 *)pK);
+    v64bfp16ebs8 q0 = qst.pop();
+    v64bfp16ebs8 q1 = qst.pop();
+    v64bfp16ebs8 k0 = kst.pop();
+    v64bfp16ebs8 k1 = kst.pop();
+    v64accfloat c00 = ::mul_8x8_8x8T(q0, k0);
+    v64accfloat c01 = ::mul_8x8_8x8T(q0, k1);
+    v64accfloat c10 = ::mul_8x8_8x8T(q1, k0);
+    v64accfloat c11 = ::mul_8x8_8x8T(q1, k1);
+    for (int i = 1; i < 16; i++)
+    chess_prepare_for_pipelining chess_loop_range(15, 15) {
+        q0 = qst.pop();
+        q1 = qst.pop();
+        k0 = kst.pop();
+        k1 = kst.pop();
+        c00 = ::mac_8x8_8x8T(q0, k0, c00);
+        c01 = ::mac_8x8_8x8T(q0, k1, c01);
+        c10 = ::mac_8x8_8x8T(q1, k0, c10);
+        c11 = ::mac_8x8_8x8T(q1, k1, c11);
+    }
+    aie::accum<accfloat, 64> a00(c00), a01(c01), a10(c10), a11(c11);
+    auto mout0 = aie::interleave_zip(a00.template to_vector<bf16>(), a01.template to_vector<bf16>(), 8);
+    auto mout1 = aie::interleave_zip(a10.template to_vector<bf16>(), a11.template to_vector<bf16>(), 8);
+    aie::store_v(pS,       mout0.first);  aie::store_v(pM,       aie::max(aie::load_v<64>(pM),       mout0.first));
+    aie::store_v(pS + 64,  mout0.second); aie::store_v(pM + 64,  aie::max(aie::load_v<64>(pM + 64),  mout0.second));
+    aie::store_v(pS + 128, mout1.first);  aie::store_v(pM + 128, aie::max(aie::load_v<64>(pM + 128), mout1.first));
+    aie::store_v(pS + 192, mout1.second); aie::store_v(pM + 192, aie::max(aie::load_v<64>(pM + 192), mout1.second));
+}
+
+static inline __attribute__((always_inline)) void
+_qk_set_mask_max_4(bf16 *__restrict pS, bf16 *__restrict pM,
+                   const aie::vector<bf16, 64> &v,
+                   const aie::vector<int, 16> &key_vec, const aie::mask<16> &in_state,
+                   const int *lo4, const int *hi4) {
+    const bf16 neg_inf = bf16(-0x1.FEp127f);
+    aie::vector<bf16, 16> r0 = v.extract<16>(0), r1 = v.extract<16>(1),
+                          r2 = v.extract<16>(2), r3 = v.extract<16>(3);
+    auto mrow = [&](const aie::vector<bf16, 16> &r, int lo_v, int hi_v) {
+        aie::mask<16> valid = aie::lt(key_vec, aie::broadcast<int, 16>(hi_v)) &
+                              (in_state | aie::ge(key_vec, aie::broadcast<int, 16>(lo_v)));
+        return aie::select(neg_inf, r, valid);
+    };
+    aie::vector<bf16, 64> s = aie::concat(mrow(r0, lo4[0], hi4[0]), mrow(r1, lo4[1], hi4[1]),
+                                          mrow(r2, lo4[2], hi4[2]), mrow(r3, lo4[3], hi4[3]));
+    aie::store_v(pS, s);
+    aie::store_v(pM, aie::max(aie::load_v<64>(pM), s));
+}
+
+static __attribute__((noinline)) void
+_attn_qk_bfp16_set(bf16 *__restrict pS, const uint8 *__restrict pQ, const uint8 *__restrict pK,
+                   bf16 *__restrict pM, int k_cur, int set_S, const int *lo, const int *hi) {
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qst((const bfp16ebs8 *)pQ);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> kst((const bfp16ebs8 *)pK);
+    v64bfp16ebs8 q0 = qst.pop();
+    v64bfp16ebs8 q1 = qst.pop();
+    v64bfp16ebs8 k0 = kst.pop();
+    v64bfp16ebs8 k1 = kst.pop();
+    v64accfloat c00 = ::mul_8x8_8x8T(q0, k0);
+    v64accfloat c01 = ::mul_8x8_8x8T(q0, k1);
+    v64accfloat c10 = ::mul_8x8_8x8T(q1, k0);
+    v64accfloat c11 = ::mul_8x8_8x8T(q1, k1);
+    for (int i = 1; i < 16; i++)
+    chess_prepare_for_pipelining chess_loop_range(15, 15) {
+        q0 = qst.pop();
+        q1 = qst.pop();
+        k0 = kst.pop();
+        k1 = kst.pop();
+        c00 = ::mac_8x8_8x8T(q0, k0, c00);
+        c01 = ::mac_8x8_8x8T(q0, k1, c01);
+        c10 = ::mac_8x8_8x8T(q1, k0, c10);
+        c11 = ::mac_8x8_8x8T(q1, k1, c11);
+    }
+    aie::accum<accfloat, 64> a00(c00), a01(c01), a10(c10), a11(c11);
+    auto mout0 = aie::interleave_zip(a00.template to_vector<bf16>(), a01.template to_vector<bf16>(), 8);
+    auto mout1 = aie::interleave_zip(a10.template to_vector<bf16>(), a11.template to_vector<bf16>(), 8);
+    alignas(aie::vector_decl_align) int idx_buf[16];
+    for (int z = 0; z < 16; z++) idx_buf[z] = z;
+    const aie::vector<int, 16> key_vec = aie::add(aie::broadcast<int, 16>(k_cur), aie::load_v<16>(idx_buf));
+    const aie::mask<16> in_state = aie::lt(key_vec, aie::broadcast<int, 16>(set_S));
+    _qk_set_mask_max_4(pS,       pM,       mout0.first,  key_vec, in_state, lo + 0,  hi + 0);
+    _qk_set_mask_max_4(pS + 64,  pM + 64,  mout0.second, key_vec, in_state, lo + 4,  hi + 4);
+    _qk_set_mask_max_4(pS + 128, pM + 128, mout1.first,  key_vec, in_state, lo + 8,  hi + 8);
+    _qk_set_mask_max_4(pS + 192, pM + 192, mout1.second, key_vec, in_state, lo + 12, hi + 12);
+}
+#endif
+
 static __attribute__((noinline)) void
 pack_v_bfp16_inplace(bf16 *pV) {
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo((bfp16ebs8 *)pV);

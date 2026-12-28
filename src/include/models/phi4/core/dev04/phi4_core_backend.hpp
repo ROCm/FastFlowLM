@@ -20,11 +20,7 @@ inline constexpr std::uint32_t kCoreDecodeLimit = kCoreContextLimit - 1;
 /// \brief what the frontend must know before building this backend
 /// \note Inline so the registry can reject a request before the engine exists.
 inline flm::backend::BackendTraits core_traits() {
-    flm::backend::BackendTraits traits;
-    traits.needs_npu_xclbin = false;
-    traits.supports_preemption = false;
-    traits.max_context_length = kCoreContextLimit;
-    return traits;
+    return flm::backend::make_core_traits(kCoreContextLimit);
 }
 
 /// \brief a factory building the core backend

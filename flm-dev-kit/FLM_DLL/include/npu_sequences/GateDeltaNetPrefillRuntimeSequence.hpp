@@ -126,7 +126,7 @@ inline void increment_DMA_queue(
 
 
 
-void generate_gate_delta_net_prefill_sequence(npu_sequence &seq, 
+void generate_gate_delta_net_prefill_sequence_ex(npu_sequence &seq, 
     
     uint32_t NUM_OF_COLUMN, uint32_t NUM_CT_PER_COLUMN,
     
@@ -145,7 +145,10 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
 
     // o head-group major: transaction t (heads t*NUM_OF_COLUMN ..) writes its own block of L_PADDED rows of
     // NUM_OF_COLUMN*DV values at t*L_PADDED*NUM_OF_COLUMN*DV, so each head group lands contiguous
-    bool o_group_major = false
+    bool o_group_major = false,
+
+    // alpha_beta head-major: [2][NUM_HEAD][L_PADDED] so each head's MT_L_size tokens transfer as one contiguous burst
+    bool ab_head_major = false
 
 ){
 
@@ -288,7 +291,7 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
                 {0,0,0,S_offset},
                 {1, 1, 1, (uint32_t)DK*DV},
                 {0,0,0,1},
-                -1, 0, true
+                -1, 0, true, aggressive_cache
             );
             update_ping_pong_flag(s_in_BD_ping_pong.at(cur_col_idx));
             increment_DMA_queue(
@@ -379,18 +382,34 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
                     MM2S,it_channel_1
                 );
                 // both alpha, beta
-                seq.npu_dma_memcpy_nd(
-                    sizeof(float),
-                    Arg_alpha_beta_in,
-                    MM2S,
-                    shim_tiles.at(cur_col_idx),
-                    alpha_bd_id,
-                    it_channel_1,
-                    {0,0,0,a_offset_fp32 +alpha_beta_in_offset_fp32},
-                    { 1,2,MT_L_size, 1}, // both alpha and beta
-                    {0,beta_buffer_offset_bf16,alpha_beta_buffer_row_stride,1},
-                    -1, 0, false
-                );
+                if (ab_head_major) {
+                    const uint32_t ab_hm_off = (uint32_t)head_idx * L_PADDED + (uint32_t)cur_L + L_start;
+                    seq.npu_dma_memcpy_nd(
+                        sizeof(float),
+                        Arg_alpha_beta_in,
+                        MM2S,
+                        shim_tiles.at(cur_col_idx),
+                        alpha_bd_id,
+                        it_channel_1,
+                        {0,0,0,ab_hm_off},
+                        {1, 2, 1, MT_L_size},
+                        {0, beta_buffer_offset_bf16, 0, 1},
+                        -1, 0, false, aggressive_cache
+                    );
+                } else {
+                    seq.npu_dma_memcpy_nd(
+                        sizeof(float),
+                        Arg_alpha_beta_in,
+                        MM2S,
+                        shim_tiles.at(cur_col_idx),
+                        alpha_bd_id,
+                        it_channel_1,
+                        {0,0,0,a_offset_fp32 +alpha_beta_in_offset_fp32},
+                        { 1,2,MT_L_size, 1}, // both alpha and beta
+                        {0,beta_buffer_offset_bf16,alpha_beta_buffer_row_stride,1},
+                        -1, 0, false, aggressive_cache
+                    );
+                }
                
 
                     
@@ -410,7 +429,7 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
                         {0,0,0,q_offset},
                         {1,2,                 MT_L_size, DQ},
                         {0,(NUM_Q_K_HEAD* DQ),qkv_buffer_row_stride,1},
-                        -1, 0, false
+                        -1, 0, false, aggressive_cache
                     );
                     // send V
                     seq.npu_dma_memcpy_nd(
@@ -423,7 +442,7 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
                         {0,0,0,v_offset},
                         {1,1, MT_L_size, DV},
                         {0,0,qkv_buffer_row_stride,1},
-                        -1, 0, true
+                        -1, 0, true, aggressive_cache
                     );
 
                 update_ping_pong_flag(alpha_beta_qkv_BD_ping_pong.at(cur_col_idx));
@@ -554,6 +573,20 @@ void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
     seq.cmds2seq();
 
 
+}
+
+// Preserve original 15-argument ABI for engines that forward-declare generate_gate_delta_net_prefill_sequence
+void generate_gate_delta_net_prefill_sequence(npu_sequence &seq,
+    uint32_t NUM_OF_COLUMN, uint32_t NUM_CT_PER_COLUMN,
+    uint32_t QK_HEAD_GROUP, uint32_t NUM_HEAD, uint32_t MT_L_size,
+    uint32_t L, uint32_t L_PADDED, uint32_t DQ, uint32_t DK, uint32_t DV,
+    uint32_t L_start, uint32_t S_in_out_offset_fp32, uint32_t beta_start_offset_fp32,
+    bool o_group_major = false
+) {
+    generate_gate_delta_net_prefill_sequence_ex(
+        seq, NUM_OF_COLUMN, NUM_CT_PER_COLUMN, QK_HEAD_GROUP, NUM_HEAD, MT_L_size,
+        L, L_PADDED, DQ, DK, DV, L_start, S_in_out_offset_fp32, beta_start_offset_fp32,
+        o_group_major, false);
 }
 
 

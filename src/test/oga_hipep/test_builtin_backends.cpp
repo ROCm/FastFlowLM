@@ -153,6 +153,27 @@ int main() {
             "the NPU backend of minicpm-v-4.7 states no feature");
     RunTest(TestTheFactoryOfAnEnginePendingItsSwapNamesNoSymbolOfIt,
             "the factory of an engine pending its swap names no symbol of it");
+    RunTest([] {
+        using flm::backend::DeviceDomain;
+
+        const BackendRegistry& registry = BackendRegistry::instance();
+        for (const auto& [family, backends] : registry.provider_inventory()) {
+            for (const auto& [id, providers] : backends) {
+                for (const std::string& provider : providers) {
+                    const BackendTraits t = registry.traits(family, id, provider);
+                    TEST_REQUIRE(t.capabilities.device_domain != DeviceDomain::kUnknown);
+                    if (id == kOgaHipepBackendId) {
+                        TEST_REQUIRE(t.capabilities.device_domain == DeviceDomain::kGpuHipEp);
+                    } else if (id == kFlmBackendId || id == flm::backend::kCoreBackendId) {
+                        TEST_REQUIRE(t.capabilities.device_domain == DeviceDomain::kNpu);
+                    }
+                }
+            }
+        }
+        TEST_REQUIRE(registry.traits("qwen3.8-mtp", kFlmBackendId).max_context_length == 16377);
+        TEST_REQUIRE(registry.traits("qwen3.8-dflash2", kFlmBackendId).max_context_length == 16377);
+        TEST_REQUIRE(registry.traits("qwen3.8-mtp", kFlmBackendId).capabilities.max_context_length == 16377);
+    }, "all builtin backends declare structured BackendCapabilities");
     std::cout << "All builtin backend tests passed\n";
     return 0;
 }
