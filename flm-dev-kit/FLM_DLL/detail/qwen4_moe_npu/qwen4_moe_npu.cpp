@@ -690,13 +690,19 @@ const saved_context* as_context(const flm_state* s) {
 
 /// \brief first bytes of a saved_context stream ("Q4M" and the stream format)
 constexpr uint32_t kStreamTag = 0x014d3451u;
+/// \brief the stream format for snapshots whose K/V is held as native packed plane4 groups
+constexpr uint32_t kStreamTagPacked = 0x024d3451u;
 
 /// \brief write a filled context as bytes (state_save)
 bool save_context(const saved_context& c, state_out& out) {
     const snapshot& n = c.snap;
     if (!n.filled) return false;
-    out.pod(kStreamTag).pod(NL).pod(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
-    for (int a = 0; a < N_ATTN; a++) out.vec(n.kc[a]).vec(n.vc[a]).vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    out.pod(n.packed ? kStreamTagPacked : kStreamTag).pod(NL).pod(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
+    for (int a = 0; a < N_ATTN; a++) {
+        if (n.packed) out.vec(n.p4_k[a]).vec(n.p4_v[a]);
+        else out.vec(n.kc[a]).vec(n.vc[a]);
+        out.vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    }
     for (int il = 0; il < NL; il++) out.vec(n.conv[il]).vec(n.ssm[il]);
     out.vec(n.ple_hist).vec(c.rows).pod(c.df.base).pod(c.df.filled).vec(c.df.kv);
     return out.ok();
@@ -706,17 +712,38 @@ bool save_context(const saved_context& c, state_out& out) {
 ///        model::save() gives one of that length (model::load copies the rows without checking them)
 bool load_context(saved_context& c, state_in& in) {
     snapshot& n = c.snap;
-    in.expect(kStreamTag).expect(NL).expect(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
-    for (int a = 0; a < N_ATTN; a++) in.vec(n.kc[a]).vec(n.vc[a]).vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    uint32_t tag = 0;
+    in.pod(tag);
+    if (!in.ok() || (tag != kStreamTag && tag != kStreamTagPacked)) {
+        in.fail();
+        return false;
+    }
+    n.packed = tag == kStreamTagPacked;
+    in.expect(NL).expect(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
+    for (int a = 0; a < N_ATTN; a++) {
+        if (n.packed) in.vec(n.p4_k[a]).vec(n.p4_v[a]);
+        else in.vec(n.kc[a]).vec(n.vc[a]);
+        in.vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    }
     for (int il = 0; il < NL; il++) in.vec(n.conv[il]).vec(n.ssm[il]);
     in.vec(n.ple_hist).vec(c.rows).pod(c.df.base).pod(c.df.filled).vec(c.df.kv);
     if (!in.ok() || n.kv_from < 0 || n.length < n.kv_from || (int)n.tokens.size() != n.length || c.rows.size() % D != 0) return false;
     const size_t rows = (size_t)(n.length - n.kv_from);
     const size_t pools = (size_t)(std::max(n.kv_from / IDX_POOL, n.length / IDX_POOL) - n.kv_from / IDX_POOL);
+    const size_t p4_bytes = q4m::tq4::plane4_chunk_count(n.length, n.kv_from) * q4m::tq4::plane4_layout::GROUP_BYTES;
     bool fits = n.pos.size() == rows * 3;
     for (int a = 0; a < N_ATTN && fits; a++) {
-        fits = n.kc[a].size() == rows * KVD && n.vc[a].size() == rows * KVD && n.idx_raw[a].size() == rows * IDX_DH &&
-               n.idx_pool[a].size() == pools * IDX_DH;
+        if (n.packed) {
+            fits = n.p4_k[a].size() == p4_bytes && n.p4_v[a].size() == p4_bytes &&
+                   n.idx_raw[a].size() == rows * IDX_DH && n.idx_pool[a].size() == pools * IDX_DH;
+        } else {
+            fits = n.kc[a].size() == rows * KVD && n.vc[a].size() == rows * KVD &&
+                   n.idx_raw[a].size() == rows * IDX_DH && n.idx_pool[a].size() == pools * IDX_DH;
+        }
+    }
+    if (fits) {
+        c.kv_format = n.packed ? saved_context::kKvPackedPlane4 : q4m::tq4::kKvRowsBf16;
+        c.kv_source = n.packed ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot;
     }
     n.filled = fits;
     return fits;
@@ -726,8 +753,9 @@ bool load_context(saved_context& c, state_in& in) {
 
 int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
     const int L = this->model.save(c.snap, kv_from);
-    c.kv_format = q4m::tq4::kKvRowsBf16;
-    c.kv_source = q4m::tq4::plane4() ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot;
+    const bool p4 = q4m::tq4::plane4();
+    c.kv_format = p4 ? saved_context::kKvPackedPlane4 : q4m::tq4::kKvRowsBf16;
+    c.kv_source = p4 ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     c.rows.assign(this->seq_rows.begin() + std::min(head, this->seq_rows.size()), this->seq_rows.end());
     // the drafter's context goes with it, so a restore drafts what this sequence would (its taps go in now, as the
@@ -750,8 +778,9 @@ int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
 
 int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     if (!c.snap.filled) return -1;
-    if (c.kv_format != q4m::tq4::kKvRowsBf16) return -1;
-    if (c.kv_source != (q4m::tq4::plane4() ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot)) return -1;
+    const bool p4 = q4m::tq4::plane4();
+    if (c.kv_format != (p4 ? saved_context::kKvPackedPlane4 : q4m::tq4::kKvRowsBf16)) return -1;
+    if (c.kv_source != (p4 ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot)) return -1;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     if (this->seq_rows.size() < head) return -1;   // the rows before kv_from are not live
     const int L = rows_only ? this->model.load_rows(c.snap) : this->model.load(c.snap);

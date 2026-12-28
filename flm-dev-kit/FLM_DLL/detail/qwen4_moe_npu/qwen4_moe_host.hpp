@@ -346,14 +346,19 @@ constexpr int N_ATTN = NL / 4;   // full-attention layers (il % 4 == 3), cache i
 
 /// \brief a saved sequence (model::save): the tokens and the recurrent state whole, the per-token rows (positions,
 ///        K/V, indexer keys and pools) from kv_from on; every value as the model holds it (fp32 stays fp32)
+/// \note With the plane4 KV cache active the K/V part is kept as native packed plane4 chunks (packed = true,
+///       p4_k/p4_v) instead of dense bf16 rows; the dense fields stay empty in that case.
 struct snapshot {
     bool filled = false;
+    bool packed = false;                       // K/V held as native packed plane4 groups (p4_k/p4_v)
     int length = 0;                            // tokens when saved
     int kv_from = 0;                           // first token whose rows it holds
     int next_pos = 0;
     std::vector<int> tokens;                   // [length]
     std::vector<int> pos;                      // [length - kv_from][3]
-    std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // [length - kv_from][KVD]
+    std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // [length - kv_from][KVD] (packed == false)
+    // native plane4 groups [floor(kv_from / 16), ceil(length / 16)), GROUP_BYTES per group each (packed == true)
+    std::vector<u8> p4_k[N_ATTN], p4_v[N_ATTN];
     std::vector<float> idx_raw[N_ATTN];        // [length - kv_from][IDX_DH]
     std::vector<float> idx_pool[N_ATTN];       // complete pools kv_from / IDX_POOL .. length / IDX_POOL - 1
     std::vector<float> conv[NL], ssm[NL];      // GDN layers

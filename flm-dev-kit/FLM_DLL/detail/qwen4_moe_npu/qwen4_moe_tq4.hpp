@@ -38,6 +38,15 @@ static_assert(plane4_layout::KEY_BYTES == 264,
 static_assert(plane4_layout::LAYER_KEY_BYTES == 528,
               "qwen4 plane4: expected 528 B/key for K+V");
 
+/// \brief number of 16-key plane4 groups that cover rows [from, length)
+inline size_t plane4_chunk_count(int length, int from) {
+    if (length <= from || length <= 0) return 0;
+    const size_t f = from > 0 ? (size_t)from : 0;
+    return ((size_t)length + plane4_layout::CHUNK_KEYS - 1) /
+               plane4_layout::CHUNK_KEYS -
+           f / plane4_layout::CHUNK_KEYS;
+}
+
 /// \brief `0..9` for the ten full-attention layers, `-1` for GDN layers.
 inline int kv_layer_idx(int il) {
     return ::flm::tq4::kv_layer_idx(il, ATTN_INTERVAL);

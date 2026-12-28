@@ -45,7 +45,7 @@ public:
     /// \param config the configuration
     /// \param npu_instance the npu instance
     /// \param MAX_L context length in tokens
-    qwen4_moe_npu(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L = 131072);
+    qwen4_moe_npu(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L = 393216);
     ~qwen4_moe_npu();
     qwen4_moe_npu(const qwen4_moe_npu&) = delete;
     qwen4_moe_npu& operator=(const qwen4_moe_npu&) = delete;

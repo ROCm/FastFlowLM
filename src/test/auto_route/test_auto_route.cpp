@@ -989,7 +989,7 @@ void test_wp71_capability_routing() {
 
     // A: Capability tier beats parameter size and insertion order.
     {
-        const auto q4 = make_candidate("qwen4:35b-a3b", "npu", "35B-A3B", false, false, true, true, 131072);
+        const auto q4 = make_candidate("qwen4:35b-a3b", "npu", "35B-A3B", false, false, true, true, 393216);
         const auto q36 = make_candidate("qwen3.6-moe:35b-a3b", "npu", "35B", false, false, true, true, 32768);
         const auto step = make_candidate("step3.5-flash-oga-hipep:196b-a11b", "gpu", "196B-A11B", false, false, true, true, 32768);
         const RequestSignals sig{.stream = true, .estimated_prompt_tokens = 120};
@@ -1303,7 +1303,7 @@ void test_wp71_capability_routing() {
         CHECK(select_route(plain, easy_bg, {t3_rev, custom_big}, {}, settings).model == t3_rev.tag);
 
         // Incompatible Tier 0 never beats compatible Tier 3.
-        auto t0_no_tools = make_candidate("qwen4:35b-a3b", "npu", "35B-A3B", false, false, /*tools=*/false, true, 131072);
+        auto t0_no_tools = make_candidate("qwen4:35b-a3b", "npu", "35B-A3B", false, false, /*tools=*/false, true, 393216);
         RequestSignals need_tools{.has_tools = true, .stream = true, .estimated_prompt_tokens = 32};
         CHECK(select_route(need_tools, hard, {t0_no_tools, t3_rev}, {}, settings).model == t3_rev.tag);
 

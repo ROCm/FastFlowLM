@@ -88,9 +88,12 @@ private:
 ///        from kv_from on (the rows a host replay of the sequence needs)
 struct saved_context {
     static constexpr uint32_t MAGIC = 0x5134534du;
+    /// \brief native packed plane4 KV chunks (snapshot::packed); bf16 states use q4m::tq4::kKvRowsBf16
+    static constexpr uint32_t kKvPackedPlane4 = 0x50345034u;  // "P4P4"
     uint32_t magic = MAGIC;
-    // dense bf16 snapshot ABI for both cache formats; the source word records
-    // which cache produced the rows so a plane4/bf16 state cannot be mixed.
+    // dense bf16 snapshot ABI for the bf16 cache, native packed plane4 chunks for
+    // the plane4 cache; the source word records which cache produced the rows so
+    // a plane4/bf16 state cannot be mixed.
     uint32_t kv_format = 0;
     uint32_t kv_source = 0;
     snapshot snap;

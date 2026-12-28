@@ -682,8 +682,16 @@ size_t snapshot::bytes(int length, int from) {
     size_t fixed = (size_t)PLE_HIST * HCD * sizeof(float);
     for (int il = 0; il < NL; il++)
         if (!is_attn(il)) fixed += ((size_t)(GCONV - 1) * GCONV_CH + (size_t)GV_H * GDH * GDH) * sizeof(float);
-    const size_t row = 3 * sizeof(int) + (size_t)N_ATTN * (2 * KVD * sizeof(u16) + IDX_DH * sizeof(float));
-    return fixed + (size_t)std::max(length, 0) * sizeof(int) + rows * row + pools * N_ATTN * IDX_DH * sizeof(float);
+    const size_t row = 3 * sizeof(int) + (size_t)N_ATTN * IDX_DH * sizeof(float);
+    size_t kv = 0;
+    if (q4m::tq4::plane4()) {
+        const size_t chunks = q4m::tq4::plane4_chunk_count(length, from);
+        kv = chunks * (size_t)N_ATTN * 2 * q4m::tq4::plane4_layout::GROUP_BYTES;
+    } else {
+        kv = rows * (size_t)N_ATTN * 2 * KVD * sizeof(u16);
+    }
+    return fixed + (size_t)std::max(length, 0) * sizeof(int) + rows * row +
+           pools * N_ATTN * IDX_DH * sizeof(float) + kv;
 }
 
 namespace {
@@ -697,6 +705,24 @@ template <class T>
 void put_rows(std::vector<T>& dst, const std::vector<T>& src, int r0, int n) {
     std::copy(src.begin(), src.end(), dst.begin() + (size_t)r0 * n);
 }
+/// \brief copy keys [r0, r1) of one packed plane4 group (both heads, codes and RMS slots) from src to dst
+void copy_p4_group_rows(u8* dst, const u8* src, int r0, int r1) {
+    using P4 = q4m::tq4::plane4_layout;
+    for (int r = r0; r < r1; r++) {
+        for (size_t h = 0; h < P4::HEADS; h++) {
+            const size_t col = h / P4::HEADS_PER_COL;
+            const size_t incol = h % P4::HEADS_PER_COL;
+            const size_t code = col * P4::CHUNK_BYTES +
+                                (size_t)r * (P4::HEADS_PER_COL * P4::CODE_BYTES) +
+                                incol * P4::CODE_BYTES;
+            std::memcpy(dst + code, src + code, P4::CODE_BYTES);
+            const size_t rms = col * P4::CHUNK_BYTES + P4::CHUNK_CODE_BYTES +
+                               incol * P4::RMS_HEAD_BYTES +
+                               (size_t)r * P4::RMS_KEY_STRIDE;
+            std::memcpy(dst + rms, src + rms, P4::RMS_KEY_STRIDE);
+        }
+    }
+}
 }  // namespace
 
 int model::save(snapshot& out, int kv_from) const {
@@ -707,18 +733,26 @@ int model::save(snapshot& out, int kv_from) const {
     out.kv_from = from;
     out.next_pos = s.next_pos;
     out.tokens = s.tokens;
+    out.packed = s.p4;
     copy_rows(out.pos, s.pos, from, L, 3);
     for (int a = 0; a < N_ATTN; a++) {
         if (s.p4) {
-            const int n = L - from;
-            out.kc[a].resize((size_t)n * KVD);
-            out.vc[a].resize((size_t)n * KVD);
-            if (n > 0) {
+            using P4 = q4m::tq4::plane4_layout;
+            out.kc[a].clear();
+            out.vc[a].clear();
+            const size_t chunks = q4m::tq4::plane4_chunk_count(L, from);
+            const size_t bytes = chunks * P4::GROUP_BYTES;
+            out.p4_k[a].resize(bytes);
+            out.p4_v[a].resize(bytes);
+            if (chunks > 0) {
+                const size_t c0 = (size_t)from / P4::CHUNK_KEYS;
                 const u8* const bo = s.p4_kv[a].data();
-                ::flm::tq4::unpack_plane_bf16(s.p4_lay, bo, n, ::flm::tq4::CB, out.kc[a].data(), from);
-                ::flm::tq4::unpack_plane_v_bf16(s.p4_lay, bo, n, ::flm::tq4::CB, out.vc[a].data(), from);
+                std::memcpy(out.p4_k[a].data(), bo + s.p4_lay.k_plane + c0 * P4::GROUP_BYTES, bytes);
+                std::memcpy(out.p4_v[a].data(), bo + s.p4_lay.v_plane + c0 * P4::GROUP_BYTES, bytes);
             }
         } else {
+            out.p4_k[a].clear();
+            out.p4_v[a].clear();
             copy_rows(out.kc[a], s.kc[a], from, L, KVD);
             copy_rows(out.vc[a], s.vc[a], from, L, KVD);
         }
@@ -737,21 +771,42 @@ int model::save(snapshot& out, int kv_from) const {
 int model::load_rows(const snapshot& in) {
     state& s = *s_;
     if (!in.filled || in.length > s.max_len || in.kv_from < 0 || in.kv_from > in.length) return -1;
+    if (in.packed != s.p4) return -1;
     const int n = in.length - in.kv_from;
     if (in.pos.size() != (size_t)n * 3) return -1;
     const int pools = in.length / IDX_POOL - in.kv_from / IDX_POOL;
+    const size_t chunks = q4m::tq4::plane4_chunk_count(in.length, in.kv_from);
+    const size_t p4_bytes = chunks * q4m::tq4::plane4_layout::GROUP_BYTES;
     for (int a = 0; a < N_ATTN; a++) {
-        if (in.kc[a].size() != (size_t)n * KVD || in.vc[a].size() != (size_t)n * KVD) return -1;
+        if (in.packed) {
+            if (in.p4_k[a].size() != p4_bytes || in.p4_v[a].size() != p4_bytes) return -1;
+        } else {
+            if (in.kc[a].size() != (size_t)n * KVD || in.vc[a].size() != (size_t)n * KVD) return -1;
+        }
         if (in.idx_raw[a].size() != (size_t)n * IDX_DH) return -1;
         if (in.idx_pool[a].size() != (size_t)pools * IDX_DH) return -1;
     }
     put_rows(s.pos, in.pos, in.kv_from, 3);
     for (int a = 0; a < N_ATTN; a++) {
         if (s.p4) {
-            if (n > 0) {
-                u8* const bo = s.p4_kv[a].data();
-                ::flm::tq4::pack_plane_bf16(s.p4_lay, in.kc[a].data(), n, ::flm::tq4::SEED, ::flm::tq4::CB, bo, in.kv_from);
-                ::flm::tq4::pack_plane_v_bf16(s.p4_lay, in.vc[a].data(), n, ::flm::tq4::SEED, ::flm::tq4::CB, bo, in.kv_from);
+            using P4 = q4m::tq4::plane4_layout;
+            const size_t c0 = (size_t)in.kv_from / P4::CHUNK_KEYS;
+            u8* const bo = s.p4_kv[a].data();
+            for (size_t ci = 0; ci < chunks; ci++) {
+                const size_t g = c0 + ci;
+                const int t0 = (int)(g * P4::CHUNK_KEYS);
+                const int r0 = std::max(in.kv_from, t0) - t0;
+                const int r1 = std::min(in.length, t0 + (int)P4::CHUNK_KEYS) - t0;
+                if (r0 >= r1) continue;
+                const size_t dst_off = g * P4::GROUP_BYTES;
+                const size_t src_off = ci * P4::GROUP_BYTES;
+                if (r0 == 0 && r1 == (int)P4::CHUNK_KEYS) {
+                    std::memcpy(bo + s.p4_lay.k_plane + dst_off, in.p4_k[a].data() + src_off, P4::GROUP_BYTES);
+                    std::memcpy(bo + s.p4_lay.v_plane + dst_off, in.p4_v[a].data() + src_off, P4::GROUP_BYTES);
+                } else {
+                    copy_p4_group_rows(bo + s.p4_lay.k_plane + dst_off, in.p4_k[a].data() + src_off, r0, r1);
+                    copy_p4_group_rows(bo + s.p4_lay.v_plane + dst_off, in.p4_v[a].data() + src_off, r0, r1);
+                }
             }
         } else {
             put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
