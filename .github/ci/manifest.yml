@@ -119,6 +119,7 @@ rules:
              ".github/script/ci/ci_checks_scope.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
+             ".github/script/ci/swap_gate.py",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
