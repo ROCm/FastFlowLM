@@ -40,36 +40,26 @@ __attribute__((always_inline)) aie::vector<bfloat16, N> getSiluBf16_nonLUT(aie::
 }
 template <unsigned N>
 __attribute__((always_inline)) aie::vector<bfloat16, N> getGeluBf16_nonLUT(aie::vector<bfloat16, N> x) {
-    // Constants
-    const bfloat16 k0_5 = 0.5f;
-    const bfloat16 k1 = 1.0f;
-    const bfloat16 sqrt_2_over_pi = 0.79788456f; // ≈ sqrt(2/π)
-    const bfloat16 kBeta = 0.044715f;
+    const aie::vector<bfloat16, N> v_c    = aie::broadcast<bfloat16, N>(bfloat16(0.79788456f));
+    const aie::vector<bfloat16, N> v_cb   = aie::broadcast<bfloat16, N>(bfloat16(0.79788456f * 0.044715f));
+    const aie::vector<bfloat16, N> v_half = aie::broadcast<bfloat16, N>(bfloat16(0.5f));
 
-    auto v05 = aie::broadcast<bfloat16, N>(k0_5);
-    auto v1 = aie::broadcast<bfloat16, N>(k1);
-    auto vs2opi = aie::broadcast<bfloat16, N>(sqrt_2_over_pi);
-    auto vBeta = aie::broadcast<bfloat16, N>(kBeta);
+    const aie::vector<bfloat16, N> x2 = aie::mul(x, x).template to_vector<bfloat16>();
 
+    aie::accum<accfloat, N> poly;
+    poly.from_vector(v_c);
+    poly = aie::mac(poly, x2, v_cb);
+    const aie::vector<bfloat16, N> factor = poly.template to_vector<bfloat16>();
 
-    // Compute x^3
-    aie::vector<bfloat16, N> x2 = aie::mul(x, x).template to_vector<bfloat16>();  // x^2
-    aie::vector<bfloat16, N> x3 = aie::mul(x, x2).template to_vector<bfloat16>(); // x^3
+    const aie::vector<float, N> arg = aie::mul(x, factor).template to_vector<float>();
+    const aie::vector<bfloat16, N> t = aie::tanh<bfloat16>(arg);
 
-    // inner = sqrt(2/pi) * (x + 0.044715 * x^3)
-    aie::vector<bfloat16, N> x3_beta = aie::mul(x3, vBeta).template to_vector<bfloat16>();
-    aie::vector<bfloat16, N> inner = aie::add(x, x3_beta);
-    auto inner1 = aie::mul(inner, vs2opi);
+    aie::accum<accfloat, N> outer;
+    outer.from_vector(v_half);
+    outer = aie::mac(outer, t, v_half);
+    const aie::vector<bfloat16, N> gate = outer.template to_vector<bfloat16>();
 
-    // tanh_out = tanh(inner)
-    auto tanh_out = aie::tanh<bfloat16>(inner1.template to_vector<float>());
-
-    // result = 0.5 * x * (1 + tanh_out)
-    aie::vector<bfloat16, N> one_plus_tanh = aie::add(tanh_out, v1);
-    // Multiply by x and 0.5
-    aie::vector<bfloat16, N> mul_v05 = aie::mul(v05, one_plus_tanh).template to_vector<bfloat16>();
-    auto result = aie::mul(x, mul_v05);
-    return result.template to_vector<bfloat16>();
+    return aie::mul(x, gate).template to_vector<bfloat16>();
 }
 
 #endif //__LUT_BASED_OPS_H__

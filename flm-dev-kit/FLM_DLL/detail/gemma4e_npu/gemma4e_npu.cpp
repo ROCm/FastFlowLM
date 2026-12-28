@@ -576,8 +576,6 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
     const bool shared_by_decode = shared_by_decode_enabled && num_kv_shared_layers > 0 && last_id >= 0
                                && last_id != image_token_id && last_id != audio_token_id;
     const uint32_t n_batch_layers = shared_by_decode ? (uint32_t)non_skip_layers : num_hidden_layers;
-
-    // geometry the layers run over: the whole batch, then (see begin_tail) only its last chunk of rows
     gemma4e_prefill_shape s_run = s;
     const bool use_acc16 = shared_by_decode && this->prefill_ctx->acc16 && this->prefill_ctx->acc16->ready;
 #if !defined(FLM_USE_HRX)
@@ -698,6 +696,13 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
     } else
 #endif
     {
+        const bool use_sw = this->prefill_ctx->sw_active();
+        gemma4e_e4b_acc16::host_pool::active_guard pool_guard(gemma4e_e4b_acc16::prefill_pool());
+        gemma4e_e4b_sw::array_lock arr_lk(use_sw);
+#if !defined(FLM_USE_HRX)
+        if (use_sw) this->prefill_ctx->e4b_sw.run_switch("cold_mm");
+#endif
+
         // fold the token embeddings into the per layer input stream, once for the batch
         buffer<bf16> pli_input_norm(this->rope_rms_weights[0].data() + desc.get_pli_norm_offset(layer_types[0]), PLI_D);
         this->prefill_ctx->pli->pre_pass(s, this->pli_down_weights, pli_input_norm);
@@ -721,6 +726,8 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
             }
             )
 
+            const bf16* next_in_norm = (layer_idx + 1 < n_batch_layers && !is_skip_layer(layer_types[layer_idx + 1]))
+                                     ? this->rms_weights[layer_idx + 1].data() : nullptr;
             this->prefill_ctx->forward(
                 layer_idx, type, s_run,
                 this->proj_weights[layer_idx],
@@ -731,7 +738,8 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
                               ? (is_swa_layer(type) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
                               : (int)layer_idx],
                 this->layer_scale[layer_idx],
-                reference.get()
+                reference.get(),
+                next_in_norm
             );
         }
     }
