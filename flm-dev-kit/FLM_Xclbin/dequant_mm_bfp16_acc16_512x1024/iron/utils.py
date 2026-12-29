@@ -170,16 +170,18 @@ def lock_release(lock: Any, value: int):
     aie.use_lock(lock, aie.LockAction.Release, value = value)
 
 
-def dma_bd_compat(buffer, offset=None, len=None, dimensions=None):
+def dma_bd_compat(buffer, offset=None, len=None, dimensions=None, bd_id=None):
     """aie.dma_bd(buffer, offset=, len=, dimensions=[(size, stride), ...]) on either API."""
     if not NEW_DMA_BD_API:
         kw = {}
         if offset is not None: kw["offset"] = offset
         if len is not None: kw["len"] = len
         if dimensions: kw["dimensions"] = dimensions
+        if bd_id is not None: kw["bd_id"] = bd_id
         return aie.dma_bd(buffer, **kw)
     kw = {}
     if dimensions:
         kw["sizes"] = [d[0] for d in dimensions]
         kw["strides"] = [d[1] for d in dimensions]
+    if bd_id is not None: kw["bd_id"] = bd_id
     return aie.dma_bd(buffer, offset=offset, transfer_len=len, **kw)

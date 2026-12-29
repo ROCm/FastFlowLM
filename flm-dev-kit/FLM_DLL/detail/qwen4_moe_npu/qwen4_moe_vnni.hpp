@@ -1297,6 +1297,15 @@ inline void release_host_moe_batch_scratch() {
     host_moe_batch_scratch().release();
 }
 
+/// Persistent worker pool for Host-MoE (`eval_host_moe_batch` and `eval_host_moe_single_range`).
+/// Keeping Host-MoE off OpenMP avoids libgomp/Windows OpenMP workers spinning through every NPU wait
+/// (issue #1732) and avoids resizing OpenMP teams across layers, while preserving full physical-core
+/// scaling and letting idle workers sleep via `atomic::wait`.
+inline q4m::host_pool& host_moe_decode_pool() {
+    static q4m::host_pool p(host_moe_threads());
+    return p;
+}
+
 /// Evaluate routed experts for a full prefill/batch chunk of `T` tokens.
 /// Groups the entire chunk `[0, T)` by expert ID, splits hot experts into independent tiles
 /// (scheduled heaviest-first across threads), writes unweighted outputs directly into reusable
@@ -1321,12 +1330,13 @@ inline void eval_host_moe_batch(
         return;
     }
 
-    const int n_threads = host_moe_threads();
+    q4m::host_pool& moe_pool = host_moe_decode_pool();
+    const int n_threads = moe_pool.threads();
     HostMoeBatchScratch& sc = host_moe_batch_scratch();
 
     // 1. Quantize all T token activations once (reusable scratch avoids per-layer allocs).
-    // Always pass raw `.data()` pointers into OpenMP regions: referencing a `thread_local`
-    // container directly inside `#pragma omp parallel` accesses each worker's own empty TLS instance!
+    // Always pass raw `.data()` pointers into worker regions: referencing a `thread_local`
+    // container directly inside a worker accesses that worker's own empty TLS instance!
     const bool need_q64 = exps.needs_q64_in();
     const bool need_q8k = exps.needs_q8k_in();
     QuantXGroup64I8* xq64_ptr = nullptr;
@@ -1339,12 +1349,15 @@ inline void eval_host_moe_batch(
         sc.xq_iq.resize(static_cast<size_t>(T));
         xq8k_ptr = sc.xq_iq.data();
     }
-    #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
-    for (int t = 0; t < T; ++t) {
-        const float* xt = X + static_cast<size_t>(t) * D;
-        if (xq64_ptr) xq64_ptr[t].quantize(xt, D);
-        if (xq8k_ptr) xq8k_ptr[t].quantize(xt, D);
-    }
+    auto quant_range = [&](int64_t b, int64_t e, int) {
+        for (int t = static_cast<int>(b); t < static_cast<int>(e); ++t) {
+            const float* xt = X + static_cast<size_t>(t) * D;
+            if (xq64_ptr) xq64_ptr[t].quantize(xt, D);
+            if (xq8k_ptr) xq8k_ptr[t].quantize(xt, D);
+        }
+    };
+    if (T >= 8) moe_pool.run(T, quant_range);
+    else quant_range(0, T, 0);
 
     // 2. Group all T * top_k assignments by expert ID (CSR layout)
     const int total_pairs = T * top_k;
@@ -1393,16 +1406,16 @@ inline void eval_host_moe_batch(
     const int* const exp_slots_ptr = sc.exp_slots.data();
     const ExpertTask* const tasks_ptr = tasks.data();
     const int n_tasks = static_cast<int>(tasks.size());
-    #pragma omp parallel num_threads(n_threads)
-    {
+    std::atomic<int> next_task{0};
+    moe_pool.run(std::min(n_tasks, n_threads), [&](int64_t, int64_t, int) {
         alignas(64) float h_rn[MAX_INTER * EXPERT_TILE];
         alignas(64) QuantXInterI8 hq64[EXPERT_TILE];
         alignas(64) QuantXQ8KInter hq8k[EXPERT_TILE];
         const QuantXGroup64I8* x64_ptrs[EXPERT_TILE];
         const QuantXQ8K* x8k_ptrs[EXPERT_TILE];
 
-        #pragma omp for schedule(dynamic, 1)
-        for (int ti = 0; ti < n_tasks; ++ti) {
+        for (int ti = next_task.fetch_add(1, std::memory_order_relaxed); ti < n_tasks;
+             ti = next_task.fetch_add(1, std::memory_order_relaxed)) {
             const ExpertTask& tk = tasks_ptr[ti];
             if (xq64_ptr) {
                 for (int i = 0; i < tk.n; ++i) x64_ptrs[i] = &xq64_ptr[exp_toks_ptr[tk.beg + i]];
@@ -1414,51 +1427,44 @@ inline void eval_host_moe_batch(
                 xq64_ptr ? x64_ptrs : nullptr, xq8k_ptr ? x8k_ptrs : nullptr,
                 exp_slots_ptr + tk.beg, tk.n, slot_ptr, D, inter, h_rn, hq64, hq8k);
         }
-    }
+    });
 
     // 4. Deterministic weighted reduction over k = 0..top_k-1 into out[T, D]
-    #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
-    for (int t = 0; t < T; ++t) {
-        float* dst = out + static_cast<size_t>(t) * D;
-        const int base_slot = t * top_k;
-        const float w0 = topk_weights[base_slot];
-        const float* s0 = slot_ptr + static_cast<size_t>(base_slot) * D;
+    auto reduce_range = [&](int64_t b, int64_t e, int) {
+        for (int t = static_cast<int>(b); t < static_cast<int>(e); ++t) {
+            float* dst = out + static_cast<size_t>(t) * D;
+            const int base_slot = t * top_k;
+            const float w0 = topk_weights[base_slot];
+            const float* s0 = slot_ptr + static_cast<size_t>(base_slot) * D;
 #if defined(__AVX512F__)
-        const __m512 vw0 = _mm512_set1_ps(w0);
-        for (int d = 0; d < D; d += 16) {
-            _mm512_storeu_ps(dst + d, _mm512_mul_ps(vw0, _mm512_loadu_ps(s0 + d)));
-        }
-        for (int k = 1; k < top_k; ++k) {
-            const __m512 wk = _mm512_set1_ps(topk_weights[base_slot + k]);
-            const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
+            const __m512 vw0 = _mm512_set1_ps(w0);
             for (int d = 0; d < D; d += 16) {
-                _mm512_storeu_ps(dst + d, _mm512_fmadd_ps(wk, _mm512_loadu_ps(sk + d), _mm512_loadu_ps(dst + d)));
+                _mm512_storeu_ps(dst + d, _mm512_mul_ps(vw0, _mm512_loadu_ps(s0 + d)));
             }
-        }
+            for (int k = 1; k < top_k; ++k) {
+                const __m512 wk = _mm512_set1_ps(topk_weights[base_slot + k]);
+                const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
+                for (int d = 0; d < D; d += 16) {
+                    _mm512_storeu_ps(dst + d, _mm512_fmadd_ps(wk, _mm512_loadu_ps(sk + d), _mm512_loadu_ps(dst + d)));
+                }
+            }
 #else
-        for (int d = 0; d < D; ++d) dst[d] = w0 * s0[d];
-        for (int k = 1; k < top_k; ++k) {
-            const float wk = topk_weights[base_slot + k];
-            const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
-            for (int d = 0; d < D; ++d) dst[d] += wk * sk[d];
-        }
+            for (int d = 0; d < D; ++d) dst[d] = w0 * s0[d];
+            for (int k = 1; k < top_k; ++k) {
+                const float wk = topk_weights[base_slot + k];
+                const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
+                for (int d = 0; d < D; ++d) dst[d] += wk * sk[d];
+            }
 #endif
-    }
+        }
+    };
+    if (T >= 8) moe_pool.run(T, reduce_range);
+    else reduce_range(0, T, 0);
 
     // Keep thread-local scratch bounded if called standalone with chunks larger than PREFILL_CHUNK=2048
     if (T > 2048) {
         sc.release();
     }
-}
-
-/// Persistent worker pool for decode Host-MoE (`eval_host_moe_single_range`).
-/// Keeping decode experts off OpenMP avoids resizing the OpenMP team between `DECODE_THREADS` (4)
-/// and `host_moe_threads()` on every layer (which tears down and recreates pool threads and faults
-/// their stacks/TLS on Windows and Linux), while preserving full physical-core scaling and letting
-/// idle workers sleep via `atomic::wait` instead of spinning against the NPU submission thread.
-inline q4m::host_pool& host_moe_decode_pool() {
-    static q4m::host_pool p(host_moe_threads());
-    return p;
 }
 
 /// Evaluate a range `[begin_k, end_k)` of top-K routed experts for ONE token (`T=1`) into `out[D]` (accumulated).

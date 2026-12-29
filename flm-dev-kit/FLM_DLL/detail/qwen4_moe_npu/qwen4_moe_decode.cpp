@@ -32,6 +32,10 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "npu_utils/npu_utils.hpp"
 #include "npu_utils/runtime_wait.hpp"
@@ -58,6 +62,26 @@ constexpr size_t PK_SLACK = 2 * UNIT;
 constexpr int X_BYTES = 8192;   // a core's x buffer (OP_YX reads the first round's y into it)
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 const npu_tiles HUB = get_tile(5, 0);
+
+// Drop clean file-backed mmap pages of a weight tensor from this process's page
+// tables once its bytes have been packed into NPU BOs. On Linux, leaving ~20 GB
+// of unused model.q4nx pages in VmRSS causes large RSS swings when the kernel
+// reclaims clean file pages under memory pressure and a later model reload
+// faults them back in (tripping pressure/hammer's RSS growth guard).
+void release_qmat_pages(const qmat& m) {
+#ifndef _WIN32
+    if (!m.data || m.N <= 0 || m.K <= 0) return;
+    const size_t bytes = (size_t)m.row_blocks() * (size_t)m.col_blocks() * m.block_bytes();
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(m.data);
+    // Align inward so we never touch an adjacent small tensor sharing a page boundary.
+    const uintptr_t start = (p + page - 1) & ~(uintptr_t)(page - 1);
+    const uintptr_t end = (p + bytes) & ~(uintptr_t)(page - 1);
+    if (end > start) madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+#else
+    (void)m;
+#endif
+}
 constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
 constexpr size_t GU_HALF = (size_t)8 * 8 * 2 * UNIT;   // an expert half's gate_up units: [g 8][cb 8][gate, up]
 constexpr size_t DN_HALF = (size_t)16 * 2 * 2 * UNIT;  // its down units: [g 16][cb 2][2 row blocks]
@@ -235,7 +259,7 @@ int rows_of(std::initializer_list<qmat> parts) {
 
 /// \brief the weights of a round into its buffer: the stacked Q8_0 matrices parts (times ds), zero units past their
 ///        rows
-void pack(const round_t& r, const std::vector<qmat>& parts, u8* base, float ds = 1.0f) {
+void pack(const round_t& r, const std::vector<qmat>& parts, u8* base, float ds = 1.0f, bool parallel = true) {
     int rows = 0;
     for (const qmat& q : parts) {
         if (q.fmt != qfmt::q80 || q.K != r.K || !q.data) throw std::runtime_error("qwen4_moe npu: a dense weight is not Q8_0 of the planned shape");
@@ -245,18 +269,17 @@ void pack(const round_t& r, const std::vector<qmat>& parts, u8* base, float ds =
     std::vector<int> first(parts.size() + 1, 0);   // the first unit of each part
     for (size_t p = 0; p < parts.size(); p++) first[p + 1] = first[p] + parts[p].N / 16;
     const int64_t n = (int64_t)CH * r.G * r.nc * r.nb;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; i++) {
+    par_for(n, [&](int64_t i) {
         const int b = (int)(i % r.nb), cb = (int)(i / r.nb % r.nc), g = (int)(i / ((int64_t)r.nb * r.nc) % r.G);
         const int c = (int)(i / ((int64_t)r.nb * r.nc * r.G));
         const int s = c / r.cps(), u = ((c % r.cps()) * r.G + g) * r.nb + b;
         u8* dst = base + r.w_off + c * r.w_ch + (((size_t)g * r.nc + cb) * r.nb + b) * UNIT;
-        if (u >= r.U) { std::memset(dst, 0, UNIT); continue; }
+        if (u >= r.U) { std::memset(dst, 0, UNIT); return; }
         size_t p = 0;
         while (u >= first[p + 1]) p++;
         const int lu = u - first[p];
         q8_to_npu(dst, parts[p].block(lu / 2, s * r.nc + cb), lu % 2, ds);
-    }
+    }, parallel);
 }
 
 /// \brief y[rows] from the round's y units (splits summed), channel c's at c ch_units units (0: G)
@@ -961,13 +984,27 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         else pack(in, {L.qkv, L.z, L.alpha, L.beta}, base);
         // router: expert e's bf16 row (router is [D][NE]) in unit e
         if (!L.router) throw std::runtime_error("qwen4_moe npu: no router");
-        #pragma omp parallel for schedule(static)
-        for (int e = 0; e < NE; e++) {
+        par_for(NE, [&](int64_t e) {
             u16* row = reinterpret_cast<u16*>(base + P.router_off + (size_t)e * UNIT);
             std::memset(row, 0, UNIT);
             for (int k = 0; k < D; k++) row[k] = L.router[(size_t)k * NE + e];
-        }
+        });
         P.lbo.back()->sync_to_device();
+        release_qmat_pages(L.sh_gate);
+        release_qmat_pages(L.sh_up);
+        release_qmat_pages(L.sh_down);
+        if (is_attn(il)) {
+            release_qmat_pages(L.o);
+            release_qmat_pages(L.q);
+            release_qmat_pages(L.k);
+            release_qmat_pages(L.v);
+        } else {
+            release_qmat_pages(L.ssm_out);
+            release_qmat_pages(L.qkv);
+            release_qmat_pages(L.z);
+            release_qmat_pages(L.alpha);
+            release_qmat_pages(L.beta);
+        }
 
         // experts: skip allocating ~450 MiB pinned NPU BOs when this layer uses host-VNNI mixed-precision MoE!
         if (L.host_moe.valid()) {
@@ -984,19 +1021,20 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
             u8* gub = P.gu.back()->data();
             u8* dnb = P.dn.back()->data();
             // gate_up: unit ((id 2 + h) 64 + g 8 + cb) 2 + b = gate (b 0) / up (b 1) row block id 16 + 8 h + g, column block cb
-            #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < (int64_t)(NE * 2 * GU_HALF / UNIT); i++) {
+            par_for((int64_t)(NE * 2 * GU_HALF / UNIT), [&](int64_t i) {
                 const int b = (int)(i % 2), cb = (int)(i / 2 % 8), g = (int)(i / 16 % 8), h = (int)(i / 128 % 2), id = (int)(i / 256);
                 q4k_to_npu(gub + i * UNIT, (b ? L.up_exps : L.gate_exps).block(id * 16 + 8 * h + g, cb));
-            }
+            });
             // down: unit ((id 2 + h) 16 + g) 2 + cb) 2 + b = row block id 64 + 32 h + 2 g + b, column block cb
-            #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < (int64_t)(NE * 2 * DN_HALF / UNIT); i++) {
+            par_for((int64_t)(NE * 2 * DN_HALF / UNIT), [&](int64_t i) {
                 const int b = (int)(i % 2), cb = (int)(i / 2 % 2), g = (int)(i / 4 % 16), h = (int)(i / 64 % 2), id = (int)(i / 128);
                 q4k_to_npu(dnb + i * UNIT, L.down_exps.block(id * 64 + 32 * h + 2 * g + b, cb));
-            }
+            });
             P.gu.back()->sync_to_device();
             P.dn.back()->sync_to_device();
+            release_qmat_pages(L.gate_exps);
+            release_qmat_pages(L.up_exps);
+            release_qmat_pages(L.down_exps);
             P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
         }
 
@@ -1031,6 +1069,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.lm = P.bo(P.lmr.bytes() + PK_SLACK);
     pack(P.lmr, {w.lm_head}, P.lm->data());
     P.lm->sync_to_device();
+    release_qmat_pages(w.lm_head);
     P.weight_bytes += P.head->size() + P.lm->size();
     if (uf) {
         P.head_hcd = P.a_hcd_a->create_run(*P.io, *P.head);
@@ -1123,7 +1162,8 @@ npu_decode::dense_units npu_decode::hc_down_split(int S) const {
 void npu_decode::pack_hc_down(int S, int il, int mixer, uint8_t* dst) const {
     const weights& w = *p_->w;
     const qmat& q = il == NL ? w.hc_head.down : mixer == 1 ? w.layer[il].hc_ffn.down : w.layer[il].hc_attn.down;
-    pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC);
+    // Called from inside par_dynamic in npu_verify8; do not re-enter pool() here.
+    pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC, false);
 }
 
 npu_decode::dense_units npu_decode::pack_dense(const qmat& q, int nb, uint8_t* dst) {

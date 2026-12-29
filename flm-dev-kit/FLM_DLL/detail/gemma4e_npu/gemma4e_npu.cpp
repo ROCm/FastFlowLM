@@ -569,11 +569,6 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         print_error_metrics(get_error_metrics(embedding_valid, embedding_valid_ref), "Input Embedding Error: ");
     )
 
-    // fold the token embeddings into the per layer input stream, once for the batch
-    buffer<bf16> pli_input_norm(this->rope_rms_weights[0].data() + desc.get_pli_norm_offset(layer_types[0]), PLI_D);
-    this->prefill_ctx->pli->pre_pass(s, this->pli_down_weights, pli_input_norm);
-    PROF_TICK("pli_pre_pass");
-
     // The layers that share a kv cache only matter for the last token. With a text token last, they run as one decode
     // step on it (FLM_GEMMA4E_SHARED=tail picks the row-chunk path below instead, for comparison).
     static const bool shared_by_decode_enabled = []{ const char* e = std::getenv("FLM_GEMMA4E_SHARED"); return !(e && std::string(e) == "tail"); }();
@@ -581,39 +576,172 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
     const bool shared_by_decode = shared_by_decode_enabled && num_kv_shared_layers > 0 && last_id >= 0
                                && last_id != image_token_id && last_id != audio_token_id;
     const uint32_t n_batch_layers = shared_by_decode ? (uint32_t)non_skip_layers : num_hidden_layers;
-
-    // geometry the layers run over: the whole batch, then (see begin_tail) only its last chunk of rows
     gemma4e_prefill_shape s_run = s;
-    for (uint32_t layer_idx = 0; layer_idx < n_batch_layers; layer_idx++){
-        gemma4e_layer_type_t type = layer_types[layer_idx];
-
-        if (is_skip_layer(type) && !this->prefill_ctx->tail_active && this->prefill_ctx->tail_applies(s)){
-            PROF_SKIP();
-            s_run = this->prefill_ctx->begin_tail(s);
-            PROF_TICK("tail_begin");
-            PROF_GROUP("engine");
+    const bool use_acc16 = shared_by_decode && this->prefill_ctx->acc16 && this->prefill_ctx->acc16->ready;
+#if !defined(FLM_USE_HRX)
+    if (use_acc16) {
+        // Overlap shared-layer decode setup (gen_layer_seq + skip_rl build + embedding/rope for layers 14..34)
+        // on a helper thread while acc16 runs! (acc16 only reads norm weights of rope_rms_weights, disjoint from
+        // pli_embed / rope_cos_sin of layers 14..34; layer 14's q_norm/k_norm are never overwritten.)
+        std::unique_ptr<xrt::runlist> prepared_skip_rl;
+        std::thread prep_thr;
+        if (!this->npu->is_preemption_enabled()) {
+            prep_thr = std::thread([&]() {
+                const uint32_t last_ns = (uint32_t)(non_skip_layers - 1);
+                if (is_swa_layer(layer_types[last_ns]))
+                    this->sequence->gen_layer_seq(this->swa_layer.seq(), s.L_end, e_gemma4e_swa_layer);
+                else
+                    this->sequence->gen_layer_seq(this->global_layer.seq(), s.L_end, e_gemma4e_global_layer);
+                this->sequence->gen_layer_seq(this->global_skip_layer.seq(), s.L_end, e_gemma4e_global_layer_skip);
+                this->sequence->gen_layer_seq(this->swa_skip_layer.seq(),    s.L_end, e_gemma4e_swa_layer_skip);
+                prepared_skip_rl = std::make_unique<xrt::runlist>(this->layer_app_manager->create_runlist());
+                if (is_swa_layer(layer_types[last_ns])) {
+                    prepared_skip_rl->add(this->swa_layer.create_run(
+                        this->x, this->proj_weights[last_ns], this->rms_weights[last_ns],
+                        this->rope_rms_weights[last_ns], this->kv_caches[last_ns]));
+                } else {
+                    prepared_skip_rl->add(this->global_layer.create_run(
+                        this->x, this->proj_weights[last_ns], this->rms_weights[last_ns],
+                        this->rope_rms_weights[last_ns], this->kv_caches[last_ns]));
+                }
+                for (uint32_t i = non_skip_layers; i < num_hidden_layers; i++) {
+                    if (is_swa_layer(layer_types[i])) {
+                        prepared_skip_rl->add(this->swa_skip_layer.create_run(
+                            this->x, this->proj_weights[i], this->rms_weights[i],
+                            this->rope_rms_weights[i], this->kv_caches[last_swa_kv_cache_layer_idx]));
+                    } else {
+                        prepared_skip_rl->add(this->global_skip_layer.create_run(
+                            this->x, this->proj_weights[i], this->rms_weights[i],
+                            this->rope_rms_weights[i], this->kv_caches[last_global_kv_cache_layer_idx]));
+                    }
+                }
+                // Pre-populate embedding + per-layer embeddings + RoPE cos/sin for layers 15..34 ONLY
+                // (never touch layer 14 while acc16 is reading rope_rms_weights[14]!)
+                buffer<bf16> init_emb_view(this->x.data() + 2 * D, D);
+                this->embedding->forward(last_id, init_emb_view);
+                buffer<bf16> pli_emb_tmp(PLI_D * num_hidden_layers);
+                this->pli_embedding->forward(last_id, pli_emb_tmp);
+                for (uint32_t i = non_skip_layers; i < num_hidden_layers; i++) {
+                    const gemma4e_layer_type_t lt = layer_types[i];
+                    memcpy(this->rope_rms_weights[i].data() + desc.get_pli_embed_offset(lt),
+                           pli_emb_tmp.data() + (size_t)i * PLI_D, (size_t)PLI_D * sizeof(bf16));
+                    const int dh = desc.get_DH(lt);
+                    const float* inv_f = is_swa_layer(lt) ? gemma4e_cpu_func::inv_freq_swa : gemma4e_cpu_func::inv_freq_global;
+                    bf16* cs_dst = this->rope_rms_weights[i].data();
+                    for (int j = 0; j < dh / 2; j++) {
+                        const float ang = inv_f[j] * (float)(s.L_end - 1);
+                        cs_dst[j]          = (bf16)cosf(ang);
+                        cs_dst[j + dh / 2] = (bf16)sinf(ang);
+                    }
+                }
+            });
         }
-
-        DEBUG_BLOCK(2,
-        if (layer_idx > 0){
-            buffer<bf16> residual_overide;
-            reference->load_weights(residual_overide, "layer_" + std::to_string(layer_idx - 1));
-            memcpy(bufs.residual_buffer.data() + s.L_offset * D, residual_overide.data() + s.L_offset * D, (size_t)s.L_effective * D * sizeof(bf16));
-        }
-        )
-
-        this->prefill_ctx->forward(
-            layer_idx, type, s_run,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->rope_rms_weights[layer_idx],
-            this->pli_gate_up_weights[layer_idx],
-            this->kv_caches[is_skip_layer(type)
-                          ? (is_swa_layer(type) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
-                          : (int)layer_idx],
-            this->layer_scale[layer_idx],
-            reference.get()
+        this->prefill_ctx->acc16->run_non_skip_pass(
+            s,
+            bufs.residual_buffer,
+            bufs.pli_embed_buffer,
+            bufs.q_buffer,
+            bufs.attn_out_buffer,
+            this->prefill_ctx->attn_block->kv_cache_sliding_prefill,
+            this->prefill_ctx->attn_block->kv_cache_global_prefill,
+            this->proj_weights,
+            this->rms_weights,
+            this->rope_rms_weights,
+            this->kv_caches,
+            this->layer_scale,
+            this->layer_types,
+            this->prefill_ctx->attn_block->global_scratch_rows,
+            this->prefill_ctx->attn_block->sliding_scratch_rows
         );
+        if (prep_thr.joinable()) prep_thr.join();
+        if (prepared_skip_rl) {
+            PROF_SKIP();
+            PROF_GROUP("decode");
+            // Populate layer (non_skip_layers - 1) PLI embed + RoPE after acc16 finished (zero race!)
+            {
+                const uint32_t last_ns = (uint32_t)(non_skip_layers - 1);
+                const gemma4e_layer_type_t lt = layer_types[last_ns];
+                buffer<bf16> pli_emb_tmp(PLI_D * num_hidden_layers);
+                this->pli_embedding->forward(last_id, pli_emb_tmp);
+                memcpy(this->rope_rms_weights[last_ns].data() + desc.get_pli_embed_offset(lt),
+                       pli_emb_tmp.data() + (size_t)last_ns * PLI_D, (size_t)PLI_D * sizeof(bf16));
+                const int dh = desc.get_DH(lt);
+                const float* inv_f = is_swa_layer(lt) ? gemma4e_cpu_func::inv_freq_swa : gemma4e_cpu_func::inv_freq_global;
+                bf16* cs_dst = this->rope_rms_weights[last_ns].data();
+                for (int j = 0; j < dh / 2; j++) {
+                    const float ang = inv_f[j] * (float)(s.L_end - 1);
+                    cs_dst[j]          = (bf16)cosf(ang);
+                    cs_dst[j + dh / 2] = (bf16)sinf(ang);
+                }
+                for (uint32_t i = last_ns; i < num_hidden_layers; i++) {
+                    this->rope_rms_weights[i].sync_to_device();
+                }
+            }
+            memcpy(this->x.data(), this->prefill_ctx->residual_row(s.L_effective - 1).data(), D * sizeof(bf16));
+            this->x.sync_to_device();
+            prepared_skip_rl->execute();
+            prepared_skip_rl->wait();
+            PROF_TICK("shared_layers_decode");
+            this->lm_head_run.start();
+            this->set_context_length(this->current_context_length + s.L_effective);
+            flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
+            this->logits.sync_from_device();
+            PROF_TICK("lm_head_logits");
+            PROF_REPORT(std::chrono::duration<double>(std::chrono::steady_clock::now() - prof_wall0__).count());
+            this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
+            this->pre_load_run.start();
+            is_preload_launched = true;
+            return logits_valid;
+        }
+    } else
+#endif
+    {
+        const bool use_sw = this->prefill_ctx->sw_active();
+        gemma4e_e4b_acc16::host_pool::active_guard pool_guard(gemma4e_e4b_acc16::prefill_pool());
+        gemma4e_e4b_sw::array_lock arr_lk(use_sw);
+#if !defined(FLM_USE_HRX)
+        if (use_sw) this->prefill_ctx->e4b_sw.run_switch("cold_mm");
+#endif
+
+        // fold the token embeddings into the per layer input stream, once for the batch
+        buffer<bf16> pli_input_norm(this->rope_rms_weights[0].data() + desc.get_pli_norm_offset(layer_types[0]), PLI_D);
+        this->prefill_ctx->pli->pre_pass(s, this->pli_down_weights, pli_input_norm);
+        PROF_TICK("pli_pre_pass");
+
+        for (uint32_t layer_idx = 0; layer_idx < n_batch_layers; layer_idx++){
+            gemma4e_layer_type_t type = layer_types[layer_idx];
+
+            if (is_skip_layer(type) && !this->prefill_ctx->tail_active && this->prefill_ctx->tail_applies(s)){
+                PROF_SKIP();
+                s_run = this->prefill_ctx->begin_tail(s);
+                PROF_TICK("tail_begin");
+                PROF_GROUP("engine");
+            }
+
+            DEBUG_BLOCK(2,
+            if (layer_idx > 0){
+                buffer<bf16> residual_overide;
+                reference->load_weights(residual_overide, "layer_" + std::to_string(layer_idx - 1));
+                memcpy(bufs.residual_buffer.data() + s.L_offset * D, residual_overide.data() + s.L_offset * D, (size_t)s.L_effective * D * sizeof(bf16));
+            }
+            )
+
+            const bf16* next_in_norm = (layer_idx + 1 < n_batch_layers && !is_skip_layer(layer_types[layer_idx + 1]))
+                                     ? this->rms_weights[layer_idx + 1].data() : nullptr;
+            this->prefill_ctx->forward(
+                layer_idx, type, s_run,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->rope_rms_weights[layer_idx],
+                this->pli_gate_up_weights[layer_idx],
+                this->kv_caches[is_skip_layer(type)
+                              ? (is_swa_layer(type) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
+                              : (int)layer_idx],
+                this->layer_scale[layer_idx],
+                reference.get(),
+                next_in_norm
+            );
+        }
     }
 
     DEBUG_BLOCK(2,
@@ -624,20 +752,24 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
     PROF_SKIP();
     if (shared_by_decode){
         PROF_GROUP("decode");
-        this->_decode_shared_layers(last_id, this->prefill_ctx->residual_row(s.L_effective - 1), s.L_end);
+        // When acc16 ran, layer (non_skip_layers - 1) only filled its KV cache; run its 1-token forward here too.
+        this->_decode_shared_layers(last_id, this->prefill_ctx->residual_row(s.L_effective - 1), s.L_end, use_acc16);
         PROF_TICK("shared_layers_decode");
         this->lm_head_run.start();
+        // Overlap next-token decode sequence + runlist setup with LM head on NPU (saves ~8 ms)
+        this->set_context_length(this->current_context_length + s.L_effective);
         flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
         this->logits.sync_from_device();
+        PROF_TICK("lm_head_logits");
     }
     else{
         buffer<bf16> predict = this->prefill_ctx->residual_row(s_run.L_effective - 1);
         this->lm_head_weights.sync_to_device();
         get_logits(predict);
+        PROF_TICK("lm_head_logits");
+        this->set_context_length(this->current_context_length + s.L_effective);
+        PROF_TICK("set_context_length");
     }
-    PROF_TICK("lm_head_logits");
-    this->set_context_length(this->current_context_length + s.L_effective);
-    PROF_TICK("set_context_length");
     PROF_REPORT(std::chrono::duration<double>(std::chrono::steady_clock::now() - prof_wall0__).count());
 
     this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
@@ -665,7 +797,7 @@ buffer<bf16> gemma4e_npu::Impl::get_v_cache(int layer_idx, int idx){
     return v_cache;
 }
 
-void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end){
+void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden, int L_end, bool include_last_non_skip){
     // set the step up as a decode step does: initial embedding and per-layer embeddings of the token ...
     this->_process_embedding(token_id);
     // ... but start from the hidden state the caching layers produced
@@ -673,16 +805,52 @@ void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden
     this->x.sync_to_device();
 
     // the token's own k/v rows are in the caches already, so the layers attend over L_end positions
+    if (include_last_non_skip) {
+        const uint32_t last_ns = (uint32_t)(non_skip_layers - 1);
+        if (is_swa_layer(layer_types[last_ns]))
+            this->sequence->gen_layer_seq(this->swa_layer.seq(), L_end, e_gemma4e_swa_layer);
+        else
+            this->sequence->gen_layer_seq(this->global_layer.seq(), L_end, e_gemma4e_global_layer);
+    }
     this->sequence->gen_layer_seq(this->global_skip_layer.seq(), L_end, e_gemma4e_global_layer_skip);
     this->sequence->gen_layer_seq(this->swa_skip_layer.seq(),    L_end, e_gemma4e_swa_layer_skip);
     this->_set_rope_rms_weights(L_end - 1);
 
-    for (uint32_t i = non_skip_layers; i < num_hidden_layers; i++){
-        if (is_swa_layer(layer_types[i])){
-            this->swa_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_swa_kv_cache_layer_idx]);
+    if (!this->npu->is_preemption_enabled()) {
+        auto skip_rl = this->layer_app_manager->create_runlist();
+        if (include_last_non_skip) {
+            const uint32_t last_ns = (uint32_t)(non_skip_layers - 1);
+            if (is_swa_layer(layer_types[last_ns])) {
+                skip_rl.add(this->swa_layer.create_run(
+                    this->x, this->proj_weights[last_ns], this->rms_weights[last_ns],
+                    this->rope_rms_weights[last_ns], this->kv_caches[last_ns]));
+            } else {
+                skip_rl.add(this->global_layer.create_run(
+                    this->x, this->proj_weights[last_ns], this->rms_weights[last_ns],
+                    this->rope_rms_weights[last_ns], this->kv_caches[last_ns]));
+            }
         }
-        else{
-            this->global_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_global_kv_cache_layer_idx]);
+        for (uint32_t i = non_skip_layers; i < num_hidden_layers; i++) {
+            if (is_swa_layer(layer_types[i])) {
+                skip_rl.add(this->swa_skip_layer.create_run(
+                    this->x, this->proj_weights[i], this->rms_weights[i],
+                    this->rope_rms_weights[i], this->kv_caches[last_swa_kv_cache_layer_idx]));
+            } else {
+                skip_rl.add(this->global_skip_layer.create_run(
+                    this->x, this->proj_weights[i], this->rms_weights[i],
+                    this->rope_rms_weights[i], this->kv_caches[last_global_kv_cache_layer_idx]));
+            }
+        }
+        skip_rl.execute();
+        skip_rl.wait();
+    } else {
+        for (uint32_t i = non_skip_layers; i < num_hidden_layers; i++){
+            if (is_swa_layer(layer_types[i])){
+                this->swa_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_swa_kv_cache_layer_idx]);
+            }
+            else{
+                this->global_skip_layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[last_global_kv_cache_layer_idx]);
+            }
         }
     }
 }
@@ -829,6 +997,9 @@ void gemma4e_npu::Impl::load_weights(Q4NX& q4nx){
 
     this->pli_down_weights.sync_to_device();
     this->lm_head_weights.sync_to_device();
+    if (this->prefill_ctx->acc16 && this->prefill_ctx->acc16->ready) {
+        this->prefill_ctx->acc16->pack_pli_weights(this->pli_down_weights, this->pli_gate_up_weights);
+    }
     FLM_OVERRIDE(head_weights_loaded, (void)0, &this->desc);
 
     DEBUG_BLOCK(1,

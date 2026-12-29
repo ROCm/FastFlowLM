@@ -5,6 +5,7 @@
 /// \brief qwen4_moe_attn_npu.hpp: q, K and V^T as the kernel's bfp16 tiles (16 rows of 288 B: 32 blocks of a shared
 ///        exponent byte and 8 mantissas), one run of 16 heads, then the gate on the host
 #include "qwen4_moe_attn_npu.hpp"
+#include "qwen4_moe_prefill_launch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +51,40 @@ inline void bfp16_block(uint8_t* out, const uint32_t* bits) {
     }
 }
 
+/// \brief 16 bf16 bit patterns (top halves of 16 uint32 lanes) -> two bfp16 blocks (bit-exact with bfp16_block)
+inline void bfp16_block2(uint8_t* out0, uint8_t* out1, __m512i u) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i exp = _mm512_and_si512(_mm512_srli_epi32(u, 23), _mm512_set1_epi32(0xFF));
+    auto hmax8 = [](__m256i v) -> int {
+        v = _mm256_max_epu32(v, _mm256_permute2x128_si256(v, v, 1));
+        v = _mm256_max_epu32(v, _mm256_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
+        v = _mm256_max_epu32(v, _mm256_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
+        return _mm256_cvtsi256_si32(v);
+    };
+    const int e0 = hmax8(_mm512_castsi512_si256(exp));
+    const int e1 = hmax8(_mm512_extracti64x4_epi64(exp, 1));
+    out0[0] = (uint8_t)e0;
+    out1[0] = (uint8_t)e1;
+    const __m512i max_e = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(e0)), _mm256_set1_epi32(e1), 1);
+    const __mmask16 nz = _mm512_cmpneq_epi32_mask(exp, zero);
+    __m512i m = _mm512_or_si512(_mm512_and_si512(u, _mm512_set1_epi32(0x7FFFFF)),
+                                _mm512_maskz_set1_epi32(nz, 0x800000));
+    m = _mm512_mask_sub_epi32(m, _mm512_cmplt_epi32_mask(u, zero), zero, m);
+    const __m512i sh = _mm512_min_epi32(_mm512_sub_epi32(_mm512_add_epi32(_mm512_set1_epi32(17), max_e), exp),
+                                        _mm512_set1_epi32(31));
+    const __m128i q = _mm512_cvtepi32_epi8(_mm512_srav_epi32(m, sh));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out0 + 1), q);
+    _mm_storeh_pi(reinterpret_cast<__m64*>(out1 + 1), _mm_castsi128_ps(q));
+}
+
+/// \brief 16 fp32 -> 16 bf16 bit patterns (round to nearest even) in top halves of uint32 lanes
+inline __m512i bf16_bits16(__m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF),
+                                             _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))));
+    return _mm512_and_si512(u, _mm512_set1_epi32((int)0xFFFF0000u));
+}
+
 /// \brief fp32 -> bf16 bits (round to nearest even) in the top half
 inline uint32_t bf16_bits(float f) {
     uint32_t u;
@@ -91,6 +126,7 @@ inline __m512 sigmoid16(__m512 x) {
 }  // namespace
 
 struct npu_attn::Impl {
+    pf_launch* ll = nullptr;
     npu_app_manager* am = nullptr;
     std::unique_ptr<npu_app> app;
     std::unique_ptr<buffer<u8>> qb, kvb;
@@ -177,11 +213,17 @@ npu_attn::npu_attn(npu_xclbin_manager& mgr, const std::string& xclbin) : p_(std:
     p_->app = std::make_unique<npu_app>(p_->am->create_app());
 }
 
+npu_attn::npu_attn(pf_launch* ll, npu_app_manager* ovl_am) : p_(std::make_unique<Impl>()) {
+    p_->ll = ll;
+    p_->am = ovl_am;
+    p_->app = std::make_unique<npu_app>(ovl_am->create_app());
+}
+
 npu_attn::~npu_attn() = default;
 
 void npu_attn::pre_switch() {
     Impl& P = *p_;
-    if (P.failed || P.pre) return;
+    if (P.ll || P.failed || P.pre) return;
     if (!P.pre_app) {
         P.pre_app = std::make_unique<npu_app>(P.am->create_app());
         P.pre_bo = std::make_unique<buffer<u16>>(P.pre_app->create_bo_buffer<u16>(1024));
@@ -194,7 +236,8 @@ void npu_attn::pre_switch() {
     P.pre->start();
 }
 
-bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, const std::function<void()>& done) {
+bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o,
+                   const std::function<void()>& done, bool cold) {
     Impl& P = *p_;
     if (P.failed || T <= 0) return false;
     static const bool prof = std::getenv("Q4M_ATTN_PROF") != nullptr;
@@ -214,6 +257,7 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         P.q_rows = L;
         P.qb = std::make_unique<buffer<u8>>(P.app->create_bo_buffer<u8>((size_t)NH * L * ROW_B));
         P.ob = std::make_unique<buffer<u16>>(P.app->create_bo_buffer<u16>((size_t)L * QD));
+        P.ob->sync_to_device();
         P.seq_rows = -1;
     }
     if (need > P.kv_rows) {
@@ -233,11 +277,8 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
                 continue;
             }
             const float* q = qf + (size_t)r * 2 * QD + h * DH;
-            for (int kb = 0; kb < DH / 8; kb++) {
-                uint32_t bits[8];
-                for (int j = 0; j < 8; j++) bits[j] = bf16_bits(q[kb * 8 + j]);
-                bfp16_block(out + tile_off(r, kb), bits);
-            }
+            for (int kb = 0; kb < DH / 8; kb += 2)
+                bfp16_block2(out + tile_off(r, kb), out + tile_off(r, kb + 1), bf16_bits16(_mm512_loadu_ps(q + kb * 8)));
         }
     });
     lap(0);
@@ -250,17 +291,43 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         const int h = (int)(i / groups), t0 = (int)(i % groups) * 16;
         u8* const k_out = kvt + (size_t)h * P.kv_rows * ROW_B;
         u8* const v_out = kvt + (size_t)(NKV + h) * P.kv_rows * ROW_B;
-        uint32_t bits[8];
-        for (int t = t0; t < t0 + 16; t++)
-            for (int kb = 0; kb < DH / 8; kb++) {
-                for (int j = 0; j < 8; j++) bits[j] = t < end ? (uint32_t)kc[(size_t)t * KVD + h * DH + kb * 8 + j] << 16 : 0;
-                bfp16_block(k_out + tile_off(t, kb), bits);
+        for (int t = t0; t < t0 + 16; t++) {
+            if (t >= end) {
+                for (int kb = 0; kb < DH / 8; kb++) std::memset(k_out + tile_off(t, kb), 0, 9);
+                continue;
             }
-        for (int t = t0; t < t0 + 16; t += 8)
-            for (int d = 0; d < DH; d++) {
-                for (int j = 0; j < 8; j++) bits[j] = t + j < end ? (uint32_t)vc[(size_t)(t + j) * KVD + h * DH + d] << 16 : 0;
-                bfp16_block(v_out + vt_off(t, d), bits);
+            const u16* ks = kc + (size_t)t * KVD + h * DH;
+            for (int kb = 0; kb < DH / 8; kb += 2) {
+                const __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ks + kb * 8))), 16);
+                bfp16_block2(k_out + tile_off(t, kb), k_out + tile_off(t, kb + 1), u);
             }
+        }
+        for (int t = t0; t < t0 + 16; t += 8) {
+            for (int d = 0; d < DH; d += 16) {
+                __m256i r[8];
+                for (int j = 0; j < 8; j++)
+                    r[j] = t + j < end ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vc + (size_t)(t + j) * KVD + h * DH + d))
+                                       : _mm256_setzero_si256();
+                // 8x16 u16 in-lane transpose: c[k] holds col k in low 128b and col k+8 in high 128b
+                const __m256i a0 = _mm256_unpacklo_epi16(r[0], r[1]), a1 = _mm256_unpackhi_epi16(r[0], r[1]);
+                const __m256i a2 = _mm256_unpacklo_epi16(r[2], r[3]), a3 = _mm256_unpackhi_epi16(r[2], r[3]);
+                const __m256i a4 = _mm256_unpacklo_epi16(r[4], r[5]), a5 = _mm256_unpackhi_epi16(r[4], r[5]);
+                const __m256i a6 = _mm256_unpacklo_epi16(r[6], r[7]), a7 = _mm256_unpackhi_epi16(r[6], r[7]);
+                const __m256i b0 = _mm256_unpacklo_epi32(a0, a2), b1 = _mm256_unpackhi_epi32(a0, a2);
+                const __m256i b2 = _mm256_unpacklo_epi32(a1, a3), b3 = _mm256_unpackhi_epi32(a1, a3);
+                const __m256i b4 = _mm256_unpacklo_epi32(a4, a6), b5 = _mm256_unpackhi_epi32(a4, a6);
+                const __m256i b6 = _mm256_unpacklo_epi32(a5, a7), b7 = _mm256_unpackhi_epi32(a5, a7);
+                const __m256i c[8] = {
+                    _mm256_unpacklo_epi64(b0, b4), _mm256_unpackhi_epi64(b0, b4),
+                    _mm256_unpacklo_epi64(b1, b5), _mm256_unpackhi_epi64(b1, b5),
+                    _mm256_unpacklo_epi64(b2, b6), _mm256_unpackhi_epi64(b2, b6),
+                    _mm256_unpacklo_epi64(b3, b7), _mm256_unpackhi_epi64(b3, b7),
+                };
+                for (int k = 0; k < 8; k++)
+                    bfp16_block2(v_out + vt_off(t, d + k), v_out + vt_off(t, d + k + 8),
+                                 _mm512_slli_epi32(_mm512_cvtepu16_epi32(c[k]), 16));
+            }
+        }
     });
     lap(1);
     if (P.seq_begin != P0 || P.seq_rows != L || P.seq_kv != P.kv_rows) {
@@ -270,17 +337,41 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         P.seq_kv = P.kv_rows;
     }
     P.qb->sync_to_device_bytes((size_t)NH * L * ROW_B);
-    P.kvb->sync_to_device();
+    if (need < P.kv_rows) {
+        const size_t head_b = (size_t)P.kv_rows * ROW_B, used_b = (size_t)need * ROW_B;
+        for (int s = 0; s < 2 * NKV; s++) P.kvb->sync_range_to_device_exact((size_t)s * head_b, used_b);
+    } else {
+        P.kvb->sync_to_device();
+    }
     P.pre_wait();
     lap(2);
-    const ert_cmd_state st = P.app->run_for_state(*P.ob, *P.qb, *P.kvb);
-    lap(3);
-    if (st != ERT_CMD_STATE_COMPLETED) {
-        std::fprintf(stderr, "qwen4_moe: prefill attention run ended with state %d: the host's from now on\n", (int)st);
-        P.failed = true;
-        return false;
+#if !defined(FLM_USE_HRX)
+    if (P.ll && P.ll->ready) {
+        try {
+            const bool m8 = P.ll->use_mm8s;
+            std::vector<pf_launch::hop> hops(1);
+            hops[0].to = m8 ? "mm8s_then_attnc" : "ovl_then_attnc";
+            hops[0].runs.push_back(P.app->create_run(*P.ob, *P.qb, *P.kvb));
+            P.ll->window(P.am, hops, m8 ? "attnc_then_mm8s" : "attnc_then_ovl", m8 ? false : cold);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "qwen4_moe: prefill attention switch run failed: %s\n", ex.what());
+            P.failed = true;
+            return false;
+        }
+        lap(3);
+    } else
+#endif
+    {
+        (void)cold;
+        const ert_cmd_state st = P.app->run_for_state(*P.ob, *P.qb, *P.kvb);
+        lap(3);
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::fprintf(stderr, "qwen4_moe: prefill attention run ended with state %d: the host's from now on\n", (int)st);
+            P.failed = true;
+            return false;
+        }
+        if (done) done();
     }
-    if (done) done();
     P.ob->sync_from_device_bytes((size_t)T * QD * sizeof(u16));
     const u16* const y = P.ob->data();
     par_for(T, [&](int t) {

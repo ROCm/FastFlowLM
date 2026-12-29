@@ -255,6 +255,16 @@
       ],
       "uses": []
     },
+    "exaone_npu": {
+      "families": [
+        "exaone"
+      ],
+      "models": [
+        "exaone3.5:2.4b",
+        "exaone3.5-q80:2.4b"
+      ],
+      "uses": []
+    },
     "flint_npu": {
       "families": [
         "flint1.1"

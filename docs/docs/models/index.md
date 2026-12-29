@@ -26,6 +26,7 @@ has_children: true
 - [LiquidAI/LFM](lfm/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later; `lfm2.5-tk:2.6b` v1.0.18 or later)
 - [Phi](phi/)
 - [Nanbeige](nanbeige/)
+- [EXAONE](exaone/) (EXAONE-3.5-2.4B; research and non-commercial use; FLM v1.0.18 or later)
 - [Whisper](whisper/) (`whisper:medium` FLM v1.0.16 or later)
 - [EmbeddingGemma](embeddinggemma/)
 - [Decision 3.0 (d3)](d3/)

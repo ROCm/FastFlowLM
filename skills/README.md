@@ -8,7 +8,9 @@ Windows 11 x64 with an AMD XDNA2 NPU. Each skill is self-contained and can reuse
 | [Translation](local-translate/SKILL.md) | `hy-mt3-flash:1.8b` | Translated text and JSON. Defaults to English to Chinese. |
 | [Meeting minutes](local-meeting/SKILL.md) | `r2t2:1.7b`, `qwen3-it:4b` | Original transcript, Markdown minutes in the spoken language and JSON |
 
-The launcher checks Windows and the XDNA2 device before setup. Set `FLM_EXE` to an absolute path for a custom installation. The skill starts its own server and asks you to unload models on port 52625 if needed.
+The launcher checks Windows and the local XDNA2 driver before any download. For a missing driver or one below 32.0.203.311, the agent asks before running the driver helper. Windows Update must offer a compatible AMD driver. Only the helper requests elevation. If a restart is required, restart Windows and retry. CI never installs drivers.
+
+Compatible Python, FLM and models are reused. Only missing models are pulled (Hugging Face, then ModelScope). Set `FLM_EXE` to an absolute path for a custom installation. The skill starts its own server and asks you to unload models on port 52625 if needed.
 
 FastFlowLM skill maintainers update the Windows release URL, SHA256, runtime version and model tags together in each copy of `scripts/flm.py` when a release changes model support. CI checks that all copies of the runtime, launcher and evaluation hooks match. Verify the release checksum and rerun AMD Skills Checks before merging.
 
@@ -30,4 +32,4 @@ On `main`, select **Run workflow** to evaluate manually. The `skills-evaluation`
 
 Each `evals/machine.yml` requests Windows. Before each behavioral case that needs an input, `evals/hooks.py` downloads the original sample from the pinned FastFlowLM URL in `evals/fixtures.json`, verifies its size and SHA256, and stages it in the case workspace. Teardown deletes the sample. Missing-input and routing cases have no downloads. User inference never reads test fixtures.
 
-Auto selection prefers the dedicated Strix Halo (`xconucstrhalo86`, label `stx-halo`). If an in-progress repository job is using it, the evaluation requests the shared Windows `npu` and `sweep` labels. This check runs once before scheduling. It cannot detect an offline machine or reserve a runner. Manual runs on `main` can override the pool. FLM must confirm a ready `aie2p` NPU and the `flm` backend.
+Auto selection prefers the dedicated Strix Halo (`xconucstrhalo86`, label `stx-halo`). It checks jobs in both queued and in-progress repository runs. If a running job occupies the Halo, the evaluation requests the shared Windows `npu` and `sweep` labels. This check runs once before scheduling. It cannot detect an offline machine or reserve a runner. Manual runs on `main` can override the pool. FLM must confirm a ready `aie2p` NPU and the `flm` backend.

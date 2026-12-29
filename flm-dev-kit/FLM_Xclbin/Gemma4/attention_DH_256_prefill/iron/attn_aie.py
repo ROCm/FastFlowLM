@@ -18,7 +18,7 @@ from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_
 from utils import dma_port, connect_port
 from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd
 
-def flow_arch():
+def flow_arch(kv4=False):
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -98,11 +98,20 @@ def flow_arch():
 
             # sharing k and v between 2 CUs
             # k_in & v_in
-            connect_dma(IT[3], MT[3], 0, 0)
-            connect_dma(IT[3], MT[3], 1, 1)
-            for j in range(total_cols):
-                for i in range(total_rows):
-                    connect_dma(MT[3], attn_core[i][j], 0, 1)
+            if kv4:
+                # 4 independent KV shims (IT[1], IT[3], IT[5], IT[7]), one per CU -> 4x KV DMA bandwidth
+                for cu in range(4):
+                    connect_dma(IT[cu * 2 + 1], MT[cu * 2 + 1], 0, 0)
+                    connect_dma(IT[cu * 2 + 1], MT[cu * 2 + 1], 1, 1)
+                    for i in range(total_rows):
+                        connect_dma(MT[cu * 2 + 1], attn_core[i][cu * 2], 0, 1)
+                        connect_dma(MT[cu * 2 + 1], attn_core[i][cu * 2 + 1], 0, 1)
+            else:
+                connect_dma(IT[3], MT[3], 0, 0)
+                connect_dma(IT[3], MT[3], 1, 1)
+                for j in range(total_cols):
+                    for i in range(total_rows):
+                        connect_dma(MT[3], attn_core[i][j], 0, 1)
     
             # o_out
             for j in range(4):
@@ -121,4 +130,4 @@ def flow_arch():
         print(ctx.module)
 
 if __name__ == "__main__":
-    flow_arch()
+    flow_arch(kv4=(len(sys.argv) > 1 and sys.argv[1] == "KV4"))

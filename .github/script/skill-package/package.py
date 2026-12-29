@@ -47,7 +47,7 @@ def build(skill, args):
     root = SKILLS / skill
     files = {}
     for source in (root / "SKILL.md", root / "LICENSE", root / f"scripts/{skill.removeprefix('local-')}.py",
-                   root / "scripts/flm.py", root / "scripts/run.ps1"):
+                   root / "scripts/flm.py", root / "scripts/run.ps1", root / "scripts/npu.ps1"):
         if source.resolve() != source or not source.is_file():
             raise ValueError(f"Expected a regular file: {source}")
         name = source.name if source.parent == root else f"scripts/{source.name}"

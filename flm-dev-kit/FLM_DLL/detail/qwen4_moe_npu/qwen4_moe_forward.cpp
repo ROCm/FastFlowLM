@@ -452,9 +452,9 @@ void gemm_nt(float* y, int ldy, const float* x, int ldx, const W* w, int ldw, in
 }
 
 // threads of the host work in a pass of one token: the delta rule, attention and the small projections (the other
-// loops run serial at T == 1). Between two NPU runs idle OpenMP threads go to sleep; waking all of them costs more than
-// the work (p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106; the indexer's key
-// projection alone: 32 threads 1 ms per layer)
+// loops run serial at T == 1). Runs on pool() capped to DECODE_THREADS (waking all pool threads costs more than the
+// work: p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106; keeping OpenMP here
+// left 3 libgomp workers spinning through every NPU wait, burning ~2.5 cores / 6-8 W, issue #1732).
 constexpr int DECODE_THREADS = 4;
 
 /// \brief y[T][N] = x[T][K] W^T for a bf16 or fp32 [N][K] matrix (the small projections)
@@ -469,9 +469,9 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
             y[i] = dot(w + (size_t)n * K, x + (size_t)t * K, K);
     };
     if (T > 1) return par_for((int64_t)T * N, row);
-    // flat: over t alone, a decode step would run on one thread under MSVC
-    #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-    for (int64_t i = 0; i < (int64_t)N; i++) row(i);
+    pool().run((int64_t)N, [&](int64_t b, int64_t e, int) {
+        for (int64_t i = b; i < e; i++) row(i);
+    }, DECODE_THREADS);
 }
 
 }  // namespace
@@ -840,7 +840,9 @@ bool in_proj_unpacked(mm_backend* mm, int il, const float* x, int T, std::initia
         for (const unpack_part& p : parts) {
             const u16* s = y + (size_t)t * ld + p.off;
             float* d = p.dst + (size_t)t * p.n;
-            for (int i = 0; i < p.n; i++) d[i] = bf2f(s[i]);
+            int i = 0;
+            for (; i + 16 <= p.n; i += 16) _mm512_storeu_ps(d + i, load_bf16x16(s + i));
+            for (; i < p.n; i++) d[i] = bf2f(s[i]);
         }
     }, T > 1);
     return true;
@@ -1395,11 +1397,10 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
     part_o.resize((size_t)items * AB_G * DH);
     part_m.resize((size_t)items * AB_G);
     part_l.resize((size_t)items * AB_G);
-    #pragma omp parallel num_threads(DECODE_THREADS)
-    {
-        std::vector<float> sc;
-        #pragma omp for schedule(static)
-        for (int it = 0; it < items; it++) {
+    static std::vector<float> scs[DECODE_THREADS];
+    pool().run(items, [&](int64_t b, int64_t e, int part) {
+        std::vector<float>& sc = scs[part];
+        for (int it = (int)b; it < (int)e; it++) {
             const int kvh = it / NC, c = it % NC;
             const int j0 = (int)((int64_t)n * c / NC), j1 = (int)((int64_t)n * (c + 1) / NC), m = j1 - j0;
             const int ld = (m + 15) & ~15;
@@ -1446,8 +1447,9 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
                 part_l[r] = _mm512_reduce_add_ps(sum);
             }
         }
-        #pragma omp for schedule(static)
-        for (int h = 0; h < NH; h++) {
+    }, DECODE_THREADS);
+    pool().run(NH, [&](int64_t b, int64_t e, int) {
+        for (int h = (int)b; h < (int)e; h++) {
             const int kvh = h / AB_G, g = h % AB_G;
             float mx = -1e30f;
             for (int c = 0; c < NC; c++) mx = std::max(mx, part_m[(size_t)(kvh * NC + c) * AB_G + g]);
@@ -1467,7 +1469,7 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
             for (int d = 0; d < DH / 16; d++)
                 _mm512_storeu_ps(ot + d * 16, _mm512_mul_ps(_mm512_mul_ps(acc[d], inv), sigmoid16(_mm512_loadu_ps(gate + d * 16))));
         }
-    }
+    }, DECODE_THREADS);
 }
 
 /// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
@@ -1514,9 +1516,11 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         }
         u16* kc = s.kc[a].data() + (size_t)P * KVD;
         u16* vc = s.vc[a].data() + (size_t)P * KVD;
-        for (int i = 0; i < KVD; i++) {
-            kc[i] = f2bf(kk[(size_t)t * KVD + i]);
-            vc[i] = f2bf(vv[(size_t)t * KVD + i]);
+        const float* ks = kk + (size_t)t * KVD;
+        const float* vs = vv + (size_t)t * KVD;
+        for (int i = 0; i < KVD; i += 16) {
+            store_bf16x16(kc + i, _mm512_loadu_ps(ks + i));
+            store_bf16x16(vc + i, _mm512_loadu_ps(vs + i));
         }
     }, T > 1);
 
@@ -1656,12 +1660,11 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             });
         }
     } else {
-        #pragma omp parallel num_threads(DECODE_THREADS)
-        {
-            std::vector<float> sc;
-            #pragma omp for schedule(dynamic)
-            for (int i = 0; i < NH; i++) head(i, sc);
-        }
+        static std::vector<float> scs[DECODE_THREADS];
+        std::atomic<int> next{0};
+        pool().run(std::min(NH, DECODE_THREADS), [&](int64_t, int64_t, int part) {
+            for (int i = next.fetch_add(1); i < NH; i = next.fetch_add(1)) head(i, scs[part]);
+        }, DECODE_THREADS);
     }
     sp.lap("at_core");
     trace("attn_o", il, o, QD, T);
@@ -1951,8 +1954,9 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         };
         if (T > 1) par_for(GV_H, vhead);
         else {
-            #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-            for (int j = 0; j < GV_H; j++) vhead(j);
+            pool().run(GV_H, [&](int64_t b, int64_t e, int) {
+                for (int j = (int)b; j < (int)e; j++) vhead(j);
+            }, DECODE_THREADS);
         }
     };
     auto gate = [&](int a, int n) { par_for((int64_t)n * GV_H, [&](int64_t k) { gate_one((int64_t)a * GV_H + k); }, n > 1); };
@@ -2011,14 +2015,26 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         par_for(n, [&](int i) {
             const int t = a + i;
             const u16* yt = y + (size_t)i * ld;
-            if (!direct || i >= n - (GCONV - 1))
-                for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
-            if (!direct)
-                for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
-            for (int k = 0; k < GV_H; k++) al[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + k]);
-            for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
+            if (!direct || i >= n - (GCONV - 1)) {
+                float* d = qkv + (size_t)t * CH;
+                for (int k = 0; k < CH; k += 16) _mm512_storeu_ps(d + k, load_bf16x16(yt + k));
+            }
+            if (!direct) {
+                float* d = z + (size_t)t * GVD;
+                for (int k = 0; k < GVD; k += 16) _mm512_storeu_ps(d + k, load_bf16x16(yt + CH + k));
+            }
+            for (int k = 0; k < GV_H; k += 16) _mm512_storeu_ps(al.data() + (size_t)t * GV_H + k, load_bf16x16(yt + CH + GVD + k));
+            for (int k = 0; k < GV_H; k += 16) _mm512_storeu_ps(be.data() + (size_t)t * GV_H + k, load_bf16x16(yt + CH + GVD + GV_H + k));
         }, n > 1);
     };
+    // Full-T NPU causal conv1d + gated delta net (fused in_proj -> zero-copy convb+gdn -> sx gate -> out_proj).
+    if (mm && mm->steps() && mm->gdn_on(T) && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
+        if (touching) s.side.wait();
+        if (mm->gdn_layer(il, L, P0, T, x, ring, s.ssm[il].data(), out)) {
+            sp.lap("gd_delta");
+            return;
+        }
+    }
     // a prefill pass in Q4M_GDN_SPLIT ranges (default 4, at most T / 128; 0: one range): the NPU's out_proj of range
     // k - 1 and in_proj of range k + 1 (one job, slots k % 3) overlap the host steps of range k. The same host
     // operations for any number of ranges; the NPU's out_proj rows can move by a bf16 ulp with the run's tile height
@@ -2189,19 +2205,23 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
             }
             for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
         }
-        float mx = lg[0];
-        for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
-        float p[NE];
-        const __m512 mv = _mm512_set1_ps(mx), lo = _mm512_set1_ps(-87.0f);
-        for (int e = 0; e < NE; e += 16) _mm512_storeu_ps(p + e, exp16(_mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(lg + e), mv), lo)));
+        const float* lgp = lgs ? lgs + (size_t)t * NE : lg;
+        __m512 mv = _mm512_loadu_ps(lgp);
+        for (int e = 16; e < NE; e += 16) mv = _mm512_max_ps(mv, _mm512_loadu_ps(lgp + e));
+        const __m512 mxv = _mm512_set1_ps(_mm512_reduce_max_ps(mv)), lo = _mm512_set1_ps(-87.0f);
+        float sh[NE];
+        for (int e = 0; e < NE; e += 16) _mm512_storeu_ps(sh + e, _mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(lgp + e), mxv), lo));
         int idx[NE];
         for (int e = 0; e < NE; e++) idx[e] = e;
-        std::partial_sort(idx, idx + TOPK, idx + NE, [&](int u, int v) { return p[u] != p[v] ? p[u] > p[v] : u < v; });
+        std::partial_sort(idx, idx + TOPK, idx + NE, [&](int u, int v) { return sh[u] != sh[v] ? sh[u] > sh[v] : u < v; });
+        alignas(64) float win[16] = {};
+        for (int k = 0; k < TOPK; k++) win[k] = sh[idx[k]];
+        _mm512_store_ps(win, exp16(_mm512_load_ps(win)));
         float ws = 0.0f;
-        for (int k = 0; k < TOPK; k++) ws += p[idx[k]];
+        for (int k = 0; k < TOPK; k++) ws += win[k];
         for (int k = 0; k < TOPK; k++) {
             top[(size_t)t * TOPK + k] = idx[k];
-            topw[(size_t)t * TOPK + k] = p[idx[k]] / ws;
+            topw[(size_t)t * TOPK + k] = win[k] / ws;
         }
     });
 }
@@ -2237,8 +2257,10 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     sp.start();
     std::vector<int> top((size_t)T * TOPK);
     std::vector<float> topw((size_t)T * TOPK);
-    if (mm) mm->moe_begin(il, x, T);   // the shared expert runs while the host routes
-    route(L, x, T, top.data(), topw.data());
+    if (!mm || !mm->route_npu(il, x, T, top.data(), topw.data())) {
+        if (mm) mm->moe_begin(il, x, T);   // the shared expert runs while the host routes
+        route(L, x, T, top.data(), topw.data());
+    }
     sp.lap("moe_route");
     if (T == 8 && std::getenv("Q4M_ROUTE_STATS")) {  // distinct experts of an 8-token pass, per layer
         bool seen[NE] = {};
@@ -2507,6 +2529,12 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     if (be_ && T > 1) be_->idle();
     if (vb_ && mm != vb_) vb_->idle();
     if (mm) mm->begin(P0);
+    struct mm_end_guard {
+        mm_backend* m;
+        ~mm_end_guard() {
+            if (m) m->end();
+        }
+    } mm_guard{mm};
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
     // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)

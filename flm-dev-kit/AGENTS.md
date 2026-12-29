@@ -392,6 +392,40 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
 7. **Toolchain versions.** Build kernels only with the mlir-aie commit and Peano version in
    `FLM_Xclbin/README.md`. A newer or older one can build without error and compute wrong numbers;
    the Peano that mlir-aie's build puts in its venv (21.x) is one of them.
+8. **HRX stream serialization (`FLM_USE_HRX`).** Under HRX, `create_bo_buffer` (`hrx::ext::bo`)
+   allocates via `hrx_buffer_allocate(rt().stream, ...)` on the **single process-wide stream**
+   `rt().stream` that also dispatches and waits for every NPU run (`hrx_stream_dispatch` /
+   `hrx_stream_flush` / `hrx_stream_wait`), with no internal lock. Unlike XRT (where BO
+   allocation goes to `xrt::device` independently of command submission), calling
+   `create_bo_buffer` / `reserve()` on one thread while another thread dispatches or waits on
+   the NPU corrupts the stream's timeline semaphore (`semaphore already signaled past N`) and
+   **permanently poisons `rt().stream` for the entire process** — every subsequent
+   `hrx_buffer_allocate` fails, including unrelated models loaded later in `flm serve`
+   (`minicpm_ocr_npu` PR #983, `inkling2_npu` PR #1705). Never overlap background `reserve()` /
+   `std::async` BO growth with NPU runs under `FLM_USE_HRX`; if an engine uses multiple threads
+   (e.g., two-lane prefill), guard `create_bo_buffer` with the **same mutex** that serializes
+   NPU dispatches and waits, never a separate allocation mutex.
+9. **Control-packet switch state & `xrt::runlist` error recovery (`aie2p-launchlib`).** When an
+   engine shares one `hw_context` between an overlay and control-packet-switched kernels (e.g.,
+   `OP_MM8S` + `ovl` in `qwen4_moe_npu`, PR #1706):
+   - Guard **every** dispatch entry point (including fallback/host-MoE paths such as `dense()`,
+     queued-run `drain()` retries, and pass `end()`) so it explicitly switches out of the
+     alternate kernel before running overlay ops, drains any queued runs before switching, and
+     resets tracked array state if a switch throws.
+   - Avoid bouncing per layer between overlay ops that mutate stream-switch routing (`OP_DQ` /
+     `OP_DQX`) and a cold-loaded switched kernel (`cold_mm8s`): a cold load may not clear every
+     stale stream-switch port, leading to `ERT_CMD_STATE_TIMEOUT` (state 8) hangs. Keep a pass's
+     ops in one switched mode where possible.
+   - Wrap `xrt::runlist::execute()` / `.wait()` so XRT exceptions (`runlist failed execution
+     (ERT_CMD_STATE_ERROR)`) are rethrown as the engine's `npu_error`. Raw `std::runtime_error`
+     bypasses `catch (const npu_error&)` backend rebuilds, escapes as HTTP 500, and leaves a
+     wedged `hw_context` that breaks all subsequent requests in `flm serve`.
+10. **Large random-access `mmap` tables (`MADV_RANDOM`).** On Linux, `mmap` defaults to
+    `MADV_NORMAL` (128 KB kernel readahead). Small random lookups across multi-GB `mmap`'d tables
+    (e.g., Qwen4's 21.7 GB engram/PLE table, PR #1706) fault ~32× more clean file pages than
+    needed into `VmRSS`, tripping `pressure/hammer`'s RSS growth cap even with plenty of
+    `MemAvailable`. Call page-aligned `madvise(..., MADV_RANDOM)` on Linux for large
+    random-access `mmap`s.
 
 ## 8. Gotchas
 

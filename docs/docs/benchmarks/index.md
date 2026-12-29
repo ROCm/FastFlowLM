@@ -25,6 +25,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [LiquidAI/LFM3](lfm3_results/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later)
 - [Microsoft/Phi4](phi4_results/)
 - [Nanbeige4.1](nanbeige4.1_results/)
+- [EXAONE](exaone3.5_results/) (FLM v1.0.18 or later)
 - [SmolVLA](smolvla_results/)
 - [Hy-MT2](hy-mt2_results/)
 - [Hy-MT3](hy-mt3_results/) (FLM v1.0.14 or later)

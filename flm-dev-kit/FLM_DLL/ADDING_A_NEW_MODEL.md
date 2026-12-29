@@ -280,6 +280,13 @@ v_run = start(v = x·Wv)
 The host works on a tensor the array is not touching. This is worth real time on a long
 prompt.
 
+> **HRX (`FLM_USE_HRX`) caveat:** Do **not** overlap `create_bo_buffer()` / `reserve()` on a
+> second thread with an in-flight NPU run. HRX allocates BOs on the same process-wide
+> `rt().stream` used by `hrx_stream_dispatch` / `hrx_stream_wait`; concurrent calls corrupt the
+> stream's timeline semaphore and permanently poison `rt().stream` for the rest of the process
+> (see `flm-dev-kit/AGENTS.md` §7.8). Serialize BO growth with the same mutex as NPU runs, or
+> run `reserve()` on the calling thread under `FLM_USE_HRX`.
+
 ### 2.5 BO sync discipline — the single most common source of "random" prefill bugs
 
 `buffer<T>::data()` is the BO's own host mapping, so `sync_to/from_device()` are a cache
@@ -611,3 +618,16 @@ model.
   features.
 * Rebuild the engine `.so` and re-copy it into FastFlowLM's `src/lib/xrt/` before believing an experiment. A
   stale `.so` makes experiments lie.
+* Under `FLM_USE_HRX`, never call `create_bo_buffer()` / `reserve()` concurrently with NPU
+  dispatches or waits (background `std::async` reserve or multi-lane prefill using a separate
+  `alloc_mu`): HRX allocates on the single process-wide `rt().stream`, and racing it with
+  `hrx_stream_dispatch` / `hrx_stream_wait` permanently poisons the stream for the whole
+  `flm serve` process (`flm-dev-kit/AGENTS.md` §7.8).
+* When mixing an overlay with `aie2p-launchlib` control-packet-switched kernels on one
+  `hw_context`, guard every dispatch path (including fallback/host-MoE paths, queued-run retries,
+  and pass `end()`) to restore the required array state, avoid per-layer `OP_DQ` ↔ `cold_*`
+  bouncing, and wrap `xrt::runlist::execute()` / `.wait()` errors as `npu_error` so recovery
+  rebuilds backends instead of wedging `flm serve` (`flm-dev-kit/AGENTS.md` §7.9).
+* On Linux, advise `MADV_RANDOM` (page-aligned) on large random-access `mmap` tables (e.g.,
+  multi-GB engram/PLE tables); default `MADV_NORMAL` 128 KB readahead bloats `VmRSS` and trips
+  `pressure/hammer` RSS growth limits (`flm-dev-kit/AGENTS.md` §7.10).

@@ -662,6 +662,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     muse_glimmer_npu
     qwen4_moe_npu
     d1o_npu
+    exaone_npu
 )
 
 if(NOT FLM_ENABLE_AUDIO)
