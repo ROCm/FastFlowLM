@@ -10,9 +10,10 @@ nav_order: 24
 This section reports the performance on NPU with FastFlowLM (FLM).
 
 > **Note:** 
-> - Results are based on the FastFlowLM release that adds MiniCPM5-15B-A2.5B (v1.0.15).
-> - Under FLM's default NPU power mode (Performance)  
-> - Decoding runs every layer (attention, router, the 16 routed experts and the shared expert) and the LM head on the NPU.
+> - Results are measured with FastFlowLM v1.0.18 (`main`, after PR #1753; requires FLM >= v1.0.15 to load the model). Previous v1.0.15 numbers are kept in the "Before" rows for comparison.
+> - Under FLM's default NPU power mode (Performance), measured with `flm bench minicpm5:15b-a2.5b -c 32768 --bench-iterations 3` (mean of 3 runs).
+> - Both prefill and decoding run every layer (attention, router, the 16 routed experts and the shared expert) and the LM head on the NPU.
+> - Accuracy: decode is bit-identical to v1.0.15; the switched prefill path matches v1.0.15 closely (macro mean KL 0.0226, pooled top-1 96.9% across 7 task families; run-to-run KL 0.0000).
 > - Newer versions may deliver improved performance.
 
 ---
@@ -27,7 +28,10 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **MiniCPM5-15B-A2.5B**  | XDNA2    | 24.9 | 24.2 | 22.7 | 20.2 | 16.7 | 12.4 |
+| **MiniCPM5-15B-A2.5B** (v1.0.18) | XDNA2 | **28.7** | **27.4** | **25.8** | **22.6** | **18.3** | **13.2** |
+| MiniCPM5-15B-A2.5B (Before, v1.0.15) | XDNA2 | 24.9 | 24.2 | 22.7 | 20.2 | 16.7 | 12.4 |
+
+> At `-c 4096`, 2k decode measures 27.7 TPS (80.1% of the 57 GB/s memory roof).
 
 ---
 
@@ -35,7 +39,10 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **MiniCPM5-15B-A2.5B**  | XDNA2    | 1032 | 1267 | 1331 | 1132 | 867 | 594 |
+| **MiniCPM5-15B-A2.5B** (v1.0.18) | XDNA2 | **1869** | **2214** | **2143** | **1846** | **1455** | **1011** |
+| MiniCPM5-15B-A2.5B (Before, v1.0.15) | XDNA2 | 1032 | 1267 | 1331 | 1132 | 867 | 594 |
+
+> Corresponding mean TTFT (v1.0.18): 0.53 s (1k), 0.88 s (2k), 1.82 s (4k), 4.21 s (8k), 10.67 s (16k), 30.69 s (32k).
 
 ---
 
