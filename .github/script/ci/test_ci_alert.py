@@ -970,6 +970,133 @@ class MergeQueueTests(unittest.TestCase):
         alone = ca.JobOutcome("summary", 2, "u", False, errors=[checks_line])
         self.assertEqual(ca.drop_summary_restatements([alone]), [alone])
 
+    def test_lines_that_name_a_job_restate_only_its_failure(self):
+        """summary's lines naming another job (ca.SUMMARY_NAMED) restate
+        only when that job is among the failed ones: npu-gate's for a fork's
+        entry, and changes' twice (Dev-kit checks, and CI checks for the
+        ci-checks a queue entry skips when changes failed)."""
+        lines = {"npu-gate": "npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's "
+                             "pull request)",
+                 "changes": "changes did not succeed, so the dev-kit and build jobs were skipped",
+                 "ci-checks-skip": "ci-checks did not run: the changes job failed on this merge queue entry, "
+                                   "which ends its run there (see changes)",
+                 "ci-checks": "ci-checks did not pass (failure): the CI unit tests ... see that job"}
+        for key, line in lines.items():
+            named = {"ci-checks-skip": "changes"}.get(key, key)
+            with self.subTest(line=key):
+                self.assertTrue(ca.is_restatement(line, frozenset({named, "summary"})))
+                self.assertFalse(ca.is_restatement(line, frozenset({"summary", "Test Linux XRT portable"})))
+        self.assertFalse(ca.is_restatement(lines["ci-checks-skip"], frozenset({"ci-checks"})))
+
+    def fork_entry_jobs(self, fork: bool = True) -> tuple:
+        """A merge_group run whose changes job failed (at the fork step for
+        a fork's entry, whose npu-gate failed too): the jobs and logs as
+        Build and Test's steps print them."""
+        changes = {"id": 3, "name": "changes", "conclusion": "failure", "html_url": "https://x/job/3",
+                   "steps": [{"name": "Refuse a fork's queue entry" if fork else "Detect changes",
+                              "conclusion": "failure"}]}
+        gate = {"id": 4, "name": "npu-gate", "conclusion": "failure", "html_url": "https://x/job/4",
+                "steps": [{"name": "Check whether the run is trusted", "conclusion": "failure"}]}
+        fork_line = ("pull request #1302 is from a fork (someone/r): the merge queue runs no fork's code on the "
+                     "NPU runners, as nobody approves its last push. A maintainer takes it through a branch of "
+                     "this repository (push its commits to a branch here, open a pull request from that branch "
+                     "and queue that one instead)")
+        logs = {3: TS + "##[error]" + (fork_line + "; do not add it to the queue again." if fork else
+                                       "detect-changes failed"),
+                4: TS + "##[error]" + fork_line + ".",
+                2: "\n".join(TS + "##[error]" + line for line in (
+                    ("npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull request)"
+                     if fork else "a package failed to build or its tests failed, or ci-checks did not pass (see "
+                                  "the CI checks step)"),
+                    "Process completed with exit code 1.",
+                    "ci-checks did not run: the changes job failed on this merge queue entry, which ends its run "
+                    "there (see changes: a fork's entry fails at \"Refuse a fork's queue entry\")",
+                    "Process completed with exit code 1.",
+                    "changes did not succeed, so the dev-kit and build jobs were skipped",
+                    "Process completed with exit code 1."))}
+        return ([changes, gate, SUMMARY] if fork else [changes, SUMMARY]), logs
+
+    def test_a_fork_s_entry_is_told_to_come_through_a_branch(self):
+        """#1523 and #1622 were added back after "Fix the failure and add
+        the pull request to the queue again": a fork's entry can never pass."""
+        jobs, logs = self.fork_entry_jobs()
+        api = QueueApi(state={"isCrossRepository": True}, jobs=jobs, logs=logs)
+        plan = ca.plan_alert(api, 9, "o/r")
+        body = plan.queue_note[1]
+        self.assertIn(ca.FORK_VERDICT, body)
+        self.assertIn("take it through a branch of this repository", body.lower())
+        self.assertIn("do not add this one again", body)
+        for said in ("Fix the failure", "Add it to the queue again", "add it to the queue again", "| summary |"):
+            self.assertNotIn(said, body)
+        self.assertIn("| changes | `job/Refuse a fork's queue entry: pull request ## is from a fork", body)
+        self.assertIn("| npu-gate |", body)
+        self.assertIsNone(plan.requeue)
+        # Whatever failed, a fork's entry gets the same word: lost runners
+        # do not bring it back either.
+        job = {**JOB, "runner_name": "r1"}
+        plan = ca.plan_alert(QueueApi(state={"isCrossRepository": True}, jobs=[job], logs={1: ""},
+                                      notes={1: LOST}), 9, "o/r")
+        self.assertIn(ca.FORK_VERDICT, plan.queue_note[1])
+        self.assertNotIn("Only runners were lost", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+        self.assertIn("#1302 is not added to the queue again: it is a fork's", ca.render(plan))
+
+    def test_an_entry_whose_changes_failed_names_changes_alone(self):
+        """A branch of this repository: summary's lines restate changes'
+        failure (and the gate's line any failure), so only changes is in
+        the table, and the usual verdict stands."""
+        jobs, logs = self.fork_entry_jobs(fork=False)
+        body = ca.plan_alert(QueueApi(jobs=jobs, logs=logs), 9, "o/r").queue_note[1]
+        self.assertIn("| changes | `job/Detect changes: detect-changes failed`", body)
+        self.assertNotIn("| summary |", body)
+        self.assertIn("Fix the failure", body)
+        self.assertNotIn(ca.FORK_VERDICT, body)
+
+    def test_a_lost_changes_or_npu_gate_runner_requeues(self):
+        """summary's lines that name changes or npu-gate (SUMMARY_NAMED)
+        restate that job's failure, so an entry of this repository whose
+        changes or npu-gate job only lost its runner reads as one that
+        lost runners only: it goes back into the queue once per head,
+        with no summary row. (Before CI_MQ_FAST_DROP's change summary's
+        own lines named it, and the entry got "Fix the failure".)"""
+        changes_lines = ("a package failed to build or its tests failed, or ci-checks did not pass (see the CI "
+                         "checks step)",
+                         "ci-checks did not run: the changes job failed on this merge queue entry, which ends its "
+                         "run there (see changes: a fork's entry fails at \"Refuse a fork's queue entry\")",
+                         "changes did not succeed, so the dev-kit and build jobs were skipped")
+        gate_lines = ("npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull "
+                      "request)",)
+        for name, lines in (("changes", changes_lines), ("npu-gate", gate_lines)):
+            with self.subTest(job=name):
+                lost = {"id": 3, "name": name, "conclusion": "failure", "html_url": "https://x/job/3",
+                        "runner_name": "GitHub Actions 7"}
+                log = "\n".join(TS + f"##[error]{line}\n" + TS + "##[error]Process completed with exit code 1."
+                                for line in lines)
+                plan = ca.plan_alert(QueueApi(jobs=[lost, SUMMARY], logs={3: "", 2: log}, notes={3: LOST}),
+                                     9, "o/r")
+                body = plan.queue_note[1]
+                self.assertIn("Only runners were lost", body)
+                self.assertIn(f"- infra: `{name}` lost its runner", body)
+                self.assertNotIn("| summary |", body)
+                self.assertNotIn("Fix the failure", body)
+                self.assertEqual(plan.requeue, (1302, PR_HEAD))
+
+    def test_restatements_are_lines_summary_prints(self):
+        """Each line ci_alert.py reads as summary restating another job
+        (SUMMARY_RESTATEMENT, SUMMARY_NAMED) is an ::error:: line of Build
+        and Test's summary job, and each job it names is a job there: one
+        side reworded alone would bring summary's row back into the queue
+        comments and main's alerts, as a failure of its own."""
+        wf = (Path(__file__).resolve().parents[2] / "workflows" / "build-and-test.yml").read_text(encoding="utf-8")
+        summary = wf.split("\n  summary:\n", 1)[1]
+        jobs = set(re.findall(r"(?m)^  ([\w-]+):\n", wf.split("\njobs:\n", 1)[1]))
+        for prefix in (ca.SUMMARY_RESTATEMENT, *(prefix for prefix, _ in ca.SUMMARY_NAMED)):
+            with self.subTest(line=prefix):
+                self.assertIn(f'echo "::error::{prefix}', summary)
+        for _, name in ca.SUMMARY_NAMED:
+            with self.subTest(job=name):
+                self.assertIn(name, jobs)
+
     def test_summary_restating_known_failures_still_requeues(self):
         plan = ca.plan_alert(QueueApi(jobs=[JOB, SUMMARY], logs={1: NPU_LOG, 2: SUMMARY_LOG},
                                       issues=self.open_issues()), 9, "o/r")

@@ -507,10 +507,13 @@ class Workflow(unittest.TestCase):
     def test_the_job_waits_for_changes(self):
         """swap-verified comes from changes; ci-checks runs whatever changes
         did (it fails, and swap-verified is empty: everything runs), and only
-        a cancelled run skips it, which summary fails."""
+        a cancelled run skips it, or a merge queue entry whose changes failed
+        while CI_MQ_FAST_DROP is not "off" (test_merge_queue.py FastDrop
+        evaluates it), both of which summary fails."""
         head = self.job.split("    steps:\n", 1)[0]
         self.assertIn("    needs: changes\n", head)
-        self.assertIn("    if: ${{ !cancelled() }}\n", head)
+        self.assertIn("    if: ${{ !cancelled() && !(github.event_name == 'merge_group' && needs.changes.result == "
+                      "'failure' && vars.CI_MQ_FAST_DROP != 'off') }}\n", head)
         block = step(self.job, "Decide the CI unit-test scope")
         self.assertIn("SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}", block)
         self.assertIn("SWAP_CARRIED: ${{ needs.changes.outputs.swap-carried }}", block)

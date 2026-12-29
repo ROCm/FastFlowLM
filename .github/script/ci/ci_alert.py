@@ -79,7 +79,10 @@ The merge queue (nothing here happens before a ruleset requires it):
     one the queue had (no push since the run; retry_head): --github-output
     writes requeue_pr and requeue_head, and ci-alert.yml's requeue job adds
     it with the App's token (an entry the workflow's token adds starts no
-    merge_group run)
+    merge_group run). A fork's pull request is told to come through a
+    branch of this repository instead, and not to be added again: Build and
+    Test fails every fork's entry (npu-gate does, and its changes job first
+    while CI_MQ_FAST_DROP is on)
   - once main's active rules require the merge queue (the rules API, as
     the auto-swap bot's merge-mode reads it): a push to main that is not
     queue-tested bypassed the queue. Queue-tested is one rule, shared with
@@ -137,20 +140,30 @@ ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
 # Build and Test's required check: its job id, and its name (it has no name:).
 SUMMARY_JOB = "summary"
 # What summary says when another job failed: "Gate and verdict" (its older
-# wording too, a prefix of the current one) and "CI checks", which restates
-# a red ci-checks job, alerted on its own.
+# wording too, a prefix of the current one), which restates any failure;
+# and the lines that name the job they restate (SUMMARY_NAMED): "CI checks"
+# a red ci-checks job, alerted on its own; "Gate and verdict" a failed
+# npu-gate (a fork's merge queue entry); "Dev-kit checks", and "CI checks"
+# for the ci-checks it skipped, a failed changes job (on a merge queue
+# entry ci-checks then does not run: build-and-test.yml CI_MQ_FAST_DROP).
+# So a merge queue entry whose changes or npu-gate job only lost its runner
+# lost runners only, and goes back into the queue (plan_queue), whatever
+# CI_MQ_FAST_DROP says: this file reads no switch. test_ci_alert.py checks
+# that each line is one summary prints.
 SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
-SUMMARY_RESTATEMENTS = (SUMMARY_RESTATEMENT, "ci-checks did not pass")
+SUMMARY_NAMED = (("ci-checks did not pass", "ci-checks"), ("ci-checks did not run", "changes"),
+                 ("npu-gate did not succeed", "npu-gate"), ("changes did not succeed", "changes"))
 
 
 def is_restatement(error: str, failed: frozenset = frozenset({"ci-checks"})) -> bool:
-    """Whether summary's error only restates another job's failure. The CI
-    checks line names ci-checks, so it restates only when ci-checks is among
-    the failed jobs (failed); cancelled (its time limit), ci-checks is not,
-    and the line is then summary's own word for it."""
-    if error.startswith("ci-checks did not pass"):
-        return "ci-checks" in failed
-    return error.startswith(SUMMARY_RESTATEMENTS)
+    """Whether summary's error only restates another job's failure. A line
+    of SUMMARY_NAMED names a job, so it restates only when that job is
+    among the failed jobs (failed); cancelled (its time limit), the job is
+    not, and the line is then summary's own word for it."""
+    for prefix, job in SUMMARY_NAMED:
+        if error.startswith(prefix):
+            return job in failed
+    return error.startswith(SUMMARY_RESTATEMENT)
 
 
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -199,6 +212,14 @@ QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!) {
     }
   }
 }"""
+# The verdict for a fork's pull request (isCrossRepository): its entry can
+# never pass (Build and Test's npu-gate fails it, and its changes job first
+# while CI_MQ_FAST_DROP is on); #1523 and #1622 were added back after the
+# usual "Fix the failure and add the pull request to the queue again".
+FORK_VERDICT = ("This pull request is from a fork, and the merge queue runs no fork's code: Build and Test fails "
+                "every fork's entry, whatever it changes. Take it through a branch of this repository (push its "
+                "commits to a branch here and open a pull request from it) and queue that pull request; do not "
+                "add this one again.")
 BYPASS_LABEL = ("ci-mq:bypass", "5319e7", "A push to main that did not come through the merge queue (ci-alert)")
 BYPASS_MARKER = "<!-- ci-alert:bypass -->"
 BYPASS_TITLE = "push to main bypassed the merge queue"
@@ -1211,7 +1232,9 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
     opened and the run is not re-run (the entry's ref is gone once the
     queue removes it): the failure never reached main. A pull request of
     this repository whose run only lost runners, or whose every failure is
-    open on main already, goes back into the queue once per head."""
+    open on main already, goes back into the queue once per head. A fork's
+    is told to come through a branch of this repository instead (FORK_VERDICT):
+    Build and Test fails every fork's entry, whatever it changes."""
     m = QUEUE_REF.match(str(run.get("head_branch") or ""))
     entry, head = int(m["pr"]), str(run.get("head_sha") or "")
     state = queue_state(api, repo, entry)
@@ -1274,7 +1297,9 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
              "soon, add it by hand." if retry else " Add it to the queue again.")
     if retry:
         plan.requeue = (entry, retry)
-    if not jobs:
+    if state is not None and state.get("isCrossRepository"):
+        verdict = FORK_VERDICT
+    elif not jobs:
         verdict = "It failed with no failed job (cancelled or a startup failure): add it to the queue again."
     elif not real:
         verdict = "Only runners were lost: nothing in this pull request failed." + again

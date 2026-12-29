@@ -18,7 +18,10 @@ as the pull request does, so a bypass push and a dispatch test every
 variant; a merge queue entry (merge_group) is gated and judged by summary
 as a pull request is, and an entry's run never cancels another's. One main's
 copy judges CI or NPU test code only (CI_MQ_JUDGE; the judge step itself is
-test_npu_judge.py's) builds and tests nothing, and its summary passes.
+test_npu_judge.py's) builds and tests nothing, and its summary passes. A
+fork's entry fails in the changes job, and an entry whose changes job failed
+runs no ci-checks, while CI_MQ_FAST_DROP is not "off"; summary still fails
+both (FastDrop).
 """
 
 from __future__ import annotations
@@ -608,6 +611,210 @@ class MergeGroupRun(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("4242", text(render(group, ctx)))
                 self.assertFalse(truthy(render(cancel, ctx)))
+
+
+# Stands in for gh in "Refuse a fork's queue entry": logs its arguments to
+# $GH_LOG, answers a pull request (pulls/<n>) with $PR_HEAD_REPO, the --jq
+# the step asks for, and fails when $GH_FAILS is set.
+FAKE_GH = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG}"
+[ -n "${GH_FAILS}" ] && exit 1
+case "$1 $2" in
+  "api repos/${GITHUB_REPOSITORY}/pulls/"*) echo "${PR_HEAD_REPO}"; exit 0 ;;
+esac
+exit 2
+"""
+
+
+class FastDrop(unittest.TestCase):
+    """CI_MQ_FAST_DROP: a fork's merge queue entry fails in the changes job
+    ("Refuse a fork's queue entry") instead of at summary once everything
+    built, and ci-checks skips an entry whose changes job failed. summary,
+    the required check, keeps its needs and its verdict: it still fails both
+    (Dev-kit checks, CI checks, and npu-gate's own failure for a fork's)."""
+
+    FORK_STEP = "Refuse a fork's queue entry"
+    SWITCH = (None, "", "on", "off", "OFF")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.changes = job(cls.wf, "changes")
+        cls.summary = job(cls.wf, "summary")
+
+    def script(self, block: str) -> str:
+        run = block.split("        run: |\n", 1)[1]
+        return "\n".join(line[10:] for line in run.splitlines() if line.startswith(" " * 10) or not line.strip())
+
+    def ctx(self, event: str, switch, changes: str = "success") -> dict:
+        c = context(event, variables={} if switch is None else {"CI_MQ_FAST_DROP": switch})
+        c["needs"]["changes"]["result"] = changes
+        return c
+
+    def test_ci_checks_skips_an_entry_whose_changes_failed(self):
+        cond = value(job(self.wf, "ci-checks"), "if", 4)
+        for event in EVENTS:
+            for result in ("success", "failure"):
+                for switch in self.SWITCH:
+                    with self.subTest(event=event, changes=result, switch=switch):
+                        want = not (event == "merge_group" and result == "failure"
+                                    and str(switch).lower() != "off")
+                        self.assertEqual(truthy(evaluate(cond, self.ctx(event, switch, result))), want)
+        # A pull request whose changes failed still runs them: its author
+        # sees every check that can fail before the next push.
+        self.assertTrue(truthy(evaluate(cond, self.ctx("pull_request", None, "failure"))))
+
+    def test_the_fork_step_comes_right_after_the_description(self):
+        names = [l.strip()[len("- name: "):] for l in self.changes.splitlines() if l.startswith("      - name: ")]
+        at = names.index(self.FORK_STEP)
+        self.assertEqual(names[at - 1], "Read the pull request's description")
+        self.assertEqual(names[at + 1], "Detect changes")
+        block = step(self.changes, self.FORK_STEP)
+        self.assertNotIn("continue-on-error", block)
+        self.assertNotIn("${{", block.split("        run: |\n", 1)[1])
+        cond = value(block, "if", 8)
+        for event in EVENTS:
+            for switch in self.SWITCH:
+                with self.subTest(event=event, switch=switch):
+                    want = event == "merge_group" and str(switch).lower() != "off"
+                    self.assertEqual(truthy(evaluate(cond, self.ctx(event, switch))), want)
+
+    def run_fork_step(self, head_repo="ROCm/FastFlowLM", ref=QUEUE_REF, gh_fails=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, log = Path(tmp) / "gh", Path(tmp) / "gh.log"
+            fake.write_text(FAKE_GH, encoding="utf-8")
+            fake.chmod(0o755)
+            log.write_text("", encoding="utf-8")
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "GH_LOG": str(log),
+                   "GITHUB_REPOSITORY": "ROCm/FastFlowLM", "GH_TOKEN": "t", "QUEUE_REF": ref,
+                   "PR_HEAD_REPO": head_repo, "GH_FAILS": "1" if gh_fails else ""}
+            res = subprocess.run([BASH, "-e", "-c", self.script(step(self.changes, self.FORK_STEP))], env=env,
+                                 capture_output=True, text=True, check=False)
+            return res, log.read_text(encoding="utf-8").splitlines()
+
+    @unittest.skipUnless(BASH and shutil.which("timeout"), "needs bash and timeout")
+    def test_a_fork_s_entry_fails_with_npu_gate_s_words(self):
+        gate = re.search(r'echo "::error::(pull request #\$\{pr\} is from a fork .*?)"\n',
+                         job(self.wf, "npu-gate")).group(1)
+        for head_repo, shown in (("someone/FastFlowLM", "someone/FastFlowLM"), ("", "deleted")):
+            with self.subTest(head_repo=head_repo):
+                res, asked = self.run_fork_step(head_repo)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                want = gate.replace("${pr}", "1432").replace("${head_repo:-deleted}", shown)
+                self.assertTrue(want.endswith("."))
+                self.assertIn(f"::error::{want[:-1]}; do not add it to the queue again.\n", res.stdout)
+                self.assertEqual(asked, ["api repos/ROCm/FastFlowLM/pulls/1432 --jq .head.repo.full_name // \"\""])
+
+    @unittest.skipUnless(BASH and shutil.which("timeout"), "needs bash and timeout")
+    def test_it_fails_open(self):
+        """A branch of this repository passes; what cannot be read only
+        warns: npu-gate, which fails closed, decides then."""
+        res, _ = self.run_fork_step()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Pull request #1432 is from a branch of this repository, not a fork", res.stdout)
+        for name, kwargs in (("gh fails", {"gh_fails": True}),
+                             ("no pull request in the ref", {"ref": "refs/heads/gh-readonly-queue/main/x"}),
+                             ("not a queue ref", {"ref": "refs/heads/main"})):
+            with self.subTest(name):
+                res, _ = self.run_fork_step("someone/FastFlowLM", **kwargs)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("::warning title=Merge queue::", res.stdout)
+                self.assertIn("npu-gate", res.stdout)
+                self.assertNotIn("::error::", res.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_summary_still_fails_them(self):
+        """The CI checks step: a queue entry whose changes failed fails
+        there with a line of its own (ci_alert.py SUMMARY_NAMED reads it as
+        a restatement of changes); every other non-success as before."""
+        block = step(self.summary, "CI checks")
+        for line in ("CI_CHECKS: ${{ needs.ci-checks.result }}", "CHANGES: ${{ needs.changes.result }}",
+                     "EVENT: ${{ github.event_name }}"):
+            self.assertIn(line, block)
+        for checks, changes, event, rc, says in (
+                ("skipped", "failure", "merge_group", 1, "::error::ci-checks did not run: the changes job failed"),
+                ("skipped", "failure", "pull_request", 1, "::error::ci-checks did not pass (skipped)"),
+                ("skipped", "success", "merge_group", 1, "::error::ci-checks did not pass (skipped)"),
+                ("failure", "failure", "merge_group", 1, "::error::ci-checks did not pass (failure)"),
+                ("cancelled", "success", "push", 1, "::error::ci-checks did not pass (cancelled)"),
+                ("success", "failure", "merge_group", 0, "ci-checks: success")):
+            with self.subTest(checks=checks, changes=changes, event=event):
+                env = dict(os.environ, CI_CHECKS=checks, CHANGES=changes, EVENT=event)
+                res = subprocess.run([BASH, "-e", "-c", self.script(block)], env=env, capture_output=True,
+                                     text=True, check=False)
+                self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
+                self.assertIn(says, res.stdout)
+        # Dev-kit checks fails an entry whose changes failed, and Gate and
+        # verdict one whose npu-gate failed (a fork's), as before.
+        devkit = step(self.summary, "Dev-kit checks")
+        self.assertIn('case "${CHANGES}" in success) ;; *) echo "::error::changes did not succeed', devkit)
+        gate = step(self.summary, "Gate and verdict")
+        self.assertIn('*) echo "::error::npu-gate did not succeed', gate)
+        for name in ("Dev-kit checks", "Gate and verdict", "CI checks"):
+            with self.subTest(step=name):
+                ctx = self.ctx("merge_group", None, "failure")
+                self.assertTrue(truthy(evaluate(value(step(self.summary, name), "if", 8), ctx)))
+
+    # The jobs summary does not need: itself, carry-verdict (pull requests
+    # only; nothing waits for it) and the two source builds, which it
+    # waits for through their test jobs (test-lin-source-portable,
+    # test-win-source).
+    NOT_SUMMARY_NEEDS = {"summary", "carry-verdict", "build-lin-source-portable", "build-win-source"}
+
+    def jobs(self) -> list:
+        return re.findall(r"(?m)^  ([\w-]+):\n", self.wf.split("\njobs:\n", 1)[1])
+
+    def needs(self, name: str) -> list:
+        """A job's needs: needs: x, needs: [x, y] or a list under needs:."""
+        block = job(self.wf, name)
+        m = re.search(r"(?m)^    needs:(.*)$", block)
+        if not m:
+            return []
+        if m.group(1).strip():
+            return re.findall(r"[\w-]+", m.group(1))
+        out = []
+        for line in block[m.end() + 1:].split("\n"):
+            item = re.fullmatch(r"      - ([\w-]+)", line)
+            if not item:
+                break
+            out.append(item.group(1))
+        return out
+
+    def test_summary_keeps_its_needs(self):
+        """The required check's meaning does not change: summary runs
+        always() and needs every job but NOT_SUMMARY_NEEDS, Windows ones
+        included, so it judges each job an entry runs. A new job is one
+        more need of summary, or a change to what the required check means."""
+        self.assertEqual(value(self.summary, "if", 4), "always()")
+        self.assertEqual(sorted(self.needs("summary")), sorted(set(self.jobs()) - self.NOT_SUMMARY_NEEDS))
+        self.assertIn("test-win-xrt", self.needs("summary"))
+        self.assertEqual(self.wf.count("\n  summary:\n"), 1)
+        self.assertNotRegex(self.wf, r"(?m)^    name: .*summary")
+
+    def test_an_entry_s_run_ends_with_summary(self):
+        """Every job a merge_group run can start is among summary's needs,
+        directly or through another job's, so an entry's run has ended once
+        summary, the check the queue merges on, has passed: the push of the
+        queue's merge finds that run completed and leaves it alone, though
+        its branch is gone (mq_sweep.py; test_mq_sweep.py
+        test_a_merged_entry_s_run_is_left_alone). A job outside them must
+        have an if: that a merge_group run reads as false."""
+        graph = {name: self.needs(name) for name in self.jobs()}
+        waited, todo = set(), ["summary"]
+        while todo:
+            for name in graph[todo.pop()]:
+                if name not in waited:
+                    waited.add(name)
+                    todo.append(name)
+        self.assertLessEqual(set(graph) - {"summary"} - waited, self.NOT_SUMMARY_NEEDS)
+        outside = sorted(set(graph) - {"summary"} - waited)
+        self.assertEqual(outside, ["carry-verdict"])
+        for name in outside:
+            cond = value(job(self.wf, name), "if", 4)
+            for variables in ({}, {"CI_CARRY_VERDICT": "shadow"}, {"CI_CARRY_VERDICT": "off"}):
+                with self.subTest(job=name, variables=variables):
+                    self.assertIsNotNone(cond)
+                    self.assertFalse(truthy(evaluate(cond, context("merge_group", variables=variables))))
 
 
 class DevkitBuildCallers(unittest.TestCase):

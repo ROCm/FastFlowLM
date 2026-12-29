@@ -321,10 +321,16 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # fork's (see npu-gate). That trust ignores CI_TRUST_MODE=list on purpose:
 # an entry has passed the ruleset's review and someone with write access
 # enqueued it, which is what the list's author and triggerer checks stand
-# for on a pull request. summary, the required check, judges it as a pull
-# request's run (one that built and tested nothing passes, as for
-# documentation). Each entry's run has a group of its own and is never
-# cancelled by another entry's.
+# for on a pull request. A fork's entry fails sooner, in the changes job
+# ("Refuse a fork's queue entry"), before anything builds, and ci-checks
+# skips an entry whose changes job failed, so summary fails such an entry
+# once changes has, a fork's about a minute in (CI_MQ_FAST_DROP; npu-gate
+# still fails a fork's). summary, the required check, waits for every job
+# the entry runs and judges it as a pull request's run (one that built and
+# tested nothing passes, as for documentation). Each entry's run has a group
+# of its own and is never cancelled by another entry's; the run of an entry
+# the queue dropped (rebuilt or removed) is cancelled by mq-sweep.yml, on a
+# ten-minute cron and on each push to main.
 #
 # A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
 # says: a merge_group run of this workflow has exactly the pushed commit as
@@ -586,8 +592,9 @@ jobs:
     # "HIPEP full-tier cadence" the nightlies' runs and jobs; the check-run
     # annotations it reads need no checks: read in a public repository.
     # pull-requests: read: the NPU judge of a merge queue entry reads its
-    # pull request's head, to find that pull request's own runs (release.yml
-    # grants it too). issues: read: the NPU scope reads the issues a pull
+    # pull request's head, to find that pull request's own runs, and "Refuse
+    # a fork's queue entry" its head repository (release.yml grants it
+    # too). issues: read: the NPU scope reads the issues a pull
     # request's description closes, for its opt-in (release.yml grants it
     # too: a job a release skips may still not ask for more).
     permissions:
@@ -933,6 +940,47 @@ jobs:
           rm -f "${pull}"
           if grep -qiE 'test[[:space:]]+models' "${file}"; then echo "line=true" >> "$GITHUB_OUTPUT"; fi
           echo "Read the description of pull request #${pr} ($(wc -c < "${file}") bytes; labels: ${labels:-none})"
+
+      # A fork's merge queue entry can never pass: npu-gate fails it, closed
+      # (see npu-gate), but summary reported that only once every build and
+      # ci-checks had run, 9 to 23 minutes in (the 8 fork entries of
+      # 2026-12-17..24), and the queue built the entries behind it on the
+      # fork's tree meanwhile. This step fails the changes job at once
+      # instead, so no job that needs it runs (ci-checks neither: see there)
+      # and the queue removes the entry about a minute in. The check is
+      # npu-gate's: the pull request the queue ref names, read through the
+      # API, has its head in another repository (a deleted fork's reads as
+      # ""). Unlike npu-gate it fails open: a queue ref that names no pull
+      # request, or a read that fails or takes over a minute, only warns, and
+      # npu-gate, which fails closed on both, still decides. It runs from the
+      # entry's own tree, so it stops an honest mistake (a fork's pull
+      # request added to the queue), not an attack; npu-gate is no boundary
+      # either. A fork's pull_request run is unchanged. CI_MQ_FAST_DROP
+      # (repository variable; unset is on) "off" skips it
+      # (.github/ci/manifest.yml switches: has its dates).
+      - name: Refuse a fork's queue entry
+        if: github.event_name == 'merge_group' && vars.CI_MQ_FAST_DROP != 'off'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          pr=""
+          if [[ "${QUEUE_REF}" =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            pr="${BASH_REMATCH[1]}"
+          fi
+          if [ -z "${pr}" ]; then
+            echo "::warning title=Merge queue::the merge queue ref ${QUEUE_REF} names no pull request: whether it is a fork's is left to npu-gate"
+            exit 0
+          fi
+          if ! head_repo=$(timeout 60 gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.repo.full_name // ""'); then
+            echo "::warning title=Merge queue::cannot read pull request #${pr} to tell whether it is from a fork: that is left to npu-gate"
+            exit 0
+          fi
+          if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
+            echo "::error::pull request #${pr} is from a fork (${head_repo:-deleted}): the merge queue runs no fork's code on the NPU runners, as nobody approves its last push. A maintainer takes it through a branch of this repository (push its commits to a branch here, open a pull request from that branch and queue that one instead); do not add it to the queue again."
+            exit 1
+          fi
+          echo "Pull request #${pr} is from a branch of this repository, not a fork"
 
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
@@ -1691,11 +1739,18 @@ jobs:
   # summary's Dev-kit checks fails a pull request's run whose changes did
   # not pass. They still count: summary fails the run when this job did not
   # pass, on every event, so a pull request, a merge queue entry and a
-  # release cannot pass with them red. The whole work tree: the unit tests
-  # read the repository as it is.
+  # release cannot pass with them red. But a merge queue entry whose
+  # changes job failed skips them: summary fails it all the same (Dev-kit
+  # checks, and CI checks for the skip), and the queue removes it when
+  # summary reports, which they would only hold up (a fork's entry fails
+  # there at once, "Refuse a fork's queue entry"; 50445862592's changes
+  # failed at 10 minutes, and these would have held it a few more).
+  # CI_MQ_FAST_DROP "off" runs them there too (.github/ci/manifest.yml
+  # switches: has its dates). The whole work tree: the unit tests read the
+  # repository as it is.
   ci-checks:
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !(github.event_name == 'merge_group' && needs.changes.result == 'failure' && vars.CI_MQ_FAST_DROP != 'off') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -2490,7 +2545,9 @@ jobs:
   # repository, in either mode: only those with write access push there.
   # A fork's entry is never trusted and fails here, closed, as does one
   # whose pull request cannot be read: a maintainer takes the change
-  # through a branch of this repository instead. The ruleset keeps an
+  # through a branch of this repository instead. (The changes job's "Refuse
+  # a fork's queue entry" fails a fork's entry sooner, with the same check,
+  # but open where this fails closed.) The ruleset keeps an
   # approval after a push (dismiss_stale_reviews_on_push and
   # require_last_push_approval are off), so a fork could push anything,
   # .github/ or src/, after its review, and the queue has no per-run
@@ -4908,7 +4965,7 @@ jobs:
           # The CI's own checks hold both runtimes back: release.yml signs and
           # publishes on these outputs, not on this job's result. Unlike the
           # jobs above, a skipped ci-checks does not pass (only a cancelled run
-          # skips it).
+          # skips it, or a merge queue entry whose changes job failed).
           CI_CHECKS: ${{ needs.ci-checks.result }}
           # A carried push's anchor and carried jobs, for the log alone.
           ANCHOR: ${{ needs.changes.outputs.win-carry-anchor }}
@@ -4977,17 +5034,26 @@ jobs:
 
       # The CI's own checks (ci-checks) count on every event, as they did
       # when they ran in changes, whose failure skipped every later job:
-      # nothing passes with them red. A skipped ci-checks (its if: is
-      # !cancelled(), so only a cancelled run skips it) fails too. Verdict
-      # folds them into xrt-passed and hrx-passed, which release.yml
-      # publishes on; this step names the cause. After the gate step, so
-      # that step's message shows too when both fail.
+      # nothing passes with them red. A skipped ci-checks fails too: only a
+      # cancelled run skips it (its if: is !cancelled()), or a merge queue
+      # entry whose changes job failed (CI_MQ_FAST_DROP), which this says
+      # instead of blaming the unit tests: the failure is changes' (a fork's
+      # entry, say), which Dev-kit checks names too. Verdict folds them into
+      # xrt-passed and hrx-passed, which release.yml publishes on; this step
+      # names the cause. After the gate step, so that step's message shows
+      # too when both fail.
       - name: CI checks
         if: ${{ !cancelled() }}
         env:
           CI_CHECKS: ${{ needs.ci-checks.result }}
+          CHANGES: ${{ needs.changes.result }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "ci-checks: ${CI_CHECKS}"
+          if [ "${CI_CHECKS}" = skipped ] && [ "${CHANGES}" = failure ] && [ "${EVENT}" = merge_group ]; then
+            echo "::error::ci-checks did not run: the changes job failed on this merge queue entry, which ends its run there (see changes: a fork's entry fails at \"Refuse a fork's queue entry\")"
+            exit 1
+          fi
           if [ "${CI_CHECKS}" != success ]; then
             echo "::error::ci-checks did not pass (${CI_CHECKS}): the CI unit tests or the internal-reference or sampler-default scans failed; see that job"
             exit 1

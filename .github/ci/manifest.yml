@@ -830,6 +830,27 @@ switches:
     delete_by: "2027-02-08"
     note: "cadence or unset (anything but nightly): the nightly runs a HIPEP kind's full tier (the STX Halo's) every full-every-days (7) days, less half a day, and the night after a change to src/common/oga/ or src/include/oga/, to an oga-hipep catalog entry larger than every other kind holds, or that the kind would test on the pr tier (changes.py as a push, hipep_machines.py standby), since its last full run; cancelled, skipped and lost-runner runs and one that failed before its Test step count as not run (a failed case, whatever broke it, counts as run), and any error runs it; a release warns when that run is more than 2 days old; a dispatch, the weekly run, pull requests, the merge queue and pushes are unchanged. nightly: the step is skipped and the full tier runs every night, as before. Roll back (nightly) after a failure only the Halo's full tier found more than a day after its first bad commit, or when a release cannot wait for a fresh full-tier run"
     owner: zaneni6
+  # A merge queue entry that cannot pass, or whose tree will not merge,
+  # stops at once: a fork's entry fails in Build and Test's changes job
+  # ("Refuse a fork's queue entry"), not 9 to 23 minutes later at summary
+  # once every build and ci-checks ran (npu-gate fails it either way, and
+  # stays the gate); ci-checks skips an entry whose changes job failed
+  # (summary fails it through Dev-kit checks and CI checks all the same);
+  # and mq-sweep.yml also sweeps on each push to main, so the runs of the
+  # entries a bypass merge dropped end within about two minutes, not at a
+  # later cron slot. The dates are this change's placeholders: activated,
+  # observe_until and delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_MQ_FAST_DROP -R ROCm/FastFlowLM --body off
+  # (gh workflow disable mq-sweep.yml still stops every sweep).
+  CI_MQ_FAST_DROP:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-28"
+    observe_until: "2027-01-11"
+    delete_by: "2027-01-25"
+    note: "on or unset: a merge_group run whose pull request the API reads as a fork's (its head repository is not this one; a deleted fork's counts) fails in the changes job at once, and a merge_group run whose changes job failed skips ci-checks (summary still fails it); a read error or a queue ref that names no pull request only warns there, and npu-gate, which fails closed, still decides; a fork's own pull request runs as before. mq-sweep.yml also runs on a push to main: one that bypassed the queue looks again for up to 120 s at the runs whose branch was the queue's, by the cron's rules (GRACE_SECONDS; a 404 or another commit), and the queue's own merge looks once. off: a fork's entry fails at npu-gate when summary reports, ci-checks runs on every entry, and mq-sweep sweeps on its cron and by hand only, as before, though each push to main still starts a run, whose job is skipped (it can take a waiting cron run's place in the mq-sweep group). ci_alert.py reads no switch: it tells a fork's pull request to come through a branch of this repository, and reads summary's changes and npu-gate lines as restating those jobs, so a same-repo entry whose changes or npu-gate job only lost its runner goes back into the queue, once per head. Roll back (off) if a push's sweep cancels a live entry's run, or a same-repo entry fails the fork step"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:
