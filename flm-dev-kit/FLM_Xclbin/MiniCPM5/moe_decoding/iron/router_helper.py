@@ -1,6 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
+import numpy as np
 import sys
 import os
 # Add the parent directory to the path so we can import iron as a package
@@ -36,14 +37,20 @@ class router_helper(AIE_CT_IP):
         # same block shape as the router's: 32 experts x 256 inputs, double buffered
         self.w_buffer_0 = aie.buffer(tile=self.ct, datatype=router.weight_ty, name=f"router_helper_w_0_{self.ct_row}_{self.ct_col}")
         self.w_buffer_1 = aie.buffer(tile=self.ct, datatype=router.weight_ty, name=f"router_helper_w_1_{self.ct_row}_{self.ct_col}")
+        # DMA-streamed per-layer router bias (160 fp32) + layer_idx (int32) + 3 pad words on IT5 ch1
+        self.bias_ty = np.ndarray[(model_config.num_experts + 4,), np.dtype[np.uint32]]
+        self.bias_buffer = aie.buffer(tile=self.ct, datatype=self.bias_ty, name=f"router_helper_bias_{self.ct_row}_{self.ct_col}")
         self.w_prod_lock = aie.lock(self.ct, lock_id=0, init=2)
         self.w_cons_lock = aie.lock(self.ct, lock_id=1, init=0)
         self.b_prod_lock = aie.lock(self.ct, lock_id=2, init=0)
+        self.bias_prod_lock = aie.lock(self.ct, lock_id=3, init=1)
+        self.bias_cons_lock = aie.lock(self.ct, lock_id=4, init=0)
 
         self.router_helper = ctx.func("router_helper", [
             router.up_neighbor_hidden_state_in_buffer_ty,
             router.weight_ty, router.weight_ty,
             router.up_neighbor_top_k_expert_score_buffer_ty,
+            self.bias_ty, router.expert_bias_ty, router.layer_ty,
         ])
 
         self.__call__()
@@ -56,6 +63,9 @@ class router_helper(AIE_CT_IP):
                     self.router.ct_hidden_state_in_buffer,
                     self.w_buffer_0, self.w_buffer_1,
                     self.router.ct_top_k_expert_score_local,
+                    self.bias_buffer,
+                    self.router.expert_bias_buffer,
+                    self.router.layer_buffer,
                 )
 
         @aie.mem(self.ct)
@@ -72,20 +82,21 @@ class router_helper(AIE_CT_IP):
                 aie.dma_bd(self.w_buffer_1)
                 lock_release(self.w_cons_lock, value=1)
                 aie.next_bd(block[1])
-            # experts 128..159, direct from IT5 channel 1
+            # direct from IT5 channel 1: first 164 words (bias + layer_idx), then 8 blocks of experts 128..159
             with block[3]:
-                aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[4], chain=block[6])
+                aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[4], chain=block[13])
             with block[4]:
-                lock_acquire(self.b_prod_lock, value=1)
-                aie.dma_bd(self.w_buffer_0)
-                lock_release(self.w_cons_lock, value=1)
+                lock_acquire(self.bias_prod_lock, value=1)
+                aie.dma_bd(self.bias_buffer)
+                lock_release(self.bias_cons_lock, value=1)
                 aie.next_bd(block[5])
-            with block[5]:
-                lock_acquire(self.b_prod_lock, value=1)
-                aie.dma_bd(self.w_buffer_1)
-                lock_release(self.w_cons_lock, value=1)
-                aie.next_bd(block[4])
-            with block[6]:
+            for k in range(8):
+                with block[5 + k]:
+                    lock_acquire(self.b_prod_lock, value=1)
+                    aie.dma_bd(self.w_buffer_0 if (k % 2 == 0) else self.w_buffer_1)
+                    lock_release(self.w_cons_lock, value=1)
+                    aie.next_bd(block[4] if k == 7 else block[6 + k])
+            with block[13]:
                 aie.EndOp()
 
     @property

@@ -20,6 +20,8 @@ constexpr int router_helper_finished_lock = 14;    // set when this tile's logit
 constexpr int w_prod_lock = 0;
 constexpr int w_cons_lock = 1;
 constexpr int b_prod_lock = 2;
+constexpr int bias_prod_lock = 3;
+constexpr int bias_cons_lock = 4;
 
 constexpr int HELPER_FIRST_EXPERT = 64;     // MT5 half 0 is the router's
 constexpr int MT5_EXPERTS = 128;            // MT5 holds 0..127, the rest come direct
@@ -31,18 +33,29 @@ static_assert((NUM_EXPERTS - MT5_EXPERTS) % router_weight_row_block == 0);
 
 extern "C" {
 // Router logits of experts 64 .. NUM_EXPERTS-1, written straight into the
-// router CT's logit buffer. The router does 0..63 from its own stream at the
-// same time.
+// router CT's logit buffer. Also copies DMA-streamed expert_bias + layer_idx
+// into the router CT's shared L1 so host needs zero per-layer router RTP runs.
 void router_helper(
     bf16* AIE_DMA_RESTRICT x_in,                  // the router's copy of x (router memory)
     bfloat16* AIE_DMA_RESTRICT w_block_ping,      // this tile's weight blocks
     bfloat16* AIE_DMA_RESTRICT w_block_pong,
-    float* logits                         // NUM_EXPERTS fp32 (router memory)
+    float* logits,                                // NUM_EXPERTS fp32 (router memory)
+    const uint32_t* AIE_DMA_RESTRICT bias_in,     // [NUM_EXPERTS fp32 | layer_idx | 3 pad]
+    float* expert_bias_out,                       // router CT's expert_bias_buffer
+    int32_t* layer_out                            // router CT's layer_buffer
 )
 {
     static bool is_ping = true;
 
     _up_lock_acquire(router_helper_x_ready_lock);
+    _lock_acquire(bias_cons_lock);
+    const float* bias_f = reinterpret_cast<const float*>(bias_in);
+    for (int e = 0; e < NUM_EXPERTS; e++) {
+        expert_bias_out[e] = bias_f[e];
+    }
+    layer_out[0] = static_cast<int32_t>(bias_in[NUM_EXPERTS]);
+    _lock_release(bias_prod_lock);
+
     int n = 0;
     for (AIE_LOCK_LOOP_CTR i = HELPER_FIRST_EXPERT; i < NUM_EXPERTS; i += router_weight_row_block) {
         for (AIE_LOCK_LOOP_CTR j = 0; j < MODEL_DIM; j += router_weight_col_block) {

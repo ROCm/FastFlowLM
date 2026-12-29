@@ -33,30 +33,46 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     // re-checking them after a kernel rebuild.
     const std::string xclbin_dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
     layer_app_manager = npu->register_xclbin(utils::path_join(xclbin_dir, "moe_layer.xclbin"));
-    lm_head_app_manager = npu->register_xclbin(utils::path_join(xclbin_dir, "lm_head.xclbin"));
+    decode_sw.ensure(layer_app_manager, utils::path_join(xclbin_dir, "minicpm5_decode.switches"));
+    if (decode_sw.ready) {
+        lm_head_app_manager = nullptr;
+    } else {
+        lm_head_app_manager = npu->register_xclbin(utils::path_join(xclbin_dir, "lm_head.xclbin"));
+    }
 #if MINICPM5_MOE_ATTN_ON_NPU || MINICPM5_MOE_MM_ON_NPU
-    // the batched prefill's dequant_mm / attention (one xclbin, see minicpm5_moe_prefill_overlay.hpp)
-    overlay = std::make_unique<minicpm5_moe_prefill_overlay>(npu, utils::path_join(xclbin_dir, "prefill_overlay.xclbin"), desc);
-    pctx->set_overlay(overlay.get());
+    // Fast control-packet switched prefill (mm_acc16s + attn_bfp16 + mc5_moe) when available,
+    // else fall back to prefill_overlay.xclbin (kill switch: MC5_NO_FAST_PREFILL=1).
+    fast_pf = std::make_unique<mc5_fast::fast_prefill_engine>(npu, xclbin_dir, desc);
+    if (!fast_pf->ready) {
+        overlay = std::make_unique<minicpm5_moe_prefill_overlay>(npu, utils::path_join(xclbin_dir, "prefill_overlay.xclbin"), desc);
+        pctx->set_overlay(overlay.get());
+    }
 #endif
     sequence = std::make_unique<minicpm5_moe_npu_sequence>(desc, this->MAX_L);
 
     dense_layer = layer_app_manager->create_app();
     moe_layer = layer_app_manager->create_app();
-    lm_head = lm_head_app_manager->create_app();
+    lm_head = decode_sw.ready ? layer_app_manager->create_app() : lm_head_app_manager->create_app();
     router_rtp.resize(desc.num_hidden_layers);
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
         router_rtp[l] = layer_app_manager->create_app();
     }
-    layer_runlist = layer_app_manager->create_runlist();
+    layer_runlist[0] = layer_app_manager->create_runlist();
+    layer_runlist[1] = layer_app_manager->create_runlist();
+    if (decode_sw.ready) {
+        lm_head_runlist = layer_app_manager->create_runlist();
+        lm_head_cold_runlist = layer_app_manager->create_runlist();
+        decode_owner_tag = reinterpret_cast<uint64_t>(this) ^ 0x4D43354445430001ull;
+    }
 
     // ---- per-layer buffers; sizes come from desc only ----
     const uint32_t N = desc.num_hidden_layers;
     proj_weights.resize(N);
     rms_weights.resize(N);
-    rope_rms_weights.resize(N);
     kv_caches.resize(N);
     router_bias.resize(N);
+    rope_rms_weights[0] = moe_layer.create_bo_buffer<bf16>(desc.get_rope_rms_elems());
+    rope_rms_weights[1] = moe_layer.create_bo_buffer<bf16>(desc.get_rope_rms_elems());
     const size_t kv_elems = desc.get_kv_cache_alloc_elems(this->MAX_L);
     size_t weight_bytes = 0;
     for (uint32_t l = 0; l < N; l++) {
@@ -65,7 +81,6 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         proj_weights[l] = app.create_bo_buffer<u8>(W.proj_bytes);
         rms_weights[l] = app.create_bo_buffer<bf16>(W.rms_bytes / sizeof(bf16));
         weight_bytes += W.proj_bytes + W.rms_bytes;
-        rope_rms_weights[l] = app.create_bo_buffer<bf16>(desc.get_rope_rms_elems());
         // Zeroed once here: the attention reads whole 16-token chunks, so rows past
         // L are read (and masked) and only have to be finite. Rows a token has
         // written stay finite, so nothing has to re-zero them later.
@@ -85,6 +100,22 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
 
     sequence->gen_lm_head_seq(lm_head.seq());
     lm_head_run = lm_head.create_run(logits, lm_head_weights, lm_x);
+    lm_head_x_run = lm_head.create_run(logits, lm_head_weights, x);
+#if !defined(FLM_USE_HRX)
+    if (decode_sw.ready) {
+        // Warm decode window: moe_layer just ran under array_lock, so array is already in moe state.
+        lm_head_runlist.reset();
+        lm_head_runlist.add(decode_sw.run_of("moe_then_lm"));
+        lm_head_runlist.add(lm_head_run);
+        lm_head_runlist.add(decode_sw.run_of("lm_then_moe"));
+        // Cold window (right after prefill_overlay): initialize ctrlpkt routing first.
+        lm_head_cold_runlist.reset();
+        lm_head_cold_runlist.add(decode_sw.run_of("cold_moe"));
+        lm_head_cold_runlist.add(decode_sw.run_of("moe_then_lm"));
+        lm_head_cold_runlist.add(lm_head_run);
+        lm_head_cold_runlist.add(decode_sw.run_of("lm_then_moe"));
+    }
+#endif
 
     LOG_VERBOSE(1, "minicpm5_moe_npu: MAX_L " << this->MAX_L << ", KV cache " << (kv_elems * sizeof(bf16) * N >> 20) << " MB, weights "
                 << (weight_bytes >> 20) << " MB");
@@ -120,8 +151,15 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
         }
         proj_weights[l].sync_to_device();
         rms_weights[l].sync_to_device();
-        rope_rms_weights[l].sync_to_device();
+        if (fast_pf && fast_pf->ready) fast_pf->load_layer_weights((int)l, q4nx);
     }
+    router_rtp_runs.clear();
+    router_rtp_runs.reserve(desc.num_hidden_layers);
+    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
+        router_rtp_runs.push_back(router_rtp[l].create_run());
+    }
+    rope_rms_weights[0].sync_to_device();
+    rope_rms_weights[1].sync_to_device();
 
     // the lm_head kernel reads the final norm weight from the second half of its x buffer
     {
@@ -129,6 +167,8 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
         q4nx.load_weights(final_norm, "model.norm.weight");
         memcpy(lm_x.data() + desc.D, final_norm.data(), desc.D * sizeof(bf16));
         lm_x.sync_to_device();
+        memcpy(x.data() + desc.D, final_norm.data(), desc.D * sizeof(bf16));
+        x.sync_to_device();
     }
     desc.load_lm_head(q4nx, lm_head_weights);
     lm_head_weights.sync_to_device();
@@ -141,97 +181,156 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
     clear_context();
 }
 
-void minicpm5_moe_npu::Impl::_set_rope(int pos) {
+void minicpm5_moe_npu::Impl::_set_rope(int pos, int slot) {
     const uint32_t half = desc.RoPE_DIM / 2;
-    std::vector<bf16> cos_sin(desc.RoPE_DIM);
+    bf16* dst = rope_rms_weights[slot].data();
     for (uint32_t i = 0; i < half; i++) {
         // fp32 angle, as transformers computes it (inv_freq fp32 * position fp32)
         const float angle = desc.inv_freq[i] * (float)pos;
-        cos_sin[i] = (bf16)std::cos(angle);
-        cos_sin[i + half] = (bf16)std::sin(angle);
+        dst[i] = (bf16)std::cos(angle);
+        dst[i + half] = (bf16)std::sin(angle);
     }
-    // every layer has its own buffer (a run binds its own BOs)
-    for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
-        memcpy(rope_rms_weights[l].data(), cos_sin.data(), desc.RoPE_DIM * sizeof(bf16));
-        rope_rms_weights[l].sync_to_device();
-    }
+    rope_rms_weights[slot].sync_to_device();
 }
 
-/// L = tokens already in the cache; prepares the runs for the token at position L
-void minicpm5_moe_npu::Impl::set_context_length(int L) {
-    current_context_length = L;
-    // The one rule the rest of this engine leans on: rows at or past the context are
-    // zero. Both attentions read whole rounds, so they reach past the last real key
-    // (prefill a 128-row round, decode a 16-row chunk), and the kernels do not keep
-    // those rows out of the answer -- as every other engine here already documents
-    // (kv_rows_state.hpp, qwen3_6_moe_npu.cpp). qwen3_6 wipes the whole cache on every
-    // clear; we only have to clean what has actually been written, which is what
-    // dirty_rows tracks. Growing the context needs nothing: those rows were zero and
-    // are being filled. Shrinking it (a clear, a restore, a slot written back) is where
-    // another conversation's rows would be left exposed.
-    // Callers set the length after the rows are in place, so afterwards exactly the
-    // first `want` rows hold K/V either way, whether we just grew or just cleaned.
-    const size_t want = (size_t)std::max(L, 0);
-    if (want < dirty_rows) {
-        kv_rows_zero(kv_caches, kv_layout(), want, dirty_rows);
-    }
-    dirty_rows = want;
-    // a full cache has no next call to prepare: that call would write row L, past
-    // the cache. forward() / prefill() refuse to run then.
-    if (L >= (int)MAX_L) return;
-
+void minicpm5_moe_npu::Impl::_prepare_slot(int L, int slot, bool with_lm) {
     const host_clock::time_point t0 = host_clock::now();
+    // Router bias + layer_idx are DMA-streamed on IT5 ch1 inside gen_layer_seq,
+    // so no per-layer router_rtp run is needed (MC5_USE_ROUTER_RTP=1 restores legacy).
+    static const bool use_router_rtp = std::getenv("MC5_USE_ROUTER_RTP") != nullptr;
     sequence->gen_layer_seq(dense_layer.seq(), L + 1, desc.dense);
     sequence->gen_layer_seq(moe_layer.seq(), L + 1, desc.moe);
     const host_clock::time_point t1 = host_clock::now();
-    // the runs hold the sequence's kernel object, so they are rebuilt with it
-    // (the first create_run after a sequence change also assembles its ELF)
-    layer_runlist.reset();
+    layer_runlist[slot].reset();
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
-        layer_runlist.add(router_rtp[l].create_run());
-        layer_runlist.add(_layer_app(l).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[l], kv_caches[l]));
+        if (use_router_rtp) {
+#if !defined(FLM_USE_HRX)
+            layer_runlist[slot].add(router_rtp_runs[l]);
+#else
+            layer_runlist[slot].add(router_rtp[l].create_run());
+#endif
+        }
+        layer_runlist[slot].add(_layer_app(l).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[slot], kv_caches[l]));
     }
+#if !defined(FLM_USE_HRX)
+    if (with_lm && decode_sw.ready) {
+        layer_runlist[slot].add(decode_sw.run_of("moe_then_lm"));
+        layer_runlist[slot].add(lm_head_x_run);
+        layer_runlist[slot].add(decode_sw.run_of("lm_then_moe"));
+        slot_has_lm[slot] = true;
+    } else {
+        slot_has_lm[slot] = false;
+    }
+#else
+    (void)with_lm;
+    slot_has_lm[slot] = false;
+#endif
     const host_clock::time_point t2 = host_clock::now();
-    _set_rope(L);
+    _set_rope(L, slot);
     if (time_host) {
         std::cout << "[minicpm5_moe time] L " << L << ": sequences " << us_between(t0, t1) << " us, runs (+ ELF) "
                   << us_between(t1, t2) << " us, rope " << us_between(t2, host_clock::now()) << " us" << std::endl;
     }
 }
 
+/// L = tokens already in the cache; prepares the runs for the token at position L
+void minicpm5_moe_npu::Impl::set_context_length(int L) {
+    current_context_length = L;
+    const size_t want = (size_t)std::max(L, 0);
+    if (want < dirty_rows) {
+        kv_rows_zero(kv_caches, kv_layout(), want, dirty_rows);
+    }
+    dirty_rows = want;
+    if (L >= (int)MAX_L) return;
+    static const bool no_fused = std::getenv("MC5_NO_FUSED_DECODE") != nullptr;
+    _prepare_slot(L, active_slot, decode_sw.ready && !no_fused);
+}
+
 void minicpm5_moe_npu::Impl::_run_layers(int id) {
     if (current_context_length >= (int)MAX_L) {
         throw std::runtime_error("minicpm5_moe_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
     }
+    if (slot_has_lm[active_slot]) {
+        _prepare_slot(current_context_length, active_slot, false);
+    }
     const host_clock::time_point t0 = host_clock::now();
     embedding->forward(id, x);
-    x.sync_to_device();
+    x.sync_to_device_bytes(desc.D * sizeof(bf16));
     // the two contexts do not order against each other: wait for the layers before the lm_head
     const host_clock::time_point t1 = host_clock::now();
-    layer_runlist.execute();
-    flm::npu::wait_for_completion(layer_runlist, "minicpm5_moe layer runlist");
+    layer_runlist[active_slot].execute();
+    flm::npu::wait_for_completion(layer_runlist[active_slot], "minicpm5_moe layer runlist");
     if (time_host) {
         std::cout << "[minicpm5_moe time] embed " << us_between(t0, t1) << " us, layer runlist "
                   << us_between(t1, host_clock::now()) << " us" << std::endl;
     }
 }
 
-void minicpm5_moe_npu::Impl::_start_lm_head() {
-    x.sync_from_device();
+void minicpm5_moe_npu::Impl::_start_lm_head(bool use_warm) {
+    x.sync_from_device_bytes(desc.D * sizeof(bf16));
     memcpy(lm_x.data(), x.data(), desc.D * sizeof(bf16));
-    lm_x.sync_to_device();
-    lm_head_run.start();
+    lm_x.sync_to_device_bytes(desc.D * sizeof(bf16));
+    if (decode_sw.ready) {
+        static const bool always_cold = std::getenv("MC5_DECODE_ALWAYS_COLD") != nullptr;
+        last_lm_was_warm = use_warm && !always_cold;
+        if (last_lm_was_warm) {
+            lm_head_runlist.execute();
+        } else {
+            lm_head_cold_runlist.execute();
+        }
+    } else {
+        lm_head_run.start();
+    }
 }
 
 void minicpm5_moe_npu::Impl::_finish_lm_head() {
-    flm::npu::wait_for_completion(lm_head_run, "minicpm5_moe lm_head");
+    if (decode_sw.ready) {
+        flm::npu::wait_for_completion(last_lm_was_warm ? lm_head_runlist : lm_head_cold_runlist,
+                                      "minicpm5_moe lm_head switch runlist");
+        decode_lanes_warm = true;
+    } else {
+        flm::npu::wait_for_completion(lm_head_run, "minicpm5_moe lm_head");
+    }
     logits.sync_from_device();
 }
 
 buffer<bf16> minicpm5_moe_npu::Impl::forward(int id) {
+    std::unique_ptr<mc5::array_lock> alock;
+    if (decode_sw.ready) alock = std::make_unique<mc5::array_lock>(decode_owner_tag);
+    static const bool no_fused = std::getenv("MC5_NO_FUSED_DECODE") != nullptr;
+    static const bool always_cold = std::getenv("MC5_DECODE_ALWAYS_COLD") != nullptr;
+    const bool use_warm = decode_sw.ready && decode_lanes_warm && alock && alock->same_owner && !always_cold;
+
+#if !defined(FLM_USE_HRX)
+    if (use_warm && !no_fused && slot_has_lm[active_slot]) {
+        if (current_context_length >= (int)MAX_L) {
+            throw std::runtime_error("minicpm5_moe_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
+        }
+        const host_clock::time_point t0 = host_clock::now();
+        embedding->forward(id, x);
+        x.sync_to_device_bytes(desc.D * sizeof(bf16));
+        const int cur = active_slot;
+        const int nxt = cur ^ 1;
+        layer_runlist[cur].execute();
+        // Overlap next token's sequence/ELF build + RoPE sync into the alternate slot
+        current_context_length += 1;
+        dirty_rows = std::max<size_t>(dirty_rows, (size_t)current_context_length);
+        if (current_context_length < (int)MAX_L) {
+            _prepare_slot(current_context_length, nxt, true);
+        }
+        flm::npu::wait_for_completion(layer_runlist[cur], "minicpm5_moe fused decode runlist");
+        logits.sync_from_device();
+        active_slot = nxt;
+        if (time_host) {
+            std::cout << "[minicpm5_moe time] fused decode token " << us_between(t0, host_clock::now()) << " us" << std::endl;
+        }
+        return logits_valid;
+    }
+#endif
+
     _run_layers(id);
     const host_clock::time_point t0 = host_clock::now();
-    _start_lm_head();
+    _start_lm_head(use_warm);
     // the next token's sequences are built while the lm_head runs (it touches none of them)
     set_context_length(current_context_length + 1);
     _finish_lm_head();
@@ -273,12 +372,13 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
     // the decode buffers, which the prefill reads (weights) and writes (KV cache) in place
     std::vector<minicpm5_moe_layer_buffers> layers(desc.num_hidden_layers);
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
-        layers[l] = {&proj_weights[l], &rms_weights[l], &rope_rms_weights[l], &kv_caches[l], &router_bias[l]};
+        layers[l] = {&proj_weights[l], &rms_weights[l], &rope_rms_weights[0], &kv_caches[l], &router_bias[l]};
     }
 
     // decode / lm_head ran since the last prefill (or nothing did yet): the overlay's
     // configuration is gone, its first run writes all of it again
     if (overlay) overlay->invalidate();
+    decode_lanes_warm = false;
 
     const int total = (int)ids.size();
     const int D = desc.D;
@@ -292,18 +392,34 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
         for (int i = 0; i < n; i++) {
             memcpy(x.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[c0 + i] * D, D * sizeof(bf16));
         }
-        pctx->forward(x.data(), n, current_context_length, layers, MAX_L);
+        if (fast_pf && fast_pf->ready) {
+            fast_pf->forward(x.data(), n, current_context_length, layers, MAX_L);
+        } else {
+            pctx->forward(x.data(), n, current_context_length, layers, MAX_L);
+        }
         current_context_length += n;
         last_rows = n;
     }
 
     // the last token's hidden state -> lm_head; the decode sequences for the next
     // position are built while it runs
+    std::unique_ptr<mc5::array_lock> alock;
+    if (decode_sw.ready) alock = std::make_unique<mc5::array_lock>(decode_owner_tag);
     memcpy(lm_x.data(), x.data() + (size_t)(last_rows - 1) * D, D * sizeof(bf16));
-    lm_x.sync_to_device();
-    lm_head_run.start();
+    lm_x.sync_to_device_bytes(D * sizeof(bf16));
+    if (decode_sw.ready) {
+        last_lm_was_warm = false;
+        lm_head_cold_runlist.execute();
+    } else {
+        lm_head_run.start();
+    }
     set_context_length(current_context_length);
-    _finish_lm_head();
+    if (decode_sw.ready) {
+        flm::npu::wait_for_completion(lm_head_cold_runlist, "minicpm5_moe lm_head cold switch runlist");
+        logits.sync_from_device();
+    } else {
+        _finish_lm_head();
+    }
     return logits_valid;
 }
 
@@ -352,8 +468,8 @@ int minicpm5_moe_npu::Impl::restore() {
 /// kv_block_offset().
 kv_row_layout minicpm5_moe_npu::Impl::kv_layout() const {
     kv_row_layout l;
-    l.DK = desc.DK;
-    l.DV = desc.DV;
+    l.DK = desc.model_kv_heads * desc.DH;
+    l.DV = desc.model_kv_heads * desc.DH;
     l.striped = true;
     l.k47 = desc.kv_block_offset(1, 0, MAX_L);   // K column 1
     l.v03 = desc.kv_block_offset(0, 1, MAX_L);   // V column 0

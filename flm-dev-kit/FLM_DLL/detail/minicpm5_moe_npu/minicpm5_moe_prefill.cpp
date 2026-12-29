@@ -259,7 +259,7 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
     kv.base = buf.kv_cache->data();
     kv.MAX_L = MAX_L;
     kv.DH = desc.DH;
-    kv.heads_per_col = desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS;
+    kv.heads_per_col = desc.model_kv_heads / minicpm5_moe_desc::ATTN_COLS;
     // rows before pos0 may have come from the NPU: see them before writing ours
     if (pos0 > 0) buf.kv_cache->sync_from_device();
     lap(stage_us[S_SYNC], t);
@@ -276,7 +276,7 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
     if (attn_on_npu) {
         overlay->attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, *buf.kv_cache);
     } else {
-        attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads);
+        attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc.num_heads, desc.model_kv_heads);
     }
     lap(stage_us[S_ATTN], t);
     attn_gate(attn_out.data(), kvq_out.data(), L, desc);

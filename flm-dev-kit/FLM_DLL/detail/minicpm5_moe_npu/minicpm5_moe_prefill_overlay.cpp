@@ -565,7 +565,7 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
         if (it == attn_runs.end()) {
             npu_app app = mgr->create_app();
             gen_attn_seq(app.seq(), configured, attn_pos0, attn_L_pad, attn_MAX_L, desc.DH, desc.num_heads,
-                         desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS);
+                         desc.model_kv_heads, desc.model_kv_heads / minicpm5_moe_desc::ATTN_COLS);
             it = attn_runs.emplace(configured, std::move(app)).first;
         }
         return it->second.run_for_state(o_buf, q_buf, kv_cache);

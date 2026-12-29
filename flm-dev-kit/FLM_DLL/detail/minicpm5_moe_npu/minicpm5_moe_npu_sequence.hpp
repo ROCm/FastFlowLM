@@ -43,7 +43,8 @@ public:
 
     /// \param L tokens in the cache after this call (the new token is row L - 1)
     /// \param W the layer kind's buffer layout (desc.dense or desc.moe)
-    void gen_layer_seq(npu_sequence* seq, int L, const minicpm5_moe_layer_def& W);
+    void gen_layer_seq(npu_sequence* seq, int L, const minicpm5_moe_layer_def& W,
+                       int layer_idx = -1, const std::vector<float>* bias = nullptr);
     /// \brief the router's layer number and fp32 expert bias, for one layer
     void gen_router_rtp_seq(npu_sequence* seq, int layer_idx, const std::vector<float>& bias);
     void gen_lm_head_seq(npu_sequence* seq);

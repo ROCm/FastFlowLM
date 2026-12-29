@@ -104,10 +104,11 @@ inline void rope_store_kv(bf16* kvqg, int L, const minicpm5_moe_desc& desc, cons
             const float* c = rope.cos_t.data() + (size_t)l * half;
             const float* s = rope.sin_t.data() + (size_t)l * half;
             bf16* row = kvqg + (size_t)l * stride;
-            for (uint32_t h = 0; h < desc.num_kv_heads; h++) {
-                head_rope(row + h * DH, half, c, s);
-                memcpy(kv.row(0, h, pos0 + l), row + h * DH, DH * sizeof(bf16));
-                memcpy(kv.row(1, h, pos0 + l), row + desc.DK + h * DH, DH * sizeof(bf16));
+            const uint32_t dup = desc.num_kv_heads / desc.model_kv_heads;
+            for (uint32_t h = 0; h < desc.model_kv_heads; h++) {
+                head_rope(row + (h * dup) * DH, half, c, s);
+                memcpy(kv.row(0, h, pos0 + l), row + (h * dup) * DH, DH * sizeof(bf16));
+                memcpy(kv.row(1, h, pos0 + l), row + desc.DK + (h * dup) * DH, DH * sizeof(bf16));
             }
             for (uint32_t h = 0; h < desc.num_heads; h++) head_rope(row + desc.DK + desc.DV + h * DH, half, c, s);
         }
@@ -192,39 +193,126 @@ inline void add_rows_f32(bf16* x, const float* y, size_t n) {
 ///        each block input-major with its 32 experts adjacent)
 /// \note Rows go 8 at a time, so each weight vector is loaded once per 8 rows; every
 ///       logit is still one chain of fmas over d in order, as with one row at a time.
+#if defined(__GNUC__) && defined(__x86_64__)
+// Pre-pack router weights [E/32][D/256][256][32] bf16 -> [E/32][D/256][128 pairs][2 halves][16 experts x 2 bf16]
+// so router_logits_bf16_prepacked needs zero unpack/shuffle instructions in its inner loop!
+inline void prepack_router_w_bf16(const bf16* w, uint16_t* dst, int D, int E) {
+    constexpr int ROW = minicpm5_moe_desc::ROUTER_ROW_BLOCK, COL = minicpm5_moe_desc::ROUTER_COL_BLOCK;
+    const int n_eb = E / ROW, n_db = D / COL;
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(w);
+    uint16_t* out = dst;
+    for (int eb = 0; eb < n_eb; eb++) {
+        for (int db = 0; db < n_db; db++) {
+            const uint16_t* blk = src + ((size_t)eb * n_db + db) * ROW * COL;
+            for (int d = 0; d < COL; d += 2) {
+                for (int e = 0; e < 16; e++) {
+                    *out++ = blk[d * ROW + e];
+                    *out++ = blk[(d + 1) * ROW + e];
+                }
+                for (int e = 16; e < 32; e++) {
+                    *out++ = blk[d * ROW + e];
+                    *out++ = blk[(d + 1) * ROW + e];
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512bf16")))
+inline void router_logits_bf16_prepacked_range(float* logits, const bf16* x, const uint16_t* wp, int L, int D, int E, int64_t st0, int64_t st1) {
+    constexpr int ROW = minicpm5_moe_desc::ROUTER_ROW_BLOCK, COL = minicpm5_moe_desc::ROUTER_COL_BLOCK;
+    constexpr int R = 8;
+    const int n_eb = E / ROW, n_db = D / COL;
+    alignas(64) uint32_t xp[R * (COL / 2)];
+    alignas(64) float acc[R * 160];
+    for (int st = (int)st0; st < (int)st1; st++) {
+        const int l0 = st * R, rows = std::min(R, L - l0);
+        std::memset(acc, 0, sizeof(acc));
+        for (int db = 0; db < n_db; db++) {
+            for (int r = 0; r < R; r++) {
+                const uint32_t* xr = reinterpret_cast<const uint32_t*>(x + (size_t)(l0 + std::min(r, rows - 1)) * D + db * COL);
+                std::memcpy(xp + r * (COL / 2), xr, (COL / 2) * sizeof(uint32_t));
+            }
+            for (int eb = 0; eb < n_eb; eb++) {
+                __m512 a0[R], a1[R];
+                for (int r = 0; r < R; r++) {
+                    a0[r] = _mm512_load_ps(acc + r * 160 + eb * ROW);
+                    a1[r] = _mm512_load_ps(acc + r * 160 + eb * ROW + 16);
+                }
+                const uint16_t* blk = wp + ((size_t)eb * n_db + db) * ROW * COL;
+                for (int dp = 0; dp < COL / 2; dp++) {
+                    const __m512bh bw0 = reinterpret_cast<__m512bh>(_mm512_loadu_si512(blk + dp * 64));
+                    const __m512bh bw1 = reinterpret_cast<__m512bh>(_mm512_loadu_si512(blk + dp * 64 + 32));
+                    for (int r = 0; r < R; r++) {
+                        const __m512bh xv = reinterpret_cast<__m512bh>(_mm512_set1_epi32((int)xp[r * (COL / 2) + dp]));
+                        a0[r] = _mm512_dpbf16_ps(a0[r], xv, bw0);
+                        a1[r] = _mm512_dpbf16_ps(a1[r], xv, bw1);
+                    }
+                }
+                for (int r = 0; r < R; r++) {
+                    _mm512_store_ps(acc + r * 160 + eb * ROW, a0[r]);
+                    _mm512_store_ps(acc + r * 160 + eb * ROW + 16, a1[r]);
+                }
+            }
+        }
+        for (int r = 0; r < rows; r++) {
+            std::memcpy(logits + (size_t)(l0 + r) * E, acc + r * 160, (size_t)E * sizeof(float));
+        }
+    }
+}
+
+inline void router_logits_bf16_prepacked(float* logits, const bf16* x, const uint16_t* wp, int L, int D, int E) {
+    constexpr int R = 8;
+    const int steps = (L + R - 1) / R;
+    prefill_pool().run(steps, [&](int64_t st0, int64_t st1, int) {
+        router_logits_bf16_prepacked_range(logits, x, wp, L, D, E, st0, st1);
+    });
+}
+#endif
+
 inline void router_logits(float* logits, const bf16* x, const bf16* w, int L, int D, int E) {
     constexpr int ROW = minicpm5_moe_desc::ROUTER_ROW_BLOCK, COL = minicpm5_moe_desc::ROUTER_COL_BLOCK;
     static_assert(ROW == 32, "two 16-lane accumulators per expert block");
-    constexpr int R = 8;   // rows per step: 16 accumulators
+    // L1-resident K-tiling: keep [R x 256] fp32 x-tile (8 KB) in L1D and accumulate all E=160 experts per tile
+    constexpr int R = 8;
     const int steps = (L + R - 1) / R;
+    const int n_eb = E / ROW;
     prefill_pool().run(steps, [&](int64_t st0, int64_t st1, int) {
-        std::vector<float> xf((size_t)R * D);
+        alignas(64) float xt[R * COL];
+        alignas(64) float acc[R * 160];
         for (int st = (int)st0; st < (int)st1; st++) {
             const int l0 = st * R, rows = std::min(R, L - l0);
-            // fp32 rows (a short last step repeats its last row; those logits are dropped)
-            for (int r = 0; r < R; r++) {
-                const bf16* xr = x + (size_t)(l0 + std::min(r, rows - 1)) * D;
-                for (int d = 0; d < D; d += 16) _mm512_storeu_ps(xf.data() + (size_t)r * D + d, load_bfloat16_to_m512(xr + d));
-            }
-            for (int eb = 0; eb < E; eb += ROW) {
-                // 32 experts = two vectors; each input value scales one row of the block
-                __m512 a0[R], a1[R];
-                for (int r = 0; r < R; r++) a0[r] = a1[r] = _mm512_setzero_ps();
-                for (int db = 0; db < D; db += COL) {
-                    const bf16* blk = w + ((size_t)(eb / ROW) * (D / COL) + db / COL) * ROW * COL;
+            std::memset(acc, 0, sizeof(acc));
+            for (int db = 0; db < D; db += COL) {
+                for (int r = 0; r < R; r++) {
+                    const bf16* xr = x + (size_t)(l0 + std::min(r, rows - 1)) * D + db;
+                    float* xd = xt + (size_t)r * COL;
+                    for (int d = 0; d < COL; d += 16) _mm512_store_ps(xd + d, load_bfloat16_to_m512(xr + d));
+                }
+                for (int eb = 0; eb < n_eb; eb++) {
+                    __m512 a0[R], a1[R];
+                    for (int r = 0; r < R; r++) {
+                        a0[r] = _mm512_load_ps(acc + r * 160 + eb * ROW);
+                        a1[r] = _mm512_load_ps(acc + r * 160 + eb * ROW + 16);
+                    }
+                    const bf16* blk = w + ((size_t)eb * (D / COL) + db / COL) * ROW * COL;
                     for (int d = 0; d < COL; d++) {
-                        const __m512 w0 = load_bfloat16_to_m512(blk + d * ROW), w1 = load_bfloat16_to_m512(blk + d * ROW + 16);
+                        const __m512 w0 = load_bfloat16_to_m512(blk + d * ROW);
+                        const __m512 w1 = load_bfloat16_to_m512(blk + d * ROW + 16);
                         for (int r = 0; r < R; r++) {
-                            const __m512 xv = _mm512_set1_ps(xf[(size_t)r * D + db + d]);
+                            const __m512 xv = _mm512_set1_ps(xt[(size_t)r * COL + d]);
                             a0[r] = _mm512_fmadd_ps(xv, w0, a0[r]);
                             a1[r] = _mm512_fmadd_ps(xv, w1, a1[r]);
                         }
                     }
+                    for (int r = 0; r < R; r++) {
+                        _mm512_store_ps(acc + r * 160 + eb * ROW, a0[r]);
+                        _mm512_store_ps(acc + r * 160 + eb * ROW + 16, a1[r]);
+                    }
                 }
-                for (int r = 0; r < rows; r++) {
-                    _mm512_storeu_ps(logits + (size_t)(l0 + r) * E + eb, a0[r]);
-                    _mm512_storeu_ps(logits + (size_t)(l0 + r) * E + eb + 16, a1[r]);
-                }
+            }
+            for (int r = 0; r < rows; r++) {
+                std::memcpy(logits + (size_t)(l0 + r) * E, acc + r * 160, (size_t)E * sizeof(float));
             }
         }
     });
@@ -243,23 +331,39 @@ struct expert_task {
 inline std::vector<expert_task> route(const float* logits, const std::vector<float>& bias, int L, int E, int top_k, float scaling) {
     std::vector<int> ids((size_t)L * top_k);
     std::vector<float> wts((size_t)L * top_k);
+    const float* sig_lut = sigmoid_bf16_table();
     prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
-        std::vector<float> score(E), choice(E);
-        std::vector<int> order(E);
+        alignas(64) float score_s[256], choice_s[256];
+        int order_s[256];
+        std::vector<float> score_d, choice_d;
+        std::vector<int> order_d;
+        float* score = (E <= 256) ? score_s : (score_d.resize(E), score_d.data());
+        float* choice = (E <= 256) ? choice_s : (choice_d.resize(E), choice_d.data());
+        int* order = (E <= 256) ? order_s : (order_d.resize(E), order_d.data());
         for (int64_t l = l0; l < l1; l++) {
-            for (int e = 0; e < E; e++) {
-                score[e] = 1.0f / (1.0f + std::exp(-logits[(size_t)l * E + e]));
+            const float* lr = logits + (size_t)l * E;
+            int e = 0;
+            for (; e + 16 <= E; e += 16) {
+                const __m512 lv = _mm512_loadu_ps(lr + e);
+                const __m512i bi = bf16_bits(lv);
+                const __m512 sv = _mm512_i32gather_ps(bi, sig_lut, 4);
+                _mm512_storeu_ps(score + e, sv);
+                _mm512_storeu_ps(choice + e, _mm512_add_ps(sv, _mm512_loadu_ps(bias.data() + e)));
+            }
+            for (; e < E; e++) {
+                score[e] = 1.0f / (1.0f + std::exp(-lr[e]));
                 choice[e] = score[e] + bias[e];
             }
-            std::iota(order.begin(), order.end(), 0);
-            std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
+            for (int i = 0; i < E; i++) order[i] = i;
+            std::partial_sort(order, order + top_k, order + E, [&](int a, int b) {
                 return choice[a] > choice[b] || (choice[a] == choice[b] && a < b);
             });
             float sum = 0.0f;
             for (int k = 0; k < top_k; k++) sum += score[order[k]];
+            const float inv_sum = scaling / (sum + 1e-20f);
             for (int k = 0; k < top_k; k++) {
                 ids[(size_t)l * top_k + k] = order[k];
-                wts[(size_t)l * top_k + k] = score[order[k]] / (sum + 1e-20f) * scaling;
+                wts[(size_t)l * top_k + k] = score[order[k]] * inv_sum;
             }
         }
     });
