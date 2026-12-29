@@ -5214,6 +5214,9 @@ class Build(unittest.TestCase):
         ".github/script/ci/changes.py": "selects the jobs and suites a change runs",
         ".github/script/ci/ci_select.py": "the shadow selector; reads .github/ci/manifest.yml to decide what runs",
         ".github/script/ci/platform_hunks.py": "ci_select.py's Windows-hunk detector; a docstring names the manifest",
+        ".github/script/ci/npu_scope.py": "the NPU scope: picks the NPU test jobs and suites a run leaves out; "
+                                          "names the manifest and the per-OS ASR expectations as paths a change "
+                                          "may touch",
         ".github/script/ci/devkit_swap.py": "selects what a dev-kit swap commit may touch",
         ".github/script/ci/devkit_xclbin_plan.py": "selects the xclbins a change rebuilds",
         ".github/script/ci/devkit_check.py": "checks dev-kit sources; reads no NO_BINARY file",

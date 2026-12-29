@@ -1,0 +1,910 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""The NPU scope (npu_scope.py, Build and Test's changes step "NPU scope"):
+the common rule, the decider rule, the opt-in, how it fails open, what it
+writes, and the workflow's wiring of its inputs and outputs. Each gate's
+own rules are in a class of its own below, beside the shared rule it
+builds on.
+
+A throwaway repository holds a copy of build-and-test.yml and a few files,
+so the scope reads a real diff with real git, as the changes job does.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import changes  # noqa: E402
+import npu_scope as ns  # noqa: E402
+import test_merge_queue as tmq  # noqa: E402
+
+REPO = HERE.parents[2]
+WORKFLOW = REPO / changes.BUILD_AND_TEST
+GIT = shutil.which("git")
+BASH = shutil.which("bash")
+JQ = shutil.which("jq")
+REPOSITORY = "ROCm/FastFlowLM"
+
+
+class Repo:
+    """A throwaway repository: commit() writes files (None deletes one) on
+    the branch checked out and returns the new commit; branch() starts a
+    branch at a commit."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.path), "-c", "user.name=t", "-c", "user.email=t@t",
+                               "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, files: dict, message: str = "change") -> str:
+        for name, text in files.items():
+            path = self.path / name
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8", newline="\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def branch(self, at: str) -> None:
+        self.git("checkout", "-q", "--detach", at)
+
+
+def edit(text: str, old: str, new: str) -> str:
+    """text with old, which it holds once, replaced by new."""
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+def scope_args(**kw):
+    """npu_scope.py's arguments, as the changes job gives them (keyword
+    names with _ for -)."""
+    argv = []
+    for key, value in kw.items():
+        if value is True:
+            argv.append(f"--{key.replace('_', '-')}")
+        elif value is not None:
+            argv += [f"--{key.replace('_', '-')}", value]
+    return ns.parser().parse_args(argv)
+
+
+REFS = {"pull_request": "refs/pull/7/merge", "merge_group": tmq.QUEUE_REF, "push": "refs/heads/main",
+        "schedule": "refs/heads/main", "workflow_dispatch": "refs/heads/main"}
+BASE_TREE = {
+    "README.md": "# FastFlowLM\n",
+    "src/server/server.cpp": "int serve() { return 0; }\n",
+    "src/common/AutoModel/modeling_qwen3.cpp": "int qwen3() { return 3; }\n",
+    ".github/script/ci/tool.py": "x = 1\n",
+}
+
+
+@unittest.skipUnless(GIT, "needs git")
+class Fixture(unittest.TestCase):
+    """One repository per class: base holds BASE_TREE, the class's TREE and
+    build-and-test.yml; change() commits files on top of base."""
+
+    TREE: dict = {}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.repo = Repo(Path(cls.tmp.name))
+        cls.workflow = tmq.read(WORKFLOW)
+        cls.base = cls.repo.commit({**BASE_TREE, **cls.TREE, changes.BUILD_AND_TEST: cls.workflow}, "base")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def change(self, files: dict) -> str:
+        self.repo.branch(self.base)
+        return self.repo.commit(files)
+
+    def args(self, head: str = "", event: str = "pull_request", **kw):
+        values = {"event": event, "ref": REFS.get(event, ""), "same_repo": "true", "release": "false",
+                  "base": self.base, "head": head or self.base, "repo": str(self.repo.path),
+                  "repository": REPOSITORY, "suites": "all", "hrx_suites": "chat,prefix_cache", "source": "false",
+                  "windows": "false", "windows_variants": "", "pr_read": "true"}
+        values.update(kw)
+        return scope_args(**values)
+
+    def scope(self, head: str = "", event: str = "pull_request", gates=None, api=None, **kw) -> tuple:
+        """(why no gate may cut, results, outputs) of npu_scope on head."""
+        args = self.args(head, event, **kw)
+        return ns.run_gates(args, ns.Change(args, api), gates)
+
+
+def probe(outputs: dict = None, raises: Exception = None) -> ns.Gate:
+    """A gate that cuts (its outputs) whenever it is asked, or raises."""
+    def decide(change):
+        if raises:
+            raise raises
+        return ns.Verdict(dict(outputs or {"win-hrx-runs": "false"}), True, "probe cut", "probe notice")
+    return ns.Gate("probe", tuple(outputs or {"win-hrx-runs": "false"}), "win_hrx_gate", "CI_WIN_HRX_GATE", "off",
+                   decide)
+
+
+class CommonRule(Fixture):
+    """A gate cuts on a pull request from a branch of this repository, a
+    merge queue entry and a push to main whose changed files are known, and
+    on nothing else."""
+
+    def test_events(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 1; }\n"})
+        for event, kw, cuts in (
+                ("pull_request", {}, True),
+                ("pull_request", {"same_repo": "false"}, False),
+                ("pull_request", {"same_repo": ""}, False),
+                ("pull_request", {"release": "true"}, False),
+                ("merge_group", {}, True),
+                ("push", {}, True),
+                ("push", {"ref": "refs/heads/other"}, False),
+                # release.yml calls Build and Test on a tag's push: no base, a release.
+                ("push", {"ref": "refs/tags/v1.0.18", "base": "", "release": "true"}, False),
+                ("push", {"ref": "refs/tags/v1.0.18", "base": "0" * 40}, False),
+                ("schedule", {}, False),
+                ("workflow_dispatch", {}, False),
+                ("", {}, False)):
+            with self.subTest(event=event, **kw):
+                why_not, results, outputs = self.scope(head, event, gates=[probe()], **kw)
+                self.assertEqual(bool(not why_not), cuts, why_not)
+                self.assertEqual(outputs["win-hrx-runs"], "false" if cuts else "true")
+                self.assertEqual(results[0][1].cut, cuts)
+        why_not, _, _ = self.scope(head, "pull_request", gates=[probe()], same_repo="false")
+        self.assertIn("fork", why_not)
+        why_not, _, _ = self.scope(head, "workflow_dispatch", gates=[probe()])
+        self.assertIn("workflow_dispatch runs every job", why_not)
+
+    def test_the_changed_files_must_be_known(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 2; }\n"})
+        orphan = self.repo.git("commit-tree", "-m", "orphan", self.repo.git("rev-parse", f"{self.base}^{{tree}}"))
+        for kw, words in (({"base": ""}, "no base"), ({"base": "0" * 40}, "no base"),
+                          ({"base": orphan}, "no merge base"),
+                          ({"repo": str(self.repo.path / "missing")}, "no merge base")):
+            with self.subTest(**kw):
+                why_not, results, outputs = self.scope(head, gates=[probe()], **kw)
+                self.assertIn("the changed files are unknown", why_not)
+                self.assertIn(words, why_not)
+                self.assertFalse(results[0][1].cut)
+                self.assertEqual(outputs["win-hrx-runs"], "true")
+        with mock.patch.object(changes.Git, "files", return_value=None):
+            why_not, _, outputs = self.scope(head, gates=[probe()])
+        self.assertEqual(why_not, "the changed files are unknown (git cannot list the changed files), so every "
+                                  "job runs")
+        self.assertEqual(outputs["win-hrx-runs"], "true")
+
+    def test_an_empty_diff_cuts_nothing(self):
+        # An empty commit, pushed to test again: changes.py runs every test
+        # for it ("no changed files"), and so the scope cuts nothing.
+        decision = changes.decide([])
+        self.assertTrue(decision.run_tests and decision.source_build, decision.reasons)
+        self.assertTrue(any(r.startswith("no changed files: running the tests anyway") for r in decision.reasons))
+        empty = self.change({})
+        self.assertEqual(self.repo.git("diff", "--name-only", f"{self.base}...{empty}"), "")
+        for event in ("pull_request", "merge_group", "push"):
+            with self.subTest(event=event):
+                why_not, results, outputs = self.scope(empty, event, gates=[probe()])
+                self.assertEqual(why_not, "no file changed (an empty commit, pushed to test again), so every job "
+                                          "runs, as changes.py runs them")
+                self.assertFalse(results[0][1].cut)
+                self.assertEqual(outputs["win-hrx-runs"], "true")
+
+    def test_the_switch_turns_a_gate_off(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 3; }\n"})
+        for switch, cuts in ((None, True), ("", True), ("on", True), ("off", False), ("OFF", False),
+                             (" off ", False), ("always", True)):
+            with self.subTest(switch=switch):
+                _, results, outputs = self.scope(head, gates=[probe()], win_hrx_gate=switch)
+                self.assertEqual(results[0][1].cut, cuts)
+                if not cuts:
+                    self.assertEqual(results[0][1].why, "CI_WIN_HRX_GATE is off, so it cuts nothing")
+
+
+class DeciderRule(Fixture):
+    """A change to the code that decides what runs cuts nothing: the scope,
+    changes.py, the selector and its hunk detector, the manifest,
+    detect-changes, and build-and-test.yml's changes job or its lines
+    outside the jobs."""
+
+    def test_the_deciding_files(self):
+        for path in (".github/script/ci/npu_scope.py", ".github/script/ci/changes.py",
+                     ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
+                     ".github/ci/manifest.yml", ".github/actions/detect-changes/action.yml"):
+            with self.subTest(path=path):
+                head = self.change({path: "changed\n", "src/server/server.cpp": "int serve() { return 4; }\n"})
+                why_not, results, outputs = self.scope(head, gates=[probe()])
+                self.assertIn(f"{path} decides what this run tests (the decider rule)", why_not)
+                self.assertEqual(outputs["win-hrx-runs"], "true")
+        for path in (".github/script/ci/tool.py", ".github/script/ci/test_npu_scope.py", "src/server/server.cpp",
+                     ".github/actions/npu-test/action.yml"):
+            with self.subTest(path=path):
+                head = self.change({path: "changed\n"})
+                self.assertEqual(self.scope(head, gates=[probe()])[0], "")
+
+    def test_build_and_test_yml(self):
+        wf = self.workflow
+        for what, text, decides in (
+                ("a step of changes", edit(wf, "      - name: Pick packaging\n", "      - name: Pick the packaging\n"),
+                 "job changes changed"),
+                ("an output of changes", edit(wf, "      win-hrx-runs: ${{ steps.scope.outputs.win-hrx-runs }}\n",
+                                              "      win-hrx-runs: ${{ steps.scope.outputs.win-hrx-runs || 'x' }}\n"),
+                 "job changes changed"),
+                ("the workflow env", edit(wf, "  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' &&",
+                                          "  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'TRUE' &&"),
+                 "a line outside the jobs changed"),
+                ("a comment of changes", edit(wf, "      # Which .debs build and whether the install tests run:",
+                                              "      # Which .debs build, and whether the install tests run:"), ""),
+                ("another job", edit(wf, "      - name: Gate and verdict\n", "      - name: Gate and its verdict\n"),
+                 ""),
+                ("a job key it cannot read", wf.replace("\n  summary:\n", "\n  \"summary\":\n", 1),
+                 "is not a plain `  name:` line")):
+            with self.subTest(what=what):
+                head = self.change({changes.BUILD_AND_TEST: text})
+                why_not = self.scope(head, gates=[probe()])[0]
+                if decides:
+                    self.assertIn(decides, why_not)
+                    self.assertIn("(the decider rule)", why_not)
+                else:
+                    self.assertEqual(why_not, "")
+        # A side git cannot show is a change.
+        head = self.change({changes.BUILD_AND_TEST: None})
+        self.assertIn("its changed lines cannot be read", self.scope(head, gates=[probe()])[0])
+
+    def test_an_error_in_the_rule_keeps_every_gate(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 5; }\n"})
+        with mock.patch.object(ns, "decider", side_effect=RuntimeError("boom")):
+            why_not, results, outputs = self.scope(head, gates=[probe(), probe({"source-tests": "false"})])
+        self.assertIn("the decider rule could not be checked (RuntimeError('boom'))", why_not)
+        self.assertEqual([v.cut for _, v in results], [False, False])
+        self.assertEqual((outputs["win-hrx-runs"], outputs["source-tests"]), ("true", "true"))
+
+
+class FakeIssues:
+    """GET issues/<n> from a dict; a missing one is an API error."""
+
+    def __init__(self, issues: dict):
+        self.issues, self.asked = issues, []
+
+    def get(self, path: str, params=None):
+        self.asked.append(path)
+        number = int(path.split("/")[1])
+        if number not in self.issues:
+            raise changes.GitHubError(f"GitHub API {path}: HTTP 502")
+        return self.issues[number]
+
+
+def issue(state: str = "open", labels=("ci-failure", "ci-failure:new"), jobs=("Test Windows XRT",)) -> dict:
+    rows = "\n".join(f"| {j} | `api/test_x.case` | `qwen3:0.6b` | `HTTP 500` |" for j in jobs)
+    body = (f"<!-- ci-alert:0123 -->\nBuild and Test failed on main.\n\n- run: x\n\n{ns.FAILURE_TABLE}\n"
+            f"|---|---|---|---|\n{rows}\n\nmore text")
+    return {"state": state, "labels": [{"name": l} for l in labels], "body": body}
+
+
+def description_step(tmp: Path, pull=None, **env) -> tuple:
+    """(the process, its outputs as name=value lines) of build-and-test.yml's
+    "Read the pull request's description", run by bash in tmp with a fake gh
+    that prints pull (JSON) for pull request #7, or fails when pull is None;
+    env overrides the step's environment (PR_NUMBER, QUEUE_REF)."""
+    body = tmq.step(tmq.job(tmq.read(WORKFLOW), "changes"), "Read the pull request's description")
+    script = "\n".join(l[10:] for l in body.split("        run: |\n", 1)[1].splitlines())
+    bin_dir, runner, output = tmp / "bin", tmp / "runner", tmp / "out"
+    bin_dir.mkdir(exist_ok=True)
+    runner.mkdir(exist_ok=True)
+    (tmp / "pull.json").write_text(json.dumps(pull), encoding="utf-8")
+    gh = f"cat {shlex.quote(str(tmp / 'pull.json'))}" if pull is not None else "echo 'HTTP 502' >&2; exit 1"
+    (bin_dir / "gh").write_text(f"#!/bin/sh\n{gh}\n", encoding="utf-8")
+    (bin_dir / "gh").chmod(0o755)
+    output.write_text("", encoding="utf-8")
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(runner),
+           "PR_NUMBER": "7", "GITHUB_REPOSITORY": REPOSITORY, **env}
+    res = subprocess.run([BASH, "--noprofile", "--norc", "-e", "-c", script], env=env, cwd=tmp,
+                         capture_output=True, text=True)
+    return res, output.read_text(encoding="utf-8").splitlines()
+
+
+class OptIn(Fixture):
+    """The Windows gates' opt-in: the label run-windows, or a description
+    that closes an open ci-failure issue of a Test Windows job; and a pull
+    request whose labels and description were not read."""
+
+    def opt_in(self, labels: str = "", body: str = "", issues: dict = None, event: str = "pull_request",
+               jobs=None, **kw):
+        path = Path(self.tmp.name) / "body.md"
+        path.write_text(body, encoding="utf-8")
+        api = FakeIssues(issues or {})
+        change = ns.Change(self.args(event=event, labels=labels, pr_body_file=str(path) if body else "", **kw), api)
+        return (change.opt_in() if jobs is None else change.opt_in(jobs)), api
+
+    def test_the_closing_keywords(self):
+        for body, want in (
+                ("Fixes #12", [12]), ("fixes: #13", [13]), ("This closes #14.", [14]), ("Closed #15", [15]),
+                ("Resolves ROCm/FastFlowLM#16", [16]), ("resolved rocm/fastflowlm#17", [17]),
+                ("Fix https://github.com/ROCm/FastFlowLM/issues/18", [18]),
+                ("Fixes other/repo#19", []), ("Fixes https://github.com/other/repo/issues/20", []),
+                ("See #21, related to #22", []), ("unfixes #23", []), ("prefix-fixes #24", []),
+                ("Fixes #25, #26", [25]), ("Fixes #27 and fixes #27", [27]),
+                ("fix #1 fix #2 fix #3 fix #4 fix #5 fix #6", [1, 2, 3, 4, 5]), ("", [])):
+            with self.subTest(body=body):
+                self.assertEqual(ns.closed_issues(body, REPOSITORY), want)
+
+    def test_the_issue(self):
+        self.assertEqual(ns.windows_failure(issue()), ["Test Windows XRT"])
+        self.assertEqual(ns.windows_failure(issue(jobs=("Test Linux XRT portable", "Test Windows HRX (chat)"))),
+                         ["Test Windows HRX (chat)"])
+        # Every job of the table (its separator row aside), for a gate that
+        # asks about other jobs.
+        self.assertEqual(ns.failure_jobs(issue(jobs=("Test Linux HRX portable", "Test Windows XRT (chat)"))),
+                         ["Test Linux HRX portable", "Test Windows XRT (chat)"])
+        for bad in (issue(state="closed"), issue(labels=("ci-failure:new",)), issue(labels=()),
+                    issue(jobs=("Test Linux HRX portable",)), {"state": "open", "labels": [{"name": "ci-failure"}],
+                                                               "body": "no table"}, None, [], "x"):
+            with self.subTest(issue=str(bad)[:60]):
+                self.assertEqual(ns.windows_failure(bad), [])
+
+    def test_the_label(self):
+        why, api = self.opt_in(labels="bug,run-windows")
+        self.assertEqual(why, "the pull request has the label run-windows")
+        self.assertEqual(api.asked, [])
+        self.assertIsNone(self.opt_in(labels="bug,run-npu,run windows")[0])
+        # GitHub's label names are case-insensitive.
+        for labels in ("Run-Windows", "bug, RUN-WINDOWS "):
+            with self.subTest(labels=labels):
+                self.assertEqual(self.opt_in(labels=labels)[0], "the pull request has the label run-windows")
+
+    def test_a_description_that_closes_a_windows_failure(self):
+        why, api = self.opt_in(body="Fixes #1657", issues={1657: issue()})
+        self.assertEqual(why, "its description closes #1657, an open ci-failure issue of Test Windows XRT")
+        self.assertEqual(api.asked, ["issues/1657"])
+        # Read once each, at most OPT_IN_ISSUES; the first in order opts in.
+        why, api = self.opt_in(body="Fixes #1, fixes #2, fixes #3", issues={1: issue(state="closed"), 2: issue(),
+                                                                         3: issue()})
+        self.assertIn("closes #2", why)
+        self.assertEqual(api.asked, ["issues/1", "issues/2", "issues/3"])
+        for issues in ({1: issue(state="closed")}, {1: issue(jobs=("Test Linux XRT portable",))},
+                       {1: issue(labels=("bug",))}):
+            with self.subTest(issues=str(issues)[:80]):
+                self.assertIsNone(self.opt_in(body="Fixes #1", issues=issues)[0])
+        # Another repository's issue is not read.
+        why, api = self.opt_in(body="Fixes other/repo#1", issues={1: issue()})
+        self.assertIsNone(why)
+        self.assertEqual(api.asked, [])
+
+    def test_an_api_error_opts_in(self):
+        why, _ = self.opt_in(body="Fixes #404", issues={})
+        self.assertEqual(why, "its description closes #404, which the GitHub API does not give "
+                              "(GitHub API issues/404: HTTP 502)")
+
+    def test_ci_alerts_own_issue(self):
+        """The opt-in reads ci_alert.py's issues as ci_alert writes them: its
+        label, and the failure table of issue_body, whose job cells keep
+        their names (a renamed header or job cell would turn the opt-in off
+        unseen)."""
+        import ci_alert
+        self.assertEqual(ns.CI_FAILURE_LABEL, ci_alert.LABEL)
+        self.assertEqual(ns.FAILURE_TABLE, ci_alert.failure_table([]).splitlines()[0])
+        failures = [ci_alert.Failure(job="Test Windows HRX (chat)", suite="chat", case="hello", model="qwen3:0.6b",
+                                     detail="HTTP 500 | the server died"),
+                    ci_alert.Failure(job="Test Linux HRX portable", suite="asr", case="eval-en-long",
+                                     model="whisper-v3:turbo", detail="WER 0.4")]
+        ctx = ci_alert.Context(run={"html_url": "https://github.com/x/runs/1", "event": "schedule",
+                                    "head_sha": "a" * 40})
+        opened = {"state": "open", "labels": [{"name": ci_alert.LABEL}, {"name": "ci-failure:new"}],
+                  "body": ci_alert.issue_body("signature", failures, ctx)}
+        self.assertEqual(ns.failure_jobs(opened), ["Test Windows HRX (chat)", "Test Linux HRX portable"])
+        self.assertEqual(ns.windows_failure(opened), ["Test Windows HRX (chat)"])
+        why, _ = self.opt_in(body="Fixes #1800", issues={1800: opened})
+        self.assertEqual(why, "its description closes #1800, an open ci-failure issue of Test Windows HRX (chat)")
+
+    def test_read_once(self):
+        path = Path(self.tmp.name) / "once.md"
+        path.write_text("Fixes #1", encoding="utf-8")
+        api = FakeIssues({1: issue()})
+        change = ns.Change(self.args(pr_body_file=str(path)), api)
+        self.assertEqual(change.opt_in(), change.opt_in())
+        # Another gate's jobs read the same issues again from memory.
+        self.assertIsNone(change.opt_in(re.compile(r"^Test Linux HRX ")))
+        self.assertEqual(api.asked, ["issues/1"])
+
+    def test_the_jobs_asked_about(self):
+        hrx = re.compile(r"^Test (Windows (XRT|HRX)|Linux HRX portable)\b")
+        failure = {1: issue(jobs=("Test Linux HRX portable",))}
+        self.assertIsNone(self.opt_in(body="Fixes #1", issues=failure)[0])
+        self.assertEqual(self.opt_in(body="Fixes #1", issues=failure, jobs=hrx)[0],
+                         "its description closes #1, an open ci-failure issue of Test Linux HRX portable")
+        # The label and an unread pull request opt every gate in.
+        self.assertIn("the label run-windows", self.opt_in(labels="run-windows", jobs=hrx)[0])
+        self.assertIn("could not read", self.opt_in(jobs=hrx, pr_read="")[0])
+
+    def test_an_unread_pull_request_opts_in(self):
+        """A pull request or merge queue entry whose labels and description
+        the changes job could not read may carry the label: it opts in,
+        before any issue is read. A push has none to read."""
+        for event in ("pull_request", "merge_group"):
+            for read in ("", "false", "unread"):
+                with self.subTest(event=event, read=read):
+                    why, api = self.opt_in(body="Fixes #1", issues={1: issue(state="closed")}, event=event,
+                                           pr_read=read)
+                    self.assertEqual(why, "the changes job could not read its labels and description (its step "
+                                          "\"Read the pull request's description\" warns why), so it may carry "
+                                          "the label")
+                    self.assertEqual(api.asked, [])
+            self.assertIsNone(self.opt_in(event=event, pr_read="true")[0])
+        self.assertIsNone(self.opt_in(event="push", pr_read="")[0])
+
+    @unittest.skipUnless(BASH and JQ, "needs bash and jq")
+    def test_what_a_failed_read_gives_the_scope(self):
+        """The description step's own outputs after a failed read (the API,
+        the labels, a queue ref that names no pull request) keep both
+        Windows jobs through the shared reasons."""
+        head = self.change({"src/server/server.cpp": "int serve() { return 8; }\n"})
+        for what, event, pull, env in (
+                ("the API", "pull_request", None, {}),
+                ("labels that do not parse", "pull_request", {"body": "Test models: qwen3:0.6b\n",
+                                                              "labels": ["run-windows"]}, {}),
+                ("a queue ref that names none", "merge_group", {"body": "", "labels": []},
+                 {"PR_NUMBER": "", "QUEUE_REF": "refs/heads/gh-readonly-queue/main/other"})):
+            with self.subTest(what=what):
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, tmp, True)
+                res, lines = description_step(tmp, pull, **env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("::warning title=", res.stdout)
+                outputs = dict(line.split("=", 1) for line in lines)
+                self.assertNotIn("read", outputs)
+                args = self.args(head, event, labels=outputs.get("labels", ""), pr_body_file=outputs.get("file", ""),
+                                 pr_read=outputs.get("read", ""))
+                change = ns.Change(args, FakeIssues({}))
+                for variant, runtime in (("win-hrx", ns.HRX_RUNTIME), ("win-xrt", ns.XRT_RUNTIME)):
+                    why = ns.windows_reasons(change, variant, runtime, frozenset())
+                    self.assertTrue((why or "").startswith("it opts in: the changes job could not read"), why)
+        # Read: the same change cuts (no reason keeps the jobs).
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        res, lines = description_step(tmp, {"body": "nothing\n", "labels": [{"name": "bug"}]})
+        outputs = dict(line.split("=", 1) for line in lines)
+        self.assertEqual(outputs.get("read"), "true", res.stdout + res.stderr)
+        change = ns.Change(self.args(head, labels=outputs["labels"], pr_body_file=outputs["file"],
+                                     pr_read=outputs["read"]), FakeIssues({}))
+        self.assertIsNone(ns.windows_reasons(change, "win-hrx", ns.HRX_RUNTIME, frozenset()))
+
+
+class WindowsSignal(Fixture):
+    """The manifest selector's Windows answer: none (it failed, or did not
+    run) keeps every Windows job; "true" keeps the variants it names, every
+    one when it names none."""
+
+    def test_the_answer(self):
+        for windows, variants, want in (("", "", {"win-xrt", "win-hrx"}), ("x", "", {"win-xrt", "win-hrx"}),
+                                        ("false", "", set()), ("false", "win-xrt", set()),
+                                        ("true", "", {"win-xrt", "win-hrx"}),
+                                        ("true", "win-xrt", {"win-xrt"}), ("true", "win-hrx", {"win-hrx"}),
+                                        ("true", "win-hrx,win-xrt", {"win-xrt", "win-hrx"})):
+            with self.subTest(windows=windows, variants=variants):
+                change = ns.Change(self.args(windows=windows, windows_variants=variants))
+                self.assertEqual({v for v in ("win-xrt", "win-hrx") if change.windows(v)}, want)
+        self.assertIn("gave no Windows answer", ns.Change(self.args(windows="")).windows("win-hrx"))
+
+
+class FailsOpen(Fixture):
+    """A gate's error leaves its outputs empty (its jobs run); the step's
+    never fails the job."""
+
+    def test_a_gate_that_fails(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 6; }\n"})
+        gates = [probe(raises=ValueError("bad")), probe({"source-tests": "false"})]
+        _, results, outputs = self.scope(head, gates=gates)
+        self.assertEqual(results[0][1].outputs, {"win-hrx-runs": ""})
+        self.assertEqual(results[0][1].error, "ValueError('bad')")
+        self.assertIn("the gate failed", results[0][1].why)
+        self.assertEqual((outputs["win-hrx-runs"], outputs["source-tests"]), ("", "false"))
+
+    def test_the_step_never_fails(self):
+        out = io.StringIO()
+        with mock.patch.object(ns, "Change", side_effect=RuntimeError("no git")), contextlib.redirect_stdout(out):
+            self.assertEqual(ns.main(["--event", "pull_request", "--base", self.base]), 0)
+        self.assertIn("::warning title=NPU scope::the NPU scope failed (RuntimeError('no git'))", out.getvalue())
+
+
+SERVER_PY = '''import os
+import subprocess
+import sys
+
+IS_WINDOWS = os.name == "nt"
+WIN = sys.platform.startswith("win")
+
+
+def start(command):
+    kwargs = {"stdout": None}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen(command, **kwargs)
+
+
+def memory():
+    if os.name == "nt":
+        out = subprocess.run(["tasklist"], capture_output=True).stdout
+        return len(out)
+    with open("/proc/meminfo") as f:
+        return len(f.read())
+
+
+def label():
+    return "windows" if os.name == "nt" else "linux"
+
+
+def cpu():
+    if WIN:
+        return "registry"
+    return "proc"
+'''
+
+
+class HarnessBranches(Fixture):
+    """The npu_test harness's OS branches (harness_windows): a changed line
+    in one keeps both Windows jobs, as Windows test CI no Linux job runs;
+    a changed line elsewhere in the harness does not."""
+
+    TREE = {".github/script/npu_test/server.py": SERVER_PY}
+    PATH = ".github/script/npu_test/server.py"
+
+    def reasons(self, head: str) -> tuple:
+        change = ns.Change(self.args(head), FakeIssues({}))
+        return tuple(ns.windows_reasons(change, variant, runtime, frozenset())
+                     for variant, runtime in (("win-hrx", ns.HRX_RUNTIME), ("win-xrt", ns.XRT_RUNTIME)))
+
+    def test_a_line_in_an_os_branch(self):
+        for what, old, new, where in (
+                ("an if on IS_WINDOWS", 'kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP',
+                 'kwargs["creationflags"] = 0', "old:12"),
+                ("its test", "    if IS_WINDOWS:\n", "    if not IS_WINDOWS:\n", "old:11"),
+                ("the body of an if on os.name", "return len(out)", "return len(out) // 1024", "old:19"),
+                ("a conditional expression", '"windows" if os.name == "nt" else "linux"',
+                 '"win" if os.name == "nt" else "linux"', "old:25"),
+                ("an if on a name set from an OS test", 'return "registry"', 'return "winreg"', "old:30"),
+                ("the name's definition", 'WIN = sys.platform.startswith("win")',
+                 'WIN = sys.platform == "win32"', "old:6"),
+                ("a removed line", "        out = subprocess.run([\"tasklist\"], capture_output=True).stdout\n"
+                                   "        return len(out)\n", "        return 0\n", "old:18"),
+                ("a new branch", "def label():\n", "def label():\n    if sys.platform == \"win32\":\n"
+                                                    "        return \"w\"\n", "new:25")):
+            with self.subTest(what=what):
+                head = self.change({self.PATH: edit(SERVER_PY, old, new)})
+                hrx, xrt = self.reasons(head)
+                self.assertEqual(hrx, xrt)
+                self.assertEqual(hrx, f"{self.PATH}:{where} is in an OS branch of the npu_test harness, Windows "
+                                      "test CI")
+
+    def test_a_line_elsewhere(self):
+        for what, files in (
+                ("the Linux code after a Windows branch that returns",
+                 {self.PATH: edit(SERVER_PY, "return len(f.read())", "return len(f.read()) // 1024")}),
+                ("a shared line", {self.PATH: edit(SERVER_PY, 'kwargs = {"stdout": None}', "kwargs = {}")}),
+                ("the Linux code after an if on a derived name",
+                 {self.PATH: edit(SERVER_PY, 'return "proc"', 'return "procfs"')}),
+                ("a new harness file without one", {".github/script/npu_test/extra.py": "x = 1\n"}),
+                ("an OS test outside the harness", {".github/script/ci/tool.py": "import os\nx = os.name\n"})):
+            with self.subTest(what=what):
+                self.assertEqual(self.reasons(self.change(files)), (None, None))
+
+    def test_a_functions_own_name_is_no_os_test(self):
+        # pressure.py's avail_kb sets ok from windll; its compare's "None if
+        # ok else ..." is no OS branch for that (#1640's change).
+        text = ("import ctypes\n\n\ndef avail():\n    ok = ctypes.windll.kernel32.Status()\n    return ok\n\n\n"
+                "def compare(ok):\n    if ok:\n        return 1\n    return None if ok else 0\n")
+        self.assertEqual(ns.os_branch_lines(text), {5})
+        self.assertIsNone(ns.os_branch_lines("def broken(:\n"))
+
+    def test_it_fails_closed(self):
+        head = self.change({self.PATH: SERVER_PY + "def broken(:\n"})
+        self.assertIn("its head side cannot be read as Python", self.reasons(head)[0])
+        head = self.change({self.PATH: edit(SERVER_PY, 'return "proc"', 'return "procfs"')})
+        with mock.patch.object(changes.Git, "show", return_value=None):
+            self.assertIn("cannot be read as Python", self.reasons(head)[0])
+        with mock.patch.object(changes.Git, "_git", side_effect=lambda *a: None if a[0] == "diff" else ""):
+            change = ns.Change(self.args(head), FakeIssues({}))
+            change.files = [self.PATH]
+            self.assertEqual(ns.harness_windows(change), "git cannot give the changed lines of the npu_test "
+                                                         "harness, so they count as Windows test CI")
+
+    def test_the_real_harness(self):
+        """The OS branches of the harness today are where the rule finds
+        them: server.py's process group and Ctrl-Break, pressure.py's
+        registry, tasklist and memory reads; and a shared line of each is
+        not one."""
+        npu_test = REPO / ".github/script/npu_test"
+        for path, inside, outside in (
+                ("server.py", "kwargs[\"creationflags\"] = subprocess.CREATE_NEW_PROCESS_GROUP",
+                 "self.proc = subprocess.Popen(self.command, **kwargs)"),
+                ("suites/pressure.py", "cpu = winreg.QueryValueEx(key, \"ProcessorNameString\")[0]",
+                 "encoded = base64.b64encode(path.read_bytes()).decode(\"ascii\")"),
+                ("suites/pressure.py", "return status.avail // 1024 if ok else None",
+                 "return int(next(x for x in f if x.startswith(\"MemAvailable\")).split()[1])")):
+            with self.subTest(path=path, inside=inside):
+                text = (npu_test / path).read_text(encoding="utf-8")
+                lines = text.splitlines()
+                found = ns.os_branch_lines(text)
+                at = [n for n, l in enumerate(lines, 1) if inside in l]
+                self.assertEqual(len(at), 1, inside)
+                self.assertIn(at[0], found)
+                away = [n for n, l in enumerate(lines, 1) if outside in l]
+                self.assertTrue(away and not set(away) & found, outside)
+
+
+class Writes(Fixture):
+    """Every output, every run: the outputs, the summary and the report."""
+
+    def test_outputs_summary_and_report(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 7; }\n"})
+        tmp = Path(self.tmp.name)
+        output, summary, report = tmp / "out", tmp / "summary.md", tmp / "scope" / "report.json"
+        output.write_text("", encoding="utf-8")
+        argv = ["--event", "pull_request", "--ref", "refs/pull/7/merge", "--same-repo", "true", "--base",
+                self.base, "--head", head, "--repo", str(self.repo.path), "--windows", "false",
+                "--github-output", "--summary", str(summary), "--report", str(report)]
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(out), \
+                mock.patch.object(ns, "GATES", [probe()]):
+            self.assertEqual(ns.main(argv), 0)
+        written = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(set(written), set(ns.OUTPUTS))
+        self.assertEqual(written["win-hrx-runs"], "false")
+        self.assertIn("::notice title=NPU scope::probe notice", out.getvalue())
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("## NPU scope", text)
+        self.assertIn("| probe | `CI_WIN_HRX_GATE` unset | `win-hrx-runs=false` | **cut**: probe cut |", text)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual((data["eligible"], data["files"], data["outputs"]["win-hrx-runs"]),
+                         (True, ["src/server/server.cpp"], "false"))
+        self.assertEqual(data["gates"][0]["cut"], True)
+
+    def test_every_output_is_known_to_the_workflow(self):
+        # Each output the step writes is one of the changes job's (hrx-suites
+        # through its own expression), and every one the job reads from it is
+        # written.
+        block = tmq.job(tmq.read(WORKFLOW), "changes")
+        read = set(re.findall(r"steps\.scope\.outputs\.([a-z-]+)", block))
+        self.assertEqual(read, set(ns.OUTPUTS))
+
+    def test_a_value_on_one_line(self):
+        self.assertEqual(ns.one_line("a\nb  c"), "a b c")
+
+
+# ---------------------------------------------------------------------------
+# The workflow: the step, its inputs and outputs, and what reads them.
+
+class Workflow(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = tmq.read(WORKFLOW)
+        cls.changes = tmq.job(cls.wf, "changes")
+        cls.step = tmq.step(cls.changes, "NPU scope")
+
+    def test_when_it_runs(self):
+        """A pull request, a merge queue entry and a push to main that test
+        something, but a release and a push the merge queue tested (unless
+        CI_PUSH_RETEST tests it again: then its NPU test jobs run)."""
+        cond = tmq.value(self.step, "if", 8)
+        for event in tmq.EVENTS:
+            for release in (False, True):
+                for run in ("true", "false"):
+                    for tested in ("", "true"):
+                        for retest in (None, "true", "false"):
+                            with self.subTest(event=event, release=release, run=run, tested=tested, retest=retest):
+                                ctx = tmq.context(event, variables={} if retest is None else
+                                                  {"CI_PUSH_RETEST": retest})
+                                ctx["inputs"] = {"release": release}
+                                ctx["steps"] = {"detect": {"outputs": {"run": run}},
+                                                "provenance": {"outputs": {"tested": tested}}}
+                                self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)),
+                                                 event in ("pull_request", "merge_group", "push") and not release
+                                                 and run == "true" and (tested != "true" or retest == "true"))
+        self.assertEqual(tmq.value(self.step, "continue-on-error", 8), "true")
+        self.assertEqual(tmq.value(self.step, "timeout-minutes", 8), "5")
+        self.assertIn("        id: scope\n", self.step)
+        # After the selector, whose answer it reads, and the provenance,
+        # which says whether the queue tested a push; its report's upload
+        # right after it; before the steps that read its outputs.
+        order = [l.strip()[len("- name: "):] for l in self.changes.splitlines() if l.startswith("      - name: ")]
+        self.assertLess(order.index("Manifest selector (shadow)"), order.index("NPU scope"))
+        self.assertEqual(order.index("NPU scope"), order.index("Merge queue provenance") + 1)
+        self.assertEqual(order.index("Upload the NPU scope report"), order.index("NPU scope") + 1)
+        self.assertLess(order.index("NPU scope"), order.index("Carried push"))
+
+    def test_its_arguments(self):
+        run = tmq.value(self.step, "run", 8)
+        self.assertNotIn("${{", run)
+        self.assertTrue(run.startswith("python3 -I .github/script/ci/npu_scope.py "))
+        env = set(re.findall(r"^          ([A-Z_]+):", self.step, re.M))
+        used = set(re.findall(r"\$\{([A-Z_]+)\}", run))
+        self.assertEqual(sorted(used - env - {"GITHUB_REF", "GITHUB_WORKSPACE", "GITHUB_REPOSITORY",
+                                              "GITHUB_STEP_SUMMARY", "RUNNER_TEMP"}), [])
+        self.assertEqual(sorted(env - used - {"GH_TOKEN"}), [])
+        # Every flag is one npu_scope.py takes.
+        argv = shlex.split(re.sub(r"\$\{[A-Z_]+\}", "x", run))[3:]
+        args = ns.parser().parse_args(argv)
+        self.assertTrue(args.github_output)
+        # Its inputs: detect-changes' outputs and BASE and HEAD, the
+        # selector's Windows answer, the description step's, the switches.
+        detect = tmq.step(self.changes, "Detect changes")
+        for name, source in (("SUITES", "steps.detect.outputs.suites"),
+                             ("HRX_SUITES", "steps.detect.outputs.hrx-suites"),
+                             ("DEVKIT_STAGE", "steps.detect.outputs.devkit-stage"),
+                             ("NEW_MODELS", "steps.detect.outputs.new-models"),
+                             ("WINDOWS", "steps.select.outputs.windows"),
+                             ("WINDOWS_VARIANTS", "steps.select.outputs.windows_variants"),
+                             ("LABELS", "steps.pr-body.outputs.labels"), ("PR_BODY_FILE", "steps.pr-body.outputs.file"),
+                             ("PR_READ", "steps.pr-body.outputs.read"),
+                             ("WIN_HRX_GATE", "vars.CI_WIN_HRX_GATE"), ("WIN_XRT_GATE", "vars.CI_WIN_XRT_GATE"),
+                             ("HRX_REST", "vars.CI_HRX_REST"), ("SOURCE_TESTS", "vars.CI_SOURCE_TESTS")):
+            with self.subTest(name=name):
+                self.assertEqual(tmq.value(self.step, name, 10), f"${{{{ {source} }}}}")
+        self.assertIsNotNone(detect)
+        selector = tmq.step(self.changes, "Manifest selector (shadow)")
+        for name in ("BASE", "HEAD"):
+            self.assertEqual(tmq.value(self.step, name, 10), tmq.value(selector, name, 10))
+        action = tmq.read(tmq.DETECT)
+        for name in ("BASE", "HEAD"):
+            self.assertIn(f"        {name}: {tmq.value(self.step, name, 10)}\n", action)
+
+    def test_a_forks_pull_request(self):
+        same = tmq.value(self.step, "SAME_REPO", 10)
+        for event, head_repo, want in (("pull_request", "ROCm/FastFlowLM", "true"),
+                                       ("pull_request", "someone/FastFlowLM", "false"),
+                                       ("merge_group", None, "true"), ("push", None, "true")):
+            with self.subTest(event=event, head_repo=head_repo):
+                ctx = tmq.context(event)
+                if head_repo:
+                    ctx["github"]["event"] = {"pull_request": {"head": {"repo": {"full_name": head_repo}}}}
+                self.assertEqual(tmq.text(tmq.render(same, ctx)), want)
+
+    def test_the_selector_writes_its_answer(self):
+        selector = tmq.step(self.changes, "Manifest selector (shadow)")
+        self.assertIn("        id: select\n", selector)
+        self.assertEqual(tmq.value(selector, "continue-on-error", 8), "true")
+        run = tmq.value(selector, "run", 8)
+        self.assertIn("--github-output || true", run)
+
+    def test_the_report(self):
+        upload = tmq.step(self.changes, "Upload the NPU scope report")
+        self.assertIn("          name: npu-scope\n", upload)
+        self.assertFalse("npu-scope".startswith("npu-test-"))
+        self.assertIn("          retention-days: 30\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/npu-scope/report.json", upload)
+        self.assertIn('--report "${RUNNER_TEMP}/npu-scope/report.json"', tmq.value(self.step, "run", 8))
+        self.assertEqual(tmq.value(upload, "continue-on-error", 8), "true")
+        cond = tmq.value(upload, "if", 8)
+        for outcome, want in (("skipped", False), ("success", True), ("failure", True)):
+            ctx = tmq.context("pull_request")
+            ctx["steps"] = {"scope": {"outcome": outcome}}
+            self.assertEqual(tmq.truthy(tmq.render(cond, ctx)), want)
+
+    def test_the_outputs(self):
+        outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        for name in ("win-hrx-runs", "win-xrt-runs", "win-xrt-suites", "source-tests", "lin-xrt-api-extra"):
+            with self.subTest(name=name):
+                self.assertIn(f"      {name}: ${{{{ steps.scope.outputs.{name} }}}}\n", outputs)
+        # hrx-suites: the scope's on the events it decides, else detect's;
+        # none on the weekly run.
+        expr = tmq.value(self.changes, "hrx-suites", 6)
+        for event in tmq.EVENTS:
+            for weekly in ("false", "true"):
+                for release in (False, True):
+                    for scope in ("chat", ""):
+                        with self.subTest(event=event, weekly=weekly, release=release, scope=scope):
+                            ctx = tmq.context(event)
+                            ctx["inputs"] = {"release": release}
+                            ctx["steps"] = {"packaging": {"outputs": {"weekly": weekly}},
+                                            "detect": {"outputs": {"hrx-suites": "chat,prefix_cache"}},
+                                            "scope": {"outputs": {"hrx-suites": scope}}}
+                            want = ("" if weekly == "true" else
+                                    "chat" if scope and not release and event in ("pull_request", "merge_group", "push")
+                                    else "chat,prefix_cache")
+                            self.assertEqual(tmq.text(tmq.render(expr, ctx)), want)
+
+    def test_the_permissions(self):
+        self.assertEqual(tmq.permissions(self.changes, 4)["issues"], "read")
+        release = tmq.read(REPO / ".github/workflows/release.yml")
+        self.assertEqual(tmq.permissions(tmq.jobs(release)["build-and-test"], 4)["issues"], "read")
+
+    def test_the_carried_push_leaves_out_what_the_scope_skips(self):
+        carry = tmq.step(self.changes, "Carried push")
+        hrx, source = tmq.value(carry, "HRX_SUITES", 10), tmq.value(carry, "SOURCE", 10)
+        for runs, want in (("false", ""), ("true", "chat,prefix_cache"), ("", "chat,prefix_cache")):
+            ctx = tmq.context("push")
+            ctx["steps"] = {"scope": {"outputs": {"win-hrx-runs": runs}},
+                            "detect": {"outputs": {"hrx-suites": "chat,prefix_cache"}}}
+            self.assertEqual(tmq.text(tmq.render(hrx, ctx)), want, runs)
+        for tests, detect, want in (("false", "true", "false"), ("true", "true", "true"), ("", "true", "true"),
+                                    ("", "false", "false"), ("true", "false", "false")):
+            ctx = tmq.context("push")
+            ctx["steps"] = {"scope": {"outputs": {"source-tests": tests}}, "detect": {"outputs": {"source": detect}}}
+            self.assertEqual(tmq.text(tmq.render(source, ctx)), want, (tests, detect))
+
+    @unittest.skipUnless(BASH and JQ, "needs bash and jq")
+    def test_the_description_and_the_labels(self):
+        """The pull request is read once, into a file; its body goes to the
+        description file and its label names, a comma or line break in one
+        made a space, to the labels output, and read is "true" once both
+        are. A failed read warns and leaves all unset; labels that do not
+        parse leave the description's outputs alone (the Test models line
+        still reads) but not read (OptIn.test_what_a_failed_read_gives_the_scope
+        follows these outputs into the scope)."""
+        pull = {"body": "Fixes #12\nTest models: qwen3:0.6b\n$(touch pwned)",
+                "labels": [{"name": "run-windows"}, {"name": "a,b"}, {"name": "x\ny"}]}
+        for what, given in (("read", pull), ("the API fails", None),
+                            ("labels that do not parse", dict(pull, labels=["run-windows"]))):
+            with self.subTest(what=what):
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, tmp, True)
+                res, lines = description_step(tmp, given)
+                runner = tmp / "runner"
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertFalse((tmp / "pwned").exists())
+                self.assertFalse((runner / "pull.json").exists())
+                if given is None:
+                    self.assertEqual(lines, [])
+                    self.assertIn("::warning title=Test models::cannot read the description", res.stdout)
+                    self.assertIn("the NPU scope counts it as opted in", res.stdout)
+                    continue
+                self.assertEqual((runner / "pr-body.md").read_text(encoding="utf-8"), pull["body"] + "\n")
+                if what == "read":
+                    self.assertEqual(lines, [f"file={runner / 'pr-body.md'}", "labels=run-windows,a b,x y",
+                                             "read=true", "line=true"])
+                    continue
+                self.assertEqual(lines, [f"file={runner / 'pr-body.md'}", "line=true"])
+                self.assertIn("::warning title=NPU scope::cannot read the labels of pull request #7", res.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_mains_packages_with_a_windows_job_the_scope_skipped(self):
+        """A pull request that tested main's packages passes with a Windows
+        job the scope left out (skipped), and fails with one it did not."""
+        step = tmq.step(tmq.job(self.wf, "summary"), "Main's packages")
+        script = "\n".join(l[10:] for l in step.split("        run: |\n", 1)[1].splitlines())
+        for name, kind in (("WIN_XRT_TESTS", "win-xrt-runs"), ("WIN_HRX_TESTS", "win-hrx-runs")):
+            expr = tmq.value(step, name, 10)
+            for runs, want in (("false", "false"), ("true", "true"), ("", "true")):
+                ctx = tmq.context("pull_request", outputs={kind: runs, "hrx-suites": "chat"})
+                self.assertEqual(tmq.text(tmq.render(expr, ctx)), want, (name, runs))
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tests = ("LXRT:test-lin-xrt-portable=success WXRT:test-win-xrt=skipped LHRX:test-lin-hrx-portable=success "
+                 "WHRX:test-win-hrx=skipped HIPEP:test-win-hipep=skipped")
+        builds = ("build-lin-xrt-portable=skipped build-lin-hrx-portable=skipped build-win-xrt=skipped "
+                  "build-win-hrx=skipped")
+        for wanted, rc in (("false", 0), ("true", 1)):
+            with self.subTest(wanted=wanted):
+                env = {"PATH": os.environ["PATH"], "EVENT": "pull_request", "CI_ONLY": "false", "BUILD": "false",
+                       "REUSE_RUN": "42", "REUSE_SHA": "a" * 40, "GATE_OPEN": "true", "XRT_TESTS": "true",
+                       "HRX_TESTS": "true", "WIN_XRT_TESTS": wanted, "WIN_HRX_TESTS": wanted, "HIPEP_TESTS": "false",
+                       "BUILDS": builds, "TESTS": tests, "GITHUB_STEP_SUMMARY": str(tmp / "s.md"),
+                       "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": REPOSITORY}
+                res = subprocess.run([BASH, "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
+                self.assertEqual("test-win-xrt was skipped" in res.stdout, rc == 1)
+                self.assertEqual("test-win-hrx was skipped" in res.stdout, rc == 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

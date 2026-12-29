@@ -1239,9 +1239,12 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/ci/(run_unit_tests\.py|unit_test_seconds\.json|ci_checks_scope\.py)$"
     # The manifest selector in shadow (ci_select.py, its Windows hunk
     # detector, the manifest and the unit tests' fixtures): the changes job
-    # runs it beside this file for its step summary only, and no job reads
-    # its answer yet, so a change to it runs the CI unit tests alone. The
-    # cutover to the manifest takes these out again.
+    # runs it beside this file for its step summary, and only the NPU
+    # scope (npu_scope.py) reads its Windows answer, which changes no
+    # package and no NPU test of the run that changes the selector (the
+    # scope's decider rule cuts nothing then), so a change to it runs the
+    # CI unit tests alone. The cutover to the manifest takes these out
+    # again.
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"

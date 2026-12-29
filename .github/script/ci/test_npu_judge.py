@@ -948,10 +948,11 @@ class NpuJudgeStep(unittest.TestCase):
                 self.assertEqual(mq.text(mq.render(head, ctx)), want_head)
                 self.assertEqual(mq.text(mq.render(queue_ref, ctx)), want_ref)
         # The token reads the pull request and its runs: the changes job
-        # may read pull requests and actions, as release.yml grants.
+        # may read pull requests and actions, as release.yml grants (and
+        # issues, for the NPU scope's opt-in).
         self.assertEqual(mq.value(self.step, "GH_TOKEN", 10), "${{ github.token }}")
         self.assertEqual(mq.permissions(self.changes, 4),
-                         {"contents": "read", "actions": "read", "pull-requests": "read"})
+                         {"contents": "read", "actions": "read", "pull-requests": "read", "issues": "read"})
 
     def test_when_it_runs(self):
         # A pull request unless CI_ONLY_NPU is "run"; a merge queue entry

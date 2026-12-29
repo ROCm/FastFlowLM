@@ -1383,6 +1383,26 @@ class Hunks(unittest.TestCase):
         outputs, _, got = ci_select.select_outputs(inp, Shared.load().manifest)
         self.assertEqual(outputs["windows"], "true")
         self.assertEqual([h.rule for h in got], ["U"])
+        # Both Windows packages, for the NPU scope's Windows gates.
+        self.assertEqual(outputs["windows_variants"], "win-hrx,win-xrt")
+
+    def test_windows_variants(self):
+        """windows_variants: the Windows packages the hits name, sorted,
+        whatever their kind; empty when windows is false (no hit, or a
+        verified swap). changes.py has no such output (differing compares
+        its keys alone)."""
+        s = Shared.load()
+        for files, swap, windows, variants in (
+                (["src/wix/flm.wxs"], False, "true", "win-xrt"),
+                (["src/lib/hrx/libqwen3_npu.dll"], False, "true", "win-hrx"),
+                (["src/wix/flm.wxs", ".github/windows-deps/x.txt"], False, "true", "win-hrx,win-xrt"),
+                (["src/server/server.cpp"], False, "false", ""),
+                (["src/wix/flm.wxs"], True, "false", "")):
+            with self.subTest(files=files, swap=swap):
+                inp = ci_select.Inputs(files, None, None, s.engines, s.libs, REPO, swap)
+                outputs, _, _ = ci_select.select_outputs(inp, s.manifest)
+                self.assertEqual((outputs["windows"], outputs["windows_variants"]), (windows, variants))
+        self.assertNotIn("windows_variants", changes.decide([]).outputs())
 
     def test_overlay_paths(self):
         m = Shared.load().manifest

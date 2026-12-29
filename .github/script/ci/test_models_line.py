@@ -1146,7 +1146,8 @@ class Selectors(unittest.TestCase):
                         ours = ci_select.select_outputs(inp, manifest)[0]
                         legacy = ci_select.legacy_outputs(inp)
                         self.assertEqual({k: v for k, v in legacy.items() if k != "summary"},
-                                         {k: v for k, v in ours.items() if k not in ("summary", "windows")})
+                                         {k: v for k, v in ours.items()
+                                          if k not in ("summary", "windows", "windows_variants")})
                         listed = event != "push" and "Test models" in body
                         self.assertEqual(bool(legacy["test_models_list"]), listed)
 
@@ -1655,8 +1656,11 @@ class Workflow(unittest.TestCase):
         block = job("changes")
         body = tmq.step(block, "Read the pull request's description")
         # The description goes from the API to a file, never into a command
-        # or an expression.
-        self.assertIn("gh api \"repos/${GITHUB_REPOSITORY}/pulls/${pr}\" --jq '.body // \"\"' > \"${file}\"", body)
+        # or an expression: the pull request is read once, as JSON, into a
+        # file, its body from that into another (the labels too, for the NPU
+        # scope's opt-in: test_npu_scope.py Workflow).
+        self.assertIn('if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" > "${pull}"', body)
+        self.assertIn("|| ! jq -r '.body // \"\"' \"${pull}\" > \"${file}\"; then", body)
         self.assertNotIn("pull_request.body", tmq.read(WORKFLOW))
         self.assertNotIn("steps.pr-body.outputs.body", tmq.read(WORKFLOW))
         detect = tmq.step(block, "Detect changes")

@@ -1352,7 +1352,7 @@ class Workflow(unittest.TestCase):
         for name in ("pressure-first", "api-extra-core"):
             self.assertIn(f"      nightly-{name}: ${{{{ steps.nightly-net.outputs.{name} }}}}\n", outputs)
         self.assertEqual(tmq.permissions(self.changes, 4), {"contents": "read", "actions": "read",
-                                                            "pull-requests": "read"})
+                                                            "pull-requests": "read", "issues": "read"})
 
     def test_when_the_push_is_judged(self):
         cond = tmq.value(self.carry, "if", 8)
@@ -1376,8 +1376,13 @@ class Workflow(unittest.TestCase):
         self.assertLess(order.index("Pick HIPEP machines"), order.index("Carried push"))
         self.assertLess(order.index("Merge queue provenance"), order.index("Carried push"))
         for line in ("BEFORE: ${{ github.event.before }}", "SUITES: ${{ steps.detect.outputs.suites }}",
-                     "HRX_SUITES: ${{ steps.detect.outputs.hrx-suites }}",
-                     "SOURCE: ${{ steps.detect.outputs.source }}", "HIPEP: ${{ steps.detect.outputs.hipep }}",
+                     # A job the NPU scope skips on the push is not the
+                     # push's to run, nor so to carry (test_npu_scope.py
+                     # Workflow evaluates these).
+                     "HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && steps.detect.outputs.hrx-suites "
+                     "|| '' }}",
+                     "SOURCE: ${{ steps.scope.outputs.source-tests == 'false' && 'false' || steps.detect.outputs.source }}",
+                     "HIPEP: ${{ steps.detect.outputs.hipep }}",
                      "HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}",
                      "NEW_MODELS: ${{ steps.detect.outputs.new-models }}", "GH_TOKEN: ${{ github.token }}"):
             self.assertIn(f"          {line}\n", self.carry)

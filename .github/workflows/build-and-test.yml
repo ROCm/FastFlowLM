@@ -231,6 +231,28 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # the NPU tests from main's copy", which documents the rules and their
 # switches, CI_ONLY_NPU and CI_MQ_JUDGE), never the pull request's own.
 #
+# NPU scope: on a pull request from a branch of this repository, a merge
+# queue entry and a push to main (but one the queue tested, which runs no
+# NPU test job), the changes job's "NPU scope" step (npu_scope.py, which
+# has the rules) leaves out of the run what of the NPU tests its change
+# cannot reach, as changes outputs the jobs read: each job or suite it
+# narrows says how, below, and each cut has a switch of its own
+# (.github/ci/manifest.yml switches: has their dates and when to roll each
+# back). It cuts nothing on a fork's pull request (no repository variable
+# reaches its run, so no switch could roll a cut back), a tag or a release,
+# the nightly, the weekly run or a dispatch, when the changed files are
+# unknown or none (an empty commit), or when the change touches the code
+# that decides what runs (npu_scope.py, changes.py, ci_select.py,
+# platform_hunks.py, the manifest, detect-changes, or the changes job and
+# the lines outside the jobs here): the checkout's copy judges, so no pull
+# request decides its own run's cuts with changed gate code. A pull request
+# opts its Windows test jobs back in with the label run-windows (read when
+# the run starts: Re-run all jobs, or push, after adding it), and one whose
+# description closes an open ci-failure issue of a Test Windows job opts in
+# by itself, as does one whose labels the run could not read. Each cut is a
+# notice of the changes job, with what runs it instead, and the step's
+# report is the npu-scope artifact (30 days).
+#
 # Carried verdict, in shadow: the carry-verdict job says whether a pull
 # request's run could carry the verdict of an earlier run of it that tested
 # the same content, but for files no job here uses and main's own changes
@@ -367,9 +389,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # where they are and when to roll it back):
 #   pull request  the pr tier runs the variant cases on the primary
 #                 variant's jobs only (npu_test/harness.py). Job selection
-#                 does not change: Windows XRT and HRX still run every suite
-#                 and model the change selects (no job reads a Windows
-#                 signal yet; ci_select.py's windows output is in shadow).
+#                 does not change with it: the jobs and suites that run are
+#                 the change's, less what the NPU scope leaves out (see
+#                 "NPU scope"), whatever CI_MQ_LIVE says.
 #                 At case level it does: test-win-hrx, neither the primary
 #                 variant nor sensitive, runs core cases only, and
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
@@ -544,11 +566,14 @@ jobs:
     # the Build and Test run a swap commit names (release.yml grants it).
     # pull-requests: read: the NPU judge of a merge queue entry reads its
     # pull request's head, to find that pull request's own runs (release.yml
-    # grants it too).
+    # grants it too). issues: read: the NPU scope reads the issues a pull
+    # request's description closes, for its opt-in (release.yml grants it
+    # too: a job a release skips may still not ask for more).
     permissions:
       contents: read
       actions: read
       pull-requests: read
+      issues: read
     outputs:
       # changes.py run_tests: "false" builds no package and runs no NPU test
       # job; so does a pull request main's copy judges CI only, and a merge
@@ -578,7 +603,14 @@ jobs:
       tier: ${{ steps.packaging.outputs.weekly == 'true' && 'install' || steps.detect.outputs.tier }}
       short-sha: ${{ steps.detect.outputs.short-sha }}
       suites: ${{ steps.packaging.outputs.weekly == 'true' && 'none' || steps.detect.outputs.suites }}
-      hrx-suites: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hrx-suites || '' }}
+      # The HRX jobs' suites: detect-changes', or the NPU scope's narrower
+      # set (its hrx-suites; "NPU scope" at the top) on a pull request, a
+      # merge queue entry or a push to main, the only runs it decides for.
+      hrx-suites: >-
+        ${{ steps.packaging.outputs.weekly != 'true'
+        && ((github.event_name == 'pull_request' || github.event_name == 'merge_group'
+             || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+            && !inputs.release && steps.scope.outputs.hrx-suites || steps.detect.outputs.hrx-suites) || '' }}
       source: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.source }}
       hipep: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.hipep }}
       hipep-machines: ${{ steps.hipep.outputs.machines }}
@@ -720,6 +752,21 @@ jobs:
       # (comma-separated; empty otherwise).
       nightly-pressure-first: ${{ steps.nightly-net.outputs.pressure-first }}
       nightly-api-extra-core: ${{ steps.nightly-net.outputs.api-extra-core }}
+      # The NPU scope (see "NPU scope" at the top; npu_scope.py has the
+      # rules): on a pull request, a merge queue entry or a push to main,
+      # what its change cannot reach. win-hrx-runs, win-xrt-runs and
+      # source-tests: "false" skips Test Windows HRX, Test Windows XRT and
+      # the models-from-source test jobs (each job's if: reads its own);
+      # win-xrt-suites: the suites Test Windows XRT runs instead of
+      # suites; lin-xrt-api-extra: models whose api core and os-sensitive
+      # cases Test Linux XRT's rest part runs in Windows' stead. Empty (the
+      # step did not run, or failed) runs everything as before; hrx-suites
+      # above takes the scope's too.
+      win-hrx-runs: ${{ steps.scope.outputs.win-hrx-runs }}
+      win-xrt-runs: ${{ steps.scope.outputs.win-xrt-runs }}
+      win-xrt-suites: ${{ steps.scope.outputs.win-xrt-suites }}
+      source-tests: ${{ steps.scope.outputs.source-tests }}
+      lin-xrt-api-extra: ${{ steps.scope.outputs.lin-xrt-api-extra }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -823,6 +870,13 @@ jobs:
       # anyone's text. line: it holds something like the line's key, so the
       # report may be uploaded (a loose match; changes.py decides). Not
       # read: no line is, and the usual selection runs, with a warning.
+      # labels: the pull request's label names, comma-separated, from the
+      # same read, for the NPU scope's opt-in (run-windows); a comma or a
+      # line break inside a name becomes a space. read: "true" once both
+      # the description and the labels are read. The NPU scope counts a
+      # pull request or merge queue entry without it (the API failed, the
+      # labels did not parse, a queue ref names no pull request) as opted
+      # in, so an unread run-windows label never lets it cut.
       - name: Read the pull request's description
         id: pr-body
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -836,18 +890,28 @@ jobs:
             pr="${BASH_REMATCH[1]}"
           fi
           if [ -z "${pr}" ]; then
-            echo "::warning title=Test models::the merge queue ref ${QUEUE_REF} names no pull request: no Test models line is read"
+            echo "::warning title=Test models::the merge queue ref ${QUEUE_REF} names no pull request: no Test models line is read, and the NPU scope counts it as opted in"
             exit 0
           fi
           file="${RUNNER_TEMP}/pr-body.md"
-          if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.body // ""' > "${file}"; then
-            rm -f "${file}"
-            echo "::warning title=Test models::cannot read the description of pull request #${pr}: no Test models line is read, so the usual selection runs"
+          pull="${RUNNER_TEMP}/pull.json"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" > "${pull}" \
+              || ! jq -r '.body // ""' "${pull}" > "${file}"; then
+            rm -f "${file}" "${pull}"
+            echo "::warning title=Test models::cannot read the description of pull request #${pr}: no Test models line is read, so the usual selection runs, and the NPU scope counts it as opted in"
             exit 0
           fi
           echo "file=${file}" >> "$GITHUB_OUTPUT"
+          if labels=$(jq -r '[.labels[]?.name | strings | gsub("[,\r\n]"; " ")] | join(",")' "${pull}"); then
+            echo "labels=${labels}" >> "$GITHUB_OUTPUT"
+            echo "read=true" >> "$GITHUB_OUTPUT"
+          else
+            labels="unread"
+            echo "::warning title=NPU scope::cannot read the labels of pull request #${pr}: the NPU scope counts it as opted in, so it leaves out nothing it would for the label run-windows"
+          fi
+          rm -f "${pull}"
           if grep -qiE 'test[[:space:]]+models' "${file}"; then echo "line=true" >> "$GITHUB_OUTPUT"; fi
-          echo "Read the description of pull request #${pr} ($(wc -c < "${file}") bytes)"
+          echo "Read the description of pull request #${pr} ($(wc -c < "${file}") bytes; labels: ${labels:-none})"
 
       # The dev-kit full refresh tests on the dispatch's tier input (default pr), with
       # every catalog model required: the full tier's known failures elsewhere would
@@ -891,10 +955,17 @@ jobs:
       # ci_select.py): the same outputs from the manifest's path rules, for
       # the same diff as detect-changes. It writes to the step summary the
       # outputs where it and changes.py differ, the rule each changed file
-      # took and its Windows overlay. No step reads its answer, and it never
-      # fails the job. vars.CI_SELECTOR=legacy turns it off (a D7 switch:
-      # .github/ci/manifest.yml switches: has its dates).
+      # took and its Windows overlay. Of its answer only the Windows
+      # overlay's is read, by the NPU scope below: windows (code only a
+      # Windows package compiles) and windows_variants (which packages).
+      # It never fails the job: on an error it writes no output, which the
+      # scope takes as a change that reaches Windows, so
+      # vars.CI_SELECTOR=legacy, which turns it off (a D7 switch:
+      # .github/ci/manifest.yml switches: has its dates), keeps every
+      # Windows job the scope could leave out. Until the cutover replaces it,
+      # the step keeps writing windows and windows_variants.
       - name: Manifest selector (shadow)
+        id: select
         if: vars.CI_SELECTOR != 'legacy'
         continue-on-error: true
         timeout-minutes: 5
@@ -910,7 +981,7 @@ jobs:
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
           --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}"
-          --pr-body-file "${PR_BODY_FILE}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --pr-body-file "${PR_BODY_FILE}" --compare --report "${GITHUB_STEP_SUMMARY}" --github-output || true
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -1259,6 +1330,97 @@ jobs:
           fi
           echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests${also}"
 
+      # The NPU scope (see "NPU scope" at the top; npu_scope.py has the
+      # rules): on a pull request, a merge queue entry and a push to main
+      # that test something, what of the NPU tests its change cannot reach,
+      # as the changes outputs win-hrx-runs, hrx-suites, win-xrt-runs,
+      # win-xrt-suites, lin-xrt-api-extra and source-tests. It reads
+      # detect-changes' selection, the manifest selector's Windows answer
+      # (which it does not work out again), the pull request's labels and
+      # description (for the opt-in, through files and the API: the
+      # description never reaches a command; a pull request or entry whose
+      # read failed, PR_READ not "true", counts as opted in), and each
+      # gate's switch; it reads the diff itself only where a gate needs the
+      # changed lines. The checkout's copy runs, python3 -I: a pull request
+      # that changes it, or the code it reads its answers from, cuts nothing
+      # (the decider rule). Never fails the job: an error, or the time
+      # limit, leaves the outputs empty, and every job runs as before. It
+      # prints a notice for each cut, what runs it instead and how to opt
+      # in. Not on a push the merge queue tested (provenance above, while
+      # CI_PUSH_RETEST does not test it again): no NPU test job runs there,
+      # and the queue entry's own run decided what to leave out of that
+      # tree, so the push's report names no cut it did not make.
+      - name: NPU scope
+        id: scope
+        if: >-
+          (github.event_name == 'pull_request' || github.event_name == 'merge_group'
+          || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+          && !inputs.release && steps.detect.outputs.run == 'true'
+          && !(steps.provenance.outputs.tested == 'true' && vars.CI_PUSH_RETEST != 'true')
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          # A fork's pull request runs every job (no repository variable
+          # reaches its run, so no switch could roll a cut back there).
+          SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          RELEASE: ${{ inputs.release }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SUITES: ${{ steps.detect.outputs.suites }}
+          HRX_SUITES: ${{ steps.detect.outputs.hrx-suites }}
+          SOURCE: ${{ steps.detect.outputs.source }}
+          NEW_MODELS: ${{ steps.detect.outputs.new-models }}
+          FAMILIES: ${{ steps.detect.outputs.families }}
+          ONE_MODEL_FAMILIES: ${{ steps.detect.outputs.one-model-families }}
+          KERNEL_MODELS: ${{ steps.detect.outputs.kernel-models }}
+          FAMILIES_ONLY: ${{ steps.detect.outputs.families-only }}
+          TEST_MODELS_LIST: ${{ steps.detect.outputs.test-models-list }}
+          TEST_MODELS: ${{ steps.detect.outputs.test-models }}
+          TEST_MODELS_SOURCE: ${{ steps.detect.outputs.test-models-source }}
+          ASR_FULL: ${{ steps.detect.outputs.asr-full }}
+          DEVKIT_STAGE: ${{ steps.detect.outputs.devkit-stage }}
+          WINDOWS: ${{ steps.select.outputs.windows }}
+          WINDOWS_VARIANTS: ${{ steps.select.outputs.windows_variants }}
+          LABELS: ${{ steps.pr-body.outputs.labels }}
+          PR_BODY_FILE: ${{ steps.pr-body.outputs.file }}
+          PR_READ: ${{ steps.pr-body.outputs.read }}
+          # Each gate's switch (.github/ci/manifest.yml switches: has their
+          # values, dates and rollback rules).
+          WIN_HRX_GATE: ${{ vars.CI_WIN_HRX_GATE }}
+          WIN_XRT_GATE: ${{ vars.CI_WIN_XRT_GATE }}
+          HRX_REST: ${{ vars.CI_HRX_REST }}
+          SOURCE_TESTS: ${{ vars.CI_SOURCE_TESTS }}
+        run: >-
+          python3 -I .github/script/ci/npu_scope.py --event "${EVENT}" --ref "${GITHUB_REF}"
+          --same-repo "${SAME_REPO}" --release "${RELEASE}" --base "${BASE}" --head "${HEAD}"
+          --repo "${GITHUB_WORKSPACE}" --repository "${GITHUB_REPOSITORY}"
+          --suites "${SUITES}" --hrx-suites "${HRX_SUITES}" --source "${SOURCE}" --new-models "${NEW_MODELS}"
+          --families "${FAMILIES}" --one-model-families "${ONE_MODEL_FAMILIES}" --kernel-models "${KERNEL_MODELS}"
+          --families-only "${FAMILIES_ONLY}" --test-models-list "${TEST_MODELS_LIST}" --test-models "${TEST_MODELS}"
+          --test-models-source "${TEST_MODELS_SOURCE}" --asr-full "${ASR_FULL}" --devkit-stage "${DEVKIT_STAGE}"
+          --windows "${WINDOWS}" --windows-variants "${WINDOWS_VARIANTS}" --labels "${LABELS}"
+          --pr-body-file "${PR_BODY_FILE}" --pr-read "${PR_READ}"
+          --win-hrx-gate "${WIN_HRX_GATE}" --win-xrt-gate "${WIN_XRT_GATE}"
+          --hrx-rest "${HRX_REST}" --source-tests "${SOURCE_TESTS}" --github-output
+          --summary "${GITHUB_STEP_SUMMARY}" --report "${RUNNER_TEMP}/npu-scope/report.json"
+
+      # The scope's report (npu_scope.py --report: every gate's outputs and
+      # why), whatever it decided: the switches' rollback rules list the
+      # merges a gate skipped from it. Kept 30 days; not a test report
+      # (summary downloads npu-test-* alone). A failed upload fails nothing.
+      - name: Upload the NPU scope report
+        if: ${{ !cancelled() && steps.scope.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npu-scope
+          path: ${{ runner.temp }}/npu-scope/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
       # Halo) runs below the full tier only when the others cannot test the
@@ -1331,7 +1493,11 @@ jobs:
       # their ids (trees only). Never fails the job: an error carries
       # nothing, and so does the time limit, which leaves the outputs empty;
       # every Windows job then runs. A main before the push without the
-      # script (the change that brings it) carries nothing.
+      # script (the change that brings it) carries nothing. A job the NPU
+      # scope skips on the push (win-hrx-runs or source-tests "false") is
+      # one the push does not run, so the judge leaves it out and summary's
+      # notice does not name it as carried (push_carry.py needs no change:
+      # its HRX suites are then none, its source "false").
       #
       # CI_PUSH_WIN_CARRY (repository variable) is the switch: unset or "on"
       # judges; "off" skips this step, and every bypass push runs every
@@ -1349,8 +1515,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           SUITES: ${{ steps.detect.outputs.suites }}
-          HRX_SUITES: ${{ steps.detect.outputs.hrx-suites }}
-          SOURCE: ${{ steps.detect.outputs.source }}
+          HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && steps.detect.outputs.hrx-suites || '' }}
+          SOURCE: ${{ steps.scope.outputs.source-tests == 'false' && 'false' || steps.detect.outputs.source }}
           HIPEP: ${{ steps.detect.outputs.hipep }}
           HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}
           NEW_MODELS: ${{ steps.detect.outputs.new-models }}
@@ -4601,7 +4767,9 @@ jobs:
       # (changes ci-only, "Judge the NPU tests from main's copy"): that run
       # built no package and ran no NPU test job, and passes as for
       # documentation. A merge queue entry never tests main's packages, so
-      # it says nothing else for one.
+      # it says nothing else for one. A Windows test job the NPU scope left
+      # out (changes win-xrt-runs, win-hrx-runs "false") had nothing to test
+      # here, so its skip is no failed reuse.
       - name: Main's packages
         if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         env:
@@ -4614,7 +4782,9 @@ jobs:
           SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
           GATE_OPEN: ${{ (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success') && needs.npu-gate.outputs.npu != 'false' }}
           XRT_TESTS: ${{ needs.changes.outputs.suites != 'none' }}
+          WIN_XRT_TESTS: ${{ needs.changes.outputs.suites != 'none' && needs.changes.outputs.win-xrt-runs != 'false' }}
           HRX_TESTS: ${{ needs.changes.outputs.hrx-suites != '' }}
+          WIN_HRX_TESTS: ${{ needs.changes.outputs.hrx-suites != '' && needs.changes.outputs.win-hrx-runs != 'false' }}
           HIPEP_TESTS: ${{ needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]' }}
           BUILDS: >-
             build-lin-xrt-portable=${{ needs.build-lin-xrt-portable.result }}
@@ -4622,10 +4792,10 @@ jobs:
             build-win-xrt=${{ needs.build-win-xrt.result }}
             build-win-hrx=${{ needs.build-win-hrx.result }}
           TESTS: >-
-            XRT:test-lin-xrt-portable=${{ needs.test-lin-xrt-portable.result }}
-            XRT:test-win-xrt=${{ needs.test-win-xrt.result }}
-            HRX:test-lin-hrx-portable=${{ needs.test-lin-hrx-portable.result }}
-            HRX:test-win-hrx=${{ needs.test-win-hrx.result }}
+            LXRT:test-lin-xrt-portable=${{ needs.test-lin-xrt-portable.result }}
+            WXRT:test-win-xrt=${{ needs.test-win-xrt.result }}
+            LHRX:test-lin-hrx-portable=${{ needs.test-lin-hrx-portable.result }}
+            WHRX:test-win-hrx=${{ needs.test-win-hrx.result }}
             HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
         run: |
           if [ "${CI_ONLY}" = true ] && [ "${EVENT}" = merge_group ]; then
@@ -4657,7 +4827,10 @@ jobs:
           done
           for entry in ${TESTS}; do
             kind="${entry%%:*}"; rest="${entry#*:}"; job="${rest%%=*}"; result="${rest#*=}"
-            case "${kind}" in XRT) want="${XRT_TESTS}" ;; HRX) want="${HRX_TESTS}" ;; *) want="${HIPEP_TESTS}" ;; esac
+            case "${kind}" in
+              LXRT) want="${XRT_TESTS}" ;; WXRT) want="${WIN_XRT_TESTS}" ;;
+              LHRX) want="${HRX_TESTS}" ;; WHRX) want="${WIN_HRX_TESTS}" ;; *) want="${HIPEP_TESTS}" ;;
+            esac
             [ "${want}" = true ] && [ "${GATE_OPEN}" = true ] || continue
             case "${result}" in
               success) ;;
