@@ -2,15 +2,16 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file exaone_cpu_decoder.hpp
-/// \brief CPU (AVX-512) reference of the EXAONE 3.5 decoder, reading the Q8_0 q4nx package.
+/// \brief CPU (AVX-512) reference of the EXAONE 3.5 decoder, reading the q4nx package (Q8_0 or Q4_K).
 ///
 /// This is the "full CPU path first" of the engine (FLM_DLL/ADDING_A_NEW_MODEL.md): every semantic question
 /// (norm form, rope, rounding points) is settled here against the BF16 PyTorch reference before any NPU work.
 /// It also runs the shipped engine's prompt prefill, handing the matrix products (and the attention of long prompts) to
 /// the NPU through `projections`, and all of it with EXAONE_CPU_PREFILL=1.
 ///
-/// Weight format: model.q4nx from FLM_Q4NX_Converter/configs/exaone.json: Q8_0 projections in 32x256 blocks
-/// (512 B of bf16 scales [8 groups][32 rows], then 8192 B of int8 stored column major [256 cols][32 rows]).
+/// Weight format: model.q4nx from FLM_Q4NX_Converter/configs/exaone.json, projections in 32x256 blocks: Q8_0
+/// (512 B of bf16 scales [8 groups][32 rows], then 8192 B of int8 stored column major [256 cols][32 rows]) or Q4_K
+/// (4736 B: u8 scales and mins [8][32], u4 [256 cols][32 rows], bf16 S and M [32]). The lm_head is Q8_0 in both.
 #pragma once
 #include <cstdint>
 #include <functional>

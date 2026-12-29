@@ -579,20 +579,29 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
 
 buffer<bf16> gemma4e_npu::Impl::get_k_cache(int layer_idx, int idx){
     this->kv_caches[layer_idx].sync_from_device();
-    buffer<bf16> k_cache(DK);
+    if (is_global_layer_idx(layer_idx)) {
+        buffer<bf16> k_cache(DK);
+        gemma4e_kvbfp::unpack_token(this->kv_caches[layer_idx].data(), MAX_L, desc.num_kv_heads, DH, (size_t)idx, k_cache.data(), nullptr);
+        return k_cache;
+    }
+    buffer<bf16> k_cache(SWA_DK);
     bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
-    uint32_t offset = idx * DK;
-    memcpy(static_cast<void*>(k_cache.data()), static_cast<void*>(k_cache_ptr + offset), DK * sizeof(bf16));
-
+    uint32_t offset = (idx % SLIDING_LENGTH) * SWA_DK;
+    memcpy(static_cast<void*>(k_cache.data()), static_cast<void*>(k_cache_ptr + offset), SWA_DK * sizeof(bf16));
     return k_cache;
 }
 
 buffer<bf16> gemma4e_npu::Impl::get_v_cache(int layer_idx, int idx){
     this->kv_caches[layer_idx].sync_from_device();
-    buffer<bf16> v_cache(DV);
-    bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
-    uint32_t offset = idx * DV;
-    memcpy(static_cast<void*>(v_cache.data()), static_cast<void*>(v_cache_ptr + offset), DV * sizeof(bf16));
+    if (is_global_layer_idx(layer_idx)) {
+        buffer<bf16> v_cache(DV);
+        gemma4e_kvbfp::unpack_token(this->kv_caches[layer_idx].data(), MAX_L, desc.num_kv_heads, DH, (size_t)idx, nullptr, v_cache.data());
+        return v_cache;
+    }
+    buffer<bf16> v_cache(SWA_DV);
+    bf16* v_cache_ptr = this->kv_caches[layer_idx].data() + SLIDING_LENGTH * SWA_DK;
+    uint32_t offset = (idx % SLIDING_LENGTH) * SWA_DV;
+    memcpy(static_cast<void*>(v_cache.data()), static_cast<void*>(v_cache_ptr + offset), SWA_DV * sizeof(bf16));
     return v_cache;
 }
 
@@ -629,12 +638,12 @@ std::unique_ptr<hybrid_engine_state> gemma4e_npu::Impl::new_state(){
         if (attn_mask[i]) global_layers++;
         else ring_bytes += kv_caches[i].size() * sizeof(bf16);
     }
-    return kv_rows_new_state(global_layers, kv_layout(), ring_bytes);
+    return gemma4e_kvbfp::state_new(global_layers, desc.num_kv_heads, ring_bytes);
 }
 
 int gemma4e_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
-    const int length = kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask);
+    const int length = gemma4e_kvbfp::state_read(state, this->kv_caches, this->MAX_L, desc.num_kv_heads, this->current_context_length, kv_from, attn_mask);
     if (length < 0) return -1;
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) continue;
@@ -646,7 +655,7 @@ int gemma4e_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
 }
 
 int gemma4e_npu::Impl::write_state_kv(const hybrid_engine_state& state){
-    return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask);
+    return gemma4e_kvbfp::state_write_kv(state, this->kv_caches, this->MAX_L, desc.num_kv_heads, attn_mask);
 }
 
 int gemma4e_npu::Impl::write_state(const hybrid_engine_state& state){
@@ -655,7 +664,7 @@ int gemma4e_npu::Impl::write_state(const hybrid_engine_state& state){
     for (size_t i = 0; ok && i < kv_caches.size(); i++){
         if (!attn_mask[i] && state.state[i].size() != this->kv_caches[i].size()) ok = false;
     }
-    const int length = ok ? kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask) : -1;
+    const int length = ok ? gemma4e_kvbfp::state_write_kv(state, this->kv_caches, this->MAX_L, desc.num_kv_heads, attn_mask) : -1;
     if (length < 0){
         header_print_r("FLM", "No valid state to write");
         return -1;
@@ -668,7 +677,11 @@ int gemma4e_npu::Impl::write_state(const hybrid_engine_state& state){
         this->kv_caches[i].sync_to_device();
     }
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine
-    kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
+    for (size_t i = 0; i < kv_caches.size(); i++){
+        if (attn_mask[i]) {
+            gemma4e_kvbfp::zero_range(this->kv_caches[i], this->MAX_L, desc.num_kv_heads, static_cast<size_t>(length), this->dirty_rows);
+        }
+    }
     this->dirty_rows = static_cast<size_t>(length);
     this->set_context_length(length);
     return length;
@@ -684,14 +697,14 @@ void gemma4e_npu::Impl::update_max_length(uint32_t MAX_L){
         return; // no need to update
 	}
     this->MAX_L = MAX_L;
-    size_t kv_cache_size = (size_t)MAX_L * (DK + DV);
+    size_t kv_cache_size = desc.get_kv_cache_size(e_gemma4e_global_layer, MAX_L);
     this->sequence->set_max_length(MAX_L);
 
     this->prefill_ctx->set_max_length(MAX_L);
 
     for (uint32_t i = 0; i < non_skip_layers; i++){
         if (!is_swa_layer(layer_types[i])){
-            this->kv_caches[i] = buffer<bf16>(kv_cache_size);
+            this->kv_caches[i] = layer_app_manager->create_bo_buffer<bf16>(kv_cache_size);
             memset(this->kv_caches[i].data(), 0, kv_cache_size * sizeof(bf16));
             this->kv_caches[i].sync_to_device();
         }
@@ -805,18 +818,14 @@ int gemma4e_npu::Impl::restore(){
     this->current_context_length = checkpoint_context_length;
     set_context_length(this->current_context_length);
     for (int i = 0; i < non_skip_layers; i++){
-        this->kv_caches[i].sync_from_device();
         if (!is_global_layer_idx(i)){
             this->kv_caches[i].sync_from_device();
             memcpy(this->kv_caches[i].data(), this->kv_checkpoint[i].data(), this->kv_caches[i].size() * sizeof(bf16));
+            this->kv_caches[i].sync_to_device();
         }
         else {
-            int offset = (size_t)current_context_length * (DK);
-            // first half is K, second half is V, and they are stored contiguously in kv_cache
-            memset(this->kv_caches[i].data() + offset, 0, (this->kv_caches[i].size() / 2 - offset) * sizeof(bf16)); // zero out the part that is not restored for global layers, since we only restore the sliding part for global layers
-            memset(this->kv_caches[i].data() + this->kv_caches[i].size() / 2 + offset, 0, (this->kv_caches[i].size() / 2 - offset) * sizeof(bf16)); // zero out the second half for swa
+            gemma4e_kvbfp::zero_range(this->kv_caches[i], this->MAX_L, desc.num_kv_heads, (size_t)current_context_length, (size_t)this->MAX_L);
         }
-        this->kv_caches[i].sync_to_device();
     }
     return this->current_context_length;
 }

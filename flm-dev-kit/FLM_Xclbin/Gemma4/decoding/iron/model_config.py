@@ -44,6 +44,7 @@ class ModelConfig(metaclass=ABCMeta):
     SWA_DV: int
 
     enable_double_wide_mlp: bool = False
+    global_kvbfp: bool = False
 
     per_layer_input_dim: int
     PADDED_DQ: int
@@ -86,6 +87,7 @@ class ModelConfig(metaclass=ABCMeta):
         has_attn_bias: bool = False,
         swa_head_dim: int = 0,
         enable_double_wide_mlp: bool = False,
+        global_kvbfp: bool = False,
         per_layer_input_dim: int = 0,
         q4nx_row_block_size: int = 32,
         q4nx_col_block_size: int = 256,
@@ -115,6 +117,7 @@ class ModelConfig(metaclass=ABCMeta):
         self.q_heads_padding = q_heads_padding
         self.kv_head_per_round = kv_head_per_round
         self.enable_double_wide_mlp = enable_double_wide_mlp
+        self.global_kvbfp = global_kvbfp
 
         self.q4nx_row_block_size = q4nx_row_block_size
         self.q4nx_col_block_size = q4nx_col_block_size

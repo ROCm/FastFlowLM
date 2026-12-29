@@ -168,4 +168,22 @@ static_assert(sizeof(q80_block_t) == Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE *
 /// @brief Packed size of one weight block in bytes, for the DMA descriptors.
 constexpr int QUANT_BLOCK_BYTES = sizeof(QUANT_BLOCK);
 
+#if QUANT_TYPE == __Q4_K__
+///@brief Half of a Q8_0 32x256 block: 32 rows x 128 columns, for the lm_head.
+///
+/// A whole Q8_0 block does not fit one QUANT_BLOCK buffer, so the host splits
+/// every lm_head block into two halves and pads each to QUANT_BLOCK_BYTES
+/// (FLM_DLL exaone_desc::expand_lm_head_halves).
+///@param scales one bf16 per group, group major: scales[g * ROW_BLOCK + r]
+///@param qs     int8 quants, column major, 32 rows per column
+constexpr int Q80_HALF_COLS = Q4NX_COL_BLOCK_SIZE / 2;
+typedef struct {
+    bf16 scales[Q4NX_ROW_BLOCK_SIZE * Q80_HALF_COLS / Q4NX_GROUP_SIZE];
+    int8 qs[Q4NX_ROW_BLOCK_SIZE * Q80_HALF_COLS];
+} q80_half_block_t;
+
+static_assert(sizeof(q80_half_block_t) <= QUANT_BLOCK_BYTES,
+              "a Q8_0 half block must fit one weight buffer");
+#endif
+
 #endif

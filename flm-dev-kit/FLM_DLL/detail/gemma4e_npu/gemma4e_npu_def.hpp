@@ -23,6 +23,7 @@
 #include "weight_desc.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "models/gemma4e/gemma4e_npu.hpp"
+#include "gemma4e_kvbfp.hpp"
 
 /// minimum tail padding (in bf16 elements) of the rope/rms buffer, kept in sync
 /// with gemma4e_npu_sequence.hpp.
@@ -210,7 +211,7 @@ struct gemma4e_desc {
     /// \brief kv cache size of one layer, in bf16 elements.
     /// \note Sliding layers only ever keep `sliding_window` positions.
     inline size_t get_kv_cache_size(gemma4e_layer_type_t t, uint32_t MAX_L) const {
-        return is_global_layer(t) ? (size_t)MAX_L * (DK + DV)
+        return is_global_layer(t) ? gemma4e_kvbfp::cache_bf16_elems(MAX_L, num_kv_heads)
                                   : (size_t)SLIDING_LENGTH * (SWA_DK + SWA_DV);
     }
     inline size_t get_lm_head_w_size() { return lm_head.get_size(); }

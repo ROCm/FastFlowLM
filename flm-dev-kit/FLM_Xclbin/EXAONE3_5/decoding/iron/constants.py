@@ -65,7 +65,9 @@ QuantBytesPerWeight: dict[QuantType, tuple[int, int]] = {
 
 class ModelArch(IntEnum):
     EXAONE_2_4B = auto()
+    EXAONE_2_4B_Q4K = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.EXAONE_2_4B: "EXAONE_2_4B",
+    ModelArch.EXAONE_2_4B_Q4K: "EXAONE_2_4B_Q4K",
 }

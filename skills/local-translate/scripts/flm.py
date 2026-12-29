@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import http.client
 import json
@@ -154,7 +155,7 @@ def runtime_version(exe):
 
 def install_runtime():
     RUNTIMES.mkdir(parents=True, exist_ok=True)
-    print("Downloading official FastFlowLM 1.0.14 for Windows x64 (current user).", flush=True)
+    print("Downloading FastFlowLM 1.0.14 for the current user.", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=RUNTIMES, prefix="download-") as stage:
         archive = Path(stage) / "runtime.zip"
         for attempt in range(3):
@@ -195,6 +196,12 @@ def check_default_server():
 def ensure_runtime():
     check_default_server()
     os.environ["FLM_DISABLE_UPDATE_CHECK"] = "1"
+    return _ready_runtime()
+
+
+# One CLI process may serve multiple stages (transcription and minutes).
+@functools.lru_cache(maxsize=1)
+def _ready_runtime():
     for exe in dict.fromkeys(find_flm()):
         if exe.is_file():
             try:
@@ -230,12 +237,16 @@ def ensure_model(exe, output, model):
         return {"model": model, "model_reused": True, "source": "local"}
     if item.get("installed") is not False:
         raise ValueError("FLM did not report whether the model is installed.")
+    print(f"Downloading missing model {model} from Hugging Face.", file=sys.stderr, flush=True)
     url = f"https://huggingface.co/api/models/FastFlowLM/{CATALOG[model]}/tree/main"
     try:
         with urllib.request.urlopen(url, timeout=8) as response:
             response.read(128)
         command([exe, "pull", model], log=output / f"{model.split(':')[0]}-download-huggingface.log", timeout=7200)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        if (installed() or {}).get("installed") is True:
+            return {"model": model, "model_reused": False, "source": "huggingface"}
+        print(f"Retrying {model} via ModelScope.", file=sys.stderr, flush=True)
         command([exe, "pull", model, "--modelscope"], log=output / f"{model.split(':')[0]}-download-modelscope.log", timeout=7200)
         source = "modelscope"
     else:

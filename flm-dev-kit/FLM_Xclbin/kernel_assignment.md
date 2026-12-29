@@ -470,7 +470,7 @@ which packs `sne_check.switches`, the switches that run the check pass in the de
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
 | `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
@@ -493,7 +493,7 @@ Q4_1 (converted from NVIDIA's Q4_K_M GGUF), as for `gemma4-it:e4b`.
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
 | `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
@@ -625,7 +625,7 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 |---|---|---|
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `fused_prefill.xclbin` | `xclbins-Gemma4_fused_prefill` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
@@ -1204,6 +1204,15 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
 ### EXAONE
+
+#### `exaone3.5:2.4b` → `EXAONE-3.5-2.4B-Instruct-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-EXAONE3_5_attention_prefill` | Peano |
+| `dequant_mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `exaone.switches` | `xclbins-EXAONE3_5_prefill_switches_q4k` | Peano |
+| `layer.xclbin` | `xclbins-EXAONE3_5_decoding_EXAONE_2_4B_Q4K` | Peano |
 
 #### `exaone3.5-q80:2.4b` → `EXAONE-3.5-2.4B-Instruct-Q80-NPU2`
 

@@ -27,8 +27,10 @@ class it1_pkt_id(IntEnum):
 class ModelArch(IntEnum):
     GEMMA4_E2B = auto()
     GEMMA4_E4B = auto()
+    GEMMA4_E4B_KVBFP = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.GEMMA4_E2B: "GEMMA4_E2B",
     ModelArch.GEMMA4_E4B: "GEMMA4_E4B",
+    ModelArch.GEMMA4_E4B_KVBFP: "GEMMA4_E4B_KVBFP",
 }

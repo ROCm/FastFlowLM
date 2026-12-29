@@ -173,7 +173,7 @@ class ShimTile:
     def MM2S(self):
         return [dma_port(self.located_tile, i) for i in range(2)]
     
-def generate_tile_map(total_rows: int, total_cols: int) -> Tuple[List[tile_with_location], List[tile_with_location], List[List[tile_with_location]]]:
+def generate_tile_map(total_rows: int, total_cols: int, global_kvbfp: bool = False) -> Tuple[List[tile_with_location], List[tile_with_location], List[List[tile_with_location]]]:
     # Tile declarations
     ShimTiles = []
     MemTiles = []
@@ -182,6 +182,7 @@ def generate_tile_map(total_rows: int, total_cols: int) -> Tuple[List[tile_with_
         ShimTiles.append(ShimTile(tile_with_location(tile(col, 0), 0, col)))
         MemTiles.append(tile_with_location(tile(col, 1), 1, col))
 
+    kvbfp_seq_tiles = {(0, 2), (1, 2), (2, 4), (3, 4)}
     for row in range(total_rows - 2):
         ComputeTilesRow = []
         for col in range(total_cols):
@@ -190,11 +191,15 @@ def generate_tile_map(total_rows: int, total_cols: int) -> Tuple[List[tile_with_
             # very top under the default bank-aware scheme, leaving no tail, so its
             # kernel statics overflow the (zero-length) data region. basic-sequential
             # packs that ONE tile's buffers from the bottom to leave a tail. It is
-            # applied ONLY to (col=2,row=3): repacking the SWA tiles shifts buffers
-            # the host addresses via hardcoded RTP offsets and breaks the sliding
-            # window path, so they are left on the default scheme.
+            # applied ONLY to (col=2,row=3) (or the 4 kvbfp global attention tiles):
+            # repacking the SWA tiles shifts buffers the host addresses via hardcoded
+            # RTP offsets and breaks the sliding window path, so they are left on the
+            # default scheme.
             if ENABLE_CHESSCC:
                 t = tile(col, row + 2)
+            elif global_kvbfp:
+                scheme = "basic-sequential" if (row, col) in kvbfp_seq_tiles else None
+                t = tile(col, row + 2, allocation_scheme=scheme)
             else:
                 scheme = "basic-sequential" if (row == 1 and col == 2) else None
                 t = tile(col, row + 2, allocation_scheme=scheme)

@@ -81,10 +81,12 @@
     },
     "EXAONE3_5/decoding": {
       "model_types": [
-        "EXAONE_2_4B"
+        "EXAONE_2_4B",
+        "EXAONE_2_4B_Q4K"
       ],
       "artifacts": [
-        "xclbins-EXAONE3_5_decoding_EXAONE_2_4B"
+        "xclbins-EXAONE3_5_decoding_EXAONE_2_4B",
+        "xclbins-EXAONE3_5_decoding_EXAONE_2_4B_Q4K"
       ]
     },
     "EXAONE3_5/prefill_mm": {
@@ -97,6 +99,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-EXAONE3_5_prefill_switches"
+      ]
+    },
+    "EXAONE3_5/prefill_switches_q4k": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-EXAONE3_5_prefill_switches_q4k"
       ]
     },
     "Embedding_Gemma/MM": {
@@ -336,11 +344,13 @@
     "Gemma4/decoding": {
       "model_types": [
         "GEMMA4_E2B",
-        "GEMMA4_E4B"
+        "GEMMA4_E4B",
+        "GEMMA4_E4B_KVBFP"
       ],
       "artifacts": [
         "xclbins-Gemma4_decoding_GEMMA4_E2B",
-        "xclbins-Gemma4_decoding_GEMMA4_E4B"
+        "xclbins-Gemma4_decoding_GEMMA4_E4B",
+        "xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP"
       ]
     },
     "Gemma4/fused_prefill": {

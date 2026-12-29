@@ -7137,6 +7137,44 @@
             "path": "vocab.json"
         }
     ],
+    "exaone3.5:2.4b": [
+        {
+            "type": "file",
+            "oid": "a44b05e85a83dd57ef5319d5b5f5cab7c784660a",
+            "size": 339,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "9fa2fa5611ed058ae46a229fc2bd20c7be99f679",
+            "size": 913,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "02d2b1a13e012b3f9cd188acf43bc2b3a556bc76",
+            "size": 2042097592,
+            "lfs": {
+                "oid": "66ce65de531ed5b17ce85c2e5dba673b6f1dc5968ff28fcd81ef1934d167fce1",
+                "size": 2042097592,
+                "pointerSize": 135
+            },
+            "xetHash": "2a8b7464c880434b3411011e3edfd0ad08107df9039e6402091266f9a1b3344c",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "25afac7264d2a8fb83c802bfb37096f9d6a79793",
+            "size": 4957806,
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "eb82d84e49a077c0c559fb4b04f73fb37c1d02a6",
+            "size": 70772,
+            "path": "tokenizer_config.json"
+        }
+    ],
     "exaone3.5-q80:2.4b": [
         {
             "type": "file",

@@ -56,15 +56,27 @@ struct exaone_desc {
     size_t total_proj_weights_byte_size = 0;
     size_t rms_weights_byte_size = 0;
 
+    /// @brief format of the layer matrices: flm_q80 or flm_q4k (the lm_head is Q8_0 either way)
+    flm_dtype_t body = flm_q80;
+
     exaone_desc() {}
-    exaone_desc(LM_Config config) { build(config); }
 
     inline size_t get_kv_cache_size(uint32_t MAX_L) const { return (size_t)MAX_L * (DK + DV); }
-    inline size_t get_lm_head_w_size() { return lm_head.get_size(); }
+    /// @brief bytes one 32 x 256 lm_head block takes in the weight buffer: the Q4_K decode kernel reads it as two
+    ///        128-column halves, each padded to a Q4_K block
+    inline size_t lm_head_chunk_bytes() const {
+        constexpr size_t block = QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE;
+        return body == flm_q4k ? 2 * get_quantization_byte_size(block, flm_q4k) : get_quantization_byte_size(block, flm_q80);
+    }
+    inline size_t get_lm_head_w_size() {
+        return lm_head.get_size() / get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q80) *
+               lm_head_chunk_bytes();
+    }
     inline uint32_t get_qkv_offset() const { return layer.attn_k.offset; }
     inline uint32_t get_qkv_out_dim() const { return DK + DV + QKV_PAD + DQ; }
 
-    void build(LM_Config& config) {
+    void build(LM_Config& config, flm_dtype_t body_type) {
+        body = body_type;
         num_hidden_layers = config.get("num_hidden_layers");
         D = config.get("hidden_size");
         DH = config.get("head_dim");
@@ -76,7 +88,7 @@ struct exaone_desc {
         DK = DH * num_kv_heads;
         DV = DH * num_kv_heads;
         vocab_size_padded = (vocab_size + D - 1) / D * D;
-        // the decode kernel is built for these dimensions (FLM_Xclbin/EXAONE3_5/decoding/models/exaone-2.4b.h)
+        // the decode kernels are built for these dimensions (FLM_Xclbin/EXAONE3_5/decoding/models/exaone-2.4b*.h)
         if (D != 2560 || DH != 80 || num_heads != 32 || num_kv_heads != 8 || intermediate_size != 7168 || vocab_size_padded != 102400)
             throw std::runtime_error("exaone: unsupported model dimensions");
 
@@ -85,14 +97,14 @@ struct exaone_desc {
         lm_head.indp();
         final_norm.indp();
 
-        layer.attn_k = weight_desc_t(flm_q80, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
-        layer.attn_v = weight_desc_t(flm_q80, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
-        layer.attn_pad = weight_desc_t(flm_q80, {D, QKV_PAD}, "");
-        layer.attn_q = weight_desc_t(flm_q80, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
-        layer.attn_output = weight_desc_t(flm_q80, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
-        layer.ffn_up = weight_desc_t(flm_q80, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-        layer.ffn_gate = weight_desc_t(flm_q80, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
-        layer.ffn_down = weight_desc_t(flm_q80, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+        layer.attn_k = weight_desc_t(body, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
+        layer.attn_v = weight_desc_t(body, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
+        layer.attn_pad = weight_desc_t(body, {D, QKV_PAD}, "");
+        layer.attn_q = weight_desc_t(body, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
+        layer.attn_output = weight_desc_t(body, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
+        layer.ffn_up = weight_desc_t(body, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+        layer.ffn_gate = weight_desc_t(body, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+        layer.ffn_down = weight_desc_t(body, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
         layer.input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
         layer.post_attention_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
 
@@ -153,9 +165,9 @@ struct exaone_desc {
             const size_t slice = layer.ffn_up.get_size() / slices;
             u8* dst = base + layer.ffn_up.offset;
             for (int i = 0; i < slices; i++) {
-                reorder_cpy(dst, up.data() + i * slice, slice, D, flm_q80);
+                reorder_cpy(dst, up.data() + i * slice, slice, D, layer.ffn_up.dtype);
                 dst += slice;
-                reorder_cpy(dst, gate.data() + i * slice, slice, D, flm_q80);
+                reorder_cpy(dst, gate.data() + i * slice, slice, D, layer.ffn_gate.dtype);
                 dst += slice;
             }
         }
@@ -174,8 +186,35 @@ struct exaone_desc {
         q4nx.load_weights(final_rms_weight, final_norm.name);
         final_rms_weight.sync_to_device();
         buffer<u8> data = fetch(q4nx, lm_head, 0);
-        reorder_cpy(lm_head_weights.data(), data.data(), data.size(), D, lm_head.dtype);
+        if (body == flm_q4k) {
+            const std::vector<u8> halves = expand_lm_head_halves(data.data(), data.size());
+            reorder_cpy(lm_head_weights.data(), halves.data(), halves.size(), 2 * D, flm_q4k);
+        }
+        else {
+            reorder_cpy(lm_head_weights.data(), data.data(), data.size(), D, lm_head.dtype);
+        }
         lm_head_weights.sync_to_device();
+    }
+
+    /// @brief each Q8_0 block (bf16 scales[32][8], int8 [256 columns][32]) as two blocks of 128 columns, each padded to
+    ///        a Q4_K block (q80_half_block_t of the decode kernel)
+    static std::vector<u8> expand_lm_head_halves(const u8* src, size_t size) {
+        constexpr size_t block = QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE;
+        const size_t chunk = get_quantization_byte_size(block, flm_q80);
+        const size_t padded = get_quantization_byte_size(block, flm_q4k);
+        constexpr size_t scale_bytes = 32 * 8 * sizeof(bf16);
+        const size_t half_q = (chunk - scale_bytes) / 2;
+        const size_t chunks = size / chunk;
+        std::vector<u8> out(chunks * 2 * padded, 0);
+        for (size_t i = 0; i < chunks; i++) {
+            for (size_t half = 0; half < 2; half++) {
+                const u8* s = src + i * chunk;
+                u8* d = out.data() + (2 * i + half) * padded;
+                std::memcpy(d, s + half * scale_bytes / 2, scale_bytes / 2);
+                std::memcpy(d + scale_bytes / 2, s + scale_bytes + half * half_q, half_q);
+            }
+        }
+        return out;
     }
 };
 

@@ -4,6 +4,9 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 #include "flm_rsqrt.h"
+#ifdef GLOBAL_KVBFP
+#include "kvbfp_quant.h"
+#endif
 
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
@@ -204,6 +207,51 @@ void rope(
     bf16* v_ptr = v;
 
     if (SKIP_KV[0] == 0) {
+#ifdef GLOBAL_KVBFP
+        // Pack NUM_KV_HEADS 1040-byte kvbfp records into k, using v[0..DH-1] as 64B-aligned scratch.
+        static constexpr int kRecBytes = 2 * DH + 16;
+        alignas(64) int8_t tmp_m[DH];
+        uint8_t* rec_base = reinterpret_cast<uint8_t*>(k);
+        _lock_acquire(k_prod_lock, NUM_KV_HEADS);
+#if !defined(__chess__)
+#pragma clang loop unroll(full)
+#endif
+        for (int i = 0; i < DK / DH; i++) {
+            is_qkv_ping = !is_qkv_ping;
+            bf16* qkv_using = is_qkv_ping ? qkv_ping : qkv_pong;
+            _lock_acquire(qkv_cons_lock);
+            _rotate(v, qkv_using, rope_w, rope_w + DH + DH);
+            _lock_release(qkv_prod_lock);
+
+            const uint8_t ek = kvb_quant_row(v, tmp_m);
+            uint8_t* r = rec_base + i * kRecBytes;
+            for (int j = 0; j < DH; j += 4) {
+                *reinterpret_cast<uint32_t*>(r + j) = *reinterpret_cast<const uint32_t*>(tmp_m + j);
+            }
+            reinterpret_cast<uint32_t*>(r + DH)[0] = ek;
+            reinterpret_cast<uint32_t*>(r + DH)[1] = 0;
+        }
+#if !defined(__chess__)
+#pragma clang loop unroll(full)
+#endif
+        for (int i = 0; i < DV / DH; i++) {
+            is_qkv_ping = !is_qkv_ping;
+            bf16* qkv_using = is_qkv_ping ? qkv_ping : qkv_pong;
+            _lock_acquire(qkv_cons_lock);
+            v_norm(v, qkv_using);
+            _lock_release(qkv_prod_lock);
+
+            const uint8_t ev = kvb_quant_row(v, tmp_m);
+            uint8_t* r = rec_base + i * kRecBytes;
+            for (int j = 0; j < DH; j += 4) {
+                *reinterpret_cast<uint32_t*>(r + DH + 8 + j) = *reinterpret_cast<const uint32_t*>(tmp_m + j);
+            }
+            r[DH + 1] = ev;
+            reinterpret_cast<uint32_t*>(r + 2 * DH + 8)[0] = 0;
+            reinterpret_cast<uint32_t*>(r + 2 * DH + 8)[1] = 0;
+        }
+        _lock_release(k_cons_lock, NUM_KV_HEADS);
+#else
         _lock_acquire(k_prod_lock, 1);
         for (int i = 0; i < DK / DH; i++) {
             is_qkv_ping = !is_qkv_ping;
@@ -225,6 +273,7 @@ void rope(
             _lock_release(qkv_prod_lock);
         }
         _lock_release(v_cons_lock, 1);
+#endif
     }
 
     _lock_release(rope_prod_lock);
