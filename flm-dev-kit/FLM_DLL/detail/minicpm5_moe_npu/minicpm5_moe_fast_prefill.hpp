@@ -1111,11 +1111,15 @@ public:
 
                 // Launch ALL stages' ELF assemblies (0..ns-1) asynchronously IMMEDIATELY,
                 // overlapping stage 0 ELF with xn_bfp + pack_half(0) + shexp!
+                // On Windows XRT, hw_context is not safe to mutate (xrt::ext::kernel) concurrently
+                // from multiple threads or while rl_shexp is executing, so build ELFs after rl_shexp completes.
+#ifndef _WIN32
                 std::vector<std::future<void>> elf_futs;
                 elf_futs.reserve(ns);
                 for (size_t s = 0; s < ns; s++) {
                     elf_futs.push_back(std::async(std::launch::async, [&, s] { build_elf(s); }));
                 }
+#endif
 
                 // Pre-encode xn once per token into xn_bfp [L][256 blocks x 9 B] (16x less work than per-expert encode!)
                 total_jobs += all_jobs.size();
@@ -1229,12 +1233,17 @@ public:
                     pack_half(stages[0].j0, stages[0].j1, *mx[0]);
                     lap(t_pack_a, ts);
                     mx[0]->sync_to_device_bytes((size_t)stages[0].xw * 4u);
+#ifndef _WIN32
                     elf_futs[0].get();
+#endif
                     lap(t_elf_b, ts);
                 }
 
                 // Wait for shared expert, immediately launch stage 0 on NPU!
                 flm::npu::wait_for_completion(rl_shexp, "mc5_fast shexp");
+#ifdef _WIN32
+                for (size_t s = 0; s < ns; s++) build_elf(s);
+#endif
                 lap(t_shexp_wait, ts);
                 lap(t_shexp, t);
 
@@ -1259,7 +1268,9 @@ public:
                         const int nxt = (int)((s + 1) & 1u);
                         pack_half(stages[s + 1].j0, stages[s + 1].j1, *mx[nxt]);
                         mx[nxt]->sync_to_device_bytes((size_t)stages[s + 1].xw * 4u);
+#ifndef _WIN32
                         elf_futs[s + 1].get();  // stage s+1 ELF already assembled in parallel!
+#endif
                     }
                     flm::npu::wait_for_completion(rl_moes[s], "mc5_fast moe");
                     if (s + 1 < ns) {

@@ -320,6 +320,16 @@ buffer<bf16> minicpm5_moe_npu::Impl::forward(int id) {
         const int cur = active_slot;
         const int nxt = cur ^ 1;
         layer_runlist[cur].execute();
+#ifdef _WIN32
+        // Windows XRT hw_context is not safe to mutate (xrt::ext::kernel) while a runlist is in flight.
+        flm::npu::wait_for_completion(layer_runlist[cur], "minicpm5_moe fused decode runlist");
+        logits.sync_from_device();
+        current_context_length += 1;
+        dirty_rows = std::max<size_t>(dirty_rows, (size_t)current_context_length);
+        if (current_context_length < (int)MAX_L) {
+            _prepare_slot(current_context_length, nxt, true);
+        }
+#else
         // Overlap next token's sequence/ELF build + RoPE sync into the alternate slot
         current_context_length += 1;
         dirty_rows = std::max<size_t>(dirty_rows, (size_t)current_context_length);
@@ -328,6 +338,7 @@ buffer<bf16> minicpm5_moe_npu::Impl::forward(int id) {
         }
         flm::npu::wait_for_completion(layer_runlist[cur], "minicpm5_moe fused decode runlist");
         logits.sync_from_device();
+#endif
         active_slot = nxt;
         if (time_host) {
             std::cout << "[minicpm5_moe time] fused decode token " << us_between(t0, host_clock::now()) << " us" << std::endl;
@@ -433,14 +444,18 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
     if (decode_sw.ready) {
         last_lm_was_warm = false;
         lm_head_cold_runlist.execute();
-    } else {
-        lm_head_run.start();
-    }
-    set_context_length(current_context_length);
-    if (decode_sw.ready) {
+#ifdef _WIN32
         flm::npu::wait_for_completion(lm_head_cold_runlist, "minicpm5_moe lm_head cold switch runlist");
         logits.sync_from_device();
+        set_context_length(current_context_length);
+#else
+        set_context_length(current_context_length);
+        flm::npu::wait_for_completion(lm_head_cold_runlist, "minicpm5_moe lm_head cold switch runlist");
+        logits.sync_from_device();
+#endif
     } else {
+        lm_head_run.start();
+        set_context_length(current_context_length);
         _finish_lm_head();
     }
     return logits_valid;
