@@ -10,7 +10,7 @@ nav_order: 30
 This section reports the performance on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Muse Glimmer 1.5 is supported from FastFlowLM v1.0.17, the version these numbers were measured on (`flm bench`, mean of 3 runs, idle machine); prefill speed is prompt tokens divided by time to first token; the "2k" prompt is 2,090 tokens.
+> - Muse Glimmer 1.5 is supported from FastFlowLM v1.0.17, the version these numbers were measured on (`flm bench`, mean of 3 runs, idle machine), except the v1.0.18 prefill row (the same prefill as `muse-glimmer1.5-dflash2:30b`); prefill speed is prompt tokens divided by time to first token; the "2k" prompt is 2,090 tokens.
 > - Under FLM's default NPU power mode (Performance)
 > - Newer versions may deliver improved performance.
 > - Muse Glimmer 1.5 is a dense 30B vision-language model (52 layers, Q4_K quantization-aware weights); it always reasons before it answers, and `reasoning_effort` sets how long.
@@ -36,7 +36,8 @@ AMD Ryzen™ AI Max+ PRO 395 (Strix Halo) with 128 GB DRAM, Linux. The model nee
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Muse Glimmer 1.5**  | XDNA2    | 462 | 512 | 589 | 559 | 539 | 495 |
+| **Muse Glimmer 1.5 (v1.0.18)**  | XDNA2    | 462 | 512 | 589 | 559 | 539 | 495 |
+| Muse Glimmer 1.5 (Before, v1.0.17)  | XDNA2    | 303 | 347 | 419 | 398 | 382 | 351 |
 
 ---
 

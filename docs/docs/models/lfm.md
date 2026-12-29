@@ -114,7 +114,7 @@ flm run lfm2.5-tk:1.2b
 - **Tool Calling Support:** Yes
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [LiquidAI/LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B)
-- **Quantization:** Q4_0
+- **Quantization:** Q4_0, with a Q4_1 output layer; FLM converts both to Q4_K when it loads the model, and decode and prefill share that one copy
 - **Max Context Length:** 32k tokens
 - **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
