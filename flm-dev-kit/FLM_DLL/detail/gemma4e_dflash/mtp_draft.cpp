@@ -27,6 +27,9 @@
 #if defined(__AVX512F__) || defined(_MSC_VER)
 #include <immintrin.h>
 #endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace flm_mtp {
 
@@ -409,6 +412,143 @@ std::vector<bf16> vec_add(const std::vector<bf16>& a, const std::vector<bf16>& b
     return out;
 }
 
+// Host 4-head full attention (GQA 2:1, d=512) over zero-copy target KV planes for prefixes > kMaxAssistantContext.
+// Uses fixed static chunking and deterministic reduction order so seeded requests stay bit-reproducible.
+std::vector<bf16> host_full_attention(const std::vector<bf16>& query, const shared_kv_view& kv) {
+    constexpr uint32_t d = 512;
+    constexpr uint32_t kStride = 2 * d; // 2 KV heads, token-major [L][2][512]
+    const uint32_t length = kv.valid_length;
+    const bf16* raw_k = kv.raw_k;
+    const bf16* raw_v = kv.raw_v;
+
+    alignas(64) float qf[4][d];
+    for (uint32_t h = 0; h < 4; ++h)
+        for (uint32_t c = 0; c < d; ++c)
+            qf[h][c] = float(query[h * d + c]);
+
+    std::vector<float> scores(size_t(4) * length);
+
+#ifdef _OPENMP
+    [[maybe_unused]] const int n_threads = std::clamp(omp_get_max_threads(), 1, 8);
+#else
+    [[maybe_unused]] const int n_threads = 1;
+#endif
+
+#if defined(__AVX512F__) || defined(_MSC_VER)
+    auto load_bf16_16 = [](const bf16* p) -> __m512 {
+        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16));
+    };
+#endif
+
+    // Stage 1: QK^T (each KV head row read once for its 2 query heads).
+    // Signed 32-bit int loop index is required by MSVC /openmp (OpenMP 2.0).
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(n_threads) if (length >= 2048)
+#endif
+    for (int tok = 0; tok < static_cast<int>(length); ++tok) {
+        const bf16* k_tok = raw_k + size_t(tok) * kStride;
+        for (uint32_t kvh = 0; kvh < 2; ++kvh) {
+            const bf16* k_row = k_tok + kvh * d;
+            const float* q0 = qf[kvh * 2];
+            const float* q1 = qf[kvh * 2 + 1];
+#if defined(__AVX512F__) || defined(_MSC_VER)
+            __m512 s0a = _mm512_setzero_ps(), s0b = _mm512_setzero_ps();
+            __m512 s1a = _mm512_setzero_ps(), s1b = _mm512_setzero_ps();
+            for (uint32_t c = 0; c < d; c += 32) {
+                const __m512 ka = load_bf16_16(k_row + c);
+                const __m512 kb = load_bf16_16(k_row + c + 16);
+                s0a = _mm512_fmadd_ps(ka, _mm512_load_ps(q0 + c), s0a);
+                s0b = _mm512_fmadd_ps(kb, _mm512_load_ps(q0 + c + 16), s0b);
+                s1a = _mm512_fmadd_ps(ka, _mm512_load_ps(q1 + c), s1a);
+                s1b = _mm512_fmadd_ps(kb, _mm512_load_ps(q1 + c + 16), s1b);
+            }
+            scores[size_t(kvh * 2) * length + size_t(tok)] = _mm512_reduce_add_ps(_mm512_add_ps(s0a, s0b));
+            scores[size_t(kvh * 2 + 1) * length + size_t(tok)] = _mm512_reduce_add_ps(_mm512_add_ps(s1a, s1b));
+#else
+            float s0 = 0.f, s1 = 0.f;
+            for (uint32_t c = 0; c < d; ++c) {
+                const float kv_val = float(k_row[c]);
+                s0 = std::fma(kv_val, q0[c], s0);
+                s1 = std::fma(kv_val, q1[c], s1);
+            }
+            scores[size_t(kvh * 2) * length + size_t(tok)] = s0;
+            scores[size_t(kvh * 2 + 1) * length + size_t(tok)] = s1;
+#endif
+        }
+    }
+
+    // Stage 2: Softmax over [0, length) per head.
+    for (uint32_t h = 0; h < 4; ++h) {
+        float* row = scores.data() + size_t(h) * length;
+        float max_v = row[0];
+        for (uint32_t i = 1; i < length; ++i)
+            if (row[i] > max_v)
+                max_v = row[i];
+        float sum = 0.f;
+        for (uint32_t i = 0; i < length; ++i) {
+            const float diff = row[i] - max_v;
+            const float e = diff < -88.f ? 0.f : std::exp(diff);
+            row[i] = e;
+            sum += e;
+        }
+        const float inv = sum > 0.f ? 1.f / sum : 0.f;
+        for (uint32_t i = 0; i < length; ++i)
+            row[i] *= inv;
+    }
+
+    // Stage 3: P * V with fixed chunk count and deterministic reduction order.
+    constexpr int kChunks = 8;
+    const int n_chunks = length >= 2048 ? kChunks : 1;
+    std::vector<float> partials(size_t(n_chunks) * 4 * d, 0.f);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(n_threads) if (n_chunks > 1)
+#endif
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const uint32_t t0 = uint32_t(uint64_t(ch) * length / n_chunks);
+        const uint32_t t1 = uint32_t(uint64_t(ch + 1) * length / n_chunks);
+        alignas(64) float acc[4][d] = {};
+        for (uint32_t tok = t0; tok < t1; ++tok) {
+            const bf16* v_tok = raw_v + size_t(tok) * kStride;
+            for (uint32_t kvh = 0; kvh < 2; ++kvh) {
+                const float p0 = scores[size_t(kvh * 2) * length + tok];
+                const float p1 = scores[size_t(kvh * 2 + 1) * length + tok];
+                if (p0 == 0.f && p1 == 0.f)
+                    continue;
+                const bf16* v_row = v_tok + kvh * d;
+                float* a0 = acc[kvh * 2];
+                float* a1 = acc[kvh * 2 + 1];
+#if defined(__AVX512F__) || defined(_MSC_VER)
+                const __m512 vp0 = _mm512_set1_ps(p0);
+                const __m512 vp1 = _mm512_set1_ps(p1);
+                for (uint32_t c = 0; c < d; c += 16) {
+                    const __m512 vv = load_bf16_16(v_row + c);
+                    _mm512_store_ps(a0 + c, _mm512_fmadd_ps(vv, vp0, _mm512_load_ps(a0 + c)));
+                    _mm512_store_ps(a1 + c, _mm512_fmadd_ps(vv, vp1, _mm512_load_ps(a1 + c)));
+                }
+#else
+                for (uint32_t c = 0; c < d; ++c) {
+                    const float vv = float(v_row[c]);
+                    a0[c] = std::fma(vv, p0, a0[c]);
+                    a1[c] = std::fma(vv, p1, a1[c]);
+                }
+#endif
+            }
+        }
+        std::memcpy(partials.data() + size_t(ch) * 4 * d, acc, sizeof(acc));
+    }
+
+    std::vector<bf16> result(4 * d);
+    for (uint32_t idx = 0; idx < 4 * d; ++idx) {
+        float sum = partials[idx];
+        for (int ch = 1; ch < n_chunks; ++ch)
+            sum += partials[size_t(ch) * 4 * d + idx];
+        result[idx] = bf16(sum);
+    }
+    return result;
+}
+
 std::vector<bf16> vec_scale(const std::vector<bf16>& a, bf16 s) {
     std::vector<bf16> out(a.size());
     for (size_t i = 0; i < a.size(); ++i)
@@ -596,7 +736,8 @@ struct mtp_draft::Impl {
             }
             q = run_op(mtp_op::rope, q, rope, d);
 
-            auto att = attention.run(q, layer == 3 ? state.full : state.sliding);
+            const auto& kv = layer == 3 ? state.full : state.sliding;
+            auto att = kv.raw_k ? host_full_attention(q, kv) : attention.run(q, kv);
             h = dense.at(p + "self_attn.o_proj.weight").run(att);
             h = normalize(h, p + "post_attention_layernorm.weight");
             h = vec_add(h, residual);

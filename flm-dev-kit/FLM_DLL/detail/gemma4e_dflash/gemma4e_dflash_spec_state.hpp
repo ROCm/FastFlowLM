@@ -49,6 +49,7 @@ struct gemma4e_dflash::Impl::Spec {
     int mtp_k = flm_mtp::kDefaultDraftTokens;
     std::vector<bf16> mtp_hidden;       // residual hidden state before final norm of last committed token
     std::vector<bf16> mtp_verify_hidden;// [kBlock][D] final-layer residual rows from last fused verify
+    uint32_t mtp_full_synced_rows = 0;  // global KV producer rows [0, n) already synced to host for MTP
     bool draft_loaded = false;
     bool env_off = false;               // FLM_DFLASH=0, or no fused verify (see load_draft)
     bool seq_forced = false;            // FLM_DFLASH_VERIFY=seq: speculate with the sequential verify (8 decode passes, debug / reference)

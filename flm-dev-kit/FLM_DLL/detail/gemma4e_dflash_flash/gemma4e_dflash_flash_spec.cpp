@@ -156,6 +156,7 @@ void gemma4e_dflash_flash::Impl::spec_cold(int length) {
     S.prime_pending = true;
     S.mtp_hidden.clear();
     S.mtp_verify_hidden.clear();
+    S.mtp_full_synced_rows = 0;
     if (S.draft_loaded && !S.mtp) S.draft.reset();
 }
 
@@ -182,6 +183,7 @@ void gemma4e_dflash_flash::Impl::spec_restore_warm(int length) {
     S.ids = S.ckpt_ids;
     if (S.mtp) {
         S.mtp_hidden = S.ckpt_mtp_hidden;
+        S.mtp_full_synced_rows = 0;
         return;
     }
     S.tap_lo = 0;
