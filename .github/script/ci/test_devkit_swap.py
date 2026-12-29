@@ -447,6 +447,16 @@ class Fetch(SwapCase):
         self.api.jobs_by_run[RUN] = [j for j in self.api.jobs_by_run[RUN] if j["name"] != ds.STAGE_JOB]
         self.refused("its devkit-stage job did not run or pass (not found)")
 
+    def test_a_manifests_selection(self):
+        """devkit_stage.py's selection, read for the merge queue carry
+        alone: names and strings, else none; nothing else reads it."""
+        base = manifest("linux", "xrt", {}, head="a" * 40, base="b" * 40)
+        for selection, want in (({"staged": "true", "suites": "all"}, {"staged": "true", "suites": "all"}),
+                                (None, {}), ({"staged": True}, {}), (["x"], {})):
+            with self.subTest(selection=selection):
+                data = dict(base) if selection is None else {**base, "selection": selection}
+                self.assertEqual(ds.parse_manifest(json.dumps(data).encode(), "linux", "xrt").selection, want)
+
     def test_empty_manifests(self):
         self.api.artifacts_by_run[RUN] = []
         self.add_run(RUN, staged=())

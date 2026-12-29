@@ -3,16 +3,21 @@
 # Portions of this file consist of AI-generated content.
 """The carried push: a push to main that bypassed the merge queue skips each
 Windows NPU test job its pull request's last NPU run passed on the tree it
-pushes (judge); the nightly net, which puts first on Windows what such
-pushes and the Windows pressure skip of the pr tier left untested there
-(nightly); summary's notice of a carried push (notice); and whether a push
-the merge queue tested merged a pull request with a Test models line
-(pinned), whose push then runs the Linux NPU test jobs.
+pushes (judge); the merge queue carry, its rules on a merge queue entry
+(judge --event merge_group); the nightly net, which puts first on Windows
+what such pushes and the Windows pressure skip of the pr tier left
+untested there (nightly); summary's notice of a carried push (notice); and
+whether a push the merge queue tested merged a pull request with a Test
+models line (pinned), whose push then runs the Linux NPU test jobs.
 
     push_carry.py judge   --repository <owner/name> --sha <sha> --before <sha>
                           [--run-attempt <n>] [--repo-root <dir>] [--suites <s>] [--hrx-suites <s>]
                           [--source <true|false>] [--hipep <true|false>] [--hipep-machines <json>]
                           [--new-models <m,m>] [--report <file>] [--summary <file>] [--github-output]
+    push_carry.py judge   --event merge_group --repository <owner/name> --sha <sha> --base <sha>
+                          --queue-ref <ref> --run-id <id> [--run-attempt <n>] [--repo-root <dir>]
+                          [--scope-report <file>] [--hipep-machines <json>] [--msi <true|false>]
+                          [--source <true|false>] [--report <file>] [--summary <file>] [--github-output]
     push_carry.py nightly --repository <owner/name> --run-id <id> [--summary <file>] [--github-output]
     push_carry.py notice  --reports <dir> --sha <sha> --anchor <run id> --pr <n> [--xrt true]
                           [--hrx true] [--hipep true] [--source true] [--repository <owner/name>]
@@ -128,6 +133,79 @@ its reports), --summary the step summary, and the log has a line and the
 JSON. It never fails: an API or git error carries nothing (verdict
 "error", exit 0), and so does the step's time limit, which leaves the
 outputs empty.
+
+judge --event merge_group (the merge queue carry: Build and Test's changes
+job, its "Queue carry" step, on a merge queue entry that builds and tests
+something, which main's copy judges to need an NPU test, while CI_MQ_CARRY
+is not "off"; main's copy runs, origin/main's .github/script/ci, as the
+NPU judge's): an entry whose tree is the one its pull request's last NPU
+run tested, but for documentation and that run's verified swap, skips
+each test part that run passed with the selection the entry runs, and
+tests that run's packages instead of building its own. One module and one
+set of rules with judge: B2's rules hold, on the entry's commit instead of
+the push's (the code both run: find_anchor, queue_problems, tested_main,
+verdict_problems, tree_delta and judge_tree, with check_swap), with these
+changes:
+  - the run's first attempt, and one commit on the entry's base
+    (merge_group.base_sha);
+  - the pull request is the one the queue ref names (QUEUE_BRANCH), open,
+    into main of this repository, from a branch of it;
+  - the anchor (find_anchor) is at most QUEUE_MAX_AGE old, not 7 days
+    (the 29 such entries of 12-14..12-27 had anchors 0.3 to 2.5 hours
+    old);
+  - right after it and its merge commit's checks (git alone), a
+    difference from that merge commit that is neither documentation nor a
+    swapped binary (src/lib, src/xclbins) stops the judge, as on about 3
+    of 4 entries, before any other read; then the strict delta, the swap
+    and the verdict inputs as above;
+  - the pull request's queue runs since the anchor (queue_problems) but
+    this one, which has not completed;
+  - a change of the pull request's to the code that writes the selection
+    records (RECORD_WRITERS) carries nothing: its run's record is its own
+    copy's.
+Then the parts. The selection records: the NPU scope's report of this run
+(--scope-report) and of the anchor (its npu-scope artifact), npu_scope.py
+selection_record, both of RECORD_SCHEMA, with the same switch values; a run
+that staged dev-kit files tested its staging manifests' selection
+(devkit_stage.py's), which an older manifest lacks. A record missing, a
+switch changed or a staging selection unknown carries no part. Each part of
+Test Linux XRT and HRX portable and Test Windows XRT's and HRX's rest part
+(QUEUE_PARTS), the models-from-source jobs and Test Windows HIPEP
+(QUEUE_SINGLES: each kind of machine of the entry's matrix) is carried on
+its own when the entry runs it (part_view, as PART_RUNS and the job's if:
+have it), the anchor ran and passed it (carried_job: its Test step passed;
+a part the anchor skipped vouches for nothing), no earlier attempt of the
+anchor's run failed it, timed out in it or was cancelled in it once a
+runner had taken it (attempt_failures: a re-run's pass is no second draw),
+and the entry's selection of it is one the anchor's held (view_held: its
+suites, families, kernel models, required models, api modules and the
+Windows XRT gate's api stand-ins a subset of the anchor's, which makes a
+gated pull request's run, whose Linux XRT rest part ran more, still an
+anchor; the rest equal; the pr tier's fail-fast and the hammers, which
+differ by the event alone, not compared). Test Windows XRT's and HRX's chat
+parts never carry: they hold the queue's Windows hammer (QUEUE_HAMMERED);
+nor does Test Linux HRX portable's while Test Windows HRX does not run on
+the entry (QUEUE_ONE_HRX_HAMMER: it holds the entry's one HRX hammer, which
+the merge queue's scope keeps). Test Windows HIPEP carries only when each
+kind the entry runs passed, and, for a change that gives models new
+weights, on the anchor's own kinds. A job whose every part the entry runs
+is carried is skipped as a whole (QUEUE_JOBS). The packages: the anchor's
+(reuse-run, reuse-sha its merge commit, which the Windows packages' names
+carry) when its four portable builds passed and their artifacts last a day
+more (anchor_packages, reuse_main.py's rules), and the entry smoke-tests no
+MSI (--msi "false") and builds no models-from-source (--source "false"),
+whose model-extension builds take this run's own portable packages; else it
+builds its own. Re-entry (carrying from an earlier queue run of the pull
+request) is not done, and no merge_group run's packages are reused.
+Outputs (--github-output): each key of QUEUE_PARTS, QUEUE_SINGLES and
+QUEUE_JOBS "true" when carried, anchor and pr when anything is, reuse-run
+and reuse-sha when the packages are; empty otherwise, and on any error or
+the time limit. The changes job names them mq-carried-<key>,
+mq-carry-anchor, mq-carry-pr, and takes the last two as its reuse-run and
+reuse-sha when "Find main's packages" gave none. What a carried part no
+longer tests is a second draw of intermittent failures on the same bytes,
+up to QUEUE_MAX_AGE of runner and driver drift, and, as a subset, nothing
+else.
 
 nightly (the nightly's changes job, a schedule event but the weekly
 packaging run; any error gives empty lists, and running out of time keeps
@@ -366,6 +444,12 @@ class Api(cv.Api):
         """Build and Test's runs matching params, newest first."""
         return self._paged(f"actions/workflows/{cv.WORKFLOW}/runs", "workflow_runs", params, limit=limit)
 
+    def attempt_jobs(self, run_id: str, attempt: int) -> list:
+        """The jobs of one attempt of a run (an earlier one: the jobs API's
+        filter=latest gives the newest), a page of JOBS_PER_PAGE at a time."""
+        return self._paged(f"actions/runs/{run_id}/attempts/{int(attempt)}/jobs", "jobs",
+                           per_page=ds.JOBS_PER_PAGE)
+
 
 # ── judge ────────────────────────────────────────────────────────────────────
 
@@ -476,19 +560,21 @@ def judge_run(run: dict, jobs: list) -> tuple[str, str]:
     return "stop", f"did not pass its summary job ({cv.failed_summary(jobs) or conclusion or 'not listed'})"
 
 
-def find_anchor(api, git: ds.Git, repo: str, pull: Pull,
-                now: datetime) -> tuple[Optional[Anchor], list[str], str]:
+def find_anchor(api, git: ds.Git, repo: str, pull: Pull, now: datetime,
+                max_age: timedelta = cv.MAX_AGE) -> tuple[Optional[Anchor], list[str], str]:
     """(the anchor or None, why each newer run is not, where the search
-    stopped short of the oldest run listed, if it did). See the docstring."""
-    runs = api.pr_runs(pull.head_ref, now - cv.MAX_AGE - timedelta(days=1))
+    stopped short of the oldest run listed, if it did). See the docstring;
+    max_age is the anchor's age at most (the merge queue carry's is
+    QUEUE_MAX_AGE)."""
+    runs = api.pr_runs(pull.head_ref, now - max_age - timedelta(days=1))
     who = cv.Pull(pull.number, pull.head, "", pull.head_ref, pull.head_repo)
     rejected, read = [], 0
     for run in sorted((r for r in runs if isinstance(r, dict) and isinstance(r.get("id"), int)),
                       key=lambda r: r["id"], reverse=True):
         name = f"run {run['id']} (head {str(run.get('head_sha') or '')[:10]})"
         created = cv.parse_time(run.get("created_at"))
-        if created is None or now - created > cv.MAX_AGE:
-            return None, rejected, f"{name} and older: created more than {cv.MAX_AGE.days} days ago"
+        if created is None or now - created > max_age:
+            return None, rejected, f"{name} and older: created more than {age_text(max_age)} ago"
         why = cv.run_problems(run, repo, who)
         if not why and not git.is_ancestor(run["head_sha"], pull.head):
             why = ["has a head that is no commit of the pull request (force-pushed since)"]
@@ -511,6 +597,12 @@ def find_anchor(api, git: ds.Git, repo: str, pull: Pull,
     return None, rejected, ""
 
 
+def age_text(age: timedelta) -> str:
+    """An anchor's age at most, as a reason says it (7 days, 48 hours)."""
+    hours = int(age.total_seconds() // 3600)
+    return f"{age.days} days" if hours % 24 == 0 and age.days >= 3 else f"{hours} hours"
+
+
 def queue_pull(run) -> Optional[int]:
     """The pull request a merge_group run tested (its head branch); None
     for any other run."""
@@ -518,11 +610,13 @@ def queue_pull(run) -> Optional[int]:
     return int(m.group(1)) if m and run.get("event") == "merge_group" else None
 
 
-def queue_problems(api, pull: Pull, anchor: Anchor) -> list[str]:
+def queue_problems(api, pull: Pull, anchor: Anchor, exclude: Optional[int] = None) -> list[str]:
     """Why the pull request's merge queue runs since the anchor keep its
     verdict from being carried ([] when none does): one has not completed,
     or failed or was cancelled mid-test as judge_run sees it (one that
-    passed, or tested nothing and failed nothing, does not count)."""
+    passed, or tested nothing and failed nothing, does not count). exclude:
+    the run that asks (a merge queue entry's own, which has not
+    completed)."""
     rid = anchor.run["id"]
     runs = api.workflow_runs({"event": "merge_group", "created": f">={anchor.created:%Y-%m-%dT%H:%M:%SZ}"},
                              MAX_QUEUE_RUNS)
@@ -530,7 +624,7 @@ def queue_problems(api, pull: Pull, anchor: Anchor) -> list[str]:
         return [f"{len(runs)} merge_group runs or more were created since run {rid}: whether the queue failed pull "
                 f"request #{pull.number} since is not known"]
     ours = sorted((r for r in runs if queue_pull(r) == pull.number and isinstance(r.get("id"), int)
-                   and r["id"] > rid), key=lambda r: r["id"], reverse=True)
+                   and r["id"] > rid and r["id"] != exclude), key=lambda r: r["id"], reverse=True)
     for i, run in enumerate(ours):
         name = f"merge_group run {run['id']} of pull request #{pull.number}, newer than run {rid},"
         if run.get("status") != "completed":
@@ -543,22 +637,27 @@ def queue_problems(api, pull: Pull, anchor: Anchor) -> list[str]:
     return []
 
 
-def staged_files(api, anchor: Anchor, tmp: Path) -> tuple[Optional[dict], str]:
-    """(repo path -> devkit_swap.Entry of every file the anchor staged, "")
-    or (None, why they cannot be known). None staged: {}."""
+def staged_plan(api, anchor: Anchor, tmp: Path) -> tuple[Optional[dict], dict, str]:
+    """(repo path -> devkit_swap.Entry of every file the anchor staged, the
+    selection its staging manifests record, "") or (None, {}, why they
+    cannot be known). None staged: {}. The selection is devkit_stage.py's:
+    what its test jobs tested; {} when none staged, or when the manifests
+    record none or differ."""
     rid = str(anchor.run["id"])
     stage = next((j for j in anchor.jobs if isinstance(j, dict) and j.get("name") == ds.STAGE_JOB), None)
     conclusion = stage.get("conclusion") if stage else None
     if conclusion in (None, "skipped"):
-        return {}, ""
+        return {}, {}, ""
     if conclusion != "success":
-        return None, f"its {ds.STAGE_JOB} job did not pass ({conclusion})"
+        return None, {}, f"its {ds.STAGE_JOB} job did not pass ({conclusion})"
     manifests, errors = ds.load_manifests(api, rid, api.artifacts(rid), tmp)
     if not errors:
         entries, _, errors = ds.plan_swap(manifests, rid, anchor.head)
     if errors:
-        return None, f"its staging manifests cannot be read: {'; '.join(errors[:SHOWN])}"
-    return entries, ""
+        return None, {}, f"its staging manifests cannot be read: {'; '.join(errors[:SHOWN])}"
+    selections = [m.selection for m in manifests.values()]
+    selection = selections[0] if selections and all(s == selections[0] for s in selections) else {}
+    return entries, selection, ""
 
 
 def check_swap(api, git: ds.Git, repo: str, pull: Pull, before: str, sha: str, anchor: Anchor,
@@ -699,6 +798,90 @@ def hammers_kept(key: str, anchor: Anchor, found: Optional[list], new: list[str]
     return True, ""
 
 
+def tested_main(git: ds.Git, anchor: Anchor, before: str, where: str) -> tuple[Optional[str], str]:
+    """(main_then, "") when the anchor's merge commit M can be fetched (by
+    its id, with the clone's own filter), merges the anchor's head into
+    main_then, and main_then is a commit of before's history; (None, why
+    not) otherwise (where: what before is, for the reason). judge's and
+    judge_queue's."""
+    rid = anchor.run["id"]
+    git.run("fetch", "--quiet", "--no-tags", "origin", anchor.merge, check=False)
+    tested = git.parents(anchor.merge) if git.rev(anchor.merge) else None
+    if tested is None:
+        return None, f"run {rid}'s merge commit {anchor.merge[:10]} cannot be fetched"
+    if len(tested) != 2 or tested[1] != anchor.head:
+        return None, f"run {rid}'s merge commit {anchor.merge[:10]} is no merge of its head"
+    if not git.is_ancestor(tested[0], before):
+        return None, f"the main run {rid} tested ({tested[0][:10]}) is no commit of {where}"
+    return tested[0], ""
+
+
+def verdict_problems(git: ds.Git, anchor: Anchor, main_then: str, now: datetime) -> list[str]:
+    """carry_verdict.py's verdict rules on the anchor (see the docstring):
+    why its verdict cannot stand now, [] when it can. judge's and
+    judge_queue's."""
+    rid = anchor.run["id"]
+    reasons = []
+    own = sorted({path for _, path in git.changes(main_then, anchor.merge, cv.VERDICT_INPUTS)})
+    if own:
+        reasons.append(f"run {rid} passed with the pull request's own {', '.join(own)}: its verdict came from the pull "
+                       "request's copy")
+    first, last = anchor.created.date() - timedelta(days=1), now.date() + timedelta(days=1)
+    # carry_verdict.expiring takes a file git cannot show for none: here it
+    # must be absent from the tree to be none (a blob this clone fails to
+    # fetch is a doubt).
+    held = bool((git.run("ls-tree", anchor.merge, "--", cv.KNOWN_FAILURES, check=False) or "").strip())
+    gone = cv.expiring(git, anchor.merge, first, last)
+    if held and git.run("show", f"{anchor.merge}:{cv.KNOWN_FAILURES}", check=False) is None:
+        gone = None
+    if gone is None:
+        reasons.append(f"{cv.KNOWN_FAILURES} at {anchor.merge[:10]} cannot be read")
+    elif gone:
+        reasons.append(f"known failure(s) of {cv.KNOWN_FAILURES} expire between run {rid} and now "
+                       f"({', '.join(gone[:SHOWN])}): run {rid} may have passed with them, a run now may not")
+    return reasons
+
+
+def tree_delta(git: ds.Git, anchor: Anchor, sha: str) -> tuple[list, dict]:
+    """(every path that differs between the anchor's merge commit and sha,
+    its mode or object id, added or deleted, sorted; sha's tree)."""
+    old, new = git.tree(anchor.merge), git.tree(sha)
+    return sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path)), new
+
+
+def judge_tree(api, git: ds.Git, repo: str, pull: Pull, anchor: Anchor, before: str, sha: str, delta: list,
+               new: dict, report, tmp: Path) -> tuple[dict, dict]:
+    """The swap and the delta (see the docstring), on report (a Report or a
+    QueueReport: its reasons, swap, staged, delta, swapped and docs): what
+    the anchor staged and the swap commit that brought it in since before
+    (check_swap), then each path of delta (tree_delta; new, sha's tree)
+    documentation or a file the anchor staged with those bytes, and none a
+    verdict input. (the files it staged, the selection its staging
+    manifests record: staged_plan's). judge's and judge_queue's."""
+    rid = anchor.run["id"]
+    entries, selection, why = staged_plan(api, anchor, tmp)
+    if entries is None:
+        report.reasons.append(f"what run {rid} staged is not known: {why}")
+    else:
+        report.staged = len(entries)
+        report.swap, why_not = check_swap(api, git, repo, pull, before, sha, anchor, entries, tmp)
+        report.reasons += why_not
+    entries = entries or {}
+    verdicts = [path for path in delta if path in cv.VERDICT_INPUTS]
+    if verdicts:
+        report.reasons.append(f"{', '.join(verdicts)} changed since run {rid}: it changes a verdict")
+    bad = [path for path in delta if not (changes.is_non_code(path) or (
+        path in entries and (new.get(path) or ("", ""))[1] == entries[path].git_sha1))]
+    if bad:
+        report.reasons.append(f"{len(bad)} of the {len(delta)} file(s) that differ from what run {rid} tested are "
+                              f"neither documentation nor a file it staged: {', '.join(bad[:SHOWN])}"
+                              f"{', ...' if len(bad) > SHOWN else ''}")
+    report.delta = delta
+    report.swapped = sum(1 for path in delta if path in entries)
+    report.docs = sum(1 for path in delta if changes.is_non_code(path))
+    return entries, selection
+
+
 def judge(api, git: ds.Git, repo: str, sha: str, before: str, attempt: int, args, now: datetime) -> Report:
     """The carried push's verdict (see the docstring)."""
     report = Report("no-carry")
@@ -742,58 +925,14 @@ def judge(api, git: ds.Git, repo: str, sha: str, before: str, attempt: int, args
     report.anchor = anchor
     rid = anchor.run["id"]
     report.reasons += queue_problems(api, pull, anchor)
-    git.run("fetch", "--quiet", "--no-tags", "origin", anchor.merge, check=False)
-    tested = git.parents(anchor.merge) if git.rev(anchor.merge) else None
-    if tested is None:
-        report.reasons.append(f"run {rid}'s merge commit {anchor.merge[:10]} cannot be fetched")
+    main_then, why = tested_main(git, anchor, before, "main before the push")
+    if main_then is None:
+        report.reasons.append(why)
         return report
-    if len(tested) != 2 or tested[1] != anchor.head:
-        report.reasons.append(f"run {rid}'s merge commit {anchor.merge[:10]} is no merge of its head")
-        return report
-    main_then = tested[0]
-    if not git.is_ancestor(main_then, before):
-        report.reasons.append(f"the main run {rid} tested ({main_then[:10]}) is no commit of main before the push")
-        return report
-    own = sorted({path for _, path in git.changes(main_then, anchor.merge, cv.VERDICT_INPUTS)})
-    if own:
-        report.reasons.append(f"run {rid} passed with the pull request's own {', '.join(own)}: its verdict came from "
-                              "the pull request's copy")
-    first, last = anchor.created.date() - timedelta(days=1), now.date() + timedelta(days=1)
-    # carry_verdict.expiring takes a file git cannot show for none: here it
-    # must be absent from the tree to be none (a blob this clone fails to
-    # fetch is a doubt).
-    held = bool((git.run("ls-tree", anchor.merge, "--", cv.KNOWN_FAILURES, check=False) or "").strip())
-    gone = cv.expiring(git, anchor.merge, first, last)
-    if held and git.run("show", f"{anchor.merge}:{cv.KNOWN_FAILURES}", check=False) is None:
-        gone = None
-    if gone is None:
-        report.reasons.append(f"{cv.KNOWN_FAILURES} at {anchor.merge[:10]} cannot be read")
-    elif gone:
-        report.reasons.append(f"known failure(s) of {cv.KNOWN_FAILURES} expire between run {rid} and now "
-                              f"({', '.join(gone[:SHOWN])}): run {rid} may have passed with them, a run now may not")
+    report.reasons += verdict_problems(git, anchor, main_then, now)
+    delta, new = tree_delta(git, anchor, sha)
     with tempfile.TemporaryDirectory() as tmp:
-        entries, why = staged_files(api, anchor, Path(tmp))
-        if entries is None:
-            report.reasons.append(f"what run {rid} staged is not known: {why}")
-        else:
-            report.staged = len(entries)
-            report.swap, why_not = check_swap(api, git, repo, pull, before, sha, anchor, entries, Path(tmp))
-            report.reasons += why_not
-    entries = entries or {}
-    old, new = git.tree(anchor.merge), git.tree(sha)
-    delta = sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
-    verdicts = [path for path in delta if path in cv.VERDICT_INPUTS]
-    if verdicts:
-        report.reasons.append(f"{', '.join(verdicts)} changed since run {rid}: it changes a verdict")
-    bad = [path for path in delta if not (changes.is_non_code(path) or (
-        path in entries and (new.get(path) or ("", ""))[1] == entries[path].git_sha1))]
-    if bad:
-        report.reasons.append(f"{len(bad)} of the {len(delta)} file(s) that differ from what run {rid} tested are "
-                              f"neither documentation nor a file it staged: {', '.join(bad[:SHOWN])}"
-                              f"{', ...' if len(bad) > SHOWN else ''}")
-    report.delta = delta
-    report.swapped = sum(1 for path in delta if path in entries)
-    report.docs = sum(1 for path in delta if changes.is_non_code(path))
+        judge_tree(api, git, repo, pull, anchor, before, sha, delta, new, report, Path(tmp))
     parts = push_parts(args, machine_ids(args.hipep_machines))
     for key in WINDOWS_JOBS:
         if not parts[key]:
@@ -892,6 +1031,8 @@ def markdown(report: Report, repository: str) -> str:
 
 
 def cmd_judge(args, api, now: datetime) -> int:
+    if args.event == "merge_group":
+        return cmd_queue(args, api, now)
     started = time.monotonic()
     sha, before = args.sha, args.before
     try:
@@ -924,6 +1065,494 @@ def cmd_judge(args, api, now: datetime) -> int:
                 fh.writelines(f"{k}={v}\n" for k, v in outputs.items())
     except (OSError, KeyError, ValueError) as exc:
         print(f"::warning::carried push: cannot write the report, step summary or outputs: {exc!r}")
+    return 0
+
+
+# ── queue: the merge queue carry ─────────────────────────────────────────────
+
+# How old the anchor of a merge queue entry may be (the anchors of the 29
+# entries of 12-14..12-27 that held their pull request's tested tree were
+# 0.3 to 2.5 hours old), and the paths whose difference from the anchor's
+# tree lets the judge read on (documentation and the swapped binaries):
+# any other stops it at once, as on about 3 of 4 entries.
+QUEUE_MAX_AGE = timedelta(hours=48)
+QUEUE_SWAPPED = re.compile(r"^src/(lib|xclbins)/")
+# The code that writes the selection records it compares (the NPU scope,
+# what it reads its answers from, devkit_stage.py's manifests, the jobs
+# that pass them on): the pull request's own copy wrote its run's, so a
+# change to it carries nothing. test_push_carry.py checks it holds
+# npu_scope.py's DECIDERS.
+RECORD_WRITERS = re.compile(r"^\.github/(script/ci/(npu_scope|changes|ci_select|platform_hunks|devkit_stage)\.py$"
+                            r"|ci/manifest\.yml$|actions/detect-changes/|workflows/build-and-test\.yml$)")
+# The selection records: the NPU scope's report (npu_scope.py
+# selection_record), which the changes job uploads as this artifact, and
+# the schema this reads.
+SCOPE_ARTIFACT = "npu-scope"
+SCOPE_FILE = "report.json"
+RECORD_SCHEMA = 1
+# What an entry may carry: each part of the split test jobs it may skip
+# (key -> its job in build-and-test.yml, its name in the jobs API, its
+# part), its single jobs (the models-from-source jobs; Test Windows HIPEP,
+# a job per kind of machine), and the jobs whose if: skips an entry that
+# carries each part of them it runs. Test Windows XRT's and HRX's chat
+# parts never carry: they hold the queue's Windows pressure hammer
+# (CI_PRESSURE_WIN_HAMMER), which no pull request's run has.
+QUEUE_PARTS = {
+    "lin-xrt-chat": ("test-lin-xrt-portable", "Test Linux XRT portable (chat)", "chat"),
+    "lin-xrt-rest": ("test-lin-xrt-portable", "Test Linux XRT portable", "rest"),
+    "lin-hrx-chat": ("test-lin-hrx-portable", "Test Linux HRX portable (chat)", "chat"),
+    "lin-hrx-rest": ("test-lin-hrx-portable", "Test Linux HRX portable", "rest"),
+    "win-xrt-rest": ("test-win-xrt", "Test Windows XRT", "rest"),
+    "win-hrx-rest": ("test-win-hrx", "Test Windows HRX", "rest"),
+}
+QUEUE_HAMMERED = {"win-xrt-chat": "Test Windows XRT (chat)", "win-hrx-chat": "Test Windows HRX (chat)"}
+# Nor does Test Linux HRX portable's chat part while Test Windows HRX does
+# not run on the entry (win-hrx-runs "false", the Windows HRX gate): it then
+# holds the entry's one HRX hammer, which the merge queue's scope keeps
+# (npu_scope.py queue_scope).
+QUEUE_ONE_HRX_HAMMER = "lin-hrx-chat"
+QUEUE_SINGLES = {"lin-source": ("test-lin-source-portable", "Test Linux models-from-source portable"),
+                 "win-source": ("test-win-source", "Test Windows models-from-source"),
+                 "win-hipep": ("test-win-hipep", "")}
+QUEUE_JOBS = {"lin-xrt": "test-lin-xrt-portable", "lin-hrx": "test-lin-hrx-portable",
+              "lin-source": "test-lin-source-portable", "win-hipep": "test-win-hipep",
+              "win-source": "test-win-source"}
+# The chat part's suites besides chat with a panel and api (npu_test run.py
+# CHAT_PANEL_EXTRA, which PART_RUNS repeats; test_push_carry.py checks).
+CHAT_PANEL_EXTRA = ("asr", "embedding", "rerank", "decision")
+# The record's values that must be equal between the entry and the anchor
+# for a part (its job's suites, a subset, aside), by kind of job; and those
+# whose entry's set must be one the anchor's held.
+PORTABLE_EQUAL = ("tier", "panel", "test-models-list", "test-models", "test-models-api")
+HIPEP_EQUAL = ("tier", "hipep", "hipep-smoke", "hipep-core-only", "hipep-families", "hipep-models",
+               "test-models-list", "test-models-hipep")
+SOURCE_EQUAL = ("tier", "source", "test-models-list", "test-models-source")
+
+
+@dataclass
+class QueueReport:
+    verdict: str       # carry, no-carry or error
+    reasons: list = field(default_factory=list)
+    pull: Optional[Pull] = None
+    anchor: Optional[Anchor] = None
+    # key of QUEUE_PARTS, QUEUE_HAMMERED or QUEUE_SINGLES -> (carried, why),
+    # for each the entry runs; QUEUE_JOBS key -> carried.
+    parts: dict = field(default_factory=dict)
+    jobs: dict = field(default_factory=dict)
+    # The anchor's packages, when the entry tests them: (run id, its merge
+    # commit, which the Windows packages' names carry); why not otherwise.
+    reuse: Optional[tuple] = None
+    reuse_why: str = ""
+    swap: str = ""
+    staged: int = 0
+    delta: list = field(default_factory=list)
+    swapped: int = 0
+    docs: int = 0
+    # The parts an earlier attempt of the anchor failed (never carried).
+    masked: list = field(default_factory=list)
+
+
+def suite_names(value: Optional[str]) -> list[str]:
+    """A suites output's suites ("all": every one, changes.SUITES)."""
+    value = (value or "").strip()
+    if value == "all":
+        return list(changes.SUITES)
+    return [s.strip() for s in value.split(",") if s.strip() and s.strip() != "none"]
+
+
+def part_names(suites: Optional[str], part: str, panel: str) -> list[str]:
+    """The suites a part of a split test job runs (npu_test run.py
+    part_suites, with the panel the workflow passes: none with a Test
+    models line)."""
+    names = suite_names(suites)
+    chat = {"chat", *CHAT_PANEL_EXTRA} if panel and "api" in names else {"chat"}
+    return [n for n in names if (n in chat) == (part == "chat")]
+
+
+def part_view(o: dict, staged: dict, key: str) -> Optional[dict]:
+    """What a part (QUEUE_PARTS, QUEUE_HAMMERED) or a single job
+    (QUEUE_SINGLES) tests on a run, from its selection record's outputs (o)
+    and the selection its staging recorded (staged: devkit_stage.py's
+    outputs, {} when it staged nothing), as build-and-test.yml passes them
+    to it (its PART_RUNS, if: and Test step); None when it tests nothing
+    there. Values are strings, but suites, a list."""
+    line = o.get("test-models-list", "")
+    stage = staged.get("staged") == "true"
+    if key in ("lin-source", "win-source"):
+        if o.get("source") != "true" or (line and not o.get("test-models-source")):
+            return None
+        return {k: o.get(k, "") for k in SOURCE_EQUAL}
+    if key == "win-hipep":
+        if o.get("hipep") != "true":
+            return None
+        return {k: o.get(k, "") for k in HIPEP_EQUAL}
+    if line and not o.get("test-models"):
+        return None
+    hrx = "hrx" in key
+    if key.startswith("lin-xrt"):
+        suites = staged.get("suites") if stage else (o.get("lin-xrt-suites") or o.get("suites"))
+    elif key.startswith("win-xrt"):
+        suites = staged.get("suites") if stage else (o.get("win-xrt-suites") or o.get("suites"))
+    else:
+        suites = staged.get("hrx-suites") if stage else o.get("hrx-suites")
+    # The HRX jobs split plainly (PART_RUNS has no panel clause; their
+    # suites never hold api), and a Test models line drops the panel.
+    panel = "" if line or hrx else o.get("panel", "")
+    names = part_names(suites, key.rsplit("-", 1)[1], panel)
+    if not names:
+        return None
+    pick = (lambda name: staged.get(name, "")) if stage else (lambda name: o.get(name, ""))
+    required = o.get("test-models") or (pick("hrx-required" if hrx else "required") if stage else o.get("new-models", ""))
+    view = {**{k: o.get(k, "") for k in PORTABLE_EQUAL}, "suites": names, "required": required,
+            "asr-full": o.get("asr-full", "")}
+    if not line:
+        view.update({"families": pick("families"), "one-model-families": pick("one-model-families"),
+                     "kernel-models": pick("kernel-models"), "families-only": o.get("families-only", "")})
+    if not hrx:
+        view["api-modules"] = o.get("api-modules", "")
+    if key == "lin-xrt-rest":
+        view["api-extra"] = o.get("lin-xrt-api-extra", "")
+    return view
+
+
+def listed(value) -> set:
+    return set(value) if isinstance(value, list) else {v.strip() for v in str(value or "").split(",") if v.strip()}
+
+
+def view_held(entry: dict, anchor: dict) -> str:
+    """"" when every case the entry's view of a part tests the anchor's
+    tested too; else the first value that says not: suites, families,
+    kernel models, required models, api modules and api stand-ins a subset
+    (one model of a family one the anchor tested whole or one model of),
+    families-only none or the same, asr-full false or both, and the rest
+    equal."""
+    for key, value in entry.items():
+        held = anchor.get(key, "")
+        if key in ("suites", "families", "kernel-models", "required", "api-modules", "api-extra"):
+            ok = listed(value) <= listed(held)
+        elif key == "one-model-families":
+            ok = listed(value) <= listed(held) | listed(anchor.get("families", ""))
+        elif key == "families-only":
+            ok = value == held or value == "true"
+        elif key == "asr-full":
+            ok = value != "true" or held == "true"
+        else:
+            ok = value == held
+        if not ok:
+            return f"its {key} ({', '.join(sorted(listed(value))) or 'none'}) is not one the run's ({held or 'none'}) holds"
+    return ""
+
+
+def read_record(data) -> Optional[dict]:
+    """The selection record of an NPU scope report (its "selection"); None
+    when it has none of RECORD_SCHEMA."""
+    record = data.get("selection") if isinstance(data, dict) else None
+    if not (isinstance(record, dict) and record.get("schema") == RECORD_SCHEMA
+            and isinstance(record.get("outputs"), dict) and isinstance(record.get("switches"), dict)):
+        return None
+    return record
+
+
+def switch_values(record: dict) -> dict:
+    return {k: str(v).strip().lower() for k, v in record["switches"].items()}
+
+
+def attempt_failures(api, anchor: Anchor) -> set:
+    """The jobs an earlier attempt of the anchor's run ran and did not pass
+    (its latest attempt passed them, a re-run masking a draw that failed:
+    #1686's 51855112099 failed Linux XRT chat on N-1721 in attempt 1 and
+    passed it in attempt 2): failed, timed out, or cancelled once a runner
+    had taken them (ran_npu), which is how GitHub concludes a job its
+    timeout-minutes stops (Test Linux XRT portable and Test Windows XRT of
+    50453376837 at 600 minutes, Test Windows HIPEP (stx-halo) of
+    50454370889 at 160). One cancelled while it waited ran nothing."""
+    latest = int(anchor.run.get("run_attempt") or 1)
+    failed: set = set()
+    for attempt in range(1, latest):
+        failed |= {str(j.get("name")) for j in api.attempt_jobs(str(anchor.run["id"]), attempt)
+                   if isinstance(j, dict) and ran_npu(j) and j.get("conclusion") not in ("success", "skipped")}
+    return failed
+
+
+def anchor_packages(api, anchor: Anchor, now: datetime) -> tuple[Optional[tuple], str]:
+    """((run id, merge commit), "") when the anchor's four portable packages
+    can stand in for the entry's (reuse_main.py's rules: every build job the
+    NPU test jobs install from passed, every artifact is there with more
+    than MIN_LIFETIME left, its Windows ones named for the anchor's merge
+    commit, the run's github.sha); (None, why not) otherwise."""
+    import reuse_main
+    rid = anchor.run["id"]
+    for prefix in reuse_main.BUILD_JOBS:
+        mine = [j for j in anchor.jobs if isinstance(j, dict) and str(j.get("name", "")).startswith(prefix)]
+        if not mine or any(j.get("conclusion") != "success" for j in mine):
+            return None, f"run {rid}'s {prefix} job did not pass, or did not run"
+    have = newest_artifacts(api.artifacts(str(rid)))
+    for pattern in reuse_main.ARTIFACTS:
+        name = pattern.format(sha=anchor.merge)
+        art = have.get(name)
+        expires = cv.parse_time((art or {}).get("expires_at"))
+        if art is None or art.get("expired") or expires is None or expires - now < reuse_main.MIN_LIFETIME:
+            return None, f"run {rid}'s artifact {name} is missing or expires within {reuse_main.MIN_LIFETIME}"
+    return (rid, anchor.merge), ""
+
+
+def queue_entry(api, git: ds.Git, repo: str, queue_ref: str) -> tuple[Optional[Pull], str]:
+    """(the pull request a merge queue entry's ref names, "") when it is
+    open, into main of repo, from a branch of repo, with a head; (None, why
+    not) otherwise."""
+    m = QUEUE_BRANCH.match((queue_ref or "").removeprefix("refs/heads/"))
+    if not m:
+        return None, f"the merge queue ref {queue_ref or '(none)'} names no pull request"
+    p = api.pull(int(m.group(1)))
+    head = p.get("head") or {}
+    pull = Pull(int(m.group(1)), str(head.get("sha") or ""), str(head.get("ref") or ""),
+                str((head.get("repo") or {}).get("full_name") or ""))
+    if p.get("state") != "open" or p.get("merged_at"):
+        return None, f"pull request #{pull.number} is not open"
+    if (p.get("base") or {}).get("ref") != "main" or ((p.get("base") or {}).get("repo") or {}).get("full_name") != repo:
+        return None, f"pull request #{pull.number} is not into main of {repo}"
+    if pull.head_repo != repo:
+        return None, f"pull request #{pull.number} is from a fork ({pull.head_repo or 'deleted'})"
+    if not ds.SHA1.match(pull.head):
+        return None, f"pull request #{pull.number} names no head commit"
+    return pull, ""
+
+
+def judge_queue(api, git: ds.Git, repo: str, sha: str, base: str, attempt: int, args,
+                now: datetime) -> QueueReport:
+    """The merge queue carry's verdict (see the docstring): B2's rules on
+    the entry's commit, then each part on its own, then the packages."""
+    report = QueueReport("no-carry")
+    if attempt > 1:
+        report.reasons.append(f"this is attempt {attempt} of the run: Re-run all jobs asks for every test again")
+        return report
+    parents = git.parents(sha)
+    if parents != [base]:
+        report.reasons.append(f"the entry is not one commit on {base[:10]} ({sha[:10]}'s parents: "
+                              f"{', '.join(p[:10] for p in parents) or 'none'})")
+        return report
+    pull, why = queue_entry(api, git, repo, args.queue_ref)
+    if pull is None:
+        report.reasons.append(why)
+        return report
+    report.pull = pull
+    git.run("fetch", "--quiet", "--no-tags", "origin", pull.head, check=False)
+    if not git.rev(pull.head):
+        report.reasons.append(f"pull request #{pull.number}'s head {pull.head[:10]} cannot be fetched")
+        return report
+    anchor, rejected, stop = find_anchor(api, git, repo, pull, now, QUEUE_MAX_AGE)
+    if anchor is None:
+        why = rejected[:SHOWN] + ([f"and {len(rejected) - SHOWN} more"] if len(rejected) > SHOWN else []) + (
+            [stop] if stop else [])
+        report.reasons.append(f"no run of pull request #{pull.number} can vouch for the entry (newest first: "
+                              f"{'; '.join(why)})" if why else
+                              f"pull request #{pull.number} has no run in the last {age_text(QUEUE_MAX_AGE)}")
+        return report
+    report.anchor = anchor
+    rid = anchor.run["id"]
+    main_then, why = tested_main(git, anchor, base, "the entry's base")
+    if main_then is None:
+        report.reasons.append(why)
+        return report
+    # The early stop: a difference from the tree the anchor tested that is
+    # neither documentation nor a swapped binary carries nothing, and
+    # nothing more is read.
+    delta, new = tree_delta(git, anchor, sha)
+    code = [path for path in delta if not (changes.is_non_code(path) or QUEUE_SWAPPED.match(path))]
+    if code:
+        report.reasons.append(f"{len(code)} of the {len(delta)} file(s) that differ from what run {rid} tested are "
+                              f"code: {', '.join(code[:SHOWN])}{', ...' if len(code) > SHOWN else ''}")
+        return report
+    writers = sorted({path for _, path in git.changes(main_then, anchor.merge) if RECORD_WRITERS.match(path)})
+    if writers:
+        report.reasons.append(f"pull request #{pull.number} changes the code that records what a run tests "
+                              f"({', '.join(writers[:SHOWN])}): run {rid}'s record is its own copy's")
+    run_id = str(args.run_id or "")
+    report.reasons += queue_problems(api, pull, anchor, exclude=int(run_id) if run_id.isdigit() else None)
+    report.reasons += verdict_problems(git, anchor, main_then, now)
+    with tempfile.TemporaryDirectory() as tmp:
+        entries, stage_sel = judge_tree(api, git, repo, pull, anchor, base, sha, delta, new, report, Path(tmp))
+    if report.reasons:
+        return report
+    with tempfile.TemporaryDirectory() as tmp:
+        artifact = newest_artifacts(api.artifacts(str(rid))).get(SCOPE_ARTIFACT)
+        record = read_record(read_artifact(api, artifact, SCOPE_FILE, MAX_REPORT_BYTES, Path(tmp)))
+    # The tree is the anchor's: its packages stand in for the entry's,
+    # whatever its parts carry, but an MSI smoke test (msi not "false": an
+    # MSI input changed, or no answer, which runs it) needs this run's own
+    # Windows XRT build, and the model-extension builds of a change that
+    # builds models-from-source (source not "false", or no answer) take
+    # this run's own portable packages, as "Find main's packages" has it.
+    if (args.msi or "").strip() != "false":
+        report.reuse_why = "the entry smoke-tests its MSI (msi not false), which needs this run's own Windows XRT build"
+    elif (args.source or "").strip() != "false":
+        report.reuse_why = ("the entry builds models-from-source (source not false), whose model-extension builds "
+                            "take this run's own portable packages")
+    else:
+        report.reuse, report.reuse_why = anchor_packages(api, anchor, now)
+    try:
+        mine = read_record(json.loads(Path(args.scope_report).read_text(encoding="utf-8"))) if args.scope_report else None
+    except (OSError, ValueError):
+        mine = None
+    if mine is None or record is None:
+        which = "this entry's" if mine is None else f"run {rid}'s"
+        report.reasons.append(f"{which} selection record (the NPU scope's report) is missing or unreadable, so no "
+                              "part is known to be one the run tested")
+    elif switch_values(mine) != switch_values(record):
+        moved = sorted(k for k in switch_values(mine) | switch_values(record)
+                       if switch_values(mine).get(k) != switch_values(record).get(k))
+        report.reasons.append(f"switches changed since run {rid} ({', '.join(moved)}): it ran with other settings")
+    elif entries and stage_sel.get("staged") != "true":
+        report.reasons.append(f"run {rid} staged dev-kit files and its staging manifests record no selection (an "
+                              "older devkit_stage.py), so what its portable test jobs tested is not known")
+    if report.reasons:
+        report.verdict = "carry" if report.reuse else "no-carry"
+        return report
+    masked = attempt_failures(api, anchor)
+    machines = machine_ids(args.hipep_machines)
+    anchor_kinds = {str(j.get("name"))[len("Test Windows HIPEP ("):-1] for j in anchor.jobs
+                    if isinstance(j, dict) and str(j.get("name")).startswith("Test Windows HIPEP (")
+                    and j.get("conclusion") not in ("skipped", None)}
+    for key in (*QUEUE_PARTS, *QUEUE_HAMMERED, *QUEUE_SINGLES):
+        view = part_view(mine["outputs"], {}, key)
+        if key == "win-hipep" and not machines:
+            view = None
+        if key in ("lin-source", "win-source") and view is not None and mine["outputs"].get("source-tests") == "false" \
+                and switch_values(mine).get("CI_SOURCE_TESTS") != "always":
+            view = None
+        if key.startswith("win-hrx") and mine["outputs"].get("win-hrx-runs") == "false":
+            view = None
+        if view is None:
+            continue
+        if key in QUEUE_HAMMERED:
+            report.parts[key] = (False, "it holds the merge queue's Windows pressure hammer, which no pull request's "
+                                        "run has")
+            continue
+        if key == QUEUE_ONE_HRX_HAMMER and mine["outputs"].get("win-hrx-runs") == "false" \
+                and mine["outputs"].get("lin-hrx-hammer") != "off":
+            report.parts[key] = (False, "it holds this entry's one HRX pressure hammer, which the merge queue's scope "
+                                        "keeps while Test Windows HRX does not run here (win-hrx-runs false)")
+            continue
+        names = ([HIPEP_JOB.format(m) for m in machines] if key == "win-hipep"
+                 else [QUEUE_PARTS[key][1]] if key in QUEUE_PARTS else [QUEUE_SINGLES[key][1]])
+        if any(n in masked for n in names):
+            report.parts[key] = (False, f"run {rid} did not pass {' or '.join(n for n in names if n in masked)} in "
+                                        "an earlier attempt (it failed, timed out, or was cancelled once it ran): a "
+                                        "re-run's pass is no second draw to carry")
+            report.masked += [n for n in names if n in masked]
+            continue
+        theirs = part_view(record["outputs"], stage_sel, key)
+        if theirs is None:
+            report.parts[key] = (False, f"run {rid} tested nothing there")
+            continue
+        why = view_held(view, theirs)
+        if not why and key == "win-hipep" and mine["outputs"].get("hipep-models") and set(machines) != anchor_kinds:
+            why = (f"the change gives models new weights and its kinds of machine ({', '.join(machines)}) are not "
+                   f"the run's ({', '.join(sorted(anchor_kinds)) or 'none'}): which kind tests them moved")
+        if why:
+            report.parts[key] = (False, why)
+            continue
+        report.parts[key] = carried_job(anchor, names)
+    for key, jid in QUEUE_JOBS.items():
+        mine_parts = [k for k in report.parts if k == key or k.startswith(key + "-")]
+        report.jobs[key] = bool(mine_parts) and all(report.parts[k][0] for k in mine_parts)
+    if any(carried for carried, _ in report.parts.values()) or report.reuse:
+        report.verdict = "carry"
+    return report
+
+
+def queue_line(report: QueueReport) -> str:
+    """The one line for the log."""
+    if report.verdict == "error" or not report.anchor:
+        what = "it cannot be judged" if report.verdict == "error" else "no anchor"
+        return f"queue carry: nothing carried ({what}): {'; '.join(report.reasons)}"
+    carried = [k for k, (c, _) in report.parts.items() if c]
+    reuse = (f"tests run {report.reuse[0]}'s packages" if report.reuse
+             else f"builds its own packages ({report.reuse_why or 'no carry'})")
+    kept = [f"{k} ({why})" for k, (c, why) in report.parts.items() if not c]
+    return (f"queue carry: pull request #{report.pull.number}'s run {report.anchor.run['id']} vouches for "
+            f"{', '.join(carried) or 'no part'}; the entry {reuse}"
+            + (f"; still runs {'; '.join(kept)}" if kept else "")
+            + (f"; {'; '.join(report.reasons)}" if report.reasons else ""))
+
+
+def queue_json(report: QueueReport, sha: str) -> str:
+    a = report.anchor
+    data = {"verdict": report.verdict, "reasons": report.reasons, "sha": sha,
+            "pr": report.pull.number if report.pull else None,
+            "anchor": {"run": a.run["id"], "head": a.head, "merge": a.merge,
+                       "created": a.created.strftime("%Y-%m-%dT%H:%M:%SZ")} if a else None,
+            "parts": {k: {"carried": c, "why": why} for k, (c, why) in report.parts.items()},
+            "jobs": report.jobs, "reuse": list(report.reuse) if report.reuse else None,
+            "reuse_why": report.reuse_why, "masked": report.masked, "swap": report.swap, "staged": report.staged,
+            "delta_files": len(report.delta), "delta_swapped": report.swapped, "delta_docs": report.docs,
+            "delta": report.delta[:100]}
+    return json.dumps(data, separators=(",", ":"), sort_keys=True)
+
+
+def queue_outputs(report: QueueReport) -> dict:
+    """The step's outputs: each part and job key "true" when carried, else
+    empty; anchor and pr when anything is; reuse-run and reuse-sha when
+    the packages are. An error carries nothing."""
+    ok = report.verdict == "carry"
+    out = {k: "true" if ok and report.parts.get(k, (False, ""))[0] else "" for k in (*QUEUE_PARTS, *QUEUE_SINGLES)}
+    out.update({k: "true" if ok and report.jobs.get(k) else "" for k in QUEUE_JOBS})
+    out["anchor"] = str(report.anchor.run["id"]) if ok else ""
+    out["pr"] = str(report.pull.number) if ok else ""
+    out["reuse-run"] = str(report.reuse[0]) if ok and report.reuse else ""
+    out["reuse-sha"] = str(report.reuse[1]) if ok and report.reuse else ""
+    return out
+
+
+def queue_markdown(report: QueueReport, repository: str) -> str:
+    """The changes job's step summary."""
+    if report.verdict != "carry":
+        lines = ["### Queue carry: nothing carried", ""] + [f"- {r}" for r in report.reasons]
+        return "\n".join(lines + ["", "This entry runs and builds what it selects."]) + "\n"
+    a = report.anchor
+    url = f"https://github.com/{repository}/actions/runs/{a.run['id']}"
+    lines = [f"### Queue carry: pull request #{report.pull.number}'s [run {a.run['id']}]({url})", "",
+             f"This entry holds the tree that run tested (head `{a.head[:10]}`) but for {report.docs} documentation "
+             f"file(s) and {report.swapped} of the {report.staged} dev-kit file(s) it staged, byte for byte.", ""]
+    lines += [f"- {k}: {'skipped (carried)' if c else 'runs'}: {why}" for k, (c, why) in report.parts.items()]
+    packages = "that run's (reuse-run)" if report.reuse else f"its own: {report.reuse_why}"
+    lines.append(f"- packages: {packages}")
+    lines += [f"- {r}" for r in report.reasons]
+    lines += ["", "Every part it does not carry runs. Re-run all jobs runs them all; CI_MQ_CARRY \"off\" (a repository "
+              "variable) carries nothing on any entry."]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_queue(args, api, now: datetime) -> int:
+    started = time.monotonic()
+    sha, base = args.sha, args.base
+    try:
+        for name, value in (("--sha", sha), ("--base", base)):
+            if not ds.SHA1.match(value or ""):
+                raise ds.SwapError(f"{name} {value!r} is no commit id")
+        api = api or Api(args.repository, os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "",
+                         deadline=started + JUDGE_SECONDS)
+        attempt = int(args.run_attempt) if str(args.run_attempt).isdigit() else 1
+        report = judge_queue(api, ds.Git(Path(args.repo_root)), args.repository, sha, base, attempt, args, now)
+    except Exception as exc:  # noqa: BLE001 -- carrying nothing is always safe
+        what = str(exc) if isinstance(exc, ds.SwapError) else f"unexpected {type(exc).__name__}: {exc}"
+        report = QueueReport("error", [what])
+    print(queue_line(report))
+    line = queue_json(report, sha)
+    print(f"push_carry: {line}")
+    outputs = queue_outputs(report)
+    try:
+        if args.report:
+            Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.report).write_text(line + "\n", encoding="utf-8")
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as fh:
+                fh.write(queue_markdown(report, args.repository))
+        if args.github_output:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as fh:
+                fh.writelines(f"{k}={v}\n" for k, v in outputs.items())
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"::warning::queue carry: cannot write the report, step summary or outputs: {exc!r}")
     return 0
 
 
@@ -1402,6 +2031,15 @@ def main(argv: Optional[list] = None, api=None, now: Optional[datetime] = None) 
     j.add_argument("--hipep", default=None, help="changes' hipep for the push")
     j.add_argument("--hipep-machines", default=None, help="\"Pick HIPEP machines\"' matrix for the push")
     j.add_argument("--new-models", default="", help="changes' new-models for the push (comma-separated)")
+    # A merge queue entry's (--event merge_group: the merge queue carry).
+    j.add_argument("--event", default="push", choices=("push", "merge_group"))
+    j.add_argument("--base", default="", help="the entry's base (merge_group.base_sha)")
+    j.add_argument("--queue-ref", default="", help="the entry's ref (merge_group.head_ref), which names its pull "
+                                                  "request")
+    j.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""), help="this run, which the entry's "
+                                                                              "queue runs leave out")
+    j.add_argument("--scope-report", default="", help="this run's NPU scope report, its selection record")
+    j.add_argument("--msi", default="", help="changes' msi: \"true\" builds this run's own packages")
     j.add_argument("--report", default="", help="write the report (JSON) here")
     j.add_argument("--summary", default="", help="append the Markdown here (the step summary)")
     j.add_argument("--github-output", action="store_true")

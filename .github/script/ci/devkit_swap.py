@@ -292,6 +292,11 @@ class Manifest:
     base_sha: str
     full_refresh: bool
     files: list = field(default_factory=list)
+    # devkit_stage.py's selection (name -> value), which only the merge
+    # queue carry (Build and Test's changes step "Queue carry") reads; {}
+    # when the manifest has none (an older one) or it is not names and
+    # strings, which leaves nothing else unread.
+    selection: dict = field(default_factory=dict)
 
 
 def libs_artifact(os_name: str, runtime: str) -> str:
@@ -354,6 +359,9 @@ def parse_manifest(data: bytes, os_name: str, runtime: str) -> Manifest:
     if not isinstance(files, list):
         raise ManifestError("files is not a list")
     out = Manifest(os_name, runtime, run_id, head, base, raw["full_refresh"])
+    selection = raw.get("selection")
+    if isinstance(selection, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in selection.items()):
+        out.selection = dict(selection)
     seen = set()
     for f in files:
         if not isinstance(f, dict):

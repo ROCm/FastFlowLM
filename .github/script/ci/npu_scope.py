@@ -13,6 +13,9 @@ a pull request, a merge queue entry or a push to main may then leave out.
                  [--labels <name,name>] [--pr-body-file <file>] [--pr-read true]
                  [the switches: --win-hrx-gate --win-xrt-gate --hrx-rest --source-tests]
                  [a merge queue entry's: --queue-ref <ref> --npu-judge <npu> --mq-scope <value>]
+                 [the record's alone: --panel --api-modules --test-models-api --test-models-hipep
+                  --hipep --hipep-smoke --hipep-core-only --hipep-families --hipep-models --tier
+                  --case-tiers --mq-live --api-line-cap --selector --hipep-only]
                  [--github-output] [--summary <file>] [--report <file>]
 
 Build and Test's changes job runs it (its step "NPU scope", python3 -I, the
@@ -78,7 +81,12 @@ What a gate cuts it says three ways: a ::notice each, with what runs it
 instead and how to opt in; a section of the step summary (--summary); and
 the report (--report, JSON: every gate's outputs and reasons), which the
 changes job uploads as the npu-scope artifact (30 days), so a rollback can
-list the merges a gate skipped.
+list the merges a gate skipped. The report also holds the run's selection
+record (selection_record: the values every NPU test job's selection is
+made of, after the scope, and the switches that change what they run),
+which the merge queue carry (the changes step "Queue carry") compares
+between a merge queue entry and its pull request's run; the record's own
+arguments decide nothing here.
 
 Standard library only, with changes.py, platform_hunks.py and
 npu_test/plan.py from the same checkout.
@@ -1337,6 +1345,47 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
 
 
 # ---------------------------------------------------------------------------
+# The selection record (the report's "selection"): what each NPU test job's
+# selection is made of on this run, after the gates and the merge queue's
+# scope, as the changes job's outputs give it to the jobs, and the switches
+# that change what those jobs run with the same outputs. The merge queue
+# carry (the changes step "Queue carry") reads a pull request's run's (its
+# npu-scope artifact) and its entry's: it carries a part only when the
+# entry's selection of it is one the run's held. A run that staged dev-kit
+# files (devkit-stage "true") tested devkit-stage's selection, which its
+# staging manifests record. RECORD_SCHEMA changes with what a reader must
+# know.
+
+RECORD_SCHEMA = 1
+# The changes job's outputs (detect-changes' and the HIPEP inputs) the test
+# jobs read, besides this step's own OUTPUTS: each from its argument.
+RECORD_INPUTS = ("suites", "source", "new-models", "families", "one-model-families", "kernel-models",
+                 "families-only", "test-models-list", "test-models", "test-models-source", "asr-full",
+                 "devkit-stage", "panel", "api-modules", "test-models-api", "test-models-hipep", "hipep",
+                 "hipep-smoke", "hipep-core-only", "hipep-families", "hipep-models", "tier")
+# The switches (repository variable -> argument): the case tiers, the merge
+# queue's cases, the api cap, the selector, the HIPEP kinds, and the NPU
+# scope's own (the gates' and the merge queue's).
+RECORD_SWITCHES = (("FLM_CASE_TIERS", "case_tiers"), ("CI_MQ_LIVE", "mq_live"), ("CI_API_LINE_CAP", "api_line_cap"),
+                   ("CI_SELECTOR", "selector"), ("FLM_HIPEP_MACHINES", "hipep_only"),
+                   ("CI_WIN_HRX_GATE", "win_hrx_gate"), ("CI_WIN_XRT_GATE", "win_xrt_gate"),
+                   ("CI_HRX_REST", "hrx_rest"), ("CI_SOURCE_TESTS", "source_tests"), ("CI_MQ_SCOPE", "mq_scope"))
+
+
+def selection_record(args, outputs: dict) -> dict:
+    """The run's selection record (above): its event, the switches as set
+    (stripped; unset is ""), and the outputs the NPU test jobs read: the
+    arguments of RECORD_INPUTS, hrx-suites as the changes job gives it (the
+    scope's, else detect-changes'), and this step's OUTPUTS."""
+    values = {name: (getattr(args, name.replace("-", "_"), "") or "").strip() for name in RECORD_INPUTS}
+    values["hrx-suites"] = (outputs.get("hrx-suites") or args.hrx_suites or "").strip()
+    values.update({k: v for k, v in outputs.items() if k != "hrx-suites"})
+    return {"schema": RECORD_SCHEMA, "event": args.event,
+            "switches": {var: (getattr(args, dest, "") or "").strip() for var, dest in RECORD_SWITCHES},
+            "outputs": values}
+
+
+# ---------------------------------------------------------------------------
 # Running the gates, and what the step writes.
 
 def keep(g: Gate, why: str) -> Verdict:
@@ -1398,7 +1447,8 @@ def report_data(args, change: Change, why_not: str, results: list, outputs: dict
             "files": change.files, "eligible": not why_not, "why_not": why_not, "outputs": outputs,
             "gates": [{"title": g.title, "variable": g.variable, "switch": getattr(args, g.switch, "") or "",
                        "outputs": v.outputs, "cut": v.cut, "why": v.why, "error": v.error}
-                      for g, v in results]}
+                      for g, v in results],
+            "selection": selection_record(args, outputs)}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1430,6 +1480,14 @@ def parser() -> argparse.ArgumentParser:
                                                   "its pull request")
     p.add_argument("--npu-judge", default="", help="main's copy's NPU judge (its npu output): \"false\" runs no NPU "
                                                   "test, so the merge queue's scope cuts nothing")
+    # The selection record's alone (selection_record): they decide nothing here.
+    for name in ("panel", "api-modules", "test-models-api", "test-models-hipep", "hipep", "hipep-smoke",
+                 "hipep-core-only", "hipep-families", "hipep-models", "tier"):
+        p.add_argument(f"--{name}", default="", help=f"the changes job's {name}, for the selection record")
+    for name, variable in (("case-tiers", "FLM_CASE_TIERS"), ("mq-live", "CI_MQ_LIVE"),
+                           ("api-line-cap", "CI_API_LINE_CAP"), ("selector", "CI_SELECTOR"),
+                           ("hipep-only", "FLM_HIPEP_MACHINES")):
+        p.add_argument(f"--{name}", default="", help=f"the repository variable {variable}, for the selection record")
     p.add_argument("--github-output", action="store_true", help="append the outputs to $GITHUB_OUTPUT")
     p.add_argument("--summary", default="", help="append the Markdown here (the step summary)")
     p.add_argument("--report", default="", help="write the report (JSON) here")

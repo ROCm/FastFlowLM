@@ -1755,6 +1755,14 @@ class QueueScope(Fixture):
                 self.assertEqual(len(notices), 6, out.getvalue())
                 self.assertEqual(row["cut"], True)
                 self.assertEqual(data["outputs"]["lin-xrt-suites"], "chat")
+                # The selection record (push_carry.py's merge queue carry
+                # reads it): the outputs after the scope.
+                record = data["selection"]
+                self.assertEqual((record["schema"], record["event"]), (ns.RECORD_SCHEMA, "merge_group"))
+                self.assertEqual({k: record["outputs"][k] for k in ns.QUEUE_OUTPUTS},
+                                 {k: written[k] for k in ns.QUEUE_OUTPUTS})
+                self.assertEqual((record["outputs"]["suites"], record["outputs"]["hrx-suites"]), ("all", "chat"))
+                self.assertEqual(set(record["switches"]), {v for v, _ in ns.RECORD_SWITCHES})
 
 
 SERVER_PY = '''import os
@@ -1993,7 +2001,19 @@ class Workflow(unittest.TestCase):
                              ("WIN_HRX_GATE", "vars.CI_WIN_HRX_GATE"), ("WIN_XRT_GATE", "vars.CI_WIN_XRT_GATE"),
                              ("HRX_REST", "vars.CI_HRX_REST"), ("SOURCE_TESTS", "vars.CI_SOURCE_TESTS"),
                              ("MQ_SCOPE", "vars.CI_MQ_SCOPE"), ("QUEUE_REF", "github.event.merge_group.head_ref"),
-                             ("NPU_JUDGE", "steps.npu-judge.outputs.npu")):
+                             ("NPU_JUDGE", "steps.npu-judge.outputs.npu"),
+                             # The selection record's alone.
+                             ("PANEL", "steps.detect.outputs.panel"), ("TIER", "steps.detect.outputs.tier"),
+                             ("API_MODULES", "steps.detect.outputs.api-modules"),
+                             ("TEST_MODELS_API", "steps.detect.outputs.test-models-api"),
+                             ("TEST_MODELS_HIPEP", "steps.detect.outputs.test-models-hipep"),
+                             ("HIPEP", "steps.detect.outputs.hipep"), ("HIPEP_SMOKE", "steps.detect.outputs.hipep-smoke"),
+                             ("HIPEP_CORE_ONLY", "steps.detect.outputs.hipep-core-only"),
+                             ("HIPEP_FAMILIES", "steps.detect.outputs.hipep-families"),
+                             ("HIPEP_MODELS", "steps.detect.outputs.hipep-models"),
+                             ("CASE_TIERS", "vars.FLM_CASE_TIERS"), ("MQ_LIVE", "vars.CI_MQ_LIVE"),
+                             ("API_LINE_CAP", "vars.CI_API_LINE_CAP"), ("SELECTOR", "vars.CI_SELECTOR"),
+                             ("HIPEP_ONLY", "vars.FLM_HIPEP_MACHINES")):
             with self.subTest(name=name):
                 self.assertEqual(tmq.value(self.step, name, 10), f"${{{{ {source} }}}}")
         self.assertIsNotNone(detect)

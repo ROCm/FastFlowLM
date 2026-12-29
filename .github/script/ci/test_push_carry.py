@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -133,6 +134,8 @@ class FakeApi(tds.FakeApi):
         self.commits: dict = {}
         self.calls: list = []
         self.raises: dict = {}
+        # (run id, attempt) -> that attempt's jobs (an earlier one's).
+        self.attempts: dict = {}
 
     def _call(self, name: str, *args) -> None:
         self.calls.append((name, *args))
@@ -158,6 +161,10 @@ class FakeApi(tds.FakeApi):
     def artifacts(self, run_id):
         self._call("artifacts", str(run_id))
         return super().artifacts(run_id)
+
+    def attempt_jobs(self, run_id, attempt):
+        self._call("attempt_jobs", str(run_id), attempt)
+        return list(self.attempts.get((str(run_id), attempt), []))
 
     def pr_runs(self, branch, since):
         self._call("pr_runs", branch)
@@ -1282,6 +1289,751 @@ class Pinned(unittest.TestCase):
         with mock.patch.object(pc, "pinned", return_value=pc.Pinned(False, ["x"])), in_temp_dir(), \
                 contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.devnull}):
             self.assertEqual(pc.main(argv), 0)
+
+
+# ── the merge queue carry ────────────────────────────────────────────────────
+
+BUILDS = ("Linux XRT portable / build (XRT-portable, debian13)", "Linux HRX portable / build (HRX-portable, debian13)",
+          "Windows XRT / build (XRT)", "Windows HRX / build (HRX)")
+SOURCE_JOBS = ("Test Linux models-from-source portable", "Test Windows models-from-source")
+
+
+def queue_anchor_jobs(staged: bool = False, pending: bool = False, hipep=("npu-runners",),
+                      windows: tuple = ("xrt", "hrx")) -> list:
+    """A pull request's run that tested it: every test part passed (the
+    Windows ones given), HIPEP on its kinds, both source jobs, the four
+    portable builds."""
+    jobs = [j for j in anchor_jobs(windows=windows, pending=pending, staged=staged)
+            if not j["name"].startswith(("Windows XRT / build", "Test Windows models-from-source",
+                                         "Test Windows HIPEP"))]
+    jobs = [j for j in jobs if j["name"] != pc.WINDOWS_JOBS["hipep"][0]]
+    jobs += [{"name": n, "conclusion": "success"} for n in BUILDS]
+    jobs += [test_job(n) for n in SOURCE_JOBS]
+    jobs += [test_job(pc.HIPEP_JOB.format(k)) for k in hipep]
+    return jobs
+
+
+# The NPU scope's selection record (npu_scope.py selection_record) of a pull
+# request's run that selected every suite, and of its merge queue entry
+# under the merge queue's scope (CI_MQ_SCOPE unset: chat alone, no source
+# test, no Linux hammer).
+RECORD_OUTPUTS = {"suites": "all", "source": "true", "new-models": "", "families": "qwen3", "one-model-families": "",
+                  "kernel-models": "", "families-only": "false", "test-models-list": "", "test-models": "",
+                  "test-models-source": "", "asr-full": "false", "devkit-stage": "false", "panel": "",
+                  "api-modules": "", "test-models-api": "", "test-models-hipep": "", "hipep": "true",
+                  "hipep-smoke": "qwen3.5-oga-hipep:0.8b", "hipep-core-only": "", "hipep-families": "",
+                  "hipep-models": "", "tier": "pr", "hrx-suites": "chat,prefix_cache", "win-hrx-runs": "true",
+                  "win-xrt-suites": "", "win-xrt-runs": "true", "lin-xrt-api-extra": "", "source-tests": "true",
+                  "lin-xrt-suites": "", "lin-xrt-hammer": "", "lin-hrx-hammer": ""}
+SCOPED = {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat", "source-tests": "false",
+          "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"}
+
+
+def scope_record(event: str = "pull_request", switches: dict | None = None, **outputs) -> dict:
+    import npu_scope
+    return {"schema": pc.RECORD_SCHEMA, "event": event,
+            "switches": {var: "" for var, _ in npu_scope.RECORD_SWITCHES} | (switches or {}),
+            "outputs": {**RECORD_OUTPUTS, **outputs}}
+
+
+class QueueCase(PushCase):
+    """A pull request (#7, branch feature, open) that changed product code;
+    its Build and Test run 100 tested it (every job passed, its packages
+    and its NPU scope record uploaded); its merge queue entry: GitHub's
+    squash of it onto main's tip, one commit on the entry's base, whose own
+    run (900) asks. The helpers of PushCase make the runs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(tds.rmtree, self.tmp)
+        self.repo = tds.Repo(self.tmp)
+        self.base = self.repo.commit({**tds.DEVKIT_DATA, **tds.OLD, PRODUCT: LINES, KNOWN: b"[]\n",
+                                      "docs/guide.md": b"# guide\n"}, "base")
+        self.repo.git("push", "-q", "origin", "main")
+        self.repo.git("checkout", "-q", "-b", "feature")
+        self.head = self.repo.commit({PRODUCT: LINES.replace(b"line 1\n", b"line 1 (pr)\n")}, "the change")
+        self.api = FakeApi()
+        self.anchor_record = scope_record()
+        self.entry_record = scope_record("merge_group", **SCOPED)
+        self.merge = self.anchored(100, queue_anchor_jobs(), age=timedelta(hours=3))
+        self.sha, self.entry_base = self.enqueue()
+        self.api.pulls[PR] = self.open_pull()
+
+    def anchored(self, run_id: int, jobs: list, staged: tuple = (), record: dict | None = None, **kw) -> str:
+        """The pull request's run, with its packages and its NPU scope record."""
+        merge = self.ran(run_id, jobs, staged=staged, **kw)
+        self.packages(run_id, merge)
+        rec = self.anchor_record if record is None else record
+        self.api.add_artifact(str(run_id), pc.SCOPE_ARTIFACT,
+                              tds.zip_of({pc.SCOPE_FILE: json.dumps({"selection": rec}).encode()}))
+        return merge
+
+    def packages(self, run_id: int, merge: str, days: float = 5) -> None:
+        import reuse_main
+        for pattern in reuse_main.ARTIFACTS:
+            self.api.add_artifact(str(run_id), pattern.format(sha=merge), b"pkg")
+            self.api.artifacts_by_run[str(run_id)][-1]["expires_at"] = stamp(NOW + timedelta(days=days))
+
+    def open_pull(self, **fields) -> dict:
+        p = {"number": PR, "state": "open", "merged_at": None, "merge_commit_sha": None,
+             "base": {"ref": "main", "repo": {"full_name": REPO}},
+             "head": {"ref": "feature", "sha": self.git("rev-parse", "feature"), "repo": {"full_name": REPO}}}
+        p.update(fields)
+        return p
+
+    def enqueue(self) -> tuple[str, str]:
+        """The entry's commit: the pull request squashed onto main's tip, on
+        its queue branch (main does not move). (its sha, its base)"""
+        self.git("checkout", "-q", "--detach", "main")
+        base = self.git("rev-parse", "HEAD")
+        self.git("merge", "-q", "--squash", "feature")
+        self.git("commit", "-q", "-m", f"the change (#{PR})")
+        sha = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "-f", "origin", f"{sha}:refs/heads/gh-readonly-queue/main/pr-{PR}-{base}")
+        self.git("checkout", "-q", "feature")
+        return sha, base
+
+    def queue(self, *extra: str, attempt: str = "1", machines: str = NPU_RUNNERS, msi: str = "false",
+              source: str = "false", record: dict | None = None, sha: str | None = None,
+              base: str | None = None) -> tuple[dict, dict, str]:
+        """(the report, the outputs, the log) of the entry's changes job."""
+        out = self.tmp / "queue_output"
+        out.write_text("", encoding="utf-8")
+        report = self.tmp / "queue" / "report.json"
+        scope = self.tmp / "scope.json"
+        scope.write_text(json.dumps({"selection": self.entry_record if record is None else record}),
+                         encoding="utf-8")
+        log = io.StringIO()
+        ref = f"refs/heads/gh-readonly-queue/main/pr-{PR}-{base or self.entry_base}"
+        with contextlib.redirect_stdout(log), mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}):
+            code = pc.main(["judge", "--event", "merge_group", "--repository", REPO, "--sha", sha or self.sha,
+                            "--base", base or self.entry_base, "--queue-ref", ref, "--run-id", "900",
+                            "--run-attempt", attempt, "--repo-root", str(self.repo.path),
+                            "--scope-report", str(scope), "--hipep-machines", machines, "--msi", msi,
+                            "--source", source, "--report", str(report), "--github-output", *extra],
+                           api=self.api, now=NOW)
+        self.assertEqual(code, 0)
+        outputs = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(set(outputs), {*pc.QUEUE_PARTS, *pc.QUEUE_SINGLES, *pc.QUEUE_JOBS, "anchor", "pr",
+                                        "reuse-run", "reuse-sha"})
+        data = json.loads(report.read_text(encoding="utf-8"))
+        return data, outputs, log.getvalue()
+
+    def carried(self, outputs: dict) -> set:
+        return {k for k, v in outputs.items() if v == "true"}
+
+    def assert_nothing(self, *needles: str, **kw) -> dict:
+        data, outputs, log = self.queue(**kw)
+        self.assertEqual(set(outputs.values()), {""}, log)
+        for needle in needles:
+            self.assertIn(needle, log)
+        return data
+
+
+class QueueCarry(QueueCase):
+    """What an entry carries."""
+
+    def test_the_tree_its_run_tested(self):
+        """Under the merge queue's scope the entry runs the Linux chat parts
+        (no hammer), the Windows chat parts and HIPEP: it carries the Linux
+        ones and HIPEP, never the Windows chat parts, and tests the run's
+        packages."""
+        data, outputs, log = self.queue()
+        self.assertEqual(data["verdict"], "carry", log)
+        self.assertEqual(self.carried(outputs), {"lin-xrt-chat", "lin-hrx-chat", "win-hipep", "lin-xrt", "lin-hrx"})
+        self.assertEqual((outputs["anchor"], outputs["pr"], outputs["reuse-run"], outputs["reuse-sha"]),
+                         ("100", str(PR), "100", self.merge))
+        self.assertEqual(data["parts"]["win-xrt-chat"]["carried"], False)
+        self.assertIn("Windows pressure hammer", data["parts"]["win-xrt-chat"]["why"])
+        # What the entry does not run is not judged.
+        self.assertNotIn("lin-xrt-rest", data["parts"])
+        self.assertNotIn("lin-source", data["parts"])
+        self.assertIn("queue carry: pull request #7's run 100 vouches for lin-xrt-chat, lin-hrx-chat, win-hipep; "
+                      "the entry tests run 100's packages", log)
+
+    def test_the_pull_requests_selection(self):
+        """CI_MQ_SCOPE "pr": every part but the Windows chat parts carries."""
+        record = scope_record("merge_group", switches={})
+        data, outputs, _ = self.queue(record=record)
+        self.assertEqual(self.carried(outputs), {*pc.QUEUE_PARTS, *pc.QUEUE_SINGLES, "lin-xrt", "lin-hrx"})
+        # A Windows job with its chat part still to run is not carried whole.
+        self.assertEqual({k: v for k, v in data["jobs"].items() if not v}, {})
+
+    def test_documentation_since(self):
+        self.on_main({"docs/guide.md": b"# guide, edited\n"}, "docs")
+        sha, base = self.enqueue()
+        data, outputs, _ = self.queue(sha=sha, base=base)
+        self.assertEqual(data["verdict"], "carry")
+        self.assertEqual((data["delta_docs"], data["delta_files"]), (1, 1))
+        self.assertIn("lin-xrt-chat", self.carried(outputs))
+
+    def test_a_subset_of_a_gated_pull_requests_run(self):
+        """D4: a pull request whose Windows XRT the NPU scope left out ran
+        Linux XRT's rest part with Windows' api stand-in, more than its
+        entry; its entry runs Windows XRT, which that run did not."""
+        self.anchor_record = scope_record(**{"win-xrt-runs": "false", "lin-xrt-api-extra": "qwen3:0.6b"})
+        self.api = FakeApi()
+        self.merge = self.anchored(101, queue_anchor_jobs(windows=("hrx",)), age=timedelta(hours=2))
+        self.api.pulls[PR] = self.open_pull()
+        data, outputs, _ = self.queue(record=scope_record("merge_group"))
+        self.assertIn("lin-xrt-rest", self.carried(outputs))
+        self.assertEqual(data["parts"]["win-xrt-rest"], {"carried": False,
+                                                         "why": "run 101 did not run Test Windows XRT"})
+
+    def test_a_staged_runs_own_selection(self):
+        """A run that staged dev-kit files tested its staging manifests'
+        selection: the entry of its swap commit carries what that held; an
+        older manifest without one carries no part, but the packages."""
+        self.api = FakeApi()
+        self.repo.commit({SOURCE_FILE: b"int f();\n"}, "dev-kit source")
+        jobs = queue_anchor_jobs(staged=True, pending=True)
+        self.merge = self.anchored(102, jobs, staged=(("linux", "xrt"), ("windows", "xrt")),
+                                 record=scope_record(**{"devkit-stage": "true"}), age=timedelta(hours=2))
+        self.swap_commit(102)
+        self.ran(103, untested_jobs(), staged=(), age=timedelta(hours=1))
+        self.api.pulls[PR] = self.open_pull()
+        sha, base = self.enqueue()
+        # Without a selection in the manifests (as before this change).
+        data, outputs, log = self.queue(sha=sha, base=base)
+        self.assertEqual(data["verdict"], "carry", log)
+        self.assertEqual((data["swap"] != "", data["delta_swapped"]), (True, 4))
+        self.assertEqual(self.carried(outputs), set())
+        self.assertEqual(outputs["reuse-run"], "102")
+        self.assertIn("record no selection", log)
+        # With one: devkit-stage's suites and families, a superset here.
+        selection = {"staged": "true", "suites": "all", "hrx-suites": "chat,prefix_cache", "families": "m,qwen3",
+                     "one-model-families": "", "required": "", "hrx-required": "", "kernel-models": ""}
+        for (os_name, runtime) in ds.TEST_JOBS:
+            name = ds.manifest_artifact(os_name, runtime)
+            art = next(a for a in self.api.artifacts_by_run["102"] if a["name"] == name)
+            with zipfile.ZipFile(io.BytesIO(self.api.zips[art["id"]])) as zf:
+                m = json.loads(zf.read(ds.MANIFEST_FILE))
+            m["selection"] = selection
+            self.api.zips[art["id"]] = tds.zip_of({ds.MANIFEST_FILE: json.dumps(m).encode()})
+        data, outputs, log = self.queue(sha=sha, base=base)
+        self.assertEqual(self.carried(outputs), {"lin-xrt-chat", "lin-hrx-chat", "win-hipep", "lin-xrt", "lin-hrx"},
+                         log)
+        # One its staging did not hold (another family) is not carried.
+        selection["families"] = "m"
+        for art in [a for a in self.api.artifacts_by_run["102"] if a["name"].startswith("devkit-stage-manifest-")]:
+            with zipfile.ZipFile(io.BytesIO(self.api.zips[art["id"]])) as zf:
+                m = json.loads(zf.read(ds.MANIFEST_FILE))
+            m["selection"] = selection
+            self.api.zips[art["id"]] = tds.zip_of({ds.MANIFEST_FILE: json.dumps(m).encode()})
+        data, outputs, _ = self.queue(sha=sha, base=base)
+        self.assertEqual(self.carried(outputs), {"win-hipep"})
+        self.assertIn("its families (qwen3) is not one the run's (m) holds", data["parts"]["lin-xrt-chat"]["why"])
+
+
+class QueueNoCarry(QueueCase):
+    """What carries nothing, or less."""
+
+    def test_code_since_stops_at_once(self):
+        self.on_main({PRODUCT: LINES.replace(b"line 8\n", b"line 8 (main)\n")}, "main moves on")
+        sha, base = self.enqueue()
+        data = self.assert_nothing("1 of the 1 file(s) that differ from what run 100 tested are code: "
+                                   f"{PRODUCT}", sha=sha, base=base)
+        # Nothing past the anchor was read: no queue runs, no artifact.
+        self.assertNotIn(("workflow_runs", "merge_group"), self.api.calls)
+        self.assertFalse(any(c[0] == "artifacts" for c in self.api.calls))
+        self.assertEqual(data["verdict"], "no-carry")
+
+    def test_the_entry_and_its_pull_request(self):
+        for name, pull, needle in (
+                ("a fork", self.open_pull(head={"ref": "feature", "sha": self.head,
+                                                "repo": {"full_name": "someone/FastFlowLM"}}), "is from a fork"),
+                ("closed", self.open_pull(state="closed"), "is not open"),
+                ("into another branch", self.open_pull(base={"ref": "dev", "repo": {"full_name": REPO}}),
+                 "is not into main")):
+            with self.subTest(name):
+                self.api.pulls[PR] = pull
+                self.assert_nothing(needle)
+        self.api.pulls[PR] = self.open_pull()
+        self.assert_nothing("this is attempt 2 of the run", attempt="2")
+        self.assert_nothing("is not one commit on", base=self.head)
+        _, outputs, log = self.queue("--queue-ref", "refs/heads/main")
+        self.assertEqual(set(outputs.values()), {""})
+        self.assertIn("names no pull request", log)
+
+    def test_an_anchor_older_than_48_hours(self):
+        self.api = FakeApi()
+        self.merge = self.anchored(104, queue_anchor_jobs(), age=timedelta(hours=49))
+        self.api.pulls[PR] = self.open_pull()
+        self.assert_nothing("created more than 48 hours ago")
+
+    def test_a_re_run_masks_a_failure(self):
+        """#1686's 51855112099: Linux XRT chat failed in attempt 1 and
+        passed in attempt 2. That part is not carried; the others are."""
+        self.api.runs["100"]["run_attempt"] = 2
+        self.api.attempts = {("100", 1): [test_job("Test Linux XRT portable (chat)", conclusion="failure"),
+                                         test_job("Test Linux HRX portable (chat)")]}
+        data, outputs, _ = self.queue()
+        self.assertEqual(self.carried(outputs), {"lin-hrx-chat", "win-hipep", "lin-hrx"})
+        self.assertIn("did not pass Test Linux XRT portable (chat) in an earlier attempt",
+                      data["parts"]["lin-xrt-chat"]["why"])
+        self.assertEqual(data["masked"], ["Test Linux XRT portable (chat)"])
+
+    def test_a_re_run_masks_a_time_out(self):
+        """GitHub concludes a job its timeout-minutes stops "cancelled"
+        (50453376837's Test Linux XRT portable and Test Windows XRT at 600
+        minutes), not "timed_out": a part cancelled once a runner had taken
+        it is masked as one that failed; one cancelled while it waited ran
+        nothing, and is not."""
+        self.api.runs["100"]["run_attempt"] = 2
+        waited = {"name": "Test Linux HRX portable (chat)", "conclusion": "cancelled", "steps": []}
+        self.api.attempts = {("100", 1): [test_job("Test Linux XRT portable (chat)", conclusion="cancelled"),
+                                         waited, test_job("Test Windows HIPEP (npu-runners)", conclusion="timed_out")]}
+        data, outputs, _ = self.queue()
+        self.assertEqual(self.carried(outputs), {"lin-hrx-chat", "lin-hrx"})
+        self.assertEqual(data["masked"], ["Test Linux XRT portable (chat)", "Test Windows HIPEP (npu-runners)"])
+
+    def test_the_entrys_one_hrx_hammer(self):
+        """While the Windows HRX gate leaves Test Windows HRX out of the
+        entry (win-hrx-runs "false"), the merge queue's scope keeps Linux
+        HRX's hammer as the entry's one HRX hammer: its chat part is not
+        carried, and so neither is the job; the other parts are."""
+        self.entry_record = scope_record("merge_group", **{**SCOPED, "win-hrx-runs": "false", "lin-hrx-hammer": ""})
+        self.anchor_record = scope_record(**{"win-hrx-runs": "false"})
+        self.api = FakeApi()
+        self.merge = self.anchored(101, queue_anchor_jobs(windows=("xrt",)), age=timedelta(hours=2))
+        self.api.pulls[PR] = self.open_pull()
+        data, outputs, _ = self.queue()
+        self.assertEqual(self.carried(outputs), {"lin-xrt-chat", "lin-xrt", "win-hipep"})
+        self.assertEqual(data["parts"]["lin-hrx-chat"],
+                         {"carried": False, "why": "it holds this entry's one HRX pressure hammer, which the merge "
+                                                   "queue's scope keeps while Test Windows HRX does not run here "
+                                                   "(win-hrx-runs false)"})
+        self.assertFalse(data["jobs"]["lin-hrx"])
+        # With Test Windows HRX running there, it carries as before.
+        self.entry_record = scope_record("merge_group", **SCOPED)
+        self.assertIn("lin-hrx-chat", self.carried(self.queue()[1]))
+
+    def test_a_missing_or_other_record(self):
+        """No record, another schema, other switches or a Test models line
+        that differs: no part (the packages still, the tree being the
+        anchor's)."""
+        cases = (("this entry's", "missing", lambda: self.queue(record={})),
+                 ("the anchor's", "missing", None),
+                 ("switches", "switches changed since run 100 (CI_HRX_REST)",
+                  lambda: self.queue(record=scope_record("merge_group", switches={"CI_HRX_REST": "always"}))))
+        data, outputs, log = cases[0][2]()
+        self.assertEqual(self.carried(outputs), set())
+        self.assertEqual(outputs["reuse-run"], "100")
+        self.assertIn("this entry's selection record (the NPU scope's report) is missing", log)
+        data, outputs, log = cases[2][2]()
+        self.assertEqual(self.carried(outputs), set())
+        self.assertIn(cases[2][1], log)
+        self.api.artifacts_by_run["100"] = [a for a in self.api.artifacts_by_run["100"]
+                                            if a["name"] != pc.SCOPE_ARTIFACT]
+        data, outputs, log = self.queue()
+        self.assertEqual(self.carried(outputs), set())
+        self.assertIn("run 100's selection record (the NPU scope's report) is missing", log)
+
+    def test_a_test_models_line_that_differs(self):
+        self.entry_record = scope_record("merge_group", **SCOPED, **{"test-models-list": "qwen3:0.6b",
+                                                                    "test-models": "qwen3:0.6b"})
+        data, outputs, _ = self.queue()
+        self.assertEqual(self.carried(outputs), set())
+        self.assertIn("its test-models-list (qwen3:0.6b) is not one the run's (none) holds",
+                      data["parts"]["lin-xrt-chat"]["why"])
+
+    def test_the_packages(self):
+        """Not when an artifact expires within a day, a build did not pass,
+        or the entry smoke-tests its MSI; the parts carry all the same."""
+        self.api.artifacts_by_run["100"] = [a for a in self.api.artifacts_by_run["100"]
+                                            if not a["name"].startswith(("portable", "HRX-", "fastflowlm-"))]
+        self.packages(100, self.merge, days=0.5)
+        data, outputs, _ = self.queue()
+        self.assertEqual((outputs["reuse-run"], outputs["reuse-sha"]), ("", ""))
+        self.assertIn("expires within", data["reuse_why"])
+        self.assertIn("lin-xrt-chat", self.carried(outputs))
+        for msi in ("true", ""):
+            data, outputs, _ = self.queue(msi=msi)
+            self.assertIn("smoke-tests its MSI", data["reuse_why"])
+        # A change that builds models-from-source: their model-extension
+        # builds take this run's own portable packages ("Find main's
+        # packages" has the same rule); no answer counts as one.
+        for source in ("true", ""):
+            data, outputs, _ = self.queue(source=source)
+            self.assertEqual(outputs["reuse-run"], "")
+            self.assertIn("builds models-from-source (source not false)", data["reuse_why"])
+            self.assertIn("lin-xrt-chat", self.carried(outputs))
+        self.api.jobs_by_run["100"] = [dict(j, conclusion="failure") if j["name"] == BUILDS[2] else j
+                                       for j in self.api.jobs_by_run["100"]]
+        self.api.jobs_by_run["100"] = [j for j in self.api.jobs_by_run["100"]]
+        self.packages(100, self.merge)
+        data, outputs, _ = self.queue()
+        self.assertIn("Windows XRT / build job did not pass", data["reuse_why"])
+
+    def test_the_code_that_records_the_selections(self):
+        self.api = FakeApi()
+        self.repo.commit({".github/script/ci/npu_scope.py": b"# changed\n"}, "a scope change")
+        self.merge = self.anchored(105, queue_anchor_jobs(), age=timedelta(hours=1))
+        self.api.pulls[PR] = self.open_pull()
+        sha, base = self.enqueue()
+        data = self.assert_nothing("changes the code that records what a run tests (.github/script/ci/npu_scope.py)",
+                                   sha=sha, base=base)
+        self.assertEqual(data["verdict"], "no-carry")
+
+    def test_its_own_queue_run_is_left_out(self):
+        # This entry's own run (900), still running, is no queue run that
+        # stops the carry; another one of the pull request is.
+        self.queued(900, [], status="in_progress", created_at=stamp(NOW - timedelta(minutes=5)))
+        self.assertEqual(self.queue()[0]["verdict"], "carry")
+        self.queued(899, [], status="in_progress", created_at=stamp(NOW - timedelta(minutes=30)))
+        self.assert_nothing("merge_group run 899 of pull request #7")
+
+    def test_hipep_kinds_for_new_weights(self):
+        """A change that gives models new weights carries HIPEP only on the
+        anchor's own kinds (which kind tests them moves with the kinds)."""
+        self.anchor_record = scope_record(**{"hipep-models": "x-oga-hipep:9b"})
+        self.api = FakeApi()
+        self.merge = self.anchored(106, queue_anchor_jobs(hipep=("npu-runners", "stx-halo")), age=timedelta(hours=1))
+        self.api.pulls[PR] = self.open_pull()
+        rec = scope_record("merge_group", **SCOPED, **{"hipep-models": "x-oga-hipep:9b"})
+        data, outputs, _ = self.queue(record=rec)
+        self.assertNotIn("win-hipep", self.carried(outputs))
+        self.assertIn("which kind tests them moved", data["parts"]["win-hipep"]["why"])
+        _, outputs, _ = self.queue(record=rec, machines=BOTH_KINDS)
+        self.assertIn("win-hipep", self.carried(outputs))
+
+    def test_any_error_carries_nothing(self):
+        self.api.raises = {"pr_runs": ds.SwapError("GitHub API x: HTTP 502")}
+        data = self.assert_nothing("HTTP 502")
+        self.assertEqual(data["verdict"], "error")
+
+
+class QueueParts(unittest.TestCase):
+    """push_carry.py's part split repeats build-and-test.yml's PART_RUNS
+    (and run.py's): for every selection of one or two suites and all of
+    them, with and without a panel, a Test models line and a staging, a
+    part runs on a merge queue entry iff part_view sees one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = tmq.read(WORKFLOW)
+        sys.path.insert(0, str(HERE.parent))
+
+    def test_every_selection(self):
+        from npu_test.plan import PANELS
+        from npu_test.suites import ORDER
+        jobs = {"test-lin-xrt-portable": ("lin-xrt", "suites", "lin-xrt-suites"),
+                "test-win-xrt": ("win-xrt", "suites", "win-xrt-suites"),
+                "test-lin-hrx-portable": ("lin-hrx", "hrx-suites", None),
+                "test-win-hrx": ("win-hrx", "hrx-suites", None)}
+        for jid, (key, output, narrowed) in jobs.items():
+            source = tmq.job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+            pool = [s for s in ORDER if output == "suites" or s not in ("api", "serving")]
+            selections = [[s] for s in pool] + [[a, b] for i, a in enumerate(pool) for b in pool[i + 1:]] + [pool]
+            for names in selections:
+                for panel in ("", *PANELS):
+                    for line in ("", "q:1"):
+                        for staged in (False, True):
+                            for through in ((False, True) if narrowed else (False,)):
+                                suites = ",".join(names)
+                                o = {**RECORD_OUTPUTS, output: suites, "panel": panel, "test-models-list": line,
+                                     "test-models": line}
+                                if through:
+                                    o.update({output: "all", narrowed: suites})
+                                sel = {"staged": "true", output: suites} if staged else {}
+                                if staged:
+                                    o[output] = "none"
+                                for part in ("chat", "rest"):
+                                    with self.subTest(job=jid, suites=suites, panel=panel, line=line,
+                                                      staged=staged, through=through, part=part):
+                                        ctx = tmq.context("merge_group", outputs=o)
+                                        if staged:
+                                            ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": sel}
+                                        ctx["matrix"] = {"part": part}
+                                        want = tmq.text(tmq.evaluate(source, ctx)) == "true"
+                                        self.assertEqual(pc.part_view(o, sel, f"{key}-{part}") is not None, want)
+
+    def test_the_mirror_is_run_pys(self):
+        from npu_test import run as npu_run
+        self.assertEqual(pc.CHAT_PANEL_EXTRA, npu_run.CHAT_PANEL_EXTRA)
+        self.assertEqual(pc.suite_names("all"), list(changes.SUITES))
+        for names in (["chat", "api", "asr"], ["asr"], ["chat"], ["api", "decision"]):
+            for panel in ("", "server"):
+                for part in ("chat", "rest"):
+                    self.assertEqual(pc.part_names(",".join(names), part, panel),
+                                     npu_run.part_suites(names, part, panel))
+
+    def test_a_subset(self):
+        a = {"suites": ["chat", "api"], "families": "a,b", "one-model-families": "c", "kernel-models": "k:1",
+             "required": "n:1", "api-modules": "m", "api-extra": "q:1", "families-only": "false",
+             "asr-full": "true", "tier": "pr", "panel": ""}
+        self.assertEqual(pc.view_held(dict(a), a), "")
+        for change, ok in (({"suites": ["chat"]}, True), ({"suites": ["chat", "asr"]}, False),
+                           ({"families": "a"}, True), ({"families": "a,z"}, False),
+                           ({"one-model-families": "a"}, True), ({"one-model-families": "z"}, False),
+                           ({"kernel-models": ""}, True), ({"required": "n:1,o:1"}, False),
+                           ({"api-extra": ""}, True), ({"families-only": "true"}, True),
+                           ({"asr-full": "false"}, True), ({"panel": "server"}, False), ({"tier": "full"}, False)):
+            with self.subTest(change=change):
+                self.assertEqual(pc.view_held({**a, **change}, a) == "", ok)
+        self.assertNotEqual(pc.view_held({**a, "families-only": "false"}, {**a, "families-only": "true"}), "")
+        self.assertNotEqual(pc.view_held({**a, "asr-full": "true"}, {**a, "asr-full": "false"}), "")
+
+    def test_the_record_writers_hold_the_deciders(self):
+        import npu_scope
+        for path in (".github/script/ci/npu_scope.py", ".github/script/ci/changes.py", ".github/ci/manifest.yml",
+                     ".github/actions/detect-changes/action.yml", ".github/script/ci/ci_select.py",
+                     ".github/script/ci/platform_hunks.py", ".github/workflows/build-and-test.yml",
+                     ".github/script/ci/devkit_stage.py"):
+            with self.subTest(path=path):
+                self.assertTrue(pc.RECORD_WRITERS.match(path))
+                if npu_scope.DECIDERS.match(path):
+                    self.assertTrue(pc.RECORD_WRITERS.match(path))
+        self.assertIsNone(pc.RECORD_WRITERS.match("src/server/server.cpp"))
+        self.assertEqual(pc.RECORD_SCHEMA, npu_scope.RECORD_SCHEMA)
+
+    def test_the_record_is_the_scopes(self):
+        """npu_scope.py writes the record push_carry.py reads: every output
+        part_view reads is one of its outputs."""
+        import npu_scope
+        args = npu_scope.parser().parse_args(["--event", "merge_group", "--suites", "all", "--hrx-suites", "chat",
+                                              "--panel", "server", "--hipep", "true", "--tier", "pr",
+                                              "--mq-scope", "chat", "--hipep-only", "npu-runners"])
+        record = npu_scope.selection_record(args, dict(npu_scope.OUTPUTS))
+        self.assertEqual(set(record["outputs"]), set(RECORD_OUTPUTS))
+        self.assertEqual((record["outputs"]["panel"], record["switches"]["CI_MQ_SCOPE"],
+                          record["switches"]["FLM_HIPEP_MACHINES"]), ("server", "chat", "npu-runners"))
+        self.assertIsNotNone(pc.read_record({"selection": record}))
+        self.assertIsNone(pc.read_record({"selection": {**record, "schema": 2}}))
+
+
+class QueueWorkflow(unittest.TestCase):
+    """build-and-test.yml's wiring of the merge queue carry: the step, its
+    outputs, the conditions that skip what it carries (on a merge queue
+    entry alone), and summary's report of it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = tmq.read(WORKFLOW)
+        cls.changes = tmq.job(cls.wf, "changes")
+        cls.step = tmq.step(cls.changes, "Queue carry")
+
+    def test_when_an_entry_is_judged(self):
+        cond = tmq.value(self.step, "if", 8)
+        for event in tmq.EVENTS:
+            for run in ("true", "false"):
+                for npu in ("", "true", "false"):
+                    for switch in (None, "", "on", "off", "OFF"):
+                        with self.subTest(event=event, run=run, npu=npu, switch=switch):
+                            ctx = tmq.context(event, variables={} if switch is None else {"CI_MQ_CARRY": switch})
+                            ctx["steps"] = {"detect": {"outputs": {"run": run}}, "npu-judge": {"outputs": {"npu": npu}}}
+                            self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)),
+                                             event == "merge_group" and run == "true" and npu != "false"
+                                             and (switch or "").lower() != "off")
+        self.assertEqual(tmq.value(self.step, "continue-on-error", 8), "true")
+        self.assertEqual(tmq.value(self.step, "timeout-minutes", 8), "3")
+        self.assertIn("        id: mq-carry\n", self.step)
+        order = re.findall(r"^      - name: (.*)$", self.changes, re.M)
+        for before in ("Check the Test models line against the pull request's run", "NPU scope",
+                       "Upload the NPU scope report", "Pick HIPEP machines"):
+            self.assertLess(order.index(before), order.index("Queue carry"))
+        self.assertEqual(order.index("Upload the queue carry's report"), order.index("Queue carry") + 1)
+        self.assertLess(order.index("Queue carry"), order.index("Carried push"))
+        self.assertNotIn("${{", self.step.split("        run: |\n", 1)[1])
+        upload = tmq.step(self.changes, "Upload the queue carry's report")
+        self.assertIn("          name: mq-carry\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/mq-carry/report.json", upload)
+        self.assertEqual(tmq.value(upload, "continue-on-error", 8), "true")
+
+    def test_its_arguments(self):
+        script = self.step.split("        run: |\n", 1)[1]
+        flags = re.findall(r"(--[a-z-]+)", script.split('push_carry.py" judge', 1)[1])
+        argv = ["judge"] + [a for f in flags for a in ((f,) if f == "--github-output" else
+                                                        (f, "merge_group") if f == "--event" else (f, "x"))]
+        with mock.patch.object(pc, "judge_queue", return_value=pc.QueueReport("no-carry", ["x"])) as judge, \
+                in_temp_dir(), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.devnull}):
+            self.assertEqual(pc.main(argv), 0)
+        env = set(re.findall(r"^          ([A-Z_]+):", self.step, re.M))
+        used = set(re.findall(r"\$\{([A-Z_]+)[}/:]", script))
+        self.assertEqual(sorted(used - env - {"RUNNER_TEMP", "GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_SHA",
+                                              "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_STEP_SUMMARY"}), [])
+        self.assertEqual(sorted(env - used - {"GH_TOKEN"}), [])
+        for line in ("ENTRY_BASE: ${{ github.event.merge_group.base_sha }}",
+                     "QUEUE_REF: ${{ github.event.merge_group.head_ref }}",
+                     "HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}", "MSI: ${{ steps.detect.outputs.msi }}",
+                     "SOURCE: ${{ steps.detect.outputs.source }}"):
+            self.assertIn(f"          {line}\n", self.step)
+        self.assertIn('--scope-report "${RUNNER_TEMP}/npu-scope/report.json"', script)
+        self.assertIn('--report "${RUNNER_TEMP}/mq-carry/report.json"', script)
+        # The NPU scope writes the report it reads.
+        self.assertIn('--report "${RUNNER_TEMP}/npu-scope/report.json"', tmq.step(self.changes, "NPU scope"))
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("tar"), "needs bash and tar")
+    def test_it_runs_mains_copy(self):
+        """origin/main's copy judges, never the entry's; a main whose copy
+        has no merge queue carry carries nothing."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(tds.rmtree, tmp)
+        repo = tds.Repo(tmp)
+        stub = b"import sys\n# --queue-ref\nprint('judged by main:', ' '.join(sys.argv[1:5]))\n"
+        script = "\n".join(l[10:] for l in self.step.split("        run: |\n", 1)[1].splitlines())
+        for name, main, want in (("main has it", stub, "judged by main: judge --event merge_group --repository"),
+                                 ("main lacks it", b"print('an older copy')\n", "has no merge queue carry")):
+            with self.subTest(name):
+                repo.commit({".github/script/ci/push_carry.py": main}, name)
+                repo.git("push", "-q", "-f", "origin", "HEAD:main")
+                repo.git("fetch", "-q", "origin")
+                repo.commit({".github/script/ci/push_carry.py": b"raise SystemExit('the entry's copy ran')\n"},
+                            "the entry")
+                runner = tmp / f"runner-{name.replace(' ', '-')}"
+                runner.mkdir()
+                env = {"PATH": os.environ["PATH"], "HOME": str(runner), "RUNNER_TEMP": str(runner),
+                       "GITHUB_WORKSPACE": str(repo.path), "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "d" * 40,
+                       "GITHUB_RUN_ID": "900", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(runner / "output"),
+                       "GITHUB_STEP_SUMMARY": str(runner / "summary"), "ENTRY_BASE": "e" * 40,
+                       "QUEUE_REF": "refs/heads/gh-readonly-queue/main/pr-7-" + "e" * 40, "HIPEP_MACHINES": "[]",
+                       "MSI": "false", "GH_TOKEN": "token"}
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                     cwd=repo.path, env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(want, res.stdout)
+                self.assertNotIn("copy ran", res.stdout + res.stderr)
+
+    def test_the_changes_outputs(self):
+        outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        for key in (*pc.QUEUE_PARTS, *pc.QUEUE_SINGLES, *pc.QUEUE_JOBS):
+            self.assertIn(f"      mq-carried-{key}: ${{{{ steps.mq-carry.outputs.{key} }}}}\n", outputs)
+        for name, key in (("mq-carry-anchor", "anchor"), ("mq-carry-pr", "pr")):
+            self.assertIn(f"      {name}: ${{{{ steps.mq-carry.outputs.{key} }}}}\n", outputs)
+        # reuse-run and reuse-sha: main's packages on a pull request (that
+        # step runs on none other), the anchor's on an entry.
+        for name, mine, theirs in (("reuse-run", "run-id", "reuse-run"), ("reuse-sha", "sha", "reuse-sha")):
+            expr = tmq.value(self.changes, name, 6)
+            for reuse, carry, want in (("1", "", "1"), ("", "2", "2"), ("", "", "")):
+                ctx = tmq.context("merge_group")
+                ctx["steps"] = {"reuse": {"outputs": {mine: reuse}}, "mq-carry": {"outputs": {theirs: carry}}}
+                self.assertEqual(tmq.text(tmq.render(expr, ctx)), want, (name, reuse, carry))
+
+    def test_a_carried_job_is_skipped_on_an_entry_alone(self):
+        for key, jid in pc.QUEUE_JOBS.items():
+            for event in tmq.EVENTS:
+                for carried in ("", "true"):
+                    with self.subTest(job=jid, event=event, carried=carried):
+                        ctx = tmq.context(event, outputs={f"mq-carried-{key}": carried, "mq-tested": ""})
+                        self.assertEqual(tmq.runs(self.wf, jid, ctx), not (event == "merge_group" and carried))
+            with self.subTest(job=jid, why="another job's carry"):
+                others = {f"mq-carried-{k}": "true" for k in pc.QUEUE_JOBS if k != key}
+                self.assertTrue(tmq.runs(self.wf, jid, tmq.context("merge_group", outputs=others)))
+        # The jobs with parts the queue never carries whole keep running.
+        for jid in ("test-win-xrt", "test-win-hrx"):
+            ctx = tmq.context("merge_group", outputs={f"mq-carried-{k}": "true" for k in pc.QUEUE_JOBS})
+            self.assertTrue(tmq.runs(self.wf, jid, ctx))
+            self.assertNotIn("mq-carried-win", tmq.value(tmq.job(self.wf, jid), "if", 4))
+
+    def test_a_carried_part_runs_nothing(self):
+        for key, (jid, _, part) in pc.QUEUE_PARTS.items():
+            source = tmq.job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+            for event in tmq.EVENTS:
+                for mine in ("chat", "rest"):
+                    with self.subTest(part=key, event=event, matrix=mine):
+                        ctx = tmq.context(event, outputs={f"mq-carried-{key}": "true", "suites": "all",
+                                                          "hrx-suites": "chat,prefix_cache"})
+                        ctx["matrix"] = {"part": mine}
+                        want = not (event == "merge_group" and mine == part)
+                        self.assertEqual(tmq.text(tmq.evaluate(source, ctx)), tmq.text(want))
+        # Never a Windows chat part's.
+        for jid in ("test-win-xrt", "test-win-hrx"):
+            source = tmq.job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            self.assertNotIn("-chat", source.replace("'chat'", ""))
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_summary_reports_it(self):
+        summary = tmq.job(self.wf, "summary")
+        block = tmq.step(summary, "Queue-carried entry")
+        cond = tmq.value(block, "if", 8)
+        for event in tmq.EVENTS:
+            for anchor in ("", "100"):
+                with self.subTest(event=event, anchor=anchor):
+                    ctx = tmq.context(event, outputs={"mq-carry-anchor": anchor})
+                    self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)), event == "merge_group" and anchor == "100")
+        self.assertNotIn("exit 1", block)
+        script = "\n".join(l[10:] for l in block.split("        run: |\n", 1)[1].splitlines())
+        ctx = tmq.context("merge_group", outputs={"mq-carry-anchor": "100", "mq-carried-lin-xrt-chat": "true",
+                                                  "mq-carried-win-hipep": "true"})
+        carried = tmq.text(tmq.render(tmq.value(block, "CARRIED", 10), ctx))
+        for reuse, packages in (("100", True), ("", False)):
+            with self.subTest(reuse=reuse), tmq.TempOutput() as out:
+                env = dict(os.environ, ANCHOR="100", PR="7", REUSE_RUN=reuse, CARRIED=carried,
+                           GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY=REPO,
+                           GITHUB_STEP_SUMMARY=str(out))
+                res = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("::notice title=Queue-carried entry::This merge queue entry holds the tree pull "
+                              f"request #7's run 100 (https://github.com/{REPO}/actions/runs/100) tested",
+                              res.stdout)
+                self.assertIn("That run passed Test Linux XRT portable (chat), Test Windows HIPEP with the selection "
+                              "this entry runs, so this entry skipped them", res.stdout)
+                self.assertEqual("tested that run's packages" in res.stdout, packages)
+        # The verdict's log names them, as a carried push's.
+        verdict = tmq.step(summary, "Verdict")
+        script = "\n".join(l[10:] for l in verdict.split("        run: |\n", 1)[1].splitlines())
+        queue = tmq.text(tmq.render(tmq.value(verdict, "QUEUE_CARRIED", 10), ctx))
+        self.assertTrue(queue.startswith("lin-xrt-chat=true lin-xrt-rest=no "), queue)
+        with tmq.TempOutput() as out:
+            env = dict(os.environ, CI_CHECKS="success", XRT="success skipped", HRX="success", QUEUE_ANCHOR="100",
+                       QUEUE_CARRIED=queue, GITHUB_OUTPUT=str(out))
+            res = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"Carried from run 100 (skipped, so passed here): {queue}", res.stdout)
+            self.assertEqual(out.read_text(encoding="utf-8"), "xrt=true\nhrx=true\n")
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_mains_packages_checks_the_anchors(self):
+        """An entry that tested its pull request's run's packages is checked
+        as a pull request that tested main's: a build that ran, or a test
+        job that should have run and was skipped, fails it; a job it carried
+        whole was skipped by its if:, and passes. Without reuse, an entry
+        is not checked."""
+        step = tmq.step(tmq.job(self.wf, "summary"), "Main's packages")
+        script = "\n".join(l[10:] for l in step.split("        run: |\n", 1)[1].splitlines())
+        ctx = tmq.context("merge_group", outputs={"mq-carried-lin-xrt": "true", "mq-carry-pr": "7"})
+        carried = tmq.text(tmq.render(tmq.value(step, "CARRIED_JOBS", 10), ctx))
+        self.assertEqual(carried, "test-lin-xrt-portable=true test-lin-hrx-portable= test-win-hipep=")
+        builds = ("build-lin-xrt-portable=skipped build-lin-hrx-portable=skipped build-win-xrt=skipped "
+                  "build-win-hrx=skipped")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name, reuse, lin, lhrx, rc, needle in (
+                ("carried whole", "100", "skipped", "success", 0, "Tested the packages of pull request #7's run"),
+                ("a job that should have run", "100", "skipped", "skipped", 1,
+                 "test-lin-hrx-portable was skipped, though it was to test the packages of pull request #7's run"),
+                ("a build that ran", "100", "skipped", "success", 1,
+                 "build-win-hrx ran (success) though the packages of pull request #7's run were reused"),
+                ("no reuse", "", "skipped", "skipped", 0, "")):
+            with self.subTest(name):
+                builds = ("build-lin-xrt-portable=skipped build-lin-hrx-portable=skipped build-win-xrt=skipped "
+                          f"build-win-hrx={'success' if name == 'a build that ran' else 'skipped'}")
+                tests = (f"LXRT:test-lin-xrt-portable={lin} WXRT:test-win-xrt=success LHRX:test-lin-hrx-portable={lhrx} "
+                         "WHRX:test-win-hrx=success HIPEP:test-win-hipep=success")
+                env = {"PATH": os.environ["PATH"], "EVENT": "merge_group", "CI_ONLY": "false", "BUILD": "true",
+                       "REUSE_RUN": reuse, "REUSE_SHA": "a" * 40, "GATE_OPEN": "true", "XRT_TESTS": "true",
+                       "HRX_TESTS": "true", "WIN_XRT_TESTS": "true", "WIN_HRX_TESTS": "true", "HIPEP_TESTS": "true",
+                       "BUILDS": builds, "TESTS": tests, "CARRIED_JOBS": carried, "CARRY_PR": "7",
+                       "GITHUB_STEP_SUMMARY": str(tmp / "s.md"), "GITHUB_SERVER_URL": "https://github.com",
+                       "GITHUB_REPOSITORY": REPO}
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
+                self.assertIn(needle, res.stdout)
+                if not reuse:
+                    self.assertEqual(res.stdout, "")
+
+    def test_the_switch(self):
+        data = ci_select.Manifest.load(REPO_ROOT / ci_select.MANIFEST).data
+        s = data["switches"]["CI_MQ_CARRY"]
+        self.assertEqual((s["values"], s["default"], s["legacy"], s["observe_until"], s["delete_by"]),
+                         (["off", "on"], "on", "off", None, None))
+        self.assertIn("Roll back (off) after a later failure of a carried part whose first bad commit is a carried "
+                      "entry, or after a reuse error", s["note"])
+        self.assertEqual(self.wf.count("vars.CI_MQ_CARRY"), 1)
 
 
 class Reports(unittest.TestCase):
