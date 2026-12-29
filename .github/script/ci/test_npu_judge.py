@@ -321,6 +321,11 @@ class NpuView(unittest.TestCase):
         head = text.replace("            .github/script\n", "            .github/script\n            src/test\n", 1)
         self.assertEqual(changes.bat_npu_change(bat_git(head, text)), "job changes: Collect test scripts changed")
         self.assertIn("changes: Upload test scripts", view)
+        # The NPU start gate's steps, anchored in two NPU test jobs, are in
+        # every one's view but the install tests' (test_early_exit.py).
+        for job in jobs - set(changes.NPU_GATE_JOBS):
+            with self.subTest(gate=job):
+                self.assertEqual("        name: NPU start gate" in view[job], not job.startswith("install-"))
 
     def test_what_the_npu_jobs_take_from_other_jobs_is_in_their_view(self):
         # An anchor an NPU test job aliases is defined in the view (an NPU

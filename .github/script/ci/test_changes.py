@@ -2249,9 +2249,11 @@ class BuildAndTestHipep(unittest.TestCase):
         view = changes.hipep_bat_view(text)
         self.assertEqual(set(view) - {None}, set(changes.HIPEP_BAT_JOBS))
         # The Windows steps anchored in test-win-xrt, in its view as they run: it downloads
-        # the test scripts the changes job collects, and checks out nothing.
+        # the test scripts the changes job collects, and checks out nothing; then the NPU
+        # start gate's two steps (test_early_exit.py Workflow).
         hipep = "\n".join(view["test-win-hipep"])
-        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts"):
+        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts", "NPU start gate",
+                     "Not run (NPU start gate)"):
             with self.subTest(step=name):
                 self.assertIn(f"        name: {name}", hipep)
         self.assertIn("          name: test-scripts", hipep)

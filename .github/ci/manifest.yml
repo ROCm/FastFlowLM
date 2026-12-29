@@ -151,7 +151,9 @@ rules:
              ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}"], impact: packaging}
 
   # CI that Build and Test runs (what changes.py's build_and_test_closure
-  # finds today, written out).
+  # finds today, written out). early_exit.py, the NPU start gate, runs in
+  # every NPU test job of a pull request, its own copy: a change to it runs
+  # them.
   - {paths: [".github/hipep-machines.json", ".github/script/ci/hipep_machines.py"], impact: gpu}
   - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1"], impact: win-deps}
   - {paths: [".github/workflows/{build-and-test,lin-build,win-build,devkit-engines,devkit-xclbins}.yml",
@@ -164,7 +166,7 @@ rules:
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
              ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json,devkit_xclbin_seconds.json}",
-             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
+             ".github/script/ci/{early_exit,package_plan,reuse_main}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
@@ -671,6 +673,39 @@ switches:
     delete_by: "2027-01-25"
     note: "on or unset: on a pull request and its merge queue entry with a Test models line, the XRT test jobs' api suite runs the whole contract on the first model of each family on the line that the job runs, on every draft model and on one the line marks (full api) or the change adds, gives new weights or edits the catalog entry of, and on each later model its core cases, the job's sensitive ones and the changed modules (one of the nightly's api list: test_response_shape and the changed modules); off: changes.py's test_models_api is empty and every listed model runs the whole contract, as before. The (full api) marks are read and the merge queue's check compares them either way"
     owner: zaneni6
+  # The NPU start gate (build-and-test.yml's step "NPU start gate",
+  # early_exit.py): on a pull request's first attempt, an NPU test job that
+  # starts once ci-checks has failed one of its checks stops at once and
+  # fails; Re-run failed jobs runs it. Not when main's newest completed push
+  # run or nightly failed the same check too, nor at the unit tests while a
+  # switch here is past its delete_by (test_switches.py then fails every
+  # pull request, by its test merge commit's date, but main's runs only once
+  # a commit dated past it merges). A failure every run gets from some
+  # moment on (a hosted runner image, a dependency) shows on main only once
+  # its next push run or nightly concludes that check: until then it stops
+  # every pull request's NPU jobs, and off spares the ones after. It merges
+  # in shadow (unset), where each such job only prints a notice, "would
+  # stop: ci-checks failed its step '...'".
+  # After 7 days whose notices each name a ci-checks step that failed in
+  # the same attempt, and with no "NPU start gate" warning that it failed
+  # open but for a passing GitHub API error (a gate that cannot decide
+  # prints no notice either), turn it on:
+  #   gh variable set CI_NPU_EARLY_EXIT -R ROCm/FastFlowLM --body on
+  # The dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_NPU_EARLY_EXIT -R ROCm/FastFlowLM --body off
+  # (the gate's step is skipped; not on a fork's pull request, whose run
+  # gets no repository variable: there the gate stays in shadow, where it
+  # stops nothing).
+  CI_NPU_EARLY_EXIT:
+    values: ["off", shadow, "on"]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-28"
+    observe_until: "2027-01-11"
+    delete_by: "2027-01-25"
+    note: "shadow or unset: on a pull request's first attempt, each Linux and Windows NPU test job (but the install tests, and a part with nothing to run) that starts once ci-checks has a step of early_exit.py TRIGGER_STEPS concluded failure (the npu_test imports, the CI unit tests, the internal-reference and sampler-default scans; also while ci-checks still runs), which main's newest completed push run and nightly did not fail too, and not the unit tests while a switch is past its delete_by, prints a notice that it would stop, and runs; on: it stops at once and fails (Not run (NPU start gate)), and Re-run failed jobs, whose attempt 2 has no gate, runs it; off: no gate, as before. A merge queue entry, a push, the nightly, a dispatch and a release never run it, and a fork's pull request (whose run gets no repository variable) stays in shadow. A failure every run gets from some moment on stops the jobs that start before main's next push run or nightly concludes that check. Any error fails open, with a warning. Turn it on after 7 days whose notices each name a failed ci-checks step of the same attempt, with no failed-open warning but for a passing GitHub API error; roll back (off) after a stop whose attempt's ci-checks had failed none of those steps, or after one that held back an NPU finding a later run did not give"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:
@@ -682,3 +717,4 @@ variables:
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
   CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"
   SKILLGAUGE_ANTHROPIC_MODEL: "selects the model used for SkillGauge behavioral evaluations"
+  CI_PR_FAIL_FAST: "an outage lever, not an old/new path: on adds the NPU start gate's rule b (early_exit.py --fail-fast on; CI_NPU_EARLY_EXIT decides whether the gate stops or only notes it): a pull request's NPU test job that starts after a portable test job (Linux or Windows, XRT or HRX, either part) of the same attempt failed its Test step stops too, with no check of main (a flaky or main-caused failure then costs the other jobs a run); set it while 3 or fewer Windows NPU runners are online, unset it after the outage"

@@ -1347,8 +1347,11 @@ class WindowsTestScripts(unittest.TestCase):
 
     def test_every_windows_test_job_starts_with_them(self):
         steps = self.xrt.split("    steps:\n", 1)[1]
-        first = re.findall(r"^      - (\S.*)$", steps, re.M)[:4]
-        self.assertEqual(first, [f"&{a}" for a, _ in self.STEPS] + ["name: Download package"])
+        # Then the NPU start gate, which runs the downloaded early_exit.py
+        # (test_early_exit.py Workflow holds its steps), then the package.
+        first = re.findall(r"^      - (\S.*)$", steps, re.M)[:6]
+        self.assertEqual(first, [f"&{a}" for a, _ in self.STEPS] + ["&npu-start-gate-win", "&npu-start-stop-win",
+                                                                    "name: Download package"])
         for anchor, name in self.STEPS:
             self.assertIn(f"      - &{anchor}\n        name: {name}\n", steps)
         aliases = "".join(f"      - *{a}\n" for a, _ in self.STEPS)

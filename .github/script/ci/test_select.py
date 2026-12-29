@@ -217,6 +217,8 @@ class Coverage(unittest.TestCase):
             ".github/script/ci/ci_checks_scope.py": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
             ".github/script/ci/changes.py": "workflow",
+            # The NPU start gate: every NPU test job of a pull request runs its own copy.
+            ".github/script/ci/early_exit.py": "workflow",
             ".github/script/ci/setup_windows_deps.ps1": "win-deps",
             ".github/script/ci/hipep_machines.py": "gpu",
             ".github/script/ci/msi_smoke.py": "packaging",
