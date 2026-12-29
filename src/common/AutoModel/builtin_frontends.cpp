@@ -26,6 +26,7 @@
 #include "AutoModel/modeling_minicpm_v_q80.hpp"
 #include "AutoModel/modeling_nanbeige.hpp"
 #include "AutoModel/modeling_bonsai.hpp"
+#include "AutoModel/modeling_bonsai27b.hpp"
 #include "AutoModel/modeling_phi4.hpp"
 #include "AutoModel/modeling_qwen2.hpp"
 #include "AutoModel/modeling_qwen2vl.hpp"
@@ -130,6 +131,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen4>(registry, "qwen4-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Nanbeige>(registry, "nanbeige");
     Register<Bonsai>(registry, "bonsai");
+    Register<Bonsai27B>(registry, "bonsai-2.5");
     Register<Hunyuan>(registry, "hunyuan");
     Register<HyMemory>(registry, "hy-memory");
     Register<Inkling2>(registry, "inkling-2");

@@ -1458,6 +1458,19 @@ def get_model_arch_from_gguf(reader: GGUFReader, override_model_arch:str="") -> 
             if arch_str.lower() == arch_name.lower():
                 return _refine_size_variant(reader, arch_enum)
 
+    # PrismML Ternary Bonsai 2.5 27B reports general.architecture = "qwen35" with explicit
+    # block-1024 Hadamard metadata (prism.hadamard.block_size) and PQ2_0 weights.
+    if (arch_str is not None and arch_str.lower() == "qwen35"
+            and "prism.hadamard.block_size" in reader.fields):
+        block_count = reader.fields.get("qwen35.block_count")
+        mtp = reader.fields.get("qwen35.nextn_predict_layers")
+        hidden = reader.fields.get("qwen35.embedding_length")
+        if block_count is not None and hidden is not None:
+            layers = int(block_count.contents()) - (int(mtp.contents()) if mtp is not None else 0)
+            if layers == 64 and int(hidden.contents()) == 5120:
+                print("[INFO] Detected bonsai-2.5-27b (64 layers, hidden 5120, PrismML Hadamard PQ2_0)")
+                return ModelArch.BONSAI_2_5_27B
+
 
     is_qwen35_mmproj = (arch_str is not None and arch_str.lower() == "clip"
                         and "clip.vision.projection_dim" in reader.fields)
@@ -1513,8 +1526,12 @@ def create_converter(gguf_path: str, override_model_arch:str) -> __Q4NX_Converte
         >>> converter.load_gguf("model.gguf")
         >>> converter.convert("configs")
     """
-    # Read the architecture from the GGUF file
-    reader = GGUFReader(gguf_path)
+    # Read the architecture from the GGUF file (fall back to Pq2GgufReader for PrismML PQ2_0 type 142)
+    try:
+        reader = GGUFReader(gguf_path)
+    except (ValueError, KeyError):
+        from .t2_npu import Pq2GgufReader
+        reader = Pq2GgufReader(gguf_path)
     model_arch = get_model_arch_from_gguf(reader,override_model_arch )
 
     
