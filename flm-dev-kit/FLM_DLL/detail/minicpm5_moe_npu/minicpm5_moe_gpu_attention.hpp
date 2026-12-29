@@ -8,6 +8,11 @@
 ///
 ///       The HIP runtime (amdhip64_7.dll, part of the Radeon driver) is loaded when the first object is
 ///       made and the kernel is compiled in, so the engine neither links HIP nor needs an SDK. Windows only.
+///
+///       A process has one HIP runtime, the first one loaded. If a GPU model (src/common/oga/oga_api.cpp)
+///       came first, this uses the copy from its hip-ep package. If this comes first, a GPU model loaded
+///       later in the same process gets the driver's copy instead of its package's, which may be another
+///       version. That order is not tested.
 #pragma once
 #include <cstddef>
 #include <cstdint>
