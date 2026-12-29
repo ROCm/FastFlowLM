@@ -27,6 +27,9 @@ namespace {
 constexpr int HEADS = 4, ROWS = 32;   // the q heads and the q rows of each
 constexpr int KEYS = 32;              // of one of its steps
 constexpr int THREADS = 256;
+// The model shape the .hip file is written for, not taken from minicpm5_moe_desc: its constants follow the
+// NPU's kernels, and a change there does not change the compiled GPU kernel.
+constexpr uint32_t HEAD_DIM = 128, Q_PER_KV = 16;
 constexpr int HIP_NOT_READY = 600, HOST_TO_GPU = 1;   // hipErrorNotReady, hipMemcpyHostToDevice
 
 double now_us() {
@@ -99,6 +102,12 @@ bool minicpm5_moe_gpu_attention::_ok(int status, const char* what) {
 }
 
 std::unique_ptr<minicpm5_moe_gpu_attention> minicpm5_moe_gpu_attention::create(const minicpm5_moe_desc& desc, std::string& why) {
+    if (desc.DH != HEAD_DIM || desc.num_heads != Q_PER_KV * minicpm5_moe_desc::MODEL_KV_HEADS) {
+        why = "its kernel is built for a head size of " + std::to_string(HEAD_DIM) + " and " + std::to_string(Q_PER_KV)
+            + " heads per KV head, the model has " + std::to_string(desc.DH) + " and " + std::to_string(desc.num_heads)
+            + " heads on " + std::to_string(minicpm5_moe_desc::MODEL_KV_HEADS) + " KV heads";
+        return nullptr;
+    }
     std::unique_ptr<minicpm5_moe_gpu_attention> gpu(new minicpm5_moe_gpu_attention(desc));
     gpu->hip = hip_api::get();
     if (!gpu->hip) {

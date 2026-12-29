@@ -121,6 +121,18 @@ int main(int argc, char** argv) {
     desc.DQ = desc.DH * desc.num_heads;
     desc.DK = desc.DV = desc.DH * desc.num_kv_heads;
     std::string why;
+    // a model of another shape is refused, before HIP is loaded
+    minicpm5_moe_desc small_heads = desc, more_heads = desc;
+    small_heads.DH = 64;
+    more_heads.num_heads = 48;
+    for (const minicpm5_moe_desc* other : {&small_heads, &more_heads}) {
+        why.clear();
+        if (gpu_attention::create(*other, why) || why.find("its kernel is built for") == std::string::npos) {
+            printf("FAIL  a model with %u heads of %u was not refused: %s\n", other->num_heads, other->DH, why.c_str());
+            return 1;
+        }
+    }
+    why.clear();
     const double t0 = now_ms();
     std::unique_ptr<gpu_attention> gpu = gpu_attention::create(desc, why);
     if (!gpu) {
