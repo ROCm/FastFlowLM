@@ -85,4 +85,6 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" \
     --apps mm,attn,moe --pairs mm:attn,attn:mm,mm:moe,moe:mm \
     --file "$NAME.switches"
 
+# Base xclbin required by devkit-xclbins artifact collector (not assigned in kernel_assignment.json).
+cp "$WORK/mm/mm.xclbin" "$OUT/minicpm5_prefill_switches_base.xclbin"
 ls -lh "$OUT"

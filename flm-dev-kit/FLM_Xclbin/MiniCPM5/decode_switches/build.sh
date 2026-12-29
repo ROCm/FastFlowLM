@@ -19,6 +19,7 @@ WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
 MODEL_TYPE=MINICPM5_15B_A2_5B
 ROUTE_TRIES=${ROUTE_TRIES:-5}
+export ENABLE_CHESSCC=0
 
 rm -rf "$WORK" && mkdir -p "$WORK"
 
@@ -35,17 +36,18 @@ cp "$MOE_SRC"/build/"$MODEL_TYPE"/kernels/*.o "$MOE_OUT/" 2>/dev/null || cp "$MO
 (
     cd "$MOE_OUT"
     for try in $(seq 1 "$ROUTE_TRIES"); do
-        aiecc.py $FLAGS --aie-generate-xclbin --xclbin-name="moe.xclbin" \
-            --aie-generate-txn --txn-name="moe_txn.mlir" design.mlir || exit 1
-        if python3 "$MOE_SRC/check_routes.py" design.mlir.prj/input_physical.mlir design.mlir; then
+        rm -rf design.mlir.prj moe.xclbin moe_txn.mlir
+        if aiecc.py $FLAGS --aie-generate-xclbin --xclbin-name="moe.xclbin" \
+            --aie-generate-txn --txn-name="moe_txn.mlir" design.mlir &&
+           python3 "$MOE_SRC/check_routes.py" design.mlir.prj/input_physical.mlir design.mlir; then
             break
         fi
-        rm -f moe.xclbin moe_txn.mlir
+        rm -rf design.mlir.prj moe.xclbin moe_txn.mlir
         if [ "$try" -eq "$ROUTE_TRIES" ]; then
-            echo "check_routes: failed all $ROUTE_TRIES tries" >&2
+            echo "moe aiecc/check_routes: failed all $ROUTE_TRIES tries" >&2
             exit 1
         fi
-        echo "check_routes: try $try failed, routing again"
+        echo "moe aiecc/check_routes: try $try failed, retrying"
     done
 )
 "$MOE_SRC/makefiles/check_peano_stack.sh" "$MOE_OUT"/design.mlir.prj/*.elf
@@ -76,4 +78,6 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" \
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" \
     --apps moe,lm --cold moe,lm --pairs moe:lm,lm:moe --file "minicpm5_decode.switches"
 
+# Base xclbin required by devkit-xclbins artifact collector (not assigned in kernel_assignment.json).
+cp "$WORK/moe/moe.xclbin" "$OUT/minicpm5_decode_switches_base.xclbin"
 ls -l "$OUT"
