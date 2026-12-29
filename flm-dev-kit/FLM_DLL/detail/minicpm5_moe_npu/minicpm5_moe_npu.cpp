@@ -107,7 +107,12 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     if (decode_sw.ready) {
         // Warm decode window: moe_layer just ran under array_lock, so array is already in moe state.
         // Windows XRT forbids sharing one xrt::run across multiple xrt::runlists, so create fresh runs per list.
+        // On Windows XRT, WDDM/IPU preemption can reload the base xclbin between submissions, so every
+        // switched window starts with cold_moe (matches gemma4_moe_npu).
         lm_head_runlist.reset();
+#ifdef _WIN32
+        lm_head_runlist.add(decode_sw.create_run("cold_moe"));
+#endif
         lm_head_runlist.add(decode_sw.create_run("moe_then_lm"));
         lm_head_runlist.add(lm_head.create_run(logits, lm_head_weights, lm_x));
         lm_head_runlist.add(decode_sw.create_run("lm_then_moe"));
@@ -214,6 +219,9 @@ void minicpm5_moe_npu::Impl::_prepare_slot(int L, int slot, bool with_lm) {
     }
 #if !defined(FLM_USE_HRX)
     if (with_lm && decode_sw.ready) {
+#ifdef _WIN32
+        layer_runlist[slot].add(decode_sw.create_run("cold_moe"));
+#endif
         layer_runlist[slot].add(decode_sw.create_run("moe_then_lm"));
         layer_runlist[slot].add(lm_head.create_run(logits, lm_head_weights, x));
         layer_runlist[slot].add(decode_sw.create_run("lm_then_moe"));

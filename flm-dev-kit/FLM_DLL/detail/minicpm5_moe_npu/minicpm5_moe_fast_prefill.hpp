@@ -911,6 +911,9 @@ public:
 
             // ---- 3. 32-core bfp16 Attention (mm_then_attn -> attn -> attn_then_mm) ----
             rl_attn.reset();
+#ifdef _WIN32
+            rl_attn.add(sw_run("cold_mm"));
+#endif
             rl_attn.add(sw_run("mm_then_attn"));
             rl_attn.add(attn_app.create_run(y_attn_bo, q_bfp_bo, kv_bfp_bo));
             rl_attn.add(sw_run("attn_then_mm"));
@@ -1092,9 +1095,18 @@ public:
                     uint32_t cm = 0u;
                     gen_moe_prefill_seq(moe_apps[s].seq(), stages[s].jobs, cm);
                     rl_moes[s].reset();
+#ifdef _WIN32
+                    // On Windows XRT, WDDM/IPU preemption can reload the base xclbin (mm) between
+                    // submissions, so keep every MoE stage runlist a self-contained mm->moe->mm window.
+                    rl_moes[s].add(sw_run("cold_mm"));
+                    rl_moes[s].add(sw_run("mm_then_moe"));
+                    rl_moes[s].add(moe_apps[s].create_run(*my[slot], *mx[slot], *buf.proj));
+                    rl_moes[s].add(sw_run("moe_then_mm"));
+#else
                     if (s == 0) rl_moes[s].add(sw_run("mm_then_moe"));
                     rl_moes[s].add(moe_apps[s].create_run(*my[slot], *mx[slot], *buf.proj));
                     if (s + 1 == ns) rl_moes[s].add(sw_run("moe_then_mm"));
+#endif
                 };
 
                 // Launch ALL stages' ELF assemblies (0..ns-1) asynchronously IMMEDIATELY,
