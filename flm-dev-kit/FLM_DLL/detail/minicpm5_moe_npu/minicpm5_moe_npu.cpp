@@ -137,6 +137,7 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
     const host_clock::time_point t0 = host_clock::now();
     pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
     if (time_host) std::cout << "[minicpm5_moe time] prefill prewarm " << us_between(t0, host_clock::now()) << " us" << std::endl;
+    pctx->setup_gpu(kv_caches[0], MAX_L);
 
     clear_context();
 }
@@ -282,15 +283,28 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
 
     const int total = (int)ids.size();
     const int D = desc.D;
-    std::vector<bf16> x;
+    std::vector<bf16> x, x_b;   // x_b: the second chunk of a pair
     int last_rows = 0;
+    auto embed = [&](std::vector<bf16>& to, int c0, int n) {
+        to.resize((size_t)n * D);
+        for (int i = 0; i < n; i++) {
+            memcpy(to.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[c0 + i] * D, D * sizeof(bf16));
+        }
+    };
     // Chunks bound the scratch (the dense up|gate rows alone are 27 KB a token); a
     // later chunk attends to the earlier ones through the KV cache, like a new turn.
     for (int c0 = 0; c0 < total; c0 += PREFILL_CHUNK) {
         const int n = std::min(PREFILL_CHUNK, total - c0);
-        x.resize((size_t)n * D);
-        for (int i = 0; i < n; i++) {
-            memcpy(x.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[c0 + i] * D, D * sizeof(bf16));
+        embed(x, c0, n);
+        const int m = std::min(PREFILL_CHUNK, total - c0 - n);   // the chunk after it, 0: none
+        if (m > 0 && pctx->pairs(n, m, current_context_length)) {
+            embed(x_b, c0 + n, m);
+            pctx->forward_pair(x.data(), n, x_b.data(), m, current_context_length, layers, MAX_L);
+            current_context_length += n + m;
+            last_rows = m;
+            std::swap(x, x_b);
+            c0 += PREFILL_CHUNK;   // two chunks done
+            continue;
         }
         pctx->forward(x.data(), n, current_context_length, layers, MAX_L);
         current_context_length += n;

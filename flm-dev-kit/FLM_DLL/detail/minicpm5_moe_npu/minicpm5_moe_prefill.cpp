@@ -17,6 +17,8 @@ const bool attn_forced_host = std::getenv("MINICPM5_MOE_ATTN_HOST") != nullptr;
 const bool mm_forced_host = std::getenv("MINICPM5_MOE_MM_HOST") != nullptr;
 // MC5_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("MC5_MM_CHECK") ? std::atoi(std::getenv("MC5_MM_CHECK")) : 0;
+// MC5_ATTN_CHECK=1: every NPU / GPU attention also on the host, cosine of each device's heads printed
+const bool attn_check = std::getenv("MC5_ATTN_CHECK") != nullptr;
 // MINICPM5_MOE_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
 // NPU) instead of fused into the up_gate run; MC5_BATCH_CHECK=1: every batched run
 // checked against the host, cosine printed
@@ -145,16 +147,138 @@ void minicpm5_moe_prefill_context::prewarm(int L) {
     overlay->batch_slots(2 * G);
 }
 
-void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L) {
+kv_cache_view minicpm5_moe_prefill_context::_kv_view(buffer<bf16>& kv_cache, uint32_t MAX_L) const {
+    kv_cache_view kv;
+    kv.base = kv_cache.data();
+    kv.MAX_L = MAX_L;
+    kv.DH = desc.DH;
+    kv.heads_per_col = desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS;
+    return kv;
+}
+
+void minicpm5_moe_prefill_context::_gpu_off(const std::string& why) {
+    header_print_r("FLM", "MiniCPM5: the GPU computes no attention heads: " << why);
+    gpu_heads = 0;
+    gpu.reset();
+}
+
+void minicpm5_moe_prefill_context::setup_gpu(buffer<bf16>& kv_cache, uint32_t MAX_L) {
+    const char* env = std::getenv("MINICPM5_MOE_GPU_HEADS");
+    const std::string setting = env ? env : "";
+    const char* dual_env = std::getenv("MINICPM5_MOE_DUAL_CHUNK");
+    const std::string dual = dual_env ? dual_env : "";
+    if (setting.empty() || setting == "0") {
+        if (dual == "1") header_print("FLM", "MiniCPM5: MINICPM5_MOE_DUAL_CHUNK does nothing without MINICPM5_MOE_GPU_HEADS");
+        return;
+    }
+    constexpr int STEP = minicpm5_moe_prefill_overlay::ATTN_HEAD_STEP;
+    const int most = desc.num_heads - STEP;   // the NPU keeps a share
+    int fixed = 0;
+    if (setting != "auto") {
+        for (int n = STEP; n <= most; n += STEP) if (setting == std::to_string(n)) fixed = n;
+        if (!fixed) {
+            return _gpu_off("MINICPM5_MOE_GPU_HEADS=" + setting + " is not auto or one of 0, " + std::to_string(STEP) + ", "
+                            + std::to_string(2 * STEP) + " .. " + std::to_string(most));
+        }
+    }
+    if (!overlay || !MINICPM5_MOE_ATTN_ON_NPU || attn_forced_host) return _gpu_off("the attention runs on the host");
+    std::string why;
+    gpu = minicpm5_moe_gpu_attention::create(desc, why);
+    if (!gpu) return _gpu_off(why);
+    try {
+        _choose_gpu_heads(fixed, kv_cache, MAX_L);
+    } catch (const std::exception& e) {   // the NPU did not finish: without the switch it is not used at load
+        _gpu_off(e.what());
+    }
+    // a pair needs all heads from the GPU: only measured on one that is fast enough for the largest share
+    dual_chunk = gpu && (dual.empty() ? !fixed && gpu_heads == most : dual == "1");
+    if (dual_chunk) header_print("FLM", "MiniCPM5: long prompts go two chunks at a time (MINICPM5_MOE_DUAL_CHUNK=0 turns this off)");
+}
+
+/// \param fixed the share to use, 0: measure
+void minicpm5_moe_prefill_context::_choose_gpu_heads(int fixed, buffer<bf16>& kv_cache, uint32_t MAX_L) {
+    constexpr int STEP = minicpm5_moe_prefill_overlay::ATTN_HEAD_STEP;
+    const int heads = desc.num_heads, most = heads - STEP;
+    // One layer's attention at the end of a prompt of `rows` tokens. The values do not matter for
+    // the time, so q is whatever the scratch holds and the cache is the empty one.
+    const int rows = (int)std::min<uint32_t>(MAX_L, 16384), L = std::min(rows, minicpm5_moe_prefill_overlay::MAX_ROWS);
+    overlay->prepare_attention(L, rows - L, MAX_L);
+    const kv_cache_view kv = _kv_view(kv_cache, MAX_L);
+    // the better of two runs; the first also builds the NPU's instructions for this share and wakes the GPU
+    auto time_ms = [&](int n) {
+        double best = INFINITY;
+        for (int i = 0; i < 2 && (gpu || n == 0); i++) {
+            gpu_heads = n;
+            const host_clock::time_point t = host_clock::now();
+            _npu_attention(attn_out.data(), kvq_out.data(), kvqg_stride(desc), kv, kv_cache, L, rows - L);
+            best = std::min(best, std::chrono::duration<double, std::milli>(host_clock::now() - t).count());
+        }
+        return best;
+    };
+    int best = fixed;
+    double best_ms = INFINITY, npu_ms = 0.0;
+    if (!fixed) {
+        time_ms(0);   // the first run switches the array to the attention, so the second builds instructions too
+        npu_ms = time_ms(0);
+        npu_us_per_pair = npu_ms * 1000.0 / ((double)L * rows);
+        // one more step to the GPU as long as that helps: past the fastest share it only gets slower
+        std::vector<double> ms(most / STEP + 1, INFINITY);   // by share / STEP
+        ms[0] = npu_ms;
+        double fastest = npu_ms;
+        for (int n = STEP; n <= most && gpu; n += STEP) {
+            ms[n / STEP] = time_ms(n);
+            fastest = std::min(fastest, ms[n / STEP]);
+            if (ms[n / STEP] > fastest * 1.05) break;
+        }
+        best_ms = npu_ms;
+        if (fastest <= npu_ms * 0.97) {   // less than that is no more than the runs differ among themselves
+            // the NPU is the main engine and the desktop needs the GPU too: the fewest heads close to the fastest
+            for (best = STEP; ms[best / STEP] > std::min(fastest * 1.05, npu_ms * 0.97); best += STEP) {}
+            best_ms = ms[best / STEP];
+        }
+        if (gpu) gpu->trim();                    // the shares tried last may have needed more memory
+    }
+    if (gpu && best) time_ms(best);   // allocates now, not in the first prompt
+    if (!gpu) return;                 // failed on the way, and said so
+    gpu_heads = best;
+    if (!fixed) {
+        header_print("FLM", "MiniCPM5: " << gpu->device() << " computes " << best << " of the " << heads << " attention heads (measured: "
+                     << best_ms << " ms, the NPU alone " << npu_ms << " ms)");
+    } else {
+        header_print("FLM", "MiniCPM5: " << gpu->device() << " computes " << best << " of the " << heads << " attention heads");
+    }
+    if (!best) gpu.reset();
+    gpu_measured = !fixed;
+}
+
+void minicpm5_moe_prefill_context::_npu_attention(bf16* out, const bf16* q, int q_stride, const kv_cache_view& kv,
+                                                  buffer<bf16>& kv_cache, int L, int pos0) {
+    const int heads = desc.num_heads;
+    const int split = heads - _gpu_share(L, pos0);   // the NPU's heads come first
+    if (split == heads || !gpu->start(q, q_stride, kv, L, pos0, split)) {
+        if (split < heads) _gpu_off(gpu->error());
+        overlay->attention(out, q, q_stride, kv_cache, 0, heads);
+        return;
+    }
+    overlay->attention(out, q, q_stride, kv_cache, 0, split);
+    if (!gpu->finish(out)) {
+        _gpu_off(gpu->error());
+        overlay->attention(out, q, q_stride, kv_cache, split, heads);
+    } else if (gpu_measured && gpu->wait_us > overlay->attn_us * (heads - split) / split + GPU_PATIENCE_US) {
+        // the measurement does not hold any more, for example because another program uses the GPU now
+        _gpu_off("this takes longer than on the NPU");
+    }
+}
+
+void minicpm5_moe_prefill_context::_begin_forward(int L) {
     _reserve(L);
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
         overlay->sync_us = overlay->copy_us = overlay->mm_us = overlay->attn_us = 0.0;
     }
-    const host_clock::time_point t0 = host_clock::now();
+    if (gpu) gpu->copy_us = gpu->wait_us = 0.0;
 
-    // the attention run is the same for every layer of this chunk (each on its own cache)
     attn_on_npu = MINICPM5_MOE_ATTN_ON_NPU && overlay && !attn_forced_host;
     mm_on_npu = MINICPM5_MOE_MM_ON_NPU && overlay && !mm_forced_host;
     // The routed experts run on the overlay like everything else (mm_npu_min 0).
@@ -167,20 +291,110 @@ void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector
     // prefill and miss it when the same prompt arrives in two halves, and the same
     // tokens would then take different code paths.
     experts_on_npu = mm_on_npu && L >= mm_npu_min;
+}
+
+void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L) {
+    const host_clock::time_point t0 = host_clock::now();
+    _begin_forward(L);
+    // the attention run is the same for every layer of this chunk (each on its own cache)
     if (attn_on_npu) overlay->prepare_attention(L, pos0, MAX_L);
     rope.build(L, desc, pos0);
 
     for (uint32_t layer = 0; layer < desc.num_hidden_layers; layer++) {
         _attention_block(layer, x, L, pos0, layers[layer], MAX_L);
-        _moe(layer, x, L, layers[layer]);
+        _experts(layer, x, L, _route(layer, x, L, layers[layer]), layers[layer]);
     }
+    _print_times(L, pos0, std::chrono::duration<double, std::micro>(host_clock::now() - t0).count(), _gpu_share(L, pos0));
+}
 
+static void check_attention(const bf16* out, const bf16* q, int q_stride, const kv_cache_view& kv, int L, int pos0,
+                            const minicpm5_moe_desc& desc, int gpu_heads);
+
+bool minicpm5_moe_prefill_context::pairs(int LA, int LB, int pos0) const {
+    // next to the MLP of a short B, the GPU would not get far with all of A's heads
+    return dual_chunk && gpu && LB >= LA / 2 && _gpu_share(LA, pos0) > 0 && _gpu_share(LB, pos0 + LA) > 0;
+}
+
+void minicpm5_moe_prefill_context::forward_pair(bf16* xA, int LA, bf16* xB, int LB, int pos0,
+                                                std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L) {
+    struct chunk {
+        bf16* x;
+        int L, pos0;
+        rope_table& table;
+        bool on_gpu;   // its attention was started there
+    };
+    chunk A{xA, LA, pos0, rope, false}, B{xB, LB, pos0 + LA, rope_b, false};
+    const host_clock::time_point t0 = host_clock::now();
+    _begin_forward(std::max(LA, LB));
+    experts_on_npu = mm_on_npu && std::min(LA, LB) >= mm_npu_min;
+    A.table.build(A.L, desc, A.pos0);
+    B.table.build(B.L, desc, B.pos0);
+
+    const bf16* q = kvq_out.data() + desc.DK + desc.DV;
+    const int stride = kvqg_stride(desc), N = desc.num_hidden_layers;
+    auto start = [&](chunk& c, int layer) {
+        host_clock::time_point t = host_clock::now();
+        c.on_gpu = gpu && gpu->start(q, stride, _kv_view(*layers[layer].kv_cache, MAX_L), c.L, c.pos0, 0);
+        if (gpu && !c.on_gpu) _gpu_off(gpu->error());
+        lap(stage_us[S_ATTN], t);
+    };
+    auto finish = [&](chunk& c, int layer) {
+        host_clock::time_point t = host_clock::now();
+        buffer<bf16>& kv_cache = *layers[layer].kv_cache;
+        if (c.on_gpu && !gpu->finish(attn_out.data())) {
+            _gpu_off(gpu->error());
+            c.on_gpu = false;
+        }
+        if (!c.on_gpu) {   // the GPU failed, now or before: q is still in kvq_out, and no overlay run is in flight
+            overlay->prepare_attention(c.L, c.pos0, MAX_L);   // it holds one chunk's run, and the chunks take turns
+            overlay->attention(attn_out.data(), q, stride, kv_cache, 0, desc.num_heads);
+        }
+        if (attn_check) check_attention(attn_out.data(), q, stride, _kv_view(kv_cache, MAX_L), c.L, c.pos0, desc,
+                                        c.on_gpu ? desc.num_heads : 0);
+        lap(stage_us[S_ATTN], t);
+        _attention_out(layer, c.x, c.L, layers[layer]);
+    };
+    double experts_us = 0.0;   // what the GPU had to itself
+    // the MLP of `mlp` in `layer`, and next to it the attention of `attn` in `attn_layer`
+    auto overlap = [&](chunk& mlp, int layer, chunk& attn, int attn_layer) {
+        const bool more = attn_layer < N;
+        if (more) _attention_in(attn_layer, attn.x, attn.L, attn.pos0, attn.table, layers[attn_layer], MAX_L);
+        // Before the GPU starts: next to it the router takes 3 times as long, 13 ms more a layer, and
+        // the GPU has more time than it needs for all but the last chunks of a long context.
+        const std::vector<expert_task> tasks = _route(layer, mlp.x, mlp.L, layers[layer]);
+        if (more) start(attn, attn_layer);
+        host_clock::time_point t = host_clock::now();
+        _experts(layer, mlp.x, mlp.L, tasks, layers[layer]);
+        lap(experts_us, t);
+        if (more) finish(attn, attn_layer);
+    };
+
+    _attention_in(0, A.x, A.L, A.pos0, A.table, layers[0], MAX_L);
+    start(A, 0);
+    finish(A, 0);
+    for (int layer = 0; layer < N; layer++) {
+        overlap(A, layer, B, layer);
+        overlap(B, layer, A, layer + 1);
+    }
+    _print_times(LA + LB, pos0, std::chrono::duration<double, std::micro>(host_clock::now() - t0).count(), desc.num_heads);
+
+    // Giving some heads back to the NPU saves the GPU that share of its time, but then the experts wait for
+    // the attention again: better once the GPU is this far behind, in a long context or next to a game.
+    // It must not wait longer than the NPU alone would need for the attention of both chunks either.
+    const double one_chunk_us = experts_us * gpu_heads / (desc.num_heads - gpu_heads);
+    const double npu_alone_us = npu_us_per_pair * N * ((double)LA * (pos0 + LA) + (double)LB * (pos0 + LA + LB));
+    if (gpu && gpu_measured && gpu->wait_us > std::min(one_chunk_us, npu_alone_us) + 2 * GPU_PATIENCE_US) {
+        header_print_r("FLM", "MiniCPM5: one prompt chunk at a time from now on, the GPU does not keep up with two");
+        dual_chunk = false;
+    }
+}
+
+void minicpm5_moe_prefill_context::_print_times(int L, int pos0, double total, int gpu_share) const {
     if (time_host) {
         static const char* names[S_COUNT] = {"rms norm", "dequant_mm k|v|q|gate, o", "rope + kv store + gate",
                                              "attention", "dequant_mm shared expert", "router",
                                              "dequant_mm routed experts", "glu + residual + gather", "kv cache sync",
                                              "batched experts: gather", "batched experts: weighted sum"};
-        const double total = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
         std::cout << "[minicpm5_moe prefill] " << L << " tokens at " << pos0 << ": " << total / 1000.0 << " ms ("
                   << total / L / 1000.0 << " ms/token), attention on " << (attn_on_npu ? "NPU" : "host")
                   << ", dequant_mm on " << (mm_on_npu ? "NPU" : "host")
@@ -195,6 +409,10 @@ void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector
             std::cout << "    (overlay: BO syncs " << overlay->sync_us / 1000.0 << " ms, copies " << overlay->copy_us / 1000.0
                       << " ms, dequant_mm runs " << overlay->mm_us / 1000.0 << " ms, attention runs "
                       << overlay->attn_us / 1000.0 << " ms)" << std::endl;
+        }
+        if (gpu) {
+            std::cout << "    (GPU: " << gpu_share << " attention heads, copies " << gpu->copy_us / 1000.0
+                      << " ms, waited for it " << gpu->wait_us / 1000.0 << " ms)" << std::endl;
         }
     }
 }
@@ -243,7 +461,26 @@ void minicpm5_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16*
     }
 }
 
-void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0, minicpm5_moe_layer_buffers& buf, uint32_t MAX_L) {
+/// \brief MC5_ATTN_CHECK: `out` against the host's attention, the NPU's heads and the GPU's apart
+static void check_attention(const bf16* out, const bf16* q, int q_stride, const kv_cache_view& kv, int L, int pos0,
+                            const minicpm5_moe_desc& desc, int gpu_heads) {
+    const int heads = desc.num_heads, split = heads - gpu_heads;
+    std::vector<bf16> ref((size_t)L * desc.DQ);
+    attention(ref.data(), q, q_stride, kv, L, pos0, heads, desc.num_kv_heads);
+    double dot[2] = {}, na[2] = {}, nb[2] = {};   // the NPU's heads, the GPU's
+    for (size_t i = 0; i < ref.size(); i++) {
+        const int part = (int)(i % desc.DQ / desc.DH) >= split;
+        const double a = (double)out[i], b = (double)ref[i];
+        dot[part] += a * b; na[part] += a * a; nb[part] += b * b;
+    }
+    std::cout << "[minicpm5_moe attention] " << L << " rows at " << pos0 << ": " << split << " NPU heads cos "
+              << dot[0] / std::sqrt(na[0] * nb[0]);
+    if (gpu_heads) std::cout << ", " << gpu_heads << " GPU heads cos " << dot[1] / std::sqrt(na[1] * nb[1]);
+    std::cout << std::endl;
+}
+
+void minicpm5_moe_prefill_context::_attention_in(int layer, const bf16* x, int L, int pos0, const rope_table& table,
+                                                 minicpm5_moe_layer_buffers& buf, uint32_t MAX_L) {
     const minicpm5_moe_layer_def& W = desc.layer_def(layer);
     const int D = desc.D;
     host_clock::time_point t = host_clock::now();
@@ -255,43 +492,50 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
     _mm(kvq_out.data(), kvqg(layer, *buf.proj), xn.data(), L, buf);
     lap(stage_us[S_MM_ATTN], t);
 
-    kv_cache_view kv;
-    kv.base = buf.kv_cache->data();
-    kv.MAX_L = MAX_L;
-    kv.DH = desc.DH;
-    kv.heads_per_col = desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS;
+    const kv_cache_view kv = _kv_view(*buf.kv_cache, MAX_L);
     // rows before pos0 may have come from the NPU: see them before writing ours
     if (pos0 > 0) buf.kv_cache->sync_from_device();
     lap(stage_us[S_SYNC], t);
-    rope_store_kv(kvq_out.data(), L, desc, rope, kv, pos0);
+    rope_store_kv(kvq_out.data(), L, desc, table, kv, pos0);
     // Nothing to clean up past our rows: the engine keeps everything at or past the
     // context length zero (minicpm5_moe_npu::Impl::set_context_length), so the round the
     // attention reads beyond this chunk is already zeros.
     lap(stage_us[S_ROPE_KV], t);
     buf.kv_cache->sync_to_device();    // the decode overlay reads them next
     lap(stage_us[S_SYNC], t);
+}
 
+void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0, minicpm5_moe_layer_buffers& buf, uint32_t MAX_L) {
+    _attention_in(layer, x, L, pos0, rope, buf, MAX_L);
+    host_clock::time_point t = host_clock::now();
+    const kv_cache_view kv = _kv_view(*buf.kv_cache, MAX_L);
     // q is the third part of each k|v|q|gate row
     const int stride = kvqg_stride(desc);
     if (attn_on_npu) {
-        overlay->attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, *buf.kv_cache);
+        _npu_attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, *buf.kv_cache, L, pos0);
+        if (attn_check) check_attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc, _gpu_share(L, pos0));
     } else {
         attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads);
     }
     lap(stage_us[S_ATTN], t);
+    _attention_out(layer, x, L, buf);
+}
+
+void minicpm5_moe_prefill_context::_attention_out(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf) {
+    host_clock::time_point t = host_clock::now();
     attn_gate(attn_out.data(), kvq_out.data(), L, desc);
     lap(stage_us[S_ROPE_KV], t);
 
     _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L, buf);
     lap(stage_us[S_MM_ATTN], t);
-    add_rows(x, proj_out.data(), (size_t)L * D);
+    add_rows(x, proj_out.data(), (size_t)L * desc.D);
     lap(stage_us[S_GLU_ADD], t);
 }
 
-void minicpm5_moe_prefill_context::_moe(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf) {
+std::vector<expert_task> minicpm5_moe_prefill_context::_route(int layer, const bf16* x, int L, const minicpm5_moe_layer_buffers& buf) {
     const minicpm5_moe_layer_def& Wd = desc.layer_def(layer);
     const bool dense = desc.layer_kind(layer) == minicpm5_moe_layer_kind::dense;
-    const int D = desc.D, W = desc.expert_width;
+    const int D = desc.D;
     host_clock::time_point t = host_clock::now();
     const u8* rms = (const u8*)buf.rms->data();
     rms_norm(xn.data(), x, reinterpret_cast<const bf16*>(rms + Wd.post_attntion_norm.offset), L, D, desc.rms_norm_eps);
@@ -318,7 +562,13 @@ void minicpm5_moe_prefill_context::_moe(int layer, bf16* x, int L, minicpm5_moe_
         tasks = route(logits.data(), *buf.router_bias, L, desc.num_experts, desc.top_k, desc.router_scaling);
         lap(stage_us[S_ROUTER], t);
     }
+    return tasks;
+}
 
+void minicpm5_moe_prefill_context::_experts(int layer, bf16* x, int L, const std::vector<expert_task>& tasks, minicpm5_moe_layer_buffers& buf) {
+    const bool dense = desc.layer_kind(layer) == minicpm5_moe_layer_kind::dense;
+    const int D = desc.D, W = desc.expert_width;
+    host_clock::time_point t = host_clock::now();
     if (experts_on_npu && !mm_check) {
         _moe_batched(layer, L, tasks, dense, buf);   // times its own stages
         t = host_clock::now();
