@@ -350,9 +350,15 @@ buffer<bf16> minicpm5_moe_npu::Impl::forward(int id) {
     _run_layers(id);
     const host_clock::time_point t0 = host_clock::now();
     _start_lm_head(use_warm);
+#ifdef _WIN32
+    // Windows XRT hw_context is not safe to mutate (xrt::ext::kernel) while a runlist is in flight.
+    _finish_lm_head();
+    set_context_length(current_context_length + 1);
+#else
     // the next token's sequences are built while the lm_head runs (it touches none of them)
     set_context_length(current_context_length + 1);
     _finish_lm_head();
+#endif
     if (time_host) {
         std::cout << "[minicpm5_moe time] lm_head + next sequences " << us_between(t0, host_clock::now()) << " us" << std::endl;
     }
@@ -417,6 +423,7 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
         const int m = std::min(PREFILL_CHUNK, total - c0 - n);   // the chunk after it, 0: none
         if (m > 0 && pctx->pairs(n, m, current_context_length)) {
             embed(x_b, c0 + n, m);
+            dirty_rows = std::max<size_t>(dirty_rows, (size_t)current_context_length + (size_t)(n + m));
             pctx->forward_pair(x.data(), n, x_b.data(), m, current_context_length, layers, MAX_L);
             current_context_length += n + m;
             last_rows = m;
@@ -426,6 +433,7 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
         }
         const char* gh = std::getenv("MINICPM5_MOE_GPU_HEADS");
         const bool gpu_opt = gh && gh[0] && std::string(gh) != "0";
+        dirty_rows = std::max<size_t>(dirty_rows, (size_t)current_context_length + (size_t)n);
         if (fast_pf && fast_pf->ready && !gpu_opt) {
             fast_pf->forward(x.data(), n, current_context_length, layers, MAX_L);
         } else {
@@ -446,11 +454,13 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
         lm_head_cold_runlist.execute();
 #ifdef _WIN32
         flm::npu::wait_for_completion(lm_head_cold_runlist, "minicpm5_moe lm_head cold switch runlist");
+        decode_lanes_warm = true;
         logits.sync_from_device();
         set_context_length(current_context_length);
 #else
         set_context_length(current_context_length);
         flm::npu::wait_for_completion(lm_head_cold_runlist, "minicpm5_moe lm_head cold switch runlist");
+        decode_lanes_warm = true;
         logits.sync_from_device();
 #endif
     } else {

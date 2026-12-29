@@ -426,6 +426,20 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
     needed into `VmRSS`, tripping `pressure/hammer`'s RSS growth cap even with plenty of
     `MemAvailable`. Call page-aligned `madvise(..., MADV_RANDOM)` on Linux for large
     random-access `mmap`s.
+11. **Windows XRT `hw_context` and BO mutations while a runlist is in flight (`_WIN32`).** On
+    Windows XRT, mutating `xrt::hw_context` (`xrt::ext::kernel` / ELF creation, e.g. via
+    `set_context_length` → `_prepare_slot`) or growing/freeing `xrt::bo`s (`create_bo_buffer`)
+    while a runlist on the same context/device is still executing causes intermittent
+    `runlist failed execution (ERT_CMD_STATE_TIMEOUT)` (especially on the first large-chunk BO
+    growth after a model reload in `pressure/hammer`, issue #1765). Always wait for the in-flight
+    runlist before building ELFs or reallocating BOs on `_WIN32`, and audit **every** dispatch
+    path — including non-fused decode fallbacks.
+12. **Raise `dirty_rows` before prefill forward.** Engines that track `dirty_rows` to avoid
+    zeroing untouched KV cache rows in `clear_context()` / `set_context_length()` must advance
+    `dirty_rows` to `max(dirty_rows, pos + chunk_len)` **before** calling `forward()` /
+    `forward_pair()`. If a prefill chunk throws mid-way (e.g., `ERT_CMD_STATE_TIMEOUT`), the
+    server calls `clear_context()`; without raising `dirty_rows` first, partially written KV rows
+    are left unzeroed and silently corrupt subsequent prompts' attention (issue #1751, #1765).
 
 ## 8. Gotchas
 
