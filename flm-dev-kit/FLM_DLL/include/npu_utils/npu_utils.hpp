@@ -180,6 +180,7 @@ private:
     ///@note Builds an HRX XADX executable directly from the
     ///      ctrl_seq TXN stream (npu_sequence::dump()). aiebu/ELF are not used.
     void _setup_kernel(){
+        std::lock_guard<std::recursive_mutex> lk(hrx::stream_mu());
         std::pair<uint32_t*, size_t> data = this->ctrl_seq->dump();
         assert(data.first != nullptr);
         assert(data.second > 0);
@@ -210,7 +211,7 @@ private:
             revision, data.first, data.second, &ord);
         if (exe == nullptr){
             header_print_r("ERROR", "Failed to build HRX executable from ctrl_seq");
-            exit(1);
+            throw std::runtime_error("hrx: failed to build executable from ctrl_seq");
         }
         // npu_app owns one reference; this temporary reference only verifies
         // that the immutable generation is ready for subsequent dispatches.
@@ -220,13 +221,14 @@ private:
     }
 
     hrx::run _create_hrx_run() {
+        std::lock_guard<std::recursive_mutex> lk(hrx::stream_mu());
         std::pair<uint32_t*, size_t> data = this->ctrl_seq->dump();
         uint32_t ord = 0;
         hrx_executable_t exe = this->acquire_current_executable(
             this->module_version, data.first, data.second, &ord);
         if (exe == nullptr) {
             header_print_r("ERROR", "Failed to acquire HRX executable");
-            exit(1);
+            throw std::runtime_error("hrx: failed to acquire executable");
         }
         return hrx::run(exe, ord);
     }
@@ -329,6 +331,7 @@ public:
     ///@see hrx::run
     template<typename... BoArgs>
     ert_cmd_state run_for_state(BoArgs&&... args){
+        std::lock_guard<std::recursive_mutex> lk(hrx::stream_mu());
         if (this->module_valid == false || this->ctrl_seq->sequence_valid() == false || this->module_version != this->ctrl_seq->sequence_version()) {
             this->_setup_kernel();
         }
@@ -361,6 +364,7 @@ public:
     ///@see hrx::run
     template<typename... BoArgs>
     ert_cmd_state safe_run(BoArgs&&... args){
+        std::lock_guard<std::recursive_mutex> lk(hrx::stream_mu());
         if (this->module_valid == false || this->ctrl_seq->sequence_valid() == false || this->module_version != this->ctrl_seq->sequence_version()) {
             this->_setup_kernel();
         }
@@ -390,6 +394,7 @@ public:
     ///@see hrx::run
     template<typename... BoArgs>
     hrx::run create_run(BoArgs&&... args){
+        std::lock_guard<std::recursive_mutex> lk(hrx::stream_mu());
         if (this->module_valid == false || this->ctrl_seq->sequence_valid() == false || this->module_version != this->ctrl_seq->sequence_version()) {
             this->_setup_kernel();
         }

@@ -41,7 +41,11 @@ int main(int argc, char** argv) {
     const int runs = argc > 3 ? atoi(argv[3]) : 8;
     model m;
     m.load(argv[1]);
+#if defined(FLM_USE_HRX)
+    hrx::device dev(0);
+#else
     xrt::device dev(0);
+#endif
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();

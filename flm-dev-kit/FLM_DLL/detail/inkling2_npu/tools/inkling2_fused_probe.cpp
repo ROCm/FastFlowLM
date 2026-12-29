@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         if (stages & inkling2_fused::ST_ATTN)
             report("o", ref(I.slot, "o"), QD, [&](int n) {
                 const int g = n / 384;
-                return bf(Bp(F.OH + (size_t)(g / 4) * 4736 + 128 + (g % 4) * 768)[n % 384]);
+                return bf(Bp(F.OH + (size_t)(g / 4) * inkling2_fused::OHU + inkling2_fused::O_FIRST + (size_t)(g % 4) * inkling2_fused::O_STEP)[n % 384]);
             }, 5e-2);
         if (stages & inkling2_fused::ST_OPROJ)
             report("y", ref(I.slot, "y"), D, [&](int i) { return Fp(F.OY)[i] + Fp(F.OY)[D + i]; }, 5e-2);

@@ -18,6 +18,10 @@
 namespace inkling2_caps {
 
 constexpr uint32_t MIX_NU = 1;   // OP_MIX fl 32: the pre-3 gather streams header word 10 (nu) union slots per half
+constexpr uint32_t PLANE4 = 4;   // bit 2: the plane4 128x8 KV format (packed 4-bit planes, rms u16 slots)
+
+// whether a caps value carries an opt-in bit
+inline bool has_plane4(uint32_t caps) { return (caps & PLANE4) != 0; }
 
 // axlf layout (xrt/detail/xclbin.h): magic at 0, m_header.m_length at 304, m_header.m_numSections at 448, sections at 456
 // (40 B each: kind at 0, offset at 24, size at 32); KEYVALUE_METADATA = 15
