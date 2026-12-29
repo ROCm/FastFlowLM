@@ -893,7 +893,7 @@ public:
                 for (int c = 0; c < 2; c++) {
                     for (int kvi = 0; kvi < 2; kvi++) {
                         const size_t off = desc.kv_block_offset(c, kvi, MAX_L) * sizeof(bf16);
-                        buf.kv_cache->sync_range_from_device_exact((size_t)pos0 * desc.kv_col_row() * sizeof(bf16), off);
+                        buf.kv_cache->sync_range_from_device_exact(off, (size_t)pos0 * desc.kv_col_row() * sizeof(bf16));
                     }
                 }
             }
@@ -902,7 +902,7 @@ public:
             for (int c = 0; c < 2; c++) {
                 for (int kvi = 0; kvi < 2; kvi++) {
                     const size_t off = (desc.kv_block_offset(c, kvi, MAX_L) + (size_t)pos0 * desc.kv_col_row()) * sizeof(bf16);
-                    buf.kv_cache->sync_range_to_device_exact((size_t)L * desc.kv_col_row() * sizeof(bf16), off);
+                    buf.kv_cache->sync_range_to_device_exact(off, (size_t)L * desc.kv_col_row() * sizeof(bf16));
                 }
             }
             parallel_sync_to_device(q_bfp_bo, (size_t)desc.num_heads * L_attn * (desc.DH * 9 / 8));

@@ -50,8 +50,10 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
 #endif
     sequence = std::make_unique<minicpm5_moe_npu_sequence>(desc, this->MAX_L);
 
-    dense_layer = layer_app_manager->create_app();
-    moe_layer = layer_app_manager->create_app();
+    dense_layer[0] = layer_app_manager->create_app();
+    dense_layer[1] = layer_app_manager->create_app();
+    moe_layer[0] = layer_app_manager->create_app();
+    moe_layer[1] = layer_app_manager->create_app();
     lm_head = decode_sw.ready ? layer_app_manager->create_app() : lm_head_app_manager->create_app();
     router_rtp.resize(desc.num_hidden_layers);
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
@@ -71,8 +73,8 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     rms_weights.resize(N);
     kv_caches.resize(N);
     router_bias.resize(N);
-    rope_rms_weights[0] = moe_layer.create_bo_buffer<bf16>(desc.get_rope_rms_elems());
-    rope_rms_weights[1] = moe_layer.create_bo_buffer<bf16>(desc.get_rope_rms_elems());
+    rope_rms_weights[0] = moe_layer[0].create_bo_buffer<bf16>(desc.get_rope_rms_elems());
+    rope_rms_weights[1] = moe_layer[0].create_bo_buffer<bf16>(desc.get_rope_rms_elems());
     const size_t kv_elems = desc.get_kv_cache_alloc_elems(this->MAX_L);
     size_t weight_bytes = 0;
     for (uint32_t l = 0; l < N; l++) {
@@ -89,7 +91,7 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         kv_caches[l].sync_to_device();
     }
 
-    x = moe_layer.create_bo_buffer<bf16>(X_ELEMS);
+    x = moe_layer[0].create_bo_buffer<bf16>(X_ELEMS);
     assert(desc.D + desc.DQ <= X_ELEMS);
     x.memset((bf16)0.0f);
     lm_x = lm_head.create_bo_buffer<bf16>(desc.D * 2);
@@ -200,15 +202,15 @@ void minicpm5_moe_npu::Impl::_prepare_slot(int L, int slot, bool with_lm) {
     // Router bias + layer_idx are DMA-streamed on IT5 ch1 inside gen_layer_seq,
     // so no per-layer router_rtp run is needed (MC5_USE_ROUTER_RTP=1 restores legacy).
     static const bool use_router_rtp = std::getenv("MC5_USE_ROUTER_RTP") != nullptr;
-    sequence->gen_layer_seq(dense_layer.seq(), L + 1, desc.dense);
-    sequence->gen_layer_seq(moe_layer.seq(), L + 1, desc.moe);
+    sequence->gen_layer_seq(dense_layer[slot].seq(), L + 1, desc.dense);
+    sequence->gen_layer_seq(moe_layer[slot].seq(), L + 1, desc.moe);
     const host_clock::time_point t1 = host_clock::now();
     layer_runlist[slot].reset();
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
         if (use_router_rtp) {
             layer_runlist[slot].add(router_rtp[l].create_run());
         }
-        layer_runlist[slot].add(_layer_app(l).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[slot], kv_caches[l]));
+        layer_runlist[slot].add(_layer_app(l, slot).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[slot], kv_caches[l]));
     }
 #if !defined(FLM_USE_HRX)
     if (with_lm && decode_sw.ready) {

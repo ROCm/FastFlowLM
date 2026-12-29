@@ -32,9 +32,9 @@ struct minicpm5_moe_npu::Impl{
     npu_app_manager* lm_head_app_manager;
 
     // Both on moe_layer.xclbin. The sequences depend on L and are rebuilt per token;
-    // layer 0 has its own because its buffers are laid out for 16 experts, not 160.
-    npu_app dense_layer;               // layer 0
-    npu_app moe_layer;                 // layers 1.., one sequence for all
+    // double-buffered [2] so _prepare_slot(nxt) never mutates an in-flight slot's ELF.
+    npu_app dense_layer[2];            // layer 0
+    npu_app moe_layer[2];              // layers 1.., one sequence for all
     std::vector<npu_app> router_rtp;   // per layer: layer number + expert bias (legacy fallback only)
     npu_app lm_head;
 
@@ -104,9 +104,9 @@ struct minicpm5_moe_npu::Impl{
 
     /// @brief round a requested KV length up to a power of two in [4096, MAX_CONTEXT]
     static uint32_t _normalize_max_length(uint32_t requested);
-    /// @brief the app layer `l` runs on (layer 0's layout differs, see dense_layer)
-    npu_app& _layer_app(uint32_t l) {
-        return desc.layer_kind(l) == minicpm5_moe_layer_kind::dense ? dense_layer : moe_layer;
+    /// @brief the app layer `l` runs on for double-buffer `slot` (layer 0's layout differs, see dense_layer)
+    npu_app& _layer_app(uint32_t l, int slot = 0) {
+        return desc.layer_kind(l) == minicpm5_moe_layer_kind::dense ? dense_layer[slot] : moe_layer[slot];
     }
     /// @brief embedding of `id` into x, then all layers; x holds the last hidden state
     void _run_layers(int id);
