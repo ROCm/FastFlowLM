@@ -7216,13 +7216,13 @@
     "bonsai2.5:27b": [
         {
             "type": "file",
-            "oid": "82ce26c19f53b42e507063c9abf71d0cefaeac88",
-            "size": 4341,
+            "oid": "2bc4b65a1f8b1c69a8761071daf3483058413773",
+            "size": 3053,
             "path": "config.json"
         },
         {
             "type": "file",
-            "oid": "d7c087f20975f6bb81fae32eb7161e340987ee05",
+            "oid": "a9425089402b0b2bba9f380f810854f1cd19e2a7",
             "size": 7255765008,
             "lfs": {
                 "oid": "d7c087f20975f6bb81fae32eb7161e340987ee059d9f6c965f1be1002953b991",
@@ -7233,19 +7233,19 @@
         },
         {
             "type": "file",
-            "oid": "b438cf847e527641b288c91745740dfa0f9da294",
-            "size": 12809320,
+            "oid": "67741b04f23bfdb46501f748ce27865ec82eccfb",
+            "size": 19989343,
             "lfs": {
-                "oid": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
-                "size": 12809320,
+                "oid": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+                "size": 19989343,
                 "pointerSize": 133
             },
             "path": "tokenizer.json"
         },
         {
             "type": "file",
-            "oid": "c457be0fde0b9f3ebc1508e499faa75852e72c98",
-            "size": 10043,
+            "oid": "129ee44aa615b2397a7c28c36a1861255e7a50e5",
+            "size": 16406,
             "path": "tokenizer_config.json"
         },
         {

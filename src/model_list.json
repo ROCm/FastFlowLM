@@ -942,9 +942,9 @@
                 "url": "https://huggingface.co/FastFlowLM/Bonsai-2.5-27B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Bonsai-2.5-27B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Bonsai-2.5-27B-NPU2",
-                "modified_at": "2026-12-21T00:00:00Z",
-                "size": 7268597576,
-                "flm_min_version": "1.0.17",
+                "modified_at": "2026-12-28T00:00:00Z",
+                "size": 7275782762,
+                "flm_min_version": "1.0.18",
                 "default_context_length": 32768,
                 "max_prefill_len": 2048,
                 "files": [
