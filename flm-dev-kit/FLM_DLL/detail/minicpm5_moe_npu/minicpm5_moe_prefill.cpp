@@ -165,7 +165,10 @@ void minicpm5_moe_prefill_context::_gpu_off(const std::string& why) {
 void minicpm5_moe_prefill_context::setup_gpu(buffer<bf16>& kv_cache, uint32_t MAX_L) {
     const char* env = std::getenv("MINICPM5_MOE_GPU_HEADS");
     const std::string setting = env ? env : "";
-    if (setting.empty() || setting == "0") return;
+    if (setting.empty() || setting == "0") {
+        if (dual_chunk) header_print("FLM", "MiniCPM5: MINICPM5_MOE_DUAL_CHUNK does nothing without MINICPM5_MOE_GPU_HEADS");
+        return;
+    }
     constexpr int STEP = minicpm5_moe_prefill_overlay::ATTN_HEAD_STEP;
     const int most = desc.num_heads - STEP;   // the NPU keeps a share
     int fixed = 0;
@@ -185,6 +188,8 @@ void minicpm5_moe_prefill_context::setup_gpu(buffer<bf16>& kv_cache, uint32_t MA
     } catch (const std::exception& e) {   // the NPU did not finish: without the switch it is not used at load
         _gpu_off(e.what());
     }
+    // the length of a prefill() is the caller's, so this cannot tell whether two chunks will ever come
+    if (dual_chunk && gpu) header_print("FLM", "MiniCPM5: two prompt chunks at a time, with --prefill-chunk-len 8192 or more");
 }
 
 /// \param fixed the share to use, 0: measure

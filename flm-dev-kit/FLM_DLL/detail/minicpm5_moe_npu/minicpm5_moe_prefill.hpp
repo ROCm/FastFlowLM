@@ -46,7 +46,8 @@
 //
 // MINICPM5_MOE_DUAL_CHUNK=1 (experimental, off by default, needs MINICPM5_MOE_GPU_HEADS): two
 // chunks go through the layers together, forward_pair(). It takes a prefill() of more than one
-// chunk, so --prefill-chunk-len 8192 or more.
+// chunk, so --prefill-chunk-len 8192 or more. A cancelled request is then noticed only after
+// that many tokens: the next request waits up to twice as long as with 4096.
 #ifndef MINICPM5_MOE_MM_ON_NPU
 #define MINICPM5_MOE_MM_ON_NPU 1
 #endif
