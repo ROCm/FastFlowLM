@@ -568,9 +568,49 @@ def windows_reasons(change: Change, variant: str, runtime: re.Pattern, jobs: fro
 
 # ---------------------------------------------------------------------------
 # win-hrx-runs: "false" leaves Test Windows HRX, both parts, out of the run
-# (its if:). Linux HRX, Windows XRT and the nightly keep the rest.
+# (its if:). Linux HRX and the nightly keep the rest, and Windows XRT
+# wherever it runs.
 
 OUTPUTS["win-hrx-runs"] = "true"
+
+# Test Windows HRX's jobs in build-and-test.yml: a change to them (its
+# build, which it installs, or its own lines, a step it aliases included)
+# keeps it.
+WIN_HRX_JOBS = frozenset({"test-win-hrx", "build-win-hrx"})
+
+
+@gate("Test Windows HRX", ("win-hrx-runs",), "win_hrx_gate", "CI_WIN_HRX_GATE", "off")
+def win_hrx_runs(change: Change) -> Verdict:
+    """win-hrx-runs "false", which skips Test Windows HRX (both parts),
+    unless one of these holds (then "true", and why):
+      - windows_reasons for win-hrx: dev-kit staging, a new model, an
+        HRX_RUNTIME or WINDOWS_CI file or a harness OS branch, the
+        selector's Windows answer naming win-hrx (or no answer), a change to
+        WIN_HRX_JOBS, the opt-in;
+      - a changed line that Windows HRX compiles and no XRT package does
+        (hrx_only_lines, WIN_HRX): the FLM_USE_HRX code no XRT job runs.
+    Why: in 12-17..12-28 its 585 runs caught nothing another job did not,
+    and each Windows-HRX-only failure of 11-03..12-28 came from such a
+    change (npu_utils and rebuilt engines, #1233; a dev-kit import, #1073;
+    an engine library refresh, #1044; a vision engine refresh, #1060; a
+    staged engine, #1270) or from the nightly. The nightly runs it on every
+    merge, 5 to 24 hours later; Linux HRX keeps testing the change, and so
+    does Windows XRT wherever it runs. On a merge queue entry the job's
+    Windows pressure hammer goes too, which the queue keeps
+    (CI_PRESSURE_WIN_HAMMER) and the nightly net, reading pushes alone,
+    does not take up: those models wait for the nightly's rotation there,
+    while the entry's Test Windows XRT, which no gate skips there, hammers
+    them."""
+    why = windows_reasons(change, "win-hrx", HRX_RUNTIME, WIN_HRX_JOBS) or hrx_only_lines(change, WIN_HRX)
+    if why:
+        return Verdict({"win-hrx-runs": "true"}, False, f"Test Windows HRX runs: {why}")
+    reason = ("the change reaches no HRX or NPU runtime or binary, no code only a Windows or an HRX package "
+              "compiles, no Windows build or test CI and no Windows HRX job, adds no model and stages no dev-kit "
+              "file")
+    where = ("The nightly runs it." if change.args.event == "push" else
+             "The nightly runs it. The label run-windows and Re-run all jobs run it here.")
+    return Verdict({"win-hrx-runs": "false"}, True, f"Test Windows HRX is not run: {reason}",
+                   f"Windows HRX not run: {reason}. {where}")
 
 
 # ---------------------------------------------------------------------------

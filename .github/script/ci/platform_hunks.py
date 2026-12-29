@@ -51,6 +51,11 @@ A macro #defined only inside Windows-only code and then tested by an #if
 (a derived macro) counts as Windows for the rest of the file
 (derived_macros).
 
+hrx_only_hits asks another question of the same regions, for the NPU
+scope's HRX gates (npu_scope.py): which changed lines compile on an HRX
+package asked about and on no XRT package (the FLM_USE_HRX code), which
+the HRX test jobs run and no XRT test job does, wherever the file is.
+
 Standard library only.
 """
 

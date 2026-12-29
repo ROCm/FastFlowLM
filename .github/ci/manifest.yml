@@ -735,7 +735,13 @@ switches:
   # for a gated run whose change the overlay should have named.
   # Test Windows HRX (both parts) runs only for a change that reaches it.
   # CI_SELECTOR legacy, or a failed NPU scope step, leaves it on in effect:
-  # no Windows answer keeps the job.
+  # no Windows answer keeps the job. On a merge queue entry it gates, the
+  # job's Windows pressure hammer goes too (the queue keeps it,
+  # CI_PRESSURE_WIN_HAMMER), and the nightly net, which reads pushes alone,
+  # does not take it up: those models wait for the nightly's rotation on
+  # Windows HRX (Test Windows XRT hammers them in the entry). Before the
+  # queue carries most merges, tell the pressure owner, or have the nightly
+  # net read the merge_group run behind a queue-tested push.
   # Rollback: gh variable set CI_WIN_HRX_GATE -R ROCm/FastFlowLM --body off.
   CI_WIN_HRX_GATE:
     values: ["off", "on"]
@@ -744,7 +750,7 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-25"
     delete_by: "2027-02-08"
-    note: "on or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Windows HRX (both parts) when the change reaches no HRX or NPU runtime or binary, no code only a Windows package or only an HRX package compiles, no Windows build or test CI and no Windows HRX job, adds or republishes no model and stages no dev-kit file, unless the pull request opts in (the label run-windows, or a description that closes an open ci-failure issue of a Test Windows job); the nightly runs it, and ci_alert.py's last green push of main may be one that skipped it. off: every run runs Test Windows HRX, as before. Roll back (off) after any Windows-HRX-only failure (nightly, push or merge queue) whose first bad commit was a change the gate skipped"
+    note: "on or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Windows HRX (both parts) when the change reaches no HRX or NPU runtime or binary, no code only a Windows package or only an HRX package compiles, no Windows build or test CI and no Windows HRX job, adds or republishes no model and stages no dev-kit file, unless the pull request opts in (the label run-windows, or a description that closes an open ci-failure issue of a Test Windows job); the nightly runs it, and ci_alert.py's last green push of main may be one that skipped it; on a gated merge queue entry its Windows pressure hammer goes too, which the nightly net (reading pushes) does not take up. off: every run runs Test Windows HRX, as before. Roll back (off) after any Windows-HRX-only failure (nightly, push or merge queue) whose first bad commit was a change the gate skipped"
     owner: zaneni6
   # The HRX jobs' rest part and Test Windows XRT's non-chat suites run only
   # for a change that touches a model family, speech, the runtime or

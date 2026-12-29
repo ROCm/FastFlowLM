@@ -251,7 +251,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # description closes an open ci-failure issue of a Test Windows job opts in
 # by itself, as does one whose labels the run could not read. Each cut is a
 # notice of the changes job, with what runs it instead, and the step's
-# report is the npu-scope artifact (30 days).
+# report is the npu-scope artifact (30 days). Test Windows HRX, both parts,
+# runs only for a change that reaches it there (the HRX or NPU runtime or
+# binaries, Windows-only or HRX-only code, the Windows build and test CI,
+# a new model, a dev-kit staging: see "Windows tests"), so a merge that
+# reaches none of these first runs on Windows HRX in the nightly
+# (CI_WIN_HRX_GATE "off" runs it on every run again).
 #
 # Carried verdict, in shadow: the carry-verdict job says whether a pull
 # request's run could carry the verdict of an earlier run of it that tested
@@ -543,7 +548,10 @@ concurrency:
 # Windows XRT, and on a push on Test Windows HRX too. Every other event gets
 # "on" whatever the variable says: a merge queue entry (the push it tested
 # runs no NPU test job, see CI_PUSH_RETEST, so the nightly's catch-up, which
-# reads pushes, would never see what its Windows jobs skipped), the nightly
+# reads pushes, would never see what its Windows jobs skipped; Test Windows
+# HRX hammers there only on an entry the NPU scope runs it for,
+# CI_WIN_HRX_GATE, and a gated entry's models wait for the nightly's
+# rotation on Windows HRX, while its Test Windows XRT hammers them), the nightly
 # (whose Windows jobs hammer first, but after Sunday's soak model, the models
 # a push skipped: the nightly net's npu-test input pressure-first, see
 # "Carried push"), the weekly run, a dispatch, and a release, which
@@ -3517,6 +3525,34 @@ jobs:
   # from 07:59:56Z and passed. On the nightly, test-win-xrt and test-win-hrx
   # take the nightly net's models (changes nightly-pressure-first,
   # nightly-api-extra-core).
+  #
+  # Test Windows HRX (both parts) runs on a pull request from a branch of
+  # this repository, a merge queue entry and a push to main only when the
+  # change reaches it (the NPU scope's win-hrx-runs, CI_WIN_HRX_GATE; see
+  # "NPU scope" at the top): the HRX or NPU runtime or binaries
+  # (hrx-integration/, src/lib/hrx/, src/xclbins/, the HRX bindings, the
+  # NPU command, buffer and device code, the dev kit's HRX build files),
+  # code only a Windows package compiles (the manifest selector's Windows
+  # answer) or that Windows HRX compiles and no XRT package does (the
+  # FLM_USE_HRX lines of platform_hunks.py hrx_only_hits), the Windows
+  # build and test CI (an OS branch of the npu_test harness included) or
+  # its own jobs here, a new model or a dev-kit staging, or a pull request
+  # that opts in (the label run-windows, or a description that closes an
+  # open ci-failure issue of a Test Windows job; one whose labels the run
+  # could not read counts as opted in). Otherwise the last clause of its if:
+  # skips it, as a carried job's skips (no runner, no concurrency group),
+  # and the nightly runs it on the merge 5 to 24 hours later: Linux HRX
+  # tests the change here, and Windows XRT wherever it runs. Its pressure
+  # reference and perf go with it (a pull request and a push keep them
+  # without the Windows hammer, CI_PRESSURE_WIN_HAMMER), and on a merge
+  # queue entry its Windows hammer too, which the queue keeps because the
+  # nightly net reads pushes alone and a queue-tested push runs no NPU
+  # test job: those models wait for the nightly's rotation on Windows HRX,
+  # while the entry's Test Windows XRT hammers them. A staged run, a fork's
+  # pull request, a release and every other event run it as before, and
+  # so does any run the NPU scope gave no answer for. build-win-hrx still
+  # runs: it is the only MSVC build of the HRX package a pull request
+  # gets, and reuse_main.py takes main's Windows HRX package from a push's.
 
   # Two parts, chat and the rest, as each portable test job (see
   # test-lin-xrt-portable); windows-xrt-chat is still a windows-xrt label
@@ -3939,7 +3975,9 @@ jobs:
           retention-days: 90
 
   # Two parts, chat and the rest, as each portable test job (see
-  # test-lin-xrt-portable).
+  # test-lin-xrt-portable). Only for a change that reaches it, on a pull
+  # request, a merge queue entry and a push to main (win-hrx-runs; see
+  # "Windows tests" above).
   test-win-hrx:
     name: Test Windows HRX${{ matrix.part == 'chat' && ' (chat)' || '' }}
     strategy:
@@ -3948,7 +3986,11 @@ jobs:
         part: [chat, rest]
     needs: [changes, devkit-stage, build-win-hrx, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
-    # push skips it (win-carried-hrx; see "Windows tests" above).
+    # push skips it (win-carried-hrx; see "Windows tests" above), and so
+    # does the NPU scope a change that cannot reach it (the last clause:
+    # changes win-hrx-runs "false" on a pull request, a merge queue entry
+    # or a push to main, never on a staged run or a release, and not while
+    # CI_WIN_HRX_GATE is "off").
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3965,7 +4007,11 @@ jobs:
           || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true')
       && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
-           && needs.changes.outputs.win-carried-hrx == 'true') }}
+           && needs.changes.outputs.win-carried-hrx == 'true')
+      && (needs.changes.outputs.win-hrx-runs != 'false' || needs.devkit-stage.outputs.staged == 'true'
+          || !(github.event_name == 'pull_request' || github.event_name == 'merge_group'
+               || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+          || inputs.release || vars.CI_WIN_HRX_GATE == 'off') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read

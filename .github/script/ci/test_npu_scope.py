@@ -505,6 +505,197 @@ class WindowsSignal(Fixture):
         self.assertIn("gave no Windows answer", ns.Change(self.args(windows="")).windows("win-hrx"))
 
 
+HRX_CMAKE = """cmake_minimum_required(VERSION 3.20)
+project(flm)
+add_executable(flm main.cpp)
+if(FLM_USE_HRX)
+  find_package(hrx CONFIG REQUIRED)
+  target_link_libraries(flm PRIVATE hrx::hrx)
+else()
+  target_link_libraries(flm PRIVATE xrt_coreutil)
+endif()
+if(MSVC AND FLM_USE_HRX)
+  set_target_properties(hrx::hrx PROPERTIES MAP_IMPORTED_CONFIG_RELEASE Release)
+endif()
+"""
+
+
+class WindowsHrx(Fixture):
+    """The Windows HRX gate (win_hrx_runs, CI_WIN_HRX_GATE): Test Windows
+    HRX runs on a pull request, a merge queue entry and a push to main only
+    for a change that reaches it."""
+
+    TREE = {"src/CMakeLists.txt": HRX_CMAKE, "src/common/npu_device.cpp": "int dev;\n"}
+
+    def runs(self, head: str, event: str = "pull_request", **kw) -> tuple:
+        gates = [g for g in ns.GATES if g.title == "Test Windows HRX"]
+        _, results, outputs = self.scope(head, event, gates=gates, **kw)
+        return outputs["win-hrx-runs"], results[0][1]
+
+    def test_a_change_that_cannot_reach_it(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 10; }\n"})
+        for event in ("pull_request", "merge_group", "push"):
+            with self.subTest(event=event):
+                value, verdict = self.runs(head, event)
+                self.assertEqual(value, "false")
+                self.assertTrue(verdict.cut)
+                self.assertTrue(verdict.notice.startswith("Windows HRX not run: the change reaches no HRX or NPU "
+                                                          "runtime or binary"))
+                self.assertIn("The nightly runs it.", verdict.notice)
+                self.assertEqual("The label run-windows and Re-run all jobs run it here." in verdict.notice,
+                                 event != "push")
+        # The common rule: every other run keeps it.
+        for event, kw in (("pull_request", {"same_repo": "false"}), ("schedule", {}), ("workflow_dispatch", {}),
+                          ("push", {"ref": "refs/tags/v1", "base": "", "release": "true"})):
+            with self.subTest(event=event, **kw):
+                self.assertEqual(self.runs(head, event, **kw)[0], "true")
+        # The switch.
+        self.assertEqual(self.runs(head, win_hrx_gate="off")[0], "true")
+
+    def test_what_keeps_it(self):
+        server = {"src/server/server.cpp": "int serve() { return 11; }\n"}
+        cases = [("devkit-stage", server, {"devkit_stage": "true"}, "(devkit-stage)"),
+                 ("a new model", server, {"new_models": "qwen3:0.6b"}, "adds or republishes qwen3:0.6b"),
+                 ("no Windows answer", server, {"windows": ""}, "gave no Windows answer"),
+                 ("Windows code", server, {"windows": "true", "windows_variants": ""}, "only a Windows package"),
+                 ("Windows HRX code", server, {"windows": "true", "windows_variants": "win-hrx"},
+                  "only a Windows package compiles (win-hrx)"),
+                 ("both", server, {"windows": "true", "windows_variants": "win-hrx,win-xrt"}, "(win-hrx, win-xrt)"),
+                 ("the label", server, {"labels": "run-windows"}, "the label run-windows")]
+        for path in ("hrx-integration/hrx.pin", "src/lib/hrx/libqwen3_npu.so", "src/xclbins/Qwen3/a.xclbin",
+                     "src/include/hrx_cpp/hrx_cpp.hpp", "src/include/npu_utils/instr_utils/npu_cmd.hpp",
+                     "src/include/buffer.hpp", "src/include/device_runtime.hpp", "src/common/npu_device.cpp",
+                     "flm-dev-kit/FLM_DLL/cmake/flm_hrx.cmake", "flm-dev-kit/FLM_DLL/hrx.mk",
+                     "flm-dev-kit/FLM_DLL/include/hrx_cpp/hrx.hpp"):
+            cases.append((path, {path: "changed\n"}, {}, "reaches the HRX runtime"))
+        for path in (".github/workflows/win-build.yml", ".github/actions/win-build/action.yml",
+                     ".github/actions/win-msi/action.yml", ".github/actions/install-package/action.yml",
+                     ".github/actions/npu-test/action.yml", ".github/windows-deps/curl.txt",
+                     ".github/script/ci/setup_windows_deps.ps1",
+                     ".github/script/npu_test/assets/asr_eval/expected.json"):
+            cases.append((path, {path: "changed\n"}, {}, "is Windows build or test CI"))
+        cases += [
+            ("an HRX-only CMake line", {"src/CMakeLists.txt": edit(HRX_CMAKE, "find_package(hrx CONFIG",
+                                                                   "find_package(hrx 2 CONFIG")}, {},
+             "src/CMakeLists.txt:old:5 is code only an HRX package compiles (rule X)"),
+            ("MSVC's HRX line", {"src/CMakeLists.txt": edit(HRX_CMAKE, "Release)", "RelWithDebInfo)")}, {},
+             "src/CMakeLists.txt:old:11 is code only an HRX package compiles (rule X)"),
+            ("an HRX condition", {"src/CMakeLists.txt": edit(HRX_CMAKE, "if(FLM_USE_HRX)\n", "if(NOT FLM_USE_HRX)\n")},
+             {}, "src/CMakeLists.txt: an edited condition moves code into or out of what only an HRX package "
+                 "compiles (old:5->new:5"),
+            ("its test job", {changes.BUILD_AND_TEST: edit(self.workflow, "          asr-expected-key: windows-hrx\n",
+                                                           "          asr-expected-key: windows-hrx2\n")}, {},
+             "job test-win-hrx changed"),
+            ("its build", {changes.BUILD_AND_TEST: edit(self.workflow, "      variants: HRX\n      msi: false\n",
+                                                        "      variants: HRX\n      msi: true\n")}, {},
+             "job build-win-hrx changed"),
+            ("a step it aliases", {changes.BUILD_AND_TEST: edit(
+                self.workflow, "              Write-Host \"Clearing the workspace failed, trying again:",
+                "              Write-Host \"Clearing the workspace failed; trying again:")}, {},
+             "job test-win-hrx changed"),
+        ]
+        for what, files, kw, words in cases:
+            with self.subTest(what=what):
+                value, verdict = self.runs(self.change(files), **kw)
+                self.assertEqual(value, "true", verdict.why)
+                self.assertFalse(verdict.cut)
+                self.assertIn(words, verdict.why)
+        # The selector's Windows code of Windows XRT alone, a shared or
+        # XRT-only CMake line, and Windows XRT's own job leave it out.
+        for what, files, kw in (
+                ("Windows XRT code", server, {"windows": "true", "windows_variants": "win-xrt"}),
+                ("a shared CMake line", {"src/CMakeLists.txt": edit(HRX_CMAKE, "add_executable(flm main.cpp)",
+                                                                    "add_executable(flm main.cpp util.cpp)")}, {}),
+                ("an XRT-only CMake line", {"src/CMakeLists.txt": edit(HRX_CMAKE, "xrt_coreutil", "xrt_core")}, {}),
+                ("Windows XRT's job", {changes.BUILD_AND_TEST: edit(
+                    self.workflow, "          asr-expected-key: windows\n", "          asr-expected-key: windows2\n")},
+                 {})):
+            with self.subTest(what=what):
+                value, verdict = self.runs(self.change(files), **kw)
+                self.assertEqual(value, "false", verdict.why)
+
+    def test_an_unreadable_diff_keeps_it(self):
+        head = self.change({"src/CMakeLists.txt": edit(HRX_CMAKE, "add_executable(flm main.cpp)",
+                                                       "add_executable(flm main.cpp x.cpp)")})
+        with mock.patch.object(changes.Git, "blobs", return_value=None):
+            value, verdict = self.runs(head)
+        self.assertEqual(value, "true")
+        self.assertIn("git cannot give the changed lines of the code files", verdict.why)
+        with mock.patch.object(changes.Git, "raw_diff", return_value=None):
+            self.assertEqual(self.runs(head)[0], "true")
+
+    def test_the_hrx_only_lines(self):
+        import platform_hunks as ph
+        diff = ("diff --git a/src/a.cpp b/src/a.cpp\n--- a/src/a.cpp\n+++ b/src/a.cpp\n"
+                "@@ -3 +3 @@\n-  return 1;\n+  return 2;\n")
+        old = "#if FLM_USE_HRX\nint f() {\n  return 1;\n}\n#endif\n"
+        texts = {"base": old, "head": old.replace("return 1", "return 2")}
+        hits = ph.hrx_only_hits(diff, lambda side, path: texts[side])
+        self.assertEqual([(h.path, h.rule, h.variants, h.where) for h in hits],
+                         [("src/a.cpp", "X", frozenset({"lin-hrx", "win-hrx"}), "old:3")])
+        # The XRT branch, Windows XRT code and shared code are not.
+        for code in ("#if !FLM_USE_HRX\nint f() {\n  return 1;\n}\n#endif\n",
+                     "#if defined(_WIN32) && !FLM_USE_HRX\nint f() {\n  return 1;\n}\n#endif\n",
+                     "#ifdef SOMETHING\nint f() {\n  return 1;\n}\n#endif\n"):
+            with self.subTest(code=code.splitlines()[0]):
+                texts = {"base": code, "head": code.replace("return 1", "return 2")}
+                self.assertEqual(ph.hrx_only_hits(diff, lambda side, path: texts[side]), [])
+        # Windows HRX alone is.
+        code = "#if defined(_WIN32) && FLM_USE_HRX\nint f() {\n  return 1;\n}\n#endif\n"
+        texts = {"base": code, "head": code.replace("return 1", "return 2")}
+        self.assertEqual([h.variants for h in ph.hrx_only_hits(diff, lambda side, path: texts[side])],
+                         [frozenset({"win-hrx"})])
+        # A side git cannot give is unknown (U); a file of another kind is not read.
+        self.assertEqual([h.rule for h in ph.hrx_only_hits(diff, lambda side, path: None)], ["U"])
+        other = diff.replace("src/a.cpp", "docs/a.md")
+        self.assertEqual(ph.hrx_only_hits(other, lambda side, path: texts[side]), [])
+        self.assertTrue(ph.hrx_only(frozenset({"win-hrx"})))
+        self.assertFalse(ph.hrx_only(frozenset({"win-hrx", "win-xrt"})))
+        self.assertFalse(ph.hrx_only(frozenset()))
+
+    def test_the_real_cmake(self):
+        # The FLM_USE_HRX regions the gate keeps Windows HRX for are where
+        # the gate expects them: src/CMakeLists.txt's hrx package and the
+        # MSVC configuration of its imported target.
+        import platform_hunks as ph
+        lines = (REPO / "src/CMakeLists.txt").read_text(encoding="utf-8").splitlines()
+        for words in ("find_package(hrx CONFIG REQUIRED)", 'set(_flm_rt_dep_dir "$<TARGET_FILE_DIR:hrx::hrx>")'):
+            with self.subTest(words=words):
+                at = next(i for i, l in enumerate(lines, 1) if words in l)
+                self.assertTrue(ph.hrx_only(ph.regions("src/CMakeLists.txt", lines).at(at)))
+
+    def test_the_job_condition(self):
+        """test-win-hrx's last clause: skipped on win-hrx-runs "false" on a
+        pull request, a merge queue entry or a push to main, unless staged,
+        a release or CI_WIN_HRX_GATE "off"; as before on every other event
+        and with any other value (an old changes job's empty one)."""
+        wf = tmq.read(WORKFLOW)
+        cond = tmq.value(tmq.job(wf, "test-win-hrx"), "if", 4)
+        for event in tmq.EVENTS:
+            for runs in ("false", "true", ""):
+                for staged in (False, True):
+                    for release in (False, True):
+                        for switch in (None, "on", "off", "OFF"):
+                            with self.subTest(event=event, runs=runs, staged=staged, release=release, switch=switch):
+                                ctx = tmq.context(event, outputs={"win-hrx-runs": runs, "hrx-suites": "chat"},
+                                                  variables={} if switch is None else {"CI_WIN_HRX_GATE": switch})
+                                ctx["inputs"] = {"release": release}
+                                if staged:
+                                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                    "outputs": {"staged": "true"}}
+                                before = dict(ctx, needs={**ctx["needs"], "changes": {
+                                    "result": "success", "outputs": {**ctx["needs"]["changes"]["outputs"],
+                                                                     "win-hrx-runs": ""}}})
+                                gated = event in ("pull_request", "merge_group", "push")
+                                skip = (runs == "false" and gated and not staged and not release
+                                        and (switch or "").lower() != "off")
+                                self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)),
+                                                 tmq.truthy(tmq.evaluate(cond, before)) and not skip)
+        self.assertTrue(tmq.runs(wf, "test-win-hrx", tmq.context("pull_request")))
+        # build-win-hrx is not gated.
+        self.assertNotIn("win-hrx-runs", tmq.job(wf, "build-win-hrx"))
+
+
 class FailsOpen(Fixture):
     """A gate's error leaves its outputs empty (its jobs run); the step's
     never fails the job."""
