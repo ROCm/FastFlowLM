@@ -46,6 +46,7 @@ struct minicpm5_moe_layer_def {
     weight_desc_t ffn_up_shexp, ffn_gate_shexp, ffn_down_shexp;
     weight_desc_t input_layer_norm, post_attntion_norm, ffn_gate_inp;
     size_t proj_bytes = 0, rms_bytes = 0;
+    size_t router_bias_dma_offset = 0;   // byte offset in rms buffer: [160 fp32 bias | int32 layer | 3 pad]
 
     std::vector<weight_desc_t*> proj_all() {
         return {&ffn_up_exps, &ffn_gate_exps, &ffn_down_exps,
@@ -87,6 +88,9 @@ struct minicpm5_moe_desc {
     // the router memtile holds this many experts' weights; the rest go straight
     // to the router helper (MT_EXPERTS in iron/router_w_memtile.py)
     static constexpr uint32_t ROUTER_MT_EXPERTS = 128;
+    // DMA-streamed router bias packet on IT5 ch1: [160 fp32 biases | int32 layer_idx | 3 pad] = 164 u32 = 328 bf16
+    static constexpr uint32_t ROUTER_BIAS_DMA_WORDS = KERNEL_EXPERTS + 4;
+    static constexpr size_t ROUTER_BIAS_DMA_BYTES = ROUTER_BIAS_DMA_WORDS * sizeof(uint32_t);
     // attention: 2 array columns, each holding 2 of the 4 KV heads
     static constexpr int ATTN_COLS = 2;
     // the attention reads K/V in 16-token chunks, so MAX_L must be whole chunks
@@ -126,8 +130,10 @@ struct minicpm5_moe_desc {
     }
 
     /// @brief one layer's KV cache in elements: [K col 0][K col 1][V col 0][V col 1],
-    ///        each MAX_L x (2 kernel KV heads x DH)
-    inline size_t get_kv_cache_elems(uint32_t MAX_L) const { return (size_t)MAX_L * (DK + DV); }
+    ///        each MAX_L x (1 true KV head x DH) -- shared across each column's 2 CUs
+    inline size_t get_kv_cache_elems(uint32_t MAX_L) const {
+        return (size_t)MAX_L * 2 * model_kv_heads * DH;
+    }
     /// @brief zero rows after the last block (V col 1): the prefill attention reads
     ///        whole 128-row blocks up to ~380 rows past MAX_L for a chunk that ends
     ///        near it (the other blocks' overrun lands in the next block: finite,
@@ -137,8 +143,8 @@ struct minicpm5_moe_desc {
     inline size_t get_kv_cache_alloc_elems(uint32_t MAX_L) const {
         return get_kv_cache_elems(MAX_L) + (size_t)KV_TAIL_ROWS * kv_col_row();
     }
-    /// @brief elements per token of one column's K (or V) block
-    inline size_t kv_col_row() const { return (size_t)(num_kv_heads / ATTN_COLS) * DH; }
+    /// @brief elements per token of one column's K (or V) block (true model KV heads, no dup)
+    inline size_t kv_col_row() const { return (size_t)(model_kv_heads / ATTN_COLS) * DH; }
     /// @brief element offset of a column's K (kv = 0) or V (kv = 1) block
     ///        (kv_cache_view::row in minicpm5_moe_prefill_ops.hpp has the same rule)
     inline size_t kv_block_offset(int col, int kv, uint32_t MAX_L) const {
@@ -270,7 +276,8 @@ private:
         for (weight_desc_t* w : L.proj_all()) proj_c.add_weight(*w);
         for (weight_desc_t* w : L.rms_all()) rms_c.add_weight(*w);
         L.proj_bytes = proj_c.get_size();
-        L.rms_bytes = rms_c.get_size();
+        L.router_bias_dma_offset = rms_c.get_size();
+        L.rms_bytes = L.router_bias_dma_offset + ROUTER_BIAS_DMA_BYTES;
         // shim DMA offsets are 32-bit, and one buffer per layer keeps them small
         if (L.proj_bytes >= 512ull * 1024 * 1024) {
             throw std::runtime_error("minicpm5_moe_npu: one layer's weights do not fit 512 MB");

@@ -297,6 +297,15 @@ void minicpm5_moe_desc::load_layer(int layer_idx, Q4NX& q4nx, buffer<u8>& proj, 
         buffer<u8> bias_bytes = load_checked(q4nx, prefix + "moe_expert_bias", num_experts * sizeof(float));
         memcpy(router_bias.data(), bias_bytes.data(), bias_bytes.size());
     }
+    // Pack [num_experts fp32 bias | int32 layer_idx | 3 pad words] at end of rms buffer for IT5 ch1 DMA
+    {
+        uint32_t* dma_dst = reinterpret_cast<uint32_t*>((u8*)rms.data() + W.router_bias_dma_offset);
+        memcpy(dma_dst, router_bias.data(), num_experts * sizeof(float));
+        dma_dst[num_experts + 0] = (uint32_t)layer_idx;
+        dma_dst[num_experts + 1] = 0u;
+        dma_dst[num_experts + 2] = 0u;
+        dma_dst[num_experts + 3] = 0u;
+    }
     check_ready(W, layer_idx);
 }
 

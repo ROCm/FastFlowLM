@@ -115,6 +115,8 @@ target_compile_definitions(minicpm5_moe_npu PUBLIC
     DISABLE_ABI_CHECK=1
     USEAVX2=1
     USEAVX512=1
+    MINICPM5_MOE_ATTN_ON_NPU=1
+    MINICPM5_MOE_MM_ON_NPU=1
     _WIN32    
     __WINDOWS__
     _ENABLE_EXTENDED_ALIGNED_STORAGE

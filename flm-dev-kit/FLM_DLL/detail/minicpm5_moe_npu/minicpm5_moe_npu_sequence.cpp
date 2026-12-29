@@ -14,10 +14,25 @@ minicpm5_moe_npu_sequence::minicpm5_moe_npu_sequence(minicpm5_moe_desc& desc, ui
 // =============================================================================
 // one decoder layer; layer 0 differs only in its buffers (see the model def)
 // =============================================================================
-void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const minicpm5_moe_layer_def& W) {
+void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const minicpm5_moe_layer_def& W,
+                                               int layer_idx, const std::vector<float>* bias) {
     assert(L > 0 && L <= (int)MAX_L);
     const size_t kv_col_row = desc.kv_col_row();
     seq->clear_cmds();
+
+    if (layer_idx >= 0) {
+        npu_tiles router_CT = get_tile(router_rc[0], router_rc[1]);
+        seq->rtp_write(router_CT, router_layer_address, (uint32_t)layer_idx);
+        // Dense layer 0 skips routing and ignores expert bias
+        if (bias && layer_idx >= (int)desc.first_k_dense) {
+            assert(bias->size() == desc.num_experts);
+            for (uint32_t e = 0; e < desc.num_experts; e++) {
+                uint32_t bits;
+                memcpy(&bits, &(*bias)[e], sizeof(bits));
+                seq->rtp_write(router_CT, router_bias_address + 4 * e, bits);
+            }
+        }
+    }
 
     for (int i = 0; i < attn_cus; i++) {
         seq->rtp_write(get_tile(attn_qk_rc[i][0], attn_qk_rc[i][1]), l_attn_qk_address, L);
@@ -35,7 +50,6 @@ void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const mi
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, xyr_tile, bd_1, it_channel_1,
         {0, 0, 0, 0}, {1, 1, 1, desc.D * 2}, {0, 0, 0, 1},
         0, 0, true, aggressive_cache);
-    seq->npu_dma_wait(xyr_tile, MM2S, it_channel_1);
     _send_rope_weights(seq);
 
     // Router weight first, so IT5 sends it while attention runs and the router +
@@ -47,40 +61,90 @@ void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const mi
         {0, 0, 0, 0}, {1, 1, 1, desc.D}, {0, 0, 0, 1},
         -1, 0, true);
 
-    // RoPE sends the new token's K (all KV heads) then V (all KV heads) through
-    // IT3. Write each column's heads into that column's K / V block, row L - 1:
-    // BDs 0..3 = K col 0, K col 1, V col 0, V col 1, in stream order.
+    // RoPE sends the new token's K (4 kernel heads: [K0, K0, K1, K1]) then V ([V0, V0, V1, V1])
+    // through IT3. Each duplicate head overwrites the same 1-head slot in row L - 1, so DDR stores
+    // only the 2 true model KV heads (halving KV cache RAM and decode attention bandwidth).
+    // Queue 4 K BDs (within IT3 S2MM ch0's 4-entry task queue), run K proj, drain K & start K reads,
+    // then queue 4 V BDs and run V/Q/Gate proj.
     const uint32_t row_offset = (uint32_t)((L - 1) * kv_col_row);
-    for (int kv = 0; kv < 2; kv++) {
-        for (int col = 0; col < attn_cols; col++) {
-            const uint32_t block_offset = (uint32_t)desc.kv_block_offset(col, kv, MAX_L);
-            seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, attn_shims[0], npu_bd_id(kv * attn_cols + col), it_channel_0,
+    const uint32_t dup = desc.num_kv_heads / desc.model_kv_heads;
+    const int L_padded = (L + minicpm5_moe_desc::KV_CHUNK - 1) / minicpm5_moe_desc::KV_CHUNK * minicpm5_moe_desc::KV_CHUNK;
+    assert(L_padded <= (int)MAX_L);
+    const uint32_t data2move = (uint32_t)(L_padded * kv_col_row);
+    const npu_bd_id read_bd[2][attn_cols] = {{bd_4, bd_0}, {bd_5, bd_1}};   // IT3 uses BDs 0..3 to write
+
+    // Keep proj shim MM2S ping-pong continuous across K+V -> Q+Gate -> O -> shexp_ug -> shexp_dn
+    // (each has an even number of 512-row rounds, so BD parity stays aligned with zero drain bubbles).
+    bool proj_inflight = false;
+    auto move_q4k_pipelined = [&](size_t Dout, size_t Din, size_t w_offset) {
+        const uint32_t m = QXNX_ROW_BLOCK_SIZE;
+        const uint32_t a_block_size = minicpm5_moe_desc::Q4K_BLOCK_BYTES / sizeof(bf16);
+        const uint32_t blocks_per_row = Din / QXNX_COL_BLOCK_SIZE;
+        const uint32_t cores = 16;
+        const uint32_t w_base = (uint32_t)(w_offset / sizeof(bf16));
+        assert(Dout % (m * cores) == 0);
+        for (size_t round = 0; round < Dout / m / cores; round++) {
+            const uint32_t bd_offset = (round % 2) * 8;
+            for (uint32_t col = 0; col < 4; col++) {
+                const uint32_t first_row = round * cores + col * 4;
+                seq->npu_dma_memcpy_nd(sizeof(bf16), w_proj_arg_idx, MM2S, mvm_tiles[col], npu_bd_id(bd_1 + bd_offset), it_channel_0,
+                    {0, 0, 0, first_row * a_block_size * blocks_per_row + w_base}, {1, 1, 1, 2 * blocks_per_row * a_block_size}, {0, 0, 0, 1},
+                    -1, 0, true, aggressive_cache);
+                seq->npu_dma_memcpy_nd(sizeof(bf16), w_proj_arg_idx, MM2S, mvm_tiles[col], npu_bd_id(bd_2 + bd_offset), it_channel_1,
+                    {0, 0, 0, (first_row + 2) * a_block_size * blocks_per_row + w_base}, {1, 1, 1, 2 * blocks_per_row * a_block_size}, {0, 0, 0, 1},
+                    -1, 0, true, aggressive_cache);
+            }
+            if (proj_inflight) {
+                _wait_proj_weights(seq);
+            }
+            proj_inflight = true;
+        }
+    };
+
+    // 1. Queue K writes (4 BDs) and stream K + V weights (RoPE consumes K+V together in kv_in_buffer)
+    for (int col = 0; col < attn_cols; col++) {
+        const uint32_t block_offset = (uint32_t)desc.kv_block_offset(col, 0, MAX_L);
+        for (uint32_t d = 0; d < dup; d++) {
+            seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, attn_shims[0],
+                npu_bd_id(col * dup + d), it_channel_0,
                 {0, 0, 0, block_offset + row_offset}, {1, 1, 1, (uint32_t)kv_col_row}, {0, 0, 0, 1},
                 -1, 0, true);
         }
     }
-    // k, v, q, gate: one matrix (RoPE takes K, V, Q; the output gate tile the gate)
-    _move_weights_q4k(seq, desc.DK + desc.DV + 2 * desc.DQ, desc.D, W.attn_k.offset);
+    move_q4k_pipelined(desc.DK + desc.DV, desc.D, W.attn_k.offset);
 
-    // K reads start once both K writes of the new row are done, V reads once both V writes are
-    {
-        const int L_padded = (L + minicpm5_moe_desc::KV_CHUNK - 1) / minicpm5_moe_desc::KV_CHUNK * minicpm5_moe_desc::KV_CHUNK;
-        assert(L_padded <= (int)MAX_L);
-        const uint32_t data2move = (uint32_t)(L_padded * kv_col_row);
-        const npu_bd_id read_bd[2][attn_cols] = {{bd_4, bd_0}, {bd_5, bd_1}};   // IT3 uses BDs 0..3 to write
-        for (int kv = 0; kv < 2; kv++) {
-            for (int col = 0; col < attn_cols; col++) {
-                seq->npu_dma_wait(attn_shims[0], S2MM, it_channel_0);
-            }
-            for (int col = 0; col < attn_cols; col++) {
-                seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, attn_shims[col], read_bd[kv][col],
-                    kv == 0 ? it_channel_0 : it_channel_1,
-                    {0, 0, 0, (uint32_t)desc.kv_block_offset(col, kv, MAX_L)}, {1, 1, 1, data2move}, {0, 0, 0, 1},
-                    -1, 0, false, aggressive_cache);
-            }
+    // 2. Drain K writes, start K cache reads, queue V writes (4 BDs), and stream Q + Gate weights
+    for (uint32_t w = 0; w < (uint32_t)attn_cols * dup; w++) {
+        seq->npu_dma_wait(attn_shims[0], S2MM, it_channel_0);
+    }
+    for (int col = 0; col < attn_cols; col++) {
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, attn_shims[col], read_bd[0][col],
+            it_channel_0,
+            {0, 0, 0, (uint32_t)desc.kv_block_offset(col, 0, MAX_L)}, {1, 1, 1, data2move}, {0, 0, 0, 1},
+            -1, 0, false, aggressive_cache);
+    }
+    for (int col = 0; col < attn_cols; col++) {
+        const uint32_t block_offset = (uint32_t)desc.kv_block_offset(col, 1, MAX_L);
+        for (uint32_t d = 0; d < dup; d++) {
+            seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, attn_shims[0],
+                npu_bd_id(col * dup + d), it_channel_0,
+                {0, 0, 0, block_offset + row_offset}, {1, 1, 1, (uint32_t)kv_col_row}, {0, 0, 0, 1},
+                -1, 0, true);
         }
     }
-    _move_weights_q4k(seq, desc.D, desc.DQ, W.attn_output.offset);
+    move_q4k_pipelined(2 * desc.DQ, desc.D, W.attn_q.offset);
+
+    // 3. Drain V writes and start V cache reads
+    for (uint32_t w = 0; w < (uint32_t)attn_cols * dup; w++) {
+        seq->npu_dma_wait(attn_shims[0], S2MM, it_channel_0);
+    }
+    for (int col = 0; col < attn_cols; col++) {
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, attn_shims[col], read_bd[1][col],
+            it_channel_1,
+            {0, 0, 0, (uint32_t)desc.kv_block_offset(col, 1, MAX_L)}, {1, 1, 1, data2move}, {0, 0, 0, 1},
+            -1, 0, false, aggressive_cache);
+    }
+    move_q4k_pipelined(desc.D, desc.DQ, W.attn_output.offset);
 
     // Routed expert weight BDs on shim 0, 1, 6, 7: one linear BD per channel,
     // 4 / 5 for round 0 and 12 / 13 for round 1. Written here but not started;
@@ -92,8 +156,8 @@ void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const mi
     }
 
     // shared expert up-gate, then down (down's last round pushed but not yet waited for)
-    _move_weights_q4k(seq, 2 * desc.expert_width, desc.D, W.ffn_up_shexp.offset);
-    _move_weights_q4k(seq, desc.D, desc.expert_width, W.ffn_down_shexp.offset, false);
+    move_q4k_pipelined(2 * desc.expert_width, desc.D, W.ffn_up_shexp.offset);
+    move_q4k_pipelined(desc.D, desc.expert_width, W.ffn_down_shexp.offset);
 
     // Tell the router the expert BDs are ready. Only now: the router pushes the
     // routed-expert weight tasks onto the same shim queues (0, 1, 6, 7) as the
@@ -104,6 +168,8 @@ void minicpm5_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, int L, const mi
     seq->rtp_write(router_CT, CT_lock_address_base + 16 * router_bd_ready_lock_id, 1);   // set lock to 1
     _wait_proj_weights(seq);
 
+    seq->npu_dma_wait(xyr_tile, MM2S, it_channel_1);   // rms weights
+    seq->npu_dma_wait(xyr_tile, MM2S, it_channel_0);   // rope weights
     seq->npu_dma_wait(xyr_tile, S2MM, it_channel_1);   // y
     seq->cmds2seq();
 }
@@ -135,11 +201,10 @@ void minicpm5_moe_npu_sequence::_send_hidden_states(npu_sequence* seq) {
 }
 
 void minicpm5_moe_npu_sequence::_send_rope_weights(npu_sequence* seq) {
-    // cos | sin (packet 1: to the RoPE tile)
+    // cos | sin (packet 1: to the RoPE tile); waited at layer end
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_rms_arg_idx, MM2S, xyr_tile, bd_2, it_channel_0,
         {0, 0, 0, 0}, {1, 1, 1, (uint32_t)desc.get_rope_rms_elems()}, {0, 0, 0, 1},
         1, 0, true, no_cache);
-    seq->npu_dma_wait(xyr_tile, MM2S, it_channel_0);
 }
 
 /// The host stored the router weight in read order (32-expert x 256-input blocks,
@@ -149,10 +214,16 @@ void minicpm5_moe_npu_sequence::_send_rope_weights(npu_sequence* seq) {
 void minicpm5_moe_npu_sequence::_send_router_weights(npu_sequence* seq, const minicpm5_moe_layer_def& W) {
     constexpr uint32_t mt5_experts = minicpm5_moe_desc::ROUTER_MT_EXPERTS;
     const uint32_t base = (uint32_t)(W.ffn_gate_inp.offset / sizeof(bf16));
+    const uint32_t bias_base = (uint32_t)(W.router_bias_dma_offset / sizeof(bf16));
+    const uint32_t bias_bf16 = (uint32_t)(minicpm5_moe_desc::ROUTER_BIAS_DMA_BYTES / sizeof(bf16));
     assert(desc.num_experts > mt5_experts);
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, IT5, bd_12, it_channel_0,
         {0, 0, 0, base}, {1, 1, 1, mt5_experts * desc.D}, {0, 0, 0, 1},
         10, 0, false, aggressive_cache);
+    // Stream [160 fp32 bias | layer_idx | 3 pad] first on IT5 ch1, then experts 128..159
+    seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, IT5, bd_14, it_channel_1,
+        {0, 0, 0, bias_base}, {1, 1, 1, bias_bf16}, {0, 0, 0, 1},
+        -1, 0, false, aggressive_cache);
     seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg_idx, MM2S, IT5, bd_13, it_channel_1,
         {0, 0, 0, base + mt5_experts * desc.D}, {1, 1, 1, (desc.num_experts - mt5_experts) * desc.D}, {0, 0, 0, 1},
         -1, 0, false, aggressive_cache);

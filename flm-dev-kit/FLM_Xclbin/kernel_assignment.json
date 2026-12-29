@@ -374,7 +374,10 @@
       "kernels": {
         "moe_layer.xclbin": "xclbins-MiniCPM5_moe_decoding",
         "lm_head.xclbin": "xclbins-MiniCPM5_lm_head_npu_bin",
-        "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
+        "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay",
+        "minicpm5_decode.switches": "xclbins-MiniCPM5_decode_switches",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "minicpm5_prefill.switches": "xclbins-MiniCPM5_prefill_switches"
       }
     },
     "exaone3.5:2.4b": {

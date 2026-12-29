@@ -152,7 +152,7 @@ kv_cache_view minicpm5_moe_prefill_context::_kv_view(buffer<bf16>& kv_cache, uin
     kv.base = kv_cache.data();
     kv.MAX_L = MAX_L;
     kv.DH = desc.DH;
-    kv.heads_per_col = desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS;
+    kv.heads_per_col = desc.model_kv_heads / minicpm5_moe_desc::ATTN_COLS;
     return kv;
 }
 
@@ -515,7 +515,7 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
         _npu_attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, *buf.kv_cache, L, pos0);
         if (attn_check) check_attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc, _gpu_share(L, pos0));
     } else {
-        attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc.num_heads, desc.num_kv_heads);
+        attention(attn_out.data(), kvq_out.data() + desc.DK + desc.DV, stride, kv, L, pos0, desc.num_heads, desc.model_kv_heads);
     }
     lap(stage_us[S_ATTN], t);
     _attention_out(layer, x, L, buf);

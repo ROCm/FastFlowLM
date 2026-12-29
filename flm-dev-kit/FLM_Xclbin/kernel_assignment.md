@@ -776,6 +776,9 @@ reading the decode weight buffers.
 | `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
+| `minicpm5_decode.switches` | `xclbins-MiniCPM5_decode_switches` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `minicpm5_prefill.switches` | `xclbins-MiniCPM5_prefill_switches` | Peano |
 
 ### Flint
 

@@ -741,6 +741,12 @@
         "xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM-HIGH"
       ]
     },
+    "MiniCPM5/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_decode_switches"
+      ]
+    },
     "MiniCPM5/lm_head_npu_bin": {
       "model_types": [],
       "artifacts": [
@@ -753,10 +759,22 @@
         "xclbins-MiniCPM5_moe_decoding"
       ]
     },
+    "MiniCPM5/moe_prefill": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_moe_prefill"
+      ]
+    },
     "MiniCPM5/prefill_overlay": {
       "model_types": [],
       "artifacts": [
         "xclbins-MiniCPM5_prefill_overlay"
+      ]
+    },
+    "MiniCPM5/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_prefill_switches"
       ]
     },
     "MiniCPM_V/decoding": {

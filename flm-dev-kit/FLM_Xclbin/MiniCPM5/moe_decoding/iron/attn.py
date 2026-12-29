@@ -294,7 +294,7 @@ class attn_memtile(AIE_MT_IP):
         self.k_mem_row_size = self.num_kv_heads * self.DH
         self.k_mem_cu_row_size = self.num_kv_heads_per_round * self.DH
         self.k_order = [(self.k_mem_cu_row_size // 8, 8), (16, self.k_mem_row_size), (8, 1)]
-        self.k_offset = self.k_mem_cu_row_size
+        self.k_offset = 0 if self.num_kv_heads == self.num_kv_heads_per_round else self.k_mem_cu_row_size
         comment_print(f"\tattn_memtile k_order: {self.k_order}")
         self.k_len_per_cu = self.k_mem_cu_row_size * self.lc
 
@@ -303,7 +303,7 @@ class attn_memtile(AIE_MT_IP):
         self.v_order = [(self.lc // 8, self.lc // 2 * self.v_mem_row_size), (self.v_mem_cu_row_size // 8, 8), (8, self.v_mem_row_size), (8, 1)]
         comment_print(f"\tattn_memtile v_order: {self.v_order}")
         self.v_len_per_cu = self.v_mem_cu_row_size * self.lc
-        self.v_offset = self.v_mem_cu_row_size
+        self.v_offset = 0 if self.num_kv_heads == self.num_kv_heads_per_round else self.v_mem_cu_row_size
         self.__call__()
 
     def __call__(self):
@@ -523,8 +523,10 @@ class attn_column:
             ))
         cu_o_size = model_config.Q_HEAD_PER_ROUND * model_config.DH
         self.o_size = cu_o_size * len(self.attn_cus)
+        # MiniCPM5 has 2 true KV heads (1 per column), shared across the column's 2 CUs
+        # without duplicating K/V in DDR (halves KV cache bandwidth and memory).
         self.memtile = attn_memtile(memtile, ctx, model_config,
-                                    kv_heads = model_config.kv_head_per_cu * len(self.attn_cus),
+                                    kv_heads = model_config.kv_head_per_cu,
                                     o_parts = [cu_o_size] * len(self.attn_cus) + extra_o_parts,
                                     o_sends = o_sends, o_pkt_id = o_pkt_id, tap = tap)
         self.IT = shim_tile
