@@ -220,6 +220,169 @@ class CommonRule(Fixture):
                     self.assertEqual(results[0][1].why, "CI_WIN_HRX_GATE is off, so it cuts nothing")
 
 
+SOURCE_CMAKE = """cmake_minimum_required(VERSION 3.20)
+set(FLM_VERSION 1.0.18)
+option(FLM_BUILD_GEMMA4E "Build the Gemma4e engine from src/detail" OFF)
+set(FLM_ENGINE_LINK_LIBS
+  qwen3_npu
+  gemma4e_npu
+)
+target_sources(flm PRIVATE main.cpp)
+"""
+LIN_BUILD = """runs:
+  using: composite
+  steps:
+    - run: |
+        case "${VARIANT}" in
+          XRT-portable) build_dir=src/build ;;
+        esac
+        cmake -S src -B build -DFLM_ENABLE_OGA_HIPEP=ON
+"""
+
+
+class SourceTests(Fixture):
+    """The models-from-source gate (source_tests, CI_SOURCE_TESTS): their
+    two NPU test jobs run for the source build's own code, not for inputs
+    every package shares alone."""
+
+    TREE = {"src/CMakeLists.txt": SOURCE_CMAKE, ".github/actions/lin-build/action.yml": LIN_BUILD,
+            "src/detail/gemma4e_npu/engine.cpp": '#include "npu_utils/npu_cmd.hpp"\nint engine;\n',
+            "src/include/npu_utils/npu_cmd.hpp": "int npu_cmd;\n", "src/src/main.cpp": "int main() {}\n",
+            "third_party/curl/README": "curl\n"}
+
+    def source(self, head: str, event: str = "pull_request", **kw) -> tuple:
+        gates = [g for g in ns.GATES if g.variable == "CI_SOURCE_TESTS"]
+        _, results, outputs = self.scope(head, event, gates=gates, **{"source": "true", **kw})
+        return outputs["source-tests"], results[0][1]
+
+    def test_shared_inputs_alone(self):
+        for what, files in (
+                ("the command line", {"src/src/main.cpp": "int main() { return 1; }\n",
+                                      "src/include/program_args.hpp": "int a;\n",
+                                      "src/include/utils/vm_args.hpp": "int v;\n"}),
+                ("a version bump", {"src/CMakeLists.txt": edit(SOURCE_CMAKE, "1.0.18", "1.0.19")}),
+                ("a new engine in the link list", {"src/CMakeLists.txt": edit(SOURCE_CMAKE, "  gemma4e_npu\n",
+                                                                              "  gemma4e_npu\n  exaone_npu\n")}),
+                ("an option of another build", {"src/CMakeLists.txt": edit(
+                    SOURCE_CMAKE, "option(FLM_BUILD", "option(FLM_AUTO_ROUTE_DEFAULT \"Route by model\" ON)\n"
+                                                      "option(FLM_BUILD")}),
+                ("a flag of the XRT build", {".github/actions/lin-build/action.yml": edit(
+                    LIN_BUILD, "-DFLM_ENABLE_OGA_HIPEP=ON", "-DFLM_ENABLE_OGA_HIPEP=OFF")}),
+                ("third_party", {"third_party/curl/README": "curl 8\n"}),
+                ("the codecs", {"src/cmake/FlmAudioCodecs.cmake": "x\n", "src/cmake/FlmImageCodecs.cmake": "x\n"}),
+                ("the Windows dependencies", {".github/windows-deps/x.txt": "x\n",
+                                              ".github/script/ci/setup_windows_deps.ps1": "x\n"}),
+                ("the build and test CI", {".github/workflows/lin-build.yml": "x\n",
+                                           ".github/workflows/win-build.yml": "x\n",
+                                           ".github/actions/win-msi/action.yml": "x\n",
+                                           ".github/actions/npu-test/action.yml": "x\n"})):
+            with self.subTest(what=what):
+                head = self.change(files)
+                for event in ("pull_request", "merge_group", "push"):
+                    value, verdict = self.source(head, event)
+                    self.assertEqual(value, "false", (event, verdict.why))
+                    self.assertTrue(verdict.notice.startswith("Models-from-source tests not run: every "
+                                                              "models-from-source input the change touches is one "
+                                                              "every package shares"))
+        head = self.change({"src/src/main.cpp": "int main() { return 2; }\n"})
+        for event, kw in (("pull_request", {"same_repo": "false"}), ("schedule", {}), ("workflow_dispatch", {}),
+                          ("push", {"ref": "refs/tags/v1", "base": "", "release": "true"}),
+                          ("pull_request", {"source_tests": "always"})):
+            with self.subTest(event=event, **kw):
+                self.assertEqual(self.source(head, event, **kw)[0], "true")
+        # Not selected: nothing to decide.
+        value, verdict = self.source(head, source="false")
+        self.assertEqual(value, "true")
+        self.assertIn("no models-from-source job is selected", verdict.why)
+
+    def test_own_code(self):
+        for path in ("src/detail/gemma4e_npu/engine.cpp", "src/test/model_extension_gemma4e/bundle.cpp",
+                     "src/test/model_extension_consumer/main.cpp", "src/schemas/model_extension.json",
+                     "src/cmake/FastFlowLMModelExtension.cmake", "src/include/models/gemma4e/vision.hpp",
+                     "src/common/AutoModel/modeling_gemma4e.cpp", "src/common/AutoModel/model_extension_frontend.cpp",
+                     "src/include/AutoModel/model_frontend.hpp", "src/include/AutoModel/model_catalog_overlay.hpp",
+                     ".github/workflows/model-extension-build.yml", "src/lib/xrt/libq4_npu_eXpress.so",
+                     "src/lib/hrx/mha.dll", "src/lib/xrt/aiebu_static.lib",
+                     # A file the engine includes (changes.source_build_headers).
+                     "src/include/npu_utils/npu_cmd.hpp"):
+            with self.subTest(path=path):
+                value, verdict = self.source(self.change({path: "changed\n"}))
+                self.assertEqual(value, "true", verdict.why)
+                self.assertIn(f"{path} is the from-source engine's or the bundle's own code", verdict.why)
+        for what, files, words in (
+                ("its option", {"src/CMakeLists.txt": edit(SOURCE_CMAKE, "from src/detail\" OFF",
+                                                           "from src/detail\" ON")}, "FLM_BUILD_GEMMA4E"),
+                ("its variant", {".github/actions/lin-build/action.yml": edit(
+                    LIN_BUILD, "          XRT-portable) build_dir=src/build ;;\n",
+                    "          XRT-portable) build_dir=src/build ;;\n          Source-portable) build_dir=x ;;\n")},
+                 "Source-portable"),
+                ("its engine in the link list", {"src/CMakeLists.txt": edit(SOURCE_CMAKE, "  gemma4e_npu\n",
+                                                                            "  gemma4e_npu2\n")}, "gemma4e")):
+            with self.subTest(what=what):
+                value, verdict = self.source(self.change(files))
+                self.assertEqual(value, "true", verdict.why)
+                self.assertIn("names the source build", verdict.why)
+                self.assertIn(words, verdict.why)
+        # A job on their path; a new model; a Test models line naming theirs.
+        head = self.change({changes.BUILD_AND_TEST: edit(self.workflow, "          label: linux-source-portable\n",
+                                                         "          label: linux-source-portable2\n")})
+        value, verdict = self.source(head)
+        self.assertEqual(value, "true")
+        self.assertIn("job test-lin-source-portable changed (a job on the models-from-source path)", verdict.why)
+        head = self.change({"src/src/main.cpp": "int main() { return 3; }\n"})
+        for kw, words in (({"new_models": "gemma4-it:e2b"}, "(new-models)"),
+                          ({"test_models_source": "gemma4-it:e4b"}, "(test-models-source)")):
+            with self.subTest(**kw):
+                value, verdict = self.source(head, **kw)
+                self.assertEqual(value, "true")
+                self.assertIn(words, verdict.why)
+
+    def test_unreadable_lines_keep_them(self):
+        head = self.change({"src/CMakeLists.txt": edit(SOURCE_CMAKE, "1.0.18", "1.0.20")})
+        with mock.patch.object(changes.Git, "changed_lines", return_value=None):
+            value, verdict = self.source(head)
+        self.assertEqual(value, "true")
+        self.assertIn("cannot be read, so they count as the source build's", verdict.why)
+
+    def test_the_line_rule(self):
+        for line, own in (("option(FLM_BUILD_GEMMA4E \"x\" OFF)", True), ("Source-portable)", True),
+                          ("if ($env:VARIANT -eq 'Source') {", True), ("-B build-models-from-source", True),
+                          ("add_subdirectory(${CMAKE_SOURCE_DIR}/detail)", True), ("gemma4e_flash", True),
+                          ("FLM_MODEL_EXTENSION_NPU_RUNTIME", True), ("model_extension.h", True),
+                          ("set(FLM_VERSION 1.0.19)", False), ("exaone_npu", False),
+                          ("-DFLM_ENABLE_OGA_HIPEP=ON", False), ("target_sources(flm PRIVATE x.cpp)", False),
+                          ("${CMAKE_SOURCE_DIR}/include", False), ("set_source_files_properties(", False)):
+            with self.subTest(line=line):
+                self.assertEqual(bool(ns.SOURCE_LINE.search(line)), own)
+
+    def test_the_job_conditions(self):
+        """Both jobs' last clause: skipped on source-tests "false" on a pull
+        request, a merge queue entry or a push to main, unless a release or
+        CI_SOURCE_TESTS "always"; as before on every other event and with
+        any other value."""
+        wf = tmq.read(WORKFLOW)
+        for jid in ("test-lin-source-portable", "test-win-source"):
+            cond = tmq.value(tmq.job(wf, jid), "if", 4)
+            for event in tmq.EVENTS:
+                for tests in ("false", "true", ""):
+                    for release in (False, True):
+                        for switch in (None, "own", "always", "ALWAYS"):
+                            with self.subTest(job=jid, event=event, tests=tests, release=release, switch=switch):
+                                ctx = tmq.context(event, outputs={"source-tests": tests},
+                                                  variables={} if switch is None else {"CI_SOURCE_TESTS": switch})
+                                ctx["inputs"] = {"release": release}
+                                before = dict(ctx, needs={**ctx["needs"], "changes": {
+                                    "result": "success", "outputs": {**ctx["needs"]["changes"]["outputs"],
+                                                                     "source-tests": ""}}})
+                                skip = (tests == "false" and event in ("pull_request", "merge_group", "push")
+                                        and not release and (switch or "").lower() != "always")
+                                self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)),
+                                                 tmq.truthy(tmq.evaluate(cond, before)) and not skip)
+        # Their builds are not gated.
+        for jid in ("build-lin-source-portable", "build-win-source"):
+            self.assertNotIn("source-tests", tmq.value(tmq.job(wf, jid), "if", 4))
+
+
 class DeciderRule(Fixture):
     """A change to the code that decides what runs cuts nothing: the scope,
     changes.py, the selector and its hunk detector, the manifest,

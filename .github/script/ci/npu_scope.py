@@ -885,6 +885,98 @@ def win_xrt_runs(change: Change) -> Verdict:
 
 OUTPUTS["source-tests"] = "true"
 
+# The models-from-source package's inputs every package shares
+# (changes.SOURCE_BUILD names them, since a change to them is built into
+# it too): the top-level CMake files, the command line (main.cpp,
+# program_args, vm_args: that package runs the same flm as any other),
+# the codecs' CMake files, third_party, and the build and test CI and the
+# Windows dependencies. A change to them alone leaves the source tests
+# out; the hosted source builds still compile it.
+SOURCE_SHARED = re.compile(
+    r"^(src/(CMakeLists\.txt|CMakePresets\.json|src/main\.cpp|include/program_args\.hpp|include/utils/vm_args\.hpp"
+    r"|cmake/FlmAudioCodecs\.cmake|cmake/FlmImageCodecs\.cmake)$|third_party/"
+    r"|\.github/(workflows/(lin-build|win-build)\.yml$|actions/(lin-build|win-build|win-msi|npu-test)/"
+    r"|script/ci/setup_windows_deps\.ps1$|windows-deps/))")
+# Of those, the files whose changed lines may still be the source build's
+# own (its option FLM_BUILD_GEMMA4E, the Source and Source-portable
+# variants' branches, its src/detail and model-extension wiring), and the
+# words that make a changed line, added or removed, one of them.
+SOURCE_LINE_FILES = re.compile(
+    r"^(src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|\.github/(workflows/(lin-build|win-build)\.yml$|actions/(lin-build|win-build|win-msi|npu-test)/))")
+SOURCE_LINE = re.compile(r"FLM_BUILD_GEMMA4E|\b[Ss]ource\b|models-from-source|gemma4e|\bdetail\b|model.extension"
+                         r"|MODEL_EXTENSION")
+
+
+def source_lines(change: Change) -> Optional[str]:
+    """The first changed line of SOURCE_LINE_FILES that names the source
+    build (SOURCE_LINE), or None; fails closed when git cannot give them."""
+    files = [f for f in change.files if SOURCE_LINE_FILES.match(f)]
+    if not files:
+        return None
+    lines = change.git.changed_lines(files)
+    if lines is None:
+        return f"the changed lines of {files[0]} cannot be read, so they count as the source build's"
+    hit = next((l for l in lines.splitlines() if SOURCE_LINE.search(l[1:])), None)
+    if hit is None:
+        return None
+    return f"a changed line of {', '.join(files[:2])} names the source build: {one_line(hit)[:120]}"
+
+
+@gate("The models-from-source test jobs", ("source-tests",), "source_tests", "CI_SOURCE_TESTS", "always")
+def source_tests(change: Change) -> Verdict:
+    """source-tests "false" (Test Linux and Test Windows models-from-source
+    are skipped; their builds still run) on a change whose source output
+    is "true" through shared inputs alone; else "true", and why:
+      - a changed file the source build compiles or loads
+        (changes.reaches_source_build: SOURCE_BUILD and the headers and
+        sources of source_build_headers) that is not SOURCE_SHARED: src/detail,
+        the extension bundle and its tests, src/schemas, the extension's
+        CMake package files, the Gemma4e frontends and headers, the model
+        extension and frontend loader, model-extension-build.yml, the
+        q4_npu_eXpress, mha and aiebu libraries the engine links, and every
+        file the engine or the bundle includes (npu_cmd.hpp, hrx_cpp.hpp,
+        the chat, image and audio sources);
+      - a changed line of SOURCE_LINE_FILES that names the source build
+        (source_lines: FLM_BUILD_GEMMA4E, the Source variants, src/detail);
+      - a job on their path changed in build-and-test.yml
+        (changes.bat_source_change);
+      - the change adds or republishes a model (new-models), or its Test
+        models line names one of their models (test-models-source).
+    Why: they ran 523 times in 12-14..12-28 with no failure, and of the 246
+    failed runs of 11-13..12-13 none had a product bug only they caught
+    (the 11-15/16 failures were host infrastructure, shared with Test
+    Windows XRT). They are advisory already: summary's Verdict leaves them
+    out. The nightly runs both whatever changed."""
+    args = change.args
+    if (args.source or "").strip() != "true":
+        return Verdict({"source-tests": "true"}, False, "no models-from-source job is selected (source is not true)")
+    why = None
+    new, listed = items(args.new_models), items(args.test_models_source)
+    if new:
+        why = f"the change adds or republishes {', '.join(new[:3])} (new-models)"
+    elif listed:
+        why = f"the Test models line names {', '.join(listed)} (test-models-source)"
+    if why is None:
+        own = next((f for f in change.files
+                    if changes.reaches_source_build(f, change.repo) and not SOURCE_SHARED.match(f)), None)
+        if own:
+            why = f"{own} is the from-source engine's or the bundle's own code"
+    if why is None:
+        why = source_lines(change)
+    if why is None and BUILD_AND_TEST in change.files:
+        job = changes.bat_source_change(change.git)
+        if job:
+            why = f"{BUILD_AND_TEST}: {job} (a job on the models-from-source path)"
+    if why:
+        return Verdict({"source-tests": "true"}, False, f"the models-from-source tests run: {why}")
+    reason = ("every models-from-source input the change touches is one every package shares (the command line, "
+              "CMake lines that do not name the source build, third_party, the codecs, the Windows dependencies, "
+              "the build and test CI)")
+    return Verdict({"source-tests": "false"}, True, f"the models-from-source tests are not run: {reason}",
+                   f"Models-from-source tests not run: {reason}. Their builds still compile it, and the nightly "
+                   "runs both. CI_SOURCE_TESTS \"always\" runs them on every run.")
+
 
 # ---------------------------------------------------------------------------
 # Running the gates, and what the step writes.

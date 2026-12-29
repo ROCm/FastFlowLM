@@ -2766,6 +2766,12 @@ jobs:
   # models-from-source builds: a fixture-only break (rustup, a submodule fetch)
   # should not hold a release that pull requests already tested. The
   # model-extension contracts need no package and run in cpu-tests.yml.
+  # Their if: has no status function, so a skipped devkit-stage, an
+  # ancestor through the portable build, skips them: they build, and their
+  # test jobs run on the NPU, only on a run that staged dev-kit files (none
+  # of 219 pushes, 132 merge queue runs and 16 nightlies of 12-14..12-28).
+  # Outside a pull request whose own code is staged, the model extensions
+  # get no NPU test; the NPU scope's source-tests does not change that.
 
   build-lin-extension-xrt:
     name: Linux XRT model extension
@@ -3221,10 +3227,30 @@ jobs:
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
+  #
+  # The two models-from-source test jobs (this one and test-win-source) run
+  # for the source build's own code: on a pull request from a branch of
+  # this repository, a merge queue entry and a push to main whose change
+  # reaches the source build through inputs every package shares alone
+  # (the command line, src/CMakeLists.txt and CMakePresets.json lines that
+  # do not name the source build, third_party, the codecs' CMake files,
+  # the Windows dependencies, the build and test CI without such lines),
+  # the NPU scope skips them (changes source-tests "false", the last
+  # clause of their if:; CI_SOURCE_TESTS) and the nightly runs both. Their
+  # builds still compile the change. Their own code keeps them: src/detail,
+  # the extension bundle and its schemas and CMake package, the Gemma4e
+  # frontends and headers, the model-extension loader, the engine's
+  # libraries (q4_npu_eXpress, mha, aiebu), every file the engine or the
+  # bundle includes (changes.py source_build_headers), a line naming the
+  # source build in the shared files, a job on their path here, a new model
+  # and a Test models line naming their models. The test jobs are advisory:
+  # summary's Verdict leaves them out.
   test-lin-source-portable:
     name: Test Linux models-from-source portable
     needs: [changes, build-lin-source-portable, npu-gate, npu-approve]
-    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
+    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). The NPU
+    # scope skips it for a change that reaches it through shared inputs
+    # alone (above).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3239,7 +3265,11 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-lin-source-portable.result == 'success'
       && (needs.changes.outputs.source == 'true')
-      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '') }}
+      && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '')
+      && (needs.changes.outputs.source-tests != 'false'
+          || !(github.event_name == 'pull_request' || github.event_name == 'merge_group'
+               || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+          || inputs.release || vars.CI_SOURCE_TESTS == 'always') }}
     runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # The NPU start gate reads this run's jobs and main's runs (actions:
     # read) and the manifest (contents: read, which a job's permissions
@@ -4180,7 +4210,9 @@ jobs:
     name: Test Windows models-from-source
     needs: [changes, build-win-source, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
-    # push skips it (win-carried-source; see "Windows tests" above).
+    # push skips it (win-carried-source; see "Windows tests" above), and the
+    # NPU scope a change that reaches it through shared inputs alone (see
+    # test-lin-source-portable).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -4197,7 +4229,11 @@ jobs:
       && (needs.changes.outputs.source == 'true')
       && (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models-source != '')
       && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
-           && needs.changes.outputs.win-carried-source == 'true') }}
+           && needs.changes.outputs.win-carried-source == 'true')
+      && (needs.changes.outputs.source-tests != 'false'
+          || !(github.event_name == 'pull_request' || github.event_name == 'merge_group'
+               || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+          || inputs.release || vars.CI_SOURCE_TESTS == 'always') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # The NPU start gate reads this run's jobs and main's runs (actions:
     # read) and the manifest (contents: read, which a job's permissions

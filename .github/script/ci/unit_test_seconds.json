@@ -236,6 +236,7 @@
     "test_npu_scope.HarnessBranches": 0.43,
     "test_npu_scope.HrxRest": 1.11,
     "test_npu_scope.OptIn": 0.14,
+    "test_npu_scope.SourceTests": 0.62,
     "test_npu_scope.WindowsHrx": 0.81,
     "test_npu_scope.WindowsSignal": 0.04,
     "test_npu_scope.WindowsXrt": 0.55,

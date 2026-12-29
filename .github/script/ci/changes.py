@@ -1891,7 +1891,15 @@ EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|sc
 # those jobs run too, and on a pull request a new engine library in
 # src/CMakeLists.txt's link list, unless it is one these jobs build or one
 # that compiles the code of one they build (model_wiring,
-# source_build_reach).
+# source_build_reach). Of the jobs this selects, the two models-from-source
+# test jobs run on a pull request, a merge queue entry and a push to main
+# only for the source build's own files among these: the NPU scope
+# (npu_scope.py source_tests, CI_SOURCE_TESTS) skips them when every one
+# the change touches is an input every package shares (its SOURCE_SHARED:
+# the top-level CMake files but for lines naming the source build, the
+# command line, the codecs' CMake files, third_party, the build and test CI
+# and the Windows dependencies); the builds and the extension jobs keep
+# this rule.
 SOURCE_BUILD = re.compile(
     r"^(src/detail/"
     r"|src/test/model_extension_(gemma4e|consumer)/"
