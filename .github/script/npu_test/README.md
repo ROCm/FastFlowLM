@@ -269,12 +269,14 @@ the switch's dates).
 
 ## HIPEP bench
 
-On the `full` tier (the nightly) Test Windows HIPEP then benches the models it
+On the `full` tier (the STX Halo's: the nightly runs it every 7 days, see
+[HIPEP machines](#hipep-machines)) Test Windows HIPEP then benches the models it
 tested: `bench.py` runs `flm bench <model>` for each, smallest first, with
 flm's defaults (1k to 32k tokens of context, two iterations). It is not a
 suite and fails no job: a model that fails or times out is a warning. The
 numbers go to the job summary and to the `hipep-bench-windows-hipep-<id>`
-artifact, kept 90 days: `results.json` (the machine, flm's version, each
+artifact, kept 45 days (the step asks for 90; the repository allows 45), about
+six weekly full-tier runs: `results.json` (the machine, flm's version, each
 model's status and rows), `bench.csv` (every model's rows in one table),
 `summary.md`, flm's own CSV files (`csv/`) and each run's output (`logs/`).
 The step has 165 minutes for all the models (`--budget-minutes`; those it
@@ -282,9 +284,9 @@ leaves are skipped, with a warning) and 45 for one (`--timeout-minutes`), and
 the job 180 more than without it (`hipep_machines.py`'s `BENCH_MINUTES`).
 
 The same command gives the same files on another machine or OS, e.g. a Linux
-HIPEP box, to compare with the nightly's. From `.github/script`, with
-`$FLM_MODEL_PATH` naming the models (nothing is downloaded: a model not on the
-machine is skipped):
+HIPEP box, to compare with the STX Halo's full-tier run (weekly). From
+`.github/script`, with `$FLM_MODEL_PATH` naming the models (nothing is
+downloaded: a model not on the machine is skipped):
 
 ```bash
 python3 -m npu_test.bench --flm-bin /path/to/flm --label linux-hipep-my-machine
@@ -304,7 +306,19 @@ memory dedicated to each GPU, which Windows leaves out of its own figure
 
 - `stx-halo`: an STX Halo of its own (xconucstrhalo86), labelled `oga-hipep`
   and `stx-halo`, which no NPU job asks for, so it runs beside the NPU tests.
-  It tests every model nightly. It is on `standby` below the `full` tier, so
+  It tests every model on the `full` tier, which takes it 5 to 7 hours, every
+  7 days (`full-every-days`): the nightly's changes job (its step "HIPEP
+  full-tier cadence", `.github/script/ci/hipep_cadence.py`) runs it when its
+  last full run, the newest nightly that ran it to an end, is a week old, or
+  when since then the hip-ep and OGA runtime (`src/common/oga/`,
+  `src/include/oga/`), an oga-hipep catalog entry larger than `npu-runners`
+  holds, or a change it would test on the `pr` tier came; any error runs
+  it. On the other nights its step summary says when it last ran and when it
+  runs next. A dispatch with tier `full` runs it whatever the cadence says,
+  and a release warns when it last ran more than 2 days ago. The repository
+  variable `CI_HALO_FULL` set to `nightly` runs it every night, as before
+  (`.github/ci/manifest.yml` has its dates). It is on `standby` below the
+  `full` tier, so
   that one machine does not test every pull request: it runs only when
   `npu-runners` cannot test the change, that is when the change gives models
   new weights (added, republished or moved onto the GPU), which it tests as
@@ -339,7 +353,7 @@ memory dedicated to it plus half the memory Windows reports (64 GB on a
 machine that dedicates little; the job prints both), a current NPU driver,
 and room for those models in `FLM_MODEL_PATH`. NPU jobs do not ask for the
 label, so they still use every runner. Never add `stx-halo` to a shared
-runner: the nightly's every-model job would then land on it.
+runner: the full tier's every-model job would then land on it.
 
 | Field | Meaning |
 |---|---|
@@ -350,6 +364,7 @@ runner: the nightly's every-model job would then land on it.
 | `max-tier` | The highest tier its job runs (`install`, `pr` or `full`, the default); a run of a higher tier runs this one there |
 | `changed-models` | `false` leaves the models the change gives new weights (added, republished or moved onto the GPU) to the kinds that test them (`true`, the default), whose job requires them (`--required-models`) and gets 600 minutes; when no kind that runs is `true`, every kind that runs tests them |
 | `standby` | `true`: below the `full` tier the kind runs only when the other kinds that run cannot test the change: none of them runs, the change has models it takes (`changed-models`), or a model the run tests (one per family the change touches, as `PR_GPU` picks it, or those a dispatch names) is larger than every one of their `max-model-gb`. `false` (the default): it runs on every tier |
+| `full-every-days` | How often, in days (1 to 28), the nightly runs the kind's `full` tier: when it last ran that long ago (less half a day), when a change since needs it (the HIPEP full-tier cadence, above), or when no other kind would run. Only for a kind whose `max-tier` is `full`. Absent (the default): every nightly |
 
 A runner of a kind of its own (xconucstrhalo86 for `stx-halo`):
 
@@ -359,7 +374,7 @@ A runner of a kind of its own (xconucstrhalo86 for `stx-halo`):
    `self-hosted`, `windows`, `x64`, `oga-hipep` and the kind's label
    (`stx-halo`), and neither `npu` nor `sweep`, or NPU test jobs would take it.
 3. `FLM_MODEL_PATH`, in the runner's `.env`, on a disk with room for every
-   model it tests (about 560 GB for all of them, which the nightly tests, and
+   model it tests (about 560 GB for all of them, which its full tier tests, and
    room for a new revision); otherwise they go to the machine's own
    `FLM_MODEL_PATH`, which installing flm may have set, or else to
    `%USERPROFILE%\.flm`.

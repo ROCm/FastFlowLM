@@ -39,8 +39,18 @@ this occurrence. The issue names:
     this tree)
   - for the nightly: the pull requests merged since the previous nightly
     (the weekly packaging run, also a schedule run, is compared only with
-    earlier weekly runs, and the nightly never with it)
-  - the last green run of main, the place to bisect from
+    earlier weekly runs, and the nightly never with it). A failed job the
+    previous nightly did not run to success or failure (the STX Halo's Test
+    Windows HIPEP job, whose full tier runs every 7 days: the HIPEP
+    full-tier cadence; one cancelled, skipped or whose runner was lost) is
+    compared with the newest of the LAST_RAN_NIGHTLIES nightlies before
+    this one that did (job_history): its issue or comment names that
+    nightly as the place to bisect from and the pull requests merged since
+    it
+  - the last green run of main, the place to bisect from; for a failed job
+    of the nightly that the last green run did not pass (a nightly the
+    HIPEP cadence left the STX Halo out of), the newest of those nightlies
+    that passed the job instead, or that none did
 A push whose pull request is known, and that brought at least one new
 failure or hit a cascade (one error on several models, CASCADE_MODELS),
 also gets a comment on that pull request. Nobody is @-mentioned:
@@ -747,6 +757,131 @@ def pulls_in(commits: list) -> list:
     return numbers
 
 
+# How many nightlies before this one a failed job's history is read in
+# (job_history): the nightly that last ran it and the newest that passed it.
+# The STX Halo's Test Windows HIPEP job runs its full tier every 7 days
+# (Build and Test's HIPEP full-tier cadence, whose tests hold this to the
+# largest full-every-days and 3 nights more), so a nightly that fails it may
+# be the first to run it in a week, and the run's last green may be a
+# nightly that left it out. (Its script is not named here: this file is in
+# changes.py's build_closure, which takes in every script/ci file a member
+# names.)
+LAST_RAN_NIGHTLIES = 10
+# The HIPEP jobs, one per machine kind: "Test Windows HIPEP (<kind>)". A
+# nightly that lists another kind's job and not this one's left it out (the
+# HIPEP full-tier cadence); a skipped matrix job is listed by its
+# unexpanded name ("${{ matrix.id }}"), which names no kind.
+HIPEP_JOB = "Test Windows HIPEP ("
+
+
+@dataclass
+class JobHistory:
+    """A failed job of a nightly in the nightlies before it (job_history)."""
+    last: Optional[dict] = None    # the newest that ran it to success or failure
+    conclusion: str = ""           # its conclusion there
+    states: list = field(default_factory=list)  # why each nightly newer than last did not run it
+    green: Optional[dict] = None   # the newest that passed it
+    read: int = 0                  # how many nightlies were read for it
+
+
+def job_state(api, name: str, jobs: dict, check: bool) -> str:
+    """The job's state in a nightly whose latest-attempt jobs, by name, are
+    jobs: "success" or "failure" when it ran to an end; else why not: its
+    conclusion or status (cancelled, skipped, in_progress), "lost its
+    runner" for a failure whose annotations say so (INFRA_ANNOTATIONS, as
+    the HIPEP full-tier cadence passes it over; read only when check), "HIPEP
+    cadence" for a HIPEP kind left out while another kind's job ran, or
+    "not listed"."""
+    job = jobs.get(name)
+    if not job:
+        other = any(n.startswith(HIPEP_JOB) and n != name and "${{" not in n for n in jobs)
+        return "HIPEP cadence" if name.startswith(HIPEP_JOB) and other else "not listed"
+    state = str(job.get("conclusion") or job.get("status") or "not listed")
+    if state == "failure" and check and job.get("id") is not None:
+        notes = " ".join(str(a.get("message") or "") for a in api.check_annotations(int(job["id"]))
+                         if isinstance(a, dict))
+        if INFRA_ANNOTATIONS.search(notes):
+            return "lost its runner"
+    return state
+
+
+def job_history(api, previous: list, names: list, green: Optional[dict]) -> tuple:
+    """The history of a nightly's failed jobs (names) in the first
+    LAST_RAN_NIGHTLIES of previous (earlier()'s nightlies before it, newest
+    first), and the names the run's last green (green) passed. Each job's
+    JobHistory: the nightly that last ran it, its state in each nightly in
+    between, and the newest that passed it. The walk stops for a job once a
+    nightly passed it, or once the previous nightly ran it and green passed
+    it: the run's context holds for it then. Each run's jobs are read once.
+    ({}, set()) when a run's jobs cannot be read: nothing is claimed."""
+    seen: dict = {}
+
+    def jobs_of(r: dict) -> dict:
+        rid = str(r.get("id"))
+        if rid not in seen:
+            seen[rid] = {str(j.get("name") or ""): j for j in api.jobs(rid)}
+        return seen[rid]
+
+    out = {n: JobHistory() for n in dict.fromkeys(names)}
+    if not out:
+        return {}, set()
+    try:
+        at_green = jobs_of(green) if green else {}
+        vouched = {n for n in out if (at_green.get(n) or {}).get("conclusion") == "success"}
+        left = set(out)
+        for i, r in enumerate(previous[:LAST_RAN_NIGHTLIES]):
+            if not left:
+                break
+            jobs = jobs_of(r)
+            for name in [n for n in out if n in left]:
+                h = out[name]
+                h.read += 1
+                state = job_state(api, name, jobs, check=h.last is None)
+                if h.last is None:
+                    if state in ("success", "failure"):
+                        h.last, h.conclusion = r, state
+                    else:
+                        h.states.append(state)
+                if state == "success":
+                    h.green = r
+                    left.discard(name)
+                elif i == 0 and h.last is not None and name in vouched:
+                    left.discard(name)
+    except ds.SwapError:
+        return {}, set()
+    return out, vouched
+
+
+def job_context(api, ctx: "Context", job: str, h: JobHistory, vouched: bool) -> tuple:
+    """A failed job's own context and the line its issue and comment get,
+    from its JobHistory: (None, "") when the run's context holds for it
+    (the previous nightly ran it and the run's last green passed it,
+    vouched). Its green is the newest nightly that passed it, else the
+    run's when that one passed it, else none: the run's last green may be a
+    nightly that did not run it. When the previous nightly did not run it,
+    its previous is the nightly that last ran it (the pull requests merged
+    since that one) and the line says so, or says that none of them ran it."""
+    if not h.states and vouched:
+        return None, ""
+    own = Context(ctx.run, ctx.pull, ctx.stale, ctx.stale_why, h.green or (ctx.green if vouched else None),
+                  ctx.previous, ctx.since, job=job, job_read=h.read,
+                  main_green=None if vouched or h.green else ctx.green)
+    if not h.states:
+        return own, ""
+    if h.last is None:
+        return own, (f"\n- {code(job)} ran in none of the {len(h.states)} nightlies before this one: the pull "
+                     f"requests merged since the previous nightly may not be all those since it last ran")
+    r = h.last
+    sha = str(r.get("head_sha") or "")
+    when = parse_time(r.get("created_at", ""))
+    own.previous, own.since, own.ran = r, merged_since(api, sha, ctx.run.get("head_sha", "")), True
+    # Failed there too, the failure may be older than that run.
+    end = ": bisect from that run" if h.conclusion == "success" else "; it failed there too, so it may be older"
+    return own, (f"\n- {code(job)} last ran in nightly {r.get('html_url')} (`{sha[:10]}`, "
+                 f"{f'{when:%Y-%m-%d}' if when else r.get('created_at')}); the nightlies in between did not "
+                 f"run it ({', '.join(dict.fromkeys(h.states))}){end}")
+
+
 # ── issues ───────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -758,6 +893,26 @@ class Context:
     green: Optional[dict] = None
     previous: Optional[dict] = None
     since: list = field(default_factory=list)
+    # A failed job's own context (job_context): job names it, and green is
+    # the newest of job_read nightlies that passed it (None: none did, and
+    # main_green, the run's last green, did not run it); ran: previous is
+    # the nightly that last ran it, not the previous nightly.
+    job: str = ""
+    job_read: int = 0
+    main_green: Optional[dict] = None
+    ran: bool = False
+
+
+def job_green_line(ctx: Context) -> str:
+    """A failed job's own context's last green (job_context)."""
+    if ctx.green:
+        return (f"- last green run of {code(ctx.job)}: {ctx.green.get('html_url')} "
+                f"(`{(ctx.green.get('head_sha') or '')[:12]}`): bisect between it and this commit")
+    line = f"- last green run of {code(ctx.job)}: none of the {ctx.job_read} nightlies before this one passed it"
+    if ctx.main_green:
+        line += (f"; the last green {ctx.main_green.get('event')} run of main "
+                 f"({ctx.main_green.get('html_url')}) did not run it")
+    return line
 
 
 def describe(ctx: Context) -> str:
@@ -777,7 +932,9 @@ def describe(ctx: Context) -> str:
             lines.append(f"- base: {ctx.stale_why}")
         elif ctx.stale_why:
             lines.append(f"- base: unknown ({ctx.stale_why})")
-    if ctx.green:
+    if ctx.job:
+        lines.append(job_green_line(ctx))
+    elif ctx.green:
         lines.append(f"- last green {ctx.green.get('event')} run of main: {ctx.green.get('html_url')} "
                      f"(`{(ctx.green.get('head_sha') or '')[:12]}`): bisect between it and this commit")
     else:
@@ -786,8 +943,9 @@ def describe(ctx: Context) -> str:
         shown = ", ".join(f"#{n}" for n in ctx.since[:30]) or "none"
         more = f" and {len(ctx.since) - 30} more" if len(ctx.since) > 30 else ""
         kind = "weekly run" if is_weekly(run) else "nightly"
-        lines.append(f"- pull requests merged since the previous {kind} ({ctx.previous.get('html_url')}): "
-                     f"{shown}{more}")
+        since = (f"since the nightly that last ran {code(ctx.job)}" if ctx.ran
+                 else f"since the previous {kind}")
+        lines.append(f"- pull requests merged {since} ({ctx.previous.get('html_url')}): {shown}{more}")
     return "\n".join(lines)
 
 
@@ -941,11 +1099,33 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
         if ctx.pull:
             ctx.stale, ctx.stale_why = stale_base(api, ctx.pull, sha)
     ctx.green = last_green(api, run)
+    # A failed job the run's context does not tell of (job_history: the
+    # previous nightly did not run it, or the run's last green did not pass
+    # it): its own context, and the line its issue and comment get.
+    job_ctx: dict = {}
+    job_line: dict = {}
     if run.get("event") == "schedule":
         previous = earlier(api, run, {"event": "schedule"})
         if previous:
             ctx.previous = previous[0]
             ctx.since = merged_since(api, ctx.previous.get("head_sha", ""), sha)
+            if not is_weekly(run):
+                history, vouched = job_history(api, previous, [j.name for j in real if not j.infra], ctx.green)
+                for name, h in history.items():
+                    own, line = job_context(api, ctx, name, h, name in vouched)
+                    if own:
+                        job_ctx[name] = own
+                    if line:
+                        job_line[name] = line
+
+    def job_extra(jobs: list) -> tuple:
+        """The context of a signature's failures in jobs, and its lines: one
+        failed job's own context; several jobs keep the run's, with each
+        such job's line and its own last green."""
+        if len(jobs) == 1:
+            return job_ctx.get(jobs[0], ctx), job_line.get(jobs[0], "")
+        return ctx, "".join(job_line.get(j, "") + (f"\n{job_green_line(job_ctx[j])}" if j in job_ctx else "")
+                            for j in jobs)
 
     # A cascade is one in a job that reaches CASCADE_MODELS models; a job
     # with fewer models failing the same way joins it (the same cascade on
@@ -981,8 +1161,10 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     for sig, failures in groups.items():
         existing = find_open(open_by_id, sig, plan.aliases)
         extra = preceded_line(*preceded[sig], open_by_id) if sig in preceded else ""
+        own, lines = job_extra(list(dict.fromkeys(f.job for f in failures)))
+        extra += lines
         if existing:
-            plan.comments.append((int(existing["number"]), comment_body(failures, ctx, extra)))
+            plan.comments.append((int(existing["number"]), comment_body(failures, own, extra)))
             plan.add_labels.append((int(existing["number"]), [CATEGORY_LABELS["recurring"][0]]))
             touched.append((sig, int(existing["number"])))
             continue
@@ -990,15 +1172,16 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
             overflow.append((sig, failures))
             continue
         cat = "infra" if sig.startswith("infra: ") else ("stale-base" if ctx.stale else "new")
-        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, ctx, extra),
+        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, own, extra),
                             [LABEL, CATEGORY_LABELS[cat][0]]))
         touched.append((sig, None))
     if overflow:
         sig = f"run {run_id}: {len(overflow)} more failures"
-        table = failure_table([f for _, fs in overflow for f in fs])
+        rest = [f for _, fs in overflow for f in fs]
+        own, lines = job_extra(list(dict.fromkeys(f.job for f in rest)))
         plan.issues.append((sig, f"CI failure on main: {len(overflow)} more failures in run {run_id}",
                             f"{MARKER.format(sig_id(sig))}\nMore than {MAX_NEW_ISSUES} new failures in one run; "
-                            f"the rest, in one issue:\n\n{describe(ctx)}\n\n{table}"[:MAX_BODY],
+                            f"the rest, in one issue:\n\n{describe(own)}{lines}\n\n{failure_table(rest)}"[:MAX_BODY],
                             [LABEL, CATEGORY_LABELS["new"][0]]))
         touched.append((sig, None))
     # A cascade already open still gets the note: it takes in any case of

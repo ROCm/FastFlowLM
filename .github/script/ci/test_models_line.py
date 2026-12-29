@@ -1651,6 +1651,22 @@ class Workflow(unittest.TestCase):
                         # The list leaves the touched families out.
                         families = "--families qwen3.5 " if listed == "false" else "--families  "
                         self.assertIn(families + want_args, res.stdout)
+                    self.assertNotIn("--cadence-due", res.stdout)
+            # The nightly's HIPEP full-tier cadence (CADENCE_DUE, empty on
+            # every other event): only "false" passes the flag, with the
+            # cadence step's note as one argument.
+            for due in ("", "true", "false"):
+                with self.subTest(due=due):
+                    out.write_text("")
+                    env = {**os.environ, "GITHUB_OUTPUT": str(out), "LISTED": "false", "LISTED_MODELS": "",
+                           "MODELS": "", "FAMILIES": "", "TIER": "full", "CHANGED": "", "ONLY": "",
+                           "MERGE_QUEUE": "false", "QUEUE_TESTED": "false", "CADENCE_DUE": due,
+                           "CADENCE_NOTE": "stx-halo: last full run x; not due"}
+                    res = subprocess.run([tmq.BASH, "-c", script.replace("echo hipep_machines", "printf '[%s]'")],
+                                         env=env, capture_output=True, text=True, check=True)
+                    flag = "[--cadence-due][false][--cadence-note][stx-halo: last full run x; not due][--github-output]"
+                    self.assertEqual(flag in res.stdout, due == "false", res.stdout)
+                    self.assertEqual("--cadence" in res.stdout, due == "false")
 
     def test_the_changes_job(self):
         block = job("changes")

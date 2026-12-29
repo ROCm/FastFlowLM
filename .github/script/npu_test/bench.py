@@ -4,10 +4,11 @@
         --output-dir hipep-bench-results/windows-hipep-stx-halo
 
 Run from .github/script (or with it on PYTHONPATH), with $FLM_MODEL_PATH set as
-for npu_test. It is not a suite: nothing here passes or fails a package. The
-nightly Test Windows HIPEP job runs it after its suites, so each night leaves
-the numbers of every oga-hipep model on that machine, and the same command on
-another machine or OS (a Linux HIPEP box) writes the same files to compare.
+for npu_test. It is not a suite: nothing here passes or fails a package. Test
+Windows HIPEP runs it after its suites on the full tier (the STX Halo's, which
+the nightly runs every 7 days), so each such run leaves the numbers of every
+oga-hipep model on that machine, and the same command on another machine or
+OS (a Linux HIPEP box) writes the same files to compare.
 
 The models are the backend's chat models in `flm list --json --filter all`
 (--models narrows them), smallest first. One larger than --max-model-gb, or

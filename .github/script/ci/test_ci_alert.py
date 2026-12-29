@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -454,10 +455,12 @@ class PlanTests(unittest.TestCase):
         # Monday's nightly bisects from Sunday's nightly, not from it.
         weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
                   "created_at": "2026-12-10T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
-        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+        nightly = {"id": 8, "event": "schedule", "display_title": "Build and Test", "status": "success",
                    "created_at": "2026-12-10T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
         run = {**run_dict(event="schedule"), "display_title": "Build and Test"}
-        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly])
+        # The green nightly passed the job that fails now.
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly],
+                      run_jobs={"8": [{**JOB, "conclusion": "success"}]})
         body = ca.plan_alert(api, 9, "o/r").issues[0][2]
         self.assertIn("last green schedule run of main: nightly", body)
         self.assertIn("since the previous nightly (nightly)", body)
@@ -496,6 +499,219 @@ class PlanTests(unittest.TestCase):
         text = ca.pull_note_text(plan.pull_note, numbers)
         self.assertIn("#100", text)
         self.assertNotIn("a new issue", text)
+
+
+HALO = "Test Windows HIPEP (stx-halo)"
+SHARED = "Test Windows HIPEP (npu-runners)"
+HALO_LOG = TS + "  FAIL chat/answer [gpt-oss-oga-hipep:120b] (40.7s): HttpError: HTTP 500"
+
+
+class LastRanApi(FakeApi):
+    """The nightly's earlier nightlies (newest first, ids 101, 102, ...,
+    a day apart): their jobs by run id, each green (status=success) when
+    every job of it passed or was skipped, the pull requests merged since
+    each by its sha, and the run ids whose jobs the API does not give."""
+
+    def __init__(self, nights: list, broken=(), **kw):
+        runs = [{"id": 101 + i, "event": "schedule", "display_title": "Build and Test", "status": "completed",
+                 "conclusion": "success" if all(j.get("conclusion") in ("success", "skipped") for j in jobs)
+                 else "failure",
+                 "created_at": (datetime(2026, 12, 10, 6, 17) - timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "html_url": f"https://x/runs/{101 + i}", "head_sha": str(i + 1)[-1] * 40}
+                for i, jobs in enumerate(nights)]
+        super().__init__(runs=runs, run_jobs={str(101 + i): jobs for i, jobs in enumerate(nights)}, **kw)
+        self.broken, self.compared, self.read = set(broken), [], []
+
+    def runs(self, params, limit=100):
+        return [r for r in super().runs(params, limit)
+                if params.get("status") is None or r.get("conclusion") == params["status"]]
+
+    def jobs(self, run_id):
+        self.read.append(int(run_id))
+        if int(run_id) in self.broken:
+            raise ca.ds.SwapError(f"GitHub API actions/runs/{run_id}/jobs: HTTP 502")
+        return super().jobs(run_id)
+
+    def compare_commits(self, base, head):
+        self.compared.append((base, head))
+        return [{"commit": {"message": f"x (#{1300 + int(base[0])})"}}]
+
+
+def ran(name: str, conclusion: str = "success", jid=None) -> dict:
+    return {"name": name, "conclusion": conclusion, "status": "completed", **({"id": jid} if jid else {})}
+
+
+class LastRanTests(unittest.TestCase):
+    """A failed job the previous nightly did not run (the STX Halo's HIPEP
+    job, whose full tier runs every 7 days) is bisected from the nightly
+    that last ran it; one the run's last green did not pass gets its own."""
+
+    def plan(self, nights, failed=(HALO,), event_title="Build and Test", issues=None, broken=(), log=HALO_LOG,
+             notes=None):
+        jobs = [{"id": i + 1, "name": n, "conclusion": "failure", "html_url": f"https://x/job/{i + 1}"}
+                for i, n in enumerate(failed)]
+        run = {**run_dict(event="schedule"), "display_title": event_title}
+        api = LastRanApi(nights, broken=broken, run=run, jobs=jobs, logs={j["id"]: log for j in jobs},
+                         issues=issues, notes=notes)
+        return ca.plan_alert(api, 9, "o/r"), api
+
+    def test_it_bisects_from_the_nightly_that_last_ran_it(self):
+        plan, api = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(SHARED), ran(HALO)], [ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103 (`3333333333`, 2026-12-08); the "
+                      "nightlies in between did not run it (HIPEP cadence): bisect from that run", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/103 (`333333333333`)", body)
+        self.assertIn(f"- pull requests merged since the nightly that last ran {ca.code(HALO)} "
+                      "(https://x/runs/103): #1303", body)
+        self.assertNotIn("since the previous nightly", body)
+        self.assertNotIn("last green schedule run of main", body)
+        self.assertIn(("3" * 40, "m" * 40), api.compared)
+
+    def test_failed_there_it_looks_for_its_own_last_green(self):
+        """The nightly that last ran it failed it too: the run's last green
+        (101) left it out, so its green is the newest nightly that passed
+        it, or none of them did."""
+        plan, _ = self.plan([[ran(SHARED)], [ran(HALO, "failure")]])
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102 (`2222222222`, 2026-12-09); the nightlies in between "
+                      "did not run it (HIPEP cadence); it failed there too, so it may be older", body)
+        self.assertNotIn("bisect from that run", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: none of the 2 nightlies before this one passed it; the "
+                      "last green schedule run of main (https://x/runs/101) did not run it", body)
+        self.assertNotIn("last green schedule run of main:", body)
+        # ci_alert_green's case: 104 passed it; 103 and 101, green, left it out.
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure")], [ran(SHARED)],
+                             [ran(SHARED), ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/104 (`444444444444`): bisect between it "
+                      "and this commit", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/102)", body)
+
+    def test_the_previous_nightly_ran_it_and_the_last_green_did_not(self):
+        """Run the night before (a trigger), but the run's last green is a
+        nightly the cadence left it out of: its own green, the previous
+        nightly's context."""
+        for nights, green in (([[ran(SHARED), ran(HALO, "failure")], [ran(SHARED)], [ran(SHARED), ran(HALO)]], 103),
+                              ([[ran(SHARED, "failure"), ran(HALO)], [ran(SHARED)]], 101)):
+            with self.subTest(green=green):
+                plan, api = self.plan(nights)
+                body = plan.issues[0][2]
+                self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/{green} ", body)
+                self.assertNotIn("last green schedule run of main", body)
+                self.assertIn("- pull requests merged since the previous nightly (https://x/runs/101): #1301", body)
+                self.assertNotIn("last ran", body)
+                self.assertEqual(api.compared, [("1" * 40, "m" * 40)])
+
+    def test_its_last_green_may_be_the_runs_when_that_passed_it(self):
+        """None of the nightlies read passed it, but the run's last green,
+        older than they are, did: that one stands."""
+        nights = ([[ran(SHARED, "failure")], [ran(SHARED, "failure"), ran(HALO, "failure")]]
+                  + [[ran(SHARED, "failure")] for _ in range(8)] + [[ran(SHARED), ran(HALO)]])
+        plan, _ = self.plan(nights)
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/111 (`111111111111`)", body)
+
+    def test_why_names_what_the_nightlies_in_between_did(self):
+        plan, _ = self.plan([[ran(HALO, "cancelled")], [], [ran(HALO)]])
+        self.assertIn("did not run it (cancelled, not listed): bisect from that run", plan.issues[0][2])
+        # A skipped HIPEP job is listed by its unexpanded name, no kind's:
+        # nothing left the Halo out but that.
+        plan, _ = self.plan([[{"name": "Test Windows HIPEP (${{ matrix.id }})", "conclusion": "skipped"}],
+                             [ran(HALO)]])
+        self.assertIn("did not run it (not listed): bisect from that run", plan.issues[0][2])
+
+    def test_a_lost_runner_is_no_run(self):
+        """As hipep_cadence.py's LOST: a failure whose annotations say the
+        runner was lost did not run the job to an end."""
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure", jid=50)], [ran(HALO)]],
+                            notes={50: LOST})
+        self.assertIn("last ran in nightly https://x/runs/103 (`3333333333`, 2026-12-08); the nightlies in between "
+                      "did not run it (HIPEP cadence, lost its runner): bisect from that run", plan.issues[0][2])
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure", jid=50)], [ran(HALO)]])
+        self.assertIn("last ran in nightly https://x/runs/102", plan.issues[0][2])
+
+    def test_a_job_the_previous_nightly_ran_is_unchanged(self):
+        """The previous nightly ran it and the run's last green passed it:
+        the run's context, as before the HIPEP cadence."""
+        plan, api = self.plan([[ran(HALO, "failure")], [ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn("- last green schedule run of main: https://x/runs/102 (`222222222222`)", body)
+        self.assertIn("- pull requests merged since the previous nightly (https://x/runs/101): #1301", body)
+        self.assertNotIn("last ran", body)
+        self.assertNotIn("last green run of `", body)
+        self.assertEqual(api.compared, [("1" * 40, "m" * 40)])
+        self.assertEqual(sorted(set(api.read) - {9}), [101, 102])
+
+    def test_none_of_the_last_ten(self):
+        plan, api = self.plan([[ran(SHARED)] for _ in range(12)])
+        body = plan.issues[0][2]
+        self.assertIn(f"- {ca.code(HALO)} ran in none of the {ca.LAST_RAN_NIGHTLIES} nightlies before this one", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: none of the {ca.LAST_RAN_NIGHTLIES} nightlies before "
+                      "this one passed it", body)
+        self.assertIn("since the previous nightly (https://x/runs/101)", body)
+        self.assertEqual(sorted(set(api.read) - {9}), list(range(101, 101 + ca.LAST_RAN_NIGHTLIES)))
+
+    def test_unreadable_jobs_claim_nothing(self):
+        for broken in ({101}, {102}):
+            with self.subTest(broken=broken):
+                plan, _ = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(HALO)]], broken=broken)
+                body = plan.issues[0][2]
+                self.assertNotIn("last ran", body)
+                self.assertNotIn("last green run of `", body)
+                self.assertIn("since the previous nightly (https://x/runs/101)", body)
+
+    def test_a_signature_of_two_jobs_keeps_the_runs_context(self):
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO)]], failed=(HALO, SHARED))
+        (sig, _, body, _), = plan.issues
+        self.assertEqual(sig, "chat/answer [gpt-oss-oga-hipep:120b]")
+        self.assertIn("since the previous nightly (https://x/runs/101)", body)
+        self.assertIn("- last green schedule run of main: https://x/runs/101", body)
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/102", body)
+        self.assertNotIn(f"{ca.code(SHARED)} last ran", body)
+        self.assertNotIn(f"last green run of {ca.code(SHARED)}", body)
+
+    def test_an_open_issue_gets_it_in_its_comment(self):
+        issue = {"number": 77, "body": ca.MARKER.format(ca.sig_id("chat/answer [gpt-oss-oga-hipep:120b]"))}
+        plan, _ = self.plan([[ran(SHARED)], [ran(HALO)]], issues=[issue])
+        (number, body), = plan.comments
+        self.assertEqual(number, 77)
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/102)", body)
+
+    def test_the_overflow_issue_gets_it_too(self):
+        """More new failures than MAX_NEW_ISSUES in the one Halo job: the
+        issue for the rest names the nightly that last ran it, as the others."""
+        names = [f"case{chr(97 + i)}" for i in range(ca.MAX_NEW_ISSUES + 3)]
+        log = "\n".join(f"{TS}  FAIL chat/{n} [m{n}-oga-hipep:1b] (1.0s): {n.capitalize()}Error: {n} broke"
+                        for n in names)
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(SHARED), ran(HALO)]], log=log)
+        self.assertEqual(len(plan.issues), ca.MAX_NEW_ISSUES + 1)
+        title, body = plan.issues[-1][1:3]
+        self.assertEqual(title, "CI failure on main: 3 more failures in run 9")
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/103)", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/103", body)
+        for _, _, body, _ in plan.issues[:-1]:
+            self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103", body)
+
+    def test_not_for_the_weekly_run(self):
+        weekly = [{"id": 201, "event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "completed",
+                   "conclusion": "success", "created_at": "2026-12-06T13:43:00Z", "html_url": "https://x/runs/201",
+                   "head_sha": "7" * 40}]
+        jobs = [{"id": 1, "name": HALO, "conclusion": "failure", "html_url": "https://x/job/1"}]
+        run = {**run_dict(event="schedule"), "display_title": ca.WEEKLY_TITLE}
+        api = LastRanApi([], run=run, jobs=jobs, logs={1: HALO_LOG})
+        api._runs = weekly
+        api._run_jobs = {"201": []}
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("since the previous weekly run (https://x/runs/201)", body)
+        self.assertNotIn("last ran", body)
+        self.assertNotIn("ran in none", body)
+        self.assertNotIn("last green run of `", body)
+        self.assertNotIn(201, api.read)
 
 
 MAIN = "b" * 40          # main, where the group starts

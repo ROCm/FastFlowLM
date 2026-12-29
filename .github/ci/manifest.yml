@@ -117,6 +117,10 @@ rules:
   # entry's run runs it. A push to main runs main's copy before the push,
   # the nightly and summary main's own, and any failure of it skips nothing.
   - {paths: [".github/script/ci/push_carry.py"], impact: ci-unit}
+  # The HIPEP full-tier cadence: no pull request's or merge queue entry's
+  # run runs it. The nightly and a release run their own copy, and any
+  # failure of it runs the STX Halo's full tier.
+  - {paths: [".github/script/ci/hipep_cadence.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
@@ -796,6 +800,35 @@ switches:
     observe_until: "2027-01-11"
     delete_by: "2027-01-25"
     note: "own or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Linux and Test Windows models-from-source when every models-from-source input the change touches is a shared one (the command line, src/CMakeLists.txt and CMakePresets.json lines that do not name the source build, third_party, the codecs' CMake files, the Windows dependencies, the build and test CI without such lines) and it adds no model, changes no job on their path and lists none of their models; their builds still run, and the nightly runs both. always: every run whose source output is true runs them, as before. Roll back (always) after any nightly models-from-source failure whose first bad commit had only a shared trigger"
+    owner: zaneni6
+  # The nightly runs the STX Halo's Test Windows HIPEP full tier (every
+  # oga-hipep model, then its bench: 5 to 7 hours) only when it is due
+  # (build-and-test.yml's "HIPEP full-tier cadence", hipep_cadence.py;
+  # hipep-machines.json full-every-days 7): its last full run is 7 days
+  # old, less half a day, or since it the hip-ep and OGA runtime, an
+  # oga-hipep catalog entry only the Halo holds, or a change the Halo would
+  # test on the pr tier came. The shared runners' panel (npu-runners) runs
+  # every night, and a dispatch with tier full runs the Halo's full tier
+  # whatever the cadence says. Observed four weeks, not two (test_switches.py
+  # LONG_OBSERVE): what it delays shows on the weekly full tier, which two
+  # weeks would see twice. Re-measure then: the failures only the Halo's
+  # full tier found and how long after their first bad commit, its failures
+  # on the weekly night, and the nights each trigger fired. halo86's AMD
+  # driver auto-update stays off (#1680): a break of the Halo itself that
+  # fails cases counts as a full run, so it now shows weekly, or on the
+  # next pull request that needs the standby Halo.
+  # The dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+28, +42 days). Rollback: gh
+  # variable set CI_HALO_FULL -R ROCm/FastFlowLM --body nightly (or delete
+  # full-every-days from hipep-machines.json).
+  CI_HALO_FULL:
+    values: [cadence, nightly]
+    default: cadence
+    legacy: nightly
+    activated: "2026-12-28"
+    observe_until: "2027-01-25"
+    delete_by: "2027-02-08"
+    note: "cadence or unset (anything but nightly): the nightly runs a HIPEP kind's full tier (the STX Halo's) every full-every-days (7) days, less half a day, and the night after a change to src/common/oga/ or src/include/oga/, to an oga-hipep catalog entry larger than every other kind holds, or that the kind would test on the pr tier (changes.py as a push, hipep_machines.py standby), since its last full run; cancelled, skipped and lost-runner runs and one that failed before its Test step count as not run (a failed case, whatever broke it, counts as run), and any error runs it; a release warns when that run is more than 2 days old; a dispatch, the weekly run, pull requests, the merge queue and pushes are unchanged. nightly: the step is skipped and the full tier runs every night, as before. Roll back (nightly) after a failure only the Halo's full tier found more than a day after its first bad commit, or when a release cannot wait for a fresh full-tier run"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

@@ -25,10 +25,15 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # models on the GPU through hip-ep. Test Windows HIPEP runs the chat, api and
 # shutdown suites on the oga-hipep models from the same zip, on each kind of
 # machine in .github/hipep-machines.json: whichever shared NPU runner
-# labelled oga-hipep (STX, Krackan or STX Halo) is free, and an STX Halo of
-# its own, beside the NPU tests, on standby: it runs every model nightly, and
-# a pull request only when the shared runners cannot test it (new weights, or
-# a model larger than they hold). Test Windows XRT tests the NPU models.
+# labelled oga-hipep (STX, Krackan or STX Halo) is free, which tests the pr
+# tier's panel every night, and an STX Halo of its own, beside the NPU
+# tests, on standby: it runs every model on the full tier every 7 days
+# (full-every-days), and on the nightly after a change to the hip-ep and OGA
+# runtime, to an oga-hipep catalog entry only it holds, or that it would
+# test on the pr tier (changes' "HIPEP full-tier cadence", CI_HALO_FULL),
+# and a pull request only when the shared runners cannot test it (new
+# weights, or a model larger than they hold). Test Windows XRT tests the
+# NPU models.
 # HIPEP runs on the nightly and a dispatch, and when a change reaches an
 # oga-hipep model (the backend, its catalog entries, the frontend of a family
 # that has one, the chat, api and shutdown tests, and the shared code and CI
@@ -42,7 +47,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #
 # Tiers (.github/script/npu_test/plan.py): pull requests, merge queue entries
 # and pushes run the pr tier, one model per engine family plus every model of
-# a family the change touches; the nightly run tests every model. A pull
+# a family the change touches; the nightly run tests every model (the STX
+# Halo's oga-hipep models every 7 days, above). A pull
 # request or a merge queue entry touches a family in full only through its
 # catalog entries (a new model's among them), a changed test's suite or, for
 # a draft family of two kinds of drafter, any of its code or kernels: a
@@ -108,7 +114,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # the pr tier and 360 on the full one, which runs every model and every d3
 # size and may first download tens of GB of weights. Test Windows HIPEP gets
 # 180 more on the full tier, where it benches its models after the suites
-# (its "Bench" step; the hipep-bench-windows-hipep-<id> artifact).
+# (its "Bench" step; the hipep-bench-windows-hipep-<id> artifact): the STX
+# Halo's full tier, so a nightly benches only when that tier is due (the
+# "HIPEP full-tier cadence"), weekly or after a change that needs it.
 #
 # A dispatch can name the models to test (models, e.g. qwen3.5-oga-hipep:9b):
 # every test job then runs only those, so a package without them runs
@@ -574,7 +582,9 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     # actions: read: devkit_swap.py verify and check read the manifests of
-    # the Build and Test run a swap commit names (release.yml grants it).
+    # the Build and Test run a swap commit names (release.yml grants it), and
+    # "HIPEP full-tier cadence" the nightlies' runs and jobs; the check-run
+    # annotations it reads need no checks: read in a public repository.
     # pull-requests: read: the NPU judge of a merge queue entry reads its
     # pull request's head, to find that pull request's own runs (release.yml
     # grants it too). issues: read: the NPU scope reads the issues a pull
@@ -1436,6 +1446,53 @@ jobs:
           retention-days: 30
           overwrite: true
 
+      # The HIPEP full-tier cadence (hipep_cadence.py has the rules): on the
+      # nightly (its cron; not the weekly packaging run), whether the HIPEP
+      # kinds with full-every-days in .github/hipep-machines.json (the STX
+      # Halo, every 7 days) run their full tier tonight: due when the newest
+      # earlier nightly that ran it to an end (its Test step ended; not
+      # cancelled, skipped, failed before that step or a lost runner; a failed
+      # case counts, whatever broke it) is full-every-days old, less half a
+      # day, or when since its commit the hip-ep and OGA runtime
+      # (src/common/oga/, src/include/oga/) changed, an oga-hipep catalog
+      # entry only that kind holds changed, or a change it would test on the
+      # pr tier came (as a push's changes.py and hipep_machines.py standby
+      # decide it). Not due, "Pick HIPEP machines" leaves the kind out (due
+      # "false"), and this step's summary says when it last ran and when it
+      # runs next. The Halo's job took 5 to 7 hours of every nightly and the
+      # nightly's verdict waited for it; the shared runners' panel still runs
+      # every night. On a release (release.yml's call) it only warns when that
+      # full tier last ran more than 2 days ago, since the tag's run tests the
+      # pr tier's panel alone. The checkout's copy runs (the nightly's is
+      # main's, a release's the tag's), with python3 -I; it reads the
+      # nightlies' runs and jobs (this job's actions: read), a failed job's
+      # check-run annotations (a public repository's need no checks: read; on
+      # a private copy that call fails, and the full tier runs) and git in
+      # this clone. Never fails the job: an error, a crash or the time limit
+      # leave due "true" or empty, and the full tier runs; an error says so in
+      # a warning (title "HIPEP full-tier cadence"), as failing open costs the
+      # night's savings.
+      #
+      # CI_HALO_FULL (repository variable) is the switch: unset or
+      # "cadence" decides as above; "nightly" skips this step, and the full
+      # tier runs every night, as before. Values cadence|nightly, default
+      # cadence, legacy nightly; its dates and when to roll it back are in
+      # .github/ci/manifest.yml. Deleting full-every-days from
+      # hipep-machines.json does the same.
+      - name: HIPEP full-tier cadence
+        id: halo-cadence
+        if: >-
+          ((github.event_name == 'schedule' && github.event.schedule == '17 6 * * *') || inputs.release)
+          && vars.CI_HALO_FULL != 'nightly'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.release && 'release' || 'nightly' }}
+        run: >-
+          python3 -I .github/script/ci/hipep_cadence.py --repository "${GITHUB_REPOSITORY}"
+          --run-id "${GITHUB_RUN_ID}" --mode "${MODE}" --github-output --summary "${GITHUB_STEP_SUMMARY}"
+
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
       # Halo) runs below the full tier only when the others cannot test the
@@ -1453,7 +1510,13 @@ jobs:
       # or NPU test code its pull request's run tested on the NPU, only:
       # "Judge the NPU tests from main's copy"): the kinds the queue's rule
       # runs had nothing to test there that the pull request's run did not,
-      # and the push cannot tell such a run apart.
+      # and the push cannot tell such a run apart. On the nightly, a kind
+      # with full-every-days whose full tier is not due (the cadence step
+      # above: due "false") sits it out (--cadence-due false, with that
+      # step's note), unless no other kind would run. CADENCE_DUE is empty on
+      # every other event: a dispatch (tier full too), a release, the weekly
+      # run, a pull request, the merge queue and a push run every kind they
+      # pick, as before.
       - name: Pick HIPEP machines
         id: hipep
         env:
@@ -1462,6 +1525,10 @@ jobs:
           QUEUE_TESTED: >-
             ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
             && steps.provenance.outputs.tested == 'true' && vars.CI_PUSH_RETEST != 'true' }}
+          CADENCE_DUE: >-
+            ${{ github.event_name == 'schedule' && github.event.schedule == '17 6 * * *'
+            && steps.halo-cadence.outputs.due || '' }}
+          CADENCE_NOTE: ${{ steps.halo-cadence.outputs.note }}
           TIER: ${{ steps.detect.outputs.tier }}
           CHANGED: ${{ steps.detect.outputs.hipep-models }}
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
@@ -1485,8 +1552,10 @@ jobs:
           mq=()
           if [ "${MERGE_QUEUE}" = "true" ]; then mq=(--merge-queue); fi
           if [ "${QUEUE_TESTED}" = "true" ]; then mq=(--queue-tested); fi
+          cadence=()
+          if [ "${CADENCE_DUE}" = "false" ]; then cadence=(--cadence-due false --cadence-note "${CADENCE_NOTE}"); fi
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
-            --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" "${mq[@]}" --github-output
+            --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" "${mq[@]}" "${cadence[@]}" --github-output
 
       # The carried push (see "Carried push" at the top; push_carry.py judge
       # has the rules): on a bypass push (provenance's bypass, which is
@@ -3891,9 +3960,13 @@ jobs:
   # oga-hipep model of each GPU family the change touches (hipep-families:
   # its frontend, an oga-hipep file naming it, its catalog entries). The
   # nightly tests the panel, one model per family (PR_GPU in
-  # npu_test/plan.py), and the full tier every one, where the kind's max-tier
-  # allows (the shared runners test the panel); so does a run whose changed
-  # files are unknown (a release's tag).
+  # npu_test/plan.py), on the shared runners (their max-tier) every night,
+  # and every model, the full tier, on the STX Halo when that is due: every
+  # 7 days (full-every-days), and the night after a change to the hip-ep and
+  # OGA runtime, to an oga-hipep catalog entry only it holds, or that it
+  # would test on the pr tier (changes' "HIPEP full-tier cadence"); a
+  # dispatch with tier full runs it whatever the cadence says. A run whose
+  # changed files are unknown (a release's tag) tests the panel.
   # An oga-hipep entry edited without new weights counts its family as
   # touched (hipep-families), which runs that family's smallest model; one with
   # new weights (hipep-models: added, republished or moved onto the GPU)
@@ -4031,11 +4104,15 @@ jobs:
           # This is on the matrix, so both HIPEP machine kinds (stx-halo when
           # it runs, and npu-runners) are primary; that is intended.
           primary-variant: "true"
-      # The full tier (the nightly) then benches the models it tested, each
-      # with `flm bench` and flm's defaults (1k to 32k tokens of context,
-      # two iterations), so every night leaves each oga-hipep model's TTFT,
-      # prefill and decoding speeds on this machine, to compare with another
-      # day's or another OS's (npu_test/bench.py runs the same on Linux).
+      # The full tier then benches the models it tested, each with `flm
+      # bench` and flm's defaults (1k to 32k tokens of context, two
+      # iterations), so each full-tier run leaves every oga-hipep model's
+      # TTFT, prefill and decoding speeds on this machine, to compare with
+      # another week's or another OS's (npu_test/bench.py runs the same on
+      # Linux). That is the STX Halo's job, whose full tier the nightly runs
+      # every 7 days and after a change that needs it (changes' "HIPEP
+      # full-tier cadence"), so the bench is weekly; nothing reads its
+      # artifact automatically (kept 45 days: about six weekly runs).
       # Whatever the suites' verdict, since the numbers do not depend on it;
       # and a bench that fails or runs out of time only warns: this is no
       # test. The script stops at 165 minutes, inside the step's 175 and the
@@ -4070,8 +4147,10 @@ jobs:
             [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, (Get-Content $summary -Raw -Encoding UTF8) + "`n", [System.Text.UTF8Encoding]::new($false))
           }
           exit $code
-      # Kept 90 days, not the report's 30: a regression is looked for across
-      # weeks. An upload that fails must not fail the job either.
+      # Asks for 90 days, not the report's 30: a regression is looked for
+      # across weeks. The repository keeps artifacts 45 days at most (GitHub
+      # warns, and uses 45): about six of the weekly full-tier runs. An
+      # upload that fails must not fail the job either.
       - name: Upload bench results
         if: ${{ !cancelled() && steps.bench.outcome != 'skipped' }}
         continue-on-error: true

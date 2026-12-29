@@ -52,13 +52,16 @@ OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28
 # Switches observed longer, and for how many days: CI_PRESSURE_WIN_HAMMER
 # leaves a pull request's and a push's Windows pressure hammer to the
-# nightly and the Sunday soak, which two weeks would see only twice
-# (manifest.yml says when to roll it back); the NPU scope's CI_WIN_HRX_GATE,
-# CI_WIN_XRT_GATE and CI_HRX_REST leave Windows HRX, a pull request's
-# Windows XRT and the non-chat suites of runs they cannot reach to the
-# nightly (and the queue), whose few failures a week need four weeks to
-# show. Each keeps LIFETIME_DAYS - OBSERVE_DAYS after its observation.
-LONG_OBSERVE = {"CI_PRESSURE_WIN_HAMMER": 28, "CI_WIN_HRX_GATE": 28, "CI_WIN_XRT_GATE": 28, "CI_HRX_REST": 28}
+# nightly and the Sunday soak, which two weeks would see only twice; the
+# NPU scope's CI_WIN_HRX_GATE, CI_WIN_XRT_GATE and CI_HRX_REST leave Windows
+# HRX, a pull request's Windows XRT and the non-chat suites of runs they
+# cannot reach to the nightly (and the queue), whose few failures a week
+# need four weeks to show; and CI_HALO_FULL the STX Halo's full tier to a
+# weekly nightly, which two weeks would see twice (manifest.yml says when
+# to roll each back). Each keeps LIFETIME_DAYS - OBSERVE_DAYS after its
+# observation.
+LONG_OBSERVE = {"CI_PRESSURE_WIN_HAMMER": 28, "CI_WIN_HRX_GATE": 28, "CI_WIN_XRT_GATE": 28, "CI_HRX_REST": 28,
+                "CI_HALO_FULL": 28}
 WARN_DAYS = 7
 VARS = re.compile(r"\bvars\.([A-Z][A-Z0-9_]*)\b")
 

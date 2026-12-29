@@ -111,7 +111,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              changed files unknown or none, a catalog that cannot be compared
              or whose fields every entry reads: hipep_full), when it then
              tests the whole GPU panel; and on every other event: the nightly
-             tests the panel and the full tier
+             tests the panel and the full tier (the STX Halo's every 7 days,
+             or the night after a change that needs it)
   hipep_core_only
              the smoke model when it runs only as a stand-in for shared code
              (hipep_smoke, and no touched family's model is it): Test Windows
@@ -1259,6 +1260,12 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # every Windows job runs and the nightly runs as without it. The CI unit
     # tests test it.
     r"|\.github/script/ci/push_carry\.py$"
+    # The HIPEP full-tier cadence (Build and Test's step of that name): no
+    # pull request's or merge queue entry's run runs the script; the
+    # nightly and a release run their own copy, and when it fails the STX
+    # Halo runs its full tier and a release warns of nothing. The CI unit
+    # tests test it.
+    r"|\.github/script/ci/hipep_cadence\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
@@ -1831,11 +1838,15 @@ GPU_ONLY_SUITES = {"shutdown"}
 # backend's own code (GPU_BACKEND_CODE) and its suites' tests
 # (gpu_suite_test). Of two smallest models of a family the one with more
 # features is the pick (gpu_features). The whole GPU panel
-# (npu_test plan.py PR_GPU) and the full tier are the nightly's, and a
-# change whose reach is not known file by file still runs the panel (files
-# unknown or none, as a release's tag; a catalog that cannot be compared or
-# whose fields every entry reads: hipep_full): a fault that shows on one
-# large model only is found there.
+# (npu_test plan.py PR_GPU) is the nightly's, the full tier the nightly's on
+# the STX Halo's cadence (every 7 days, and the night after a change to the
+# oga-hipep backend, to an entry only the Halo holds, or that the Halo would
+# test here: build-and-test.yml's "HIPEP full-tier cadence" decides the
+# changes since its last full run as a push), and a change whose reach is
+# not known file by file still runs the panel (files unknown or none, as a
+# release's tag; a catalog that cannot be compared or whose fields every
+# entry reads: hipep_full): a fault that shows on one large model only is
+# found there, within a week.
 HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
