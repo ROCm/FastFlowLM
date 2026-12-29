@@ -50,7 +50,17 @@ jobs:
           cat /etc/os-release || true
           ldd --version | head -n 1 || true
           ls -la /dev/kfd /dev/dri 2>&1 || true
-          ldconfig -p | grep -E 'libamdhip64|libhipblaslt' || true
+          # ROCm needs read and write access to /dev/kfd (group render). A runner service keeps the
+          # groups it started with, so restart it after adding its account to the group.
+          if [ ! -e /dev/kfd ]; then
+            echo "::warning::/dev/kfd is missing: the amdgpu kernel driver's KFD is not loaded."
+          elif [ ! -r /dev/kfd ] || [ ! -w /dev/kfd ]; then
+            echo "::warning::The runner account cannot use /dev/kfd: add it to group render and restart the runner service."
+          fi
+          # ldconfig is in /sbin, which is not on the runner's PATH.
+          /sbin/ldconfig -p | grep -E 'libamdhip64|libhipblaslt|libhsa-runtime64' || true
+          ls -d /opt/rocm* 2>&1 || true
+          command -v curl dpkg-deb || true
 
       - name: Download Linux XRT portable
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -65,12 +75,71 @@ jobs:
           kind: portable
           path: package
 
+      # flm's hip-ep package needs ROCm's HIP runtime (libamdhip64.so.7) but does not ship it: users
+      # install ROCm 7.2.2 on Ubuntu 24.04 (docs/docs/instructions/cli.md). When the runner's loader
+      # already knows a libamdhip64.so.7, the test uses it, as a user's flm would. Otherwise this
+      # unpacks only the HIP runtime from AMD's ROCm 7.2.2 apt repo into runner.temp (no sudo, no
+      # package scripts) and puts it on LD_LIBRARY_PATH for the test. flm still installs hip-ep.
+      # Never a whole /opt/rocm*/lib: LD_LIBRARY_PATH comes before hip-ep's own RUNPATH, so ROCm's
+      # hipBLASLt libraries (librocroller) would replace the package's.
+      - name: Provide the ROCm HIP runtime
+        run: |
+          set -euo pipefail
+          # No grep -q or -m: under pipefail, ldconfig could then die of SIGPIPE on a match.
+          registered=$(/sbin/ldconfig -p | grep 'libamdhip64\.so\.7 ' || true)
+          if [ -n "${registered}" ]; then
+            file=$(readlink -f "$(sed -n '1s/.*=> //p' <<<"${registered}")")
+            echo "Using the runner's HIP runtime: ${file}"
+            case "${file##*/}" in
+              libamdhip64.so.7.2.*) ;;
+              *) echo "::warning::The runner's HIP runtime is ${file##*/}, not the ROCm 7.2 the docs name for Ubuntu 24.04." ;;
+            esac
+            exit 0
+          fi
+          for dir in /opt/rocm/lib /opt/rocm-7.*/lib; do
+            if [ -e "${dir}/libamdhip64.so.7" ]; then
+              echo "::warning::${dir} has libamdhip64.so.7, but the loader does not know it (add the directory to /etc/ld.so.conf.d and run ldconfig). Using the pinned runtime instead."
+            fi
+          done
+          # HIP, ROCr, comgr (hip-ep's librocroller links it, and HIP loads it by name) and
+          # rocprofiler-register, with the SHA-256 that ROCm 7.2.2's signed noble index gives for
+          # each (dists/noble/InRelease, key CA8BB4727A47B4D09B4EE8969386B48A1A693C5C, then
+          # main/binary-amd64/Packages). Move them with the hip-ep pin in
+          # src/common/oga/oga_runtime_install_linux.cpp and the ROCm version in cli.md and README.md.
+          root="${RUNNER_TEMP}/rocm"
+          mkdir -p "${root}/debs"
+          while read -r sha256 file; do
+            deb="${root}/debs/${file##*/}"
+            curl -fsSL --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors -o "${deb}" \
+              "https://repo.radeon.com/rocm/apt/7.2.2/pool/main/${file}"
+            echo "${sha256}  ${deb}" | sha256sum -c --strict -
+            dpkg-deb -x "${deb}" "${root}"
+          done <<'EOF'
+          01bce1ae638946b17e3da45251c6a244659b00e2cfda17f94b1dd2bbad699f95 h/hip-runtime-amd7.2.2/hip-runtime-amd7.2.2_7.2.53211.70202-86~24.04_amd64.deb
+          3574eb52e9e2366d1bf0036797d3b0510fd238621b614ac325fcfe7c1785ee13 h/hsa-rocr7.2.2/hsa-rocr7.2.2_1.18.0.70202-86~24.04_amd64.deb
+          3e6bf12b83eec1c59fb5a6366bc7899959197ed0c1aa5520bcdc5190da350b60 c/comgr7.2.2/comgr7.2.2_3.0.0.70202-86~24.04_amd64.deb
+          f73b6e97a30150e1b797fb6a4669acc1042fe7b981685bb0d30185e9e933854e r/rocprofiler-register7.2.2/rocprofiler-register7.2.2_0.6.0.70202-86~24.04_amd64.deb
+          EOF
+          lib="${root}/opt/rocm-7.2.2/lib"
+          ld_path="${lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          # Name the system libraries the runtime needs that this runner lacks (libnuma, libelf,
+          # libdrm_amdgpu, zlib, zstd) here, not at model load.
+          deps=$(LD_LIBRARY_PATH="${ld_path}" ldd "${lib}/libamdhip64.so.7" "${lib}/libamd_comgr.so.3")
+          if grep 'not found' <<<"${deps}"; then
+            echo "::error::The ROCm 7.2.2 runtime needs the libraries above, which this runner lacks."
+            exit 1
+          fi
+          echo "Using the pinned HIP runtime: ${lib}"
+          echo "LD_LIBRARY_PATH=${ld_path}" >> "$GITHUB_ENV"
+
       - name: Test oga-hipep on Linux
         uses: ./.github/actions/npu-test
         env:
           # The runner user's home is a small NFS quota: install hip-ep (about 3 GiB with its zip)
           # on the runner's own disk, from scratch every run, as a new user would.
           XDG_DATA_HOME: ${{ runner.temp }}/xdg-data
+          # Likewise ROCm's cache of compiled GPU code (comgr, about 60 MB), by default in ~/.cache.
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: linux-hipep-smoke
