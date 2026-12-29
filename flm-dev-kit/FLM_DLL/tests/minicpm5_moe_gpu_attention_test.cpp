@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
     }
 
     bool ok = true;
-    for (int head_begin : {4, 12, 16, 20, 28}) ok &= check(*gpu, desc, 256, 512, 4096, head_begin, 1.0f);
+    for (int head_begin : {0, 4, 12, 16, 20, 28}) ok &= check(*gpu, desc, 256, 512, 4096, head_begin, 1.0f);
     ok &= check(*gpu, desc, 1, 0, 4096, 16, 1.0f);          // one token
     ok &= check(*gpu, desc, 100, 0, 4096, 16, 1.0f);        // a chunk that ends inside a block
     ok &= check(*gpu, desc, 1000, 1, 4096, 8, 1.0f);        // and starts inside one
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
     for (int L : {31, 32, 33, 127, 128, 129}) ok &= check(*gpu, desc, L, 0, 4096, 16, 1.0f, &none);   // around the block sizes
     for (int L : {127, 128, 129}) ok &= check(*gpu, desc, L, 1983, 4096, 16, 1.0f, &none);
     for (int pos0 : {31, 32, 33, 63, 64, 65, 4095}) ok &= check(*gpu, desc, 130, pos0, 8192, 16, 1.0f, &none);
-    for (int head_begin : {1, 13, 18, 31}) ok &= check(*gpu, desc, 129, 1983, 4096, head_begin, 1.0f, &none);
+    for (int head_begin : {0, 1, 13, 18, 31}) ok &= check(*gpu, desc, 129, 1983, 4096, head_begin, 1.0f, &none);
     for (float q_scale : {0.0f, 0.1f, 16.0f, 256.0f}) ok &= check(*gpu, desc, 257, 4095, 8192, 16, q_scale, &none);   // all keys alike .. one key
     // V stays within fp16: the kernel's P V needs that
     const extremes extreme[] = {{10000.0f, 1.0f, 1.0f}, {0.001f, 1.0f, 1.0f}, {1.0f, 30.0f, 1.0f}, {1.0f, 1.0f, 1000.0f}, {10.0f, 10.0f, 100.0f}};
