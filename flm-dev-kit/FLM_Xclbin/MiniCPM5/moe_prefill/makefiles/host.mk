@@ -8,6 +8,9 @@ CXX_FLAGS += -Ihost -Ibuild/kernel -I$(HOST_COMMON_DIR) -I/opt/xilinx/xrt/includ
 LDFLAGS := -L/opt/xilinx/xrt/lib -L$(HOST_COMMON_DIR) -lxrt_coreutil $(HOST_COMMON_DIR)/../../../src/lib/xrt/libaiebu.a
 LDFLAGS += -fopenmp
 
+.PHONY: host
+host: run.exe
+
 run.exe: build/host/test_moe.o
 	$(CXX) $(CXX_FLAGS) $^ -o $@ $(LDFLAGS)
 

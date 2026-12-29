@@ -1,11 +1,10 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-# Dedicated 16-channel Q4_K routed MoE prefill kernel for Qwen4-35B-A3B.
+# Dedicated 16-channel Q4_K routed MoE prefill kernel for MiniCPM5-15B-A2.5B.
 #
 #   make kernel     build/kernel/moe_e.o build/kernel/moe_o.o
-#   make bitstream  build/xclbins/q4m_moe.xclbin
-#   make host       run.exe
+#   make bitstream  build/xclbins/mc5_moe.xclbin
 
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 ENABLE_CHESSCC ?= 0
@@ -26,11 +25,10 @@ KERNEL_SRCS := $(wildcard kernel/*.h kernel/*.hpp kernel/*.cc)
 IRON_SRC := $(wildcard iron/*.py)
 XCLBIN := build/xclbins/mc5_moe.xclbin
 
-.PHONY: all kernel bitstream host clean_all
+.PHONY: all kernel bitstream clean_all
 all: $(XCLBIN)
 kernel: $(KERNEL_OBJS)
 bitstream: $(XCLBIN)
-host: run.exe
 
 $(LAYOUT_H): iron/layout.py
 	mkdir -p $(@D)
@@ -59,4 +57,4 @@ $(XCLBIN): build/xclbin_work/mc5_moe.xclbin
 include makefiles/host.mk
 
 clean_all:
-	-rm -rf build run.exe
+	-rm -rf build
