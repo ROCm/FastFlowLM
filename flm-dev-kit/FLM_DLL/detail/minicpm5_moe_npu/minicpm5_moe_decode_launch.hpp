@@ -216,6 +216,16 @@ struct decode_launch {
     }
 
     xrt::run& run_of(const char* name) { return switches.at(name).run; }
+
+    xrt::run create_run(const char* name) {
+        auto& s = switches.at(name);
+        xrt::run r(*s.kernel);
+        r.set_arg(0, 3);
+        r.set_arg(1, 0);
+        r.set_arg(2, 0);
+        r.set_arg(s.arg, s.pkt);
+        return r;
+    }
 };
 
 #else

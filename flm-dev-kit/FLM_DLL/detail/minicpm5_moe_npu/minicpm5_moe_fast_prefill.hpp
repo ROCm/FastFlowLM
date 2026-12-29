@@ -1296,7 +1296,7 @@ private:
         std::unique_ptr<xrt::module> mod;
         std::unique_ptr<xrt::kernel> kernel;
         xrt::bo pkt;
-        xrt::run run;
+        int arg = 3;
     };
     struct mm_cache_entry {
         npu_app kvqg, o, dense_ug, dense_dn, shexp_ug, shexp_dn;
@@ -1347,7 +1347,15 @@ private:
         }
     }
 
-    xrt::run& sw_run(const char* name) { return sws.at(name).run; }
+    xrt::run sw_run(const char* name) {
+        auto& s = sws.at(name);
+        xrt::run r(*s.kernel);
+        r.set_arg(0, 3);
+        r.set_arg(1, 0);
+        r.set_arg(2, 0);
+        r.set_arg(s.arg, s.pkt);
+        return r;
+    }
 
     bool load_switches(const std::string& path) {
         std::ifstream f(path, std::ios::binary);
@@ -1387,14 +1395,10 @@ private:
             s.mod = std::make_unique<xrt::module>(*s.elf);
             s.kernel = std::make_unique<xrt::kernel>(xrt::ext::kernel(*ctx, *s.mod, "MLIR_AIE"));
             const int arg = 3 + e.arg;
+            s.arg = arg;
             s.pkt = xrt::bo(*dev, std::max<size_t>(e.pb, 4), XRT_BO_FLAGS_HOST_ONLY, s.kernel->group_id(arg));
             if (e.pb) std::memcpy(s.pkt.map<void*>(), pkt.data(), e.pb);
             s.pkt.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-            s.run = xrt::run(*s.kernel);
-            s.run.set_arg(0, 3);
-            s.run.set_arg(1, 0);
-            s.run.set_arg(2, 0);
-            s.run.set_arg(arg, s.pkt);
             sws.emplace(e.name, std::move(s));
         }
         return sws.count("cold_mm") && sws.count("mm_then_attn") && sws.count("attn_then_mm")

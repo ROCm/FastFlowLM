@@ -104,16 +104,17 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
 #if !defined(FLM_USE_HRX)
     if (decode_sw.ready) {
         // Warm decode window: moe_layer just ran under array_lock, so array is already in moe state.
+        // Windows XRT forbids sharing one xrt::run across multiple xrt::runlists, so create fresh runs per list.
         lm_head_runlist.reset();
-        lm_head_runlist.add(decode_sw.run_of("moe_then_lm"));
-        lm_head_runlist.add(lm_head_run);
-        lm_head_runlist.add(decode_sw.run_of("lm_then_moe"));
+        lm_head_runlist.add(decode_sw.create_run("moe_then_lm"));
+        lm_head_runlist.add(lm_head.create_run(logits, lm_head_weights, lm_x));
+        lm_head_runlist.add(decode_sw.create_run("lm_then_moe"));
         // Cold window (right after prefill_overlay): initialize ctrlpkt routing first.
         lm_head_cold_runlist.reset();
-        lm_head_cold_runlist.add(decode_sw.run_of("cold_moe"));
-        lm_head_cold_runlist.add(decode_sw.run_of("moe_then_lm"));
-        lm_head_cold_runlist.add(lm_head_run);
-        lm_head_cold_runlist.add(decode_sw.run_of("lm_then_moe"));
+        lm_head_cold_runlist.add(decode_sw.create_run("cold_moe"));
+        lm_head_cold_runlist.add(decode_sw.create_run("moe_then_lm"));
+        lm_head_cold_runlist.add(lm_head.create_run(logits, lm_head_weights, lm_x));
+        lm_head_cold_runlist.add(decode_sw.create_run("lm_then_moe"));
     }
 #endif
 
@@ -205,19 +206,15 @@ void minicpm5_moe_npu::Impl::_prepare_slot(int L, int slot, bool with_lm) {
     layer_runlist[slot].reset();
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
         if (use_router_rtp) {
-#if !defined(FLM_USE_HRX)
-            layer_runlist[slot].add(router_rtp_runs[l]);
-#else
             layer_runlist[slot].add(router_rtp[l].create_run());
-#endif
         }
         layer_runlist[slot].add(_layer_app(l).create_run(x, proj_weights[l], rms_weights[l], rope_rms_weights[slot], kv_caches[l]));
     }
 #if !defined(FLM_USE_HRX)
     if (with_lm && decode_sw.ready) {
-        layer_runlist[slot].add(decode_sw.run_of("moe_then_lm"));
-        layer_runlist[slot].add(lm_head_x_run);
-        layer_runlist[slot].add(decode_sw.run_of("lm_then_moe"));
+        layer_runlist[slot].add(decode_sw.create_run("moe_then_lm"));
+        layer_runlist[slot].add(lm_head.create_run(logits, lm_head_weights, x));
+        layer_runlist[slot].add(decode_sw.create_run("lm_then_moe"));
         slot_has_lm[slot] = true;
     } else {
         slot_has_lm[slot] = false;
