@@ -43,7 +43,7 @@ public:
     /// A package directory: config.json, tokenizer.json, tokenizer_config.json, model.safetensors (with the vision
     /// tower and the audio encoder, or without either), and the xclbins of its folder.
     void load_model(const std::string& model_path, bool enable_preemption);
-    /// One `POST /v1/systemone` body -> 200 {"answers", "usage"}, or 422 {"detail": message} for what the package
+    /// One `POST /v1/systemone` body -> 200 {"model", "answers", "usage"}, or 422 {"detail": message} for what the package
     /// refuses (with its own message) and what this server refuses.
     DecisionReply system_one(const std::string& raw_body);
     void warmup();
