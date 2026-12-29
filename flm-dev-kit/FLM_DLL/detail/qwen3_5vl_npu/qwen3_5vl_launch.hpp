@@ -69,6 +69,10 @@
 #include <aiebu/aiebu.h>
 #endif
 
+// wait_for_completion(): backend-neutral terminal-state check. On XRT builds this header is not reached through
+// hrx_cpp.hpp, so include it directly for the qualified call in window() below.
+#include "npu_utils/runtime_wait.hpp"
+
 /// @brief the array to this process for a prefill on the switches (the same lock as the d3 and Inkling2 engines',
 ///        so they exclude each other). Warm switches rely on the array staying as the last launch left it, and
 ///        another process's context (a second FLM server on the same NPU) takes it at any command boundary: the
@@ -375,8 +379,12 @@ struct qwen3_5vl_launch {
     ///        mm's own state whatever ran on the array since the last one (it sets the lanes the control packets
     ///        rely on).
     template <class Mgr>
-    void window(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
-        submit(mgr, hops, back, cold).wait();
+    void window(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true,
+                const char* what = "control-packet window") {
+        // keep the runlist named so wait_for_completion can observe its state: hrx::runlist::wait() returns an error
+        // state instead of throwing, so a dropped result would let a failed window go unnoticed on HRX
+        runlist_t rl = submit(mgr, hops, back, cold);
+        flm::npu::wait_for_completion(rl, what);
     }
 
     /// @brief window() without the wait: the submitted runlist, for the caller to wait on

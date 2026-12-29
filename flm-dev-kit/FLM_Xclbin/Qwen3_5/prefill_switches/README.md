@@ -36,4 +36,6 @@ Sharing the NPU: as for d3, each array turn is one `xrt::runlist` (`qwen3_5vl_la
 the system-wide lock d3 and Inkling2 take (`qwen3_5vl_array_lock`: flock on `$TMPDIR/flm_d3_array.lock`, the named
 mutex `Global\flm_d3_array` on Windows) from its vision tower to its last layer.
 
-Not covered: HRX (the engine falls back to one context per kernel).
+HRX: covered (FastFlowLM PR #1734). Each array turn is one `hrx::runlist` (the same `qwen3_5vl_launch::window`
+path), waited on with `flm::npu::wait_for_completion` so a failed or timed-out window throws instead of being
+dropped, and the system-wide array lock is held on HRX too.

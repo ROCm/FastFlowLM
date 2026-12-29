@@ -1002,7 +1002,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             qwen3_5vl_launch::runlist_t rl = ll->submit(gemm_mgr, hops, nullptr);
             if (!ab_ahead) host_alpha_beta();
             PREFILL_PROF_TICK("linear:alpha_beta(overlapped)");
-            rl.wait();
+            flm::npu::wait_for_completion(rl, "linear_g_conv_mm window");
             // gm: the gate is first read by the gated norm, so it is synced under the delta net instead
             if (!gm) common_bufs->gate.sync_range_from_device_exact(0, gate_valid_bytes);
             PREFILL_PROF_TICK("linear:g+conv_mm+alpha_beta");
@@ -1292,7 +1292,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
             }
 #endif
-            ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
+            ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold, "conv_mm+deltanet window");
             // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
             if (host_conv_tail) {
                 const int nr = (int)desc->conv_kernel_size - 1;
@@ -1317,7 +1317,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             hops[0].runs.push_back(conv1d.create_run(conv_qkv, qkv, ssm_weights));
             hops[1].to = sw_to_gdn.c_str();
             hops[1].runs.push_back(deltanet.create_run(cache, conv_qkv, alpha_beta, common_bufs->after_mix));
-            ll->window(gemm_mgr, hops, sw_from_gdn.c_str());
+            ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), true, "conv1d+deltanet window");
             common_bufs->after_mix.sync_range_from_device_exact(0, after_mix_valid_bytes);
             PREFILL_PROF_TICK("linear:conv1d+deltanet");
         } else
@@ -2350,7 +2350,7 @@ struct qwen3_5vl_attn_block_prefill_context{
                 o_packed_c0 = true;
             }
 #endif
-            rl.wait();
+            flm::npu::wait_for_completion(rl, "attention window");
         } else
         mha(common_bufs->after_mix, q_bo, cache);
 
