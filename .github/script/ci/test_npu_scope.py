@@ -279,6 +279,325 @@ class DeciderRule(Fixture):
         self.assertEqual((outputs["win-hrx-runs"], outputs["source-tests"]), ("true", "true"))
 
 
+def catalog(**families) -> str:
+    """A model_list.json: family -> (tag, labels, asr) for one model each,
+    named after its family."""
+    models = {}
+    for family, (tag, labels, asr) in families.items():
+        models.setdefault(family, {})[tag] = {"name": family, "label": list(labels), "asr": asr,
+                                              "details": {"family": family}}
+    return json.dumps({"model_path": "models", "models": models}, indent=1) + "\n"
+
+
+CATALOG = catalog(qwen3=("0.6b", ("reasoning",), False), d3=("edge", ("decision",), False),
+                  gemma4e=("e2b", ("vision", "audio", "chat-transcription"), True),
+                  **{"whisper-v3": ("turbo", ("audio", "transcription"), True),
+                     "embed-gemma": ("300m", ("embeddings",), False),
+                     "qwen3-asr": ("1.7b", ("audio", "transcription"), True)})
+ALL_HRX = "chat,prefix_cache,embedding,rerank,tts,decision,asr"
+# A src/CMakeLists.txt with code of both HRX packages, of Linux HRX's and of
+# Windows HRX's alone (as platform_hunks.py reads it: UNIX, MSVC).
+REST_CMAKE = """cmake_minimum_required(VERSION 3.20)
+project(flm)
+add_executable(flm main.cpp)
+if(FLM_USE_HRX)
+  find_package(hrx CONFIG REQUIRED)
+else()
+  target_link_libraries(flm PRIVATE xrt_coreutil)
+endif()
+if(UNIX AND FLM_USE_HRX)
+  target_link_libraries(flm PRIVATE dl)
+endif()
+if(MSVC AND FLM_USE_HRX)
+  set_target_properties(hrx::hrx PROPERTIES MAP_IMPORTED_CONFIG_RELEASE Release)
+endif()
+"""
+REST_HANDLER = """void RestHandler::handle_chat() { chat(); }
+void RestHandler::handle_systemone(const std::string& raw_body) { decide(raw_body); }
+void RestHandler::retry() { log << decision.retry_after_s; }
+"""
+
+
+class HrxRest(Fixture):
+    """The HRX rest gate (hrx_rest, CI_HRX_REST): on a change that selects
+    every suite and touches no family beyond chat, no speech, no NPU
+    runtime, no HRX-only or Windows-only code, no non-chat endpoint and
+    none of the jobs it narrows, the HRX jobs run chat alone and Test
+    Windows XRT leaves out the non-chat suites, unless the pull request
+    opts in."""
+
+    TREE = {"src/model_list.json": CATALOG, "src/CMakeLists.txt": REST_CMAKE,
+            "src/server/rest_handler.cpp": REST_HANDLER, "src/server/embedding_handler.cpp": "int embed;\n"}
+
+    def rest(self, head: str, event: str = "pull_request", api=None, **kw) -> tuple:
+        gates = [g for g in ns.GATES if g.variable == "CI_HRX_REST"]
+        kw = {"hrx_suites": ALL_HRX, **kw}
+        _, results, outputs = self.scope(head, event, gates=gates, api=api, **kw)
+        return (outputs["hrx-suites"], outputs["win-xrt-suites"]), results[0][1]
+
+    def test_a_chat_change(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 20; }\n"})
+        for event in ("pull_request", "merge_group", "push"):
+            with self.subTest(event=event):
+                got, verdict = self.rest(head, event)
+                self.assertEqual(got, ("chat", "chat,serving,prefix_cache,api,shutdown"))
+                self.assertTrue(verdict.cut)
+                self.assertTrue(verdict.notice.startswith("HRX rest part and Windows XRT's non-chat suites not run: "
+                                                          "the change selects every suite"))
+        # A family of chat models alone, as a model change's own family.
+        self.assertTrue(self.rest(head, families="qwen3", one_model_families="qwen3")[1].cut)
+        for event, kw in (("pull_request", {"same_repo": "false"}), ("schedule", {}), ("workflow_dispatch", {}),
+                          ("push", {"ref": "refs/tags/v1", "base": "", "release": "true"}),
+                          ("pull_request", {"hrx_rest": "always"}), ("pull_request", {"hrx_rest": "ALWAYS"})):
+            with self.subTest(event=event, **kw):
+                self.assertEqual(self.rest(head, event, **kw)[0], ("", ""))
+
+    def test_what_keeps_them(self):
+        server = {"src/server/server.cpp": "int serve() { return 21; }\n"}
+        for what, files, kw, words in (
+                ("a list of suites", server, {"suites": "chat,api"}, "selects its suites (chat,api)"),
+                ("HRX chat alone", server, {"hrx_suites": "chat"}, "not chat and more"),
+                ("no HRX chat", server, {"hrx_suites": "prefix_cache,asr"}, "not chat and more"),
+                ("staging", server, {"devkit_stage": "true"}, "(devkit-stage)"),
+                ("a new model", server, {"new_models": "qwen3:0.6b"}, "(new-models)"),
+                ("speech", server, {"asr_full": "true"}, "speech code (asr-full)"),
+                ("a Test models line", server, {"test_models_list": "qwen3:0.6b", "test_models": "qwen3:0.6b"},
+                 "Test models line"),
+                ("a line of no NPU model", server, {"test_models_list": "qwen3.5-oga-hipep:9b"}, "Test models line"),
+                ("families-only", server, {"families_only": "true", "families": "qwen3"}, "(families-only)"),
+                ("kernel models", server, {"kernel_models": "qwen3:0.6b"}, "(kernel-models)"),
+                ("a decision family", server, {"families": "qwen3,d3"}, "d3 is no chat family"),
+                ("an embedding family", server, {"one_model_families": "embed-gemma"}, "embed-gemma is no chat"),
+                ("a transcription family", server, {"one_model_families": "whisper-v3"}, "whisper-v3 is no chat"),
+                ("a labelled one", server, {"families": "qwen3-asr"}, "qwen3-asr is no chat"),
+                ("a family that hears audio", server, {"families": "gemma4e"}, "gemma4e hears audio"),
+                ("a family the catalog lacks", server, {"families": "zz"}, "zz has no entry in the head's catalog"),
+                ("the NPU runtime", {"src/include/npu_utils/npu_cmd.hpp": "x\n"}, {}, "reaches the NPU runtime"),
+                ("an engine swap", {"src/lib/hrx/libqwen3_npu.so": "x\n"}, {}, "reaches the NPU runtime"),
+                ("Windows code", server, {"windows": "true", "windows_variants": "win-xrt"}, "only a Windows package"),
+                ("no Windows answer", server, {"windows": ""}, "gave no Windows answer"),
+                ("the decider rule", {"src/server/server.cpp": "x\n", ".github/script/ci/changes.py": "x\n"}, {},
+                 "(the decider rule)")):
+            with self.subTest(what=what):
+                got, verdict = self.rest(self.change(files), **kw)
+                self.assertEqual(got, ("", ""), verdict.why)
+                self.assertFalse(verdict.cut)
+                self.assertIn(words, verdict.why)
+
+    def test_the_hrx_only_lines(self):
+        """FLM_USE_HRX code in a shared file (an HRX package's, Linux HRX's
+        or Windows HRX's alone; a condition that moves code into or out of
+        it) keeps every suite on every event it cuts on: the HRX jobs run
+        that code, and no XRT job does."""
+        for what, old, new, words in (
+                ("both HRX packages'", "find_package(hrx CONFIG", "find_package(hrx 2 CONFIG",
+                 "src/CMakeLists.txt:old:5 is code only an HRX package compiles (rule X)"),
+                ("Linux HRX's alone", "PRIVATE dl)", "PRIVATE dl rt)",
+                 "src/CMakeLists.txt:old:10 is code only an HRX package compiles (rule X)"),
+                ("Windows HRX's alone", "Release)", "RelWithDebInfo)",
+                 "src/CMakeLists.txt:old:13 is code only an HRX package compiles (rule X)"),
+                ("a condition", "if(UNIX AND FLM_USE_HRX)", "if(UNIX AND NOT FLM_USE_HRX)",
+                 "src/CMakeLists.txt: an edited condition moves code into or out of what only an HRX package "
+                 "compiles (old:10->new:10")):
+            head = self.change({"src/CMakeLists.txt": edit(REST_CMAKE, old, new)})
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(what=what, event=event):
+                    got, verdict = self.rest(head, event)
+                    self.assertEqual(got, ("", ""), verdict.why)
+                    self.assertIn(words, verdict.why)
+        # A shared or an XRT-only line is no HRX code.
+        for old, new in (("add_executable(flm main.cpp)", "add_executable(flm main.cpp x.cpp)"),
+                         ("xrt_coreutil", "xrt_core")):
+            with self.subTest(line=new):
+                self.assertTrue(self.rest(self.change({"src/CMakeLists.txt": edit(REST_CMAKE, old, new)}))[1].cut)
+        # A diff git cannot give counts as HRX code.
+        head = self.change({"src/CMakeLists.txt": edit(REST_CMAKE, "main.cpp)", "main.cpp y.cpp)")})
+        with mock.patch.object(changes.Git, "blobs", return_value=None):
+            self.assertIn("git cannot give the changed lines of the code files", self.rest(head)[1].why)
+
+    def test_its_jobs_and_the_npu_test_action(self):
+        """An edit of a job whose suites it narrows (an asr input of a rest
+        part) or of the npu-test action, which runs them, keeps every suite;
+        another job's does not."""
+        for what, files, words in (
+                ("Linux HRX's", {changes.BUILD_AND_TEST: edit(self.workflow, "          asr-expected-key: linux-hrx\n",
+                                                              "          asr-expected-key: linux-hrx2\n")},
+                 "job test-lin-hrx-portable changed, a job whose suites it would narrow"),
+                ("Windows HRX's", {changes.BUILD_AND_TEST: edit(self.workflow,
+                                                                "          asr-expected-key: windows-hrx\n",
+                                                                "          asr-expected-key: windows-hrx2\n")},
+                 "job test-win-hrx changed"),
+                ("Windows XRT's", {changes.BUILD_AND_TEST: edit(self.workflow, "          asr-expected-key: windows\n",
+                                                                "          asr-expected-key: windows2\n")},
+                 "job test-win-xrt changed"),
+                ("the npu-test action", {".github/actions/npu-test/action.yml": "changed\n"},
+                 ".github/actions/npu-test/action.yml is the npu-test action, which runs the suites it would "
+                 "leave out")):
+            with self.subTest(what=what):
+                got, verdict = self.rest(self.change(files))
+                self.assertEqual(got, ("", ""), verdict.why)
+                self.assertIn(words, verdict.why)
+        head = self.change({changes.BUILD_AND_TEST: edit(self.workflow, "      - name: Gate and verdict\n",
+                                                         "      - name: Gate and its verdict\n")})
+        self.assertTrue(self.rest(head)[1].cut)
+
+    def test_a_non_chat_endpoint(self):
+        for what, files, words in (
+                ("the embedding handler", {"src/server/embedding_handler.cpp": "int embed2;\n"},
+                 "src/server/embedding_handler.cpp serves a non-chat suite's endpoint"),
+                ("the rerank handler", {"src/server/rerank_handler.cpp": "int rerank;\n"},
+                 "src/server/rerank_handler.cpp serves a non-chat suite's endpoint"),
+                ("a decision line of the shared handler",
+                 {"src/server/rest_handler.cpp": edit(REST_HANDLER, "decide(raw_body)", "decide(raw_body, 2)")},
+                 "a changed line of src/server/rest_handler.cpp names a non-chat endpoint: -void "
+                 "RestHandler::handle_systemone")):
+            with self.subTest(what=what):
+                got, verdict = self.rest(self.change(files))
+                self.assertEqual(got, ("", ""), verdict.why)
+                self.assertIn(words, verdict.why)
+        # A chat line, or a "decision" that is no endpoint's, cuts.
+        for old, new in (("chat();", "chat(1);"), ("retry_after_s;", "retry_after_s + 1;")):
+            with self.subTest(line=new):
+                head = self.change({"src/server/rest_handler.cpp": edit(REST_HANDLER, old, new)})
+                self.assertTrue(self.rest(head)[1].cut)
+        head = self.change({"src/server/rest_handler.cpp": edit(REST_HANDLER, "chat();", "chat(2);")})
+        with mock.patch.object(changes.Git, "changed_lines", return_value=None):
+            self.assertIn("cannot be read, so they count as a non-chat endpoint's", self.rest(head)[1].why)
+
+    def test_an_opt_in(self):
+        """The label run-windows (in any case), an unread pull request, and a
+        description that closes an open ci-failure issue of a job it narrows
+        (a Windows XRT asr failure: the fix must run asr there) keep every
+        suite; an issue of a job it does not narrow, and a push, do not."""
+        server = {"src/server/server.cpp": "int serve() { return 23; }\n"}
+        head = self.change(server)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        body = Path(outside.name) / "fixes.md"
+        body.write_text("Fixes #1800\n", encoding="utf-8")
+
+        def failure(job: str, case: str = "asr/eval-en-long") -> dict:
+            found = issue(jobs=(job,))
+            found["body"] = found["body"].replace("`api/test_x.case`", f"`{case}`")
+            return found
+
+        for what, kw, api, words in (
+                ("the label", {"labels": "Run-Windows"}, None,
+                 "it opts in: the pull request has the label run-windows"),
+                ("an unread pull request", {"pr_read": ""}, None, "the changes job could not read its labels"),
+                ("an issue of Windows XRT", {"pr_body_file": str(body)},
+                 FakeIssues({1800: failure("Test Windows XRT")}),
+                 "closes #1800, an open ci-failure issue of Test Windows XRT"),
+                ("an issue of Linux HRX", {"pr_body_file": str(body)},
+                 FakeIssues({1800: failure("Test Linux HRX portable")}),
+                 "closes #1800, an open ci-failure issue of Test Linux HRX portable"),
+                ("an issue the API does not give", {"pr_body_file": str(body)}, FakeIssues({}),
+                 "which the GitHub API does not give")):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(what=what, event=event):
+                    got, verdict = self.rest(head, event, api=api, **kw)
+                    self.assertEqual(got, ("", ""), verdict.why)
+                    self.assertIn(words, verdict.why)
+        cut = self.rest(head, api=FakeIssues({1800: failure("Test Linux XRT portable")}), pr_body_file=str(body))[1]
+        self.assertTrue(cut.cut, cut.why)
+        self.assertIn("The label run-windows (then Re-run all jobs) runs them here.", cut.notice)
+        pushed = self.rest(head, "push", pr_read="")[1]
+        self.assertTrue(pushed.cut, pushed.why)
+        self.assertNotIn("run-windows", pushed.notice)
+
+    def test_a_catalog_it_cannot_read_runs_everything(self):
+        # Neither the head nor the checkout has one: the gate fails, and so
+        # its outputs are empty (every suite runs).
+        head = self.change({"src/server/server.cpp": "int serve() { return 22; }\n", "src/model_list.json": None})
+        got, verdict = self.rest(head, families="qwen3")
+        self.assertEqual(got, ("", ""))
+        self.assertIn("the gate failed (ValueError('src/model_list.json cannot be read'))", verdict.why)
+        # Without a family to look up, no catalog is read.
+        self.assertTrue(self.rest(head)[1].cut)
+
+    def test_the_real_catalog(self):
+        """The families that hear audio today, and the non-chat ones, from
+        src/model_list.json as the gate reads it."""
+        cat = changes.load_catalog((REPO / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        families = {changes.family_of(e) for e in cat.values()}
+        audio = {f for f in families if (ns.family_kind(f, cat) or "").endswith("hears audio (the asr suite tests "
+                                                                                  "its speech)")}
+        self.assertEqual(audio, {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-12b"})
+        for family in ("d3", "d1", "whisper-v3", "r2t2", "qwen3-asr", "embed-gemma", "qwen3-reranker", "qwen3-tts"):
+            with self.subTest(family=family):
+                self.assertIn("is no chat family", ns.family_kind(family, cat))
+        for family in ("qwen3", "qwen3.5", "lfm3", "gpt-oss"):
+            with self.subTest(family=family):
+                self.assertIsNone(ns.family_kind(family, cat))
+        # plan.py's tables are the pull request's (no decider): a family it
+        # drops from them is still non-chat by changes.py's table, a decider.
+        sys.path.insert(0, str(REPO / ".github/script"))
+        from npu_test.plan import NON_CHAT_FAMILIES
+        self.assertLessEqual(set(NON_CHAT_FAMILIES), set(changes.NON_CHAT_FAMILY_SUITES))
+        with mock.patch("npu_test.plan.NON_CHAT_FAMILIES", set()):
+            self.assertIn("is no chat family", ns.family_kind("d3", cat))
+
+    def test_the_suites_it_leaves(self):
+        """Test Windows XRT runs npu_test's suites in their order but the
+        non-chat ones (changes.SUITES is that order), and each part runs as
+        run.py splits them, with or without a panel; the HRX jobs' rest
+        part has nothing."""
+        sys.path.insert(0, str(REPO / ".github/script"))
+        from npu_test.plan import PANELS
+        from npu_test.run import part_suites
+        from npu_test.suites import ORDER
+        self.assertEqual(list(changes.SUITES), ORDER)
+        self.assertEqual(ns.WIN_XRT_CHAT_SUITES, "chat,serving,prefix_cache,api,shutdown")
+        wf = tmq.read(WORKFLOW)
+        for jid, outputs, names in (
+                ("test-win-xrt", {"suites": "all", "win-xrt-suites": ns.WIN_XRT_CHAT_SUITES},
+                 ns.WIN_XRT_CHAT_SUITES.split(",")),
+                ("test-lin-hrx-portable", {"hrx-suites": "chat"}, ["chat"]),
+                ("test-win-hrx", {"hrx-suites": "chat"}, ["chat"])):
+            source = tmq.job(wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+            for panel in ("", *PANELS):
+                for part in ("chat", "rest"):
+                    with self.subTest(job=jid, panel=panel, part=part):
+                        ctx = tmq.context("pull_request", outputs={**outputs, "panel": panel})
+                        ctx["matrix"] = {"part": part}
+                        want = bool(part_suites(names, part, panel))
+                        self.assertEqual(tmq.text(tmq.evaluate(source, ctx)), str(want).lower())
+                        if jid == "test-win-xrt" and part == "chat" and panel:
+                            self.assertEqual(part_suites(names, part, panel), ["chat"])
+
+    def test_the_test_step_and_staged_runs(self):
+        """Test Windows XRT's suites: devkit-stage's on a staged run, else
+        the scope's win-xrt-suites, else changes' suites; the HRX jobs take
+        changes' hrx-suites (the scope's when it narrows them), and
+        devkit-stage's when staged."""
+        wf = tmq.read(WORKFLOW)
+        expr = tmq.value(tmq.step(tmq.job(wf, "test-win-xrt"), "Test"), "suites", 10)
+        for staged, narrowed, want in ((False, "", "all"), (False, "chat,api", "chat,api"),
+                                       (True, "chat,api", "decision"), (True, "", "decision")):
+            with self.subTest(staged=staged, narrowed=narrowed):
+                ctx = tmq.context("pull_request", outputs={"suites": "all", "win-xrt-suites": narrowed})
+                if staged:
+                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                    "outputs": {"staged": "true", "suites": "decision"}}
+                self.assertEqual(tmq.text(tmq.render(expr, ctx)), want)
+        for jid in ("test-lin-hrx-portable", "test-win-hrx"):
+            expr = tmq.value(tmq.step(tmq.job(wf, jid), "Test"), "suites", 10)
+            ctx = tmq.context("pull_request", outputs={"hrx-suites": "chat"})
+            ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true", "hrx-suites": ALL_HRX}}
+            self.assertEqual(tmq.text(tmq.render(expr, ctx)), ALL_HRX, jid)
+        # devkit-stage works its HRX suites out of changes' suites, never
+        # hrx-suites, so the narrowing never reaches a staged run's.
+        stage = tmq.job(wf, "devkit-stage")
+        self.assertIn("SUITES: ${{ needs.changes.outputs.suites }}", stage)
+        self.assertNotIn("needs.changes.outputs.hrx-suites", stage)
+        # The job runs whatever win-xrt-suites says: its if: and its minutes
+        # read suites alone.
+        block = tmq.job(wf, "test-win-xrt")
+        self.assertNotIn("win-xrt-suites", tmq.value(block, "if", 4))
+        self.assertNotIn("win-xrt-suites", tmq.value(block, "timeout-minutes", 4))
+
+
 class FakeIssues:
     """GET issues/<n> from a dict; a missing one is an API error."""
 
@@ -1019,13 +1338,30 @@ class Workflow(unittest.TestCase):
         self.assertEqual(tmq.permissions(tmq.jobs(release)["build-and-test"], 4)["issues"], "read")
 
     def test_the_carried_push_leaves_out_what_the_scope_skips(self):
+        """The push's own HRX suites, which the changes job's hrx-suites
+        gives a push to main: none when the scope skips Test Windows HRX,
+        its narrower set when it has one (so an anchor narrowed the same way
+        carries the chat part), else detect's."""
         carry = tmq.step(self.changes, "Carried push")
         hrx, source = tmq.value(carry, "HRX_SUITES", 10), tmq.value(carry, "SOURCE", 10)
-        for runs, want in (("false", ""), ("true", "chat,prefix_cache"), ("", "chat,prefix_cache")):
-            ctx = tmq.context("push")
-            ctx["steps"] = {"scope": {"outputs": {"win-hrx-runs": runs}},
-                            "detect": {"outputs": {"hrx-suites": "chat,prefix_cache"}}}
-            self.assertEqual(tmq.text(tmq.render(hrx, ctx)), want, runs)
+        output = tmq.value(self.changes, "hrx-suites", 6)
+        for runs, narrowed, want in (("false", "", ""), ("true", "", "chat,prefix_cache"),
+                                     ("", "", "chat,prefix_cache"), ("true", "chat", "chat"), ("", "chat", "chat"),
+                                     ("false", "chat", "")):
+            with self.subTest(runs=runs, narrowed=narrowed):
+                ctx = tmq.context("push")
+                ctx["steps"] = {"scope": {"outputs": {"win-hrx-runs": runs, "hrx-suites": narrowed}},
+                                "detect": {"outputs": {"hrx-suites": "chat,prefix_cache"}},
+                                "packaging": {"outputs": {"weekly": "false"}}}
+                self.assertEqual(tmq.text(tmq.render(hrx, ctx)), want)
+                if runs != "false":
+                    self.assertEqual(tmq.text(tmq.render(output, ctx)), want)
+        # So the judge asks a narrowed push for Test Windows HRX's chat part
+        # alone, which a run narrowed the same way passed.
+        import argparse
+        import push_carry
+        args = argparse.Namespace(suites="all", hrx_suites="chat", source="false", hipep="false")
+        self.assertEqual(push_carry.push_parts(args, [])["hrx"], ["Test Windows HRX (chat)"])
         for tests, detect, want in (("false", "true", "false"), ("true", "true", "true"), ("", "true", "true"),
                                     ("", "false", "false"), ("true", "false", "false")):
             ctx = tmq.context("push")

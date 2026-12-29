@@ -61,6 +61,8 @@ one the API cannot give opts in. So does a pull request or merge queue
 entry whose labels and description the changes job could not read
 (--pr-read not "true": an API error, labels that do not parse, a queue ref
 that names no pull request), which may carry the label.
+The HRX rest gate keeps every suite for the same opt-in, an issue of a job
+whose suites it narrows (HRX_REST_JOB) counting as well.
 
 What a gate cuts it says three ways: a ::notice each, with what runs it
 instead and how to opt in; a section of the step summary (--summary); and
@@ -620,6 +622,185 @@ def win_hrx_runs(change: Change) -> Verdict:
 # step).
 
 OUTPUTS.update({"hrx-suites": "", "win-xrt-suites": ""})
+
+# The suites the HRX rest cut leaves out: those of the models no chat
+# change reaches (embedding, rerank, tts, decision) and of speech (asr).
+# The HRX jobs then run chat alone, and Test Windows XRT the other suites
+# in run order (changes.SUITES, npu_test's ORDER).
+NON_CHAT_SUITES = ("embedding", "rerank", "tts", "decision", "asr")
+HRX_CHAT_SUITES = "chat"
+WIN_XRT_CHAT_SUITES = ",".join(s for s in changes.SUITES if s not in NON_CHAT_SUITES)
+# The jobs whose suites it narrows, in build-and-test.yml (a change to them
+# keeps every suite: its edited lines, such as the rest part's
+# asr-expected-key, would run nowhere before the nightly), and the npu-test
+# action they run the suites through.
+HRX_REST_JOBS = frozenset({"test-lin-hrx-portable", "test-win-hrx", "test-win-xrt"})
+NPU_TEST_ACTION = re.compile(r"^\.github/actions/npu-test/")
+# The failure-table jobs whose open ci-failure issue, closed by the pull
+# request's description, opts every suite in (Change.opt_in): those it
+# narrows, a fix to one of their suites being one to test there.
+HRX_REST_JOB = re.compile(r"^Test (Windows (XRT|HRX)|Linux HRX portable)\b")
+# The server's non-chat endpoints: their handlers (/v1/embeddings, which
+# changes.py maps to no family; /v1/rerank and /v1/audio/speech, which it
+# maps to theirs), and in the files every endpoint shares (the routes, the
+# REST handler and its guard: the decision endpoint, /v1/systemone, is
+# rest_handler.cpp's) a changed line that names one, as changes.py's
+# ASR_SHARED and ASR_WORDS do for speech recognition.
+NON_CHAT_ENDPOINTS = re.compile(r"^src/server/(embedding|rerank|speech)_handler\.cpp$")
+NON_CHAT_SHARED = re.compile(r"^src/server/(rest_handler\.(cpp|hpp)|server_routes\.cpp|server\.cpp|http_guard\.hpp)$")
+NON_CHAT_WORDS = re.compile(r"systemone|/v1/decisions|embed|rerank|speech|\btts\b", re.IGNORECASE)
+
+
+def non_chat_endpoint(change: Change) -> Optional[str]:
+    """Why a changed file or line is a non-chat endpoint's (above), or
+    None; fails closed when git cannot give the shared files' lines."""
+    hit = change.path(NON_CHAT_ENDPOINTS)
+    if hit:
+        return f"{hit} serves a non-chat suite's endpoint"
+    files = [f for f in change.files if NON_CHAT_SHARED.match(f)]
+    if not files:
+        return None
+    lines = change.git.changed_lines(files)
+    if lines is None:
+        return f"the changed lines of {files[0]} cannot be read, so they count as a non-chat endpoint's"
+    hit = next((l for l in lines.splitlines() if NON_CHAT_WORDS.search(l[1:])), None)
+    if hit is None:
+        return None
+    return f"a changed line of {', '.join(files[:2])} names a non-chat endpoint: {one_line(hit)[:120]}"
+
+
+def head_catalog(change: Change) -> dict:
+    """The head's catalog (src/model_list.json), from git, else the
+    checkout's; ValueError when neither can be read."""
+    text = change.git.show("head", changes.MODEL_LIST) if change.git else None
+    if text is None:
+        try:
+            text = (change.repo / changes.MODEL_LIST).read_text(encoding="utf-8")
+        except OSError:
+            text = None
+    catalog = changes.load_catalog(text)
+    if not catalog:
+        raise ValueError(f"{changes.MODEL_LIST} cannot be read")
+    return catalog
+
+
+def family_kind(family: str, catalog: dict) -> Optional[str]:
+    """Why a family's models are not the chat suite's alone, or None: a
+    family of models no chat suite tests (npu_test plan.py
+    NON_CHAT_FAMILIES and NON_CHAT_LABELS, changes.py
+    NON_CHAT_FAMILY_SUITES), or one that hears audio, whose speech the asr
+    suite tests (a catalog entry with asr true in a family that is not a
+    transcription one: gemma4e and its drafts and flash builds, gemma4-12b,
+    today). plan.py's tables are the pull request's (it is no decider, as
+    it would cancel every cut of a harness change such as #1656's): a
+    family it drops from them stays a non-chat one by changes.py's
+    NON_CHAT_FAMILY_SUITES, a decider that lists every one of them
+    (test_npu_scope.py checks), so dropping a known non-chat family does
+    not make the gate cut more."""
+    sys.path.insert(0, str(HERE.parent))
+    from npu_test.plan import NON_CHAT_FAMILIES, NON_CHAT_LABELS, TRANSCRIBE_FAMILIES
+    entries = [e for e in catalog.values() if changes.family_of(e) == family]
+    labels = {label for e in entries for label in (e.get("label") or []) if isinstance(label, str)}
+    if family in NON_CHAT_FAMILIES or family in changes.NON_CHAT_FAMILY_SUITES or labels & NON_CHAT_LABELS:
+        return f"{family} is no chat family (its suite is not chat)"
+    if not entries:
+        return f"{family} has no entry in the head's catalog, so what its models need is not known"
+    if any(e.get("asr") is True for e in entries) and family not in TRANSCRIBE_FAMILIES:
+        return f"{family} hears audio (the asr suite tests its speech)"
+    return None
+
+
+@gate("The HRX rest part and Windows XRT's non-chat suites", ("hrx-suites", "win-xrt-suites"), "hrx_rest",
+      "CI_HRX_REST", "always")
+def hrx_rest(change: Change) -> Verdict:
+    """hrx-suites "chat" (the HRX jobs, Linux and Windows, run their chat
+    part alone) and win-xrt-suites WIN_XRT_CHAT_SUITES (Test Windows XRT
+    leaves out NON_CHAT_SUITES) when every one of these holds; else both
+    empty, and why not:
+      - the change selects every suite (suites "all": an explicit list names
+        what it touches, prefix_cache included), and the HRX jobs' suites
+        hold chat and more (so the chat part runs, and with it pressure);
+      - no dev-kit staging, new model, speech change (asr-full), Test models
+        line, families-only selection or kernel model, which pick their
+        own suites or models;
+      - no family it touches (families, one-model-families) is a non-chat
+        one or hears audio (family_kind, from the head's catalog);
+      - no HRX_RUNTIME file changed (an engine swap, kernels, the NPU
+        command and device code), whose dispatch the rest suites exercise,
+        and no line only an HRX package compiles (hrx_only_lines of
+        HRX_PACKAGES: FLM_USE_HRX code in a shared file, such as
+        modeling_hy_memory.cpp's HRX prefill cap);
+      - no change to the jobs whose suites it narrows (HRX_REST_JOBS) or to
+        the npu-test action, whose edited lines would run nowhere;
+      - no non-chat endpoint's code (non_chat_endpoint);
+      - the manifest selector found no Windows-only code (its answer known
+        and "false");
+      - the pull request does not opt in (Change.opt_in for HRX_REST_JOB:
+        the label run-windows, an unread pull request, or a description
+        that closes an open ci-failure issue of a job it narrows).
+    Why: in 12-14..12-28 these suites found none of the 18 real bugs; the
+    HRX rest jobs ran 597 times with no catch of their own, and no FAIL
+    line was in 221 HRX rest logs nor in the non-chat suites of 166 Windows
+    XRT logs. Test Linux XRT runs them all on such a change, Windows XRT
+    keeps prefix_cache, and the nightly runs every suite on all four jobs."""
+    args = change.args
+    suites, hrx = (args.suites or "").strip(), items(args.hrx_suites)
+    keep_why = None
+    if suites != "all":
+        keep_why = f"the change selects its suites ({suites or 'none'}), which run as selected"
+    elif "chat" not in hrx or hrx == ["chat"]:
+        keep_why = f"the HRX suites are {args.hrx_suites or 'none'}, not chat and more"
+    elif (args.devkit_stage or "").strip() == "true":
+        keep_why = "the run stages dev-kit files into the packages (devkit-stage)"
+    elif items(args.new_models):
+        keep_why = f"the change adds or republishes {', '.join(items(args.new_models)[:3])} (new-models)"
+    elif (args.asr_full or "").strip() == "true":
+        keep_why = "the change reaches speech code (asr-full)"
+    elif (args.test_models_list or "").strip() or items(args.test_models):
+        keep_why = "the pull request's Test models line names the models"
+    elif (args.families_only or "").strip() == "true":
+        keep_why = "the change is confined to its families (families-only), whose suites it picks"
+    elif items(args.kernel_models):
+        keep_why = f"its changed kernels run on {', '.join(items(args.kernel_models)[:3])} (kernel-models)"
+    if keep_why is None:
+        families = items(args.families) + items(args.one_model_families)
+        if families:
+            catalog = head_catalog(change)
+            keep_why = next(filter(None, (family_kind(f, catalog) for f in dict.fromkeys(families))), None)
+    if keep_why is None:
+        hit = change.path(HRX_RUNTIME)
+        if hit:
+            keep_why = f"{hit} reaches the NPU runtime, whose dispatch the rest suites run"
+    if keep_why is None:
+        hit = change.path(NPU_TEST_ACTION)
+        if hit:
+            keep_why = f"{hit} is the npu-test action, which runs the suites it would leave out"
+    if keep_why is None:
+        why = change.workflow_change(HRX_REST_JOBS)
+        if why:
+            keep_why = f"{BUILD_AND_TEST}: {why}, a job whose suites it would narrow"
+    if keep_why is None:
+        keep_why = non_chat_endpoint(change)
+    if keep_why is None:
+        keep_why = hrx_only_lines(change, HRX_PACKAGES)
+    if keep_why is None and (args.windows or "").strip() != "false":
+        keep_why = change.windows("win-xrt") or change.windows("win-hrx") or "the manifest selector found Windows code"
+    if keep_why is None:
+        why = change.opt_in(HRX_REST_JOB)
+        if why:
+            keep_why = f"it opts in: {why}"
+    if keep_why:
+        return Verdict({"hrx-suites": "", "win-xrt-suites": ""}, False, f"every selected suite runs: {keep_why}")
+    reason = ("the change selects every suite and touches no family that is not a chat one or that hears audio, "
+              "no speech code, no NPU runtime, no code only an HRX or a Windows package compiles, no non-chat "
+              "endpoint and none of the jobs it narrows")
+    here = (" The label run-windows (then Re-run all jobs) runs them here." if change.args.event in PULL_EVENTS
+            else "")
+    return Verdict({"hrx-suites": HRX_CHAT_SUITES, "win-xrt-suites": WIN_XRT_CHAT_SUITES}, True,
+                   f"the HRX rest part and Windows XRT's {', '.join(NON_CHAT_SUITES)} are not run: {reason}",
+                   f"HRX rest part and Windows XRT's non-chat suites not run: {reason}. The HRX jobs run chat and "
+                   f"Test Windows XRT {WIN_XRT_CHAT_SUITES.replace(',', ', ')}; Test Linux XRT runs every suite, "
+                   f"and the nightly runs them all.{here} CI_HRX_REST \"always\" runs them on every run.")
 
 
 # ---------------------------------------------------------------------------

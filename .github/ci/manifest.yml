@@ -488,9 +488,10 @@ switches:
   # decides) and changes.py goes by delete_by. Its windows and
   # windows_variants outputs are the NPU scope's Windows signal (steps.select
   # in the changes job): legacy, which writes none, keeps every Windows job
-  # the scope could leave out, and the cutover must keep writing them where
-  # the scope reads them, or the Windows gates (CI_WIN_HRX_GATE,
-  # CI_WIN_XRT_GATE) cut nothing until it is rewired.
+  # and suite the scope could leave out, and the cutover must keep writing
+  # them where the scope reads them, or the Windows gates (CI_WIN_HRX_GATE,
+  # CI_WIN_XRT_GATE) and the HRX rest gate (CI_HRX_REST) cut nothing until
+  # it is rewired.
   CI_SELECTOR:
     values: [legacy, shadow]
     default: shadow
@@ -753,9 +754,14 @@ switches:
     note: "on or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Windows HRX (both parts) when the change reaches no HRX or NPU runtime or binary, no code only a Windows package or only an HRX package compiles, no Windows build or test CI and no Windows HRX job, adds or republishes no model and stages no dev-kit file, unless the pull request opts in (the label run-windows, or a description that closes an open ci-failure issue of a Test Windows job); the nightly runs it, and ci_alert.py's last green push of main may be one that skipped it; on a gated merge queue entry its Windows pressure hammer goes too, which the nightly net (reading pushes) does not take up. off: every run runs Test Windows HRX, as before. Roll back (off) after any Windows-HRX-only failure (nightly, push or merge queue) whose first bad commit was a change the gate skipped"
     owner: zaneni6
   # The HRX jobs' rest part and Test Windows XRT's non-chat suites run only
-  # for a change that touches a model family, speech, the runtime or
-  # Windows-only code, or picks its suites.
+  # for a change that touches a model family, speech, the runtime, HRX-only
+  # or Windows-only code, a non-chat endpoint or the jobs it narrows, or
+  # picks its suites, or for a pull request that opts in.
   # Rollback: gh variable set CI_HRX_REST -R ROCm/FastFlowLM --body always.
+  # The carried push cannot see which suites its anchor's Windows XRT ran:
+  # a merge whose pull request's run had the narrower suites still carries
+  # that job after the rollback (or when the push's NPU scope fails), so its
+  # non-chat Windows XRT suites wait for the nightly.
   CI_HRX_REST:
     values: [always, touched]
     default: touched
@@ -763,7 +769,7 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-25"
     delete_by: "2027-02-08"
-    note: "touched or unset: a pull request from a branch of this repository, a merge queue entry and a push to main that select every suite and touch no family whose models are not chat ones or hear audio, no speech code (asr-full), no HRX or NPU runtime and no code only a Windows package compiles, with no dev-kit staging, new model, Test models line, families-only selection or kernel model, run the HRX jobs' chat part alone (hrx-suites chat: no prefix_cache, asr, decision, embedding, rerank or tts there) and on Test Windows XRT chat, serving, prefix_cache, api and shutdown (win-xrt-suites); Linux XRT and the nightly run every suite, and ci_alert.py's last green push of main may be one that skipped these. always: every run keeps the HRX rest part and Windows XRT's non-chat suites, as before. Roll back (always) after any nightly failure of prefix_cache, asr, decision, embedding, rerank or tts, on HRX or on Windows XRT, that a pull request's or push's run would have reached"
+    note: "touched or unset: a pull request from a branch of this repository, a merge queue entry and a push to main that select every suite and touch no family whose models are not chat ones or hear audio, no speech code (asr-full), no HRX or NPU runtime, no code only an HRX or a Windows package compiles, no non-chat endpoint (the embedding, rerank and speech handlers, or a line of the shared server files naming one) and neither the jobs whose suites it narrows nor the npu-test action, with no dev-kit staging, new model, Test models line, families-only selection or kernel model, and whose pull request does not opt in (the label run-windows, or a description that closes an open ci-failure issue of Test Linux HRX portable, Test Windows HRX or Test Windows XRT), run the HRX jobs' chat part alone (hrx-suites chat: no prefix_cache, asr, decision, embedding, rerank or tts there) and on Test Windows XRT chat, serving, prefix_cache, api and shutdown (win-xrt-suites); Linux XRT and the nightly run every suite, and ci_alert.py's last green push of main may be one that skipped these. always: every run keeps the HRX rest part and Windows XRT's non-chat suites, as before (a bypass push whose pull request's run had the narrower Windows XRT suites still carries that job). Roll back (always) after any nightly failure of prefix_cache, asr, decision, embedding, rerank or tts, on HRX or on Windows XRT, that a pull request's or push's run would have reached"
     owner: zaneni6
   # A pull request's Test Windows XRT runs only for a change that reaches
   # it; its merge queue entry, its push (merged around the queue) and the

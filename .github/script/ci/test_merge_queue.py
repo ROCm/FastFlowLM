@@ -1181,6 +1181,19 @@ class TestJobParts(unittest.TestCase):
             "test-win-xrt": ("Test Windows XRT", "windows-xrt", "suites"),
             "test-lin-hrx-portable": ("Test Linux HRX portable", "linux-hrx-portable", "hrx-suites"),
             "test-win-hrx": ("Test Windows HRX", "windows-hrx", "hrx-suites")}
+    # The output that, when set, replaces a job's suites output (the NPU
+    # scope's narrower set, test_npu_scope.py HrxRest): the same selection
+    # through it must run the same parts.
+    NARROWED = {"test-win-xrt": "win-xrt-suites"}
+
+    @classmethod
+    def feeds(cls, jid: str, output: str, suites: str, staged: bool) -> list:
+        """The changes outputs that select suites for a job: through its
+        own output, and through the one that replaces it."""
+        own = {output: "none" if staged else suites}
+        if jid not in cls.NARROWED:
+            return [own]
+        return [own, {output: "none" if staged else "all", cls.NARROWED[jid]: "" if staged else suites}]
 
     @classmethod
     def setUpClass(cls):
@@ -1227,22 +1240,23 @@ class TestJobParts(unittest.TestCase):
             for suites, want in cases:
                 for part, expected in want.items():
                     for staged in (False, True):
-                        with self.subTest(job=jid, suites=suites, part=part, staged=staged):
-                            # devkit-stage's selection when it staged files, the product's otherwise.
-                            outputs = {output: "none" if staged else suites}
-                            ctx = context("pull_request", outputs=outputs)
-                            if staged:
-                                ctx["needs"]["devkit-stage"] = {"result": "success",
-                                                                "outputs": {"staged": "true", output: suites}}
-                            ctx["matrix"] = {"part": part}
-                            self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+                        for outputs in self.feeds(jid, output, suites, staged):
+                            with self.subTest(job=jid, suites=suites, part=part, staged=staged, outputs=outputs):
+                                # devkit-stage's selection when it staged files, the product's otherwise.
+                                ctx = context("pull_request", outputs=outputs)
+                                if staged:
+                                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                    "outputs": {"staged": "true", output: suites}}
+                                ctx["matrix"] = {"part": part}
+                                self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
 
 
 class PartRunsAgreesWithRunPy(unittest.TestCase):
     """PART_RUNS repeats run.py's part split (part_suites, chat_part): for
     every selection of one or two suites and all of them, with and without
     a panel (each of plan.py PANELS, the stand-in "model" too), from changes
-    or from devkit-stage, a part runs iff run.py gives it a suite. The HRX
+    (through the NPU scope's win-xrt-suites too, for Test Windows XRT) or
+    from devkit-stage, a part runs iff run.py gives it a suite. The HRX
     jobs' selections never hold api or serving (detect-changes and
     devkit_stage.py drop them)."""
 
@@ -1269,15 +1283,16 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
                 for panel in ("", *PANELS):
                     for staged in (False, True):
                         for part in ("chat", "rest"):
-                            with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part):
-                                outputs = {output: "none" if staged else suites, "panel": panel}
-                                ctx = context("pull_request", outputs=outputs)
-                                if staged:
-                                    ctx["needs"]["devkit-stage"] = {"result": "success",
-                                                                    "outputs": {"staged": "true", output: suites}}
-                                ctx["matrix"] = {"part": part}
-                                want = bool(part_suites(names, part, panel))
-                                self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
+                            for outputs in TestJobParts.feeds(jid, output, suites, staged):
+                                with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part,
+                                                  outputs=outputs):
+                                    ctx = context("pull_request", outputs={**outputs, "panel": panel})
+                                    if staged:
+                                        ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                        "outputs": {"staged": "true", output: suites}}
+                                    ctx["matrix"] = {"part": part}
+                                    want = bool(part_suites(names, part, panel))
+                                    self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
         # "all" is the same as every suite.
         for jid, (_, _, output) in self.JOBS.items():
             for panel in ("", *PANELS):

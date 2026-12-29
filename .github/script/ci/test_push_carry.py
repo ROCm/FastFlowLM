@@ -1377,10 +1377,11 @@ class Workflow(unittest.TestCase):
         self.assertLess(order.index("Merge queue provenance"), order.index("Carried push"))
         for line in ("BEFORE: ${{ github.event.before }}", "SUITES: ${{ steps.detect.outputs.suites }}",
                      # A job the NPU scope skips on the push is not the
-                     # push's to run, nor so to carry (test_npu_scope.py
-                     # Workflow evaluates these).
-                     "HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && steps.detect.outputs.hrx-suites "
-                     "|| '' }}",
+                     # push's to run, nor so to carry, and the HRX suites
+                     # are the push's own, the scope's narrower ones too
+                     # (test_npu_scope.py Workflow evaluates these).
+                     "HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && (steps.scope.outputs.hrx-suites "
+                     "|| steps.detect.outputs.hrx-suites) || '' }}",
                      "SOURCE: ${{ steps.scope.outputs.source-tests == 'false' && 'false' || steps.detect.outputs.source }}",
                      "HIPEP: ${{ steps.detect.outputs.hipep }}",
                      "HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}",

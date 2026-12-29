@@ -246,10 +246,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # platform_hunks.py, the manifest, detect-changes, or the changes job and
 # the lines outside the jobs here): the checkout's copy judges, so no pull
 # request decides its own run's cuts with changed gate code. A pull request
-# opts its Windows test jobs back in with the label run-windows (read when
-# the run starts: Re-run all jobs, or push, after adding it), and one whose
-# description closes an open ci-failure issue of a Test Windows job opts in
-# by itself, as does one whose labels the run could not read. Each cut is a
+# opts its Windows test jobs, and every suite of the jobs CI_HRX_REST
+# narrows, back in with the label run-windows (read when the run starts:
+# Re-run all jobs, or push, after adding it); one whose description closes
+# an open ci-failure issue of a Test Windows job opts them in by itself
+# (one of Test Linux HRX portable, those suites alone), as does one whose
+# labels the run could not read. Each cut is a
 # notice of the changes job, with what runs it instead, and the step's
 # report is the npu-scope artifact (30 days). Test Windows HRX, both parts,
 # runs only for a change that reaches it there (the HRX or NPU runtime or
@@ -970,8 +972,9 @@ jobs:
       # scope takes as a change that reaches Windows, so
       # vars.CI_SELECTOR=legacy, which turns it off (a D7 switch:
       # .github/ci/manifest.yml switches: has its dates), keeps every
-      # Windows job the scope could leave out. Until the cutover replaces it,
-      # the step keeps writing windows and windows_variants.
+      # Windows job the scope could leave out, and every suite the HRX rest
+      # gate could. Until the cutover replaces it, the step keeps writing
+      # windows and windows_variants.
       - name: Manifest selector (shadow)
         id: select
         if: vars.CI_SELECTOR != 'legacy'
@@ -1505,7 +1508,14 @@ jobs:
       # scope skips on the push (win-hrx-runs or source-tests "false") is
       # one the push does not run, so the judge leaves it out and summary's
       # notice does not name it as carried (push_carry.py needs no change:
-      # its HRX suites are then none, its source "false").
+      # its HRX suites are then none, its source "false"), and the HRX
+      # suites are the push's own (the scope's narrower set, when it has
+      # one: an anchor narrowed the same way then carries its chat part).
+      # push_carry.py cannot see which suites a part ran, so an anchor whose
+      # Test Windows XRT ran the scope's narrower suites carries it to a
+      # push that would run them all (CI_HRX_REST "always" set after the
+      # pull request's run, or a scope step that failed on the push): those
+      # merges first run Windows XRT's non-chat suites in the nightly.
       #
       # CI_PUSH_WIN_CARRY (repository variable) is the switch: unset or "on"
       # judges; "off" skips this step, and every bypass push runs every
@@ -1523,7 +1533,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           SUITES: ${{ steps.detect.outputs.suites }}
-          HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && steps.detect.outputs.hrx-suites || '' }}
+          HRX_SUITES: ${{ steps.scope.outputs.win-hrx-runs != 'false' && (steps.scope.outputs.hrx-suites || steps.detect.outputs.hrx-suites) || '' }}
           SOURCE: ${{ steps.scope.outputs.source-tests == 'false' && 'false' || steps.detect.outputs.source }}
           HIPEP: ${{ steps.detect.outputs.hipep }}
           HIPEP_MACHINES: ${{ steps.hipep.outputs.machines }}
@@ -2868,6 +2878,27 @@ jobs:
   # NPU queue, /api/cancel, /v1/models) runs the stand-in beside a model
   # change; the nightly tests it.
   #
+  # On a pull request from a branch of this repository, a merge queue
+  # entry and a push to main whose change selects every suite and touches
+  # no family that is not a chat one or that hears audio, no speech code,
+  # no NPU runtime, no code only an HRX or a Windows package compiles, no
+  # non-chat endpoint (the embedding, rerank and speech handlers, or a line
+  # of the shared server files naming one), and neither the jobs whose
+  # suites it narrows (test-lin-hrx-portable, test-win-xrt, test-win-hrx)
+  # nor the npu-test action, with no staging, new model, Test models line,
+  # families-only selection, kernel model or opt-in (the label run-windows,
+  # or a description that closes an open ci-failure issue of one of those
+  # jobs), the NPU scope leaves out the suites of the models such a change
+  # cannot reach and of speech (embedding, rerank, tts, decision, asr;
+  # CI_HRX_REST): the HRX jobs run their chat part alone (changes
+  # hrx-suites "chat": their rest part has nothing to run, and passes, so
+  # devkit_swap.py's TEST_JOB_PARTS still sees both parts pass) and Test
+  # Windows XRT chat, serving, prefix_cache, api and shutdown (changes
+  # win-xrt-suites; on a panel the chat part then runs chat alone,
+  # CHAT_PANEL_EXTRA having nothing left). Test Linux XRT runs every suite,
+  # and the nightly runs them all on the four jobs. A staged run runs
+  # devkit-stage's suites.
+  #
   # The NPU start gate (.github/script/ci/early_exit.py, whose docstring has
   # the rules): on a pull request's first attempt, every Linux and Windows
   # NPU test job but the install tests first asks whether its run is
@@ -3118,7 +3149,10 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run, and with a Test models line a
-      # model to run it on (see test-lin-xrt-portable).
+      # model to run it on (see test-lin-xrt-portable). The HRX suites are
+      # changes' hrx-suites, which the NPU scope narrows to chat on a change
+      # that cannot reach the others (CI_HRX_REST; see the part split above
+      # test-lin-xrt-portable): the rest part then has none, and passes.
       PART_RUNS: >-
         ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
         && (matrix.part == 'chat'
@@ -3600,20 +3634,23 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run, and with a Test models line a
-      # model to run it on (see test-lin-xrt-portable).
+      # model to run it on (see test-lin-xrt-portable). Its suites are the
+      # NPU scope's win-xrt-suites when set (no non-chat suite: see the part
+      # split above test-lin-xrt-portable; the Test step takes the same),
+      # else changes' suites, and devkit-stage's on a staged run.
       PART_RUNS: >-
         ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
         && (matrix.part == 'chat'
-            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',chat,')
                 || (needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel != ''
-                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
-                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
+                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',api,')
+                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',asr,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',embedding,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',rerank,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites), ',decision,'))))
             || matrix.part == 'rest'
-            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat') }}
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites) != 'chat') }}
     steps:
       # A runner takes one job at a time, so an flm left running from an
       # earlier job's workspace is stale: it holds the NPU and keeps its
@@ -3734,7 +3771,7 @@ jobs:
           # suites and the case inputs are the change's as without it.
           required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
-          suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
+          suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.win-xrt-suites || needs.changes.outputs.suites }}
           families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
           families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
           one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
@@ -4029,7 +4066,8 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || needs.changes.outputs.test-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run, and with a Test models line a
-      # model to run it on (see test-lin-xrt-portable).
+      # model to run it on (see test-lin-xrt-portable). Its HRX suites may be
+      # the NPU scope's chat alone, as Linux HRX's (see test-lin-hrx-portable).
       PART_RUNS: >-
         ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
         && (matrix.part == 'chat'
