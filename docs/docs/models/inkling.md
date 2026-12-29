@@ -29,6 +29,7 @@ flm run inkling-2:mini
 > - **Memory:** the package is 17.3 GB and the model needs about 20 GB of memory in FLM (more at long context). Use a system with **64 GB of RAM or more**: the NPU can only use about half of the system memory, so 32 GB machines cannot load it.
 > - **Requires FastFlowLM v1.0.14 or later.**
 > - Audio input of the base model is not supported; text and images are.
+> - `INKLING2_KV_FMT` (experimental; set it before `flm run` or `flm serve`) changes how host memory holds the cache of the global-attention layers: in 4,096-token pages that grow with the conversation, as BF16 (`bf16_paged`), 8 bits (`int8`, about half the memory of BF16) or 8-bit keys and 4-bit values (`q84`). The prompt's global attention then runs on the CPU instead of the NPU, and `int8` and `q84` can change the output slightly. Unset, the cache stays BF16 and is sized for the whole context.
 
 ### 🧠 Thinking
 
@@ -103,6 +104,6 @@ Expected: a correct function after a short reasoning, decoding at about 25 to 30
 - Greedy output can differ from `inkling-2:mini` at near-ties: the NPU checks 8 positions in one pass, which rounds a little differently from decoding one token at a time, so where the two most likely tokens are within a few bf16 rounding steps of each other the texts can take different, equally likely, paths (most often inside the reasoning).
 - `FLM_DFLASH=0` in the environment does not load the draft, and `FLM_DISABLE_SPECULATION=1` loads it but decodes one token at a time; either way the tag answers exactly like `inkling-2:mini`.
 - Part of each check runs on the CPU, so heavy foreign CPU load while decoding slows it; the server prints a warning when the check is much slower than expected. The speeds above are in the NPU's Performance power mode (`xrt-smi configure --pmode performance`, needs root on Linux); FLM does not change the power mode.
-- Speculative decoding needs the XRT runtime. Under HRX the tag decodes one token at a time, like `inkling-2:mini`, and says so in a warning.
+- By default, speculative decoding needs the XRT runtime: under HRX the tag decodes one token at a time, like `inkling-2:mini`, and says so in a warning. `INKLING2_DFLASH_HOST_VERIFY=1` (experimental, not benchmarked) loads the draft under HRX too: the draft runs on the NPU and each block of 8 tokens is checked on the CPU.
 - The draft sees the last 2048 tokens of the conversation, so the gain shrinks after a long document.
 - `flm remove inkling-2-dflash2:mini` removes only the draft package; `inkling-2:mini` stays installed.

@@ -6,10 +6,26 @@
 /// \note OpenBMB MiniCPM5: ChatML, `<think>` opened by the template when thinking is on, MiniCPM XML tool calls
 ///       (`<function name="f"><param name="k">v</param></function>`).
 
+#include <algorithm>
+#include <cstdlib>
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "models/minicpm5_moe/flm/aie2p/minicpm5_moe_npu.hpp"
 #include "utils/utils.hpp"
 #include "metrices.hpp"
+
+/// \brief may the engine take two chunks of 4096 tokens at a time? The same switches as in its setup_gpu(), which
+///        also looks at the GPU. That needs Windows.
+static bool wants_two_chunks() {
+#ifdef _WIN32
+    const char* heads_env = std::getenv("MINICPM5_MOE_GPU_HEADS");
+    const char* dual_env = std::getenv("MINICPM5_MOE_DUAL_CHUNK");
+    const std::string heads = heads_env ? heads_env : "", dual = dual_env ? dual_env : "";
+    if (heads.empty() || heads == "0") return false;
+    return dual.empty() ? heads == "auto" : dual == "1";
+#else
+    return false;
+#endif
+}
 
 /************              MiniCPM5 family            **************/
 MiniCPM5::MiniCPM5(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "MiniCPM5") {}
@@ -65,6 +81,9 @@ bool MiniCPM5::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
 
     std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
+
+    static const bool two_chunks = wants_two_chunks();
+    if (two_chunks && meta_info.max_prefill_len > 0) meta_info.max_prefill_len = std::max(meta_info.max_prefill_len, 8192);
 
     // Prefix slots. The next turn renders this reply as "<|im_start|>assistant\n<think>" + "\n\n</think>\n\n" (reasoning
     // dropped, "\n\n" one token) or + "\n" + reasoning, so the "\n" ending a thinking generation prompt is held back and

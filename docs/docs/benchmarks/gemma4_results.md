@@ -114,10 +114,12 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point) with 64 GB DRAM; measured with FastFlowLM
 
 | **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Gemma 4 E2B (After, v1.0.18)** | XDNA2 | 23.8 | 23.6 | 21.6 | 19.1 | 15.4 | 11.2 |
+| **Gemma 4 E2B (After, v1.0.18)** | XDNA2 | **25.1** | **25.0** | **25.2** | **24.5** | **23.7** | **21.8** |
+| **Gemma 4 E2B (v1.0.18 before the 8-bit KV cache)** | XDNA2 | 23.8 | 23.6 | 21.6 | 19.1 | 15.4 | 11.2 |
 
 > - On exact 2,048-token `/api/chat` requests (interleaved warm A/B, prefix cache off), median prefill TTFT drops from **813.4 ms** (`2,518 tok/s`) in v1.0.17 to **175.4 ms** (`11,676 tok/s`, **4.64x faster**, 40.0% of the 69.85 ms roofline) in v1.0.18.
 > - Accuracy vs stock v1.0.17 (plain greedy, 35 prompts over 7 text families: sweep, chat, reasoning, code, tool calls, long documents, multi-turn): macro mean KL divergence `0.0116`, pooled top-1 token match `97.95%`; run-to-run reproducibility KL `0.00000` (35/35 identical). No changes to model files or quantization.
+> - Decoding: v1.0.18 keeps the KV cache of the global attention layers in 8-bit block floating point (about half the memory of bf16), so decoding slows down less as the context grows: 1.95x faster at 32k than before this change (second decode row). Measured after it with the same command, prefill was 6,590 tok/s at 1k and within 2% of the prefill row above from 2k up.
 
 ---
 
@@ -137,7 +139,8 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; measured with FastFl
 | **Model** | **HW** | **1k** | **2k** | **4k** | **8k** |
 |---|---|---:|---:|---:|---:|
 | **Gemma 4 E4B (Before, v1.0.17)** | XDNA2 | 13.9 | 13.6 | 12.8 | 11.7 |
-| **Gemma 4 E4B (After, v1.0.18)** | XDNA2 | 13.8 | 13.4 | 12.6 | 11.7 |
+| **Gemma 4 E4B (v1.0.18 before the 8-bit KV cache)** | XDNA2 | 13.8 | 13.4 | 12.6 | 11.7 |
 
 > - On exact 2,048-token `/api/chat` requests (warm medians, prefix cache off), median prefill TTFT drops from **1,375.8 ms** (`1,489 tok/s`) in v1.0.17 to **427.2 ms** (`4,794 tok/s`, **3.22x faster**, **51.8%** of the 221.40 ms roofline) in v1.0.18; at 4,096 tokens, prefill reaches `5,102 tok/s` (`802.8 ms`).
 > - Accuracy vs stock v1.0.17 (plain greedy, 39 prompts over 8 task families: sweep, chat, reasoning, code, tool calls, long documents, images, multi-turn): macro mean KL divergence `0.00820`, pooled top-1 token match `98.44%`; run-to-run reproducibility KL `0.00000` (39/39 identical). No changes to model files or quantization. Note: `flm bench` uses synthetic prompts on Linux XRT (capped at `-c 8192` due to device BO allocation limit on this host).
+> - Decoding: v1.0.18 keeps the KV cache of the global attention layers in 8-bit block floating point (about half the memory of bf16). That change came after the measurements above and was not measured with this setup. With a 64k context on a Ryzen AI MAX+ 395, it made `gemma4-it:e4b` decode 1.5x faster at 32k and 1.8x faster at 64k, with about 0.95 GB less peak memory.

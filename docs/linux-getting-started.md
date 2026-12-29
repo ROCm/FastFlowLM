@@ -70,10 +70,28 @@ Arch requires both the kernel-side `amdxdna` driver and the XRT userspace plugin
 
 ```sh
 sudo pacman -Syu
-sudo pacman -S linux-headers linux-firmware-other xrt xrt-plugin-amdxdna
+sudo pacman -S linux-firmware-other xrt xrt-plugin-amdxdna
+sudo reboot
 ```
 
-Install `amdxdna-dkms` from the AUR using your preferred AUR workflow, then rebuild the module for the running kernel if needed:
+#### 2. Check the kernel driver
+
+Check the running kernel version and which `amdxdna` module it uses:
+
+```sh
+uname -r
+modinfo -F filename amdxdna
+```
+
+**Kernel 7.0 or later:** use the in-tree driver. The path should be under `kernel/drivers/accel/amdxdna/`, and you do not need `amdxdna-dkms`. If it is installed, DKMS may skip the build because of the package's `BUILD_EXCLUSIVE` directives; this is harmless.
+
+**Kernel older than 7.0:** install the kernel headers and then `amdxdna-dkms` from the AUR using your preferred AUR workflow:
+
+```sh
+sudo pacman -S linux-headers
+```
+
+If you run a non-default kernel, install the matching headers package instead, for example `linux-lts-headers` for `linux-lts`. Rebuild the module for the running kernel if needed, then reboot:
 
 ```sh
 sudo dkms autoinstall -k "$(uname -r)"
@@ -83,23 +101,13 @@ sudo reboot
 
 If you need to rebuild a specific DKMS version, check `dkms status` and use that version explicitly.
 
-If you run a non-default kernel, install the matching headers package instead, for example `linux-zen-headers` for `linux-zen`.
-
-#### 2. Confirm the DKMS driver is selected
-
-After rebooting, make sure `modinfo` resolves to the DKMS module rather than the in-tree kernel module:
-
-```sh
-modinfo -F filename amdxdna
-```
-
-Expected output should contain `updates/dkms`, for example:
+After rebooting, `modinfo -F filename amdxdna` should now resolve to the DKMS module under `updates/dkms`, for example:
 
 ```text
 /lib/modules/6.19.13-arch1-1/updates/dkms/amdxdna.ko.zst
 ```
 
-If it points under `kernel/drivers/accel/amdxdna/`, the stock kernel driver is still being used. Recheck matching headers, the DKMS build status, `sudo depmod -a`, and reboot.
+If it still points under `kernel/drivers/accel/amdxdna/` on a kernel older than 7.0, the in-tree driver is being used. Recheck matching headers, the DKMS build status, `sudo depmod -a`, and reboot.
 
 #### 3. Confirm XRT sees the NPU
 
@@ -115,7 +123,9 @@ If `flm run` or `xrt-smi examine` prints `libxrt_driver_xdna.so.2: undefined sym
 sudo pacman -U https://archive.archlinux.org/packages/x/xrt/xrt-1:2.21.75-14-x86_64.pkg.tar.zst
 ```
 
-Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm `xrt-smi examine` lists the NPU, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm that `flm run` starts a model, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+
+`xrt-smi` from this older package is linked against Boost 1.92, so with Boost 1.93 installed it stops with `libboost_filesystem.so.1.92.0: cannot open shared object file`. This does not affect `flm`; use `flm run` as the check instead.
 
 #### 4. Firmware note for Linux 6.19
 

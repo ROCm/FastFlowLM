@@ -16,13 +16,14 @@ parent: Models
 - **Quantization:** Q4_1 (converted from NVIDIA's Q4_K_M release)
 - **Max Context Length:** 64k tokens
 - **Host memory:** the token embeddings and the per-layer embeddings are read straight from `model.q4nx` through a read-only memory map, one row per token, instead of being copied into RAM. This saves about 3.7 GiB of RAM (private memory right after loading: about 3.9 GiB before, 0.3 GiB now) with the same speed and the same output. Only the rows of tokens that were actually seen stay in memory, and the OS can drop them under memory pressure; if it does, a prompt full of new tokens takes a little longer to start (about 0.2 s for 4k tokens on an NVMe drive). On Windows, the loaded model's `model.q4nx` cannot be replaced or deleted, so stop the server before `flm remove` or `flm pull` of this model.
-- **Prefill speed:** the 18 layers that only reuse other layers' KV caches run as a single decode step on the last token, and the projections of the other 24 layers run on a block-float NPU kernel (`dequant_mm_bfp.xclbin`, the one `gemma4-it:e4b` uses). On the CI runner (`flm bench`) prefill is about 42 % faster at 1k tokens, 38 % at 4k and 29 % at 16k than before, decode is unchanged; image and audio input start faster too (image about 22 %, audio 15 to 20 % on a local Strix Halo box). Nothing changes in the model files or the quantization.
+- **Prefill speed:** the 18 layers that only reuse other layers' KV caches run as a single decode step on the last token. Starting in FastFlowLM v1.0.18, text prefill runs the other 24 layers on the same block-float Q4_1 + 32-core attention engine as `gemma4-it:e4b` (`gemma4e_prefill.switches`, `mm_acc16s.xclbin`; not measured on this model). Before, their projections ran on a block-float NPU kernel (`dequant_mm_bfp.xclbin`), which made prefill on the CI runner (`flm bench`) about 42 % faster at 1k tokens, 38 % at 4k and 29 % at 16k, decode unchanged; image and audio input start faster too (image about 22 %, audio 15 to 20 % on a local Strix Halo box). Nothing changes in the model files or the quantization.
+- **Decode speed:** starting in FastFlowLM v1.0.18, the KV cache of the global attention layers is kept in 8-bit block floating point, as in `gemma4-it:e4b` (about half the memory of bf16), so decoding slows down less as the context grows (not measured on this model).
 - **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
 - **License:** [OpenMDW-1.1](https://openmdw.ai/license/1-1/)
 - **FastFlowLM:** 1.0.11 or later
 - **Faster decoding:** [`nemotron3.5-bolt-dflash:e4b`](../nemotron3.5-bolt-dflash/) is the same model with NVIDIA's DFlash speculative-decoding
-  draft (1.3x to 1.9x the decode speed)
+  draft (1.3x to 1.9x the decode speed, measured with FLM v1.0.12)
 
 ▶️ Run with FastFlowLM in PowerShell:
 

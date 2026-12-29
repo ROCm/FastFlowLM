@@ -36,4 +36,5 @@ The switch file carries copies of both kernels, and nothing checks it against th
 The decode window holds the system-wide array lock (`qwen3_5vl_array_lock`, see `../prefill_switches/README.md`)
 whenever the switches are in use.
 
-Not covered: HRX (the engine keeps lm_head in its own context).
+HRX: covered (FastFlowLM PR #1734). The decode lm_head window shares the layer mm's hardware context on HRX via the
+cached `lm_head_window` runlist, waited on with `flm::npu::wait_for_completion`.

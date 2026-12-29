@@ -153,6 +153,7 @@ A `wav` or `pcm` answer carries the headers `X-FLM-Audio-Frames` (frames made), 
 
 - Errors are answered 400 with a message that says what to change: an unknown voice or language, `voice` or `instructions` sent to Base, a reference sent to CustomVoice, a missing reference on Base, a reference that cannot be decoded or is shorter than 0.5 s or longer than 30 s, text over 4,096 characters, a prompt longer than the model's 4,096 positions (the text, `instructions` and the voice reference together).
 - Requests are spoken one at a time; others wait in line.
+- With `--preemption`, the talker runs on the CPU instead of the NPU.
 - A TTS model only speaks: a chat request to a server that serves only a TTS model is answered 400, and `flm run` does not take it (use `flm tts`).
 - Speech comes out of a sampler, so two seeds give two slightly different readings; the default seed 0 makes every answer repeatable.
 

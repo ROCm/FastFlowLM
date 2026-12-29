@@ -886,16 +886,13 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
         } else {
             mm_qkv_output_mha_input.sync_range_to_device_exact(0, valid_bytes * 3 * H);
         }
-#if !defined(FLM_USE_HRX)
         if (vll.ready) {
             // one submission: mm -> attention -> mm
             std::vector<qwen3_5vl_launch::hop> hops(1);
             hops[0].to = "mm_then_attn";
             hops[0].runs.push_back(flash_attention_app.create_run(mha_qkv_output_mm_o_input, mm_qkv_output_mha_input));
-            vll.window(this->proj, hops, "attn_then_mm");
-        } else
-#endif
-        {
+            vll.window(this->proj, hops, "attn_then_mm", true, "vision attention window");
+        } else {
             flash_attention_app(mha_qkv_output_mm_o_input, mm_qkv_output_mha_input);
         }
         if (host_v1 || DEBUG_LEVEL >= 1) mha_qkv_output_mm_o_input.sync_from_device();

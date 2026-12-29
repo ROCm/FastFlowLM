@@ -20,7 +20,7 @@ This section reports the performance on NPU with FastFlowLM (FLM).
 
 ### **Test System:** 
 
-AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is comparable to other Strix Halo and Strix Point systems.
+AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is comparable to other Strix Halo and Strix Point systems. The v1.0.18 prefill row was measured on an AMD Ryzen™ AI 9 HX 370 (Strix Point), Linux.
 
 ---
 
@@ -57,6 +57,8 @@ Answers the draft predicts poorly (open prose, explanations, translation) gain l
 |-----------------------------|--------|-------:|-------:|-------:|-------:|--------:|--------:|
 | **LFM3-1.7B (v1.0.18)**     | XDNA2  | **7207** | **9277** | **9054** | **8033** | **6895** | **5558** |
 | LFM3-1.7B (Before, v1.0.11) | XDNA2  | 1092   | 1543   | 1467   | 1397   | 1346    | 1223    |
+
+> v1.0.17 was measured with `lfm3-dspark:1.7b`, which shares this prefill, on Strix Halo (Linux XRT, `flm bench`): 1,239 / 1,657 / 1,588 tokens/s at 1k / 2k / 4k.
 
 ---
 

@@ -64,10 +64,14 @@ public:
     ///        round); the cache needs minicpm5_moe_desc::KV_TAIL_ROWS behind it.
     void prepare_attention(int L, int pos0, uint32_t MAX_L);
 
-    /// \brief out[L][DQ] = attention of q over one layer's decode KV cache
+    /// \brief out[L][DQ] = attention of q over one layer's decode KV cache, for the q
+    ///        heads head_begin .. head_end - 1; the other heads' columns of out stay
     /// \param q        [L] rows of DQ (normed, roped), row stride q_stride
     /// \param kv_cache the layer's cache, rows 0 .. pos0 + L - 1 filled and on the device
-    void attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache);
+    /// \param head_begin, head_end multiples of ATTN_HEAD_STEP
+    void attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache, int head_begin, int head_end);
+    /// \brief q heads one pass over the array computes (one per CU)
+    static constexpr int ATTN_HEAD_STEP = 4;
 
     /// \brief y[L][Dout] = x[L][Din] W^T, W the Q4_K matrix at `w_offset` bytes into
     ///        `weights`, in the overlay's block order (pairs, relaid blocks)
@@ -152,8 +156,8 @@ private:
     int configured = OP_NONE;
 
     // attention of the prepared chunk, one app per op the array may come from
-    // (the switch is part of the run's instruction sequence)
-    std::map<int, npu_app> attn_runs;
+    // (the switch is part of the run's instruction sequence) and range of heads
+    std::map<std::tuple<int, int, int>, npu_app> attn_runs;
     int attn_L = 0, attn_L_pad = 0, attn_pos0 = 0;
     uint32_t attn_MAX_L = 0;
     npu_app buf_owner;    // the app the buffers below were created with

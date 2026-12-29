@@ -73,6 +73,18 @@ Search the server's standard output for `flm.http_response id=<the returned ID>`
 
 Each HTTP attempt under `/v1`, including a retry, error or preflight, gets a fresh server ID. It is not an incoming client ID, a JSON completion ID or the `request_id` used to cancel generation. No ID is available if the server never sends headers or refuses the connection before it reads the target. `/api` responses are unchanged.
 
+## Cancel a running request
+
+Give a `/v1/chat/completions` or `/v1/audio/speech` request a `"request_id"` string in its JSON body. To stop it before it ends, send the same ID to `POST /api/cancel` from another connection:
+
+```bash
+curl http://localhost:52625/api/cancel -H "Content-Type: application/json" -d '{"request_id": "my-request-1"}'
+```
+
+> In PowerShell, call `curl.exe` explicitly (`curl` is an alias for `Invoke-WebRequest`).
+
+The named request ends early (a cancelled chat stream ends with `finish_reason: "stop"`), and the reply is `{"cancelled": true, ...}`. An ID that no running request has gets `"cancelled": false`. `/v1/messages` refuses fields it does not know, `request_id` included.
+
 ---
 
 # 🚀 Quick Test: Use OpenAI SDK with FastFlowLM in Python
@@ -542,7 +554,7 @@ This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the
 
 All results in a batch containing an image must be text or inline images; tool audio is not supported in that batch. On Gemma, a text-only sibling such as `{"n":7}` is sent to the template as the text the tool returned. Earlier all-text batches keep their structured JSON rendering on replay.
 
-Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If no installed package fits, `auto` returns 404. To keep a tool workflow on the same model, name that model from its first turn.
+Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If installed chat models exist but none fits, `auto` returns 400 and names them; it returns 404 only when no usable chat model is installed. To keep a tool workflow on the same model, name that model from its first turn.
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)
 

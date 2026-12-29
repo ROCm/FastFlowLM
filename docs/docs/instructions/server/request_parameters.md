@@ -23,6 +23,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [Pre-rendered text prompts](#pre-rendered-text-prompts)
 - [Completion response shape](#completion-response-shape)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
+- [Batched Conversations (`batch_messages`)](#-batched-conversations-batch_messages)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
 - [Long Prompts: Prefill Chunking](#-long-prompts-prefill-chunking)
 
@@ -78,7 +79,7 @@ A request that sends no sampling fields uses the model's own defaults, which dif
 
 | Models | `presence_penalty` at load |
 |---|---|
-| `qwen3.5:*`, `qwen3.5-dflash2:*`, `qwen3.5-core:*`, `qwen3.5-oga-hipep:*`, `qwen3.6-oga-hipep:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-core:27b`, `qwen3.8-dflash2:27b`, `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `minicpm-v-4.7:1b`, `minicpm-ocr:1.0` | 1.5 |
+| `qwen3.5:*`, `qwen3.5-dflash2:*`, `qwen3.5-core:*`, `qwen3.5-oga-hipep:*`, `qwen3.6-oga-hipep:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-core:27b`, `qwen3.8-dflash2:27b`, `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `qwen4-oga-hipep:35b-a3b`, `ornith1.5:9b`, `ornith1.5-dflash:9b` | 1.5 |
 | every other model | 0 |
 
 Sending `presence_penalty=0` turns the default off for that request.
@@ -253,6 +254,34 @@ Rejected with HTTP 400 (`invalid_request_error`), for streaming requests too:
 
 ---
 
+## 📦 Batched Conversations (`batch_messages`)
+
+> Available from FLM v1.0.16, on `/v1/chat/completions`, for `minicpm-v-4.7-oga-hipep:1b` (on the GPU) only.
+
+`batch_messages` is an FLM extension: an array of `messages` arrays, sent instead of `messages`. Each array is a conversation of its own, and one `chat.completion` answers them all: `choices[i]` answers `batch_messages[i]`. It is made for many pictures at once, such as describing every shot of a video.
+
+```json
+{
+  "model": "minicpm-v-4.7-oga-hipep:1b",
+  "max_tokens": 256,
+  "batch_messages": [
+    [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+                                  {"type": "text", "text": "Describe this shot in one sentence."}]}],
+    [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+                                  {"type": "text", "text": "Describe this shot in one sentence."}]}]
+  ]
+}
+```
+
+- **Each conversation stands alone.** It sees neither the others nor the conversation the server holds, and the batch leaves that conversation as it was. Nothing is reused from a cache: `cached_tokens` is 0.
+- **The other fields apply to every conversation:** `max_tokens`, the sampling fields, `think` and `reasoning_effort`. Each conversation has its own penalty window. Without `max_tokens` (or `max_completion_tokens`), each reply stops at 4,096 tokens.
+- **Conversations whose prompts have the same number of tokens run together**, up to 8 at a time (fewer at a long `--ctx-len`: their KV caches must fit in `--prefix-cache-mb`). The others run in batches of their own, one after another. The same question about pictures of one size gives prompts of one length.
+- **The reply:** each choice has its own `finish_reason`, its own `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, the batch's `prefill_duration_ttft` and the conversation's `decoding_duration`, in seconds) and `reasoning_content` when the model reasoned. The top-level `usage` adds up the tokens and gives `batch_duration`.
+- **Not streamed, and no tools or constraints:** a request that also sends `messages`, `stream`, `tools`, `tool_choice`, `response_format`, `logprobs`, `continue_final_message`, `ignore_eos` or `min_tokens` gets HTTP 400 naming the field (`false`, `0` and an empty array count as not sent). Images in tool results and video are refused too. [Raw RGB frames](https://fastflowlm.com/docs/instructions/server/raw_rgb_images/) work; `--max-raw-frames` and `--max-raw-mb` count the frames of all conversations together.
+- **Other models**, the NPU ones included, answer HTTP 400 (`'batch_messages' is not supported by <model> on backend '<backend>'`) before anything is loaded. `minicpm-v-4.7-q80:1b` batches separate requests on the NPU instead (see [MiniCPM](https://fastflowlm.com/docs/models/minicpm/)).
+
+---
+
 ## 📨 Fields FLM Doesn't Know
 
 **FLM ignores fields it doesn't read. It doesn't reject them.** OpenAI SDKs, LangChain and agent frameworks send fields that FLM has no use for, and they still work against FLM. The downside is that a misspelt field (`temprature`) is dropped without any error or log line, so check your spelling if a setting seems to have no effect.
@@ -275,6 +304,8 @@ FLM's own extensions to the OpenAI request, all top-level fields (`extra_body` i
 | `repeat_last_n` | [The Penalty Window](#-the-penalty-window) |
 | `backend` | [Choose an Execution Backend](https://fastflowlm.com/docs/instructions/cli/#-choose-an-execution-backend) |
 | `continue_final_message` (vLLM's name) | [Continuing an Assistant Message](#-continuing-an-assistant-message-continue_final_message) |
+| `batch_messages` | [Batched Conversations](#-batched-conversations-batch_messages) |
+| `request_id` | [Cancel a running request](https://fastflowlm.com/docs/instructions/server/openapi/#cancel-a-running-request) |
 
 ---
 
@@ -300,8 +331,8 @@ Before generating, FLM reads the prompt into the model's KV cache. This is the *
 
 The prompt has to fit in the **context length**, with room left over to generate:
 
-- A prompt of as many tokens as the context length, or more, is **rejected whole** with HTTP 400. On most models the message is `"Max length reached!"` (`"type": "invalid_request_error"`). Models on the `core` backend check before reading anything, and they also reject a request whose `max_tokens` doesn't fit in what is left. FLM never truncates a prompt.
-- A prompt that fits starts generating, and generation stops when the context is full, with `finish_reason: "length"`.
+- A prompt of as many tokens as the context length, or more, is **rejected whole** with HTTP 400 (`"type": "invalid_request_error"`), before the model reads any of it. FLM never truncates a prompt.
+- A prompt that fits starts generating, and generation stops when the context is full, with `finish_reason: "length"`. A `max_tokens` larger than the room left is cut to fit (HTTP 200), on every backend.
 
 So for a 32k-token prompt, start the server with a context comfortably above 32k. The model must support that length (see its [model card](https://fastflowlm.com/docs/models/)):
 
@@ -313,7 +344,7 @@ flm serve llama3.2:1b --ctx-len 65536
 
 ### Things worth knowing
 
-- **Only the new part is read.** When the start of the prompt is already in the KV cache (the prompt cache, or the [prefix cache](https://fastflowlm.com/docs/instructions/server/prefix_cache/) on Qwen3.5 / Qwen3.6), only the rest is chunked and read. `usage.prompt_tokens_details.cached_tokens` says how much was reused.
+- **Only the new part is read.** When the start of the prompt is already in the KV cache (the prompt cache, or the [prefix cache](https://fastflowlm.com/docs/instructions/server/prefix_cache/) on the models it covers), only the rest is chunked and read. `usage.prompt_tokens_details.cached_tokens` says how much was reused.
 - **Cancelling stops between chunks.** If the client disconnects during a long prefill, FLM stops before the next chunk instead of reading the whole prompt.
 - **MiniCPM-V has a limit on that chunk.** All the pictures of a request must fit its first chunk, and the engine cannot prefill more than about 17,300 tokens there. A request whose pictures need more gets a `400` that names the token count ([raw frames](https://fastflowlm.com/docs/instructions/server/raw_rgb_images/) are the usual case: about 73 tokens each).
 - **Images and audio can make the first chunk larger.** On some multimodal models the media encoders run with the first chunk, so that chunk is widened to hold every image and audio token. That chunk size, rounded up to a power of two, is then used for the rest of that prompt.

@@ -50,14 +50,20 @@ The reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b` (GPU),
 using their default cache and prefill settings and at most the package's
 default context length. The pair and the headroom rule below apply on Windows
 and on Linux. The peaks were measured on Windows, and the Linux path was
-checked on one host, a Ryzen AI MAX+ 395 with the GPU model in VRAM. An
+checked on one host, a Ryzen AI MAX+ 395 with the GPU model in VRAM.
+`gemma3:4b` (NPU) and `gemma3-oga-hipep:4b` (GPU) are the other measured pair,
+with the same default settings (measured on Windows only; not checked on Linux);
+their incoming estimates are 13 and 14 GiB instead of the 10 and 16 GiB below. An
 uncalibrated package, a larger context, explicit
 cache/prefill overrides, an unknown memory reading or insufficient shared host
 memory makes the server switch one model at a time instead; `flm serve` with two
 models does not start in those cases. A new model on the
-same device replaces its predecessor. Eviction releases only the engine and its
-in-memory conversation state: a later request cold-loads an installed, compatible
-package without downloading it. There is no idle timeout or SSD snapshot.
+same device replaces its predecessor, unless that one holds a long, recent
+conversation (see [Long conversations stay loaded](#long-conversations-stay-loaded)).
+Eviction releases only the engine and its in-memory conversation state (with
+`--kv-spill-dir`, its saved prompts are written to disk first): a later request
+cold-loads an installed, compatible package without downloading it. There is no
+idle timeout.
 
 The Windows check uses the smaller of available physical memory and available
 commit. On a 64 GB Ryzen AI Max+ 395, the standalone default-context loads
@@ -77,6 +83,24 @@ the server logs the fallback and switches one model at a time. If that cold
 load fails after memory was freed, the evicted model remains installed, not
 resident. An unrelated failure during an admitted two-model load
 does not cause the server to discard the peer or retry.
+
+## Long conversations stay loaded
+
+Every `flm serve`, with one chat model or two, keeps a loaded chat model that
+holds a long, recent conversation: 32,768 cached tokens or more, and a request in
+the last hour. A request that would unload it for another model gets HTTP 400,
+which names the model and how long it stays protected.
+`--hot-context-protect-tokens` and `--hot-context-idle-ttl` change the two
+limits; `0` turns the protection off. `model: "auto"` requests use 8,192 tokens
+and 15 minutes unless you set them (see
+[Auto and the models already loaded](auto_model_routing.md#auto-and-the-models-already-loaded)).
+
+With `--kv-spill-dir`, a request that names another model can still switch: the
+server first writes the model's saved prompts to that folder, when they fit in
+`--kv-spill-max-gb`. GPU models cannot save their cache, and an `auto` request
+never unloads a protected model. The protection also ends early when newer
+conversations push the long one out of the model's prefix slots
+(`--prefix-slots`).
 
 ---
 

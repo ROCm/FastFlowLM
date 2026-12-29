@@ -25,6 +25,24 @@
         "xclbins-Bonsai_prefill_overlay"
       ]
     },
+    "Bonsai27B/decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai27B_decoding"
+      ]
+    },
+    "Bonsai27B/prefill_attn": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai27B_prefill_attn"
+      ]
+    },
+    "Bonsai27B/prefill_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Bonsai27B_prefill_mm"
+      ]
+    },
     "Dequant_Q4_0_w128x512": {
       "model_types": [],
       "artifacts": [

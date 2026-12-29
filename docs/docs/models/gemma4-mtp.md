@@ -58,7 +58,7 @@ Expected: `1, 2, 3, ..., 40` followed by `done`, at roughly 2x the speed of `gem
 
 - **Drafting window vs. context length:** `gemma4-mtp:e4b` defaults to a 32k context so multi-turn chats, tool calls, and long prompts work without truncation, but the MTP assistant only drafts while the active prefix is **≤ 1,024 tokens**. Once a conversation grows past 1,024 tokens, decoding seamlessly switches to plain single-token decoding with no error or reset.
 - **`FLM_MTP_K`:** overrides the draft length `K` in `1..7` (default `3`, emitting 1 to `K+1` tokens per verified step).
-- **`FLM_DFLASH=0`:** turns MTP speculation off; the tag then decodes one token at a time identically to `gemma4-it:e4b`.
+- **`FLM_DFLASH=0`:** turns MTP speculation off; the tag then decodes one token at a time like `gemma4-it:e4b`, but with the KV cache of the global attention layers in bf16 (`gemma4-it:e4b` keeps it in 8 bits from FLM v1.0.18, so the two can differ slightly).
 - Sampling, penalties, tool calls, and JSON structured output all run through the unified verification loop, so verified tokens follow the main model's distribution and active grammar. Speculation automatically pauses if acceptance drops below break-even and re-probes after 48 plain tokens while within the 1,024-token window.
 - Greedy output can differ slightly from `gemma4-it:e4b` at BF16 near-ties because 8-row fused verification rounds differently from single-token decoding.
 - `flm remove gemma4-mtp:e4b` removes **only the draft package** (~159 MB); `gemma4-it:e4b` stays installed.

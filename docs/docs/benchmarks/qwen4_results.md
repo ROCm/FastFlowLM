@@ -20,7 +20,7 @@ This section reports the performance of Qwen4 on NPU with FastFlowLM (FLM).
 
 ### **Test System:** 
 
-Two Strix Halo machines, both running v1.0.17; performance is comparable to other Strix Halo and Strix Point systems.
+Two Strix Halo machines, both running v1.0.17 (the v1.0.18 Linux prefill row and the long-context table come from the same Linux machine running v1.0.18); performance is comparable to other Strix Halo and Strix Point systems.
 
 - **Linux:** AMD Ryzen™ AI MAX+ PRO 395 with 128 GB DRAM, the development system behind the v1.0.16 tables, running `main` at f8ea432 (v1.0.17).
 - **Windows:** AMD Ryzen™ AI MAX+ 395 FastFlowLM CI runner, running the v1.0.17 CI build with the Windows host fix (`main` at dea0fbe). The image tables come from this runner.
