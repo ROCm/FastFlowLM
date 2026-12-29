@@ -43,7 +43,14 @@ PR, PR_HEAD = 1432, "c" * 40
 # failed.
 TESTED = [{"name": "Linux XRT portable / build", "conclusion": "success"},
           {"name": "Test Linux XRT portable", "conclusion": "success"},
-          {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+          {"name": "Test Windows XRT", "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
+# A pull request's run the NPU scope's Windows XRT gate left Windows XRT out
+# of (CI_WIN_XRT_GATE): its Linux XRT passed, its Windows XRT was skipped.
+GATED = [{"name": "Linux XRT portable / build", "conclusion": "success"},
+         {"name": "Test Linux XRT portable", "conclusion": "success"},
+         {"name": "Test Linux XRT portable (chat)", "conclusion": "success"},
+         {"name": "Test Windows XRT", "conclusion": "skipped"},
+         {"name": "Test Windows XRT (chat)", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
 DRAFT = [{"name": "Linux XRT portable / build", "conclusion": "success"},
          {"name": "Test Linux XRT portable", "conclusion": "skipped"},
          {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
@@ -762,12 +769,34 @@ class PrNpuRun(unittest.TestCase):
                                           {"event": "pull_request", "head_sha": PR_HEAD, "per_page": 100})])
         self.assertEqual(api.calls[2], ("actions/runs/77/jobs", {"filter": "latest", "per_page": 30, "page": 1}))
         # The chat part of a product test job, Test Windows HIPEP and the
-        # install tests are NPU test jobs too; a build is not.
-        for name, want in (("Test Linux XRT portable (chat)", "77"), ("Test Windows HIPEP (stx-halo)", "77"),
-                           ("Install test Linux XRT .deb", "77"), ("Linux XRT portable / build", None)):
+        # install tests are NPU test jobs too; a build is not. Linux XRT
+        # without Windows XRT is the Windows XRT gate's run (below).
+        for name, want in (("Test Linux HRX portable (chat)", "77"), ("Test Windows XRT (chat)", "77"),
+                           ("Test Windows HIPEP (stx-halo)", "77"), ("Install test Linux XRT .deb", "77"),
+                           ("Linux XRT portable / build", None), ("Test Linux XRT portable (chat)", None)):
             with self.subTest(name=name):
                 jobs = [{"name": name, "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
                 self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))[0], want)
+
+    def test_a_run_the_windows_xrt_gate_left_out(self):
+        # Its Linux XRT passed and its Windows XRT did not run: the NPU test
+        # code was tested on Linux only, so the entry runs its selection
+        # (Windows XRT among it). One part of Windows XRT that passed is
+        # enough, and so is a run that tested no Linux XRT (Test Windows
+        # HIPEP alone).
+        run, why = self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: GATED}))
+        self.assertIsNone(run)
+        self.assertEqual(why, f"run 77, the newest completed one on pull request #{PR}'s head {PR_HEAD[:10]}, "
+                              "did not run its Test Windows XRT (the Windows XRT gate, CI_WIN_XRT_GATE): the entry "
+                              "runs its selection")
+        for name in ("Test Windows XRT", "Test Windows XRT (chat)"):
+            with self.subTest(name=name):
+                jobs = [dict(j, conclusion="success") if j["name"] == name else j for j in GATED]
+                self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))[0], "77")
+        hipep = [{"name": "Test Windows HIPEP (npu-runners)", "conclusion": "success"},
+                 {"name": "Test Linux XRT portable", "conclusion": "skipped"},
+                 {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+        self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: hipep}))[0], "77")
 
     def test_a_drafts_run_tested_nothing(self):
         # Its summary passed with every NPU job held: marked ready, the pull

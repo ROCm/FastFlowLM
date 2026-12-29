@@ -2527,6 +2527,12 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # A merge queue entry's ref (merge_group.head_ref), which names its pull
 # request, as npu-gate reads it: gh-readonly-queue/<base>/pr-<n>-<commit>.
 QUEUE_REF = re.compile(r"^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$")
+# Test Linux and Test Windows XRT, both parts: a pull request's run whose
+# Linux XRT passed while its Windows XRT did not (the NPU scope's Windows
+# XRT gate skips it on a pull request alone: npu_scope.py win_xrt_runs)
+# tested its NPU test code on Linux only, and so its entry runs them.
+LINUX_XRT_JOBS = ("Test Linux XRT portable", "Test Linux XRT portable (chat)")
+WINDOWS_XRT_JOBS = ("Test Windows XRT", "Test Windows XRT (chat)")
 # The self-hosted test jobs of build-and-test.yml, which npu-gate holds for a
 # draft (the NPU product tests and their chat parts, Test Windows HIPEP, the
 # install tests): the carried verdict's NPU_TEST_JOB, which
@@ -2587,10 +2593,14 @@ def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
     names (QUEUE_REF) had its head tested on the NPU: the newest completed
     pull_request run of Build and Test on that head passed its summary job
     and ran an NPU test job (NPU_TEST_JOB) that passed, in its latest
-    attempt (the jobs API's filter=latest). Newer runs still in progress at
-    their first attempt (the one marking a draft ready starts) are passed
-    over; a re-run in progress is not, as its result is not known yet.
-    (None, why not) otherwise, a GitHub API failure included."""
+    attempt (the jobs API's filter=latest), and, when its Test Linux XRT
+    passed, a Test Windows XRT job that passed too: one the NPU scope's
+    Windows XRT gate skipped (CI_WIN_XRT_GATE) left that test to the queue,
+    so the entry runs its selection, Windows XRT among it. Newer runs still
+    in progress at their first attempt (the one marking a draft ready
+    starts) are passed over; a re-run in progress is not, as its result is
+    not known yet. (None, why not) otherwise, a GitHub API failure
+    included."""
     m = QUEUE_REF.match(queue_ref or "")
     if not m:
         return None, f"the merge queue ref {queue_ref or '(none)'} names no pull request"
@@ -2631,6 +2641,10 @@ def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
                       f"({summary.get('conclusion') if summary else 'not listed'})")
     if not any(NPU_TEST_JOB.match(str(j.get("name"))) and j.get("conclusion") == "success" for j in jobs):
         return None, f"{name} ran no NPU test job that passed (e.g. a draft's run without the run-npu label)"
+    passed = {str(j.get("name")) for j in jobs if j.get("conclusion") == "success"}
+    if passed & set(LINUX_XRT_JOBS) and not passed & set(WINDOWS_XRT_JOBS):
+        return None, (f"{name} did not run its Test Windows XRT (the Windows XRT gate, CI_WIN_XRT_GATE): the entry "
+                      "runs its selection")
     return str(run["id"]), f"run {run['id']} on {where}"
 
 

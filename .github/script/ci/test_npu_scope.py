@@ -807,6 +807,138 @@ class OptIn(Fixture):
         self.assertIsNone(ns.windows_reasons(change, "win-hrx", ns.HRX_RUNTIME, frozenset()))
 
 
+class WindowsXrt(Fixture):
+    """The Windows XRT gate (win_xrt_runs, CI_WIN_XRT_GATE): a pull request
+    runs Test Windows XRT only for a change that reaches it, and then Test
+    Linux XRT stands in for Windows' api model; its merge queue entry, a
+    push and every other event run it."""
+
+    def xrt(self, head: str, event: str = "pull_request", api=None, **kw) -> tuple:
+        gates = [g for g in ns.GATES if g.variable == "CI_WIN_XRT_GATE"]
+        _, results, outputs = self.scope(head, event, gates=gates, api=api, **kw)
+        return (outputs["win-xrt-runs"], outputs["lin-xrt-api-extra"]), results[0][1]
+
+    def test_a_pull_request_that_cannot_reach_it(self):
+        head = self.change({"src/server/server.cpp": "int serve() { return 30; }\n"})
+        got, verdict = self.xrt(head)
+        self.assertEqual(got, ("false", "qwen3:0.6b"))
+        self.assertTrue(verdict.cut)
+        self.assertEqual(verdict.notice,
+                         "Windows XRT not run on this pull request: the change reaches no XRT or NPU runtime or "
+                         "binary, no code only a Windows XRT package compiles, no Windows build or test CI and no "
+                         "Windows XRT job, adds no model and stages no dev-kit file. Its merge queue entry runs it, "
+                         "or the push to main if merged around the queue, and the nightly. Test Linux XRT runs the "
+                         "api core and os-sensitive cases of qwen3:0.6b, Windows' api model, in its stead. The label "
+                         "run-windows and Re-run all jobs (or a push) run it here.")
+        # The stand-in only where api runs and no Test models line picks the models.
+        for kw, extra in (({"suites": "api,chat"}, "qwen3:0.6b"), ({"suites": "chat,decision"}, ""),
+                          ({"test_models_list": "qwen3:4b", "test_models": "qwen3:4b"}, "")):
+            with self.subTest(**kw):
+                self.assertEqual(self.xrt(head, **kw)[0], ("false", extra))
+        # A merge queue entry and a push run it, as does every other event.
+        for event, kw in (("merge_group", {}), ("push", {}), ("pull_request", {"same_repo": "false"}),
+                          ("schedule", {}), ("workflow_dispatch", {}),
+                          ("push", {"ref": "refs/tags/v1", "base": "", "release": "true"}),
+                          ("pull_request", {"win_xrt_gate": "off"})):
+            with self.subTest(event=event, **kw):
+                self.assertEqual(self.xrt(head, event, **kw)[0], ("true", ""))
+
+    def test_what_keeps_it(self):
+        server = {"src/server/server.cpp": "int serve() { return 31; }\n"}
+        # Outside the repository, which each change checks out anew.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        body = Path(outside.name) / "fixes.md"
+        body.write_text("Fixes #1657\n", encoding="utf-8")
+        cases = [("devkit-stage", server, {"devkit_stage": "true"}, "(devkit-stage)"),
+                 ("a new model", server, {"new_models": "lfm3:1.7b"}, "(new-models)"),
+                 ("no Windows answer", server, {"windows": ""}, "gave no Windows answer"),
+                 ("Windows XRT code", server, {"windows": "true", "windows_variants": "win-xrt"}, "(win-xrt)"),
+                 ("Windows code", server, {"windows": "true", "windows_variants": ""}, "its variants unknown"),
+                 ("the label", server, {"labels": "run-windows"}, "the label run-windows"),
+                 ("a Windows failure it fixes", server, {"pr_body_file": str(body)},
+                  "closes #1657, an open ci-failure issue of Test Windows XRT")]
+        for path in ("src/lib/xrt/qwen3_npu.dll", "src/lib/xrt/libqwen3_npu.so", "src/xclbins/Qwen3/a.xclbin",
+                     "src/include/npu_utils/npu_utils_xrt.hpp", "src/include/buffer.hpp",
+                     "src/include/device_runtime.hpp", "src/common/npu_device.cpp",
+                     "flm-dev-kit/FLM_DLL/cmake/flm_xrt_win.cmake"):
+            cases.append((path, {path: "changed\n"}, {}, "reaches the XRT runtime"))
+        for path in (".github/workflows/win-build.yml", ".github/actions/win-msi/action.yml",
+                     ".github/actions/npu-test/action.yml", ".github/windows-deps/x.txt"):
+            cases.append((path, {path: "changed\n"}, {}, "is Windows build or test CI"))
+        for job, old, new in (("test-win-xrt", "          asr-expected-key: windows\n",
+                               "          asr-expected-key: windows2\n"),
+                              ("build-win-xrt", "      # The MSI is msi-win-xrt's, so the jobs that need this one do "
+                                                "not wait for it.\n      msi: false\n",
+                               "      # The MSI is msi-win-xrt's, so the jobs that need this one do not wait "
+                               "for it.\n      msi: true\n"),
+                              ("msi-win-xrt", "    name: Windows XRT MSI\n", "    name: Windows XRT installer\n")):
+            cases.append((f"{job} changed", {changes.BUILD_AND_TEST: edit(self.workflow, old, new)}, {},
+                          f"job {job} changed"))
+        api = FakeIssues({1657: issue()})
+        for what, files, kw, words in cases:
+            with self.subTest(what=what):
+                got, verdict = self.xrt(self.change(files), api=api, **kw)
+                self.assertEqual(got, ("true", ""), verdict.why)
+                self.assertIn(words, verdict.why)
+        # What reaches Windows HRX alone does not keep Windows XRT.
+        for what, files, kw in (("an HRX engine", {"src/lib/hrx/libqwen3_npu.so": "x\n"}, {}),
+                                ("Windows HRX code", server, {"windows": "true", "windows_variants": "win-hrx"}),
+                                ("its HRX twin's job", {changes.BUILD_AND_TEST: edit(
+                                    self.workflow, "          asr-expected-key: windows-hrx\n",
+                                    "          asr-expected-key: windows-hrx2\n")}, {}),
+                                ("a closed issue", server, {"pr_body_file": str(body)})):
+            with self.subTest(what=what):
+                closed = FakeIssues({1657: issue(state="closed")})
+                self.assertEqual(self.xrt(self.change(files), api=closed, **kw)[0][0], "false")
+
+    def test_the_api_stand_in(self):
+        sys.path.insert(0, str(REPO / ".github/script"))
+        from npu_test.plan import API_PR_BY_OS
+        self.assertEqual([m for m in API_PR_BY_OS["windows"] if m not in API_PR_BY_OS["linux"]], ["qwen3:0.6b"])
+        wf = tmq.read(WORKFLOW)
+        step = tmq.step(tmq.job(wf, "test-lin-xrt-portable"), "Test")
+        extra, sensitive = tmq.value(step, "api-extra-core", 10), tmq.value(step, "sensitive", 10)
+        for part, value, want_extra, want_sensitive in (("rest", "qwen3:0.6b", "qwen3:0.6b", "os"),
+                                                        ("chat", "qwen3:0.6b", "", ""), ("rest", "", "", ""),
+                                                        ("chat", "", "", "")):
+            with self.subTest(part=part, value=value):
+                ctx = tmq.context("pull_request", outputs={"lin-xrt-api-extra": value})
+                ctx["matrix"] = {"part": part}
+                self.assertEqual(tmq.text(tmq.render(extra, ctx)), want_extra)
+                self.assertEqual(tmq.text(tmq.render(sensitive, ctx)), want_sensitive)
+        # Windows XRT's own nightly api extra is unchanged.
+        win = tmq.step(tmq.job(wf, "test-win-xrt"), "Test")
+        self.assertIn("api-extra-core: ${{ github.event_name == 'schedule' && matrix.part == 'rest' && "
+                      "needs.changes.outputs.nightly-api-extra-core || '' }}", win)
+
+    def test_the_job_condition(self):
+        """test-win-xrt's last clause: skipped on win-xrt-runs "false" on a
+        pull request alone, unless staged or CI_WIN_XRT_GATE "off" (a
+        release is a push or a dispatch); as before on every other event and
+        with any other value."""
+        wf = tmq.read(WORKFLOW)
+        cond = tmq.value(tmq.job(wf, "test-win-xrt"), "if", 4)
+        for event in tmq.EVENTS:
+            for runs in ("false", "true", ""):
+                for staged in (False, True):
+                    for switch in (None, "on", "off", "Off"):
+                        with self.subTest(event=event, runs=runs, staged=staged, switch=switch):
+                            ctx = tmq.context(event, outputs={"win-xrt-runs": runs},
+                                              variables={} if switch is None else {"CI_WIN_XRT_GATE": switch})
+                            if staged:
+                                ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true"}}
+                            before = dict(ctx, needs={**ctx["needs"], "changes": {
+                                "result": "success", "outputs": {**ctx["needs"]["changes"]["outputs"],
+                                                                 "win-xrt-runs": ""}}})
+                            skip = (runs == "false" and event == "pull_request" and not staged
+                                    and (switch or "").lower() != "off")
+                            self.assertEqual(tmq.truthy(tmq.evaluate(cond, ctx)),
+                                             tmq.truthy(tmq.evaluate(cond, before)) and not skip)
+        for jid in ("build-win-xrt", "msi-win-xrt"):
+            self.assertNotIn("win-xrt-runs", tmq.job(wf, jid))
+
+
 class WindowsSignal(Fixture):
     """The manifest selector's Windows answer: none (it failed, or did not
     run) keeps every Windows job; "true" keeps the variants it names, every

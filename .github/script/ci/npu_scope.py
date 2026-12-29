@@ -811,6 +811,73 @@ def hrx_rest(change: Change) -> Verdict:
 
 OUTPUTS.update({"win-xrt-runs": "true", "lin-xrt-api-extra": ""})
 
+# Test Windows XRT's jobs in build-and-test.yml: its build, the MSI built
+# from it and the test job itself (which holds the steps the other Windows
+# test jobs alias).
+WIN_XRT_JOBS = frozenset({"test-win-xrt", "build-win-xrt", "msi-win-xrt"})
+
+
+def api_stand_in(change: Change) -> str:
+    """The models whose api core and os-sensitive cases Test Linux XRT's
+    rest part runs for a pull request whose Windows XRT the gate left out:
+    Windows' api pick that Linux XRT does not run (npu_test plan.py
+    API_PR_BY_OS, windows minus linux: qwen3:0.6b today), when the run
+    selects api ("all", or a list with it) and no Test models line picks
+    the models; else "". The table is the pull request's, as is the harness
+    its jobs run (plan.py is no decider): the stand-in is the pick that
+    pull request's own Windows XRT would have run, and it decides no cut."""
+    sys.path.insert(0, str(HERE.parent))
+    from npu_test.plan import API_PR_BY_OS
+    args = change.args
+    suites = (args.suites or "").strip()
+    if (args.test_models_list or "").strip() or not (suites == "all" or "api" in items(suites)):
+        return ""
+    linux = set(API_PR_BY_OS.get("linux", []))
+    return ",".join(m for m in API_PR_BY_OS.get("windows", []) if m not in linux)
+
+
+@gate("Test Windows XRT on a pull request", ("win-xrt-runs", "lin-xrt-api-extra"), "win_xrt_gate",
+      "CI_WIN_XRT_GATE", "off")
+def win_xrt_runs(change: Change) -> Verdict:
+    """win-xrt-runs "false" (a pull request's Test Windows XRT, both parts,
+    is skipped) and lin-xrt-api-extra its api stand-in (api_stand_in) on a
+    pull request whose change cannot reach Windows XRT; else "true" and
+    "", and why:
+      - a merge queue entry and a push run it: the entry is the pull
+        request's Windows test before the merge, and a push the queue
+        tested runs no NPU test job;
+      - windows_reasons for win-xrt: dev-kit staging, a new model, an
+        XRT_RUNTIME or WINDOWS_CI file or a harness OS branch, the
+        selector's Windows answer naming win-xrt (or no answer), a change
+        to WIN_XRT_JOBS, the opt-in (an unread pull request's too).
+    Where it runs instead: the merge queue entry (main's queue judge,
+    changes.py pr_npu_run, does not take such a pull request's run for a
+    test of its NPU test code), or the push to main of a pull request
+    merged around the queue (the carried push carries no job its anchor
+    skipped), and the nightly. Why: in 11-03..12-28 no product bug was
+    caught by Windows XRT alone on such a change; its own catches of
+    12-17..12-28 (#1657 on a new model's push, #1724 in the nightly, #1726
+    on a staged pull request) were all on runs this keeps. The one
+    Windows-only failure of a test, #1547's too strict case for
+    qwen3:0.6b, is what the Linux stand-in now runs."""
+    if change.args.event != "pull_request":
+        where = ("a merge queue entry tests Windows XRT before the merge" if change.args.event == "merge_group"
+                 else "a push to main runs it (or carries its pull request's run of it)")
+        return Verdict({"win-xrt-runs": "true", "lin-xrt-api-extra": ""}, False, f"Test Windows XRT runs: {where}")
+    why = windows_reasons(change, "win-xrt", XRT_RUNTIME, WIN_XRT_JOBS)
+    if why:
+        return Verdict({"win-xrt-runs": "true", "lin-xrt-api-extra": ""}, False, f"Test Windows XRT runs: {why}")
+    reason = ("the change reaches no XRT or NPU runtime or binary, no code only a Windows XRT package compiles, no "
+              "Windows build or test CI and no Windows XRT job, adds no model and stages no dev-kit file")
+    stand_in = api_stand_in(change)
+    linux = (f" Test Linux XRT runs the api core and os-sensitive cases of {stand_in}, Windows' api model, in its "
+             "stead." if stand_in else "")
+    return Verdict({"win-xrt-runs": "false", "lin-xrt-api-extra": stand_in}, True,
+                   f"Test Windows XRT is not run on this pull request: {reason}",
+                   f"Windows XRT not run on this pull request: {reason}. Its merge queue entry runs it, or the push "
+                   f"to main if merged around the queue, and the nightly.{linux} The label run-windows and Re-run "
+                   "all jobs (or a push) run it here.")
+
 
 # ---------------------------------------------------------------------------
 # source-tests: "false" leaves the models-from-source test jobs (Linux and

@@ -294,28 +294,29 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # package is built from (the npu_test harness and suites, the test assets,
 # the API test scripts) that its pull request's own run tested on the NPU,
 # as the GitHub API shows: a passing summary on its head does not, since a
-# draft's run passes with no NPU job. Main's copy judges that on the
-# entry's own change, never the entry's copy (changes' "Judge the NPU
-# tests from main's copy", --queue-judge; CI_MQ_JUDGE "off" runs them in
-# the queue again). Anything else (src/, the dev kit, a catalog record a
+# draft's run passes with no NPU job, and nor does a run whose Test Windows
+# XRT the NPU scope left out while Linux XRT ran. Main's copy judges that on
+# the entry's own change, never the entry's copy (changes' "Judge the NPU
+# tests from main's copy", --queue-judge; CI_MQ_JUDGE "off" runs them in the
+# queue again). Anything else (src/, the dev kit, a catalog record a
 # download reads, the package builds, the NPU job wiring, the npu-test and
-# install-package actions, NPU test code no run of its pull request is
-# known to have tested, whatever the judge cannot read) runs the pull
-# request's selection as above. What the queue then leaves untested: that
-# test code against main's newest product code, which the nightly tests,
-# and the CI that steers the NPU jobs, whose new values first reach an NPU
-# job on the next pull request or entry that runs NPU tests (the nightly
-# sets its own: every suite, no panel). When it builds, it builds its own
-# packages (never main's), no dev-kit engine or kernel (the swap commit's
-# binaries are in the tree and its tests test them) and runs no bench.
-# npu-gate trusts an entry whose pull request is from a branch of this
-# repository and fails a fork's (see npu-gate). That trust ignores
-# CI_TRUST_MODE=list on purpose: an entry has passed the ruleset's review
-# and someone with write access enqueued it, which is what the list's
-# author and triggerer checks stand for on a pull request. summary, the
-# required check, judges it as a pull request's run (one that built and
-# tested nothing passes, as for documentation). Each entry's run has a
-# group of its own and is never cancelled by another entry's.
+# install-package actions, NPU test code no run of its pull request is known
+# to have tested, whatever the judge cannot read) runs the pull request's
+# selection as above. What the queue then leaves untested: that test code
+# against main's newest product code, which the nightly tests, and the CI
+# that steers the NPU jobs, whose new values first reach an NPU job on the
+# next pull request or entry that runs NPU tests (the nightly sets its own:
+# every suite, no panel). When it builds, it builds its own packages (never
+# main's), no dev-kit engine or kernel (the swap commit's binaries are in
+# the tree and its tests test them) and runs no bench. npu-gate trusts an
+# entry whose pull request is from a branch of this repository and fails a
+# fork's (see npu-gate). That trust ignores CI_TRUST_MODE=list on purpose:
+# an entry has passed the ruleset's review and someone with write access
+# enqueued it, which is what the list's author and triggerer checks stand
+# for on a pull request. summary, the required check, judges it as a pull
+# request's run (one that built and tested nothing passes, as for
+# documentation). Each entry's run has a group of its own and is never
+# cancelled by another entry's.
 #
 # A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
 # says: a merge_group run of this workflow has exactly the pushed commit as
@@ -1141,7 +1142,10 @@ jobs:
       # run is read from the GitHub API (changes.py pr_npu_run; --queue-ref,
       # the queue ref, names the pull request): the newest completed run on
       # its head must have passed summary and run an NPU test job that
-      # passed. A passing summary on the head is not enough: a draft's run
+      # passed, and, when its Test Linux XRT passed, a Test Windows XRT that
+      # passed (one the NPU scope's Windows XRT gate left out tested the code
+      # on Linux alone, so the entry runs it on Windows; see test-win-xrt).
+      # A passing summary on the head is not enough: a draft's run
       # passes with every NPU job held (npu-gate), and the run that
       # marking it ready starts gets its summary check only once its other
       # jobs are done, so until then the pull request can be queued on the
@@ -3108,6 +3112,14 @@ jobs:
           # family, a part of it on the later ones (npu_test plan.py
           # API_LINE_FULL_MARK). The HRX jobs run no api.
           api-line: ${{ needs.changes.outputs.test-models-api }}
+          # When the NPU scope left a pull request's Test Windows XRT out
+          # (changes lin-xrt-api-extra, the Windows XRT gate): the rest part
+          # also runs the api core and os-sensitive cases of Windows' api
+          # model (npu_test plan.py API_PR_BY_OS, windows minus linux) and
+          # its changed api modules, and so its own api models' os-sensitive
+          # cases too (sensitive os, as Windows XRT's).
+          api-extra-core: ${{ matrix.part == 'rest' && needs.changes.outputs.lin-xrt-api-extra || '' }}
+          sensitive: ${{ matrix.part == 'rest' && needs.changes.outputs.lin-xrt-api-extra != '' && 'os' || '' }}
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable${{ matrix.part == 'chat' && ' (chat)' || '' }}
@@ -3591,6 +3603,29 @@ jobs:
   # Two parts, chat and the rest, as each portable test job (see
   # test-lin-xrt-portable); windows-xrt-chat is still a windows-xrt label
   # for the os-sensitive cases.
+  #
+  # A pull request from a branch of this repository runs it only when its
+  # change reaches it (the NPU scope's win-xrt-runs, CI_WIN_XRT_GATE; see
+  # "NPU scope" at the top): the XRT or NPU runtime or binaries
+  # (src/lib/xrt/, src/xclbins/, the NPU command, buffer and device code,
+  # the dev kit's Windows XRT build file), code only a Windows XRT package
+  # compiles (the manifest selector's Windows answer), the Windows build
+  # and test CI (an OS branch of the npu_test harness included) or its jobs
+  # here (build-win-xrt, msi-win-xrt and this one), a new model or a dev-kit
+  # staging, or a pull request that opts in (the label run-windows, or a
+  # description that closes an open ci-failure issue of a Test Windows job;
+  # one whose labels the run could not read counts as opted in). Otherwise
+  # the last clause of its if: skips it: the whole pass (chat, serving,
+  # prefix_cache, api, the Windows pressure reference, the non-chat suites,
+  # a second numeric sample) moves to its merge queue entry, which runs it
+  # with its selection (main's queue judge no longer takes such a run for a
+  # test of its NPU test code: changes.py pr_npu_run), or to its push to
+  # main when merged around the queue (the carried push carries no job its
+  # anchor skipped), and to the nightly. Test Linux XRT then runs the api
+  # core and os-sensitive cases of Windows' api model in its stead (changes
+  # lin-xrt-api-extra; see its Test step). A merge queue entry, a push, a
+  # fork's pull request, a staged run, a release and every other event run
+  # it as before. build-win-xrt and msi-win-xrt still run.
   test-win-xrt:
     name: Test Windows XRT${{ matrix.part == 'chat' && ' (chat)' || '' }}
     strategy:
@@ -3599,7 +3634,11 @@ jobs:
         part: [chat, rest]
     needs: [changes, devkit-stage, build-win-xrt, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). A carried
-    # push skips it (win-carried-xrt; see "Windows tests" above).
+    # push skips it (win-carried-xrt; see "Windows tests" above), and the
+    # NPU scope a pull request whose change cannot reach it (the last
+    # clause: changes win-xrt-runs "false", never on a staged run nor while
+    # CI_WIN_XRT_GATE is "off"; see above). A release, which release.yml
+    # starts by a push or a dispatch, never meets that clause.
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -3616,7 +3655,9 @@ jobs:
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true')
       && !(github.event_name == 'push' && github.ref == 'refs/heads/main'
-           && needs.changes.outputs.win-carried-xrt == 'true') }}
+           && needs.changes.outputs.win-carried-xrt == 'true')
+      && (needs.changes.outputs.win-xrt-runs != 'false' || needs.devkit-stage.outputs.staged == 'true'
+          || github.event_name != 'pull_request' || vars.CI_WIN_XRT_GATE == 'off') }}
     runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read

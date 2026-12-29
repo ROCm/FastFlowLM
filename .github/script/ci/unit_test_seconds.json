@@ -238,6 +238,7 @@
     "test_npu_scope.OptIn": 0.14,
     "test_npu_scope.WindowsHrx": 0.81,
     "test_npu_scope.WindowsSignal": 0.04,
+    "test_npu_scope.WindowsXrt": 0.55,
     "test_npu_scope.Workflow": 0.05,
     "test_npu_scope.Writes": 0.03,
     "test_package_plan.Cli": 0.17,
