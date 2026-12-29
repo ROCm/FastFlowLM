@@ -48,7 +48,7 @@ has_children: true
 - [EmbeddingGemma 2](embeddinggemma2/) (FLM v1.0.17 or later)
 - [Sweep Next-Edit](sweep-next-edit/) (FLM v1.0.17 or later)
 - [Inkling](inkling/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
-- [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later)
+- [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later; `bonsai2.5:27b` FLM v1.0.18 or later)
 - [Flint](flint/) (FLM v1.0.17 or later)
 - [Muse Glimmer](muse-glimmer/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` with DFlash 2 speculative decoding)
 - [Ornith](ornith1.5/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
