@@ -17,6 +17,7 @@
 
 #define GEMMA4_E2B         0
 #define GEMMA4_E4B         1
+#define GEMMA4_E4B_KVBFP   2
 // For each Q4NX block of Q4NX_ROW_BLOCK_SIZEx Q4NX_COL_BLOCK_SIZE
 // The data block are in column-major order, with each column being Q4NX_ROW_STRIDE in length, 
 //and the next column start after Q4NX_ROW_STRIDE elements.
@@ -38,4 +39,5 @@ constexpr int Q4NX_ROW_STRIDE_SIZE = Q4NX_ROW_STRIDE; // an alias
 
 #include "../models/gemma4-e2b.h"
 #include "../models/gemma4-e4b.h"
+#include "../models/gemma4-e4b-kvbfp.h"
 #endif // __ALL_MODELS_H__

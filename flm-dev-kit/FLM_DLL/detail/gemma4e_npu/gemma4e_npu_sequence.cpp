@@ -55,8 +55,10 @@ gemma4e_npu_sequence::gemma4e_npu_sequence(gemma4e_seq_gen_parameters_t params, 
     )
     DEBUG_BLOCK(1,
     header_print_g("info", "RTP ADDRESS BOOK: ");
-    std::cout << "\tl_qk_address: " << rtp_addresses.l_qk_address << std::endl;
-    std::cout << "\tl_kv_address: " << rtp_addresses.l_kv_address << std::endl;
+    std::cout << "\tl_attn_s0_address: " << rtp_addresses.l_attn_s0_address << std::endl;
+    std::cout << "\tl_attn_n0_address: " << rtp_addresses.l_attn_n0_address << std::endl;
+    std::cout << "\tl_attn_s1_address: " << rtp_addresses.l_attn_s1_address << std::endl;
+    std::cout << "\tl_attn_n1_address: " << rtp_addresses.l_attn_n1_address << std::endl;
     std::cout << "\tswa_l_qk_address: " << rtp_addresses.swa_l_qk_address << std::endl;
     std::cout << "\tswa_l_kv_address: " << rtp_addresses.swa_l_kv_address << std::endl;
     std::cout << "\tproj_swa_address: " << rtp_addresses.proj_swa_address << std::endl;
@@ -110,10 +112,16 @@ void gemma4e_npu_sequence::gen_layer_seq(npu_sequence* seq, const uint32_t L, ge
         seq->rtp_write(proj_tiles[i], rtp_addresses.proj_skip_address, is_skip_layer(layer_type) ? 1 : 0);
         seq->rtp_write(proj_tiles[i], CT_lock_address_base + 16 * proj_rtp_lock_id, 1); // set lock to 1
     }
-    seq->rtp_write(attn_qk_tile, rtp_addresses.l_qk_address, L_local);
-    seq->rtp_write(attn_kv_tile, rtp_addresses.l_kv_address, L_local);
-    seq->rtp_write(swa_attn_qk_tile, rtp_addresses.swa_l_qk_address, L_local);
-    seq->rtp_write(swa_attn_kv_tile, rtp_addresses.swa_l_kv_address, L_local);
+    if (is_global_layer(layer_type)) {
+        const auto plan = gemma4e_kvbfp::slice_plan((uint32_t)L_local, (uint32_t)num_kv_heads, MAX_L);
+        seq->rtp_write(attn_kvbfp_s0_tile, rtp_addresses.l_attn_s0_address, plan[0].ctl);
+        seq->rtp_write(attn_kvbfp_n0_tile, rtp_addresses.l_attn_n0_address, plan[1].ctl);
+        seq->rtp_write(attn_kvbfp_s1_tile, rtp_addresses.l_attn_s1_address, plan[2].ctl);
+        seq->rtp_write(attn_kvbfp_n1_tile, rtp_addresses.l_attn_n1_address, plan[3].ctl);
+    } else {
+        seq->rtp_write(swa_attn_qk_tile, rtp_addresses.swa_l_qk_address, L_local);
+        seq->rtp_write(swa_attn_kv_tile, rtp_addresses.swa_l_kv_address, L_local);
+    }
     seq->rtp_write(rms_tile, rtp_addresses.rms_swa_address, is_swa_layer(layer_type) ? 1 : 0);
     seq->rtp_write(rms_tile, rtp_addresses.rms_skip_address, is_skip_layer(layer_type) ? 1 : 0);
     seq->rtp_write(rope_ct, rtp_addresses.rope_skip_kv_address, is_skip_layer(layer_type) ? 1 : 0);
@@ -389,6 +397,33 @@ void gemma4e_npu_sequence::_receive_kv_cache(npu_sequence* seq, const int L, gem
     std::cout << "\t_ MAX_L: " << MAX_L << std::endl;
     )
     int L_local = L - 1;
+    if (!is_swa_layer(layer_type)) {
+        const uint32_t p = (uint32_t)L_local;
+        const uint32_t blk = p / gemma4e_kvbfp::BLOCK_TOKENS;
+        const uint32_t slot = p % gemma4e_kvbfp::BLOCK_TOKENS;
+        const uint32_t hstride = (uint32_t)gemma4e_kvbfp::head_stride_bf16(MAX_L);
+        for (int h = 0; h < num_kv_heads; ++h) {
+            const uint32_t off = (uint32_t)h * hstride + blk * gemma4e_kvbfp::BLOCK_BF16 + slot * 4;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                S2MM,
+                attn_tile,
+                npu_bd_id(bd_0 + h),
+                it_channel_0,
+                {0, 0, 0, off},
+                {1, 1, gemma4e_kvbfp::CHUNKS_PER_RECORD, 4},
+                {0, 0, 32, 1},
+                -1, 0, true
+            );
+            seq->npu_dma_wait(
+                attn_tile,
+                S2MM,
+                it_channel_0
+            );
+        }
+        return;
+    }
     if (is_swa_layer(layer_type)) {
         L_local = L_local % SLIDING_LENGTH;
     }
@@ -556,6 +591,32 @@ void gemma4e_npu_sequence::_move_kv_cache(npu_sequence* seq, const size_t L, gem
     DEBUG_BLOCK(2,
     std::cout << "Single phase move for layer type (Fall back path) " << layer_type << std::endl;
     )
+    if (!is_swa_layer(layer_type)) {
+        const auto plan = gemma4e_kvbfp::slice_plan((uint32_t)L, (uint32_t)num_kv_heads, MAX_L);
+        const npu_tiles tiles[4] = {attn_tile, attn_tile, xr_tile, xr_tile};
+        const npu_bd_id bds[4] = {bd_8, bd_9, bd_8, bd_9};
+        const npu_it_channel chs[4] = {it_channel_0, it_channel_1, it_channel_0, it_channel_1};
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                MM2S,
+                tiles[s],
+                bds[s],
+                chs[s],
+                {0, 0, 0, plan[s].offset_bf16},
+                {1, 1, 1, plan[s].len_bf16},
+                {0, 0, 0, 1},
+                pkt_id, 0, true, aggressive_cache
+            );
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_wait(tiles[s], MM2S, chs[s]);
+        }
+        return;
+    }
     // fallback path, single phase, from zero to L
     const int L_padded = (L + L_CHUNK - 1) / L_CHUNK * L_CHUNK;
     const uint32_t data2move = L_padded * _DK;

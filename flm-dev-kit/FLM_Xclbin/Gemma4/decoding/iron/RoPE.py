@@ -31,8 +31,12 @@ class RoPE(AIE_CT_IP):
         comment_print(f"RoPE -- DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}")
         self.qkv_ty = np.ndarray[(self.DH, ), self.dtype]
         self.q_ty = np.ndarray[(self.DQ_PADDED,), self.dtype]
-        self.k_ty = np.ndarray[(self.DK,), self.dtype]
-        self.v_ty = np.ndarray[(self.DV,), self.dtype]
+        if model_config.global_kvbfp:
+            self.k_ty = np.ndarray[(model_config.num_kv_heads * (self.DH + 8),), self.dtype]
+            self.v_ty = np.ndarray[(self.DH,), self.dtype]
+        else:
+            self.k_ty = np.ndarray[(self.DK,), self.dtype]
+            self.v_ty = np.ndarray[(self.DV,), self.dtype]
         rope_size = model_config.DH # 64, half cos, half sin
         
         if model_config.has_qk_norm:
@@ -54,7 +58,7 @@ class RoPE(AIE_CT_IP):
         self.qkv_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
         self.q_prod_lock = aie.lock(self.ct, lock_id = 2, init = 1)
         self.q_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
-        self.k_prod_lock = aie.lock(self.ct, lock_id = 4, init = 1)
+        self.k_prod_lock = aie.lock(self.ct, lock_id = 4, init = model_config.num_kv_heads if model_config.global_kvbfp else 1)
         self.k_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
         self.v_prod_lock = aie.lock(self.ct, lock_id = 6, init = 1)
         self.v_cons_lock = aie.lock(self.ct, lock_id = 7, init = 0)
@@ -103,17 +107,37 @@ class RoPE(AIE_CT_IP):
             with block[4]:
                 s2 = aie.dma_start(aie.DMAChannelDir.MM2S, 1, dest = block[5], chain = block[9])
 
-            with block[5]:
-                lock_acquire(self.k_cons_lock, 1)
-                aie.dma_bd(self.k_buffer)
-                lock_release(self.k_prod_lock, 1)
-                aie.next_bd(block[6])
+            if self.model_config.global_kvbfp:
+                rec_len = self.DH + 8
+                if self.model_config.num_kv_heads == 1:
+                    with block[5]:
+                        lock_acquire(self.k_cons_lock, 1)
+                        aie.dma_bd(self.k_buffer, offset=0, len=rec_len)
+                        lock_release(self.k_prod_lock, 1)
+                        aie.next_bd(block[5])
+                else:
+                    with block[5]:
+                        lock_acquire(self.k_cons_lock, 1)
+                        aie.dma_bd(self.k_buffer, offset=0, len=rec_len)
+                        lock_release(self.k_prod_lock, 1)
+                        aie.next_bd(block[6])
+                    with block[6]:
+                        lock_acquire(self.k_cons_lock, 1)
+                        aie.dma_bd(self.k_buffer, offset=rec_len, len=rec_len)
+                        lock_release(self.k_prod_lock, 1)
+                        aie.next_bd(block[5])
+            else:
+                with block[5]:
+                    lock_acquire(self.k_cons_lock, 1)
+                    aie.dma_bd(self.k_buffer)
+                    lock_release(self.k_prod_lock, 1)
+                    aie.next_bd(block[6])
 
-            with block[6]:
-                lock_acquire(self.v_cons_lock, 1)
-                aie.dma_bd(self.v_buffer)
-                lock_release(self.v_prod_lock, 1)
-                aie.next_bd(block[5])
+                with block[6]:
+                    lock_acquire(self.v_cons_lock, 1)
+                    aie.dma_bd(self.v_buffer)
+                    lock_release(self.v_prod_lock, 1)
+                    aie.next_bd(block[5])
 
             with block[9]:
                 s3 = aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest = block[10], chain = block[11])

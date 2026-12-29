@@ -28,6 +28,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "gemma4e_npu_def.hpp"
 #include "gemma4e_cpu_functions.hpp"
+#include "gemma4e_kvbfp.hpp"
 #include "gemma4e_launch.hpp"
 #include "gemma4e_prof.hpp"
 
@@ -984,7 +985,7 @@ inline void process_qkv_and_scatter_range(
     bf16* pk_base = kv_prefill;
     bf16* pv_base = kv_prefill + (size_t)MAX_L * DK;
     bf16* dk_base = kv_decode;
-    bf16* dv_base = kv_decode + (size_t)(is_global ? MAX_L : sliding_len) * DK;
+    bf16* dv_base = kv_decode + (size_t)sliding_len * DK;
 
     prefill_pool().run(idx_b - idx_a, [&](int64_t a, int64_t b) {
         for (int64_t ii = a; ii < b; ii++) {
@@ -1019,8 +1020,8 @@ inline void process_qkv_and_scatter_range(
                     rope_rms_head(src_row + h * DH, qd + h * DH, qn);
             }
 
-            const bool write_dec = is_global || (pos >= L_begin + L_effective - (int)sliding_len);
-            const int d_pos = is_global ? pos : (pos % (int)sliding_len);
+            const bool write_dec = !is_global && (pos >= L_begin + L_effective - (int)sliding_len);
+            const int d_pos = pos % (int)sliding_len;
             uint16_t* pk = reinterpret_cast<uint16_t*>(pk_base + (size_t)pos * DK);
             uint16_t* dk = reinterpret_cast<uint16_t*>(dk_base + (size_t)d_pos * DK);
             for (int h = 0; h < n_k_heads; h++) {
@@ -1756,11 +1757,9 @@ public:
                 if (l < n_ns - 1) {
                     if (is_glob) {
                         if (s.L_begin > 0) {
-                            const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                            kv_dec.sync_range_from_device_exact(0, (size_t)s.L_begin * DK * sizeof(bf16));
-                            kv_dec.sync_range_from_device_exact(v_base, (size_t)s.L_begin * DV * sizeof(bf16));
-                            std::memcpy(kv_pre.data(), kv_dec.data(), (size_t)s.L_begin * DK * sizeof(bf16));
-                            std::memcpy(kv_pre.data() + (size_t)MAX_L * DK, kv_dec.data() + (size_t)MAX_L * DK, (size_t)s.L_begin * DV * sizeof(bf16));
+                            gemma4e_kvbfp::unpack_prefill_global_prefix(
+                                kv_dec, kv_pre.data(), kv_pre.data() + (size_t)MAX_L * DK,
+                                (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)DK, (uint32_t)DV);
                         }
                     } else {
                         const int S = desc->SLIDING_LENGTH;
@@ -1798,9 +1797,11 @@ public:
 
                 if (l == n_ns - 1) {
                     if (is_glob) {
-                        const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                        kv_dec.sync_range_to_device_exact((size_t)s.L_begin * DK * sizeof(bf16), (size_t)s.L_effective * DK * sizeof(bf16));
-                        kv_dec.sync_range_to_device_exact(v_base + (size_t)s.L_begin * DV * sizeof(bf16), (size_t)s.L_effective * DV * sizeof(bf16));
+                        gemma4e_kvbfp::pack_and_sync_global_cache(
+                            kv_pre.data() + (size_t)s.L_begin * DK,
+                            kv_pre.data() + (size_t)MAX_L * DK + (size_t)s.L_begin * DV,
+                            kv_dec, (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)s.L_effective,
+                            (uint32_t)DK, (uint32_t)DV);
                     } else {
                         kv_dec.sync_to_device();
                     }
@@ -1843,9 +1844,11 @@ public:
                     }
                     rl_ptr->execute();
                     if (is_glob) {
-                        const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                        kv_dec.sync_range_to_device_exact((size_t)s.L_begin * DK * sizeof(bf16), (size_t)s.L_effective * DK * sizeof(bf16));
-                        kv_dec.sync_range_to_device_exact(v_base + (size_t)s.L_begin * DV * sizeof(bf16), (size_t)s.L_effective * DV * sizeof(bf16));
+                        gemma4e_kvbfp::pack_and_sync_global_cache(
+                            kv_pre.data() + (size_t)s.L_begin * DK,
+                            kv_pre.data() + (size_t)MAX_L * DK + (size_t)s.L_begin * DV,
+                            kv_dec, (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)s.L_effective,
+                            (uint32_t)DK, (uint32_t)DV);
                     } else {
                         kv_dec.sync_to_device();
                     }
@@ -2071,9 +2074,11 @@ public:
                                         is_glob ? sin_glob.data() : sin_swa.data(),
                                         DH, DQ, DK, DV, s.L_offset, s.L_begin, s.L_effective);
                 if (is_glob) {
-                    const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                    kv_dec.sync_range_to_device_exact((size_t)s.L_begin * DK * sizeof(bf16), (size_t)s.L_effective * DK * sizeof(bf16));
-                    kv_dec.sync_range_to_device_exact(v_base + (size_t)s.L_begin * DV * sizeof(bf16), (size_t)s.L_effective * DV * sizeof(bf16));
+                    gemma4e_kvbfp::pack_and_sync_global_cache(
+                        kv_pre.data() + (size_t)s.L_begin * DK,
+                        kv_pre.data() + (size_t)MAX_L * DK + (size_t)s.L_begin * DV,
+                        kv_dec, (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)s.L_effective,
+                        (uint32_t)DK, (uint32_t)DV);
                 } else {
                     kv_dec.sync_to_device();
                 }
@@ -2086,11 +2091,9 @@ public:
             buffer<bf16>& kv_dec = kv_caches[l];
             if (is_glob) {
                 if (s.L_begin > 0) {
-                    const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                    kv_dec.sync_range_from_device_exact(0, (size_t)s.L_begin * DK * sizeof(bf16));
-                    kv_dec.sync_range_from_device_exact(v_base, (size_t)s.L_begin * DV * sizeof(bf16));
-                    std::memcpy(kv_pre.data(), kv_dec.data(), (size_t)s.L_begin * DK * sizeof(bf16));
-                    std::memcpy(kv_pre.data() + (size_t)MAX_L * DK, kv_dec.data() + (size_t)MAX_L * DK, (size_t)s.L_begin * DV * sizeof(bf16));
+                    gemma4e_kvbfp::unpack_prefill_global_prefix(
+                        kv_dec, kv_pre.data(), kv_pre.data() + (size_t)MAX_L * DK,
+                        (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)DK, (uint32_t)DV);
                 }
             } else {
                 const int S = desc->SLIDING_LENGTH;
@@ -2149,9 +2152,11 @@ public:
                 }
                 rl.execute();
                 if (is_glob) {
-                    const size_t v_base = (size_t)MAX_L * DK * sizeof(bf16);
-                    kv_dec.sync_range_to_device_exact((size_t)s.L_begin * DK * sizeof(bf16), (size_t)s.L_effective * DK * sizeof(bf16));
-                    kv_dec.sync_range_to_device_exact(v_base + (size_t)s.L_begin * DV * sizeof(bf16), (size_t)s.L_effective * DV * sizeof(bf16));
+                    gemma4e_kvbfp::pack_and_sync_global_cache(
+                        kv_pre.data() + (size_t)s.L_begin * DK,
+                        kv_pre.data() + (size_t)MAX_L * DK + (size_t)s.L_begin * DV,
+                        kv_dec, (uint32_t)MAX_L, (uint32_t)s.L_begin, (uint32_t)s.L_effective,
+                        (uint32_t)DK, (uint32_t)DV);
                 } else {
                     kv_dec.sync_to_device();
                 }

@@ -33,6 +33,7 @@ from gate_layer_embedding import gate_layer_embedding
 from per_layer_input_merge import proj_layer_merge, proj_layer_up
 from RoPE import RoPE, SWA_RoPE
 from attn import attn_column
+from attn_kvbfp import attn_kvbfp_system
 # from Gemma4.decoding.iron.bf16_proj_engine import AB_tile
 from utils import dma_port, connect_port
 
@@ -46,7 +47,7 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
     with mlir_mod_ctx() as mctx:
         @aie.device(dev)
         def device_body():
-            IT, MT, CT = generate_tile_map(total_rows + 2, total_cols)
+            IT, MT, CT = generate_tile_map(total_rows + 2, total_cols, global_kvbfp = model_config.global_kvbfp)
 
             ctx = mlir_context()
             ctx.data_ty('RTP_ty', (16,), np.dtype[np.int32]) # for all RTP requests
@@ -85,20 +86,37 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
                 proj_shim_tiles.append(IT[col])
             proj_engine = q4_proj_engine(proj_cores, proj_assemble_mts, proj_shim_tiles, 10 * 1024, ["proj_main.o", "proj.o"], ctx, model_config)
 
-            _attn_column = attn_column(
-                attn_qk_tiles = [CT[0][2], CT[2][2]],
-                attn_kv_tiles = [CT[1][2], CT[3][2]],
-                memtile = MT[2],
-                shim_tile = IT[2],
-                model_config = model_config,
-                ctx = ctx,
-                qk_stack_size = 1024,
-                kv_stack_size = 1024,
-                qk_link_with = model_config.attn_qk_link_with,
-                kv_link_with = model_config.attn_kv_link_with,
-                swa_qk_link_with = model_config.swa_attn_qk_link_with,
-                swa_kv_link_with = model_config.swa_attn_kv_link_with
-            )
+            if model_config.global_kvbfp:
+                _attn_column = attn_kvbfp_system(
+                    pair_a_tiles = [CT[0][2], CT[1][2]],
+                    pair_b_tiles = [CT[2][4], CT[3][4]],
+                    swa_tiles = [CT[2][2], CT[3][2]],
+                    mt2 = MT[2],
+                    mt4 = MT[4],
+                    it2 = IT[2],
+                    it3 = IT[3],
+                    model_config = model_config,
+                    ctx = ctx,
+                    swa_qk_stack_size = 1024,
+                    swa_kv_stack_size = 1024,
+                    swa_qk_link_with = model_config.swa_attn_qk_link_with,
+                    swa_kv_link_with = model_config.swa_attn_kv_link_with
+                )
+            else:
+                _attn_column = attn_column(
+                    attn_qk_tiles = [CT[0][2], CT[2][2]],
+                    attn_kv_tiles = [CT[1][2], CT[3][2]],
+                    memtile = MT[2],
+                    shim_tile = IT[2],
+                    model_config = model_config,
+                    ctx = ctx,
+                    qk_stack_size = 1024,
+                    kv_stack_size = 1024,
+                    qk_link_with = model_config.attn_qk_link_with,
+                    kv_link_with = model_config.attn_kv_link_with,
+                    swa_qk_link_with = model_config.swa_attn_qk_link_with,
+                    swa_kv_link_with = model_config.swa_attn_kv_link_with
+                )
 
 
             # TB connection for testing
@@ -124,6 +142,8 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             connect_port(proj_engine.Y_out, swa_rope_core.QKV_in, pkt_id = proj_pkt_id.to_swa_rope, keep_pkt_header = False)
 
             connect_port(rope_core.Q_out, _attn_column.Q_in)
+            if model_config.global_kvbfp:
+                connect_port(rope_core.Q_out, _attn_column.Q_in_b)
             connect_port(swa_rope_core.Q_out, _attn_column.SWA_Q_in)
 
             connect_port(rope_core.KV_out, IT[2].S2MM[0])
