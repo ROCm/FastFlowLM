@@ -128,14 +128,24 @@ For Ubuntu 26.04 and other distributions, check this [Linux NPU setup guide](htt
 
 #### Arch Linux
 
-Arch users need the kernel driver, matching kernel headers, XRT, and the AMD XDNA XRT plugin:
+Arch users need the `amdxdna` kernel driver, NPU firmware, XRT, and the AMD XDNA XRT plugin:
 
 ```sh
 sudo pacman -Syu
-sudo pacman -S linux-headers linux-firmware-other xrt xrt-plugin-amdxdna
+sudo pacman -S linux-firmware-other xrt xrt-plugin-amdxdna
+sudo reboot
 ```
 
-Install `amdxdna-dkms` from the AUR using your preferred AUR workflow, then reboot. If needed, rebuild the DKMS module for the running kernel:
+Check the running kernel version and which `amdxdna` module it uses:
+
+```sh
+uname -r
+modinfo -F filename amdxdna
+```
+
+**Kernel 7.0 or later:** use the in-tree driver. The path should be under `kernel/drivers/accel/amdxdna/`, and you do not need `amdxdna-dkms`. If it is installed, DKMS may skip the build because of the package's `BUILD_EXCLUSIVE` directives; this is harmless.
+
+**Kernel older than 7.0:** install the headers package for your kernel (for example `linux-lts-headers` for `linux-lts`) and `amdxdna-dkms` from the AUR using your preferred AUR workflow, then reboot. If needed, rebuild the DKMS module for the running kernel:
 
 ```sh
 sudo dkms autoinstall -k "$(uname -r)"
@@ -145,13 +155,7 @@ sudo reboot
 
 If you need to rebuild a specific DKMS version, check `dkms status` and use that version explicitly.
 
-After rebooting, confirm the DKMS module is selected:
-
-```sh
-modinfo -F filename amdxdna
-```
-
-The path should contain `updates/dkms`. If it points under `kernel/drivers/accel/amdxdna/`, the stock in-tree driver is still being used.
+After rebooting, `modinfo -F filename amdxdna` should contain `updates/dkms`. If it still points under `kernel/drivers/accel/amdxdna/` on a kernel older than 7.0, the in-tree driver is being used instead of the DKMS module.
 
 Then confirm XRT can see the NPU:
 
@@ -167,7 +171,9 @@ If `flm run` or `xrt-smi examine` prints `libxrt_driver_xdna.so.2: undefined sym
 sudo pacman -U https://archive.archlinux.org/packages/x/xrt/xrt-1:2.21.75-14-x86_64.pkg.tar.zst
 ```
 
-Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm `xrt-smi examine` lists the NPU, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm that `flm run` starts a model, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+
+`xrt-smi` from this older package is linked against Boost 1.92, so with Boost 1.93 installed it stops with `libboost_filesystem.so.1.92.0: cannot open shared object file`. This does not affect `flm`; use `flm run` as the check instead.
 
 > **Arch firmware note:** Some `linux-firmware-other` versions ship both 1.0 and 1.1 NPU firmware for `17f0_10`. On stock Linux 6.19, forcing `npu.sbin.zst` to 1.1 firmware can make the NPU disappear because the in-tree driver expects the older firmware protocol. Use `amdxdna-dkms` or a newer kernel that supports the protocol-7 firmware path, then verify `flm validate` reports firmware `1.1.x`.
 
