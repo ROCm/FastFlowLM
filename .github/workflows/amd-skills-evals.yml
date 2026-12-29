@@ -47,7 +47,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           skills = sorted(p.parent for p in Path("skills").glob("*/SKILL.md"))
-          for file in ("scripts/flm.py", "scripts/run.ps1", "evals/hooks.py"):
+          for file in ("scripts/flm.py", "scripts/run.ps1", "scripts/npu.ps1", "evals/hooks.py"):
               if len({(skill / file).read_bytes() for skill in skills}) != 1:
                   raise SystemExit(f"Synchronize {file} across the FLM skills")
           for skill in skills:
