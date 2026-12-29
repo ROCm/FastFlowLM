@@ -46,7 +46,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [EmbeddingGemma 2](embed-gemma2_results/) (FLM v1.0.17 or later)
 - [Sweep Next-Edit](sweep-next-edit_results/) (FLM v1.0.17 or later)
 - [Inkling](inkling_results/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
-- [Bonsai](bonsai_results/) (`bonsai:8b` FLM v1.0.17 or later)
+- [Bonsai](bonsai_results/) (`bonsai:8b` FLM v1.0.17 or later; `bonsai2.5:27b` FLM v1.0.18 or later)
 - [Flint](flint_results/) (FLM v1.0.17 or later)
 - [Ornith](ornith1.5_results/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
 - [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` too)

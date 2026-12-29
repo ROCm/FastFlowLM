@@ -49,6 +49,7 @@
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
+#include "AutoModel/modeling_bonsai27b.hpp"
 #include "AutoModel/modeling_qwen3.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
@@ -2829,7 +2830,7 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
 static bool model_reads_template_think(const AutoModel* model) {
     return dynamic_cast<const Qwen3*>(model) != nullptr || dynamic_cast<const Qwen3_5VL*>(model) != nullptr ||
            dynamic_cast<const MiniCPM5*>(model) != nullptr || dynamic_cast<const Qwen4*>(model) != nullptr ||
-           dynamic_cast<const LFM3*>(model) != nullptr;
+           dynamic_cast<const LFM3*>(model) != nullptr || dynamic_cast<const Bonsai27B*>(model) != nullptr;
 }
 
 // The families whose chat template reads chat_template_kwargs.enable_thinking (the
@@ -2839,7 +2840,7 @@ bool family_reads_template_think(std::string_view family) {
     return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "ornith1.5" ||
            family == "ornith1.5-dflash" ||
            family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2" ||
-           family == "lfm3" || family == "lfm3-dspark";
+           family == "lfm3" || family == "lfm3-dspark" || family == "bonsai-2.5";
 }
 
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
