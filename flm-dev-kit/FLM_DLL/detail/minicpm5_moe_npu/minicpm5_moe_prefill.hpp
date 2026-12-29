@@ -44,10 +44,10 @@
 // NPU computes short chunks alone, with a fixed number too (GPU_MIN_PAIRS). If
 // the GPU cannot be used or fails, one line in the log says so and the NPU computes all heads.
 //
-// MINICPM5_MOE_DUAL_CHUNK=1 (experimental, off by default, needs MINICPM5_MOE_GPU_HEADS): two
-// chunks go through the layers together, forward_pair(). It takes a prefill() of more than one
-// chunk, so --prefill-chunk-len 8192 or more. A cancelled request is then noticed only after
-// that many tokens: the next request waits up to twice as long as with 4096.
+// With `auto`, two chunks go through the layers together (forward_pair()) if the GPU is fast enough
+// for the largest share. MINICPM5_MOE_DUAL_CHUNK=0 turns that off, 1 turns it on for any share. It
+// takes a prefill() of more than one chunk, so MiniCPM5::insert() then asks for 8192 tokens at a
+// time. A cancelled request is noticed only after that many: the next one waits up to twice as long.
 #ifndef MINICPM5_MOE_MM_ON_NPU
 #define MINICPM5_MOE_MM_ON_NPU 1
 #endif
@@ -141,8 +141,9 @@ private:
     // the GPU's share of the attention: the last gpu_heads heads (0: the NPU computes all)
     std::unique_ptr<minicpm5_moe_gpu_attention> gpu;
     int gpu_heads = 0;
-    bool dual_chunk = std::getenv("MINICPM5_MOE_DUAL_CHUNK") && std::string(std::getenv("MINICPM5_MOE_DUAL_CHUNK")) == "1";
+    bool dual_chunk = false;     // two chunks at a time; setup_gpu() decides
     bool gpu_measured = false;   // `auto` chose the share: it goes again if a prompt shows that it does not help
+    double npu_us_per_pair = 0.0;   // with `auto`: a layer's attention on the NPU alone, per (q row, key) pair
     /// (q row, key) pairs of the shortest attention that is shared, about 1,450 tokens at the start of a
     /// context. From here on no CU count measured was slower with the GPU than without it.
     static constexpr int64_t GPU_MIN_PAIRS = 2 << 20;

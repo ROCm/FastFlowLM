@@ -165,8 +165,10 @@ void minicpm5_moe_prefill_context::_gpu_off(const std::string& why) {
 void minicpm5_moe_prefill_context::setup_gpu(buffer<bf16>& kv_cache, uint32_t MAX_L) {
     const char* env = std::getenv("MINICPM5_MOE_GPU_HEADS");
     const std::string setting = env ? env : "";
+    const char* dual_env = std::getenv("MINICPM5_MOE_DUAL_CHUNK");
+    const std::string dual = dual_env ? dual_env : "";
     if (setting.empty() || setting == "0") {
-        if (dual_chunk) header_print("FLM", "MiniCPM5: MINICPM5_MOE_DUAL_CHUNK does nothing without MINICPM5_MOE_GPU_HEADS");
+        if (dual == "1") header_print("FLM", "MiniCPM5: MINICPM5_MOE_DUAL_CHUNK does nothing without MINICPM5_MOE_GPU_HEADS");
         return;
     }
     constexpr int STEP = minicpm5_moe_prefill_overlay::ATTN_HEAD_STEP;
@@ -188,8 +190,9 @@ void minicpm5_moe_prefill_context::setup_gpu(buffer<bf16>& kv_cache, uint32_t MA
     } catch (const std::exception& e) {   // the NPU did not finish: without the switch it is not used at load
         _gpu_off(e.what());
     }
-    // the length of a prefill() is the caller's, so this cannot tell whether two chunks will ever come
-    if (dual_chunk && gpu) header_print("FLM", "MiniCPM5: two prompt chunks at a time, with --prefill-chunk-len 8192 or more");
+    // a pair needs all heads from the GPU: only measured on one that is fast enough for the largest share
+    dual_chunk = gpu && (dual.empty() ? !fixed && gpu_heads == most : dual == "1");
+    if (dual_chunk) header_print("FLM", "MiniCPM5: long prompts go two chunks at a time (MINICPM5_MOE_DUAL_CHUNK=0 turns this off)");
 }
 
 /// \param fixed the share to use, 0: measure
@@ -217,6 +220,7 @@ void minicpm5_moe_prefill_context::_choose_gpu_heads(int fixed, buffer<bf16>& kv
     if (!fixed) {
         time_ms(0);   // the first run switches the array to the attention, so the second builds instructions too
         npu_ms = time_ms(0);
+        npu_us_per_pair = npu_ms * 1000.0 / ((double)L * rows);
         // one more step to the GPU as long as that helps: past the fastest share it only gets slower
         std::vector<double> ms(most / STEP + 1, INFINITY);   // by share / STEP
         ms[0] = npu_ms;
@@ -376,8 +380,10 @@ void minicpm5_moe_prefill_context::forward_pair(bf16* xA, int LA, bf16* xB, int 
 
     // Giving some heads back to the NPU saves the GPU that share of its time, but then the experts wait for
     // the attention again: better once the GPU is this far behind, in a long context or next to a game.
-    if (gpu && gpu_measured
-        && gpu->wait_us > experts_us * gpu_heads / (desc.num_heads - gpu_heads) + 2 * GPU_PATIENCE_US) {
+    // It must not wait longer than the NPU alone would need for the attention of both chunks either.
+    const double one_chunk_us = experts_us * gpu_heads / (desc.num_heads - gpu_heads);
+    const double npu_alone_us = npu_us_per_pair * N * ((double)LA * (pos0 + LA) + (double)LB * (pos0 + LA + LB));
+    if (gpu && gpu_measured && gpu->wait_us > std::min(one_chunk_us, npu_alone_us) + 2 * GPU_PATIENCE_US) {
         header_print_r("FLM", "MiniCPM5: one prompt chunk at a time from now on, the GPU does not keep up with two");
         dual_chunk = false;
     }
