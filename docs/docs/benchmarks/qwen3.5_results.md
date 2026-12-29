@@ -49,6 +49,7 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 
 > - `flm bench <tag> -c 32768` (`qwen3.5:2b` and `qwen3.5:9b`: mean of 2 runs; `qwen3.5:4b`: mean of 3 runs).
 > - Corresponding TTFT at 1k / 2k / 4k / 8k / 16k / 32k: `qwen3.5:2b` 0.14 / 0.22 / 0.41 / 0.84 / 1.83 / 4.39 s; `qwen3.5:4b` 0.45 / 0.83 / 1.61 / 3.24 / 5.99 / 13.28 s; `qwen3.5:9b` 0.50 / 0.94 / 1.87 / 3.82 / 7.81 / 17.5 s.
+> - `qwen3.5:9b` on FLM v1.0.17 (Strix Point, mean of 2 runs): 1434 / 1544 / 1566 / 1563 / 1616 / 1510 tokens/s at 1k–32k, TTFT 0.70 / 1.28 / 2.50 / 4.98 / 9.61 / 20.6 s; v1.0.18 is about 1.35× faster at 2k.
 > - `qwen3.5-dflash2:4b` uses the same prefill as `qwen3.5:4b`; `qwen3.5-dflash2:9b`, `ornith1.5:9b`, and `ornith1.5-dflash:9b` use the same prefill as `qwen3.5:9b`.
 > - Teacher-forced against the BF16 model over 39 prompts (1,283 positions across 8 task families: sweep, chat, reasoning, code, tool calls, long context, vision, multi-turn), `qwen3.5:2b` scores mean KL divergence 0.056 (top-1 token match 91.1%).
 > - Teacher-forced against the BF16 model over 55 prompts (text, code, tool calls, long documents, images, multi-turn chat), `qwen3.5:9b` scores mean KL divergence 0.021 (top-1 token match 96.2%).

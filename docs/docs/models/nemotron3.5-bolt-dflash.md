@@ -11,7 +11,8 @@ parent: Models
 - **What it is:** the same model as [`nemotron3.5-bolt:e4b`](../nemotron3.5-bolt/), decoded faster: NVIDIA's DFlash draft proposes up to 7
   tokens at a time and the NPU checks all of them in one pass
 - **Speed:** 1.3x to 1.9x the decode speed of `nemotron3.5-bolt:e4b`, from short prompts to 16k tokens of context
-  ([benchmarks](https://fastflowlm.com/docs/benchmarks/nemotron3.5-bolt-dflash_results/))
+  ([benchmarks](https://fastflowlm.com/docs/benchmarks/nemotron3.5-bolt-dflash_results/), FLM v1.0.12; from v1.0.18, `nemotron3.5-bolt:e4b`
+  itself decodes faster at long context)
 - **Think / Conversational mode / Tool Calling / Vision / Audio:** as `nemotron3.5-bolt:e4b`
 - **Packages:** two downloads. The main weights are the `nemotron3.5-bolt:e4b` package (`Nemotron-3.5-Bolt-E4B-NPU2`, about 8.5 GiB); the
   draft is [`Nemotron-3.5-Bolt-E4B-DFlash-NPU2`](https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2) (0.25 GiB).
@@ -56,7 +57,8 @@ Expected: `1, 2, 3, ..., 40` followed by `done`, at a visibly higher speed than 
   from decoding one token at a time. 97% of checked positions pick exactly the same token as token-by-token decoding (99.5% when the two
   best tokens are not within a hair of each other).
 - Speculation works on both NPU runtimes (XRT and HRX) with the same speed and output.
-- `FLM_DFLASH=0` in the environment turns speculation off: the tag then decodes exactly like `nemotron3.5-bolt:e4b`.
+- `FLM_DFLASH=0` in the environment turns speculation off: the tag then decodes one token at a time like `nemotron3.5-bolt:e4b`, but with
+  the KV cache of the global attention layers in bf16 (`nemotron3.5-bolt:e4b` keeps it in 8 bits from FLM v1.0.18, so the two can differ slightly).
 - Tool calls and JSON output use speculative decoding too: every verified token is sampled under the current grammar.
   Speculation pauses whenever it would not be faster (for example at very long contexts) and resumes by itself.
 - `flm remove nemotron3.5-bolt-dflash:e4b` removes only the draft package; `nemotron3.5-bolt:e4b` stays installed.

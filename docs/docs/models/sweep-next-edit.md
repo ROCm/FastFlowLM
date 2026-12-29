@@ -12,7 +12,7 @@ parent: Models
 - **Think:** No
 - **Tool Calling Support:** No
 - **Speculative decoding:** Yes, for greedy requests (FLM v1.0.18 or later); the reply is the same as without it, see [below](#speculative-decoding)
-- **Prefix cache (server mode):** Yes; a new request that shares the start of an earlier prompt (the same context files and diffs) only computes the new part
+- **Prefix cache (server mode):** Yes, on `POST /v1/chat/completions` (the prompt as the only user message): a new request that shares the start of an earlier prompt (the same context files and diffs) only computes the new part. `POST /v1/completions` does not use it, and a request there empties it
 - **Base Model:** [sweepai/sweep-next-edit-1.5B](https://huggingface.co/sweepai/sweep-next-edit-1.5B) (Apache-2.0), fine-tuned from Qwen2.5-Coder
 - **Quantization:** Q8_0 (the original release's Q8_0 weights)
 - **Package:** [FastFlowLM/Sweep-Next-Edit-1.5B-NPU2](https://huggingface.co/FastFlowLM/Sweep-Next-Edit-1.5B-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Sweep-Next-Edit-1.5B-NPU2))
@@ -22,8 +22,8 @@ parent: Models
 
 The model is not a chat model. It reads one prompt in its own format (some context files, your recent edits as
 diffs, and the file as it was and as it is now) and writes the file as it expects it to look after your next edit.
-Each request stands alone (single turn). Replies are greedy (temperature 0) unless the request sets another
-temperature, and stop at `<|file_sep|>` or `<|endoftext|>`.
+Each request stands alone (single turn). Replies are greedy (`top_k` 1, temperature 0) unless the request sets both
+another `top_k` and a temperature above 0, and stop at `<|file_sep|>` or `<|endoftext|>`.
 
 ### Prompt format
 
@@ -89,8 +89,9 @@ so the reply is the same, token for token, only faster (about 3x on typical next
 [benchmarks](/docs/benchmarks/sweep-next-edit_results/)). Where the guesses are poor (new code), FLM decodes one token
 at a time as before.
 
-- It applies to greedy requests only (the default). Requests with a temperature above 0, repetition penalties,
-  logprobs or a response format decode one token at a time.
+- It applies to greedy requests only (`top_k` 1, the default; a temperature alone keeps a request greedy). Requests
+  with another `top_k`, a repetition, frequency or presence penalty, logprobs or a response format decode one token
+  at a time, and so does every request on an HRX build or with `--preemption`.
 - The check pass keeps a second copy of the layer weights in memory (1.5B about +1.5 GB, 0.5B about +0.6 GB).
 - `FLM_DISABLE_SPECULATION=1` in the environment turns it off.
 

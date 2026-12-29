@@ -138,7 +138,12 @@ mode (`SHARE_Q4_0` + compact `act == 7` GLU, 32-core `attn_gqa4` set-mask attent
 | 5 questions, 2K text with pointer readouts (HTTP) | 1,946 | 242 ms | 241 ms | 49% |
 | 1 question, 4K text (HTTP) | 4,029 | 478 ms | 475 ms | 53% |
 
-Resident memory drops to ~1.1–1.3 GB (`d1-omni:2b`) and ~1.0–1.1 GB (`d1:2b`).
+Before this change (the v1.0.17 engine, same machine), 1 question took 337 ms on 1,983 tokens of text and 729 ms on
+4,029 tokens (`d1:2b`: 339 and 731 ms), so v1.0.18 is 1.5–1.6× faster on text. Resident memory drops from about 3–4 GB
+to ~1.1–1.3 GB (`d1-omni:2b`) and ~1.0–1.1 GB (`d1:2b`). The linear layers now run in 4-bit (Q4_0) blocks, converted
+from the package's weights at load (`D1_NO_Q4_0=1` keeps bfp16): on text, picture and audio requests checked against
+the v1.0.17 engine, `d1-omni:2b` gives the same answer for 17 of 18 questions (the other is a three-way near-tie
+score) and `d1:2b` for 16 of 16, with answer probabilities about 0.02 apart on average.
 
 ## ⚡ d1-omni:600m on the NPU
 

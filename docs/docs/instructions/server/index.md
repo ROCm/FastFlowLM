@@ -28,8 +28,9 @@ FLM can keep one NPU model loaded per type at a time:
 - `llm`
 - `embedding`
 - `decision` (`--decision d3:lite`, the System One API; see [Decision model](#decision-model-system-one) below)
+- `tts` (`--tts qwen3-tts:1.7b-customvoice`, text to speech over `POST /v1/audio/speech`; see [Qwen3-TTS](https://fastflowlm.com/docs/models/qwen3-tts/))
 
-Different model types can run together (for example, one LLM and one embedding model).
+Different model types can run together (for example, one LLM and one embedding model). To keep an NPU and a GPU chat model loaded together, name both: `flm serve <npu_model> <gpu_model>` (see [Keeping two chat models loaded](basics.md#keeping-two-chat-models-loaded)). A request for another LLM can unload the loaded one, but not while that one holds a long, recent conversation (see [Long conversations stay loaded](basics.md#long-conversations-stay-loaded)).
 
 ### Load several model types in one server process (default port)
 
@@ -38,9 +39,9 @@ flm serve lfm2:1.2b -e embed-gemma:300m
 flm serve lfm2:1.2b -a whisper-v3:turbo
 ```
 
-Each loaded model holds NPU hardware contexts, and the driver allows only 16 per NPU device. An LLM together with **both** Whisper and the embedding model can exceed that limit, in which case the model that loads last fails (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed`). If that happens, load at most one of Whisper / the embedding model next to the LLM, or use separate server processes as shown below. Leaving out `-e` does not keep the embedding model off the NPU: a `/v1/embeddings` request loads the embedding model it names whether or not `-e` was given.
+Each loaded model holds NPU hardware contexts, and the driver allows only 16 per NPU device. An LLM together with **both** Whisper and the embedding model can exceed that limit, in which case the model that loads last fails (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed`). If that happens, load at most one of Whisper / the embedding model next to the LLM, or use separate server processes as shown below. Leaving out `-e` keeps the embedding model off the NPU: without `-e` (or an embedding model as the model to serve), `/v1/embeddings` gets HTTP 400 and loads nothing.
 
-`-a` / `-e` take a model tag (for example `-a whisper:medium`); `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` only preloads the embedding model at startup.
+`-a` / `-e` take a model tag (for example `-a whisper:medium`); `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` turns embeddings on and loads that model at startup; a `/v1/embeddings` request that names another embedding model loads it in its place (and downloads it first if it is missing).
 
 ### Run model types in separate server processes (different ports)
 
@@ -79,7 +80,7 @@ request with images; mind this when the chat model and others already use most o
 
 ## Automatic Model Routing (Experimental)
 
-Add `--auto-model` (and optionally `--auto-models "<tag1>,<tag2>"`) to `flm serve` to enable capability-based `model: "auto"` selection on `POST /v1/chat/completions`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Cooperating clients should send `model: "auto"` on turn one and reuse the returned canonical `model` tag on follow-up turns; combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` adds equal-tier dual-device load tie-breaking and optional fast-path classification. See [Automatic Model Routing](auto_model_routing.md).
+Start `flm serve auto`, or add `--auto-model` to `flm serve` (optionally with `--auto-models "<tag1>,<tag2>"`), to enable capability-based `model: "auto"` selection on `POST /v1/chat/completions`, `POST /v1/messages` and `POST /v1/responses`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Cooperating clients should send `model: "auto"` on turn one and reuse the returned canonical `model` tag on follow-up turns; combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` adds equal-tier dual-device load tie-breaking and optional fast-path classification. See [Automatic Model Routing](auto_model_routing.md).
 
 ## Set Context Length at Launch
 
@@ -93,6 +94,7 @@ flm serve llama3.2:1b --ctx-len 8192
 
 > - Internally, FLM enforces a minimum context length of 512. If you specify a smaller value, it will automatically be adjusted up to 512.  
 > - If you enter a context length that is not a power of 2, FLM automatically rounds it up to the nearest power of 2. For example: input `8000` → adjusted to `8192`.  
+> - A context length above the model's maximum is refused: a request for that model gets HTTP 400 that gives the maximum, and the loaded model stays loaded.  
 
 ## Show Server Port 
 

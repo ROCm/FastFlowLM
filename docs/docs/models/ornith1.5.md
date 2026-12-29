@@ -37,7 +37,7 @@ Images are resized like Qwen3.5's: `-r` / `--img-pre-resize` sets the image heig
 >
 > - **Requires FastFlowLM v1.0.17 or later.**
 > - It runs on the Qwen3.5-9B NPU kernels, so speed matches `qwen3.5:9b` ([benchmarks](https://fastflowlm.com/docs/benchmarks/ornith1.5_results/)).
-> - Sampling defaults follow the model card: temperature 1.0, top-p 0.95, top-k 20, presence penalty 1.5. For precise coding the card suggests temperature 0.6 and presence penalty 0.
+> - Sampling defaults are those of `qwen3.5:9b`, whose loader it shares: temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5. The model card recommends temperature 1.0, top-p 0.95, top-k 20 and presence penalty 1.5 for general tasks, and temperature 0.6 with presence penalty 0 for precise coding; send these in the request to use them.
 > - Video understanding is not supported yet.
 
 ### 🧠 Thinking
@@ -85,7 +85,7 @@ Expected: a correct function with a docstring, decoding about 2.5x faster than w
 
 📝 **Note:**
 
-- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding, so the reply follows the request as without speculation. The model's default sampler (temperature 1.0, top-k 20, presence penalty 1.5) accepts a few fewer drafts than greedy requests: 18.4 tokens/s over the benchmark set (1.73×) against 19.3 (1.82×).
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Sampling, penalties and `tool_choice` / `response_format` grammars apply to every checked position exactly as in plain decoding, so the reply follows the request as without speculation. The model's default sampler (temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5) accepts a few fewer drafts than greedy requests: 18.4 tokens/s over the benchmark set (1.73×) against 19.3 (1.82×).
 - Greedy output can differ from `ornith1.5:9b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Teacher-forced on the FLM accuracy set, against the BF16 model the tag scores mean KL 0.052 and top-1 94.4% (`ornith1.5:9b`: 0.054, 94.3%); against `ornith1.5:9b` itself mean KL 0.003, top-1 99.3%.
 - Speculation is only worth it when the draft is right often enough. After 8 steps of a reply with fewer than about 1.5 tokens per step (a higher bar at long context), the engine decodes the rest of that reply one token at a time. Creative writing and CJK text end up at about 1.2x and 1.1x of `ornith1.5:9b`.
 - Long context gains less. A step checks its 8 positions against the whole context, so the bar rises with the context, and past about 16k tokens of context the tag decodes one token at a time, at the speed of `ornith1.5:9b`. The draft also sees only the last 2048 tokens of the conversation in each of its layers (the upstream draft: 4096, and one layer sees everything), which lowers its acceptance on long documents (1.25x on 2-6k-token documents).

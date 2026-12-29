@@ -703,7 +703,7 @@ The `-r` option determines the image's height:
 - **Speculative Decoding:** Yes — built-in MTP draft head (see note below)
 - **Base Model:** [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
 - **Quantization:** Q4_K
-- **Max Context Length:** 16k tokens (exactly 16,377; a larger `--ctx-len` is lowered to that with a warning). A 16k context uses about 0.5 GB more memory than 8k  
+- **Max Context Length:** 16k tokens (exactly 16,377; a larger `--ctx-len`, `16384` included, is refused). A 16k context uses about 0.5 GB more memory than 8k  
 - **Default Context Length:** 4k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
 
@@ -822,7 +822,7 @@ Expected: a correct function with a docstring, decoding noticeably faster than w
 - **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - **Quantization:** Q4_K routed experts, Q8_0 for every other matrix (attention, Gated DeltaNet, hyper-connections, shared expert, lm_head)
-- **Max Context Length:** 128k tokens  
+- **Max Context Length:** 1M tokens ([benchmarked](https://fastflowlm.com/docs/benchmarks/qwen4_results/) up to 1M on a 128 GB machine)  
 - **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
 - **Package:** [`Qwen4-35B-A3B-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2), 45 GB on disk, of which 22.2 GB is loaded; the 21.8 GB n-gram embedding table is read from disk, a few rows per token
@@ -895,7 +895,7 @@ The `-r` option determines the image's height:
 - **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
 - **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
 - **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
-- **Max Context Length:** 128k tokens, as `qwen4:35b-a3b`
+- **Max Context Length:** 1M tokens, as `qwen4:35b-a3b`
 - **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **FastFlowLM:** 1.0.16 or later
 
@@ -928,7 +928,7 @@ Expected: a correct function, decoding about twice as fast as with `qwen4:35b-a3
 - The draft sees the last 2048 tokens of the conversation. The server mode prefix cache saves and restores the draft's state with the prompt.
 - `FLM_DISABLE_SPECULATION=1` in the environment decodes without the draft: the tag then behaves like `qwen4:35b-a3b`.
 - Image input, the context length and the image-resize options work as on `qwen4:35b-a3b` (`-r`).
-- `flm remove qwen4-dflash2:35b-a3b` removes only the draft package; `qwen4:35b-a3b` stays installed.
+- `flm remove qwen4-dflash2:35b-a3b` removes only the draft package; `qwen4:35b-a3b` stays installed. `qwen4-lowmem-dflash2:35b-a3b` uses the same draft package, so it loses its draft too.
 
 ---
 
@@ -940,7 +940,7 @@ Expected: a correct function, decoding about twice as fast as with `qwen4:35b-a3
 - **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - **Quantization:** routed experts taken unchanged from the GSQ-RCO IQ3_XXS GGUF of [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (a per-tensor mix of IQ1_M to IQ3_S, 3.25 bits per weight on average), run on the CPU; every other tensor as in `qwen4:35b-a3b`
-- **Max Context Length:** 128k tokens  
+- **Max Context Length:** 1M tokens (tested up to 32k)  
 - **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
 - **Package:** [`Qwen4-35B-A3B-lowmem-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2), 38.4 GB on disk, of which 4.0 GB is pinned for the NPU; the 15.7 GB of experts and the 21.8 GB n-gram embedding table are read from disk through the file cache
@@ -968,10 +968,10 @@ Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
 | Memory the NPU pins | 22.2 GB | 4.0 GB |
 | Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
 | Download | 45.0 GB | 38.4 GB |
-| Prefill, 2K prompt (tokens/s) | 1180 | 414 |
+| Prefill, 2K prompt (tokens/s) | 1362 | 414 |
 | Decode (tokens/s) | 14.8 | 15.1 |
 
-Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+Ryzen AI MAX+ PRO 395, Linux, `flm bench`: the `qwen4:35b-a3b` prefill with FLM v1.0.18, the rest with v1.0.17. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
 
 📝 **Note**
 
@@ -991,7 +991,7 @@ Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if 
 - **Think / Tool Calling / Vision / Prefix cache:** as `qwen4-lowmem:35b-a3b`
 - **Packages:** two downloads. The main weights are the `qwen4-lowmem:35b-a3b` package (`Qwen4-35B-A3B-lowmem-NPU2`); the draft is the same [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB) used by `qwen4-dflash2:35b-a3b`. `flm pull qwen4-lowmem-dflash2:35b-a3b` downloads whichever is missing
 - **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.6 GB of memory (same 4.0 GB pinned for the NPU)
-- **Max Context Length:** 128k tokens, as `qwen4-lowmem:35b-a3b`
+- **Max Context Length:** 1M tokens, as `qwen4-lowmem:35b-a3b`
 - **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
 - **FastFlowLM:** 1.0.18 or later
 - **CPU:** AVX-512 VNNI (every Ryzen AI 300 series and Ryzen AI MAX processor)
@@ -1021,4 +1021,4 @@ Expected: a correct function, decoding about twice as fast as with `qwen4-lowmem
 
 - Speculative verification, the adaptive guard (`FLM_DFLASH_GUARD=0`), prefix cache draft-state save/restore, `FLM_DISABLE_SPECULATION=1`, reasoning effort and image-resize options (`-r`) work as on `qwen4-dflash2:35b-a3b`.
 - Because both the routed experts and the 0.5B draft run on the CPU, competing CPU load slows decoding down, as on `qwen4-lowmem:35b-a3b`. On a 24 GB RAM laptop, launch with `-c 8192`.
-- `flm remove qwen4-lowmem-dflash2:35b-a3b` removes only the draft package; `qwen4-lowmem:35b-a3b` stays installed.
+- `flm remove qwen4-lowmem-dflash2:35b-a3b` removes only the draft package; `qwen4-lowmem:35b-a3b` stays installed. `qwen4-dflash2:35b-a3b` uses the same draft package, so it loses its draft too.
