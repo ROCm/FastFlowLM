@@ -332,6 +332,18 @@ inline void pack_and_sync_global_cache(
     const uint32_t blk_end   = (L_end + BLOCK_TOKENS - 1) / BLOCK_TOKENS;
     const uint32_t n_blks    = blk_end - blk_first;
 
+    // Preserve device-written slots [blk_first*8 .. L_begin-1] when appending mid-block
+    // (e.g. multi-turn / prefix-continued prefill on layers that skip unpack_prefill_global_prefix).
+    if ((L_begin % BLOCK_TOKENS) != 0) {
+        for (uint32_t h = 0; h < num_kv_heads; ++h) {
+            sync_buf_from_device(
+                decoding_cache,
+                h * hbytes + static_cast<size_t>(blk_first) * BLOCK_BYTES,
+                BLOCK_BYTES
+            );
+        }
+    }
+
     #pragma omp parallel for schedule(static) if(n_blks >= 8)
     for (int64_t bi = 0; bi < static_cast<int64_t>(n_blks); ++bi) {
         const uint32_t b = blk_first + static_cast<uint32_t>(bi);

@@ -26,7 +26,6 @@ constexpr float PER_LAYER_INPUT_SCALE            = 0.01976423537605237f;
 #define HAS_QK_NORM
 #define GLOBAL_KVBFP 1
 #define KVBFP_KVH    2
-#define KVBFP_SPLIT  2
 
 constexpr int   Q4NX_ROW_BLOCK_SIZE = 32;
 constexpr int   Q4NX_COL_BLOCK_SIZE = 256;

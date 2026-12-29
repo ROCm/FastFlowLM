@@ -265,7 +265,7 @@ __attribute__((noinline)) static void kvb_block(
     aie::vector<float, 16> l = aie::load_v<16>(ml + 16);
     if (aie::reduce_max(aie::sub(next, prev)) > 0) {
         const aie::vector<float, 16> rf =
-            aie::upshift(aie::max(aie::add(aie::sub(prev, next), (int32)127), (int32)1), 23).template cast_to<float>();
+            aie::upshift(aie::max(aie::add(aie::sub(prev, next), (int32)127), (int32)0), 23).template cast_to<float>();
         acc64f fa;
         fa.from_vector(kvb_rows<float>(rf));
         aie::accum<accfloat, 16> r16;
