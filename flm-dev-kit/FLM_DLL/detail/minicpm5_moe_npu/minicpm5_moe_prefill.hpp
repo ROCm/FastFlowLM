@@ -43,6 +43,10 @@
 // to measure at load how many are fastest. Unset or 0: none, the GPU is not touched. The
 // NPU computes short chunks alone, with a fixed number too (GPU_MIN_PAIRS). If
 // the GPU cannot be used or fails, one line in the log says so and the NPU computes all heads.
+//
+// MINICPM5_MOE_DUAL_CHUNK=1 (experimental, off by default, needs MINICPM5_MOE_GPU_HEADS): two
+// chunks go through the layers together, forward_pair(). It takes a prefill() of more than one
+// chunk, so --prefill-chunk-len 8192 or more.
 #ifndef MINICPM5_MOE_MM_ON_NPU
 #define MINICPM5_MOE_MM_ON_NPU 1
 #endif
@@ -72,6 +76,23 @@ public:
     /// \param layers the decode buffers, one entry per layer
     /// \param MAX_L the KV cache length the caches were allocated with
     void forward(bf16* x, int L, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L);
+
+    /// \brief can forward_pair() take chunks of LA and LB tokens, the first at pos0?
+    bool pairs(int LA, int LB, int pos0) const;
+    /// \brief forward() of two consecutive chunks, A at pos0 and B right behind it: the GPU computes
+    ///        all heads of one chunk's attention while the NPU and the host run the other's MLP
+    /// \note  Per layer l, on this thread:
+    ///          B: k|v|q|gate, K/V rows of layer l   (A's attention of layer l is done)
+    ///          A: router of layer l;     B: start the GPU
+    ///          A: experts of layer l;    B: wait for the GPU, gate, o
+    ///          A: k|v|q|gate, K/V rows of layer l + 1
+    ///          B: router of layer l;     A: start the GPU
+    ///          B: experts of layer l;    A: wait for the GPU, gate, o
+    ///        B's rows are written only after A's attention of that layer: the NPU, which computes
+    ///        it if the GPU fails, does not mask the rows of a round past A's last one.
+    ///        One set of scratch is enough: start() copies q, K and V, and the MLP leaves kvq_out alone.
+    void forward_pair(bf16* xA, int LA, bf16* xB, int LB, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers,
+                      uint32_t MAX_L);
 
     /// \brief at load: what the first forward() of up to L tokens would otherwise
     ///        set up itself (scratch, the host pool's threads, the batch runs and
@@ -119,6 +140,7 @@ private:
     // the GPU's share of the attention: the last gpu_heads heads (0: the NPU computes all)
     std::unique_ptr<minicpm5_moe_gpu_attention> gpu;
     int gpu_heads = 0;
+    bool dual_chunk = std::getenv("MINICPM5_MOE_DUAL_CHUNK") && std::string(std::getenv("MINICPM5_MOE_DUAL_CHUNK")) == "1";
     bool gpu_measured = false;   // `auto` chose the share: it goes again if a prompt shows that it does not help
     /// (q row, key) pairs of the shortest attention that is shared, about 1,450 tokens at the start of a
     /// context. From here on no CU count measured was slower with the GPU than without it.
@@ -139,11 +161,23 @@ private:
     std::vector<bf16> xn, kvq_out, attn_out, proj_out, fused, hid;
     std::vector<float> logits, moe_sum;
     minicpm5_moe_cpu::rope_table rope;   // this chunk's positions, every layer
+    minicpm5_moe_cpu::rope_table rope_b; // forward_pair(): the second chunk's
     void _reserve(int L);
+    /// \brief what every forward starts with: scratch, times to 0, where the stages run
+    void _begin_forward(int L);
+    /// \brief MC5_TIME_HOST: the times of a forward that took `total` us
+    void _print_times(int L, int pos0, double total, int gpu_share) const;
 
     void _attention_block(int layer, bf16* x, int L, int pos0, minicpm5_moe_layer_buffers& buf, uint32_t MAX_L);
-    /// \brief the MLP of either layer kind (layer 0: fixed experts, no router or shared expert)
-    void _moe(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf);
+    /// \brief the attention block up to the attention: q and the gate into kvq_out, K and V into the cache
+    void _attention_in(int layer, const bf16* x, int L, int pos0, const minicpm5_moe_cpu::rope_table& table,
+                       minicpm5_moe_layer_buffers& buf, uint32_t MAX_L);
+    /// \brief ... and from attn_out on: gate, o, residual
+    void _attention_out(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf);
+    /// \brief the MLP of either layer kind, first half: norm (into xn) and router (layer 0: fixed experts)
+    std::vector<minicpm5_moe_cpu::expert_task> _route(int layer, const bf16* x, int L, const minicpm5_moe_layer_buffers& buf);
+    /// \brief ... second half: the shared expert (not in layer 0) and the routed ones, on the rows in xn
+    void _experts(int layer, bf16* x, int L, const std::vector<minicpm5_moe_cpu::expert_task>& tasks, minicpm5_moe_layer_buffers& buf);
     /// \brief moe_sum += the shared expert (MoE layers; it starts the sum) and every
     ///        routed expert, all of a group of experts in one overlay run per
     ///        projection (the GLU fused into the up_gate run). With
