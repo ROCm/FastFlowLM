@@ -30,4 +30,5 @@ instead (rig). Without the file nothing changes; the other Qwen3.5 sizes have no
 The image is encoded inside the prefill, which holds the system-wide array lock (`qwen3_5vl_array_lock`, see
 `../prefill_switches/README.md`) whenever either set of switches is in use.
 
-Not covered: HRX (the engine falls back to one context per kernel).
+HRX: covered (FastFlowLM PR #1734). The per-block vision attention window runs on HRX via the same
+`qwen3_5vl_launch::window` path, waited on with `flm::npu::wait_for_completion`. Only the 4B ships vision switches.

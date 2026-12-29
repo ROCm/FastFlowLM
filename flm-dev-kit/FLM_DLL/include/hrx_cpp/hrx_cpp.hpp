@@ -689,6 +689,7 @@ public:
     void add(const run& r) { runs_.push_back(r); }
     void add(run&& r) { runs_.push_back(std::move(r)); }
     void reset() { runs_.clear(); }
+    explicit operator bool() const { return !runs_.empty(); }
 
     void execute() {
         for (auto& r : runs_) r.record();
