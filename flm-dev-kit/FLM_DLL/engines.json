@@ -260,6 +260,7 @@
         "exaone"
       ],
       "models": [
+        "exaone3.5:2.4b",
         "exaone3.5-q80:2.4b"
       ],
       "uses": []

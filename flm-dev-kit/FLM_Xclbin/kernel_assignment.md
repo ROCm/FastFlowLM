@@ -1205,6 +1205,15 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 
 ### EXAONE
 
+#### `exaone3.5:2.4b` → `EXAONE-3.5-2.4B-Instruct-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-EXAONE3_5_attention_prefill` | Peano |
+| `dequant_mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `exaone.switches` | `xclbins-EXAONE3_5_prefill_switches_q4k` | Peano |
+| `layer.xclbin` | `xclbins-EXAONE3_5_decoding_EXAONE_2_4B_Q4K` | Peano |
+
 #### `exaone3.5-q80:2.4b` → `EXAONE-3.5-2.4B-Instruct-Q80-NPU2`
 
 | Kernels | Artifacts | Compiler |

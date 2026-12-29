@@ -22,18 +22,27 @@ namespace {
 struct prof_t { double mm = 0, att = 0, total = 0; } g_prof;
 inline double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// ---- Q8_0 q4nx block geometry (see the header) ------------------------------------------------------------------
+// ---- q4nx block geometry (see the header): 32 rows x 256 columns, one scale per row and 32 columns --------------
 constexpr int ROWS_PER_BLOCK = 32;
 constexpr int COLS_PER_BLOCK = 256;
 constexpr int GROUP = 32;                                            // columns that share one scale
 constexpr int SCALE_BYTES = (COLS_PER_BLOCK / GROUP) * ROWS_PER_BLOCK * 2;   // 512
 constexpr int BLOCK_BYTES = SCALE_BYTES + ROWS_PER_BLOCK * COLS_PER_BLOCK;   // 8704
+// Q4_K: u8 scales [8 groups][32 rows], u8 mins [8][32], u4 q [256 cols][32 rows] (even row in the low nibble),
+// bf16 S [32], bf16 M [32] (stored negated): w = S * scale * q + M * min
+constexpr int Q4K_MINS = 256;
+constexpr int Q4K_QS = 512;
+constexpr int Q4K_S = 4608;
+constexpr int Q4K_M = 4672;
+constexpr int Q4K_BLOCK_BYTES = 4736;
 constexpr int TOKENS_PER_TILE = 8;                                   // 8 tokens x 2 zmm = 16 accumulator registers
 
-struct q8_matrix {
+struct q_matrix {
     int rows = 0;                 // output features (multiple of 32)
     int cols = 0;                 // input features (multiple of 256)
     const uint8_t* blocks = nullptr;
+    bool q4k = false;             // Q4_K blocks, else Q8_0
+    int block_bytes() const { return q4k ? Q4K_BLOCK_BYTES : BLOCK_BYTES; }
 };
 
 // round 16 floats to the nearest bf16 value (kept as floats), ties to even; same as bf16r() per lane
@@ -129,6 +138,49 @@ inline void block_row_tile(const uint8_t* row_blocks, int col_blocks, const floa
     }
 }
 
+/// S * scale (or M * min) of rows 0-15 / 16-31 of one group, exact in fp32
+inline void q4k_factors(const uint8_t* group_u8, const uint16_t* row_bf16, __m512& lo, __m512& hi) {
+    const __m512 u0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)group_u8)));
+    const __m512 u1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(group_u8 + 16))));
+    lo = _mm512_mul_ps(u0, load_bf16x16(row_bf16));
+    hi = _mm512_mul_ps(u1, load_bf16x16(row_bf16 + 16));
+}
+
+/// block_row_tile for a Q4_K matrix: w = a * q + b per column
+template <int T>
+inline void block_row_tile_q4k(const uint8_t* row_blocks, int col_blocks, const float* X, int ldx, float* Y, int ldy) {
+    __m512 acc[T][2];
+    for (int t = 0; t < T; ++t) acc[t][0] = acc[t][1] = _mm512_setzero_ps();
+    const __m128i nibble = _mm_set1_epi8(0x0F);
+
+    for (int cb = 0; cb < col_blocks; ++cb) {
+        const uint8_t* blk = row_blocks + (size_t)cb * Q4K_BLOCK_BYTES;
+        const float* x = X + (size_t)cb * COLS_PER_BLOCK;
+        for (int g = 0; g < COLS_PER_BLOCK / GROUP; ++g) {
+            __m512 a0, a1, b0, b1;
+            q4k_factors(blk + g * ROWS_PER_BLOCK, (const uint16_t*)(blk + Q4K_S), a0, a1);
+            q4k_factors(blk + Q4K_MINS + g * ROWS_PER_BLOCK, (const uint16_t*)(blk + Q4K_M), b0, b1);
+            for (int cc = 0; cc < GROUP; ++cc) {
+                const int c = g * GROUP + cc;
+                const __m128i z = _mm_loadu_si128((const __m128i*)(blk + Q4K_QS + (size_t)c * (ROWS_PER_BLOCK / 2)));
+                const __m128i lo = _mm_and_si128(z, nibble), hi = _mm_and_si128(_mm_srli_epi16(z, 4), nibble);
+                const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi)));   // rows 0-15
+                const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi)));   // rows 16-31
+                const __m512 w0 = _mm512_fmadd_ps(a0, q0, b0);
+                const __m512 w1 = _mm512_fmadd_ps(a1, q1, b1);
+                for (int t = 0; t < T; ++t) {
+                    const __m512 bx = _mm512_set1_ps(x[(size_t)t * ldx + c]);
+                    acc[t][0] = _mm512_fmadd_ps(w0, bx, acc[t][0]);
+                    acc[t][1] = _mm512_fmadd_ps(w1, bx, acc[t][1]);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        _mm512_storeu_ps(Y + (size_t)t * ldy, bf16_round_ps(acc[t][0]));
+        _mm512_storeu_ps(Y + (size_t)t * ldy + 16, bf16_round_ps(acc[t][1]));
+    }
+}
 
 // ---- int8 VNNI path --------------------------------------------------------------------------------------------------------
 // Activations are quantized to int8 per 32-column group (scale = max|x| / 127, as Q8_0 does). vpdpbusd multiplies unsigned bytes with
@@ -139,12 +191,14 @@ constexpr int VNNI_TOKENS = 6;     // 6 tokens x (fp32 acc + int32 acc) x 2 zmm 
 struct quant_act {
     std::vector<uint8_t> q;        // [n][cols], int8 + 128
     std::vector<float> s;          // [n][cols / 32]
+    std::vector<float> sum;        // [n][cols / 32], sum of the group's int8 (the Q4_K min term)
 };
 
 void quantize_activations(const float* X, int n, int cols, quant_act& out) {
     const int groups = cols / GROUP;
     out.q.resize((size_t)n * cols);
     out.s.resize((size_t)n * groups);
+    out.sum.resize((size_t)n * groups);
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads()) schedule(static)
     for (int t = 0; t < n; ++t) {
         const float* x = X + (size_t)t * cols;
@@ -156,11 +210,14 @@ void quantize_activations(const float* X, int n, int cols, quant_act& out) {
             const float inv = scale > 0.f ? 127.0f / amax : 0.f;
             out.s[(size_t)t * groups + g] = scale;
             uint8_t* qg = out.q.data() + (size_t)t * cols + g * GROUP;
+            int sum = 0;
             for (int i = 0; i < GROUP; ++i) {
                 const float v = xg[i] * inv;
                 const int r = (int)(v >= 0.f ? v + 0.5f : v - 0.5f);          // round half away from zero
                 qg[i] = (uint8_t)(r + 128);
+                sum += r;
             }
+            out.sum[(size_t)t * groups + g] = (float)sum;
         }
     }
 }
@@ -174,9 +231,10 @@ inline __m512i vnni_index(int row0) {
 }
 
 /// One 32-row block row of a matrix, interleaved for vpdpbusd once and reused by every token tile: per 32-column group, the 8 x 2
-/// weight vectors (4 columns x 16 rows each), the error terms 128 * sum(w) of rows 0-15 / 16-31 and the row scales as fp32.
+/// weight vectors (4 columns x 16 rows each), the error terms 128 * sum(w) of rows 0-15 / 16-31, the row scales as fp32 and,
+/// for Q4_K (w = scale * q + min), the row mins.
 struct packed_row_block {
-    static constexpr int VECS = 8 * 2 + 2 + 2;   // weights, 128 * sum(w), scales
+    static constexpr int VECS = 8 * 2 + 2 + 2 + 2;   // weights, 128 * sum(w), scales, mins (Q4_K)
     std::vector<__m512i> v;                      // [groups][VECS]
 };
 
@@ -210,7 +268,50 @@ void pack_row_block(const uint8_t* row_blocks, int col_blocks, packed_row_block&
     }
 }
 
-template <int T>
+/// pack_row_block for Q4_K: the nibbles widened to bytes in the same lane order
+void pack_row_block_q4k(const uint8_t* row_blocks, int col_blocks, packed_row_block& out) {
+    const __m512i ones = _mm512_set1_epi8(1), nibble = _mm512_set1_epi8(0x0F);
+    // lane l, byte k = row (row0 + l) of column k: column k is 16 bytes on, two rows share a byte (lo | hi sources)
+    const auto index = [](int row0) {
+        alignas(64) uint8_t idx[64];
+        for (int i = 0; i < 64; ++i) {
+            const int row = row0 + i / 4;
+            idx[i] = (uint8_t)((i % 4) * 16 + row / 2 + (row % 2) * 64);
+        }
+        return _mm512_load_si512((const void*)idx);
+    };
+    const __m512i idx_lo = index(0), idx_hi = index(16);
+    const int groups = col_blocks * (COLS_PER_BLOCK / GROUP);
+    out.v.resize((size_t)groups * packed_row_block::VECS);
+    __m512i* o = out.v.data();
+    for (int cb = 0; cb < col_blocks; ++cb) {
+        const uint8_t* blk = row_blocks + (size_t)cb * Q4K_BLOCK_BYTES;
+        for (int g = 0; g < COLS_PER_BLOCK / GROUP; ++g, o += packed_row_block::VECS) {
+            __m512i wsum0 = _mm512_setzero_si512(), wsum1 = _mm512_setzero_si512();
+            for (int j = 0; j < GROUP / 4; ++j) {
+                const __m512i z = _mm512_loadu_si512((const void*)(blk + Q4K_QS + (size_t)(g * GROUP + j * 4) * (ROWS_PER_BLOCK / 2)));
+                const __m512i lo = _mm512_and_si512(z, nibble), hi = _mm512_and_si512(_mm512_srli_epi16(z, 4), nibble);
+                const __m512i w0 = _mm512_permutex2var_epi8(lo, idx_lo, hi);
+                const __m512i w1 = _mm512_permutex2var_epi8(lo, idx_hi, hi);
+                wsum0 = _mm512_dpbusd_epi32(wsum0, ones, w0);
+                wsum1 = _mm512_dpbusd_epi32(wsum1, ones, w1);
+                o[2 * j] = w0;
+                o[2 * j + 1] = w1;
+            }
+            o[16] = _mm512_slli_epi32(wsum0, 7);
+            o[17] = _mm512_slli_epi32(wsum1, 7);
+            __m512 a0, a1, b0, b1;
+            q4k_factors(blk + g * ROWS_PER_BLOCK, (const uint16_t*)(blk + Q4K_S), a0, a1);
+            q4k_factors(blk + Q4K_MINS + g * ROWS_PER_BLOCK, (const uint16_t*)(blk + Q4K_M), b0, b1);
+            o[18] = _mm512_castps_si512(a0);
+            o[19] = _mm512_castps_si512(a1);
+            o[20] = _mm512_castps_si512(b0);
+            o[21] = _mm512_castps_si512(b1);
+        }
+    }
+}
+
+template <int T, bool MINS>
 inline void block_row_tile_vnni(const packed_row_block& P, const quant_act& A, int t0, int cols, float* Y, int ldy) {
     const int groups = cols / GROUP;
     __m512 acc[T][2];
@@ -238,6 +339,16 @@ inline void block_row_tile_vnni(const packed_row_block& P, const quant_act& A, i
             acc[t][0] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(ai[t][0], off0)), _mm512_mul_ps(s0, sx), acc[t][0]);
             acc[t][1] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(ai[t][1], off1)), _mm512_mul_ps(s1, sx), acc[t][1]);
         }
+        if constexpr (MINS) {
+            const __m512 b0 = _mm512_castsi512_ps(_mm512_load_si512((const void*)(pw + 20)));
+            const __m512 b1 = _mm512_castsi512_ps(_mm512_load_si512((const void*)(pw + 21)));
+            for (int t = 0; t < T; ++t) {
+                const size_t at = (size_t)(t0 + t) * groups + gg;
+                const __m512 sx = _mm512_set1_ps(A.s[at] * A.sum[at]);
+                acc[t][0] = _mm512_fmadd_ps(b0, sx, acc[t][0]);
+                acc[t][1] = _mm512_fmadd_ps(b1, sx, acc[t][1]);
+            }
+        }
     }
     for (int t = 0; t < T; ++t) {
         _mm512_storeu_ps(Y + (size_t)t * ldy, bf16_round_ps(acc[t][0]));
@@ -245,37 +356,46 @@ inline void block_row_tile_vnni(const packed_row_block& P, const quant_act& A, i
     }
 }
 
-void matmul_q8_vnni(const q8_matrix& W, const float* X, int n, float* Y) {
+template <bool MINS>
+inline void block_row_vnni(int T, const packed_row_block& P, const quant_act& A, int t0, int cols, float* y, int ldy) {
+    switch (T) {
+        case 1: block_row_tile_vnni<1, MINS>(P, A, t0, cols, y, ldy); break;
+        case 2: block_row_tile_vnni<2, MINS>(P, A, t0, cols, y, ldy); break;
+        case 3: block_row_tile_vnni<3, MINS>(P, A, t0, cols, y, ldy); break;
+        case 4: block_row_tile_vnni<4, MINS>(P, A, t0, cols, y, ldy); break;
+        case 5: block_row_tile_vnni<5, MINS>(P, A, t0, cols, y, ldy); break;
+        default: block_row_tile_vnni<6, MINS>(P, A, t0, cols, y, ldy); break;
+    }
+}
+
+void matmul_vnni(const q_matrix& W, const float* X, int n, float* Y) {
     static thread_local quant_act A;       // the caller thread owns it; the OpenMP team only reads it
     quantize_activations(X, n, W.cols, A);
     const int col_blocks = W.cols / COLS_PER_BLOCK;
     const int row_blocks = W.rows / ROWS_PER_BLOCK;
-    const size_t row_block_bytes = (size_t)col_blocks * BLOCK_BYTES;
+    const size_t row_block_bytes = (size_t)col_blocks * W.block_bytes();
     const quant_act& Ar = A;
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads()) schedule(dynamic)
     for (int rb = 0; rb < row_blocks; ++rb) {
-        static thread_local packed_row_block P;   // one block row, interleaved once for all token tiles (<= 240 KB: stays in L2)
-        pack_row_block(W.blocks + (size_t)rb * row_block_bytes, col_blocks, P);
+        static thread_local packed_row_block P;   // one block row, interleaved once for all token tiles (<= 320 KB: stays in L2)
+        const uint8_t* rbp = W.blocks + (size_t)rb * row_block_bytes;
+        if (W.q4k) pack_row_block_q4k(rbp, col_blocks, P);
+        else pack_row_block(rbp, col_blocks, P);
         for (int t0 = 0; t0 < n; t0 += VNNI_TOKENS) {
             const int T = std::min(VNNI_TOKENS, n - t0);
             float* y = Y + (size_t)t0 * W.rows + (size_t)rb * ROWS_PER_BLOCK;
-            switch (T) {
-                case 1: block_row_tile_vnni<1>(P, Ar, t0, W.cols, y, W.rows); break;
-                case 2: block_row_tile_vnni<2>(P, Ar, t0, W.cols, y, W.rows); break;
-                case 3: block_row_tile_vnni<3>(P, Ar, t0, W.cols, y, W.rows); break;
-                case 4: block_row_tile_vnni<4>(P, Ar, t0, W.cols, y, W.rows); break;
-                case 5: block_row_tile_vnni<5>(P, Ar, t0, W.cols, y, W.rows); break;
-                default: block_row_tile_vnni<6>(P, Ar, t0, W.cols, y, W.rows); break;
-            }
+            if (W.q4k) block_row_vnni<true>(T, P, Ar, t0, W.cols, y, W.rows);
+            else block_row_vnni<false>(T, P, Ar, t0, W.cols, y, W.rows);
         }
     }
 }
 
 /// Y[n][rows] = bf16( X[n][cols] * W^T ), fp32 path, threads over the 32-row block rows.
-void matmul_q8_fp32(const q8_matrix& W, const float* X, int n, float* Y) {
+void matmul_fp32(const q_matrix& W, const float* X, int n, float* Y) {
     const int col_blocks = W.cols / COLS_PER_BLOCK;
     const int row_blocks = W.rows / ROWS_PER_BLOCK;
-    const size_t row_block_bytes = (size_t)col_blocks * BLOCK_BYTES;
+    const size_t row_block_bytes = (size_t)col_blocks * W.block_bytes();
+    const bool q4k = W.q4k;
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads()) schedule(static)
     for (int rb = 0; rb < row_blocks; ++rb) {
         const uint8_t* rbp = W.blocks + (size_t)rb * row_block_bytes;
@@ -283,27 +403,34 @@ void matmul_q8_fp32(const q8_matrix& W, const float* X, int n, float* Y) {
             const int T = std::min(TOKENS_PER_TILE, n - t0);
             const float* x = X + (size_t)t0 * W.cols;
             float* y = Y + (size_t)t0 * W.rows + (size_t)rb * ROWS_PER_BLOCK;
+#define EXAONE_TILE(N)                                                                  \
+    case N:                                                                             \
+        if (q4k) block_row_tile_q4k<N>(rbp, col_blocks, x, W.cols, y, W.rows);          \
+        else block_row_tile<N>(rbp, col_blocks, x, W.cols, y, W.rows);                  \
+        break;
             switch (T) {
-                case 1: block_row_tile<1>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 2: block_row_tile<2>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 3: block_row_tile<3>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 4: block_row_tile<4>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 5: block_row_tile<5>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 6: block_row_tile<6>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                case 7: block_row_tile<7>(rbp, col_blocks, x, W.cols, y, W.rows); break;
-                default: block_row_tile<8>(rbp, col_blocks, x, W.cols, y, W.rows); break;
+                EXAONE_TILE(1)
+                EXAONE_TILE(2)
+                EXAONE_TILE(3)
+                EXAONE_TILE(4)
+                EXAONE_TILE(5)
+                EXAONE_TILE(6)
+                EXAONE_TILE(7)
+                EXAONE_TILE(8)
+                default: break;
             }
+#undef EXAONE_TILE
         }
     }
 }
 
 /// Y[n][rows] = bf16( X[n][cols] * W^T ): int8 VNNI for several tokens (prefill), the exact fp32 path otherwise or with EXAONE_PREFILL_FP32=1
-void matmul_q8(const q8_matrix& W, const float* X, int n, float* Y) {
+void matmul(const q_matrix& W, const float* X, int n, float* Y) {
     const double t_start = now_ms();
     struct stop { double s; ~stop() { g_prof.mm += now_ms() - s; } } stop_guard{t_start};
     static const bool force_fp32 = std::getenv("EXAONE_PREFILL_FP32") != nullptr;
-    if (n >= 4 && !force_fp32) matmul_q8_vnni(W, X, n, Y);
-    else matmul_q8_fp32(W, X, n, Y);
+    if (n >= 4 && !force_fp32) matmul_vnni(W, X, n, Y);
+    else matmul_fp32(W, X, n, Y);
 }
 
 /// HF RMSNorm: fp32 statistics, x*rsqrt in fp32, round to bf16, then weight * that rounded to bf16 again.
@@ -321,12 +448,12 @@ std::vector<float> load_bf16_vector(const mapped_tensor& t) {
     return v;
 }
 
-q8_matrix load_q8(const mapped_safetensors& f, const std::string& name, int rows, int cols) {
+q_matrix load_matrix(const mapped_safetensors& f, const std::string& name, int rows, int cols) {
     const mapped_tensor& t = f.get(name);
-    if (t.dtype != "I8" || t.shape.size() != 3 || t.shape[2] != (size_t)BLOCK_BYTES ||
+    if (t.dtype != "I8" || t.shape.size() != 3 || (t.shape[2] != (size_t)BLOCK_BYTES && t.shape[2] != (size_t)Q4K_BLOCK_BYTES) ||
         (int)t.shape[0] * ROWS_PER_BLOCK != rows || (int)t.shape[1] * COLS_PER_BLOCK != cols)
-        throw std::runtime_error("unexpected Q8_0 tensor layout for " + name);
-    return q8_matrix{rows, cols, t.data};
+        throw std::runtime_error("unexpected Q8_0 / Q4_K tensor layout for " + name);
+    return q_matrix{rows, cols, t.data, t.shape[2] == (size_t)Q4K_BLOCK_BYTES};
 }
 
 /// e^x for x in [-87, 88] (clamped outside): 2^n * p(r), r = x - n ln2 in [-ln2/2, ln2/2], p the degree-7 Taylor polynomial
@@ -452,7 +579,7 @@ void attention_blocked(const float* q, const std::vector<uint16_t>& Kc, const st
 }
 
 struct layer_weights {
-    q8_matrix q, k, v, o, gate, up, down;
+    q_matrix q, k, v, o, gate, up, down;
     std::vector<float> input_norm, post_norm;
 };
 
@@ -462,7 +589,7 @@ struct decoder::impl {
     decoder_config cfg;
     mapped_safetensors file;
     std::vector<layer_weights> layers;
-    q8_matrix lm_head;
+    q_matrix lm_head;
     const uint16_t* embed_table = nullptr;     // bf16 [vocab][hidden]
     std::vector<float> final_norm;
     std::vector<float> inv_freq;               // [head_dim/2]
@@ -485,17 +612,17 @@ struct decoder::impl {
         for (int i = 0; i < cfg.layers; ++i) {
             const std::string p = "model.layers." + std::to_string(i) + ".";
             layer_weights& L = layers[i];
-            L.q = load_q8(file, p + "self_attn.q_proj.weight", DQ, D);
-            L.k = load_q8(file, p + "self_attn.k_proj.weight", DK, D);
-            L.v = load_q8(file, p + "self_attn.v_proj.weight", DK, D);
-            L.o = load_q8(file, p + "self_attn.o_proj.weight", D, DQ);
-            L.gate = load_q8(file, p + "mlp.gate_proj.weight", cfg.inter, D);
-            L.up = load_q8(file, p + "mlp.up_proj.weight", cfg.inter, D);
-            L.down = load_q8(file, p + "mlp.down_proj.weight", D, cfg.inter);
+            L.q = load_matrix(file, p + "self_attn.q_proj.weight", DQ, D);
+            L.k = load_matrix(file, p + "self_attn.k_proj.weight", DK, D);
+            L.v = load_matrix(file, p + "self_attn.v_proj.weight", DK, D);
+            L.o = load_matrix(file, p + "self_attn.o_proj.weight", D, DQ);
+            L.gate = load_matrix(file, p + "mlp.gate_proj.weight", cfg.inter, D);
+            L.up = load_matrix(file, p + "mlp.up_proj.weight", cfg.inter, D);
+            L.down = load_matrix(file, p + "mlp.down_proj.weight", D, cfg.inter);
             L.input_norm = load_bf16_vector(file.get(p + "input_layernorm.weight"));
             L.post_norm = load_bf16_vector(file.get(p + "post_attention_layernorm.weight"));
         }
-        lm_head = load_q8(file, "lm_head.weight", cfg.vocab, D);
+        lm_head = load_matrix(file, "lm_head.weight", cfg.vocab, D);
         const mapped_tensor& embed = file.get("model.embed_tokens.weight");
         advise_random_access(embed.data, embed.bytes);
         embed_table = (const uint16_t*)embed.data;
@@ -647,9 +774,9 @@ struct decoder::impl {
             std::vector<uint16_t>& Vc = v_cache[li];
             Kc.resize((size_t)(pos0 + n) * DK);
             Vc.resize((size_t)(pos0 + n) * DK);
-            matmul_q8(L.q, x.data(), n, q.data());
-            matmul_q8(L.k, x.data(), n, k.data());
-            matmul_q8(L.v, x.data(), n, v.data());
+            matmul(L.q, x.data(), n, q.data());
+            matmul(L.k, x.data(), n, k.data());
+            matmul(L.v, x.data(), n, v.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
             for (int t = 0; t < n; ++t) qkv_row(li, t, &q[(size_t)t * DQ], &k[(size_t)t * DK], &v[(size_t)t * DK]);
 
@@ -696,20 +823,20 @@ struct decoder::impl {
                 }
             }
             g_prof.att += now_ms() - att_start;
-            matmul_q8(L.o, att.data(), n, o.data());
+            matmul(L.o, att.data(), n, o.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
             for (int t = 0; t < n; ++t) residual_row(t, &o[(size_t)t * D], L.post_norm.data());
 
             // ---- MLP block (SwiGLU), then x = the next layer's input norm of h ----
-            matmul_q8(L.gate, x.data(), n, g.data());
-            matmul_q8(L.up, x.data(), n, u.data());
+            matmul(L.gate, x.data(), n, g.data());
+            matmul(L.up, x.data(), n, u.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
             for (long long i = 0; i < (long long)n * I; i += 16) {          // n * I is a multiple of 16 (I = 7168)
                 const __m512 gv = _mm512_loadu_ps(&g[i]);
                 const __m512 s = bf16_round_ps(_mm512_div_ps(gv, _mm512_add_ps(_mm512_set1_ps(1.0f), exp_ps(_mm512_sub_ps(_mm512_setzero_ps(), gv)))));   // silu in bf16
                 _mm512_storeu_ps(&g[i], bf16_round_ps(_mm512_mul_ps(s, _mm512_loadu_ps(&u[i]))));
             }
-            matmul_q8(L.down, g.data(), n, dn.data());
+            matmul(L.down, g.data(), n, dn.data());
 #pragma omp parallel for num_threads(exaone_cpu::exaone_threads())
             for (int t = 0; t < n; ++t) residual_row(t, &dn[(size_t)t * D], next_norm);
         }
@@ -720,7 +847,7 @@ struct decoder::impl {
 
         // final norm + tied lm_head on the last position only
         rmsnorm_row(last.data(), final_norm.data(), last.data(), D, cfg.rms_eps);
-        matmul_q8(lm_head, last.data(), 1, logits.data());
+        matmul(lm_head, last.data(), 1, logits.data());
         last_logits = std::move(logits);
     }
 };

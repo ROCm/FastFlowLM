@@ -145,4 +145,55 @@ void _QMM_x_bf16(
 }
 #endif
 
+#if QUANT_TYPE == __Q4_K__
+/// @brief c += W x for one Q8_0 half block (lm_head), x bf16 / c float32.
+///
+/// Same "reduce first, scale after" as _q80_block, over the 4 groups of a half
+/// block, one 32-row column per load. The group sum goes into the scale MAC as
+/// two bf16 limbs. Same kernel as FLM_Xclbin/Hy_MT2_1.8B/decoding.
+inline void _Q80_half_x_bf16(
+    float * c,
+    const bf16 * x,
+    const q80_half_block_t * w
+) {
+    static_assert(PARALLEL_ROWS == Q4NX_ROW_BLOCK_SIZE, "Q8_0 is plain column major");
+    static constexpr int NUM_GROUPS = Q80_HALF_COLS / Q4NX_GROUP_SIZE;
+    static constexpr int T_UNROLL = 4;
+
+    const int8 * it_q     = w->qs;
+    const bf16 * it_scale = w->scales;
+    const bf16 * it_x     = x;
+
+    aie::accum<accfloat, PARALLEL_ROWS> c_accum;
+    c_accum.from_vector(aie::load_v<PARALLEL_ROWS>(c));
+
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE( NUM_GROUPS, NUM_GROUPS )
+    for (int g = 0; g < NUM_GROUPS; g++) {
+        aie::vector<bf16, PARALLEL_ROWS> a_scales = aie::load_v<PARALLEL_ROWS>(it_scale);
+        aie::vector<bf16, Q4NX_GROUP_SIZE> b_col = aie::load_v<Q4NX_GROUP_SIZE>(it_x);
+        aie::accum<accfloat, PARALLEL_ROWS> t;
+        t.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE( Q4NX_GROUP_SIZE, Q4NX_GROUP_SIZE )
+        AIE_LOOP_UNROLL( T_UNROLL )
+        for (int col = 0; col < Q4NX_GROUP_SIZE; col++) {
+            aie::vector<int8, PARALLEL_ROWS> q_raw = aie::load_v<PARALLEL_ROWS>(it_q);
+            it_q += PARALLEL_ROWS;
+            // int8 -> bf16 is exact
+            aie::accum<accfloat, PARALLEL_ROWS> q_acc;
+            q_acc.from_vector(aie::to_float(q_raw, 0));
+            t = aie::mac(t, q_acc.template to_vector<bf16>(), b_col.get(col));
+        }
+
+        c_accum = bf16_limb::mac_f32_bf16_low(c_accum, t.template to_vector<float>(), a_scales);
+        it_x     += Q4NX_GROUP_SIZE;
+        it_scale += PARALLEL_ROWS;
+    }
+
+    aie::store_v(c, c_accum.template to_vector<float>());
+}
+#endif
+
 #endif // __Q8_CORE_H__

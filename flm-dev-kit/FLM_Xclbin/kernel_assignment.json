@@ -377,6 +377,15 @@
         "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
+    "exaone3.5:2.4b": {
+      "folder": "EXAONE-3.5-2.4B-Instruct-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-EXAONE3_5_attention_prefill",
+        "dequant_mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "exaone.switches": "xclbins-EXAONE3_5_prefill_switches_q4k",
+        "layer.xclbin": "xclbins-EXAONE3_5_decoding_EXAONE_2_4B_Q4K"
+      }
+    },
     "exaone3.5-q80:2.4b": {
       "folder": "EXAONE-3.5-2.4B-Instruct-Q80-NPU2",
       "kernels": {

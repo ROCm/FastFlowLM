@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "exaone_npu_detail.hpp"
+#include "decoder/mapped_safetensors.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -12,10 +13,22 @@
 #include <malloc.h>
 #endif
 
+namespace {
+/// format of the package layer matrices, told by the bytes of one 32 x 256 block
+flm_dtype_t body_dtype(const std::string& model_path) {
+    exaone_cpu::mapped_safetensors file(utils::path_join(model_path, "model.q4nx"));
+    const size_t block = file.get("model.layers.0.mlp.down_proj.weight").shape.back();
+    for (flm_dtype_t type : {flm_q80, flm_q4k})
+        if (block == get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, type))
+            return type;
+    throw std::runtime_error("exaone: the layer matrices are neither Q8_0 nor Q4_K");
+}
+}  // namespace
+
 exaone_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int max_length)
     : config(config), npu(npu_instance)
 {
-    desc.build(config);
+    desc.build(config, body_dtype(config.model_path));
     // the model has a floor on the context it will run with, and the kv cache layout wants a power of two
     MAX_L = std::bit_ceil(std::max<uint32_t>(max_length, desc.min_max_length));
     sequence = std::make_unique<exaone_npu_sequence>(desc, MAX_L);

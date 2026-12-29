@@ -133,8 +133,8 @@ constexpr std::array<std::string_view, 14> kTier2Tags = {
     "gpt-oss-oga-hipep:120b", "bonsai:8b",
 };
 
-constexpr std::array<std::string_view, 32> kTier3Tags = {
-    "exaone3.5-q80:2.4b", "nanbeige4.1:3b","qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
+constexpr std::array<std::string_view, 33> kTier3Tags = {
+    "exaone3.5:2.4b", "exaone3.5-q80:2.4b", "nanbeige4.1:3b","qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
     "qwen3.5:4b", "qwen3.5-dflash2:4b", "minicpm-v-4.7:1b", "minicpm-v-4.7-bf16:1b",
     "minicpm-v-4.7-q80:1b", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:2.6b", "lfm3:1.7b",
     "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
