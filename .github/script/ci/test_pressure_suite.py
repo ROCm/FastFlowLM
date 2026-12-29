@@ -558,9 +558,29 @@ class WindowsHammer(unittest.TestCase):
                 self.assertEqual(r.hammered, [E4B, E2B])
 
     def test_a_hand_run_elsewhere_says_what_it_was_told(self):
-        r = ChatRun(self, line([E2B], pressure_hammer=False))
+        r = ChatRun(self, line([E2B], pressure_hammer=False), label="linux-xrt")
         r.run()
         self.assertEqual(r.detail("hammer", E2B), "linux hammer skipped: --pressure-hammer off")
+
+    def test_a_merge_queue_entrys_linux_chat_part(self):
+        """Build and Test's Linux XRT and HRX chat parts skip the hammer on a
+        merge queue entry alone (the merge queue's scope): the detail says
+        where it ran instead, and the job summary names the models."""
+        for label in ("linux-xrt-portable-chat", "linux-hrx-portable-chat"):
+            with self.subTest(label=label):
+                r = ChatRun(self, line([E4B, E2B], pressure_hammer=False, pressure_hammer_keep=[E2B]), label=label)
+                results = r.run()
+                self.assertEqual(r.hammered, [E2B])
+                self.assertEqual([s for c, m, s in results if c == "hammer"], [SKIP, PASS])
+                detail = r.detail("hammer", E4B)
+                self.assertTrue(detail.startswith("linux hammer skipped: in a merge queue entry the pull request's "
+                                                  "own run hammered the chat models on its own base in its first "
+                                                  "attempt"), detail)
+                self.assertIn("Windows XRT hammers them in this entry", detail)
+                self.assertIn("The repository variable CI_MQ_SCOPE set to pr hammers here again", detail)
+                summary = (r.ctx.write_report(["pressure"], 60.0).parent / "summary.md").read_text(encoding="utf-8")
+                self.assertIn(f"\nNo pressure hammer on {E4B} in this job: a merge queue entry's Linux jobs leave it "
+                              f"to the pull request's own run (CI_MQ_SCOPE; results.json says why).\n", summary)
 
     def test_reference_after_without_a_hammer(self):
         """It checks the reference again all the same, after perf: 4 replies
@@ -796,11 +816,13 @@ CUT = ("pull_request", "push", "push-tag")
 class Wiring(unittest.TestCase):
     """The npu-test action passes each option on both systems, only when it
     is set; build-and-test.yml gives pressure-hammer to the Windows XRT and
-    HRX jobs alone, off in their chat part on a pull request from a branch
-    of this repository and a push to main while CI_PRESSURE_WIN_HAMMER is
-    not "on" (a merge queue entry, a fork's pull request and a release
-    never), the new models' hammer to Windows XRT and, on a push, Windows
-    HRX, and pr-fail-fast to the four portable test jobs on pull_request
+    HRX jobs, off in their chat part on a pull request from a branch of this
+    repository and a push to main while CI_PRESSURE_WIN_HAMMER is not "on"
+    (a merge queue entry, a fork's pull request and a release never), the
+    new models' hammer to Windows XRT and, on a push, Windows HRX; to the
+    Linux XRT and HRX portable jobs, off in their chat part when the merge
+    queue's scope says so (a merge queue entry's), the new models keeping
+    it; and pr-fail-fast to the four portable test jobs on pull_request
     alone. Never by the tier."""
 
     OPTIONS = (("pressure-first", "PRESSURE_FIRST", '""'), ("pressure-hammer", "PRESSURE_HAMMER", '"on"'),
@@ -889,12 +911,33 @@ class Wiring(unittest.TestCase):
                             env = self.context(event, variable, release, head_repo=head)["env"]
                             self.assertEqual(env["CI_PRESSURE_WIN_HAMMER"], "off" if cut else "on")
 
+    def test_the_linux_jobs_skip_it_for_the_merge_queues_scope_alone(self):
+        """Test Linux XRT and HRX portable pass the merge queue's scope's
+        lin-xrt-hammer and lin-hrx-hammer in their chat part (empty: on;
+        only a merge queue entry's are ever "off", test_npu_scope.py
+        QueueScope), and the change's new models keep the hammer, on every
+        event; the rest part hammers."""
+        for name, output in (("test-lin-xrt-portable", "lin-xrt-hammer"), ("test-lin-hrx-portable", "lin-hrx-hammer")):
+            block = tmq.job(self.wf, name)
+            source = tmq.value(block, "pressure-hammer", 10)
+            self.assertEqual(source, f"${{{{ matrix.part == 'chat' && needs.changes.outputs.{output} || 'on' }}}}")
+            self.assertEqual(tmq.value(block, "pressure-hammer-keep", 10), "${{ needs.changes.outputs.new-models }}")
+            for event in tmq.EVENTS:
+                for given in ("", "off"):
+                    for part in ("chat", "rest"):
+                        with self.subTest(job=name, event=event, given=given, part=part):
+                            ctx = self.context(event, part=part)
+                            ctx["needs"]["changes"]["outputs"][output] = given
+                            self.assertEqual(tmq.render(source, ctx), "off" if given and part == "chat" else "on")
+
     def test_the_windows_jobs_alone_skip_the_hammer(self):
         # The jobs that read the workflow env, and pass the inputs (a
-        # comment naming the switch elsewhere is no use of it).
+        # comment naming the switch elsewhere is no use of it); the Linux
+        # portable jobs pass the inputs for the merge queue's scope (above).
+        linux = ("test-lin-xrt-portable", "test-lin-hrx-portable")
         self.assertEqual([j for j in self.jobs if "env.CI_PRESSURE_WIN_HAMMER" in tmq.job(self.wf, j)], list(WINDOWS))
-        self.assertEqual([j for j in self.jobs if "pressure-hammer:" in tmq.job(self.wf, j)], list(WINDOWS))
-        self.assertEqual([j for j in self.jobs if "pressure-hammer-keep:" in tmq.job(self.wf, j)], list(WINDOWS))
+        self.assertEqual([j for j in self.jobs if "pressure-hammer:" in tmq.job(self.wf, j)], [*linux, *WINDOWS])
+        self.assertEqual([j for j in self.jobs if "pressure-hammer-keep:" in tmq.job(self.wf, j)], [*linux, *WINDOWS])
         for name in WINDOWS:
             block = tmq.job(self.wf, name)
             source = tmq.value(block, "pressure-hammer", 10)

@@ -10,7 +10,9 @@ not as text.
 What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
 ran before the merge_group trigger, but for a push to main the queue tested,
 which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
-out) unless CI_PUSH_RETEST is "true", and for a bypass push's Windows jobs
+out, and the three Linux NPU test jobs when it merged a pull request with a
+Test models line: the merge queue's scope, PinnedPush) unless
+CI_PUSH_RETEST is "true", and for a bypass push's Windows jobs
 its pull request's run passed on the same tree (the carried push, whose
 conditions test_push_carry.py holds); whatever CI_MQ_LIVE says, it narrows
 only the cases of a pull request and its merge queue entry, which selects
@@ -979,8 +981,12 @@ class PushToMain(unittest.TestCase):
         for name in others + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
             with self.subTest(job=name):
                 cond = value(job(self.wf, name), "if", 4)
-                self.assertIn("(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true')",
-                              cond)
+                # The three Linux NPU test jobs also run a pinned push
+                # (PinnedPush below).
+                term = ("(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true' "
+                        "|| needs.changes.outputs.mq-pinned == 'true')" if name in PINNED_LINUX else
+                        "(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true')")
+                self.assertIn(term, cond)
                 self.assertNotIn("CI_MQ_LIVE", cond)
         # Test Windows HIPEP leaves it to its matrix: "Pick HIPEP machines"
         # passes --queue-tested exactly when the other jobs skip the push.
@@ -1120,6 +1126,38 @@ class PushToMain(unittest.TestCase):
         self.assertNotIn("::error", block)
 
     @unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
+    def test_the_summary_note_of_a_pinned_push(self):
+        """A push that merged a pull request with a Test models line (changes
+        mq-pinned) ran its Linux NPU test jobs: the note names those that
+        ran, with their results; as before when none did (a newer push
+        cancelled them before a runner took them is still a result)."""
+        block = step(job(self.wf, "summary"), "Queue-tested push")
+        ctx = context("push", outputs={"mq-tested": "true", "mq-pinned": "true"})
+        for name, result in (("test-lin-xrt-portable", "success"), ("test-lin-hrx-portable", "failure"),
+                             ("test-lin-source-portable", "skipped")):
+            ctx["needs"][name] = {"result": result, "outputs": {}}
+        linux = text(render(value(block, "LINUX", 10), ctx))
+        self.assertEqual(text(render(value(block, "PINNED", 10), ctx)), "true")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        for pinned, given, want, unwanted in (
+                ("true", linux, "A pull request it merged has a Test models line, so this push ran its builds and "
+                 "its Linux NPU test jobs, the whole pr tier (Test Linux XRT portable (success), Test Linux HRX "
+                 "portable (failure); \"Queue-merged Test models lines\"), and none of its Windows ones (that run's "
+                 "summary has their reports). CI_PUSH_RETEST", "none of its NPU test jobs"),
+                ("true", "Test_Linux_XRT_portable=skipped Test_Linux_HRX_portable=skipped "
+                 "Test_Linux_models-from-source_portable=skipped", "none of its NPU test jobs", "Test models line"),
+                ("false", linux, "none of its NPU test jobs", "Test models line")):
+            with self.subTest(pinned=pinned, linux=given), TempOutput() as summary:
+                env = dict(os.environ, MQ_RUN="11", RETEST="false", RUN="true", HIPEP="[]", HIPEP_RESULT="skipped",
+                           PINNED=pinned, LINUX=given, GITHUB_SHA="d" * 40, GITHUB_SERVER_URL="https://github.com",
+                           GITHUB_REPOSITORY="ROCm/FastFlowLM", GITHUB_STEP_SUMMARY=str(summary))
+                res = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", script], env=env, capture_output=True,
+                                     text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(want, res.stdout)
+                self.assertNotIn(unwanted, res.stdout)
+
+    @unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
     def test_the_summary_note(self):
         """The note, as a notice and in the job summary: the merge_group run
         and its link, what the push skipped (or re-ran under CI_PUSH_RETEST),
@@ -1181,6 +1219,85 @@ class PushToMain(unittest.TestCase):
                         self.assertIn(words, shown)
                     for words in unwanted:
                         self.assertNotIn(words, shown)
+
+
+# The Linux NPU test jobs a pinned queue-tested push runs (changes mq-pinned:
+# the merge queue's scope, "Queue-merged Test models lines").
+PINNED_LINUX = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable")
+
+
+class PinnedPush(unittest.TestCase):
+    """A push the merge queue tested that merged a pull request with a Test
+    models line (changes mq-pinned "true") runs the three Linux NPU test
+    jobs, the whole pr tier, while every other self-hosted test job skips
+    it as any queue-tested push; CI_PUSH_RETEST "true" runs them all, and
+    nothing changes on another event. The step that decides runs only on
+    such a push while CI_MQ_SCOPE is not "pr" (test_push_carry.py
+    PinnedStep runs its script), and its output fails open."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.changes = job(cls.wf, "changes")
+
+    def test_the_jobs(self):
+        for live in LIVE_VALUES:
+            for pinned in ("true", "false", ""):
+                for retest in (None, "true"):
+                    ctx = context("push", live, outputs={"mq-tested": "true", "mq-pinned": pinned,
+                                                         "hipep-machines": "[]"},
+                                  variables={} if retest is None else {"CI_PUSH_RETEST": retest})
+                    for name in SELF_HOSTED:
+                        with self.subTest(live=live, pinned=pinned, retest=retest, job=name):
+                            want = retest == "true" and name != "test-win-hipep" or (
+                                pinned == "true" and name in PINNED_LINUX)
+                            self.assertEqual(runs(self.wf, name, ctx), want)
+        # Every other event as before, whatever the output says.
+        for event in ("pull_request", "merge_group", "schedule", "workflow_dispatch", "push-tag"):
+            for name in PINNED_LINUX:
+                with self.subTest(event=event, job=name):
+                    ctx = context(event, outputs={"mq-tested": "true", "mq-pinned": "true"})
+                    self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_output_fails_open(self):
+        expr = value(self.changes, "mq-pinned", 6)
+        for outcome, said, want in (("skipped", "", "false"), ("success", "false", "false"),
+                                    ("success", "true", "true"), ("failure", "", "true"),
+                                    ("failure", "false", "false"), ("cancelled", "", "true")):
+            with self.subTest(outcome=outcome, said=said):
+                ctx = context("push")
+                ctx["steps"] = {"mq-pinned": {"outcome": outcome, "outputs": {"pinned": said}}}
+                self.assertEqual(text(render(expr, ctx)), want)
+
+    def test_when_the_step_runs(self):
+        """On a queue-tested push to main that builds and tests something
+        (detect run: a documentation push's Linux jobs skip with their
+        builds, so it would only say they run), while CI_MQ_SCOPE is not
+        pr and CI_PUSH_RETEST not true."""
+        block = step(self.changes, "Queue-merged Test models lines")
+        cond = value(block, "if", 8)
+        for event in EVENTS:
+            for tested in ("", "true"):
+                for scope in (None, "", "chat", "pr", "PR"):
+                    for retest in (None, "true", "false"):
+                        for run in ("true", "false", ""):
+                            with self.subTest(event=event, tested=tested, scope=scope, retest=retest, run=run):
+                                variables = {k: v for k, v in (("CI_MQ_SCOPE", scope), ("CI_PUSH_RETEST", retest))
+                                             if v is not None}
+                                ctx = context(event, variables=variables)
+                                ctx["steps"] = {"provenance": {"outputs": {"tested": tested}},
+                                                "detect": {"outputs": {"run": run}}}
+                                want = (event == "push" and tested == "true" and (scope or "").lower() != "pr"
+                                        and retest != "true" and run == "true")
+                                self.assertEqual(truthy(evaluate(cond, ctx)), want)
+        self.assertEqual(value(block, "continue-on-error", 8), "true")
+        self.assertEqual(value(block, "timeout-minutes", 8), "3")
+        self.assertIn("        id: mq-pinned\n", block)
+        upload = step(self.changes, "Upload the queue-merged Test models lines")
+        self.assertIn("          name: mq-pinned\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/mq-pinned/report.json", upload)
+        self.assertIn('--report "${RUNNER_TEMP}/mq-pinned/report.json"', block)
+        self.assertEqual(value(upload, "continue-on-error", 8), "true")
 
 
 LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
@@ -1389,9 +1506,10 @@ class TestJobParts(unittest.TestCase):
             "test-lin-hrx-portable": ("Test Linux HRX portable", "linux-hrx-portable", "hrx-suites"),
             "test-win-hrx": ("Test Windows HRX", "windows-hrx", "hrx-suites")}
     # The output that, when set, replaces a job's suites output (the NPU
-    # scope's narrower set, test_npu_scope.py HrxRest): the same selection
-    # through it must run the same parts.
-    NARROWED = {"test-win-xrt": "win-xrt-suites"}
+    # scope's narrower set, test_npu_scope.py HrxRest, and the merge queue's
+    # scope's, QueueScope): the same selection through it must run the same
+    # parts.
+    NARROWED = {"test-win-xrt": "win-xrt-suites", "test-lin-xrt-portable": "lin-xrt-suites"}
 
     @classmethod
     def feeds(cls, jid: str, output: str, suites: str, staged: bool) -> list:

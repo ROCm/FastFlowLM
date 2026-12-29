@@ -1,9 +1,10 @@
 """Pressure: concurrent stability, memory leak and determinism checks on Linux
 and Windows, XRT and HRX, so a model or perf pull request needs no separate
 pressure run. On a pull request and a push to main the Windows jobs leave the
-chat models' hammer to the Linux ones, but for the models the change adds or
-republishes (below); a merge queue entry, the nightly, a dispatch and a
-release hammer on both.
+chat models' hammer to the Linux ones, and on a merge queue entry the Linux
+jobs leave it to the pull request's own run, but for the models the change
+adds or republishes (below); the nightly, a dispatch and a release hammer on
+both, and a merge queue entry on Windows.
 
 Chat models (plan.py Plan.pressure: on a pull request the chat models its Test
 models line names or it adds, else up to PRESSURE_MAX_MODELS touched chat
@@ -49,6 +50,12 @@ reference-after still run, and the hammer case is a SKIP whose detail starts
 (hammer_skipped). The Linux job of the same runtime hammers the same models in
 the same run. The models the change adds or republishes keep the hammer
 (--pressure-hammer-keep) on Windows XRT, and on a push on Windows HRX too.
+The chat part of the Linux XRT and HRX jobs hammers no chat model on a merge
+queue entry whose pull request's own run hammered them on its own base in
+its first attempt (Build and Test's merge queue scope, CI_MQ_SCOPE: the same
+--pressure-hammer off, and --pressure-hammer-keep with the models the change
+adds or republishes): the hammer case is a SKIP whose detail starts "linux
+hammer skipped" and says why. The entry's Windows XRT job still hammers.
 
 A pull request fails fast (--pr-fail-fast, which Build and Test passes on
 pull_request alone): its models go smallest first (Plan.pressure, which
@@ -268,25 +275,37 @@ def left_out(plan, models: list[str], model_id: str) -> str:
     return f"{cap}: name it first on the Test models line, or run the suite by hand"
 
 
-# For hammer_skipped: PRESSURE_NIGHTLY_ROTATION's weekdays.
+# For hammer_skipped: PRESSURE_NIGHTLY_ROTATION's weekdays, and the labels of
+# Build and Test's Linux chat parts, which skip the hammer on a merge queue
+# entry alone (build-and-test.yml's lin-xrt-hammer and lin-hrx-hammer).
 WEEKDAYS = ("Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays")
+QUEUE_LINUX_CHAT = ("linux-xrt-portable-chat", "linux-hrx-portable-chat")
 
 
 def hammer_skipped(ctx, model, system: str) -> str:
     """Why this job does not hammer model (run.py --pressure-hammer off, which
-    Build and Test gives the Windows jobs' chat part alone), "" when it does.
+    Build and Test gives the Windows jobs' chat part on a pull request and a
+    push, and the Linux XRT and HRX jobs' chat part on a merge queue entry),
+    "" when it does.
 
     It starts "<os> hammer skipped": the nightly's Windows catch-up takes a
     Windows chat job's SKIP of the hammer on a push to main for a model
     Windows did not hammer, and names it in the npu-test action's
     pressure-first. The rest says why and where the hammer runs instead, as
-    conditions, since none is certain for this model: the Linux job of this
-    runtime in the same run (unless a pull request's fail-fast skips it
-    there), and on Windows a merge queue entry, a push's new models and the
-    nightly, whose rotation names few models and whose catch-up takes at
-    most PRESSURE_MAX_MODELS."""
+    conditions, since none is certain for this model: on Windows, the Linux
+    job of this runtime in the same run (unless a pull request's fail-fast
+    skips it there), and on Windows a merge queue entry, a push's new models
+    and the nightly, whose rotation names few models and whose catch-up
+    takes at most PRESSURE_MAX_MODELS; on Linux (a merge queue entry's), the
+    pull request's own run, the entry's Windows XRT job and the nightly. A
+    run by hand elsewhere says what it was told."""
     if ctx.plan.hammers(model.id):
         return ""
+    if system == "linux" and ctx.label in QUEUE_LINUX_CHAT:
+        return ("linux hammer skipped: in a merge queue entry the pull request's own run hammered the chat models "
+                "on its own base in its first attempt (Build and Test's merge queue scope); Windows XRT hammers "
+                "them in this entry, the models the change adds or republishes keep the hammer here, and the "
+                "nightly hammers its rotation. The repository variable CI_MQ_SCOPE set to pr hammers here again")
     if system != "windows":
         return f"{system} hammer skipped: --pressure-hammer off"
     runtime = "HRX" if "hrx" in ctx.label else "XRT"

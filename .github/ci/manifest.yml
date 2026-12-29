@@ -470,6 +470,10 @@ quarantine: []
 # there any more. Tag the case sensitive=("os",)
 # where it is Windows-specific or sensitive=("runtime",) where it is
 # HRX-specific, then set it to "true" again.
+#
+# CI_MQ_SCOPE has no dates yet either (test_switches.py DATELESS, its note
+# says why): every merge bypasses the merge queue today, so dated it would
+# expire before any merge queue entry ran under it.
 switches:
   CI_TRUST_MODE:
     values: [list, same-repo]
@@ -556,7 +560,7 @@ switches:
     # pull request and merge queue coverage. What "true" changes is in
     # build-and-test.yml ("Merge queue" at the top); test_merge_queue.py
     # holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE), less what CI_MQ_SCOPE leaves to the pull request's run (the suites but chat); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
@@ -669,7 +673,7 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-25"
     delete_by: "2027-02-08"
-    note: "unset (anything but on): on a pull request from a branch of this repository and on a push to main the chat part of the Windows XRT and HRX test jobs skips the pressure hammer, a SKIP whose detail starts 'windows hammer skipped' (reference, perf and reference-after still run; the change's new or republished catalog models keep it on Windows XRT, and on a push on Windows HRX too); a merge queue entry, a fork's pull request (whose run gets no repository variable), the nightly, the weekly run, a dispatch and a release hammer on Windows whatever the value, and the Linux jobs on every event. on: those Windows jobs hammer too, as before. Roll back (on) after any Windows-only hammer FAIL in the nightly or the Sunday soak (one the Linux job of that runtime did not have), or after a user report of a Windows-only load or leak bug"
+    note: "unset (anything but on): on a pull request from a branch of this repository and on a push to main the chat part of the Windows XRT and HRX test jobs skips the pressure hammer, a SKIP whose detail starts 'windows hammer skipped' (reference, perf and reference-after still run; the change's new or republished catalog models keep it on Windows XRT, and on a push on Windows HRX too); a merge queue entry, a fork's pull request (whose run gets no repository variable), the nightly, the weekly run, a dispatch and a release hammer on Windows whatever the value, and the Linux jobs on every event but a merge queue entry the merge queue's scope narrows (CI_MQ_SCOPE). on: those Windows jobs hammer too, as before. Roll back (on) after any Windows-only hammer FAIL in the nightly or the Sunday soak (one the Linux job of that runtime did not have), or after a user report of a Windows-only load or leak bug"
     owner: zaneni6
   # A pull request's Test models line runs the api suite's whole contract
   # on the first model of each family it names that an XRT test job runs,
@@ -687,7 +691,7 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-11"
     delete_by: "2027-01-25"
-    note: "on or unset: on a pull request and its merge queue entry with a Test models line, the XRT test jobs' api suite runs the whole contract on the first model of each family on the line that the job runs, on every draft model and on one the line marks (full api) or the change adds, gives new weights or edits the catalog entry of, and on each later model its core cases, the job's sensitive ones and the changed modules (one of the nightly's api list: test_response_shape and the changed modules); off: changes.py's test_models_api is empty and every listed model runs the whole contract, as before. The (full api) marks are read and the merge queue's check compares them either way"
+    note: "on or unset: on a pull request and its merge queue entry with a Test models line (an entry runs no api while CI_MQ_SCOPE leaves it chat alone), the XRT test jobs' api suite runs the whole contract on the first model of each family on the line that the job runs, on every draft model and on one the line marks (full api) or the change adds, gives new weights or edits the catalog entry of, and on each later model its core cases, the job's sensitive ones and the changed modules (one of the nightly's api list: test_response_shape and the changed modules); off: changes.py's test_models_api is empty and every listed model runs the whole contract, as before. The (full api) marks are read and the merge queue's check compares them either way"
     owner: zaneni6
   # The NPU start gate (build-and-test.yml's step "NPU start gate",
   # early_exit.py): on a pull request's first attempt, an NPU test job that
@@ -773,7 +777,7 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-25"
     delete_by: "2027-02-08"
-    note: "touched or unset: a pull request from a branch of this repository, a merge queue entry and a push to main that select every suite and touch no family whose models are not chat ones or hear audio, no speech code (asr-full), no HRX or NPU runtime, no code only an HRX or a Windows package compiles, no non-chat endpoint (the embedding, rerank and speech handlers, or a line of the shared server files naming one) and neither the jobs whose suites it narrows nor the npu-test action, with no dev-kit staging, new model, Test models line, families-only selection or kernel model, and whose pull request does not opt in (the label run-windows, or a description that closes an open ci-failure issue of Test Linux HRX portable, Test Windows HRX or Test Windows XRT), run the HRX jobs' chat part alone (hrx-suites chat: no prefix_cache, asr, decision, embedding, rerank or tts there) and on Test Windows XRT chat, serving, prefix_cache, api and shutdown (win-xrt-suites); Linux XRT and the nightly run every suite, and ci_alert.py's last green push of main may be one that skipped these. always: every run keeps the HRX rest part and Windows XRT's non-chat suites, as before (a bypass push whose pull request's run had the narrower Windows XRT suites still carries that job). Roll back (always) after any nightly failure of prefix_cache, asr, decision, embedding, rerank or tts, on HRX or on Windows XRT, that a pull request's or push's run would have reached"
+    note: "touched or unset (on a merge queue entry the merge queue's scope, CI_MQ_SCOPE, then narrows the HRX jobs and Windows XRT to chat whatever this says: always does not undo it there): a pull request from a branch of this repository, a merge queue entry and a push to main that select every suite and touch no family whose models are not chat ones or hear audio, no speech code (asr-full), no HRX or NPU runtime, no code only an HRX or a Windows package compiles, no non-chat endpoint (the embedding, rerank and speech handlers, or a line of the shared server files naming one) and neither the jobs whose suites it narrows nor the npu-test action, with no dev-kit staging, new model, Test models line, families-only selection or kernel model, and whose pull request does not opt in (the label run-windows, or a description that closes an open ci-failure issue of Test Linux HRX portable, Test Windows HRX or Test Windows XRT), run the HRX jobs' chat part alone (hrx-suites chat: no prefix_cache, asr, decision, embedding, rerank or tts there) and on Test Windows XRT chat, serving, prefix_cache, api and shutdown (win-xrt-suites); Linux XRT and the nightly run every suite, and ci_alert.py's last green push of main may be one that skipped these. always: every run keeps the HRX rest part and Windows XRT's non-chat suites, as before (a bypass push whose pull request's run had the narrower Windows XRT suites still carries that job). Roll back (always) after any nightly failure of prefix_cache, asr, decision, embedding, rerank or tts, on HRX or on Windows XRT, that a pull request's or push's run would have reached"
     owner: zaneni6
   # A pull request's Test Windows XRT runs only for a change that reaches
   # it; its merge queue entry, its push (merged around the queue) and the
@@ -799,7 +803,32 @@ switches:
     activated: "2026-12-28"
     observe_until: "2027-01-11"
     delete_by: "2027-01-25"
-    note: "own or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Linux and Test Windows models-from-source when every models-from-source input the change touches is a shared one (the command line, src/CMakeLists.txt and CMakePresets.json lines that do not name the source build, third_party, the codecs' CMake files, the Windows dependencies, the build and test CI without such lines) and it adds no model, changes no job on their path and lists none of their models; their builds still run, and the nightly runs both. always: every run whose source output is true runs them, as before. Roll back (always) after any nightly models-from-source failure whose first bad commit had only a shared trigger"
+    note: "own or unset (a merge queue entry also skips both while CI_MQ_SCOPE is not pr, but while this is always, which their if: reads): a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Linux and Test Windows models-from-source when every models-from-source input the change touches is a shared one (the command line, src/CMakeLists.txt and CMakePresets.json lines that do not name the source build, third_party, the codecs' CMake files, the Windows dependencies, the build and test CI without such lines) and it adds no model, changes no job on their path and lists none of their models; their builds still run, and the nightly runs both. always: every run whose source output is true runs them, as before. Roll back (always) after any nightly models-from-source failure whose first bad commit had only a shared trigger"
+    owner: zaneni6
+  # The merge queue's scope (npu_scope.py queue_scope; build-and-test.yml
+  # "Merge queue" at the top): a merge queue entry runs the chat suite alone
+  # on Test Linux XRT portable, the HRX jobs and Test Windows XRT, no
+  # models-from-source test, and no Linux pressure hammer, each where its
+  # pull request's run that tested it on the NPU (the newest on its head, or
+  # the run its verified swap commit names) passed what it leaves out, the
+  # hammer in its first attempt (Linux HRX keeps it while Test Windows HRX
+  # does not run there); with no such run (a draft's, an unreadable one) it
+  # cuts nothing; and a queue-tested push that merged a pull request with a
+  # Test models line runs the Linux NPU test jobs, the whole pr tier
+  # ("Queue-merged Test models lines"). No dates yet (test_switches.py
+  # DATELESS): every merge bypasses the queue today. After the first
+  # merge_group run under it, set activated to that day and observe it four
+  # weeks (observe_until +28, delete_by +42, test_switches.py LONG_OBSERVE),
+  # in a pull request a code owner approves.
+  # Rollback: gh variable set CI_MQ_SCOPE -R ROCm/FastFlowLM --body pr.
+  CI_MQ_SCOPE:
+    values: [chat, pr]
+    default: chat
+    legacy: pr
+    activated: "2026-12-28"
+    observe_until: null
+    delete_by: null
+    note: "chat or unset: a merge queue entry (merge_group) whose NPU scope may cut (not a release, not a change to the code that decides what runs, an NPU test main's copy judges it needs; npu-gate fails a fork's entry) and whose pull request has a run that tested it on the NPU (its newest completed run on its head that passed summary and ran an NPU test job, or the run whose staged files its verified swap commit holds; none, as for a draft's run or a read that failed, cuts nothing) runs chat alone where its selection holds chat and that run passed the rest part with its Test step (changes lin-xrt-suites, hrx-suites, and win-xrt-suites when it passed both Test Windows XRT parts), skips the models-from-source tests when it passed both (but while CI_SOURCE_TESTS is always) and hammers no chat model in the Linux XRT and HRX chat parts that run passed in its first attempt (lin-xrt-hammer, lin-hrx-hammer off; the change's new models keep it; Linux HRX keeps it while Test Windows HRX does not run there); Test Windows XRT's chat part still hammers, every job the entry runs counts in summary as before, and CI_HRX_REST always does not undo it; a push to main the queue tested whose pull request had a Test models line (or when that cannot be told) runs the three Linux NPU test jobs, the whole pr tier (changes mq-pinned). pr: every entry runs its pull request's selection and a queue-tested push no NPU test job, as before. Dates: none until the first merge_group run under it (every merge bypasses the queue today), then four weeks observed (+28, +42). Roll back (pr) after a nightly or REAL_MAIN failure in a suite or hammer the entry no longer runs whose first bad commit is a queue-merged pull request whose own run passed it"
     owner: zaneni6
   # The nightly runs the STX Halo's Test Windows HIPEP full tier (every
   # oga-hipep model, then its bench: 5 to 7 hours) only when it is due

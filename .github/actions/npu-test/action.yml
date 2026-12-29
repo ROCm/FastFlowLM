@@ -173,7 +173,8 @@ inputs:
   # The pressure suite's options (npu_test suites/pressure.py). No
   # environment variable stands in for them, as one does for mq-live and
   # case-tiers: build-and-test.yml's workflow env CI_PRESSURE_WIN_HAMMER
-  # reaches every job, and only the Windows ones may skip the hammer.
+  # reaches every job, and only the Windows ones may skip the hammer for
+  # it (the Linux ones for the merge queue's scope, a changes output).
   pressure-first:
     description: >
       Comma-separated chat models the pressure suite hammers ahead of its
@@ -192,14 +193,18 @@ inputs:
       model's reference, perf and reference-after still run. Build and
       Test's Windows XRT and HRX test jobs pass it in their chat part on a
       pull request from a branch of this repository and on a push to main
-      (its workflow env CI_PRESSURE_WIN_HAMMER).
+      (its workflow env CI_PRESSURE_WIN_HAMMER), and its Linux XRT and HRX
+      portable test jobs in their chat part on a merge queue entry whose
+      pull request's own run hammered its models (changes lin-xrt-hammer,
+      lin-hrx-hammer: the merge queue's scope, CI_MQ_SCOPE).
     required: false
     default: "on"
   pressure-hammer-keep:
     description: >
       Comma-separated chat models still hammered with pressure-hammer
       "off": the models the change adds or republishes (detect-changes
-      new-models), on Windows XRT, and on a push on Windows HRX too.
+      new-models), on Windows XRT, on a push on Windows HRX too, and on
+      the Linux portable jobs.
     required: false
     default: ""
   pr-fail-fast:

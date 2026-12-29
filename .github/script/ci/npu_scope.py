@@ -12,6 +12,7 @@ a pull request, a merge queue entry or a push to main may then leave out.
                  [the manifest selector's: --windows --windows-variants]
                  [--labels <name,name>] [--pr-body-file <file>] [--pr-read true]
                  [the switches: --win-hrx-gate --win-xrt-gate --hrx-rest --source-tests]
+                 [a merge queue entry's: --queue-ref <ref> --npu-judge <npu> --mq-scope <value>]
                  [--github-output] [--summary <file>] [--report <file>]
 
 Build and Test's changes job runs it (its step "NPU scope", python3 -I, the
@@ -64,6 +65,15 @@ that names no pull request), which may carry the label.
 The HRX rest gate keeps every suite for the same opt-in, an issue of a job
 whose suites it narrows (HRX_REST_JOB) counting as well.
 
+After the gates, on a merge queue entry alone, the merge queue's scope
+(queue_scope, CI_MQ_SCOPE) leaves to the pull request's own run what that
+run already tested on its own base: the suites but chat, the
+models-from-source tests and the Linux pressure hammer, each only where
+that run (tested_run: read through the API, with the job's token) passed
+the parts it leaves out; with no such run, or a read that fails, it cuts
+nothing. It narrows the gates' outputs (never widens them) under the same
+common and decider rules, and writes three outputs of its own.
+
 What a gate cuts it says three ways: a ::notice each, with what runs it
 instead and how to opt in; a section of the step summary (--summary); and
 the report (--report, JSON: every gate's outputs and reasons), which the
@@ -82,7 +92,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -163,12 +173,14 @@ MAX_BODY = 200_000
 @dataclass
 class Verdict:
     """A gate's answer: its outputs (name -> value), whether it cut
-    anything, why, and the notice a cut prints."""
+    anything, why, and the notice a cut prints (notices: one each, for the
+    merge queue's scope, which makes several cuts)."""
     outputs: dict
     cut: bool
     why: str
     notice: str = ""
     error: str = ""
+    notices: list = field(default_factory=list)
 
 
 @dataclass
@@ -979,6 +991,352 @@ def source_tests(change: Change) -> Verdict:
 
 
 # ---------------------------------------------------------------------------
+# The merge queue's scope (CI_MQ_SCOPE): on a merge queue entry, after the
+# gates above, what its pull request's own run already tested on its own
+# base. lin-xrt-suites: when not empty, the suites Test Linux XRT portable
+# runs instead of suites (its PART_RUNS and Test step, as win-xrt-suites
+# for Test Windows XRT); lin-xrt-hammer and lin-hrx-hammer: "off" leaves
+# the chat models' pressure hammer out of the chat part of Test Linux XRT
+# and Test Linux HRX portable (the npu-test action's pressure-hammer; the
+# models the change adds keep it). It also narrows hrx-suites,
+# win-xrt-suites and source-tests, which the gates above wrote.
+
+OUTPUTS.update({"lin-xrt-suites": "", "lin-xrt-hammer": "", "lin-hrx-hammer": ""})
+
+# The outputs it may write, as the report shows them once it decided.
+QUEUE_OUTPUTS = ("lin-xrt-suites", "hrx-suites", "win-xrt-suites", "source-tests", "lin-xrt-hammer",
+                 "lin-hrx-hammer")
+# CI_MQ_SCOPE's value that turns it off: the entry runs its pull request's
+# selection (less what the gates cut), as before.
+QUEUE_SCOPE_OFF = "pr"
+CHAT_SUITE = "chat"
+# What each cut leaves to the pull request's run, as the jobs API names it:
+# that run must have passed each part or job with its Test step (the step
+# that runs the npu_test harness, skipped in a part with nothing to run).
+# A split job's (rest part, chat part): the rest part keeps the job's name
+# (changes.py LINUX_XRT_JOBS, WINDOWS_XRT_JOBS); test_npu_scope.py checks
+# every name against build-and-test.yml.
+LIN_XRT_PARTS = changes.LINUX_XRT_JOBS
+WIN_XRT_PARTS = changes.WINDOWS_XRT_JOBS
+LIN_HRX_PARTS = ("Test Linux HRX portable", "Test Linux HRX portable (chat)")
+WIN_HRX_PARTS = ("Test Windows HRX", "Test Windows HRX (chat)")
+SOURCE_JOBS = ("Test Linux models-from-source portable", "Test Windows models-from-source")
+TEST_STEP = "Test"
+SUMMARY_JOB = "summary"
+# A verified swap commit's run tests nothing on the NPU: the run whose
+# staged dev-kit files it swaps in did. Its message's trailers name that
+# run and that run's head (devkit_swap.py TRAILER_RUN, TRAILER_TESTED), it
+# changes files under SWAP_ROOTS alone (devkit_swap.py BINARY_ROOTS), and
+# that run's summary failed at PENDING_STEP alone, as every staging run's
+# does until its swap (devkit_swap.py's). test_npu_scope.py checks the four
+# against devkit_swap.py.
+SWAP_RUN = "Devkit-Swap-Run"
+SWAP_TESTED = "Devkit-Swap-Tested"
+SWAP_ROOTS = ("src/lib/", "src/xclbins/")
+PENDING_STEP = "Dev-kit swap pending"
+
+
+def has_chat(suites) -> bool:
+    """Whether a selection of suites (an output: "all" or a list) holds chat."""
+    value = (suites or "").strip()
+    return value == "all" or CHAT_SUITE in items(value)
+
+
+def passed_test(job) -> bool:
+    """Whether a job of the jobs API concluded success with its Test step
+    run, and passed."""
+    return isinstance(job, dict) and job.get("conclusion") == "success" and any(
+        isinstance(st, dict) and st.get("name") == TEST_STEP and st.get("conclusion") == "success"
+        for st in job.get("steps") or [])
+
+
+def as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def ran_npu_test(jobs: list) -> bool:
+    """Whether a run's jobs hold an NPU test job (changes.py NPU_TEST_JOB)
+    that ran: neither skipped nor unfinished."""
+    return any(isinstance(j, dict) and changes.NPU_TEST_JOB.match(str(j.get("name")))
+               and j.get("conclusion") not in ("skipped", None) for j in jobs)
+
+
+def summary_failed(jobs: list, pending: bool = False) -> str:
+    """"" when a run's summary job passed, or with pending failed at
+    PENDING_STEP alone; else its conclusion and the steps that failed."""
+    summary = next((j for j in jobs if isinstance(j, dict) and j.get("name") == SUMMARY_JOB), None)
+    if summary is None:
+        return "not listed"
+    conclusion = summary.get("conclusion")
+    if conclusion == "success":
+        return ""
+    failed = [str(st.get("name")) for st in summary.get("steps") or []
+              if isinstance(st, dict) and st.get("conclusion") not in ("success", "skipped", None)]
+    if pending and conclusion == "failure" and failed == [PENDING_STEP]:
+        return ""
+    return f"{conclusion or 'not finished'}" + (f" at {', '.join(failed)}" if failed else "")
+
+
+def swap_trailers(message) -> Optional[tuple]:
+    """(the run id, the commit) a swap commit's message names: one SWAP_RUN
+    and one SWAP_TESTED trailer in its last paragraph. None for any other
+    message."""
+    paragraphs = re.split(r"\n[ \t]*\n", str(message or "").strip())
+    found: dict = {SWAP_RUN: [], SWAP_TESTED: []}
+    for line in paragraphs[-1].splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in found:
+            found[key.strip()].append(value.strip())
+    run, tested = found[SWAP_RUN], found[SWAP_TESTED]
+    if len(run) == 1 and len(tested) == 1 and run[0].isdigit() and changes.SHA.match(tested[0]):
+        return run[0], tested[0]
+    return None
+
+
+def swap_shape(git, head: str, tested: str) -> str:
+    """"" when head is one commit on tested that changes files under
+    SWAP_ROOTS alone, as a swap commit does; else why not. Git in the
+    changes job's clone, which holds the pull request's branch (commits and
+    trees: no blob is read)."""
+    if git is None:
+        return "git cannot read it"
+    parents = (git._git("rev-list", "--parents", "-n", "1", head) or "").split()[1:]
+    if parents != [tested]:
+        return f"its parents are {', '.join(p[:10] for p in parents) or 'not known'}, not {tested[:10]}"
+    listed = git._git("diff", "--name-only", "--no-renames", tested, head)
+    paths = [p for p in (listed or "").splitlines() if p.strip()]
+    other = [p for p in paths if not p.startswith(SWAP_ROOTS)]
+    if listed is None or not paths or other:
+        return f"it changes {other[0] if other else 'nothing git can list'}, not dev-kit binaries alone"
+    return ""
+
+
+def tested_run(api, git, queue_ref: str) -> tuple:
+    """(the run, its latest attempt's jobs, what it is, "") that tested on
+    the NPU the pull request a merge queue entry's ref names, or (None, [],
+    "", why none can be named), a GitHub API or git failure included:
+      - its newest completed run on its head (changes.pr_newest_run), when
+        that run passed its summary job and ran an NPU test job;
+      - when that run passed its summary job and ran none and its head is a
+        swap commit (its message names a run and that run's head,
+        swap_trailers, and it is one commit on that head changing dev-kit
+        binaries alone, swap_shape), the run it names: a completed
+        pull_request run of Build and Test on that head and branch that
+        ran an NPU test job and passed its summary job, or failed it at
+        PENDING_STEP alone. A swap commit's run passes so only when the
+        swap verified (the changes job's devkit_swap.py verify: the named
+        run passed, and the swap holds the files it staged byte for byte;
+        one that does not verify is tested on the NPU again, or fails
+        devkit_swap.py check), so the named run tested the bytes the head
+        holds.
+    A draft's run (its summary passes with every NPU job held by npu-gate,
+    and it is the newest completed one while the run that marking the
+    pull request ready starts is in progress), a run whose change had
+    nothing to test, and any run that did not pass give none."""
+    run, jobs, where, why = changes.pr_newest_run(api, queue_ref)
+    if run is None:
+        return None, [], "", why
+    name = f"run {run['id']}, the newest completed one on {where},"
+    failed = summary_failed(jobs)
+    if failed:
+        return None, [], "", f"{name} did not pass its summary job ({failed})"
+    if ran_npu_test(jobs):
+        return run, jobs, f"run {run['id']}", ""
+    swap = swap_trailers(as_dict(run.get("head_commit")).get("message"))
+    if swap is None:
+        return None, [], "", (f"{name} ran no NPU test job and its head is no swap commit: a draft's run, whose "
+                              "NPU jobs npu-gate held, or one whose change had nothing to test")
+    rid, tested = swap
+    head = str(run.get("head_sha") or "")
+    shape = swap_shape(git, head, tested)
+    if shape:
+        return None, [], "", f"{name} ran no NPU test job and its head names run {rid} as a swap commit, but {shape}"
+    what = f"run {rid}, which its swap commit {head[:10]} names,"
+    try:
+        listed = as_dict(api.get(f"actions/workflows/{Path(BUILD_AND_TEST).name}/runs",
+                                 {"event": "pull_request", "head_sha": tested, "per_page": 100})).get("workflow_runs")
+        anchor = next((r for r in listed if isinstance(r, dict) and str(r.get("id")) == rid), None) \
+            if isinstance(listed, list) else None
+        if anchor is None or anchor.get("event") != "pull_request" or anchor.get("head_sha") != tested \
+                or anchor.get("head_branch") != run.get("head_branch"):
+            return None, [], "", f"{what} is no pull_request run of Build and Test on its branch at {tested[:10]}"
+        if anchor.get("status") != "completed":
+            return None, [], "", f"{what} has not completed ({anchor.get('status')})"
+        anchor_jobs = changes.latest_jobs(api, rid)
+    except changes.GitHubError as exc:
+        return None, [], "", str(exc)
+    failed = summary_failed(anchor_jobs, pending=True)
+    if failed:
+        return None, [], "", f"{what} did not pass its summary job but for {PENDING_STEP} ({failed})"
+    if not ran_npu_test(anchor_jobs):
+        return None, [], "", f"{what} ran no NPU test job"
+    return anchor, anchor_jobs, f"run {rid} (whose staged dev-kit files its verified swap commit {head[:10]} holds)", ""
+
+
+QUEUE_SCOPE = Gate("The merge queue's scope", QUEUE_OUTPUTS, "mq_scope", "CI_MQ_SCOPE", QUEUE_SCOPE_OFF,
+                   lambda change: None)
+
+
+def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[Verdict]:
+    """On a merge queue entry (None on any other event), what of the gates'
+    outputs (outputs, changed in place) the entry leaves to its pull
+    request's own run, which tested it on its own base, unless CI_MQ_SCOPE
+    is "pr", the common rule or the decider rule keeps every job (why_not),
+    or main's copy judged the entry to need no NPU test (--npu-judge
+    "false": none runs). That run is the one tested_run names: the pull
+    request's newest completed run on its head, which passed and ran an NPU
+    test job, or, on a verified swap commit's head, the run whose staged
+    files it holds. None named (a draft's run whose NPU jobs npu-gate held,
+    the run that marking it ready starts still running; one with nothing
+    to test; one that did not pass; a read that failed) cuts nothing. Each
+    cut then needs the parts it leaves to that run passed there, each with
+    its Test step (a part that had nothing to run, or that run did not
+    run, keeps its suites here), narrows a selection that holds chat to
+    chat, and never replaces one without chat:
+      - Test Linux XRT portable runs chat alone (lin-xrt-suites "chat")
+        when that run passed its rest part;
+      - the HRX jobs, Linux and Windows, run chat alone (hrx-suites "chat")
+        when it passed the rest part of each that runs here (Linux HRX
+        alone while Test Windows HRX does not, win-hrx-runs "false");
+      - Test Windows XRT runs chat alone (win-xrt-suites "chat") when it
+        passed both its parts: not a run whose Windows XRT the Windows XRT
+        gate left out (CI_WIN_XRT_GATE), which leaves that test to this
+        entry, nor one from before the part split (one job, no "(chat)");
+      - the models-from-source test jobs are not run (source-tests
+        "false") when it passed both, but while CI_SOURCE_TESTS is
+        "always", which their if: reads whatever this says;
+      - the chat part of Test Linux XRT and HRX portable hammers no chat
+        model (lin-xrt-hammer, lin-hrx-hammer "off"; the models the change
+        adds or republishes keep it) when that run passed it in its first
+        attempt: one that needed a re-run may have passed a leak on its
+        second draw (#1686's 51855112099 failed Linux XRT chat on the qwen4
+        MoE memory growth, #1721, and passed when re-run), and then the
+        queue's draw stays; and Linux HRX keeps its hammer while Test
+        Windows HRX does not run here (win-hrx-runs "false"), as the
+        entry's one HRX hammer.
+    What the entry then no longer tests is that code with main's newer
+    commits (90 of the 132 entries of 12-15..12-25 had main code newer than
+    their pull request's last run), which the nightly tests, and a second
+    draw of the Linux hammer. Why: in 12-15..12-25 the queue's 132 runs
+    found no bug of their own; its one real failure (#1500,
+    chat/vision-photo) was in chat, which every entry keeps, and the HRX
+    rest parts found none in 599 runs. CI_HRX_REST "always" does not undo
+    this on an entry; CI_MQ_SCOPE "pr" does."""
+    if args.event != "merge_group":
+        return None
+
+    def verdict(why: str, notices: list) -> Verdict:
+        return Verdict({k: outputs.get(k, "") for k in QUEUE_OUTPUTS}, bool(notices), why, notices=notices)
+
+    if why_not:
+        return verdict(why_not, [])
+    if (args.mq_scope or "").strip().lower() == QUEUE_SCOPE_OFF:
+        return verdict(f"CI_MQ_SCOPE is {QUEUE_SCOPE_OFF}, so the entry runs its pull request's selection", [])
+    if (args.npu_judge or "").strip() == "false":
+        return verdict("main's copy judged the entry to need no NPU test (npu false), so it runs none", [])
+    m = changes.QUEUE_REF.match(args.queue_ref or "")
+    pr = f"pull request #{m.group(1)}" if m else "the pull request"
+    restore = "CI_MQ_SCOPE \"pr\" (a repository variable) runs it here again."
+
+    def read() -> tuple:
+        try:
+            api = change.api or changes.GitHub(args.repository, os.environ.get("GH_TOKEN", ""))
+            return tested_run(api, change.git, args.queue_ref)
+        except Exception as exc:  # noqa: BLE001 - a failed read cuts nothing
+            return None, [], "", f"the read failed ({exc!r})"
+
+    run, jobs, which, unread = change.once("pr run", read)
+    if run is None:
+        return verdict(f"it cuts nothing: no run of {pr} is known to have tested it on the NPU ({unread})", [])
+    by_name = {j.get("name"): j for j in jobs if isinstance(j, dict)}
+
+    def untested(names) -> str:
+        """"" when that run passed each of names with its Test step; else
+        the first it did not, and how it ended there."""
+        for n in names:
+            if not passed_test(by_name.get(n)):
+                return f"{n} {by_name[n].get('conclusion')}" if n in by_name else f"no {n} job"
+        return ""
+
+    run_of = f"{pr}'s {which}"
+    notices, kept = [], []
+    suites = (args.suites or "").strip()
+    if has_chat(suites) and suites != CHAT_SUITE:
+        how = untested(LIN_XRT_PARTS[:1])
+        if how:
+            kept.append(f"Test Linux XRT portable keeps its suites: {which} did not pass its rest part with its "
+                        f"Test step ({how})")
+        else:
+            outputs["lin-xrt-suites"] = CHAT_SUITE
+            notices.append(f"Test Linux XRT portable runs the chat suite alone in this merge queue entry: {run_of} "
+                           f"passed its other suites on its own base, and the nightly runs every suite. {restore}")
+    hrx = (outputs.get("hrx-suites") or args.hrx_suites or "").strip()
+    if has_chat(hrx) and hrx != CHAT_SUITE:
+        both = outputs.get("win-hrx-runs") != "false"
+        how = untested((LIN_HRX_PARTS[0], WIN_HRX_PARTS[0]) if both else LIN_HRX_PARTS[:1])
+        if how:
+            kept.append(f"the HRX jobs keep their suites: {which} did not pass the rest part of each that runs here "
+                        f"with its Test step ({how})")
+        else:
+            outputs["hrx-suites"] = CHAT_SUITE
+            notices.append(f"{'The HRX jobs run' if both else 'Test Linux HRX portable runs'} the chat suite alone in "
+                           f"this merge queue entry: {run_of} passed the rest part ({hrx}) on its own base, and the "
+                           f"nightly runs it. CI_HRX_REST \"always\" does not undo this here; {restore}")
+    win = (outputs.get("win-xrt-suites") or suites).strip()
+    if has_chat(win) and win != CHAT_SUITE:
+        how = untested(WIN_XRT_PARTS)
+        if how:
+            kept.append(f"Test Windows XRT keeps its suites: {which} did not pass both its parts with their Test step "
+                        f"({how}), so this entry is its Windows XRT test")
+        else:
+            outputs["win-xrt-suites"] = CHAT_SUITE
+            notices.append(f"Test Windows XRT runs the chat suite alone in this merge queue entry: {run_of} passed "
+                           f"both its parts on its own base, and the nightly runs every suite. CI_HRX_REST "
+                           f"\"always\" does not undo this here; {restore}")
+    # The models-from-source jobs run here (their if:) for a change that
+    # builds them, but with a Test models line only for its source models.
+    source = (args.source or "").strip() == "true" and (
+        not (args.test_models_list or "").strip() or bool((args.test_models_source or "").strip()))
+    if source and outputs.get("source-tests") != "false":
+        how = untested(SOURCE_JOBS)
+        if (args.source_tests or "").strip().lower() == "always":
+            kept.append("the models-from-source tests run: CI_SOURCE_TESTS is always, which their if: reads")
+        elif how:
+            kept.append(f"the models-from-source tests run: {which} did not pass both with their Test step ({how})")
+        else:
+            outputs["source-tests"] = "false"
+            notices.append(f"Models-from-source tests not run in this merge queue entry: {run_of} passed them on its "
+                           f"own base, their builds still run here, and the nightly runs both. {restore}")
+    hammered = [(key, name) for key, name, selected in (
+        ("lin-xrt-hammer", LIN_XRT_PARTS[1], outputs.get("lin-xrt-suites") or suites),
+        ("lin-hrx-hammer", LIN_HRX_PARTS[1], outputs.get("hrx-suites") or args.hrx_suites))
+        if has_chat(selected)]
+    attempt = str(run.get("run_attempt") or 1)
+    if hammered and attempt != "1":
+        kept.append(f"the Linux pressure hammers stay: {which} passed in attempt {attempt}, so this entry's draw "
+                    "stays (#1721)")
+    elif hammered:
+        cut = []
+        for key, name in hammered:
+            how = untested((name,))
+            if key == "lin-hrx-hammer" and outputs.get("win-hrx-runs") == "false":
+                kept.append("Test Linux HRX portable keeps its pressure hammer: Test Windows HRX does not run here "
+                            "(win-hrx-runs false), so it is the entry's one HRX hammer")
+            elif how:
+                kept.append(f"{name} keeps its pressure hammer: {which} did not pass it with its Test step ({how})")
+            else:
+                outputs[key] = "off"
+                cut.append(name)
+        if cut:
+            notices.append(f"No Linux pressure hammer in this merge queue entry ({' and '.join(cut)}): {run_of} "
+                           "hammered their chat models on its own base in its first attempt; Test Windows XRT (chat) "
+                           f"still hammers here, and so do the models the change adds or republishes. {restore}")
+    if not notices:
+        return verdict(f"it leaves nothing to {run_of}" + (f" ({'; '.join(kept)})" if kept else ""), [])
+    return verdict(f"{len(notices)} cut(s) left to {run_of}" + (f"; {'; '.join(kept)}" if kept else ""), notices)
+
+
+# ---------------------------------------------------------------------------
 # Running the gates, and what the step writes.
 
 def keep(g: Gate, why: str) -> Verdict:
@@ -1065,8 +1423,13 @@ def parser() -> argparse.ArgumentParser:
                                                  'description (on a pull request or merge queue entry, anything '
                                                  'else counts as opted in)')
     for name, variable in (("win-hrx-gate", "CI_WIN_HRX_GATE"), ("win-xrt-gate", "CI_WIN_XRT_GATE"),
-                           ("hrx-rest", "CI_HRX_REST"), ("source-tests", "CI_SOURCE_TESTS")):
+                           ("hrx-rest", "CI_HRX_REST"), ("source-tests", "CI_SOURCE_TESTS"),
+                           ("mq-scope", "CI_MQ_SCOPE")):
         p.add_argument(f"--{name}", default="", help=f"the repository variable {variable}")
+    p.add_argument("--queue-ref", default="", help="a merge queue entry's ref (merge_group.head_ref), which names "
+                                                  "its pull request")
+    p.add_argument("--npu-judge", default="", help="main's copy's NPU judge (its npu output): \"false\" runs no NPU "
+                                                  "test, so the merge queue's scope cuts nothing")
     p.add_argument("--github-output", action="store_true", help="append the outputs to $GITHUB_OUTPUT")
     p.add_argument("--summary", default="", help="append the Markdown here (the step summary)")
     p.add_argument("--report", default="", help="write the report (JSON) here")
@@ -1081,11 +1444,25 @@ def main(argv: Optional[list] = None, api=None) -> int:
     except Exception as exc:  # noqa: BLE001 - the step never fails the job
         print(f"::warning title=NPU scope::the NPU scope failed ({exc!r}): every job runs as before")
         return 0
+    # The merge queue's scope, on the gates' outputs: its failure leaves
+    # them as the gates wrote them, and its own outputs empty.
+    before = dict(outputs)
+    try:
+        queue = queue_scope(args, change, why_not, outputs)
+    except Exception as exc:  # noqa: BLE001 - the step never fails the job
+        outputs.clear()
+        outputs.update(before)
+        queue = Verdict({k: before.get(k, "") for k in QUEUE_OUTPUTS}, False,
+                        f"it failed ({exc!r}), so it leaves nothing out", error=repr(exc))
+    if queue is not None:
+        results.append((QUEUE_SCOPE, queue))
     print(f"npu-scope: {why_not or 'each gate cuts what the change cannot reach'}")
     for g, v in results:
         print(f"npu-scope: {g.title}: {', '.join(f'{k}={val}' for k, val in v.outputs.items())}: {v.why}")
         if v.cut and v.notice:
             print(f"::notice title=NPU scope::{one_line(v.notice)}")
+        for notice in v.notices if v.cut else []:
+            print(f"::notice title=NPU scope::{one_line(notice)}")
         if v.error:
             print(f"::warning title=NPU scope::{g.title}: {one_line(v.why)}")
     for key, value in outputs.items():

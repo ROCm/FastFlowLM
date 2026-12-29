@@ -31,6 +31,7 @@ sys.path.insert(0, str(HERE))
 import changes  # noqa: E402
 import npu_scope as ns  # noqa: E402
 import test_merge_queue as tmq  # noqa: E402
+import test_npu_judge as tnj  # noqa: E402
 
 REPO = HERE.parents[2]
 WORKFLOW = REPO / changes.BUILD_AND_TEST
@@ -1330,6 +1331,432 @@ class FailsOpen(Fixture):
         self.assertIn("::warning title=NPU scope::the NPU scope failed (RuntimeError('no git'))", out.getvalue())
 
 
+def part(name: str, conclusion: str = "success", ran: bool = True) -> dict:
+    """A test job as the jobs API lists it, its Test step run or skipped."""
+    return {"name": name, "conclusion": conclusion,
+            "steps": [{"name": "Set up job", "conclusion": "success"},
+                      {"name": "Test", "conclusion": conclusion if ran else "skipped"}]}
+
+
+# A pull request's run that tested it on the NPU: every part passed, Test
+# Windows XRT's two among them.
+PR_TESTED = [part("Test Linux XRT portable"), part("Test Linux XRT portable (chat)"), part("Test Windows XRT"),
+             part("Test Windows XRT (chat)"), part("Test Linux HRX portable"), part("Test Linux HRX portable (chat)"),
+             part("Test Windows HRX"), part("Test Windows HRX (chat)"), part("Test Linux models-from-source portable"),
+             part("Test Windows models-from-source"), {"name": "summary", "conclusion": "success"}]
+# A run that tested nothing on the NPU and passed (a draft's: npu-gate held
+# every NPU job; a verified swap commit's), its skipped matrix jobs listed
+# under their name's template.
+NO_NPU = [{"name": "Test Linux XRT portable${{ (((matrix.part == 'chat') && ' (chat)') || '') }}",
+           "conclusion": "skipped", "steps": []},
+          {"name": "Test Windows models-from-source", "conclusion": "skipped", "steps": []},
+          {"name": "npu-gate", "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
+# The scope's outputs that cut nothing (no gate ran before it).
+UNCUT = {k: ns.OUTPUTS[k] for k in ns.QUEUE_OUTPUTS}
+
+
+def staged_run(jobs: list, pending: str = "failure") -> list:
+    """A staging run's jobs: its summary failed at the swap-pending step
+    (pending "failure"), as until its swap, or passed."""
+    steps = [{"name": "Verdict", "conclusion": "success"}, {"name": "Gate and verdict", "conclusion": "success"},
+             {"name": ns.PENDING_STEP, "conclusion": pending}]
+    return [j for j in jobs if j["name"] != "summary"] + [
+        {"name": "summary", "conclusion": "success" if pending == "skipped" else "failure", "steps": steps}]
+
+
+class QueueScope(Fixture):
+    """The merge queue's scope (queue_scope, CI_MQ_SCOPE): on a merge queue
+    entry, after the gates, the chat suite alone where the selection holds
+    chat, no models-from-source test and no Linux hammer, each only where
+    the pull request's run that tested it on the NPU (tested_run: its
+    newest on its head, or the run its verified swap commit names) passed
+    what it leaves out; no such run, no cut (the API: test_npu_judge's
+    FakeApi). Each guard keeps what the gates wrote."""
+
+    QUEUE = dict(event="merge_group", suites="all", hrx_suites="chat,prefix_cache,asr", source="true",
+                 queue_ref=tmq.QUEUE_REF, npu_judge="true")
+
+    def entry(self, head: str = "", jobs=None, attempt: int = 1, status=None, gates=(), api=None, **kw) -> tuple:
+        """(the verdict, the outputs, the API's calls) of the scope on a
+        merge queue entry whose pull request's newest run (77) has jobs, or
+        on api's runs."""
+        api = api or tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", attempt=attempt)],
+                                 {77: PR_TESTED if jobs is None else jobs}, status=status)
+        args = self.args(head or self.code, **{**self.QUEUE, **kw})
+        change = ns.Change(args, api)
+        why_not, _, outputs = ns.run_gates(args, change, list(gates))
+        return ns.queue_scope(args, change, why_not, outputs), outputs, api.calls
+
+    def setUp(self):
+        self.code = self.change({"src/server/server.cpp": "int serve() { return 9; }\n"})
+
+    def test_an_entry_runs_chat_alone(self):
+        v, outputs, calls = self.entry()
+        self.assertTrue(v.cut)
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS},
+                         {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
+                          "source-tests": "false", "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"})
+        self.assertEqual(v.outputs, {k: outputs[k] for k in ns.QUEUE_OUTPUTS})
+        # One notice per cut, each saying that the pull request's run tested
+        # it and how to run it here again.
+        self.assertEqual(len(v.notices), 5)
+        for notice in v.notices:
+            self.assertIn("pull request #1432", notice)
+            self.assertIn('CI_MQ_SCOPE "pr" (a repository variable) runs it here again.', notice)
+        self.assertIn("Test Linux XRT portable runs the chat suite alone", v.notices[0])
+        self.assertIn("The HRX jobs run the chat suite alone", v.notices[1])
+        self.assertIn('CI_HRX_REST "always" does not undo this here', v.notices[1])
+        self.assertIn("Test Windows XRT runs the chat suite alone in this merge queue entry: pull request #1432's run "
+                      "77 passed both its parts", v.notices[2])
+        self.assertIn("Models-from-source tests not run", v.notices[3])
+        self.assertIn("No Linux pressure hammer in this merge queue entry (Test Linux XRT portable (chat) and Test "
+                      "Linux HRX portable (chat))", v.notices[4])
+        self.assertIn("Test Windows XRT (chat) still hammers here", v.notices[4])
+        # The pull request's newest run on its head, read once.
+        self.assertEqual([c[0] for c in calls], ["pulls/1432", "actions/workflows/build-and-test.yml/runs",
+                                                  "actions/runs/77/jobs"])
+
+    def test_only_on_a_merge_queue_entry(self):
+        for event in ("pull_request", "push", "schedule"):
+            with self.subTest(event=event):
+                v, outputs, calls = self.entry(event=event)
+                self.assertIsNone(v)
+                self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "lin-xrt-hammer", "lin-hrx-hammer")},
+                                 {"lin-xrt-suites": "", "lin-xrt-hammer": "", "lin-hrx-hammer": ""})
+                self.assertEqual(calls, [])
+
+    def test_what_keeps_the_pull_requests_selection(self):
+        decider = self.change({"src/server/server.cpp": "int serve() { return 8; }\n",
+                               ".github/script/ci/npu_scope.py": "# changed\n"})
+        for name, kw in (("CI_MQ_SCOPE pr", {"mq_scope": "pr"}), ("CI_MQ_SCOPE PR", {"mq_scope": "PR"}),
+                         ("main's copy judged no NPU test", {"npu_judge": "false"}),
+                         ("a release", {"release": "true"}), ("the decider rule", {"head": decider}),
+                         ("no changed file", {"head": self.base})):
+            with self.subTest(name):
+                v, outputs, calls = self.entry(**kw)
+                self.assertFalse(v.cut, v.why)
+                self.assertEqual(v.notices, [])
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS},
+                                 {k: ns.OUTPUTS[k] for k in ns.QUEUE_OUTPUTS})
+                self.assertEqual(calls, [])
+        # Any other value of the switch is its default.
+        for value in ("", "chat", "on", "Chat"):
+            with self.subTest(value=value):
+                self.assertTrue(self.entry(mq_scope=value)[0].cut)
+
+    def test_it_narrows_never_replaces(self):
+        """A selection without chat keeps its suites (5 of 60 entries of
+        12-15..25: #1468, #1473, #1478, #1621, #1623), and one that is chat
+        already has nothing to cut."""
+        v, outputs, _ = self.entry(suites="api,asr", hrx_suites="asr", source="false")
+        self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites")},
+                         {"lin-xrt-suites": "", "hrx-suites": "", "win-xrt-suites": ""})
+        # No chat part runs, so no hammer to leave out either.
+        self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("", ""))
+        self.assertFalse(v.cut)
+        v, outputs, _ = self.entry(suites="chat", hrx_suites="chat", source="false")
+        self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites")},
+                         {"lin-xrt-suites": "", "hrx-suites": "", "win-xrt-suites": ""})
+        self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("off", "off"))
+        self.assertEqual(len(v.notices), 1)
+        # A list with chat narrows to chat.
+        _, outputs, _ = self.entry(suites="chat,api", hrx_suites="chat,asr")
+        self.assertEqual((outputs["lin-xrt-suites"], outputs["hrx-suites"], outputs["win-xrt-suites"]),
+                         ("chat", "chat", "chat"))
+
+    def test_after_the_gates(self):
+        """It reads what the gates wrote: the HRX rest gate's chat and its
+        narrower Windows XRT suites (narrowed further when the pull
+        request's run passed Windows XRT, kept when not), the models-from-
+        source gate's cut, the Windows HRX gate's skip; and CI_HRX_REST
+        "always" does not undo it."""
+        gates = [ns.GATES[i] for i, g in enumerate(ns.GATES) if g.variable == "CI_HRX_REST"]
+        v, outputs, _ = self.entry(gates=gates)
+        self.assertEqual((outputs["hrx-suites"], outputs["win-xrt-suites"]), ("chat", "chat"))
+        self.assertNotIn("HRX jobs run the chat suite alone", " ".join(v.notices))
+        _, outputs, _ = self.entry(gates=gates, jobs=[j for j in PR_TESTED if j["name"] != "Test Windows XRT"])
+        self.assertEqual((outputs["hrx-suites"], outputs["win-xrt-suites"]), ("chat", ns.WIN_XRT_CHAT_SUITES))
+        v, outputs, _ = self.entry(gates=gates, hrx_rest="always")
+        self.assertEqual((outputs["hrx-suites"], outputs["win-xrt-suites"]), ("chat", "chat"))
+        self.assertIn("The HRX jobs run the chat suite alone", " ".join(v.notices))
+        # The models-from-source gate's cut stands, and is not the scope's.
+        for value in ("false", "true"):
+            with self.subTest(source_tests=value):
+                v, outputs, _ = self.entry(gates=[probe({"source-tests": value})])
+                self.assertEqual(outputs["source-tests"], "false")
+                self.assertEqual(any("Models-from-source" in n for n in v.notices), value == "true")
+        # Windows HRX not run here: Linux HRX keeps the entry's HRX hammer.
+        v, outputs, _ = self.entry(gates=[probe({"win-hrx-runs": "false"})])
+        self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("off", ""))
+        self.assertIn("Test Linux HRX portable runs the chat suite alone", v.notices[1])
+        self.assertIn("No Linux pressure hammer in this merge queue entry (Test Linux XRT portable (chat)):", v.notices[-1])
+        self.assertIn("Test Linux HRX portable keeps its pressure hammer: Test Windows HRX does not run here", v.why)
+
+    def test_windows_xrt_only_on_what_the_pull_requests_run_shows(self):
+        before_split = [j for j in PR_TESTED if "Windows XRT" not in j["name"]] + [part("Test Windows XRT")]
+        for name, jobs, needle in (
+                ("its Windows XRT gated (the Windows XRT gate)",
+                 [j for j in PR_TESTED if "Windows XRT" not in j["name"]], "no Test Windows XRT job"),
+                ("a part that failed", [part(j["name"], "failure") if j["name"] == "Test Windows XRT" else j
+                                        for j in PR_TESTED], "Test Windows XRT failure"),
+                ("a part with nothing to run", [part(j["name"], ran=False) if j["name"] == "Test Windows XRT" else j
+                                                for j in PR_TESTED], "Test Windows XRT success"),
+                ("a skipped part", [dict(j, conclusion="skipped", steps=[]) if j["name"] == "Test Windows XRT (chat)"
+                                    else j for j in PR_TESTED], "Test Windows XRT (chat) skipped"),
+                ("a run from before the part split", before_split, "no Test Windows XRT (chat) job")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(jobs=jobs)
+                self.assertEqual(outputs["win-xrt-suites"], "")
+                self.assertIn("Test Windows XRT keeps its suites: run 77 did not pass both its parts", v.why)
+                self.assertIn(needle, v.why)
+                # The cuts whose parts that run passed stand.
+                self.assertEqual((outputs["lin-xrt-suites"], outputs["hrx-suites"], outputs["source-tests"]),
+                                 ("chat", "chat", "false"))
+
+    def test_nothing_without_a_run_that_tested_it(self):
+        """No run of the pull request is known to have tested it on the
+        NPU, so nothing is left to one: the read fails anywhere, its newest
+        run on its head is a draft's (npu-gate held every NPU job while the
+        run that marking it ready started is still in progress), had
+        nothing to test, did not pass, or none completed. Every gate's
+        output stands, and no notice says a run tested what it did not."""
+        draft = [tnj.pr_run(78, "2026-12-20T11:00:00Z", status="in_progress"),
+                 tnj.pr_run(77, "2026-12-20T10:00:00Z")]
+        failed = [j for j in PR_TESTED if j["name"] != "summary"] + [{"name": "summary", "conclusion": "failure"}]
+        for name, api, needle in (
+                ("the pull request unreadable", tnj.FakeApi([], status={"pulls/1432": 502}),
+                 "GitHub API pulls/1432: HTTP 502"),
+                ("its runs unreadable", tnj.FakeApi([], status={"actions/workflows/build-and-test.yml/runs": 502}),
+                 "HTTP 502"),
+                ("its jobs unreadable", tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED},
+                                                    status={"actions/runs/77/jobs": 502}),
+                 "GitHub API actions/runs/77/jobs: HTTP 502"),
+                ("a draft's run, the ready one running", tnj.FakeApi(draft, {77: NO_NPU}),
+                 "run 77, the newest completed one on pull request #1432's head cccccccccc, ran no NPU test job and "
+                 "its head is no swap commit: a draft's run"),
+                ("a summary that failed", tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: failed}),
+                 "did not pass its summary job (failure)"),
+                ("no summary listed", tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")],
+                                                  {77: PR_TESTED[:-1]}), "did not pass its summary job (not listed)"),
+                ("no completed run", tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", status="in_progress")]),
+                 "no completed pull_request run"),
+                ("a re-run in progress", tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", status="in_progress",
+                                                                 attempt=2)]), "is being re-run")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(api=api)
+                self.assertFalse(v.cut)
+                self.assertEqual(v.notices, [])
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+                self.assertIn("it cuts nothing: no run of pull request #1432 is known to have tested it on the NPU",
+                              v.why)
+                self.assertIn(needle, v.why)
+        # What the gates cut stands: the scope only narrows.
+        v, outputs, _ = self.entry(api=tnj.FakeApi(draft, {77: NO_NPU}), gates=[probe({"source-tests": "false"})])
+        self.assertEqual(outputs["source-tests"], "false")
+        self.assertFalse(v.cut)
+
+    def test_each_cut_needs_what_it_leaves_out(self):
+        """A cut leaves to that run only what it passed there with its Test
+        step: one it skipped, failed or had nothing to run in keeps its
+        place in this entry, and the other cuts stand."""
+        def without(name: str, how: str) -> list:
+            if how == "missing":
+                return [j for j in PR_TESTED if j["name"] != name]
+            return [part(name, ran=False) if j["name"] == name else j for j in PR_TESTED]
+
+        for missing, key, needle in (
+                ("Test Linux XRT portable", "lin-xrt-suites",
+                 "Test Linux XRT portable keeps its suites: run 77 did not pass its rest part with its Test step"),
+                ("Test Linux HRX portable", "hrx-suites",
+                 "the HRX jobs keep their suites: run 77 did not pass the rest part of each that runs here"),
+                ("Test Windows HRX", "hrx-suites", "the HRX jobs keep their suites: run 77"),
+                ("Test Linux models-from-source portable", "source-tests",
+                 "the models-from-source tests run: run 77 did not pass both with their Test step"),
+                ("Test Windows models-from-source", "source-tests", "the models-from-source tests run: run 77"),
+                ("Test Linux XRT portable (chat)", "lin-xrt-hammer",
+                 "Test Linux XRT portable (chat) keeps its pressure hammer: run 77 did not pass it"),
+                ("Test Linux HRX portable (chat)", "lin-hrx-hammer",
+                 "Test Linux HRX portable (chat) keeps its pressure hammer: run 77 did not pass it")):
+            for how in ("missing", "idle"):
+                with self.subTest(missing=missing, how=how):
+                    v, outputs, _ = self.entry(jobs=without(missing, how))
+                    # What the gates wrote (none here) stands.
+                    kept = UNCUT[key]
+                    self.assertEqual(outputs[key], kept)
+                    self.assertIn(needle, v.why)
+                    self.assertIn(f"no {missing} job" if how == "missing" else f"{missing} success", v.why)
+                    # Every other cut stands.
+                    want = {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
+                            "source-tests": "false", "lin-xrt-hammer": "off", "lin-hrx-hammer": "off", key: kept}
+                    self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, want)
+        # Test Windows HRX not run here: Linux HRX's rest part alone counts
+        # (its hammer stays, as the entry's one HRX hammer).
+        v, outputs, _ = self.entry(jobs=without("Test Windows HRX", "missing"),
+                                   gates=[probe({"win-hrx-runs": "false"})])
+        self.assertEqual((outputs["hrx-suites"], outputs["lin-hrx-hammer"]), ("chat", ""))
+        self.assertIn("Test Linux HRX portable runs the chat suite alone", " ".join(v.notices))
+        # A Test models line without source models: their jobs do not run
+        # here, so the scope has nothing to say of them.
+        v, outputs, _ = self.entry(jobs=without("Test Linux models-from-source portable", "missing"),
+                                   test_models_list="qwen3:0.6b", test_models="qwen3:0.6b")
+        self.assertEqual(outputs["source-tests"], UNCUT["source-tests"])
+        self.assertNotIn("models-from-source", v.why)
+
+    def test_the_linux_hammer_only_after_one_attempt(self):
+        """#1721's path: #1686's run failed Linux XRT chat on attempt 1 and
+        passed when re-run, so an entry of such a pull request keeps its
+        Linux hammer; its other cuts stand."""
+        v, outputs, _ = self.entry(attempt=2)
+        self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("", ""))
+        self.assertIn("the Linux pressure hammers stay: run 77 passed in attempt 2, so this entry's draw stays (#1721)",
+                      v.why)
+        self.assertFalse(any("hammer" in n for n in v.notices))
+        self.assertEqual((outputs["lin-xrt-suites"], outputs["hrx-suites"], outputs["source-tests"]),
+                         ("chat", "chat", "false"))
+
+    def swap_case(self, message: str = "", anchor=None, anchor_jobs=None, head: str = "", files=None) -> tuple:
+        """(an API whose pull request's head is a swap commit, the commit):
+        the head's run (88) passed and tested nothing on the NPU, the run
+        its message names (66, on the commit before it) staged and tested."""
+        tested = self.change({"src/server/server.cpp": "int serve() { return 7; }\n"})
+        self.repo.branch(tested)
+        message = message or f"devkit: swap in run 66's binaries\n\n{ns.SWAP_RUN}: 66\n{ns.SWAP_TESTED}: {tested}"
+        swap = head or self.repo.commit(files or {"src/lib/xrt/engine.dll": "bytes\n"}, message)
+        run = dict(tnj.pr_run(88, "2026-12-20T12:00:00Z", head=swap), head_branch="fix/ocr",
+                   head_commit={"id": swap, "message": message})
+        staged = dict(tnj.pr_run(66, "2026-12-20T10:00:00Z", head=tested), head_branch="fix/ocr")
+        staged.update(anchor or {})
+        return tnj.FakeApi([run, staged], {88: NO_NPU, 66: staged_run(PR_TESTED) if anchor_jobs is None
+                                           else anchor_jobs}, head=swap), swap
+
+    def test_a_verified_swap_commits_run(self):
+        """A verified swap commit's run tested nothing on the NPU: the run
+        whose staged dev-kit files it holds did (#1502's 49918224278 and
+        49912030751: 24 of the 76 entries of 12-16..12-25 with NPU parts),
+        and that run is the one each cut reads, its summary failed at the
+        swap-pending step alone."""
+        api, swap = self.swap_case()
+        v, outputs, calls = self.entry(api=api)
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS},
+                         {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
+                          "source-tests": "false", "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"})
+        which = f"pull request #1432's run 66 (whose staged dev-kit files its verified swap commit {swap[:10]} holds)"
+        self.assertTrue(all(which in n for n in v.notices), v.notices)
+        self.assertEqual([c[0] for c in calls], ["pulls/1432", "actions/workflows/build-and-test.yml/runs",
+                                                  "actions/runs/88/jobs", "actions/workflows/build-and-test.yml/runs",
+                                                  "actions/runs/66/jobs"])
+        # Its attempt is the one the hammer reads.
+        v, outputs, _ = self.entry(api=self.swap_case(anchor={"run_attempt": 2})[0])
+        self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("", ""))
+        self.assertIn("passed in attempt 2", v.why)
+
+    def test_what_is_no_verified_swap(self):
+        tested_jobs = staged_run(PR_TESTED)
+        for name, kw, needle in (
+                ("no trailer", {"message": "docs: a typo"}, "its head is no swap commit"),
+                ("two runs named", {"message": f"swap\n\n{ns.SWAP_RUN}: 66\n{ns.SWAP_RUN}: 67\n{ns.SWAP_TESTED}: "
+                                               f"{'a' * 40}"}, "its head is no swap commit"),
+                ("the trailers not last", {"message": f"swap\n\n{ns.SWAP_RUN}: 66\n{ns.SWAP_TESTED}: {'a' * 40}\n\n"
+                                                      "more"}, "its head is no swap commit"),
+                ("not on the run's head", {"head": "base"}, "its parents are"),
+                ("more than binaries", {"files": {"src/lib/xrt/engine.dll": "b\n", "README.md": "x\n"}},
+                 "it changes README.md, not dev-kit binaries alone"),
+                ("no run of that id", {"anchor": {"id": 65}}, "is no pull_request run of Build and Test on its branch"),
+                ("another branch's run", {"anchor": {"head_branch": "other"}}, "is no pull_request run"),
+                ("not completed", {"anchor": {"status": "in_progress"}}, "has not completed (in_progress)"),
+                ("its summary failed at more", {"anchor_jobs": [j if j["name"] != "summary" else dict(
+                    j, steps=[{"name": "Gate and verdict", "conclusion": "failure"}] + j["steps"])
+                    for j in tested_jobs]}, "did not pass its summary job but for Dev-kit swap pending (failure at "
+                                            "Gate and verdict, Dev-kit swap pending)"),
+                ("its summary failed with no steps", {"anchor_jobs": [j if j["name"] != "summary" else dict(
+                    j, steps=[]) for j in tested_jobs]}, "(failure)"),
+                ("it ran no NPU test", {"anchor_jobs": NO_NPU}, "ran no NPU test job")):
+            with self.subTest(name):
+                if kw.get("head") == "base":
+                    kw = dict(kw, head=self.base)
+                api, _ = self.swap_case(**kw)
+                v, outputs, _ = self.entry(api=api)
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+                self.assertIn("it cuts nothing", v.why)
+                self.assertIn(needle, v.why)
+        # Its summary may also have passed (pending skipped: nothing staged
+        # pending), as a full refresh's does.
+        v, outputs, _ = self.entry(api=self.swap_case(anchor_jobs=staged_run(PR_TESTED, "skipped"))[0])
+        self.assertEqual(outputs["lin-xrt-suites"], "chat")
+
+    def test_the_swap_and_job_names(self):
+        """The names the scope reads: devkit_swap.py's trailers, binary
+        roots and pending step, and the test jobs' as the jobs API lists
+        build-and-test.yml's (a split job's rest part under the job's name,
+        its chat part with " (chat)")."""
+        import devkit_swap as ds
+        self.assertEqual((ns.SWAP_RUN, ns.SWAP_TESTED, ns.PENDING_STEP, ns.SWAP_ROOTS),
+                         (ds.TRAILER_RUN, ds.TRAILER_TESTED, ds.PENDING_STEP, ds.BINARY_ROOTS))
+        self.assertEqual(ns.SUMMARY_JOB, ds.SUMMARY_JOB)
+        for jid, names in (("test-lin-xrt-portable", ns.LIN_XRT_PARTS), ("test-win-xrt", ns.WIN_XRT_PARTS),
+                           ("test-lin-hrx-portable", ns.LIN_HRX_PARTS), ("test-win-hrx", ns.WIN_HRX_PARTS)):
+            template = tmq.value(tmq.job(self.workflow, jid), "name", 4)
+            self.assertEqual(tuple(tmq.text(tmq.render(template, dict(tmq.context("merge_group"),
+                                                                       matrix={"part": p})))
+                                   for p in ("rest", "chat")), names)
+        for jid, name in zip(("test-lin-source-portable", "test-win-source"), ns.SOURCE_JOBS):
+            self.assertEqual(tmq.value(tmq.job(self.workflow, jid), "name", 4), name)
+        # Each has the Test step the scope reads.
+        for jid in ("test-lin-xrt-portable", "test-win-xrt", "test-lin-hrx-portable", "test-win-hrx",
+                    "test-lin-source-portable", "test-win-source"):
+            self.assertIn(f"      - name: {ns.TEST_STEP}\n", tmq.job(self.workflow, jid))
+
+    def test_the_models_from_source_switch(self):
+        """Their if: runs them while CI_SOURCE_TESTS is "always", so the
+        scope does not say it cut them then."""
+        v, outputs, _ = self.entry(source_tests="always")
+        self.assertEqual(outputs["source-tests"], ns.OUTPUTS["source-tests"])
+        self.assertIn("CI_SOURCE_TESTS is always", v.why)
+        self.assertFalse(any("Models-from-source" in n for n in v.notices))
+        _, outputs, _ = self.entry(source="false")
+        self.assertEqual(outputs["source-tests"], ns.OUTPUTS["source-tests"])
+
+    def test_the_step_writes_it(self):
+        """main(): the outputs, a notice per cut, the report's row; an error
+        in the rule leaves the gates' outputs and its own empty."""
+        tmp = Path(self.tmp.name)
+        output, report = tmp / "queue-out", tmp / "queue" / "report.json"
+        api = tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED})
+        argv = ["--event", "merge_group", "--ref", tmq.QUEUE_REF, "--same-repo", "true", "--base", self.base,
+                "--head", self.code, "--repo", str(self.repo.path), "--windows", "false", "--suites", "all",
+                "--hrx-suites", "chat,prefix_cache", "--source", "true", "--queue-ref", tmq.QUEUE_REF,
+                "--npu-judge", "true", "--mq-scope", "", "--github-output", "--report", str(report)]
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                output.write_text("", encoding="utf-8")
+                out = io.StringIO()
+                patch = (mock.patch.object(ns, "queue_scope", side_effect=RuntimeError("bad")) if broken
+                         else contextlib.nullcontext())
+                with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(out), \
+                        mock.patch.object(ns, "GATES", [probe({"win-hrx-runs": "false"})]), patch:
+                    self.assertEqual(ns.main(argv, api=api), 0)
+                written = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(set(written), set(ns.OUTPUTS))
+                notices = [l for l in out.getvalue().splitlines() if l.startswith("::notice title=NPU scope::")]
+                data = json.loads(report.read_text(encoding="utf-8"))
+                row = data["gates"][-1]
+                self.assertEqual((row["title"], row["variable"]), ("The merge queue's scope", "CI_MQ_SCOPE"))
+                if broken:
+                    self.assertEqual({k: written[k] for k in ns.QUEUE_OUTPUTS},
+                                     {k: ns.OUTPUTS[k] for k in ns.QUEUE_OUTPUTS})
+                    self.assertEqual(written["win-hrx-runs"], "false")
+                    self.assertEqual(len(notices), 1)
+                    self.assertIn("::warning title=NPU scope::The merge queue's scope: it failed", out.getvalue())
+                    continue
+                self.assertEqual({k: written[k] for k in ns.QUEUE_OUTPUTS},
+                                 {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
+                                  "source-tests": "false", "lin-xrt-hammer": "off", "lin-hrx-hammer": ""})
+                # The probe's notice and the scope's five.
+                self.assertEqual(len(notices), 6, out.getvalue())
+                self.assertEqual(row["cut"], True)
+                self.assertEqual(data["outputs"]["lin-xrt-suites"], "chat")
+
+
 SERVER_PY = '''import os
 import subprocess
 import sys
@@ -1528,11 +1955,14 @@ class Workflow(unittest.TestCase):
         self.assertEqual(tmq.value(self.step, "timeout-minutes", 8), "5")
         self.assertIn("        id: scope\n", self.step)
         # After the selector, whose answer it reads, and the provenance,
-        # which says whether the queue tested a push; its report's upload
-        # right after it; before the steps that read its outputs.
+        # which says whether the queue tested a push (and the pinned push's
+        # step and its report, which follow it); its report's upload right
+        # after it; before the steps that read its outputs.
         order = [l.strip()[len("- name: "):] for l in self.changes.splitlines() if l.startswith("      - name: ")]
         self.assertLess(order.index("Manifest selector (shadow)"), order.index("NPU scope"))
-        self.assertEqual(order.index("NPU scope"), order.index("Merge queue provenance") + 1)
+        self.assertEqual(order.index("Queue-merged Test models lines"), order.index("Merge queue provenance") + 1)
+        self.assertEqual(order.index("NPU scope"), order.index("Upload the queue-merged Test models lines") + 1)
+        self.assertLess(order.index("Judge the NPU tests from main's copy"), order.index("NPU scope"))
         self.assertEqual(order.index("Upload the NPU scope report"), order.index("NPU scope") + 1)
         self.assertLess(order.index("NPU scope"), order.index("Carried push"))
 
@@ -1561,7 +1991,9 @@ class Workflow(unittest.TestCase):
                              ("LABELS", "steps.pr-body.outputs.labels"), ("PR_BODY_FILE", "steps.pr-body.outputs.file"),
                              ("PR_READ", "steps.pr-body.outputs.read"),
                              ("WIN_HRX_GATE", "vars.CI_WIN_HRX_GATE"), ("WIN_XRT_GATE", "vars.CI_WIN_XRT_GATE"),
-                             ("HRX_REST", "vars.CI_HRX_REST"), ("SOURCE_TESTS", "vars.CI_SOURCE_TESTS")):
+                             ("HRX_REST", "vars.CI_HRX_REST"), ("SOURCE_TESTS", "vars.CI_SOURCE_TESTS"),
+                             ("MQ_SCOPE", "vars.CI_MQ_SCOPE"), ("QUEUE_REF", "github.event.merge_group.head_ref"),
+                             ("NPU_JUDGE", "steps.npu-judge.outputs.npu")):
             with self.subTest(name=name):
                 self.assertEqual(tmq.value(self.step, name, 10), f"${{{{ {source} }}}}")
         self.assertIsNotNone(detect)
@@ -1606,7 +2038,8 @@ class Workflow(unittest.TestCase):
 
     def test_the_outputs(self):
         outputs = self.changes.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
-        for name in ("win-hrx-runs", "win-xrt-runs", "win-xrt-suites", "source-tests", "lin-xrt-api-extra"):
+        for name in ("win-hrx-runs", "win-xrt-runs", "win-xrt-suites", "source-tests", "lin-xrt-api-extra",
+                     "lin-xrt-suites", "lin-xrt-hammer", "lin-hrx-hammer"):
             with self.subTest(name=name):
                 self.assertIn(f"      {name}: ${{{{ steps.scope.outputs.{name} }}}}\n", outputs)
         # hrx-suites: the scope's on the events it decides, else detect's;

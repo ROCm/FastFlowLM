@@ -127,8 +127,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # description, "Test models: qwen3.5-dflash2:9b, qwen3.5:2b" (changes.py
 # "The Test models line"): its run and its merge queue entry's then test
 # exactly those catalog models and the ones the change adds or gives new
-# weights, in the suites the change reaches, as each test job's models and
-# required models (changes test-models, test-models-hipep,
+# weights, in the suites the change reaches (the entry's chat suite alone
+# under the merge queue's scope, see "Merge queue"), as each test job's
+# models and required models (changes test-models, test-models-hipep,
 # test-models-source, test-models-bench), and none of the selection
 # outputs (families, one-model-families, kernel-models, families-only,
 # panel, the HIPEP smoke test, devkit-stage's selection, the jobs' own
@@ -141,7 +142,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # or whose catalog entry it edits (changes test-models-api). CI_API_LINE_CAP
 # (repository variable; unset is on) "off" runs the whole contract on
 # every listed model, as before the cap (.github/ci/manifest.yml has its
-# dates). The builds, the dev-kit builds, the staging and the swap are as
+# dates); the cap is the pull request's run's, as a merge queue entry runs
+# no api suite while the merge queue's scope leaves it chat alone, and its
+# push, a pinned one, runs the whole pr tier on Linux with no line. The
+# builds, the dev-kit builds, the staging and the swap are as
 # without the line. The changes job reads the description through
 # the API when the run starts ("Read the pull request's description"),
 # reports in its summary what of the usual selection no listed model
@@ -310,7 +314,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # download reads, the package builds, the NPU job wiring, the npu-test and
 # install-package actions, NPU test code no run of its pull request is known
 # to have tested, whatever the judge cannot read) runs the pull request's
-# selection as above. What the queue then leaves untested: that test code
+# selection as above, narrowed by the merge queue's scope (next). What the
+# queue then leaves untested: that test code
 # against main's newest product code, which the nightly tests, and the CI
 # that steers the NPU jobs, whose new values first reach an NPU job on the
 # next pull request or entry that runs NPU tests (the nightly sets its own:
@@ -332,17 +337,57 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # the queue dropped (rebuilt or removed) is cancelled by mq-sweep.yml, on a
 # ten-minute cron and on each push to main.
 #
+# The merge queue's scope (the NPU scope's last rule, npu_scope.py
+# queue_scope; CI_MQ_SCOPE, a repository variable, unset is "chat"): of its
+# selection an entry runs the chat suite alone, its pull request's own run
+# having run the rest on its own base. That run is the pull request's
+# newest completed one on its head, which passed and ran an NPU test job,
+# or, on a verified swap commit's head, the run whose staged files that
+# commit holds (npu_scope.py tested_run, through the API); with none (a
+# draft's run, whose NPU jobs npu-gate held, the run that marking it ready
+# starts still running; one that did not pass; a read that failed) the
+# scope cuts nothing. Each cut needs what it leaves out passed there with
+# its Test step: Test Linux XRT portable, the HRX jobs and Test Windows XRT
+# narrow a selection that holds chat to chat when that run passed their
+# rest part (Windows XRT: both its parts; changes lin-xrt-suites,
+# hrx-suites, win-xrt-suites; one without chat keeps its suites); the
+# models-from-source tests do not run when it passed both (source-tests,
+# but while CI_SOURCE_TESTS is "always", which their if: reads); and the
+# chat part of Test Linux XRT and HRX portable hammers no chat model
+# (lin-xrt-hammer, lin-hrx-hammer) when that run passed it in its first
+# attempt, Linux HRX keeping its hammer while Test Windows HRX does not run
+# there. Test Windows XRT's chat part still hammers (CI_PRESSURE_WIN_HAMMER
+# is "on" on an entry), and the models the change adds or republishes keep
+# every hammer. Every job the entry runs is still one summary waits for and
+# judges as before. What the entry no longer tests before the merge, with
+# main's newer commits: the rest suites (api, prefix_cache, serving,
+# shutdown, tts, asr, embedding, rerank, decision), the panel's extra suites
+# in the chat parts, models-from-source and the Linux hammer; the nightly
+# runs them all. In 12-15..12-25 the queue's 132 runs found no bug of their
+# own, and its one real failure (#1500) was in chat. CI_HRX_REST "always"
+# does not undo it on an entry; CI_MQ_SCOPE "pr" runs the pull request's
+# selection there again (and so does a change to the code that decides
+# what runs: the NPU scope's decider rule). Its push to main runs no NPU
+# test job (below), but one that merged a pull request with a Test models
+# line runs the three Linux NPU test jobs, the whole pr tier ("Queue-merged
+# Test models lines", changes mq-pinned): that pull request's run and entry
+# tested the listed models alone, and the whole tier on Linux caught #1696
+# and #1709 on bypass pushes.
+#
 # A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
 # says: a merge_group run of this workflow has exactly the pushed commit as
 # its head and its summary job concluded success (changes' "Merge queue
 # provenance", mq-tested), so that run tested this exact tree, or main's
-# copy judged there that its change needs no NPU test (above). The one
+# copy judged there that its change needs no NPU test (above). One
 # exception is Test Windows HIPEP on a kind of machine the queue leaves out
 # for size (the standby STX Halo, for a gpt-oss or step3.5 model larger
 # than the shared runners hold), which the push still runs ("Pick HIPEP
 # machines", --queue-tested), whether that run ran the other kinds or,
-# judged, none. The builds still run and keep their packages for reuse,
-# and summary names that merge_group run ("Queue-tested push").
+# judged, none; the other, the Linux NPU test jobs of a push that merged a
+# pull request with a Test models line while CI_MQ_SCOPE is not "pr" (the
+# merge queue's scope, above). The builds still run and keep their
+# packages for reuse, and summary names that merge_group run and the
+# Linux jobs such a push ran ("Queue-tested push").
 # A push that did not come through the queue (a bypass) runs them all as
 # before and says so in a warning ci_alert.py can read, but for the Windows
 # ones it carries (the carried push, below): the Linux NPU test jobs run
@@ -418,16 +463,19 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 variant nor sensitive, runs core cases only, and
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
 #                 cases; the nightly runs their variant cases.
-#   merge_group   as a pull request: the same cases on the same jobs (the
-#                 queue tests what the pull request tested, above), when
+#   merge_group   as a pull request: the same cases on the jobs and
+#                 suites it runs (the queue tests what the pull request
+#                 tested, above, less what the merge queue's scope leaves
+#                 to the pull request's run: the suites but chat), when
 #                 main's copy does not judge that it needs none.
 #   push to main  unchanged: a bypass push runs the variant cases on every
 #                 variant (the env below is true on a pull request and a
 #                 merge queue entry only) in the jobs it runs (every Linux
 #                 one; a Windows one too unless it carried it, above); a
 #                 queue-tested push runs no NPU test job but Test Windows
-#                 HIPEP on a kind the queue left out, whatever the value
-#                 (above).
+#                 HIPEP on a kind the queue left out, and the Linux ones
+#                 of a pinned push (the merge queue's scope), whatever the
+#                 value (above).
 #   anything else unchanged: the nightly, the weekly run, a dispatch (a
 #                 pr-tier one too), a tag and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
@@ -762,6 +810,12 @@ jobs:
       # summary's "Queue-tested push" names.
       mq-tested: ${{ steps.provenance.outputs.tested }}
       mq-run: ${{ steps.provenance.outputs.run }}
+      # "true" on such a push when a pull request it merged has a Test
+      # models line, or when that cannot be told ("Queue-merged Test models
+      # lines": a step that failed or ran out of time counts too); "false"
+      # on every other run. Its Linux NPU test jobs then run (their if:'s
+      # push term), the whole pr tier, as on a bypass push.
+      mq-pinned: ${{ steps.mq-pinned.outcome != 'skipped' && steps.mq-pinned.outputs.pinned != 'false' }}
       # The carried push (see "Carried push"): "true" for each Windows NPU
       # test job a bypass push skips, its pull request's last NPU run having
       # passed it on the tree the push holds (each job's if: reads its own,
@@ -795,6 +849,16 @@ jobs:
       win-xrt-suites: ${{ steps.scope.outputs.win-xrt-suites }}
       source-tests: ${{ steps.scope.outputs.source-tests }}
       lin-xrt-api-extra: ${{ steps.scope.outputs.lin-xrt-api-extra }}
+      # The merge queue's scope (see "Merge queue" at the top; npu_scope.py
+      # queue_scope, CI_MQ_SCOPE), on a merge queue entry alone, after the
+      # gates: lin-xrt-suites, when not empty, the suites Test Linux XRT
+      # portable runs instead of suites ("chat"); lin-xrt-hammer and
+      # lin-hrx-hammer "off" leave the chat models' pressure hammer out of
+      # the chat part of Test Linux XRT and HRX portable (empty: on). It
+      # narrows hrx-suites, win-xrt-suites and source-tests there too.
+      lin-xrt-suites: ${{ steps.scope.outputs.lin-xrt-suites }}
+      lin-xrt-hammer: ${{ steps.scope.outputs.lin-xrt-hammer }}
+      lin-hrx-hammer: ${{ steps.scope.outputs.lin-hrx-hammer }}
     steps:
       # The whole history (commits and trees only: blob:none), which the
       # merge base, the swap commit search and the base side of the diff
@@ -1403,6 +1467,73 @@ jobs:
           fi
           echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests${also}"
 
+      # A push the merge queue tested (provenance above) runs no NPU test
+      # job, and under the merge queue's scope (CI_MQ_SCOPE not "pr"; see
+      # "Merge queue" at the top) its entry ran the chat suite alone with no
+      # Linux hammer. For a pull request whose Test models line kept its own
+      # run and its entry to the listed models, main's tree would then get
+      # no pass of the whole pr tier on Linux before the nightly, the pass a
+      # bypass push runs, which caught #1696 (push 51965719809) and #1709
+      # (push 52009415080). So its push runs the Linux NPU test jobs
+      # (changes mq-pinned "true", their if:'s push term): this step reads,
+      # for each commit of the push on main's first-parent history (a push
+      # may merge several entries: 7 of 68 queue merges shared one), the
+      # merge_group run whose head it is, the pull request its queue branch
+      # names, and that description's Test models line (changes.py's
+      # parser; a line of GPU models alone counts, #1644). Main's copy
+      # before the push judges (event.before's .github/script/ci, as the
+      # carried push's step, below, runs it), never the pushed one; with
+      # python3 -I. It reads the API (this job's actions: read and
+      # pull-requests: read) and git in this clone. Any error, a main
+      # before the push without the subcommand, a failed step or its time
+      # limit gives "true": the Linux tests run. Its report (the mq-pinned
+      # artifact) tells the nightly net which pushes these were, and their
+      # merge_group run, whose Windows hammer counts for them. Not while
+      # CI_PUSH_RETEST is "true": every NPU test job runs then. Nor on a
+      # push that builds and tests nothing (detect run not "true":
+      # documentation, CI no build uses), whose Linux NPU test jobs would
+      # skip with their builds whatever this said.
+      - name: Queue-merged Test models lines
+        id: mq-pinned
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && steps.provenance.outputs.tested == 'true' && steps.detect.outputs.run == 'true'
+          && vars.CI_MQ_SCOPE != 'pr' && vars.CI_PUSH_RETEST != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          MQ_RUN: ${{ steps.provenance.outputs.run }}
+        run: |
+          judge="${RUNNER_TEMP}/mq-pinned-judge"
+          mkdir -p "${judge}"
+          if [ -z "${BEFORE//0/}" ] || ! git archive --prefix=.github/script/ci/ "${BEFORE}:.github/script/ci" \
+              | tar -x -C "${judge}" || ! grep -q "def cmd_pinned" "${judge}/.github/script/ci/push_carry.py"; then
+            echo "queue-merged Test models lines: main before this push (${BEFORE:-none}) cannot tell: the Linux NPU test jobs run"
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I "${judge}/.github/script/ci/push_carry.py" pinned --repository "${GITHUB_REPOSITORY}" \
+            --sha "${GITHUB_SHA}" --before "${BEFORE}" --mq-run "${MQ_RUN}" --repo-root "${GITHUB_WORKSPACE}" \
+            --report "${RUNNER_TEMP}/mq-pinned/report.json" --summary "${GITHUB_STEP_SUMMARY}" --github-output
+
+      # Its report (push_carry.py pinned --report), whatever it decided: the
+      # nightly net ranks the models such a push hammered on Linux, and
+      # reads its merge_group run's Windows hammers. Kept 7 days; not a test
+      # report (summary downloads npu-test-* alone). A failed upload fails
+      # nothing.
+      - name: Upload the queue-merged Test models lines
+        if: ${{ !cancelled() && steps.mq-pinned.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mq-pinned
+          path: ${{ runner.temp }}/mq-pinned/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
       # The NPU scope (see "NPU scope" at the top; npu_scope.py has the
       # rules): on a pull request, a merge queue entry and a push to main
       # that test something, what of the NPU tests its change cannot reach,
@@ -1420,9 +1551,17 @@ jobs:
       # limit, leaves the outputs empty, and every job runs as before. It
       # prints a notice for each cut, what runs it instead and how to opt
       # in. Not on a push the merge queue tested (provenance above, while
-      # CI_PUSH_RETEST does not test it again): no NPU test job runs there,
+      # CI_PUSH_RETEST does not test it again): no NPU test job runs there
+      # (but the Linux ones of a pinned push, "Queue-merged Test models
+      # lines", which run the whole pr tier as detect-changes selects it),
       # and the queue entry's own run decided what to leave out of that
-      # tree, so the push's report names no cut it did not make.
+      # tree, so the push's report names no cut it did not make. On a merge
+      # queue entry it then applies the merge queue's scope (CI_MQ_SCOPE;
+      # see "Merge queue" at the top), which reads through the API the
+      # pull request's run that tested it (its newest on its head, or the
+      # run its verified swap commit names, which git in this clone checks
+      # is one; QUEUE_REF names the pull request) and main's copy's NPU
+      # judge (NPU_JUDGE: "false" runs no NPU test, so it cuts nothing).
       - name: NPU scope
         id: scope
         if: >-
@@ -1465,6 +1604,9 @@ jobs:
           WIN_XRT_GATE: ${{ vars.CI_WIN_XRT_GATE }}
           HRX_REST: ${{ vars.CI_HRX_REST }}
           SOURCE_TESTS: ${{ vars.CI_SOURCE_TESTS }}
+          MQ_SCOPE: ${{ vars.CI_MQ_SCOPE }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          NPU_JUDGE: ${{ steps.npu-judge.outputs.npu }}
         run: >-
           python3 -I .github/script/ci/npu_scope.py --event "${EVENT}" --ref "${GITHUB_REF}"
           --same-repo "${SAME_REPO}" --release "${RELEASE}" --base "${BASE}" --head "${HEAD}"
@@ -1476,7 +1618,8 @@ jobs:
           --windows "${WINDOWS}" --windows-variants "${WINDOWS_VARIANTS}" --labels "${LABELS}"
           --pr-body-file "${PR_BODY_FILE}" --pr-read "${PR_READ}"
           --win-hrx-gate "${WIN_HRX_GATE}" --win-xrt-gate "${WIN_XRT_GATE}"
-          --hrx-rest "${HRX_REST}" --source-tests "${SOURCE_TESTS}" --github-output
+          --hrx-rest "${HRX_REST}" --source-tests "${SOURCE_TESTS}" --mq-scope "${MQ_SCOPE}"
+          --queue-ref "${QUEUE_REF}" --npu-judge "${NPU_JUDGE}" --github-output
           --summary "${GITHUB_STEP_SUMMARY}" --report "${RUNNER_TEMP}/npu-scope/report.json"
 
       # The scope's report (npu_scope.py --report: every gate's outputs and
@@ -3033,7 +3176,13 @@ jobs:
   # win-xrt-suites; on a panel the chat part then runs chat alone,
   # CHAT_PANEL_EXTRA having nothing left). Test Linux XRT runs every suite,
   # and the nightly runs them all on the four jobs. A staged run runs
-  # devkit-stage's suites.
+  # devkit-stage's suites. On a merge queue entry the merge queue's scope
+  # narrows the selection further, after this (see "Merge queue" at the
+  # top; CI_MQ_SCOPE): Test Linux XRT (changes lin-xrt-suites), the HRX
+  # jobs (hrx-suites) and Test Windows XRT (win-xrt-suites) run their chat
+  # part alone there when the pull request's run that tested it passed
+  # their rest part (Windows XRT: both its parts), the rest part having
+  # nothing to run; CI_HRX_REST "always" does not undo that.
   #
   # The NPU start gate (.github/script/ci/early_exit.py, whose docstring has
   # the rules): on a pull request's first attempt, every Linux and Windows
@@ -3087,17 +3236,22 @@ jobs:
     # success() check would require. A push to main the merge queue tested
     # (changes mq-tested) runs no NPU test job unless CI_PUSH_RETEST is
     # "true": every self-hosted test job here says so too, but Test Windows
-    # HIPEP, which runs the kinds the queue left out (see it). A bypass push
-    # runs it whatever its pull request's run did: only the Windows jobs a
-    # push carries skip it ("Windows tests" below). A merge queue entry's
-    # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
-    # sweep when it is set (the reserved runners; see the top).
+    # HIPEP, which runs the kinds the queue left out (see it), and the three
+    # Linux NPU test jobs (this one, test-lin-hrx-portable and
+    # test-lin-source-portable) on a push that merged a pull request with a
+    # Test models line (changes mq-pinned; see "Merge queue" at the top),
+    # which run the whole pr tier there. A bypass push runs it whatever its
+    # pull request's run did: only the Windows jobs a push carries skip it
+    # ("Windows tests" below). A merge queue entry's Linux and Windows NPU
+    # test jobs ask for CI_MQ_RUNNER_LABEL instead of sweep when it is set
+    # (the reserved runners; see the top).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'
+                        || needs.changes.outputs.mq-pinned == 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -3127,20 +3281,23 @@ jobs:
       # models line a model too: an NPU one of the line's, or one the change
       # adds (changes test-models); without, its steps are skipped and the
       # job passes. The line also leaves out the panel's part split, as the
-      # test step leaves out the panel.
+      # test step leaves out the panel. Its suites are the merge queue's
+      # scope's lin-xrt-suites when set (chat alone, on a merge queue entry;
+      # the Test step takes the same), else changes' suites, and
+      # devkit-stage's on a staged run.
       PART_RUNS: >-
         ${{ (needs.changes.outputs.test-models-list == '' || needs.changes.outputs.test-models != '')
         && (matrix.part == 'chat'
-            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+            && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites) == 'all'
+                || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',chat,')
                 || (needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel != ''
-                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
-                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
-                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
+                    && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',api,')
+                    && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',asr,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',embedding,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',rerank,')
+                        || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites), ',decision,'))))
             || matrix.part == 'rest'
-            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat') }}
+            && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites) != 'chat') }}
     steps:
       - &checkout-tests
         name: Checkout test scripts
@@ -3218,7 +3375,7 @@ jobs:
           # suites and the case inputs are the change's as without it.
           required-models: ${{ needs.changes.outputs.test-models || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models) }}
           tier: ${{ needs.changes.outputs.tier }}
-          suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
+          suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.lin-xrt-suites || needs.changes.outputs.suites }}
           families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families) || '' }}
           families-only: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.families-only || '' }}
           one-model-families: ${{ needs.changes.outputs.test-models-list == '' && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families) || '' }}
@@ -3239,6 +3396,14 @@ jobs:
           # tier, which they share with a pull request, never decides it.
           # In both parts and in all four portable test jobs.
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
+          # No pressure hammer in the chat part of a merge queue entry whose
+          # pull request's run hammered its chat models in its first attempt
+          # (changes lin-xrt-hammer "off", the merge queue's scope,
+          # CI_MQ_SCOPE); the models the change adds or republishes
+          # (new-models) keep it. Empty, as on every other event, hammers;
+          # the rest part always does.
+          pressure-hammer: ${{ matrix.part == 'chat' && needs.changes.outputs.lin-xrt-hammer || 'on' }}
+          pressure-hammer-keep: ${{ needs.changes.outputs.new-models }}
           # With a Test models line, its models for the api suite (changes
           # test-models-api): the whole contract on the first model of each
           # family, a part of it on the later ones (npu_test plan.py
@@ -3266,7 +3431,8 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'
+                        || needs.changes.outputs.mq-pinned == 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -3350,6 +3516,11 @@ jobs:
           sensitive: runtime
           # A pull request's pressure fails fast (see test-lin-xrt-portable).
           pr-fail-fast: ${{ github.event_name == 'pull_request' }}
+          # As Linux XRT's (changes lin-hrx-hammer): a merge queue entry's
+          # chat part may leave its hammer to the pull request's run, but
+          # not while Test Windows HRX does not run there.
+          pressure-hammer: ${{ matrix.part == 'chat' && needs.changes.outputs.lin-hrx-hammer || 'on' }}
+          pressure-hammer-keep: ${{ needs.changes.outputs.new-models }}
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
@@ -3382,7 +3553,8 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'
+                        || needs.changes.outputs.mq-pinned == 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -4875,8 +5047,11 @@ jobs:
       # HIPEP kinds (changes hipep-machines) only when Test Windows HIPEP
       # did not skip (it also needs changes hipep and Windows XRT's
       # package), and as cancelled when it was (a newer push to main
-      # cancels it). Not when changes failed: the jobs were skipped for
-      # that, and the run is red.
+      # cancels it). On a push that merged a pull request with a Test models
+      # line (changes mq-pinned, "Queue-merged Test models lines") it names
+      # the Linux NPU test jobs that ran, the whole pr tier, with their
+      # results. Not when changes failed: the jobs were skipped for that,
+      # and the run is red.
       - name: Queue-tested push
         if: >-
           ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -4887,6 +5062,11 @@ jobs:
           RUN: ${{ needs.changes.outputs.run }}
           HIPEP: ${{ needs.changes.outputs.hipep-machines }}
           HIPEP_RESULT: ${{ needs.test-win-hipep.result }}
+          PINNED: ${{ needs.changes.outputs.mq-pinned }}
+          LINUX: >-
+            Test_Linux_XRT_portable=${{ needs.test-lin-xrt-portable.result }}
+            Test_Linux_HRX_portable=${{ needs.test-lin-hrx-portable.result }}
+            Test_Linux_models-from-source_portable=${{ needs.test-lin-source-portable.result }}
         run: |
           url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${MQ_RUN}"
           msg="The merge queue tested ${GITHUB_SHA}: merge_group run ${MQ_RUN} (${url}) has it as its head and its summary passed."
@@ -4896,7 +5076,15 @@ jobs:
             msg="${msg} CI_PUSH_RETEST is \"true\", so this push ran its NPU test jobs again."
           else
             kinds=$(jq -r 'map(.id) | join(", ")' <<<"${HIPEP:-[]}" 2>/dev/null) || kinds=""
-            msg="${msg} This push ran its builds and none of its NPU test jobs (that run's summary has their reports, or says why it needed none)"
+            ran=""
+            for entry in ${LINUX}; do
+              case "${entry#*=}" in skipped|"") ;; *) ran="${ran:+${ran}, }${entry%%=*} (${entry#*=})" ;; esac
+            done
+            if [ "${PINNED}" = true ] && [ -n "${ran}" ]; then
+              msg="${msg} A pull request it merged has a Test models line, so this push ran its builds and its Linux NPU test jobs, the whole pr tier (${ran//_/ }; \"Queue-merged Test models lines\"), and none of its Windows ones (that run's summary has their reports)"
+            else
+              msg="${msg} This push ran its builds and none of its NPU test jobs (that run's summary has their reports, or says why it needed none)"
+            fi
             if [ -n "${kinds}" ]; then
               case "${HIPEP_RESULT}" in
                 success|failure) msg="${msg} but Test Windows HIPEP on ${kinds}, a kind of machine the queue left out" ;;

@@ -2607,27 +2607,27 @@ def _record(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
-    """(the run, which it is) when the pull request a merge queue entry's ref
-    names (QUEUE_REF) had its head tested on the NPU: the newest completed
-    pull_request run of Build and Test on that head passed its summary job
-    and ran an NPU test job (NPU_TEST_JOB) that passed, in its latest
-    attempt (the jobs API's filter=latest), and, when its Test Linux XRT
-    passed, a Test Windows XRT job that passed too: one the NPU scope's
-    Windows XRT gate skipped (CI_WIN_XRT_GATE) left that test to the queue,
-    so the entry runs its selection, Windows XRT among it. Newer runs still
-    in progress at their first attempt (the one marking a draft ready
-    starts) are passed over; a re-run in progress is not, as its result is
-    not known yet. (None, why not) otherwise, a GitHub API failure
-    included."""
+def pr_newest_run(api, queue_ref: str) -> tuple[Optional[dict], list, str, str]:
+    """(the run, its latest attempt's jobs, which head it is on, "") for the
+    pull request a merge queue entry's ref names (QUEUE_REF): the newest
+    completed pull_request run of Build and Test on its head, with its jobs
+    as the jobs API's filter=latest lists them. Newer runs still in
+    progress at their first attempt (the one marking a draft ready starts)
+    are passed over; a re-run in progress is not, as its result is not
+    known yet. (None, [], which head, why not) otherwise, a GitHub API
+    failure included. pr_npu_run judges that run; the NPU scope's merge
+    queue rule (npu_scope.py tested_run) reads the parts it passed and its
+    attempt, or those of the run whose staged files its verified swap
+    commit holds."""
     m = QUEUE_REF.match(queue_ref or "")
     if not m:
-        return None, f"the merge queue ref {queue_ref or '(none)'} names no pull request"
+        return None, [], "", f"the merge queue ref {queue_ref or '(none)'} names no pull request"
     number = int(m.group(1))
+    where = f"pull request #{number}'s head"
     try:
         head = str(_record(_record(api.get(f"pulls/{number}")).get("head")).get("sha") or "")
         if not SHA.match(head):
-            return None, f"pull request #{number} names no head commit"
+            return None, [], where, f"pull request #{number} names no head commit"
         where = f"pull request #{number}'s head {head[:10]}"
         listed = _record(api.get(f"actions/workflows/{Path(BUILD_AND_TEST).name}/runs",
                                  {"event": "pull_request", "head_sha": head, "per_page": 100})).get("workflow_runs")
@@ -2640,19 +2640,43 @@ def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
                 run = r
                 break
             if str(r.get("run_attempt") or 1) != "1":
-                return None, f"run {r['id']} on {where} is being re-run: its result is not known yet"
+                return None, [], where, f"run {r['id']} on {where} is being re-run: its result is not known yet"
         if run is None:
-            return None, f"no completed pull_request run of Build and Test on {where}"
-        jobs: list = []
-        for page in range(1, 21):
-            items = _record(api.get(f"actions/runs/{run['id']}/jobs",
-                                    {"filter": "latest", "per_page": JOBS_PER_PAGE, "page": page})).get("jobs")
-            items = items if isinstance(items, list) else []
-            jobs += [j for j in items if isinstance(j, dict)]
-            if len(items) < JOBS_PER_PAGE:
-                break
+            return None, [], where, f"no completed pull_request run of Build and Test on {where}"
+        jobs = latest_jobs(api, run["id"])
     except GitHubError as exc:
-        return None, str(exc)
+        return None, [], where, str(exc)
+    return run, jobs, where, ""
+
+
+def latest_jobs(api, run_id) -> list:
+    """A run's jobs as the jobs API's filter=latest lists them (its latest
+    attempt's), a page of JOBS_PER_PAGE at a time; GitHubError when a page
+    cannot be read."""
+    jobs: list = []
+    for page in range(1, 21):
+        items = _record(api.get(f"actions/runs/{run_id}/jobs",
+                                {"filter": "latest", "per_page": JOBS_PER_PAGE, "page": page})).get("jobs")
+        items = items if isinstance(items, list) else []
+        jobs += [j for j in items if isinstance(j, dict)]
+        if len(items) < JOBS_PER_PAGE:
+            break
+    return jobs
+
+
+def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
+    """(the run, which it is) when the pull request a merge queue entry's ref
+    names (QUEUE_REF) had its head tested on the NPU: the newest completed
+    pull_request run of Build and Test on that head (pr_newest_run) passed
+    its summary job and ran an NPU test job (NPU_TEST_JOB) that passed, in
+    its latest attempt, and, when its Test Linux XRT passed, a Test Windows
+    XRT job that passed too: one the NPU scope's Windows XRT gate skipped
+    (CI_WIN_XRT_GATE) left that test to the queue, so the entry runs its
+    selection, Windows XRT among it. (None, why not) otherwise, a GitHub
+    API failure included."""
+    run, jobs, where, why = pr_newest_run(api, queue_ref)
+    if run is None:
+        return None, why
     name = f"run {run['id']}, the newest completed one on {where},"
     summary = next((j for j in jobs if j.get("name") == "summary"), None)
     if summary is None or summary.get("conclusion") != "success":

@@ -5,7 +5,9 @@
 Windows NPU test job its pull request's last NPU run passed on the tree it
 pushes (judge); the nightly net, which puts first on Windows what such
 pushes and the Windows pressure skip of the pr tier left untested there
-(nightly); and summary's notice of a carried push (notice).
+(nightly); summary's notice of a carried push (notice); and whether a push
+the merge queue tested merged a pull request with a Test models line
+(pinned), whose push then runs the Linux NPU test jobs.
 
     push_carry.py judge   --repository <owner/name> --sha <sha> --before <sha>
                           [--run-attempt <n>] [--repo-root <dir>] [--suites <s>] [--hrx-suites <s>]
@@ -15,6 +17,8 @@ pushes and the Windows pressure skip of the pr tier left untested there
     push_carry.py notice  --reports <dir> --sha <sha> --anchor <run id> --pr <n> [--xrt true]
                           [--hrx true] [--hipep true] [--source true] [--repository <owner/name>]
                           [--summary <file>]
+    push_carry.py pinned  --repository <owner/name> --sha <sha> --before <sha> [--mq-run <id>]
+                          [--repo-root <dir>] [--report <file>] [--summary <file>] [--github-output]
 
 Why: every pull request of 12-21..12-28 merged around the merge queue (a
 bypass), and each push then ran the whole pr tier again on Windows, on the
@@ -147,9 +151,14 @@ fail, warn or skip) give:
                   starting WINDOWS_HAMMER_SKIP: the pr tier's Windows
                   pressure rule) or did not run as the push carried them;
                   then those no Windows chat job of the push has a result
-                  for (NO_RESULT: a newer push's cancel, a lost runner);
-                  last those the carried push's anchor hammered on Windows
-                  on the same tree (its report's anchor_windows).
+                  for (NO_RESULT: a newer push's cancel, a lost runner),
+                  and those of a pinned queue-tested push (QUEUE_TESTED,
+                  below: its Windows jobs ran in the merge queue entry, on
+                  the entry's selection); last those the carried push's
+                  anchor hammered on Windows on the same tree (its report's
+                  anchor_windows), and those the pinned push's merge_group
+                  run hammered on Windows (its npu-test-windows-*-chat
+                  reports: the same tree).
   api-extra-core  up to API_EXTRA_CORE models a carried push (its
                   REPORT_ARTIFACT: xrt carried) ran api cases on in Linux
                   XRT's rest job (LINUX_XRT_REST), less the nightly's own
@@ -183,6 +192,26 @@ HRX jobs tested (the run's own reports, which summary downloads), and of
 them the nightly net's candidates (the Linux XRT api models when Windows
 XRT was carried, the models hammered on Linux and not on Windows), which it
 takes within its caps.
+
+pinned (the changes job's "Queue-merged Test models lines": a push to main
+the merge queue tested, mq-tested, while CI_MQ_SCOPE is not "pr" and
+CI_PUSH_RETEST not "true"): the merge queue's scope runs an entry's chat
+suite alone and no Linux hammer (npu_scope.py queue_scope), and its push
+runs no NPU test job, so the whole pr tier on Linux, which a bypass push
+runs and which caught #1696 (push 51965719809) and #1709 (push
+52009415080), would not run on main's tree before the nightly for a pull
+request whose Test models line kept its own run and its entry to the
+listed models. So the push of such a pull request runs the Linux NPU test
+jobs again (pinned "true", changes mq-pinned): each commit of the push on
+main's first-parent history (event.before..the push: 7 of 68 queue merges
+shared a push, #1625 and #1675 one) is the head of a merge_group run of
+Build and Test, whose queue branch (QUEUE_BRANCH) names its pull request,
+whose description changes.py's parser reads (models_line_tags); a line
+naming GPU models alone counts (#1644: its NPU jobs tested none of the
+tier). Any error (a commit no merge_group run, or several pull requests,
+claims; an API or git failure; a line the parser rejects) is "true": the
+tests run. --report writes the answer as JSON (PINNED_ARTIFACT, which the
+nightly net reads with the merge_group run, --mq-run).
 
 Standard library only; its tests are test_push_carry.py. Every GitHub call
 goes through Api, which the tests replace.
@@ -271,6 +300,14 @@ WINDOWS_HAMMER_SKIP = "windows hammer skipped"
 HAMMERED = ("pass", "fail")
 # A model a suite ran cases on.
 RAN = ("pass", "fail", "warn")
+# A pinned queue-tested push's report (pinned --report, as the changes job
+# uploads it), and why a model it hammered on Linux is a candidate: its
+# Windows jobs ran in the merge queue entry, on the entry's selection.
+PINNED_ARTIFACT = "mq-pinned"
+QUEUE_TESTED = "queue-tested push"
+# How many commits a push may hold for pinned to read (the queue merges at
+# most 3 entries at once): more is a doubt, which runs the tests.
+MAX_PINNED_COMMITS = 10
 # build-and-test.yml's run-name for the weekly packaging run, as ci_alert.py
 # has it (WEEKLY_TITLE): a schedule run that tests no product suite, so it
 # starts no nightly window. test_push_carry.py checks the two agree.
@@ -946,9 +983,12 @@ class Push:
     pressure: list = field(default_factory=list)     # (model, why it was not hammered on Windows)
     api: list = field(default_factory=list)          # Linux XRT's api models, when xrt was carried
     # What its anchor tested on Windows on the same tree (REPORT_ARTIFACT's
-    # anchor_windows), when it carried Test Windows XRT or HRX.
+    # anchor_windows), when it carried Test Windows XRT or HRX, or, for a
+    # pinned queue-tested push (PINNED_ARTIFACT), what its merge_group run
+    # hammered on Windows (that run's tree is the push's).
     anchor_hammered: set = field(default_factory=set)
     anchor_api: set = field(default_factory=set)
+    queue_tested: bool = False
 
 
 def read_artifact(api, artifact: Optional[dict], member: str, limit: int, tmp: Path):
@@ -988,6 +1028,8 @@ def read_push(api, run: dict, tmp: Path) -> Push:
         tested = carry.get("anchor_windows") if push.carried else None
         if isinstance(tested, dict):
             push.anchor_hammered, push.anchor_api = model_set(tested.get("hammered")), model_set(tested.get("api"))
+    pin = read_artifact(api, artifacts.get(PINNED_ARTIFACT), REPORT_FILE, MAX_REPORT_BYTES, tmp)
+    push.queue_tested = isinstance(pin, dict) and pin.get("pinned") is True
 
     def results(label: str) -> list:
         return report_results(api, artifacts, label, tmp) or []
@@ -1000,11 +1042,18 @@ def read_push(api, run: dict, tmp: Path) -> Push:
             found = results(label)
             on_windows |= set(hammered(found))
             skipped |= set(hammer_skipped(found))
+        mq_run = str(pin.get("mq_run") or "") if push.queue_tested else ""
+        if mq_run.isdigit():
+            # The merge_group run that tested this tree hammered these on Windows.
+            queued = newest_artifacts(api.artifacts(mq_run))
+            for label in WINDOWS_CHAT:
+                push.anchor_hammered |= set(hammered(report_results(api, queued, label, tmp) or []))
         for model in linux:
             if model in on_windows:
                 continue
             why = ("skipped on Windows" if model in skipped
                    else "Windows chat carried" if push.carried.get("xrt") or push.carried.get("hrx")
+                   else QUEUE_TESTED if push.queue_tested
                    else NO_RESULT)
             push.pressure.append((model, why))
     if push.carried.get("xrt"):
@@ -1110,7 +1159,7 @@ def nightly(api, run_id: str, deadline: Optional[float] = None) -> Net:
     ranks: dict = {}
     for p in net.pushes:
         for m, why in p.pressure:
-            rank = 2 if m in p.anchor_hammered else 1 if why == NO_RESULT else 0
+            rank = 2 if m in p.anchor_hammered else 1 if why in (NO_RESULT, QUEUE_TESTED) else 0
             ranks[m] = min(ranks.get(m, rank), rank)
     net.pressure_first = ranked(ranks, family)[:PRESSURE_FIRST]
     ranks = {}
@@ -1134,15 +1183,18 @@ def nightly_markdown(net: Net) -> str:
     lines.append(f"- api core cases on Windows XRT (rest), beside the nightly's own api models: "
                  f"{', '.join(net.api_extra_core) or 'none'}")
     lines.append("- Each list: one model of a family before a second, the newest push first; ranked last, a "
-                 "model whose Windows chat jobs left no result and one the carried push's pull request run "
-                 "already tested on Windows.")
+                 "model whose Windows chat jobs left no result or that a pinned queue-tested push hammered on "
+                 "Linux alone, and last of all one the carried push's pull request run or the queue-tested "
+                 "push's merge_group run already tested on Windows.")
     for p in net.pushes:
         anchored = sorted((p.anchor_hammered | p.anchor_api) & ({m for m, _ in p.pressure} | set(p.api)))
+        tested = "its merge_group run" if p.queue_tested else "its pull request's run"
         what = ([f"hammered on Linux, not on Windows: {', '.join(f'{m} ({why})' for m, why in p.pressure)}"]
                 if p.pressure else []) + (
             [f"Windows jobs carried: {', '.join(JOB_NAMES[k] for k in p.carried)}"] if p.carried else []) + (
+            ["queue-tested, its pull request pinned by a Test models line"] if p.queue_tested else []) + (
             [f"Linux XRT api models: {', '.join(p.api)}"] if p.api else []) + (
-            [f"its pull request's run tested on Windows: {', '.join(anchored)}"] if anchored else [])
+            [f"{tested} tested on Windows: {', '.join(anchored)}"] if anchored else [])
         if what:
             lines.append(f"- push run {p.run['id']} ({str(p.run.get('head_sha') or '')[:10]}): {'; '.join(what)}")
     lines += [f"- {n}" for n in net.notes]
@@ -1249,6 +1301,90 @@ def cmd_notice(args) -> int:
     return 0
 
 
+# ── pinned ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class Pinned:
+    pinned: bool
+    reasons: list = field(default_factory=list)
+    # One per commit of the push: {"commit", "pr", "run", "line"}: the
+    # merge_group run whose head it is, its pull request and that one's
+    # Test models line (its tags; None without one).
+    pulls: list = field(default_factory=list)
+
+
+def pinned(api, git: ds.Git, sha: str, before: str) -> Pinned:
+    """Whether a queue-tested push merged a pull request with a Test models
+    line (see the docstring). SwapError on anything it cannot tell."""
+    if not (ds.SHA1.match(before or "") and before.strip("0")):
+        raise ds.SwapError(f"the push has no commit before it ({before or 'none'})")
+    commits = git.run("rev-list", "--first-parent", "--reverse", f"{before}..{sha}").split()
+    if not commits or commits[-1] != sha:
+        raise ds.SwapError(f"{sha[:10]} is no descendant of {before[:10]} on its first-parent history")
+    if len(commits) > MAX_PINNED_COMMITS:
+        raise ds.SwapError(f"the push holds {len(commits)} commits, more than the merge queue merges at once")
+    out = Pinned(False)
+    for commit in commits:
+        runs = [r for r in api.workflow_runs({"event": "merge_group", "head_sha": commit}, 30)
+                if isinstance(r, dict) and r.get("head_sha") == commit]
+        numbers = sorted({n for n in (queue_pull(r) for r in runs) if n is not None})
+        if len(numbers) != 1:
+            raise ds.SwapError(f"commit {commit[:10]} is the head of {len(numbers) or 'no'} merge queue entries' "
+                               "runs, so which pull request it merged is not known")
+        body = (api.pull(numbers[0]) or {}).get("body") or ""
+        try:
+            tags = changes.models_line_tags(str(body))
+        except changes.ModelsLineError as exc:
+            raise ds.SwapError(f"pull request #{numbers[0]}'s Test models line does not read ({exc})") from None
+        run = max((r["id"] for r in runs if isinstance(r.get("id"), int) and queue_pull(r) == numbers[0]), default=None)
+        out.pulls.append({"commit": commit, "pr": numbers[0], "run": run, "line": tags})
+        if tags is not None:
+            out.pinned = True
+            out.reasons.append(f"pull request #{numbers[0]} (merged as {commit[:10]}) names its models: "
+                               f"Test models: {', '.join(tags[:SHOWN])}{', ...' if len(tags) > SHOWN else ''}")
+    if not out.pinned:
+        out.reasons.append(f"no pull request of the push's {len(commits)} commit(s) has a Test models line: each "
+                           "merge queue entry ran its pull request's selection")
+    return out
+
+
+def cmd_pinned(args, api) -> int:
+    started = time.monotonic()
+    try:
+        for name, value in (("--sha", args.sha),):
+            if not ds.SHA1.match(value or ""):
+                raise ds.SwapError(f"{name} {value!r} is no commit id")
+        api = api or Api(args.repository, os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "",
+                         deadline=started + JUDGE_SECONDS)
+        found = pinned(api, ds.Git(Path(args.repo_root)), args.sha, args.before)
+    except Exception as exc:  # noqa: BLE001 -- running the Linux tests is always safe
+        what = str(exc) if isinstance(exc, ds.SwapError) else f"unexpected {type(exc).__name__}: {exc}"
+        found = Pinned(True, [f"it cannot be told whether a merged pull request names its models ({what}), so the "
+                              "Linux NPU test jobs run"])
+    mq_run = str(args.mq_run or "")
+    data = {"pinned": found.pinned, "reasons": found.reasons, "pulls": found.pulls, "sha": args.sha,
+            "mq_run": int(mq_run) if mq_run.isdigit() else None}
+    print(f"queue-merged Test models lines: pinned={str(found.pinned).lower()}: {'; '.join(found.reasons)}")
+    print(f"push_carry: {json.dumps(data, separators=(',', ':'), sort_keys=True)}")
+    note = (f"This push runs the Linux NPU test jobs (the whole pr tier): {'; '.join(found.reasons)}. Its merge "
+            "queue entry ran the listed models alone, and their chat suite only (CI_MQ_SCOPE)."
+            if found.pinned else f"This push runs no NPU test job: {'; '.join(found.reasons)}.")
+    try:
+        if args.report:
+            Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.report).write_text(json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n",
+                                         encoding="utf-8")
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as fh:
+                fh.write(f"### Queue-merged Test models lines\n\n{note}\n")
+        if args.github_output:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"pinned={str(found.pinned).lower()}\n")
+    except (OSError, KeyError) as exc:
+        print(f"::warning::queue-merged Test models lines: cannot write the report, step summary or outputs: {exc!r}")
+    return 0
+
+
 # ── main ─────────────────────────────────────────────────────────────────────
 
 def main(argv: Optional[list] = None, api=None, now: Optional[datetime] = None) -> int:
@@ -1284,11 +1420,22 @@ def main(argv: Optional[list] = None, api=None, now: Optional[datetime] = None) 
     for key in WINDOWS_JOBS:
         t.add_argument(f"--{key}", default="", help=f"changes' win-carried-{key}")
     t.add_argument("--summary", default="")
+    q = sub.add_parser("pinned", help="whether a queue-tested push merged a pull request with a Test models line")
+    q.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY") or ds.DEFAULT_REPO)
+    q.add_argument("--sha", default=os.environ.get("GITHUB_SHA", ""), help="the push (github.sha)")
+    q.add_argument("--before", default="", help="main before the push (github.event.before)")
+    q.add_argument("--mq-run", default="", help="the merge_group run that tested the push (changes mq-run)")
+    q.add_argument("--repo-root", default=".", help="the changes job's clone")
+    q.add_argument("--report", default="")
+    q.add_argument("--summary", default="")
+    q.add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "judge":
         return cmd_judge(args, api, now or datetime.now(timezone.utc))
     if args.command == "nightly":
         return cmd_nightly(args, api)
+    if args.command == "pinned":
+        return cmd_pinned(args, api)
     return cmd_notice(args)
 
 

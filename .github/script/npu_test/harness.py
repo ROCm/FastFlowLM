@@ -587,15 +587,21 @@ def render_markdown(report: dict) -> str:
             lines.append(f"| {name} | {s[PASS]} | {s[FAIL]} | {s[WARN]} | {s[SKIP]} "
                          f"| {s['s'] / 60:.1f} min |")
         lines.append("")
-    # A Windows job's pressure hammer left to Linux (suites/pressure.py
-    # hammer_skipped) is a SKIP, which the failures table leaves out: say
+    # A pressure hammer left elsewhere (suites/pressure.py hammer_skipped: a
+    # Windows job's to Linux, a merge queue entry's Linux job's to its pull
+    # request's run) is a SKIP, which the failures table leaves out: say
     # which models, so a reader of "pressure passed" knows it held no hammer.
-    unhammered = [r["model"] for r in report["results"]
-                  if (r["suite"], r["case"], r["status"]) == ("pressure", "hammer", SKIP)
-                  and str(r.get("detail") or "").startswith("windows hammer skipped")]
-    if unhammered:
-        lines += [f"No pressure hammer on {', '.join(unhammered)} in this job: on a pull request and a push to "
-                  f"main the Windows jobs leave it to Linux (CI_PRESSURE_WIN_HAMMER; results.json says why).", ""]
+    for prefix, where in (("windows hammer skipped", "on a pull request and a push to main the Windows jobs "
+                                                     "leave it to Linux (CI_PRESSURE_WIN_HAMMER"),
+                          ("linux hammer skipped: in a merge queue entry", "a merge queue entry's Linux jobs leave "
+                                                                          "it to the pull request's own run "
+                                                                          "(CI_MQ_SCOPE")):
+        unhammered = [r["model"] for r in report["results"]
+                      if (r["suite"], r["case"], r["status"]) == ("pressure", "hammer", SKIP)
+                      and str(r.get("detail") or "").startswith(prefix)]
+        if unhammered:
+            lines += [f"No pressure hammer on {', '.join(unhammered)} in this job: {where}; results.json says "
+                      "why).", ""]
     return "\n".join(lines)
 
 

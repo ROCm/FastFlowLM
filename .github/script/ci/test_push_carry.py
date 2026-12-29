@@ -172,6 +172,7 @@ class FakeApi(tds.FakeApi):
         since, until = cv.parse_time(since), cv.parse_time(until)
         return sorted((r for r in self.runs.values() if r["event"] == params.get("event")
                        and ("branch" not in params or r.get("head_branch") == params["branch"])
+                       and ("head_sha" not in params or r.get("head_sha") == params["head_sha"])
                        and (since is None or cv.parse_time(r["created_at"]) >= since)
                        and (until is None or cv.parse_time(r["created_at"]) <= until)),
                       key=lambda r: -r["id"])[:limit]
@@ -1063,6 +1064,38 @@ class Nightly(NightlyCase):
             outputs, _, _ = self.net()
         self.assertEqual(outputs, {"pressure-first": "g1:1,k1:1", "api-extra-core": "g1:1,n1:1,h1:1,k1:1,g2:1,g3:1"})
 
+    def test_a_pinned_queue_tested_push(self):
+        """A push the merge queue tested that ran its Linux NPU test jobs
+        for a pull request's Test models line (its mq-pinned report): what
+        it hammered on Linux ranks as a push whose Windows chat jobs left
+        no result (its Windows jobs ran in the queue entry, on the entry's
+        selection), and last what its merge_group run hammered on Windows."""
+        family = {"a:1": "a", "b:1": "b", "c:1": "c"}.get
+        skip = pc.WINDOWS_HAMMER_SKIP + ": on a pull request and a push to main Linux hammers the chat models"
+        self.pushed(410, NOW - timedelta(hours=20), {"linux-xrt-portable-chat": hammers("c:1"),
+                                                     "windows-xrt-chat": hammers("c:1", status="skip", detail=skip)})
+        self.pushed(420, NOW - timedelta(hours=10), {"linux-xrt-portable-chat": hammers("a:1", "b:1"),
+                                                     "linux-hrx-portable-chat": hammers("b:1")})
+        self.api.add_artifact("420", pc.PINNED_ARTIFACT, tds.zip_of({pc.REPORT_FILE: json.dumps(
+            {"pinned": True, "mq_run": 300, "reasons": ["r"], "pulls": []}).encode()}))
+        self.api.add_artifact("300", "npu-test-windows-xrt-chat", report_zip("windows-xrt-chat", hammers("b:1")))
+        with mock.patch.object(pc, "families", return_value=family), mock.patch.object(pc, "PRESSURE_FIRST", 3):
+            outputs, _, summary = self.net()
+        self.assertEqual(outputs["pressure-first"], "c:1,a:1,b:1")
+        self.assertIn("- push run 420 (cccccccccc): hammered on Linux, not on Windows: a:1 (queue-tested push), b:1 "
+                      "(queue-tested push); queue-tested, its pull request pinned by a Test models line; its "
+                      "merge_group run tested on Windows: b:1\n", summary)
+        # A report that says it is not pinned is none: the models are no
+        # Windows chat result's, as before.
+        self.api.artifacts_by_run["420"] = [a for a in self.api.artifacts_by_run["420"]
+                                            if a["name"] != pc.PINNED_ARTIFACT]
+        self.api.add_artifact("420", pc.PINNED_ARTIFACT, tds.zip_of({pc.REPORT_FILE: json.dumps(
+            {"pinned": False, "mq_run": 300}).encode()}))
+        with mock.patch.object(pc, "families", return_value=family), mock.patch.object(pc, "PRESSURE_FIRST", 3):
+            outputs, _, summary = self.net()
+        self.assertEqual(outputs["pressure-first"], "c:1,a:1,b:1")
+        self.assertIn("a:1 (no Windows chat result), b:1 (no Windows chat result)\n", summary)
+
     def test_the_families_are_the_catalogs(self):
         catalog = changes.load_catalog((REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         mid, entry = next((m, e) for m, e in catalog.items() if changes.family_of(e))
@@ -1103,6 +1136,152 @@ class Nightly(NightlyCase):
         self.pushed(420, NOW - timedelta(hours=1), {"linux-xrt-portable-chat": hammers("b:1")})
         net = pc.nightly(self.api, "500", deadline=time.monotonic() - 1)
         self.assertEqual((net.pressure_first, net.notes), ([], ["out of time: 2 older push run(s) not read"]))
+
+
+class Pinned(unittest.TestCase):
+    """push_carry.py pinned: whether a push the merge queue tested merged a
+    pull request with a Test models line, read from the merge_group run of
+    each commit of the push and its pull request's description; any doubt
+    runs the Linux tests (pinned "true")."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(tds.rmtree, self.tmp)
+        self.repo = tds.Repo(self.tmp)
+        self.before = self.repo.commit({"README.md": b"main\n"}, "main")
+        self.api = FakeApi()
+
+    def entry(self, pr: int, body: str | None, run_id: int) -> str:
+        """A queue merge: a commit on main, the merge_group run whose head it
+        is, and its pull request with this description."""
+        sha = self.repo.commit({f"f{pr}.txt": b"x\n"}, f"change (#{pr})")
+        self.api.runs[str(run_id)] = {"id": run_id, "event": "merge_group", "head_sha": sha, "status": "completed",
+                                      "head_branch": f"gh-readonly-queue/main/pr-{pr}-{'a' * 40}",
+                                      "created_at": stamp(NOW)}
+        if body is not None:
+            self.api.pulls[pr] = {"number": pr, "body": body}
+        return sha
+
+    def pinned(self, sha: str, before: str | None = None) -> tuple[dict, dict, str]:
+        """(the report, the outputs, the log) of the step."""
+        out, report = self.tmp / "out", self.tmp / "pinned" / "report.json"
+        out.write_text("", encoding="utf-8")
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}):
+            code = pc.main(["pinned", "--repository", REPO, "--sha", sha, "--before", before or self.before,
+                            "--mq-run", "301", "--repo-root", str(self.repo.path), "--report", str(report),
+                            "--summary", str(self.tmp / "summary"), "--github-output"], api=self.api)
+        self.assertEqual(code, 0)
+        outputs = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(set(outputs), {"pinned"})
+        return json.loads(report.read_text(encoding="utf-8")), outputs, log.getvalue()
+
+    def test_a_pull_request_with_a_line(self):
+        sha = self.entry(7, "Fixes it.\n\nTest models: qwen3:0.6b, qwen3.5:2b (full api)\n", 301)
+        data, outputs, log = self.pinned(sha)
+        self.assertEqual(outputs, {"pinned": "true"})
+        self.assertEqual((data["pinned"], data["mq_run"], data["sha"]), (True, 301, sha))
+        self.assertEqual(data["pulls"], [{"commit": sha, "pr": 7, "run": 301, "line": ["qwen3:0.6b", "qwen3.5:2b"]}])
+        self.assertIn("pull request #7 (merged as", log)
+        self.assertIn("This push runs the Linux NPU test jobs (the whole pr tier)",
+                      (self.tmp / "summary").read_text(encoding="utf-8"))
+
+    def test_none_without_a_line(self):
+        sha = self.entry(7, "Fixes it.\n\n```\nTest models: qwen3:0.6b\n```\n", 301)
+        data, outputs, _ = self.pinned(sha)
+        self.assertEqual((outputs, data["pinned"]), ({"pinned": "false"}, False))
+        self.assertIn("This push runs no NPU test job", (self.tmp / "summary").read_text(encoding="utf-8"))
+
+    def test_a_push_of_several_entries(self):
+        """7 of 68 queue merges shared a push (#1625 and #1675): each commit
+        of it on main's first-parent history is read."""
+        first = self.entry(8, "No line here.", 302)
+        second = self.entry(9, "Test models: qwen3:0.6b", 303)
+        data, outputs, _ = self.pinned(second)
+        self.assertEqual(outputs, {"pinned": "true"})
+        self.assertEqual([(p["commit"], p["pr"], p["line"]) for p in data["pulls"]],
+                         [(first, 8, None), (second, 9, ["qwen3:0.6b"])])
+        self.api.pulls[9]["body"] = "No line either."
+        self.assertEqual(self.pinned(second)[1], {"pinned": "false"})
+
+    def test_a_line_of_gpu_models_alone(self):
+        # #1644: its NPU jobs tested no model of the tier.
+        sha = self.entry(7, "Test models: qwen3.5-oga-hipep:9b", 301)
+        self.assertEqual(self.pinned(sha)[1], {"pinned": "true"})
+
+    def test_any_doubt_runs_the_tests(self):
+        sha = self.entry(7, "No line.", 301)
+        stray = self.repo.commit({"x.txt": b"x\n"}, "no queue run")
+        cases = (("a commit no merge_group run claims", stray, None, "no merge queue entries"),
+                 ("a line that does not read", sha, ("body", "Test models: ,"), "does not read"),
+                 ("no commit before", sha, ("before", "0" * 40), "has no commit before it"),
+                 ("not on the push's history", self.before, ("before", sha), "no descendant"),
+                 ("the API fails", sha, ("raises", ds.SwapError("GitHub API x: HTTP 502")), "HTTP 502"),
+                 ("a pull request the API does not give", sha, ("drop", 7), "HTTP 404"))
+        for name, head, how, needle in cases:
+            with self.subTest(name):
+                self.api.pulls[7] = {"number": 7, "body": "No line."}
+                self.api.raises = {}
+                before = None
+                if how and how[0] == "body":
+                    self.api.pulls[7]["body"] = how[1]
+                elif how and how[0] == "before":
+                    before = how[1]
+                elif how and how[0] == "raises":
+                    self.api.raises = {"workflow_runs": how[1]}
+                elif how and how[0] == "drop":
+                    del self.api.pulls[7]
+                data, outputs, log = self.pinned(head, before)
+                self.assertEqual(outputs, {"pinned": "true"}, log)
+                self.assertTrue(data["pinned"])
+                self.assertIn(needle, log)
+                self.assertIn("so the Linux NPU test jobs run", log)
+        with mock.patch.object(pc, "MAX_PINNED_COMMITS", 1):
+            first = self.entry(8, "No line.", 302)
+            second = self.entry(9, "No line.", 303)
+            self.assertIn("more than the merge queue merges at once", self.pinned(second, sha)[2])
+            self.assertEqual(self.pinned(second, first)[1], {"pinned": "false"})
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("tar"), "needs bash and tar")
+    def test_the_step_runs_mains_copy_before_the_push(self):
+        """The changes job's step: main before the push judges (its copy of
+        push_carry.py, with the subcommand), never the pushed one; without
+        one, or without main before, pinned is "true"."""
+        changes_job = tmq.job(tmq.read(WORKFLOW), "changes")
+        block = tmq.step(changes_job, "Queue-merged Test models lines")
+        script = "\n".join(l[10:] for l in block.split("        run: |\n", 1)[1].splitlines())
+        self.assertNotIn("${{", script)
+        stub = (b"import sys\ndef cmd_pinned(): pass\nprint('judged by main before the push:', ' '.join(sys.argv[1:4]))\n"
+                b"open(__import__('os').environ['GITHUB_OUTPUT'], 'a').write('pinned=false\\n')\n")
+        without = self.repo.commit({"README.md": b"y\n"}, "no script")
+        old = self.repo.commit({".github/script/ci/push_carry.py": b"print('an older copy')\n"}, "no subcommand")
+        with_it = self.repo.commit({".github/script/ci/push_carry.py": stub}, "the script")
+        self.repo.commit({".github/script/ci/push_carry.py": b"raise SystemExit('the pushed copy ran')\n"}, "pushed")
+        for name, before, want, pinned in (
+                ("main had it", with_it, "judged by main before the push: pinned --repository o/r", "false"),
+                ("main lacked it", without, "cannot tell: the Linux NPU test jobs run", "true"),
+                ("main had no subcommand", old, "cannot tell: the Linux NPU test jobs run", "true"),
+                ("no main before", "0" * 40, "cannot tell: the Linux NPU test jobs run", "true")):
+            with self.subTest(name):
+                runner = self.tmp / f"runner-{name.replace(' ', '-')}"
+                runner.mkdir()
+                env = {"PATH": os.environ["PATH"], "HOME": str(runner), "RUNNER_TEMP": str(runner),
+                       "GITHUB_WORKSPACE": str(self.repo.path), "GITHUB_REPOSITORY": "o/r",
+                       "GITHUB_SHA": "d" * 40, "GITHUB_OUTPUT": str(runner / "output"),
+                       "GITHUB_STEP_SUMMARY": str(runner / "summary"), "BEFORE": before, "MQ_RUN": "301",
+                       "GH_TOKEN": "token"}
+                res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                     cwd=self.repo.path, env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(want, res.stdout)
+                self.assertNotIn("the pushed copy ran", res.stdout + res.stderr)
+                self.assertEqual((runner / "output").read_text(encoding="utf-8"), f"pinned={pinned}\n")
+        # Its flags are the subcommand's.
+        flags = re.findall(r"(--[a-z-]+)", script.split('push_carry.py" pinned', 1)[1])
+        argv = ["pinned"] + [a for f in flags for a in ((f,) if f == "--github-output" else (f, "x"))]
+        with mock.patch.object(pc, "pinned", return_value=pc.Pinned(False, ["x"])), in_temp_dir(), \
+                contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.devnull}):
+            self.assertEqual(pc.main(argv), 0)
 
 
 class Reports(unittest.TestCase):

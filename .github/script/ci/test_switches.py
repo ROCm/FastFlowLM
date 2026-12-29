@@ -24,10 +24,13 @@ soak. These tests fail:
     verified swap commit's (ci_checks_scope.py: documentation alone, a
     swap's binaries), which the next other run or the nightly then fails
     for it. A week before, the run prints a ::warning::.
-CI_MQ_LIVE alone has no dates yet (null, with a note): they wait for P6d,
-the day it is set to "true". The comment above switches: in manifest.yml
-says what P6d waits for, where the merge queue's exit criteria are now and
-when to roll CI_MQ_LIVE back.
+CI_MQ_LIVE has no dates yet (null, with a note): they wait for P6d, the
+day it is set to "true". The comment above switches: in manifest.yml says
+what P6d waits for, where the merge queue's exit criteria are now and when
+to roll CI_MQ_LIVE back. CI_MQ_SCOPE has none either: it changes merge
+queue entries alone, and every merge bypasses the queue today, so dated it
+would expire with no entry seen under it; its dates come with the first
+merge_group run under it (its note says how).
 """
 
 from __future__ import annotations
@@ -45,9 +48,11 @@ sys.path.insert(0, str(HERE))
 import ci_select  # noqa: E402
 
 FIELDS = {"values", "default", "legacy", "activated", "observe_until", "delete_by", "owner"}
-# The one switch whose dates wait for P6d (the comment above switches: in
-# manifest.yml says when that is).
-DATELESS = {"CI_MQ_LIVE"}
+# The switches whose dates wait: CI_MQ_LIVE's for P6d (the comment above
+# switches: in manifest.yml says when that is), and CI_MQ_SCOPE's for the
+# first merge queue entry that runs under it (its note). Adding one needs a
+# code owner's approval of this file.
+DATELESS = {"CI_MQ_LIVE", "CI_MQ_SCOPE"}
 OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28
 # Switches observed longer, and for how many days: CI_PRESSURE_WIN_HAMMER
@@ -160,7 +165,7 @@ class Switches(unittest.TestCase):
         self.assertLessEqual(set(LONG_OBSERVE), set(self.switches))
         self.assertFalse(set(LONG_OBSERVE) & DATELESS)
 
-    def test_only_one_switch_is_dateless(self):
+    def test_only_the_listed_switches_are_dateless(self):
         dateless = {n for n, s in self.switches.items() if s.get("delete_by") is None}
         self.assertLessEqual(dateless, DATELESS)
 
