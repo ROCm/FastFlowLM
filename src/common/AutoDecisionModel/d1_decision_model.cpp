@@ -496,7 +496,10 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
             }
             logits = score(plan, media);
         }
-        reply.body = to_json(contract_->answers(request, plan, logits));
+        auto answers_body = to_json(contract_->answers(request, plan, logits));
+        reply.body = nlohmann::ordered_json::object();
+        reply.body["model"] = tag_;
+        for (auto& [k, v] : answers_body.items()) reply.body[k] = std::move(v);
     } catch (const d1::RequestError& e) {
         reply.status = 422;
         reply.body = {{"detail", e.what()}};
