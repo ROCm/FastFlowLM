@@ -726,7 +726,7 @@ inline void pack_plane(const Layout& lay, const float* rows, int n,
                        int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -746,7 +746,7 @@ inline void pack_plane_v(const Layout& lay, const float* rows, int n,
                          int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -766,7 +766,7 @@ inline void unpack_plane(const Layout& lay, const uint8_t* bo, int n,
                          const float* cb, float* rows, int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -785,7 +785,7 @@ inline void unpack_plane_v(const Layout& lay, const uint8_t* bo, int n,
                            const float* cb, float* rows, int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -811,7 +811,7 @@ inline void pack_plane_bf16(const Layout& lay, const uint16_t* rows, int n,
                             int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -832,7 +832,7 @@ inline void pack_plane_v_bf16(const Layout& lay, const uint16_t* rows, int n,
                               int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -852,7 +852,7 @@ inline void unpack_plane_bf16(const Layout& lay, const uint8_t* bo, int n,
                               const float* cb, uint16_t* rows, int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
@@ -872,7 +872,7 @@ inline void unpack_plane_v_bf16(const Layout& lay, const uint8_t* bo, int n,
                                 const float* cb, uint16_t* rows, int t0 = 0) {
     assert(n >= 0 && t0 >= 0 && (size_t)(t0 + n) <= lay.max_l);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n > 1)
 #endif
     for (int r = 0; r < n; ++r) {
         const int t = t0 + r;
