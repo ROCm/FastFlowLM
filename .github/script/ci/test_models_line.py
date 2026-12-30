@@ -653,6 +653,37 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report(d, "Test models: qwen3.5:2b, qwen3.5:4b")["api_line"],
                          [{"family": "qwen3.5", "full": ["qwen3.5:2b"], "core": ["qwen3.5:4b"], "shape": []}])
 
+    def test_how_to_keep_a_later_models_contract(self):
+        """full_api_example: the line in the form its author writes it, the
+        first model the table caps (in the line's order: a core one or the
+        response shape's) marked "(full api)" too, the line's own marks
+        kept; for a family's row alone, that family's first; nothing when
+        none is capped."""
+        tokens = ["qwen3.5:2b", "gemma4-it:e4b", "qwen3.5:4b", "gemma4-it:e2b", "qwen3.5:9b+api"]
+        rows = [{"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:9b"], "core": ["qwen3.5:4b"], "shape": []},
+                {"family": "gemma4e", "full": ["gemma4-it:e4b"], "core": [], "shape": ["gemma4-it:e2b"]}]
+        self.assertEqual(changes.full_api_example(tokens, rows),
+                         "Test models: qwen3.5:2b, gemma4-it:e4b, qwen3.5:4b (full api), gemma4-it:e2b, "
+                         "qwen3.5:9b (full api)")
+        self.assertEqual(changes.full_api_example(tokens, rows[1:]),
+                         "Test models: qwen3.5:2b, gemma4-it:e4b, qwen3.5:4b, gemma4-it:e2b (full api), "
+                         "qwen3.5:9b (full api)")
+        self.assertEqual(changes.full_api_example(tokens, []), "")
+        # The line that says how (full_api_how): in code spans for the
+        # report, plain for the log and the notices; none for no cap.
+        self.assertEqual(changes.full_api_how(tokens, rows[1:], code=True),
+                         "To keep a later model's whole api contract (the one the change targets, or the only one a "
+                         "changed kernel loads in), write `(full api)` after it on the line, as in `Test models: "
+                         "qwen3.5:2b, gemma4-it:e4b, qwen3.5:4b, gemma4-it:e2b (full api), qwen3.5:9b (full api)`.")
+        self.assertIn('write "(full api)" after it on the line, as in Test models: qwen3.5:2b,',
+                      changes.full_api_how(tokens, rows))
+        self.assertEqual(changes.full_api_how(tokens, []), "")
+        # What it shows is a line the parser reads back with the mark.
+        line = changes.full_api_example(tokens, rows)
+        self.assertEqual(changes.models_line_marked_tags(line),
+                         [("qwen3.5:2b", False), ("gemma4-it:e4b", False), ("qwen3.5:4b", True),
+                          ("gemma4-it:e2b", False), ("qwen3.5:9b", True)])
+
     def test_the_table_is_what_each_job_caps(self):
         """changes.py's table (line_api_table) is what npu_test's plan caps
         on each XRT job (Plan.line_api_caps, from test_models_api), on the
@@ -809,6 +840,13 @@ class Comment(unittest.TestCase):
         self.assertIn("| Listed | `qwen3.5:2b`, `qwen3.5:4b`, `qwen3.5:9b` (full api) |", body)
         self.assertIn("**api on a family's later models.**", body)
         self.assertIn("| `qwen3.5` | `qwen3.5:2b`, `qwen3.5:9b` | `qwen3.5:4b` | none |", body)
+        # After the table, one line says how to keep a later model's whole
+        # contract: the mark after it, on this run's own line.
+        self.assertIn("| `qwen3.5` | `qwen3.5:2b`, `qwen3.5:9b` | `qwen3.5:4b` | none |\n\nTo keep a later model's "
+                      "whole api contract (the one the change targets, or the only one a changed kernel loads in), "
+                      "write `(full api)` after it on the line, as in `Test models: qwen3.5:2b, qwen3.5:4b (full api), "
+                      "qwen3.5:9b (full api)`.\n", body)
+        self.assertEqual(body.count("To keep a later model's whole api contract"), 1)
         self.assertIn("in its order or its (full api) marks too", body)
         # No HTML but the two comment lines; links only to the run.
         lines = body.splitlines()
@@ -1064,13 +1102,21 @@ class Cli(unittest.TestCase):
         self.assertEqual((report["full_api"], report["api_line"]),
                          (["qwen3.5:9b"], [{"family": "qwen3.5", "full": ["qwen3.5:2b", "qwen3.5:9b"],
                                             "core": ["qwen3.5:4b"], "shape": []}]))
+        how = ("o keep a later model's whole api contract (the one the change targets, or the only one a changed "
+               "kernel loads in), write \"(full api)\" after it on the line, as in Test models: qwen3.5:2b, "
+               "qwen3.5:4b (full api), qwen3.5:9b (full api), gemma4-it:e2b.\n")
+        # The log names each family's whole-contract and capped models, then
+        # says in one line how to keep a capped one's whole contract.
         self.assertIn("changes: Test models: api on the qwen3.5 family: the whole contract on qwen3.5:2b, "
                       "qwen3.5:9b; core cases on qwen3.5:4b\n", res.stdout)
+        self.assertIn("changes: Test models: t" + how, res.stdout)
+        self.assertEqual(res.stdout.count("keep a later model's whole api contract"), 2)
         # An annotation too, which the run's checks show before the comment.
         self.assertIn("::notice title=Test models::api on the qwen3.5 family: the whole contract on qwen3.5:2b, "
-                      "qwen3.5:9b; core cases on qwen3.5:4b. Mark a later model \"(full api)\" on the line for its "
-                      "whole contract.\n", res.stdout)
+                      "qwen3.5:9b; core cases on qwen3.5:4b. T" + how, res.stdout)
         self.assertEqual(res.stdout.count("::notice title=Test models::"), 1)
+        # In the step summary too, after the table.
+        self.assertIn("write `(full api)` after it on the line", changes.render_models_report(report))
         res, report = self.run_cli("Test models: qwen3.5:2b (full api) (full api)", "--event", "pull_request",
                                    check=False)
         self.assertEqual((res.returncode, report["error"]["kind"]), (1, "mark"))
@@ -1093,6 +1139,8 @@ class Cli(unittest.TestCase):
                          (["qwen3.5:9b"], [], ["qwen3.5:4b"]))
         self.assertNotIn("changes: Test models: api on the", off.stdout)
         self.assertNotIn("::notice title=Test models::", off.stdout)
+        self.assertNotIn("keep a later model's whole api contract", off.stdout)
+        self.assertNotIn("keep a later model's whole api contract", changes.render_models_report(report))
         self.assertIn("every case of api too (the api line cap is off", off.stdout)
         self.assertEqual({k: v for k, v in out.items() if k not in ("test_models_api", "summary")},
                          {k: v for k, v in outputs_of(on.stdout).items() if k not in ("test_models_api", "summary")})

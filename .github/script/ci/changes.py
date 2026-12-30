@@ -6300,9 +6300,12 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # adds, gives new weights or whose catalog entry it edits
 # (models_full_api). Every other suite tests each listed model as before.
 # The report names, family by family, the models that run the whole
-# contract and the capped ones (line_api_table), and so does a notice the
-# changes job prints for each such family, which the run's checks show
-# while its test jobs still run (the comment waits for the whole run).
+# contract and the capped ones (line_api_table), and so do the changes
+# job's log and a notice it prints for each such family, which the run's
+# checks show while its test jobs still run (the comment waits for the
+# whole run); each then says, in one line, how to keep a later model's
+# whole contract: "(full api)" after it, shown on the run's own line
+# (FULL_API_HOW, full_api_how).
 # --api-line-cap off (the repository variable CI_API_LINE_CAP) turns the
 # cap off: test_models_api is empty and every listed model runs the whole
 # contract, as before.
@@ -6722,6 +6725,43 @@ def line_api_table(models: Iterable[str], full: Iterable[str], catalog: dict[str
     return [row for row in rows.values() if row["core"] or row["shape"]]
 
 
+# How the report, the changes job's log and its notice of each family with a
+# capped model tell an author to keep a later model's whole api contract
+# (#1739's review: a later model runs the core cases even when a changed
+# kernel loads in it alone): the "(full api)" mark after it on the line
+# (TEST_MODELS_FULL_API), shown on the run's own line (full_api_how).
+FULL_API_HOW = ("To keep a later model's whole api contract (the one the change targets, or the only one a changed "
+                "kernel loads in), write {mark} after it on the line, as in {line}.")
+
+
+def full_api_example(tokens: Iterable[str], rows: Iterable[dict]) -> str:
+    """The Test models line as its author writes it ("Test models: a, b
+    (full api)"), tokens (in the form of test_models_list: in its order,
+    each it marks followed by FULL_API_MARK) with the first model rows cap
+    (line_api_table's core and shape, in the line's order) marked too, so
+    that one runs its whole api contract; "" when rows cap none of tokens.
+    Model ids alone, besides the key and the marks."""
+    tokens = list(tokens)
+    capped = {m for row in rows for m in (*row["core"], *row["shape"])}
+    first = next((t for t in tokens if t in capped), None)
+    if first is None:
+        return ""
+    return "Test models: " + shown_tokens(t + FULL_API_MARK if t == first else t for t in tokens)
+
+
+def full_api_how(tokens: Iterable[str], rows: Iterable[dict], code: bool = False) -> str:
+    """FULL_API_HOW on the run's own line (full_api_example of tokens and
+    rows), the mark and the line in code spans for Markdown (code), or in
+    quotes and plain for a log line and a notice; "" when rows cap none of
+    tokens."""
+    example = full_api_example(tokens, rows)
+    if not example:
+        return ""
+    if code:
+        return FULL_API_HOW.format(mark="`(full api)`", line=f"`{example}`")
+    return FULL_API_HOW.format(mark='"(full api)"', line=example)
+
+
 def rebuilt_engines(engines: Optional[DevkitEngines], family: str, built: Optional[set]) -> list:
     """The dev-kit engines a family runs (those serving it and, through
     engines.json "uses", what they build on) that the change rebuilds
@@ -7128,17 +7168,20 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
                        + (f" of the picks {_code(picks)}" if picks else "") + " |")
         out.append("")
         if report.get("api_line") and report["runs"]["npu"]:
-            # line_api_table: what api runs on each family's models.
+            # line_api_table: what api runs on each family's models, and
+            # how to keep a capped one's whole contract, on this line.
+            how = full_api_how(report_tokens(report), report["api_line"], code=True)
             out += ["**api on a family's later models.** The XRT test jobs run the whole api contract on the first "
                     "model of each family on the line that the job runs, on a model the line marks `(full api)`, on "
                     "one the change adds or whose catalog entry it edits, and on every draft model; on the family's "
                     "later models, the core cases, those sensitive to the job and the modules the change edits (on "
                     "one of the nightly's api list, whose every case runs within a day, `test_response_shape` and "
-                    "the edited modules). List the model the change targets first, or mark a later one `(full api)` "
-                    "on the line, for its whole contract:", "",
+                    "the edited modules). Family by family:", "",
                     "| Family | Whole contract | Core cases | Response shape |", "|---|---|---|---|",
                     *(f"| `{row['family']}` | {_code(row['full'])} | {_code(row['core']) or 'none'} | "
                       f"{_code(row['shape']) or 'none'} |" for row in report["api_line"][:100]), ""]
+            if how:
+                out += [how, ""]
     # One row per what and subject, both reports' items merged: one reason
     # per kind (the vias of its items together), and the models that would
     # cover them.
@@ -7573,6 +7616,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         report = models_line_report(decision, load_catalog(head_catalog), devkit_engines)
         for item in report["items"]:
             print(f"changes: Test models: not covered: {render_item(item)}")
+        tokens = report_tokens(report)
         for row in report["api_line"]:
             text = (f"api on the {row['family']} family: the whole contract on {', '.join(row['full'])}"
                     + (f"; core cases on {', '.join(row['core'])}" if row["core"] else "")
@@ -7580,10 +7624,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"changes: Test models: {text}")
             # An annotation too: the run's checks show it while the NPU jobs
             # still run, where the pull request's comment comes only when the
-            # whole run completes.
-            data = (f"{text}. Mark a later model \"(full api)\" on the line for its whole contract."
-                    .replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+            # whole run completes. It says how to keep the whole contract of
+            # this family's first capped model, on the run's own line.
+            how = full_api_how(tokens, [row])
+            data = f"{text}.{' ' + how if how else ''}".replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
             print(f"::notice title=Test models::{data}")
+        how = full_api_how(tokens, report["api_line"])
+        if how:
+            print(f"changes: Test models: {how[:1].lower()}{how[1:]}")
         if args.test_models_report is not None:
             write_models_report(args.test_models_report, report)
         if summary:
