@@ -29,7 +29,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import changes  # noqa: E402
+import devkit_swap as ds  # noqa: E402
 import npu_scope as ns  # noqa: E402
+import test_devkit_swap as tds  # noqa: E402
 import test_merge_queue as tmq  # noqa: E402
 import test_npu_judge as tnj  # noqa: E402
 
@@ -1339,8 +1341,13 @@ def part(name: str, conclusion: str = "success", ran: bool = True) -> dict:
 
 
 # A pull request's run that tested it on the NPU: every part passed, Test
-# Windows XRT's two among them.
-PR_TESTED = [part("Test Linux XRT portable"), part("Test Linux XRT portable (chat)"), part("Test Windows XRT"),
+# Windows XRT's two among them, after its changes job (CHANGES_JOB, which
+# uploads its selection record: RecordApi's, made at RECORD_MADE).
+CHANGES_STARTED = "2026-12-20T10:00:05Z"
+RECORD_MADE = "2026-12-20T10:00:30Z"
+PR_TESTED = [{"name": ns.CHANGES_JOB, "conclusion": "success", "started_at": CHANGES_STARTED,
+              "completed_at": "2026-12-20T10:00:40Z"},
+             part("Test Linux XRT portable"), part("Test Linux XRT portable (chat)"), part("Test Windows XRT"),
              part("Test Windows XRT (chat)"), part("Test Linux HRX portable"), part("Test Linux HRX portable (chat)"),
              part("Test Windows HRX"), part("Test Windows HRX (chat)"), part("Test Linux models-from-source portable"),
              part("Test Windows models-from-source"), {"name": "summary", "conclusion": "success"}]
@@ -1364,27 +1371,103 @@ def staged_run(jobs: list, pending: str = "failure") -> list:
         {"name": "summary", "conclusion": "success" if pending == "skipped" else "failure", "steps": steps}]
 
 
+class RecordApi(tnj.FakeApi):
+    """test_npu_judge's FakeApi (the pull request, its runs, their jobs)
+    with the reads of a run's selection record as push_carry.py makes them
+    (its Api's): a run's artifacts and an artifact's download.
+    add_record(run, selection) uploads a run's npu-scope report holding
+    that selection (or bytes, the zip itself), made at RECORD_MADE (while
+    PR_TESTED's changes job ran) unless created_at says otherwise, add()
+    any artifact; status answers a run's artifacts with an HTTP error, as
+    push_carry.Api raises it. Each read is in calls, by the API's path."""
+
+    def __init__(self, *args, issues: dict = None, **kw):
+        super().__init__(*args, **kw)
+        self.uploads: dict = {}
+        self.zips: dict = {}
+        # The issues a description closes (the opt-in), by number.
+        self.issues = dict(issues or {})
+
+    def answer(self, path: str, params: dict) -> tuple:
+        m = re.fullmatch(r"issues/([0-9]+)", path)
+        if m and int(m.group(1)) in self.issues:
+            self.calls.append((path, dict(params)))
+            return 200, self.issues[int(m.group(1))]
+        return super().answer(path, params)
+
+    def add(self, run_id: int, name: str, data: bytes, **fields) -> None:
+        aid = len(self.zips) + 1
+        self.zips[aid] = data
+        self.uploads.setdefault(str(run_id), []).append(
+            {"id": aid, "name": name, "size_in_bytes": len(data), "expired": False, **fields})
+
+    def add_record(self, run_id: int, selection, **fields) -> None:
+        data = selection if isinstance(selection, bytes) else tds.zip_of(
+            {"report.json": json.dumps({"event": "pull_request", "selection": selection}).encode()})
+        self.add(run_id, "npu-scope", data, **{"created_at": RECORD_MADE, **fields})
+
+    def artifacts(self, run_id):
+        path = f"actions/runs/{run_id}/artifacts"
+        self.calls.append((path, {}))
+        if path in self.status:
+            raise ds.SwapError(f"GitHub API {path}: HTTP {self.status[path]}")
+        return list(self.uploads.get(str(run_id), []))
+
+    def download_artifact(self, artifact_id, dest, limit):
+        self.calls.append((f"actions/artifacts/{artifact_id}/zip", {}))
+        Path(dest).write_bytes(self.zips[artifact_id])
+
+
+# The selection record the default pull request's run (77) uploads: the one
+# its merge queue entry makes before the scope's cuts (SAME), as that run
+# would have made it with the entry's selection.
+SAME = "same"
+
+
+def pr_record(args, outputs: dict, opt_in: str = "", **values) -> dict:
+    """The selection record of a pull request's run that selected what the
+    entry selects (npu_scope.py selection_record of the entry's arguments
+    and the gates' outputs), with the opt-in and output values given."""
+    record = ns.selection_record(args, dict(outputs))
+    record.update({"event": "pull_request", "opt-in": opt_in})
+    record["outputs"].update({k.replace("_", "-"): v for k, v in values.items()})
+    return record
+
+
 class QueueScope(Fixture):
     """The merge queue's scope (queue_scope, CI_MQ_SCOPE): on a merge queue
     entry, after the gates, the chat suite alone where the selection holds
     chat, no models-from-source test and no Linux hammer, each only where
     the pull request's run that tested it on the NPU (tested_run: its
     newest on its head, or the run its verified swap commit names) passed
-    what it leaves out; no such run, no cut (the API: test_npu_judge's
-    FakeApi). Each guard keeps what the gates wrote."""
+    what it leaves out and its selection record holds the entry's
+    selection of it; no such run, no cut, and no record that holds it, no
+    cut and a notice that says why (the API: test_npu_judge's FakeApi, with
+    the record's reads, RecordApi). Each guard keeps what the gates
+    wrote."""
 
     QUEUE = dict(event="merge_group", suites="all", hrx_suites="chat,prefix_cache,asr", source="true",
                  queue_ref=tmq.QUEUE_REF, npu_judge="true")
 
-    def entry(self, head: str = "", jobs=None, attempt: int = 1, status=None, gates=(), api=None, **kw) -> tuple:
+    def entry(self, head: str = "", jobs=None, attempt: int = 1, status=None, gates=(), api=None, record=SAME,
+              record_run: int = 77, pr: dict = None, **kw) -> tuple:
         """(the verdict, the outputs, the API's calls) of the scope on a
         merge queue entry whose pull request's newest run (77) has jobs, or
-        on api's runs."""
-        api = api or tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", attempt=attempt)],
-                                 {77: PR_TESTED if jobs is None else jobs}, status=status)
+        on api's runs. That run's (record_run's) selection record: record,
+        or by default (SAME) the entry's own as that run would have made
+        it, pr's values over it ({"opt-in": ...} and outputs, by name);
+        None uploads none."""
+        api = api or RecordApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", attempt=attempt)],
+                               {77: PR_TESTED if jobs is None else jobs}, status=status)
         args = self.args(head or self.code, **{**self.QUEUE, **kw})
         change = ns.Change(args, api)
         why_not, _, outputs = ns.run_gates(args, change, list(gates))
+        if isinstance(api, RecordApi) and record is not None and not any(
+                a["name"] == "npu-scope" for a in api.uploads.get(str(record_run), [])):
+            if record == SAME:
+                values = dict(pr or {})
+                record = pr_record(args, outputs, values.pop("opt-in", ""), **values)
+            api.add_record(record_run, record)
         return ns.queue_scope(args, change, why_not, outputs), outputs, api.calls
 
     def setUp(self):
@@ -1412,9 +1495,12 @@ class QueueScope(Fixture):
         self.assertIn("No Linux pressure hammer in this merge queue entry (Test Linux XRT portable (chat) and Test "
                       "Linux HRX portable (chat))", v.notices[4])
         self.assertIn("Test Windows XRT (chat) still hammers here", v.notices[4])
-        # The pull request's newest run on its head, read once.
+        # The pull request's newest run on its head and its selection
+        # record (its npu-scope artifact), each read once.
         self.assertEqual([c[0] for c in calls], ["pulls/1432", "actions/workflows/build-and-test.yml/runs",
-                                                  "actions/runs/77/jobs"])
+                                                  "actions/runs/77/jobs", "actions/runs/77/artifacts",
+                                                  "actions/artifacts/1/zip"])
+        self.assertNotIn("selection record", v.why)
 
     def test_only_on_a_merge_queue_entry(self):
         for event in ("pull_request", "push", "schedule"):
@@ -1626,8 +1712,8 @@ class QueueScope(Fixture):
                    head_commit={"id": swap, "message": message})
         staged = dict(tnj.pr_run(66, "2026-12-20T10:00:00Z", head=tested), head_branch="fix/ocr")
         staged.update(anchor or {})
-        return tnj.FakeApi([run, staged], {88: NO_NPU, 66: staged_run(PR_TESTED) if anchor_jobs is None
-                                           else anchor_jobs}, head=swap), swap
+        return RecordApi([run, staged], {88: NO_NPU, 66: staged_run(PR_TESTED) if anchor_jobs is None
+                                         else anchor_jobs}, head=swap), swap
 
     def test_a_verified_swap_commits_run(self):
         """A verified swap commit's run tested nothing on the NPU: the run
@@ -1636,17 +1722,19 @@ class QueueScope(Fixture):
         and that run is the one each cut reads, its summary failed at the
         swap-pending step alone."""
         api, swap = self.swap_case()
-        v, outputs, calls = self.entry(api=api)
+        v, outputs, calls = self.entry(api=api, record_run=66)
         self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS},
                          {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
                           "source-tests": "false", "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"})
         which = f"pull request #1432's run 66 (whose staged dev-kit files its verified swap commit {swap[:10]} holds)"
         self.assertTrue(all(which in n for n in v.notices), v.notices)
+        # That run's selection record is the one read, not the swap's run's.
         self.assertEqual([c[0] for c in calls], ["pulls/1432", "actions/workflows/build-and-test.yml/runs",
                                                   "actions/runs/88/jobs", "actions/workflows/build-and-test.yml/runs",
-                                                  "actions/runs/66/jobs"])
+                                                  "actions/runs/66/jobs", "actions/runs/66/artifacts",
+                                                  "actions/artifacts/1/zip"])
         # Its attempt is the one the hammer reads.
-        v, outputs, _ = self.entry(api=self.swap_case(anchor={"run_attempt": 2})[0])
+        v, outputs, _ = self.entry(api=self.swap_case(anchor={"run_attempt": 2})[0], record_run=66)
         self.assertEqual((outputs["lin-xrt-hammer"], outputs["lin-hrx-hammer"]), ("", ""))
         self.assertIn("passed in attempt 2", v.why)
 
@@ -1681,7 +1769,8 @@ class QueueScope(Fixture):
                 self.assertIn(needle, v.why)
         # Its summary may also have passed (pending skipped: nothing staged
         # pending), as a full refresh's does.
-        v, outputs, _ = self.entry(api=self.swap_case(anchor_jobs=staged_run(PR_TESTED, "skipped"))[0])
+        v, outputs, _ = self.entry(api=self.swap_case(anchor_jobs=staged_run(PR_TESTED, "skipped"))[0],
+                                   record_run=66)
         self.assertEqual(outputs["lin-xrt-suites"], "chat")
 
     def test_the_swap_and_job_names(self):
@@ -1706,6 +1795,470 @@ class QueueScope(Fixture):
                     "test-lin-source-portable", "test-win-source"):
             self.assertIn(f"      - name: {ns.TEST_STEP}\n", tmq.job(self.workflow, jid))
 
+    # The six cuts of an entry whose pull request's run passed every part
+    # and selected as it does, and what each leaves to that run, as a
+    # notice of the record names it.
+    EVERY_CUT = {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat", "source-tests": "false",
+                 "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"}
+    WHATS = {"lin-xrt-suites": "Test Linux XRT portable's suites but chat",
+             "hrx-suites": "the HRX jobs' suites but chat", "win-xrt-suites": "Test Windows XRT's suites but chat",
+             "source-tests": "the models-from-source tests",
+             "lin-xrt-hammer": "the pressure hammer of Test Linux XRT portable (chat)",
+             "lin-hrx-hammer": "the pressure hammer of Test Linux HRX portable (chat)"}
+
+    def kept_notice(self, why: str, cuts=ns.QUEUE_OUTPUTS, run: str = "run 77") -> str:
+        """The notice of a record that keeps these cuts' parts here."""
+        return (f"This merge queue entry runs {ns.and_join([self.WHATS[k] for k in cuts])}: the merge queue's scope "
+                f"leaves them to pull request #1432's {run} only where that run's selection record holds this "
+                f"entry's selection, and here {why}.")
+
+    def assert_kept(self, v, outputs: dict, why: str, gated: dict = None) -> None:
+        """Nothing cut (the gates' outputs, gated, stand), and one notice,
+        for every cut they leave, that names why."""
+        self.assertFalse(v.cut, v.why)
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, **(gated or {})})
+        self.assertEqual(v.notices, [self.kept_notice(why, [k for k in ns.QUEUE_OUTPUTS if k not in (gated or {})])])
+        self.assertIn(why, v.why)
+
+    def test_a_line_deleted_since_the_run(self):
+        """#1739's review: a change to src/common/npu_device.cpp whose run
+        tested qwen3:0.6b alone (its description's Test models line) and
+        passed every part; the line then deleted (no run starts, approvals
+        stay, and the merge queue's check of the line needs one). The entry
+        selects every model the change reaches, and the gates keep every
+        NPU job but the models-from-source tests for that runtime change;
+        its pull request's run passed every part, on one model, so nothing
+        is left to it."""
+        head = self.change({"src/common/npu_device.cpp": "int npu() { return 2; }\n"})
+        line = {"test-models-list": "qwen3:0.6b", "test-models": "qwen3:0.6b"}
+        _, gated, _ = self.entry(head, gates=ns.GATES, record=None, mq_scope="pr")
+        v, outputs, calls = self.entry(head, gates=ns.GATES, pr=line)
+        self.assertEqual(outputs, gated)
+        self.assertEqual((outputs["win-hrx-runs"], outputs["hrx-suites"], outputs["win-xrt-suites"]), ("true", "", ""))
+        # The models-from-source gate leaves their tests out itself: the
+        # change is none of their own code.
+        self.assertEqual(gated["source-tests"], "false")
+        self.assert_kept(v, outputs, "the Test models line is not the one run 77 tested (that run: qwen3:0.6b; this "
+                                     "entry: no line): it picks the models every NPU test job tests",
+                         {"source-tests": "false"})
+        self.assertEqual(calls[-2:], [("actions/runs/77/artifacts", {}), ("actions/artifacts/1/zip", {})])
+        # The record is what tells: the same run, its line the entry's, is
+        # left every part it passed.
+        v, outputs, _ = self.entry(head, gates=ns.GATES)
+        self.assertTrue(v.cut)
+        self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites", "lin-xrt-hammer",
+                                                  "lin-hrx-hammer")},
+                         {k: self.EVERY_CUT[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites",
+                                                          "lin-xrt-hammer", "lin-hrx-hammer")})
+
+    def test_the_record_its_pull_requests_run_made(self):
+        """The record as the pull request's run made it, not as these tests
+        make it from the entry's own arguments (pr_record): the gates on a
+        pull_request event over the same change (some write on that event
+        alone: the Windows XRT gate's win-xrt-runs and lin-xrt-api-extra),
+        and selection_record of their outputs, as that run's NPU scope step
+        writes it; and that run's jobs, which hold no Windows job its gates
+        left out. An entry with nothing changed since that run still has its
+        cuts, for a change to the runtime, the server or a family's model
+        code; the review's, whose line was deleted since, has none; one
+        whose line is the run's, its cuts again."""
+        line = {"test_models_list": "qwen3:0.6b", "test_models": "qwen3:0.6b"}
+        # The Windows XRT gate leaves Windows XRT to the entry for the
+        # server's or a model's code, not for the runtime's.
+        for path, windows_xrt in (("src/common/npu_device.cpp", True), ("src/server/server.cpp", False),
+                                  ("src/common/AutoModel/modeling_qwen3.cpp", False)):
+            head = self.change({path: "int changed() { return 5; }\n"})
+
+            def made(**kw) -> tuple:
+                """(that run's record, its jobs)."""
+                args = self.args(head, **{**self.QUEUE, "event": "pull_request", "queue_ref": "", "npu_judge": "",
+                                          **kw})
+                change = ns.Change(args, None)
+                why_not, _, outputs = ns.run_gates(args, change, list(ns.GATES))
+                self.assertEqual(why_not, "")
+                record = ns.selection_record(args, outputs, change)
+                gone = [job for key, job in (("win-xrt-runs", "Test Windows XRT"), ("win-hrx-runs", "Test Windows HRX"))
+                        if record["outputs"][key] == "false"]
+                return record, [j for j in PR_TESTED if not any(j["name"].startswith(g) for g in gone)]
+
+            self.assertEqual(made()[0]["outputs"]["win-xrt-runs"], str(windows_xrt).lower())
+            for name, pr, entry, cut in (("nothing changed", {}, {}, True),
+                                         ("the line deleted since", line, {}, False),
+                                         ("the same line", line, line, True)):
+                with self.subTest(path=path, case=name):
+                    record, jobs = made(**pr)
+                    _, gated, _ = self.entry(head, gates=ns.GATES, record=None, mq_scope="pr", **entry)
+                    v, outputs, _ = self.entry(head, jobs=jobs, gates=ns.GATES, record=record, **entry)
+                    self.assertEqual(v.cut, cut, v.why)
+                    if cut:
+                        self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites",
+                                                                  "lin-xrt-hammer")},
+                                         {"lin-xrt-suites": "chat", "hrx-suites": "chat", "lin-xrt-hammer": "off",
+                                          "win-xrt-suites": "chat" if windows_xrt else gated["win-xrt-suites"]})
+                        # No record kept a part: what stays, its jobs keep.
+                        self.assertFalse(any(n.startswith("This merge queue entry runs") for n in v.notices), v.notices)
+                    else:
+                        self.assertEqual(outputs, gated)
+                        self.assertEqual(len(v.notices), 1)
+                        self.assertIn("the Test models line is not the one run 77 tested (that run: qwen3:0.6b; this "
+                                      "entry: no line)", v.notices[0])
+
+    def test_a_line_added_or_changed_since_the_run(self):
+        """The line picks every job's models in its order, with its (full
+        api) marks (which pick each model's api cases): any edit since the
+        run leaves nothing to it, as a deleted line does."""
+        listed = {"test-models-list": "qwen3:0.6b,qwen3.5:2b", "test-models": "qwen3:0.6b,qwen3.5:2b"}
+        for name, entry, needle in (
+                ("added", {}, "(that run: no line; this entry: qwen3:0.6b)"),
+                ("another model", {"test_models_list": "qwen3:0.6b,qwen3.5:4b"},
+                 "(that run: qwen3:0.6b, qwen3.5:2b; this entry: qwen3:0.6b, qwen3.5:4b)"),
+                ("reordered", {"test_models_list": "qwen3.5:2b,qwen3:0.6b"},
+                 "(that run: qwen3:0.6b, qwen3.5:2b; this entry: qwen3.5:2b, qwen3:0.6b)"),
+                ("marked (full api)", {"test_models_list": "qwen3:0.6b,qwen3.5:2b+api"},
+                 "(that run: qwen3:0.6b, qwen3.5:2b; this entry: qwen3:0.6b, qwen3.5:2b (full api))")):
+            with self.subTest(name):
+                pr = {"test-models-list": "", "test-models": ""} if name == "added" else listed
+                kw = {"test_models_list": "qwen3:0.6b", "test_models": "qwen3:0.6b"} if name == "added" else {
+                    "test_models": "qwen3:0.6b,qwen3.5:2b", **entry}
+                v, outputs, _ = self.entry(pr=pr, **kw)
+                self.assertFalse(v.cut)
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+                self.assertEqual(len(v.notices), 1)
+                self.assertIn(f"the Test models line is not the one run 77 tested {needle}", v.notices[0])
+        # The same line, order and marks: every part is left to that run
+        # (but the models-from-source tests, which a line runs only for
+        # their own models).
+        v, outputs, _ = self.entry(pr=listed, test_models_list="qwen3:0.6b,qwen3.5:2b",
+                                   test_models="qwen3:0.6b,qwen3.5:2b")
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**self.EVERY_CUT, "source-tests": "true"})
+        self.assertEqual(len(v.notices), 4)
+
+    def test_an_opt_in_added_since_the_run(self):
+        """The label run-windows added after the pull request's run, or a
+        description edited to close an open ci-failure issue of a Test
+        Windows job: no part of a Windows job is left to that run, which
+        did not opt in (the HRX cut narrows Linux and Windows HRX alike, and
+        the models-from-source one both such jobs); the Linux parts still
+        are. One opted in then and not now is not taken for it either."""
+        linux = {"lin-xrt-suites": "chat", "lin-xrt-hammer": "off", "lin-hrx-hammer": "off"}
+        body = Path(self.tmp.name) / "closes.md"
+        body.write_text("Fixes #12.\n", encoding="utf-8")
+        for name, kw, pr, needle in (
+                ("the label", {"labels": "run-windows"}, {},
+                 "the pull request opts in (the pull request has the label run-windows), which it did not when run "
+                 "77 started"),
+                ("a closed Windows failure", {"pr_body_file": str(body), "api": RecordApi(
+                    [tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED}, issues={12: issue()})}, {},
+                 "the pull request opts in (its description closes #12, an open ci-failure issue of Test Windows "
+                 "XRT), which it did not when run 77 started"),
+                ("the label removed", {}, {"opt-in": "the pull request has the label run-windows"},
+                 "the pull request opted in when run 77 started (the pull request has the label run-windows), which "
+                 "it does not now"),
+                ("no opt-in recorded", {}, {"opt-in": None},
+                 "run 77's selection record does not tell whether the pull request opted in then")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(pr=pr, **kw)
+                self.assertTrue(v.cut)
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, **linux})
+                self.assertEqual(v.notices[-1], self.kept_notice(needle, ("hrx-suites", "win-xrt-suites",
+                                                                          "source-tests")))
+                self.assertEqual(len(v.notices), 3)
+        # Opted in then and now: every part is left to that run.
+        v, outputs, _ = self.entry(labels="run-windows", pr={"opt-in": "the pull request has the label run-windows"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, self.EVERY_CUT)
+        # The review's case: a run whose Windows XRT the HRX rest gate kept
+        # to its chat suites (CI_HRX_REST), the label added since. The
+        # entry, opted in, selects every suite there (and on the HRX jobs),
+        # which that run did not run.
+        gates = [g for g in ns.GATES if g.variable == "CI_HRX_REST"]
+        narrowed = {"hrx-suites": "chat", "win-xrt-suites": ns.WIN_XRT_CHAT_SUITES}
+        v, outputs, _ = self.entry(gates=gates, labels="run-windows", pr=narrowed)
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, **linux})
+        self.assertIn("the pull request opts in (the pull request has the label run-windows)", v.notices[-1])
+        # Were the opt-in the same, the suites that run did not run still
+        # would keep their parts here.
+        v, outputs, _ = self.entry(gates=gates, labels="run-windows",
+                                   pr={**narrowed, "opt-in": "the pull request has the label run-windows"})
+        self.assertEqual((outputs["hrx-suites"], outputs["win-xrt-suites"]), ("", ""))
+        self.assertIn("run 77 selected nothing in Test Linux HRX portable's rest part", v.why)
+        self.assertIn("run 77's suites (api, prefix_cache, serving, shutdown) does not hold this entry's (api, asr, "
+                      "decision, embedding, prefix_cache, rerank, serving, shutdown, tts)", v.why)
+
+    def test_no_record_that_reads(self):
+        """No record, one that cannot be read, of another schema (1: the
+        copy before the opt-in) or of another event's run, a read that
+        fails: nothing is left to that run, whose passed parts do not say
+        what they ran, and one notice says why."""
+        def api(**kw) -> RecordApi:
+            return RecordApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED}, **kw)
+
+        expired = api()
+        expired.add_record(77, pr_record(self.args(self.code, **self.QUEUE), ns.OUTPUTS), expired=True)
+        older = pr_record(self.args(self.code, **self.QUEUE), ns.OUTPUTS)
+        del older["opt-in"]
+        for name, kw, needle in (
+                ("none uploaded", {"record": None}, "run 77 has no npu-scope artifact, which holds the selection "
+                                                    "record"),
+                ("expired", {"api": expired}, "run 77's npu-scope artifact cannot be read (expired, too large, or no "
+                                              "report.json in it)"),
+                ("not a zip", {"record": b"PK not a zip"}, "run 77's npu-scope artifact cannot be read"),
+                ("no record in the report", {"record": tds.zip_of({"report.json": b'{"gates": []}'})},
+                 "run 77's npu-scope artifact holds no selection record that reads"),
+                ("schema 1", {"record": {**older, "schema": 1}},
+                 "run 77's selection record is of schema 1, not 2: another copy of the NPU scope wrote it (schema 1 "
+                 "records no opt-in)"),
+                ("a newer schema", {"record": {**older, "schema": 3}}, "is of schema 3, not 2"),
+                ("a merge queue entry's record", {"pr": {}, "record": {**older, "event": "merge_group",
+                                                                       "opt-in": ""}},
+                 "run 77's selection record is of a merge_group run"),
+                ("the artifacts unreadable", {"api": api(status={"actions/runs/77/artifacts": 502})},
+                 "run 77's selection record cannot be read (SwapError('GitHub API actions/runs/77/artifacts: HTTP "
+                 "502'))")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(**kw)
+                self.assertFalse(v.cut)
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+                self.assertEqual(len(v.notices), 1)
+                self.assertTrue(v.notices[0].startswith(self.kept_notice("")[:-1]), v.notices[0])
+                self.assertIn(needle, v.notices[0])
+        # Read once, however many cuts ask.
+        _, _, calls = self.entry(record=None)
+        self.assertEqual([c[0] for c in calls].count("actions/runs/77/artifacts"), 1)
+        # Nothing to leave to that run, nothing read and nothing said.
+        v, _, calls = self.entry(record=None, suites="api,asr", hrx_suites="asr", source="false")
+        self.assertEqual((v.notices, [c[0] for c in calls if "artifacts" in c[0]]), ([], []))
+
+    def test_an_earlier_attempts_record(self):
+        """The record must be the one the changes job of that run's latest
+        attempt made, whose outputs the test jobs whose passes count ran
+        (that attempt's). Re-run all jobs runs the changes job again, which
+        reads the description again; when its NPU scope step uploads no
+        record (it failed, or ran out of time) the first attempt's is the
+        newest, made before that job started: nothing is left to that run,
+        and the artifact is not even read. Re-run failed jobs lists the
+        changes job it did not run again as it ran (its times, GitHub's; the
+        attempt number is the new one): its record holds. Either way the
+        Linux hammers stay, by the attempt rule (#1721)."""
+        record = pr_record(self.args(self.code, **self.QUEUE), ns.OUTPUTS)
+        suites = {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat", "source-tests": "false"}
+
+        def rerun(started: str = "2026-12-20T11:00:05Z", jobs=None, *made) -> RecordApi:
+            changed = [dict(PR_TESTED[0], started_at=started)] if started else []
+            api = RecordApi([tnj.pr_run(77, "2026-12-20T10:00:00Z", attempt=2)],
+                            {77: changed + PR_TESTED[1:] if jobs is None else jobs})
+            for when in made or (RECORD_MADE,):
+                api.add_record(77, record, created_at=when)
+            return api
+
+        v, outputs, calls = self.entry(api=rerun())
+        why = ("run 77's selection record is an earlier attempt's (made 2026-12-20T10:00:30Z, before its latest "
+               "attempt's changes job started at 2026-12-20T11:00:05Z), whose selection that attempt's test jobs may "
+               "not have run")
+        self.assertFalse(v.cut)
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+        self.assertEqual(v.notices, [self.kept_notice(why, ("lin-xrt-suites", "hrx-suites", "win-xrt-suites",
+                                                            "source-tests"))])
+        self.assertNotIn("actions/artifacts/1/zip", [c[0] for c in calls])
+        # Its own record, uploaded again (overwrite: true) while that job
+        # ran: the newest, and it holds.
+        v, outputs, _ = self.entry(api=rerun("2026-12-20T11:00:05Z", None, RECORD_MADE, "2026-12-20T11:00:30Z"))
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, **suites})
+        # Re-run failed jobs: the changes job listed as it ran in attempt 1.
+        v, outputs, _ = self.entry(api=rerun(CHANGES_STARTED))
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, **suites})
+        self.assertIn("the Linux pressure hammers stay: run 77 passed in attempt 2", v.why)
+        # When that cannot be told: nothing is left to that run.
+        for name, api, needle in (
+                ("no changes job listed", rerun("", PR_TESTED[1:]), "its latest attempt lists no changes job that "
+                                                                    "started"),
+                ("the job never started", rerun("", [dict(PR_TESTED[0], started_at=None)] + PR_TESTED[1:]),
+                 "its latest attempt lists no changes job that started"),
+                ("an artifact with no time", rerun(CHANGES_STARTED, None, None), "its npu-scope artifact gives no "
+                                                                                 "time")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(api=api)
+                self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, UNCUT)
+                self.assertEqual(v.notices, [self.kept_notice(
+                    f"which attempt of run 77 made its selection record is not known ({needle})",
+                    ("lin-xrt-suites", "hrx-suites", "win-xrt-suites", "source-tests"))])
+
+    def test_a_record_whose_values_do_not_read(self):
+        """A record whose values are not the strings selection_record writes
+        (a list for a suites output, a number for a switch, an opt-in that is
+        neither a string nor null) reads as none: every cut keeps its parts,
+        not only those whose views read that value (the HRX parts read no
+        suites). A comparison that fails keeps its cut's parts too."""
+        record = pr_record(self.args(self.code, **self.QUEUE), ns.OUTPUTS)
+        for name, where, key, value, needle in (
+                ("a list of suites", "outputs", "suites", ["all"], "its output suites is no string"),
+                ("a number for a switch", "switches", "CI_HRX_REST", 1, "its switch CI_HRX_REST is no string"),
+                ("an opt-in of true", "", "opt-in", True, "its opt-in is no string")):
+            with self.subTest(name):
+                bad = json.loads(json.dumps(record))
+                (bad[where] if where else bad)[key] = value
+                v, outputs, _ = self.entry(record=bad)
+                self.assert_kept(v, outputs, f"run 77's npu-scope artifact holds no selection record that reads "
+                                             f"({needle})")
+        # null is an opt-in no record tells (opt_in_problem): the Linux parts
+        # are still left to that run.
+        v, outputs, _ = self.entry(record={**record, "opt-in": None})
+        self.assertEqual((outputs["lin-xrt-suites"], outputs["win-xrt-suites"]), ("chat", ""))
+        with mock.patch.object(ns, "part_held", side_effect=RuntimeError("bad")):
+            v, outputs, _ = self.entry()
+        self.assert_kept(v, outputs, "run 77's selection record cannot be compared (RuntimeError('bad'))")
+
+    def test_a_record_that_holds_more(self):
+        """That run selected more than the entry (more families, kernel
+        models and required models, speech code, its Windows XRT gated
+        with Linux XRT's api stand-in): it still holds the entry's
+        selection, so every part it passed is left to it."""
+        v, outputs, _ = self.entry(families="qwen3", pr={"families": "qwen3,llama3.2", "kernel-models": "qwen3:4b",
+                                                         "new-models": "qwen3:4b", "asr-full": "true",
+                                                         "lin-xrt-api-extra": "qwen3:0.6b"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, self.EVERY_CUT)
+        self.assertEqual(len(v.notices), 5)
+
+    def test_each_part_its_own_selection(self):
+        """A part whose selection that run did not hold keeps its place
+        here, and the notice names what of it did not hold; a part it held
+        is left to that run: here its families, which the portable jobs'
+        parts select and the models-from-source jobs do not."""
+        v, outputs, _ = self.entry(families="qwen3,llama3.2", pr={"families": "qwen3"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**UNCUT, "source-tests": "false"})
+        self.assertTrue(v.cut)
+        self.assertEqual(v.notices[1], (
+            "This merge queue entry runs Test Linux XRT portable's suites but chat, the HRX jobs' suites but chat, "
+            "Test Windows XRT's suites but chat, the pressure hammer of Test Linux XRT portable (chat) and the "
+            "pressure hammer of Test Linux HRX portable (chat): the merge queue's scope leaves them to pull request "
+            "#1432's run 77 only where that run's selection record holds this entry's selection, and here run 77's "
+            "families (qwen3) does not hold this entry's (llama3.2, qwen3)."))
+        # A Windows part alone: that run's Windows HRX gated off.
+        v, outputs, _ = self.entry(pr={"win-hrx-runs": "false"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, {**self.EVERY_CUT, "hrx-suites": ""})
+        self.assertIn("the HRX jobs' suites but chat run here: run 77 selected nothing in Test Windows HRX's rest "
+                      "part", v.why)
+
+    def test_the_chat_parts_extra_suites(self):
+        """An XRT job's suites cut takes the panel's extra suites (asr,
+        embedding, rerank, decision) out of its chat part too: with a panel
+        and api that part runs them with chat, and with chat alone chat
+        alone (npu_test run.py chat_part). So that run's chat part must have
+        run them: a run whose suites lacked asr keeps both XRT jobs' suites
+        here (and Linux XRT's hammer, whose chat part it is), though their
+        rest parts held; the HRX cut, whose jobs' chat part runs chat alone,
+        and the models-from-source one still stand."""
+        v, outputs, _ = self.entry(suites="chat,api,asr", panel="server", pr={"suites": "chat,api"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS},
+                         {**UNCUT, "hrx-suites": "chat", "source-tests": "false", "lin-hrx-hammer": "off"})
+        why = "run 77's suites (chat) does not hold this entry's (asr, chat)"
+        self.assertEqual(v.notices[-1], self.kept_notice(why, ("lin-xrt-suites", "win-xrt-suites", "lin-xrt-hammer")))
+        self.assertEqual(len(v.notices), 4)
+        # The rest parts held (api in both): the chat part is what tells.
+        import push_carry as pc
+        record = pr_record(self.args(self.code, **{**self.QUEUE, "suites": "chat,api,asr", "panel": "server"}),
+                           ns.OUTPUTS)
+        theirs = {**record["outputs"], "suites": "chat,api"}
+        for key in ("lin-xrt-rest", "win-xrt-rest"):
+            self.assertEqual(pc.view_held(pc.part_view(record["outputs"], {}, key), pc.part_view(theirs, {}, key)), "")
+        self.assertEqual(ns.part_held(record, {**record, "outputs": theirs}, {}, "win-xrt-chat", 77), why)
+        # That run's chat parts ran asr too: everything is left to it.
+        v, outputs, _ = self.entry(suites="chat,api,asr", panel="server")
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, self.EVERY_CUT)
+        self.assertEqual(len(v.notices), 5)
+
+    def test_other_switches(self):
+        """The switches change what the same outputs run (the case tiers,
+        the api cap, the gates'): one set since that run, as the merge
+        queue carry has it, leaves nothing to it."""
+        record = pr_record(self.args(self.code, **self.QUEUE), ns.OUTPUTS)
+        record["switches"]["FLM_CASE_TIERS"] = "off"
+        v, outputs, _ = self.entry(record=record)
+        self.assert_kept(v, outputs, "switches changed since run 77 (FLM_CASE_TIERS): it ran with other settings")
+
+    def test_the_code_that_records_or_reads_it(self):
+        """The pull request's own copy wrote its run's record and reads it in
+        its entry: a change to that code (push_carry.py's RECORD_WRITERS
+        but this file's deciders, which the decider rule covers, and the
+        readers) leaves nothing to that run, and reads no record."""
+        import push_carry as pc
+        for path in (".github/script/ci/push_carry.py", ".github/script/ci/carry_verdict.py",
+                     ".github/script/ci/devkit_swap.py", ".github/script/ci/devkit_stage.py"):
+            with self.subTest(path=path):
+                self.assertTrue(pc.RECORD_WRITERS.match(path) or ns.RECORD_READERS.match(path))
+                head = self.change({"src/server/server.cpp": "int serve() { return 6; }\n", path: "# changed\n"})
+                v, outputs, calls = self.entry(head)
+                self.assert_kept(v, outputs, f"the pull request changes the code that records or reads what a run "
+                                             f"selects ({path}), so run 77's record is its own copy's")
+                self.assertNotIn("actions/runs/77/artifacts", [c[0] for c in calls])
+        self.assertIsNone(ns.RECORD_READERS.match(".github/script/ci/push_carry_test.py"))
+
+    def test_an_entry_that_stages(self):
+        """An entry that stages dev-kit files tests what its staging picks
+        later in the run, which no record can be shown to hold."""
+        v, outputs, _ = self.entry(devkit_stage="true")
+        self.assert_kept(v, outputs, "this entry stages dev-kit files (devkit-stage), whose selection its staging "
+                                     "picks later in this run")
+
+    def test_a_staged_runs_selection(self):
+        """The run a verified swap commit names staged dev-kit files: its
+        test jobs tested what its staging manifests record (devkit_stage.py
+        selection), as the merge queue carry reads them; with none (an
+        older devkit_stage.py), or none that holds the entry's, nothing of
+        it is left to that run."""
+        def staged(selection) -> RecordApi:
+            api, _ = self.swap_case(anchor_jobs=staged_run(PR_TESTED) + [{"name": ds.STAGE_JOB,
+                                                                            "conclusion": "success"}])
+            tested = api.runs[1]["head_sha"]
+            for os_name, runtime in ds.TEST_JOBS:
+                m = tds.manifest(os_name, runtime, {"src/xclbins/k/k.xclbin": b"\0kernel\0"}, head=tested,
+                                 base=self.base, run_id="66")
+                if selection is not None:
+                    m["selection"] = selection
+                api.add(66, ds.manifest_artifact(os_name, runtime),
+                        tds.zip_of({ds.MANIFEST_FILE: json.dumps(m).encode()}))
+            return api
+
+        held = {"staged": "true", "suites": "all", "hrx-suites": "chat,prefix_cache,asr", "families": "qwen3,gemma4",
+                "one-model-families": "", "required": "", "hrx-required": "", "kernel-models": ""}
+        v, outputs, calls = self.entry(api=staged(held), record_run=66, families="qwen3",
+                                       pr={"devkit-stage": "true", "suites": "none", "hrx-suites": "none"})
+        self.assertEqual({k: outputs[k] for k in ns.QUEUE_OUTPUTS}, self.EVERY_CUT)
+        self.assertIn("actions/runs/66/artifacts", [c[0] for c in calls])
+        for name, selection, needle in (
+                ("no selection", None, "run 66 staged dev-kit files and its staging manifests record no selection"),
+                ("another family", {**held, "families": "gemma4"},
+                 "run 66's families (gemma4) does not hold this entry's (qwen3)")):
+            with self.subTest(name):
+                v, outputs, _ = self.entry(api=staged(selection), record_run=66, families="qwen3",
+                                           pr={"devkit-stage": "true", "suites": "none", "hrx-suites": "none"})
+                self.assertEqual({k: outputs[k] for k in ("lin-xrt-suites", "hrx-suites", "win-xrt-suites")},
+                                 {"lin-xrt-suites": "", "hrx-suites": "", "win-xrt-suites": ""})
+                self.assertIn(needle, " ".join(v.notices))
+
+    def test_the_parts_are_push_carrys(self):
+        """Each cut's parts are parts of push_carry.py's, whose views the
+        record gives (Test Windows XRT's chat part among them, which never
+        carries); a Windows job's are those its opt-in reads; an XRT job's
+        suites cut compares both its parts, and the HRX one the rest parts
+        alone (their chat part runs chat alone)."""
+        import push_carry as pc
+        keys = {k for parts in ns.CUT_PARTS.values() for k in parts} | {ns.WIN_HRX_REST}
+        self.assertLessEqual(keys, set(pc.QUEUE_PARTS) | set(pc.QUEUE_HAMMERED) | set(pc.QUEUE_SINGLES))
+        self.assertEqual(set(ns.CUT_PARTS), set(ns.QUEUE_OUTPUTS))
+        self.assertEqual({k for k in keys if k.startswith("win-")},
+                         {"win-xrt-rest", "win-xrt-chat", "win-hrx-rest", "win-source"})
+        self.assertEqual((ns.CUT_PARTS["lin-xrt-suites"], ns.CUT_PARTS["win-xrt-suites"], ns.CUT_PARTS["hrx-suites"]),
+                         (("lin-xrt-rest", "lin-xrt-chat"), ("win-xrt-rest", "win-xrt-chat"), ("lin-hrx-rest",)))
+        self.assertEqual({k: ns.part_name(k) for k in ("lin-xrt-rest", "lin-xrt-chat", "win-xrt-chat", "win-source")},
+                         {"lin-xrt-rest": "Test Linux XRT portable's rest part",
+                          "lin-xrt-chat": "Test Linux XRT portable (chat)",
+                          "win-xrt-chat": "Test Windows XRT (chat)",
+                          "win-source": "Test Windows models-from-source"})
+        # The job that uploads the record, as the jobs API lists it: the
+        # changes job, by its id (no name:).
+        self.assertIsNone(tmq.value(tmq.job(self.workflow, ns.CHANGES_JOB), "name", 4))
+        self.assertIn("name: npu-scope", tmq.job(self.workflow, ns.CHANGES_JOB))
+
     def test_the_models_from_source_switch(self):
         """Their if: runs them while CI_SOURCE_TESTS is "always", so the
         scope does not say it cut them then."""
@@ -1718,19 +2271,25 @@ class QueueScope(Fixture):
 
     def test_the_step_writes_it(self):
         """main(): the outputs, a notice per cut, the report's row; an error
-        in the rule leaves the gates' outputs and its own empty."""
+        in the rule leaves the gates' outputs and its own empty; a record
+        that keeps every cut's parts here has its notice all the same."""
         tmp = Path(self.tmp.name)
         output, report = tmp / "queue-out", tmp / "queue" / "report.json"
-        api = tnj.FakeApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED})
         argv = ["--event", "merge_group", "--ref", tmq.QUEUE_REF, "--same-repo", "true", "--base", self.base,
                 "--head", self.code, "--repo", str(self.repo.path), "--windows", "false", "--suites", "all",
                 "--hrx-suites", "chat,prefix_cache", "--source", "true", "--queue-ref", tmq.QUEUE_REF,
-                "--npu-judge", "true", "--mq-scope", "", "--github-output", "--report", str(report)]
-        for broken in (False, True):
-            with self.subTest(broken=broken):
+                "--npu-judge", "true", "--mq-scope", "", "--pr-read", "true", "--github-output", "--report",
+                str(report)]
+        # The pull request's run selected as the entry does, its gate too.
+        same = pr_record(ns.parser().parse_args(argv), {**ns.OUTPUTS, "win-hrx-runs": "false"})
+        for case in ("record", "broken", "no record"):
+            with self.subTest(case=case):
+                api = RecordApi([tnj.pr_run(77, "2026-12-20T10:00:00Z")], {77: PR_TESTED})
+                if case != "no record":
+                    api.add_record(77, same)
                 output.write_text("", encoding="utf-8")
                 out = io.StringIO()
-                patch = (mock.patch.object(ns, "queue_scope", side_effect=RuntimeError("bad")) if broken
+                patch = (mock.patch.object(ns, "queue_scope", side_effect=RuntimeError("bad")) if case == "broken"
                          else contextlib.nullcontext())
                 with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(out), \
                         mock.patch.object(ns, "GATES", [probe({"win-hrx-runs": "false"})]), patch:
@@ -1741,12 +2300,25 @@ class QueueScope(Fixture):
                 data = json.loads(report.read_text(encoding="utf-8"))
                 row = data["gates"][-1]
                 self.assertEqual((row["title"], row["variable"]), ("The merge queue's scope", "CI_MQ_SCOPE"))
-                if broken:
+                if case != "record":
                     self.assertEqual({k: written[k] for k in ns.QUEUE_OUTPUTS},
                                      {k: ns.OUTPUTS[k] for k in ns.QUEUE_OUTPUTS})
                     self.assertEqual(written["win-hrx-runs"], "false")
+                    self.assertEqual(row["cut"], False)
+                if case == "broken":
                     self.assertEqual(len(notices), 1)
                     self.assertIn("::warning title=NPU scope::The merge queue's scope: it failed", out.getvalue())
+                    continue
+                if case == "no record":
+                    # The probe's notice, and the one that says why nothing
+                    # was left to that run, though nothing was cut.
+                    self.assertEqual(len(notices), 2, out.getvalue())
+                    self.assertIn("This merge queue entry runs Test Linux XRT portable's suites but chat, Test Linux "
+                                  "HRX portable's suites but chat, Test Windows XRT's suites but chat, the "
+                                  "models-from-source tests and the pressure hammer of Test Linux XRT portable (chat): "
+                                  "the merge queue's scope leaves them to pull request #1432's run 77 only where that "
+                                  "run's selection record holds this entry's selection, and here run 77 has no "
+                                  "npu-scope artifact, which holds the selection record.", notices[1])
                     continue
                 self.assertEqual({k: written[k] for k in ns.QUEUE_OUTPUTS},
                                  {"lin-xrt-suites": "chat", "hrx-suites": "chat", "win-xrt-suites": "chat",
@@ -1756,9 +2328,10 @@ class QueueScope(Fixture):
                 self.assertEqual(row["cut"], True)
                 self.assertEqual(data["outputs"]["lin-xrt-suites"], "chat")
                 # The selection record (push_carry.py's merge queue carry
-                # reads it): the outputs after the scope.
+                # reads it): the outputs after the scope, and the opt-in.
                 record = data["selection"]
-                self.assertEqual((record["schema"], record["event"]), (ns.RECORD_SCHEMA, "merge_group"))
+                self.assertEqual((record["schema"], record["event"], record["opt-in"]),
+                                 (ns.RECORD_SCHEMA, "merge_group", ""))
                 self.assertEqual({k: record["outputs"][k] for k in ns.QUEUE_OUTPUTS},
                                  {k: written[k] for k in ns.QUEUE_OUTPUTS})
                 self.assertEqual((record["outputs"]["suites"], record["outputs"]["hrx-suites"]), ("all", "chat"))
@@ -2082,6 +2655,9 @@ class Workflow(unittest.TestCase):
 
     def test_the_permissions(self):
         self.assertEqual(tmq.permissions(self.changes, 4)["issues"], "read")
+        # The merge queue's scope reads the pull request's run's npu-scope
+        # artifact, its selection record.
+        self.assertEqual(tmq.permissions(self.changes, 4)["actions"], "read")
         release = tmq.read(REPO / ".github/workflows/release.yml")
         self.assertEqual(tmq.permissions(tmq.jobs(release)["build-and-test"], 4)["issues"], "read")
 

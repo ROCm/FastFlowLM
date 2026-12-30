@@ -1800,7 +1800,11 @@ class QueueParts(unittest.TestCase):
         self.assertEqual((record["outputs"]["panel"], record["switches"]["CI_MQ_SCOPE"],
                           record["switches"]["FLM_HIPEP_MACHINES"]), ("server", "chat", "npu-runners"))
         self.assertIsNotNone(pc.read_record({"selection": record}))
-        self.assertIsNone(pc.read_record({"selection": {**record, "schema": 2}}))
+        # Another schema reads as none: schema 1, before the opt-in (which
+        # the merge queue's scope compares), and a newer one.
+        for schema in (pc.RECORD_SCHEMA - 1, pc.RECORD_SCHEMA + 1):
+            self.assertIsNone(pc.read_record({"selection": {**record, "schema": schema}}))
+        self.assertIn("opt-in", record)
 
 
 class QueueWorkflow(unittest.TestCase):

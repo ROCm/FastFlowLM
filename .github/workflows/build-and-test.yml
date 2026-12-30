@@ -357,24 +357,38 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # chat part of Test Linux XRT and HRX portable hammers no chat model
 # (lin-xrt-hammer, lin-hrx-hammer) when that run passed it in its first
 # attempt, Linux HRX keeping its hammer while Test Windows HRX does not run
-# there. Test Windows XRT's chat part still hammers (CI_PRESSURE_WIN_HAMMER
-# is "on" on an entry), and the models the change adds or republishes keep
-# every hammer. Every job the entry runs is still one summary waits for and
-# judges as before. What the entry no longer tests before the merge, with
-# main's newer commits: the rest suites (api, prefix_cache, serving,
-# shutdown, tts, asr, embedding, rerank, decision), the panel's extra suites
-# in the chat parts, models-from-source and the Linux hammer; the nightly
-# runs them all. In 12-15..12-25 the queue's 132 runs found no bug of their
-# own, and its one real failure (#1500) was in chat. CI_HRX_REST "always"
-# does not undo it on an entry; CI_MQ_SCOPE "pr" runs the pull request's
-# selection there again, less what the merge queue carry (below) carries
-# (and so does a change to the code that decides what runs: the NPU scope's
-# decider rule). Its push to main runs no NPU test job (below), but one that
-# merged a pull request with a Test models line runs the three Linux NPU
-# test jobs, the whole pr tier ("Queue-merged Test models lines", changes
-# mq-pinned): that pull request's run and entry tested the listed models
-# alone, and the whole tier on Linux caught #1696 and #1709 on bypass
-# pushes.
+# there. A passed part does not say what it ran, so each cut also needs that
+# run's selection record (its npu-scope artifact, read as the merge queue
+# carry, below, reads it, made by the changes job of that run's latest
+# attempt) to hold the entry's selection of what it leaves out: the same
+# switches and Test models line, in its order with its marks (an edit of the
+# description starts no run, and an entry whose line was deleted since makes
+# the whole selection where that run tested the listed models), for a part
+# of a Windows job the same opt-in (run-windows, or a description that
+# closes an open ci-failure issue of a Test Windows job: one added since
+# that run keeps those parts), and each part's suites and models a subset
+# (an XRT job's chat part too, whose panel extras its suites cut takes). No
+# record, an unreadable, older or earlier attempt's one, any difference, an
+# entry that stages dev-kit files, or a change to the code that writes or
+# reads the records (any change to this file among them) keeps those parts
+# in the entry, and a notice of the NPU scope says why. Test Windows XRT's
+# chat part still hammers (CI_PRESSURE_WIN_HAMMER is "on" on an entry), and
+# the models the change adds or republishes keep every hammer. Every job the
+# entry runs is still one summary waits for and judges as before. What the
+# entry no longer tests before the merge, with main's newer commits: the
+# rest suites (api, prefix_cache, serving, shutdown, tts, asr, embedding,
+# rerank, decision), the panel's extra suites in the chat parts,
+# models-from-source and the Linux hammer; the nightly runs them all. In
+# 12-15..12-25 the queue's 132 runs found no bug of their own, and its one
+# real failure (#1500) was in chat. CI_HRX_REST "always" does not undo it on
+# an entry; CI_MQ_SCOPE "pr" runs the pull request's selection there again,
+# less what the merge queue carry (below) carries (and so does a change to
+# the code that decides what runs: the NPU scope's decider rule). Its push
+# to main runs no NPU test job (below), but one that merged a pull request
+# with a Test models line runs the three Linux NPU test jobs, the whole pr
+# tier ("Queue-merged Test models lines", changes mq-pinned): that pull
+# request's run and entry tested the listed models alone, and the whole tier
+# on Linux caught #1696 and #1709 on bypass pushes.
 #
 # The merge queue carry (CI_MQ_CARRY, a repository variable, unset is "on";
 # changes' "Queue carry", push_carry.py judge --event merge_group, which
@@ -1617,8 +1631,12 @@ jobs:
       # see "Merge queue" at the top), which reads through the API the
       # pull request's run that tested it (its newest on its head, or the
       # run its verified swap commit names, which git in this clone checks
-      # is one; QUEUE_REF names the pull request) and main's copy's NPU
-      # judge (NPU_JUDGE: "false" runs no NPU test, so it cuts nothing).
+      # is one; QUEUE_REF names the pull request) and that run's selection
+      # record (its npu-scope artifact, as push_carry.py reads it: this
+      # job's actions: read), and main's copy's NPU judge (NPU_JUDGE:
+      # "false" runs no NPU test, so it cuts nothing). Its report (the
+      # npu-scope artifact, below) holds this run's own selection record,
+      # which its merge queue entry's scope and carry read.
       - name: NPU scope
         id: scope
         if: >-

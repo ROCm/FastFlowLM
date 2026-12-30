@@ -813,14 +813,20 @@ switches:
   # pull request's run that tested it on the NPU (the newest on its head, or
   # the run its verified swap commit names) passed what it leaves out, the
   # hammer in its first attempt (Linux HRX keeps it while Test Windows HRX
-  # does not run there); with no such run (a draft's, an unreadable one) it
-  # cuts nothing; and a queue-tested push that merged a pull request with a
-  # Test models line runs the Linux NPU test jobs, the whole pr tier
-  # ("Queue-merged Test models lines"). No dates yet (test_switches.py
-  # DATELESS): every merge bypasses the queue today. After the first
-  # merge_group run under it, set activated to that day and observe it four
-  # weeks (observe_until +28, delete_by +42, test_switches.py LONG_OBSERVE),
-  # in a pull request a code owner approves.
+  # does not run there), and that run's selection record (its npu-scope
+  # artifact, read as CI_MQ_CARRY reads it, made by the changes job of that
+  # run's latest attempt) holds the entry's selection of it: the same
+  # switches and Test models line, the same opt-in for a Windows job's part,
+  # each part's suites and models a subset (an XRT job's chat part too,
+  # whose panel extras the suites cut takes). With no such run (a draft's,
+  # an unreadable one) it cuts nothing, and with no record that holds it
+  # nothing there, saying why in a notice; and a queue-tested push that
+  # merged a pull request with a Test models line runs the Linux NPU test
+  # jobs, the whole pr tier ("Queue-merged Test models lines"). No dates yet
+  # (test_switches.py DATELESS): every merge bypasses the queue today. After
+  # the first merge_group run under it, set activated to that day and
+  # observe it four weeks (observe_until +28, delete_by +42,
+  # test_switches.py LONG_OBSERVE), in a pull request a code owner approves.
   # Rollback: gh variable set CI_MQ_SCOPE -R ROCm/FastFlowLM --body pr.
   CI_MQ_SCOPE:
     values: [chat, pr]
@@ -829,7 +835,7 @@ switches:
     activated: "2026-12-28"
     observe_until: null
     delete_by: null
-    note: "chat or unset: a merge queue entry (merge_group) whose NPU scope may cut (not a release, not a change to the code that decides what runs, an NPU test main's copy judges it needs; npu-gate fails a fork's entry) and whose pull request has a run that tested it on the NPU (its newest completed run on its head that passed summary and ran an NPU test job, or the run whose staged files its verified swap commit holds; none, as for a draft's run or a read that failed, cuts nothing) runs chat alone where its selection holds chat and that run passed the rest part with its Test step (changes lin-xrt-suites, hrx-suites, and win-xrt-suites when it passed both Test Windows XRT parts), skips the models-from-source tests when it passed both (but while CI_SOURCE_TESTS is always) and hammers no chat model in the Linux XRT and HRX chat parts that run passed in its first attempt (lin-xrt-hammer, lin-hrx-hammer off; the change's new models keep it; Linux HRX keeps it while Test Windows HRX does not run there); Test Windows XRT's chat part still hammers, every job the entry runs counts in summary as before, and CI_HRX_REST always does not undo it; a push to main the queue tested whose pull request had a Test models line (or when that cannot be told) runs the three Linux NPU test jobs, the whole pr tier (changes mq-pinned). pr: every entry runs its pull request's selection (less what CI_MQ_CARRY carries: on a carried entry the Linux hammer and the rest parts come back with CI_MQ_CARRY off too) and a queue-tested push no NPU test job, as before. Dates: none until the first merge_group run under it (every merge bypasses the queue today), then four weeks observed (+28, +42). Roll back (pr) after a nightly or REAL_MAIN failure in a suite or hammer the entry no longer runs whose first bad commit is a queue-merged pull request whose own run passed it"
+    note: "chat or unset: a merge queue entry (merge_group) whose NPU scope may cut (not a release, not a change to the code that decides what runs, an NPU test main's copy judges it needs; npu-gate fails a fork's entry) and whose pull request has a run that tested it on the NPU (its newest completed run on its head that passed summary and ran an NPU test job, or the run whose staged files its verified swap commit holds; none, as for a draft's run or a read that failed, cuts nothing) runs chat alone where its selection holds chat and that run passed the rest part with its Test step (changes lin-xrt-suites, hrx-suites, and win-xrt-suites when it passed both Test Windows XRT parts), skips the models-from-source tests when it passed both (but while CI_SOURCE_TESTS is always) and hammers no chat model in the Linux XRT and HRX chat parts that run passed in its first attempt (lin-xrt-hammer, lin-hrx-hammer off; the change's new models keep it; Linux HRX keeps it while Test Windows HRX does not run there), each only where that run's selection record (its npu-scope artifact, schema 2, read as CI_MQ_CARRY reads it and made by the changes job of that run's latest attempt; a staged run's staging selection) holds the entry's selection of what it leaves out: the same switches and Test models line (its order and (full api) marks: an entry whose line was deleted, added or changed since that run keeps every part), for a part of a Windows job the same opt-in (the label run-windows or a description that closes an open ci-failure issue of a Test Windows job; one added since that run keeps those parts), and each part's suites and models a subset (part_view, view_held; an XRT job's chat part too, whose panel extras its suites cut takes); no record, an unreadable, older or earlier attempt's one, any difference, an entry that stages dev-kit files, or a change to the code that writes or reads the records keeps those parts, and a notice says why; Test Windows XRT's chat part still hammers, every job the entry runs counts in summary as before, and CI_HRX_REST always does not undo it; a push to main the queue tested whose pull request had a Test models line (or when that cannot be told) runs the three Linux NPU test jobs, the whole pr tier (changes mq-pinned). pr: every entry runs its pull request's selection (less what CI_MQ_CARRY carries: on a carried entry the Linux hammer and the rest parts come back with CI_MQ_CARRY off too) and a queue-tested push no NPU test job, as before. Dates: none until the first merge_group run under it (every merge bypasses the queue today), then four weeks observed (+28, +42). Roll back (pr) after a nightly or REAL_MAIN failure in a suite or hammer the entry no longer runs whose first bad commit is a queue-merged pull request whose own run passed it"
     owner: zaneni6
   # The merge queue carry (push_carry.py judge --event merge_group;
   # build-and-test.yml "Merge queue" at the top, its changes step "Queue

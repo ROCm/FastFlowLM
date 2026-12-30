@@ -1086,10 +1086,11 @@ RECORD_WRITERS = re.compile(r"^\.github/(script/ci/(npu_scope|changes|ci_select|
                             r"|ci/manifest\.yml$|actions/detect-changes/|workflows/build-and-test\.yml$)")
 # The selection records: the NPU scope's report (npu_scope.py
 # selection_record), which the changes job uploads as this artifact, and
-# the schema this reads.
+# the schema this reads (npu_scope.py's, which its merge queue scope reads
+# with this file's code: 2 added the opt-in, which this does not read).
 SCOPE_ARTIFACT = "npu-scope"
 SCOPE_FILE = "report.json"
-RECORD_SCHEMA = 1
+RECORD_SCHEMA = 2
 # What an entry may carry: each part of the split test jobs it may skip
 # (key -> its job in build-and-test.yml, its name in the jobs API, its
 # part), its single jobs (the models-from-source jobs; Test Windows HIPEP,

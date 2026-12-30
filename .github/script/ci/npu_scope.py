@@ -73,9 +73,20 @@ After the gates, on a merge queue entry alone, the merge queue's scope
 run already tested on its own base: the suites but chat, the
 models-from-source tests and the Linux pressure hammer, each only where
 that run (tested_run: read through the API, with the job's token) passed
-the parts it leaves out; with no such run, or a read that fails, it cuts
-nothing. It narrows the gates' outputs (never widens them) under the same
-common and decider rules, and writes three outputs of its own.
+the parts it leaves out, and its selection record (below; its npu-scope
+artifact, read as the merge queue carry reads it, made by the changes job
+of its latest attempt) holds the entry's selection of them: the same Test
+models line and switches, for a part of a Windows job the same opt-in,
+and of each part the same models or fewer in the same suites or fewer
+(record_attempt, record_problem, opt_in_problem, part_held). A passed
+part does not say what it ran: an entry whose line was deleted since that
+run (no run starts, and the merge queue's check of the line reads one)
+selects every model where that run tested the listed ones. With no such
+run, or a read that fails, it cuts nothing; where no record holds the
+entry's selection of a cut's parts (none, an unreadable or older one, an
+earlier attempt's, any difference), the entry keeps them, and a notice
+says why. It narrows the gates' outputs (never widens them) under the
+same common and decider rules, and writes three outputs of its own.
 
 What a gate cuts it says three ways: a ::notice each, with what runs it
 instead and how to opt in; a section of the step summary (--summary); and
@@ -83,23 +94,28 @@ the report (--report, JSON: every gate's outputs and reasons), which the
 changes job uploads as the npu-scope artifact (30 days), so a rollback can
 list the merges a gate skipped. The report also holds the run's selection
 record (selection_record: the values every NPU test job's selection is
-made of, after the scope, and the switches that change what they run),
-which the merge queue carry (the changes step "Queue carry") compares
-between a merge queue entry and its pull request's run; the record's own
-arguments decide nothing here.
+made of, after the scope, the switches that change what they run, and the
+opt-in), which the merge queue carry (the changes step "Queue carry")
+compares between a merge queue entry and its pull request's run, and the
+merge queue's scope reads of the pull request's run before it cuts; the
+record's own arguments decide nothing here.
 
-Standard library only, with changes.py, platform_hunks.py and
-npu_test/plan.py from the same checkout.
+Standard library only, with changes.py, platform_hunks.py,
+npu_test/plan.py and, for the record, the merge queue carry's module
+(push_carry, and what it imports; carry()) from the same checkout.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import json
 import os
 import re
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -181,8 +197,10 @@ MAX_BODY = 200_000
 @dataclass
 class Verdict:
     """A gate's answer: its outputs (name -> value), whether it cut
-    anything, why, and the notice a cut prints (notices: one each, for the
-    merge queue's scope, which makes several cuts)."""
+    anything, why, and the notice a cut prints (notices: the merge queue's
+    scope's, which makes several cuts: one each, and one for each reason
+    its pull request's run's selection record kept a cut's parts in the
+    entry, printed whether or not it cut)."""
     outputs: dict
     cut: bool
     why: str
@@ -1184,6 +1202,251 @@ def tested_run(api, git, queue_ref: str) -> tuple:
 QUEUE_SCOPE = Gate("The merge queue's scope", QUEUE_OUTPUTS, "mq_scope", "CI_MQ_SCOPE", QUEUE_SCOPE_OFF,
                    lambda change: None)
 
+# The pull request's run's selection record (selection_record, below),
+# which each cut of the merge queue's scope reads before it leaves anything
+# to that run: read as the merge queue carry reads it (push_carry, carry():
+# the run's newest npu-scope artifact, read_record; a staged run's staging
+# manifests, staged_plan) within RECORD_SECONDS, and compared part by part
+# as that carry compares parts (push_carry part_view, view_held).
+# CUT_PARTS: the parts each cut leaves to that run, by push_carry's keys
+# (QUEUE_PARTS, QUEUE_HAMMERED, QUEUE_SINGLES). An XRT job's suites cut
+# takes from its chat part too: with a panel and api that part runs the
+# panel's extra suites (asr, embedding, rerank, decision) with chat, and
+# with chat alone it runs chat alone (npu_test run.py chat_part), so the
+# cut compares both parts. The HRX jobs split plainly (their chat part
+# runs chat alone), so hrx-suites' are Linux HRX's rest part and, while
+# Test Windows HRX runs here, Windows HRX's (queue_scope adds it). A part
+# of a Windows job ("win-") also needs the same opt-in. CHANGES_JOB: the
+# job whose NPU scope step uploads the record (build-and-test.yml's
+# changes job, which has no name:, so the jobs API lists it by its id),
+# whose start record_attempt reads. RECORD_READERS: the code that reads
+# the records here besides this file (push_carry, and what it reads
+# artifacts and manifests with), which with the code that writes them
+# (push_carry RECORD_WRITERS: this file's deciders, the staging selection
+# of devkit_stage, build-and-test.yml, which passes them on) is the pull
+# request's own copy in its run and in its entry: a change to either
+# leaves nothing to that run, as the decider rule has it for the gates.
+# test_npu_scope.py checks the keys against push_carry, and the job's name
+# against build-and-test.yml.
+RECORD_SECONDS = 90
+CUT_PARTS = {"lin-xrt-suites": ("lin-xrt-rest", "lin-xrt-chat"), "hrx-suites": ("lin-hrx-rest",),
+             "win-xrt-suites": ("win-xrt-rest", "win-xrt-chat"), "source-tests": ("lin-source", "win-source"),
+             "lin-xrt-hammer": ("lin-xrt-chat",), "lin-hrx-hammer": ("lin-hrx-chat",)}
+WIN_HRX_REST = "win-hrx-rest"
+CHANGES_JOB = "changes"
+RECORD_READERS = re.compile(r"^\.github/script/ci/(push_carry|carry_verdict|devkit_swap)\.py$")
+
+
+def carry():
+    """The merge queue carry's module (push_carry, beside this file), whose
+    code reads and compares the selection records here. Imported by name,
+    and never named here as a file: changes.py's build closure follows the
+    import statements and the script names of this file (a decider, which
+    changes.py names), and no package build runs either file, so neither
+    that module nor what it names (reuse_main, the npu_test harness) may
+    count as a build input (test_changes.py Build)."""
+    return importlib.import_module("push_carry")
+
+
+def and_join(names: list) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def part_name(key: str) -> str:
+    """How a notice names a part of push_carry's QUEUE_PARTS,
+    QUEUE_HAMMERED or QUEUE_SINGLES: a split job's rest part by its job, its
+    chat part as the jobs API lists it, a single job by its name."""
+    pc = carry()
+    if key in pc.QUEUE_PARTS:
+        _, name, part = pc.QUEUE_PARTS[key]
+        return f"{name}'s rest part" if part == "rest" else name
+    if key in pc.QUEUE_HAMMERED:
+        return pc.QUEUE_HAMMERED[key]
+    return pc.QUEUE_SINGLES[key][1]
+
+
+def record_attempt(artifact: dict, jobs: list, rid) -> str:
+    """"" when a run's newest npu-scope artifact was made by the changes
+    job its latest attempt lists (jobs, filter=latest: the attempt whose
+    test jobs tested_run judged, which ran that job's outputs): made no
+    earlier than that job started (times read as push_carry reads them,
+    carry_verdict's parse_time). Else why not. A re-run lists each job it
+    did not run again as that job ran (its times; its run_attempt is the
+    re-run's, so the attempt number does not tell: run 52038646503's
+    changes job of attempt 1, 160901943645, is 160935134852 of attempt 2,
+    started at 01:33:37 in both), and a job it ran again started after
+    every earlier attempt's upload. An earlier attempt's record is the
+    newest when the latest attempt's NPU scope step uploaded none (it
+    failed, or ran out of time: continue-on-error), and that attempt's test
+    jobs then ran what their own changes job gave them (it reads the
+    description again)."""
+    pc = carry()
+    job = next((j for j in jobs if isinstance(j, dict) and j.get("name") == CHANGES_JOB), None)
+    started = pc.cv.parse_time(as_dict(job).get("started_at"))
+    made = pc.cv.parse_time(as_dict(artifact).get("created_at"))
+    if started is None or made is None:
+        what = (f"its latest attempt lists no {CHANGES_JOB} job that started" if started is None
+                else f"its {pc.SCOPE_ARTIFACT} artifact gives no time")
+        return f"which attempt of run {rid} made its selection record is not known ({what})"
+    if made < started:
+        return (f"run {rid}'s selection record is an earlier attempt's (made {artifact.get('created_at')}, before its "
+                f"latest attempt's {CHANGES_JOB} job started at {job.get('started_at')}), whose selection that "
+                "attempt's test jobs may not have run")
+    return ""
+
+
+def record_values(record: dict) -> str:
+    """"" when every value a selection record compares reads: each of its
+    outputs and switches a string, its opt-in a string or none (null, or no
+    such key: opt_in_problem keeps a Windows job's parts then). Else the
+    first that does not: a record that does not read keeps every cut's
+    parts, not only those whose views read that value."""
+    for part, noun in (("outputs", "output"), ("switches", "switch")):
+        bad = next((k for k, v in record[part].items() if not isinstance(v, str)), None)
+        if bad is not None:
+            return f"its {noun} {bad} is no string"
+    if not isinstance(record.get("opt-in"), (str, type(None))):
+        return "its opt-in is no string"
+    return ""
+
+
+def run_record(api, run: dict, jobs: list) -> tuple:
+    """(a pull request's run's selection record, the selection its staging
+    manifests record, "") as the merge queue carry reads them (push_carry:
+    the run's newest npu-scope artifact, read_record; for a run whose
+    record says it staged dev-kit files, staged_plan: {} when it staged
+    none), or (None, {}, why not): no such artifact (none uploaded: the
+    step did not run, or failed), one an earlier attempt of the run made
+    (record_attempt: the latest attempt's test jobs ran what its own
+    changes job gave them), one that does not read (expired, too large, no
+    report in it), no record of RECORD_SCHEMA in it (schema 1, of an
+    earlier copy of this file, has no opt-in), one whose values do not read
+    (record_values), the record of another event's run, or a staged run
+    whose manifests cannot be read or record no selection, so what its test
+    jobs tested is not known. jobs: the run's latest attempt's (its changes
+    job, which record_attempt reads, and its staging job, which staged_plan
+    reads). api: push_carry's Api (or a fake of its artifacts and
+    download_artifact); an API error raises."""
+    pc = carry()
+    rid = run.get("id")
+    with tempfile.TemporaryDirectory() as tmp:
+        artifact = pc.newest_artifacts(api.artifacts(str(rid))).get(pc.SCOPE_ARTIFACT)
+        if artifact is None:
+            return None, {}, f"run {rid} has no {pc.SCOPE_ARTIFACT} artifact, which holds the selection record"
+        why = record_attempt(artifact, jobs, rid)
+        if why:
+            return None, {}, why
+        data = pc.read_artifact(api, artifact, pc.SCOPE_FILE, pc.MAX_REPORT_BYTES, Path(tmp))
+        record = pc.read_record(data)
+        bad = record_values(record) if record is not None else ""
+        if record is None or bad:
+            schema = as_dict(as_dict(data).get("selection")).get("schema")
+            if data is None:
+                why = (f"run {rid}'s {pc.SCOPE_ARTIFACT} artifact cannot be read (expired, too large, or no "
+                       f"{pc.SCOPE_FILE} in it)")
+            elif schema is not None and schema != RECORD_SCHEMA:
+                why = (f"run {rid}'s selection record is of schema {schema}, not {RECORD_SCHEMA}: another copy of "
+                       "the NPU scope wrote it (schema 1 records no opt-in)")
+            else:
+                why = (f"run {rid}'s {pc.SCOPE_ARTIFACT} artifact holds no selection record that reads"
+                       + (f" ({bad})" if bad else ""))
+            return None, {}, why
+        if record.get("event") != "pull_request":
+            return None, {}, f"run {rid}'s selection record is of a {record.get('event') or 'no'} run"
+        staged: dict = {}
+        if record["outputs"].get("devkit-stage") == "true":
+            anchor = pc.Anchor(run, str(run.get("head_sha") or ""), "", None, jobs)
+            entries, staged, why = pc.staged_plan(api, anchor, Path(tmp))
+            if entries is None:
+                return None, {}, f"what run {rid} staged is not known: {why}"
+            if entries and staged.get("staged") != "true":
+                return None, {}, (f"run {rid} staged dev-kit files and its staging manifests record no selection "
+                                  "(an older devkit_stage.py), so what its test jobs tested is not known")
+    return record, staged, ""
+
+
+def record_problem(mine: dict, theirs: dict, rid) -> str:
+    """"" when a pull request's run's selection record (theirs) was made as
+    a merge queue entry's (mine: the entry's own, before the merge queue's
+    scope cuts) is: the same switches, as the merge queue carry has them
+    (the case tiers, the api cap, the selector, the HIPEP machines, the
+    gates' and the scope's own: they change what the same outputs run), and
+    the same Test models line, in its order with its (full api) marks
+    (test-models-list): the line picks the models of every NPU test job,
+    and an edit of the description starts no run, so an entry whose line
+    was deleted, added or changed since that run does not hold (one deleted
+    even skips the merge queue's check of the line, which needs one, and
+    makes the whole selection of a change with no line, where that run
+    tested the listed models). Else why not."""
+    pc = carry()
+    now, then = pc.switch_values(mine), pc.switch_values(theirs)
+    moved = sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
+    if moved:
+        return f"switches changed since run {rid} ({', '.join(moved)}): it ran with other settings"
+    line, tested = (str(r["outputs"].get("test-models-list") or "").strip() for r in (mine, theirs))
+    if line != tested:
+        def shown(value: str) -> str:
+            return changes.shown_tokens(items(value)) or "no line"
+        return (f"the Test models line is not the one run {rid} tested (that run: {shown(tested)}; this entry: "
+                f"{shown(line)}): it picks the models every NPU test job tests")
+    return ""
+
+
+def opt_in_problem(mine: dict, theirs: dict, rid) -> str:
+    """"" when a merge queue entry (mine) opts in as its pull request's run
+    (theirs) did, as both records hold it (opt_in_state: the label
+    run-windows, a description that closes an open ci-failure issue of a
+    Test Windows job, an unread pull request); else why not. A cut that
+    leaves a part of a Windows job to that run needs it: an opt-in added
+    since that run asks for this entry's Windows jobs (and keeps more of
+    their suites, which the parts compare too), and one removed since
+    leaves a run that chose by other rules."""
+    now, then = mine.get("opt-in"), theirs.get("opt-in")
+    if not isinstance(now, str):
+        return "whether the pull request opts in cannot be told"
+    if not isinstance(then, str):
+        return f"run {rid}'s selection record does not tell whether the pull request opted in then"
+    if bool(now) != bool(then):
+        if now:
+            return f"the pull request opts in ({now}), which it did not when run {rid} started"
+        return f"the pull request opted in when run {rid} started ({then}), which it does not now"
+    return ""
+
+
+def part_held(mine: dict, theirs: dict, staged: dict, key: str, rid) -> str:
+    """"" when a pull request's run's selection record (theirs, with the
+    selection its staging manifests record, staged) held a merge queue
+    entry's (mine) in one part (key: push_carry's QUEUE_PARTS,
+    QUEUE_SINGLES), as the merge queue carry compares a part: push_carry's
+    part_view of each (what the part tests, as build-and-test.yml gives it
+    the outputs), the entry's held by the run's (view_held: suites,
+    families, kernel models, required models, api modules and the api
+    stand-ins a subset, the rest equal). A part the entry tests nothing in
+    is held; one the run skipped (its Windows job gated off, its
+    models-from-source tests cut) holds nothing. Else why not: that, or the
+    first value of the part that does not hold, the run's and the
+    entry's."""
+    pc = carry()
+    view = pc.part_view(mine["outputs"], {}, key)
+    if view is None:
+        return ""
+    o = theirs["outputs"]
+    skipped = ((key.startswith("win-xrt") and o.get("win-xrt-runs") == "false")
+               or (key.startswith("win-hrx") and o.get("win-hrx-runs") == "false")
+               or (key in ("lin-source", "win-source") and o.get("source-tests") == "false"
+                   and pc.switch_values(theirs).get("CI_SOURCE_TESTS") != "always"))
+    held = None if skipped else pc.part_view(o, staged, key)
+    if held is None:
+        return f"run {rid} selected nothing in {part_name(key)}"
+    if not pc.view_held(view, held):
+        return ""
+    # The first value that does not hold, as view_held judges each.
+    name = next(k for k in view if pc.view_held({k: view[k]}, held))
+
+    def shown(value) -> str:
+        return ", ".join(sorted(pc.listed(value))) or "none"
+    return f"run {rid}'s {name} ({shown(held.get(name, ''))}) does not hold this entry's ({shown(view[name])})"
+
 
 def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[Verdict]:
     """On a merge queue entry (None on any other event), what of the gates'
@@ -1199,17 +1462,38 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
     to test; one that did not pass; a read that failed) cuts nothing. Each
     cut then needs the parts it leaves to that run passed there, each with
     its Test step (a part that had nothing to run, or that run did not
-    run, keeps its suites here), narrows a selection that holds chat to
-    chat, and never replaces one without chat:
-      - Test Linux XRT portable runs chat alone (lin-xrt-suites "chat")
-        when that run passed its rest part;
+    run, keeps its suites here), and that run's selection record holding
+    this entry's selection of those parts (holds, CUT_PARTS: an XRT job's
+    suites cut compares its chat part too, whose panel extras it takes):
+    a passed part does not say which models it ran. The record must read
+    (run_record: its newest npu-scope artifact, as the merge queue carry
+    reads it: of RECORD_SCHEMA, every value it compares a string,
+    record_values, and made by the changes job of that run's latest
+    attempt, whose outputs the jobs tested_run judged ran, record_attempt;
+    a staged run's staging manifests' selection), and have this entry's
+    switches and Test models line, in its order with its marks
+    (record_problem: an entry whose line was deleted, added or changed
+    since that run does not hold); a part of a Windows job needs the same
+    opt-in (opt_in_problem: one added since that run keeps every Windows
+    part here); and each part the same models or fewer in the same suites
+    or fewer (part_held). No record that holds it (none, an unreadable,
+    older or earlier attempt's one, any difference), an entry that stages
+    dev-kit files (its staging picks its selection later in the run) and a
+    change to the code that writes or reads the records (RECORD_READERS,
+    push_carry's RECORD_WRITERS) keep the cut's parts here, and a notice
+    names the reason. Each cut narrows a selection that holds chat to chat,
+    and never replaces one without chat:
+      - Test Linux XRT portable runs chat alone (lin-xrt-suites "chat";
+        its chat part then runs no panel extra) when that run passed its
+        rest part;
       - the HRX jobs, Linux and Windows, run chat alone (hrx-suites "chat")
         when it passed the rest part of each that runs here (Linux HRX
         alone while Test Windows HRX does not, win-hrx-runs "false");
-      - Test Windows XRT runs chat alone (win-xrt-suites "chat") when it
-        passed both its parts: not a run whose Windows XRT the Windows XRT
-        gate left out (CI_WIN_XRT_GATE), which leaves that test to this
-        entry, nor one from before the part split (one job, no "(chat)");
+      - Test Windows XRT runs chat alone (win-xrt-suites "chat", as Linux
+        XRT's) when it passed both its parts: not a run whose Windows XRT
+        the Windows XRT gate left out (CI_WIN_XRT_GATE), which leaves that
+        test to this entry, nor one from before the part split (one job, no
+        "(chat)");
       - the models-from-source test jobs are not run (source-tests
         "false") when it passed both, but while CI_SOURCE_TESTS is
         "always", which their if: reads whatever this says;
@@ -1233,8 +1517,10 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
     if args.event != "merge_group":
         return None
 
-    def verdict(why: str, notices: list) -> Verdict:
-        return Verdict({k: outputs.get(k, "") for k in QUEUE_OUTPUTS}, bool(notices), why, notices=notices)
+    def verdict(why: str, cuts: list, kept: list = ()) -> Verdict:
+        """The scope's verdict: cut when it cut anything; its notices, one
+        per cut and one per reason the record kept a cut's parts here."""
+        return Verdict({k: outputs.get(k, "") for k in QUEUE_OUTPUTS}, bool(cuts), why, notices=cuts + list(kept))
 
     if why_not:
         return verdict(why_not, [])
@@ -1266,6 +1552,54 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
                 return f"{n} {by_name[n].get('conclusion')}" if n in by_name else f"no {n} job"
         return ""
 
+    rid = run.get("id")
+    # What the gates wrote, before any cut of the scope's: the entry's
+    # selection, which that run's record must hold.
+    gated = dict(outputs)
+    # why -> what of the entry runs for it, each a cut the record kept.
+    record_kept: dict = {}
+
+    def compare() -> tuple:
+        """(the entry's selection record, that run's, the selection its
+        staging recorded, "") or (..., why no cut leans on that run's
+        record), read once."""
+        try:
+            pc = carry()
+            code = [f for f in change.files or [] if pc.RECORD_WRITERS.match(f) or RECORD_READERS.match(f)]
+            if code:
+                return None, None, {}, (f"the pull request changes the code that records or reads what a run "
+                                        f"selects ({', '.join(code[:3])}{', ...' if len(code) > 3 else ''}), so "
+                                        f"run {rid}'s record is its own copy's")
+            if (args.devkit_stage or "").strip() == "true":
+                return None, None, {}, ("this entry stages dev-kit files (devkit-stage), whose selection its "
+                                        "staging picks later in this run")
+            api = change.api or pc.Api(args.repository, os.environ.get("GH_TOKEN", ""),
+                                       deadline=time.monotonic() + RECORD_SECONDS)
+            theirs, staged, why = run_record(api, run, jobs)
+            if theirs is None:
+                return None, None, {}, why
+            mine = selection_record(args, gated, change)
+            return mine, theirs, staged, record_problem(mine, theirs, rid)
+        except Exception as exc:  # noqa: BLE001 - a record not read cuts nothing
+            return None, None, {}, f"run {rid}'s selection record cannot be read ({exc!r})"
+
+    def holds(keys: tuple, what: str) -> bool:
+        """Whether that run's record holds the entry's selection of each
+        part of keys (above); when not, record_kept says why, for what."""
+        mine, theirs, staged, why = change.once("queue record", compare)
+        try:
+            if not why and any(k.startswith("win-") for k in keys):
+                why = opt_in_problem(mine, theirs, rid)
+            for key in () if why else keys:
+                why = part_held(mine, theirs, staged, key, rid)
+                if why:
+                    break
+        except Exception as exc:  # noqa: BLE001 - a record not compared cuts nothing
+            why = f"run {rid}'s selection record cannot be compared ({exc!r})"
+        if why:
+            record_kept.setdefault(why, []).append(what)
+        return not why
+
     run_of = f"{pr}'s {which}"
     notices, kept = [], []
     suites = (args.suites or "").strip()
@@ -1274,7 +1608,7 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
         if how:
             kept.append(f"Test Linux XRT portable keeps its suites: {which} did not pass its rest part with its "
                         f"Test step ({how})")
-        else:
+        elif holds(CUT_PARTS["lin-xrt-suites"], "Test Linux XRT portable's suites but chat"):
             outputs["lin-xrt-suites"] = CHAT_SUITE
             notices.append(f"Test Linux XRT portable runs the chat suite alone in this merge queue entry: {run_of} "
                            f"passed its other suites on its own base, and the nightly runs every suite. {restore}")
@@ -1285,7 +1619,8 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
         if how:
             kept.append(f"the HRX jobs keep their suites: {which} did not pass the rest part of each that runs here "
                         f"with its Test step ({how})")
-        else:
+        elif holds(CUT_PARTS["hrx-suites"] + ((WIN_HRX_REST,) if both else ()),
+                   "the HRX jobs' suites but chat" if both else "Test Linux HRX portable's suites but chat"):
             outputs["hrx-suites"] = CHAT_SUITE
             notices.append(f"{'The HRX jobs run' if both else 'Test Linux HRX portable runs'} the chat suite alone in "
                            f"this merge queue entry: {run_of} passed the rest part ({hrx}) on its own base, and the "
@@ -1296,7 +1631,7 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
         if how:
             kept.append(f"Test Windows XRT keeps its suites: {which} did not pass both its parts with their Test step "
                         f"({how}), so this entry is its Windows XRT test")
-        else:
+        elif holds(CUT_PARTS["win-xrt-suites"], "Test Windows XRT's suites but chat"):
             outputs["win-xrt-suites"] = CHAT_SUITE
             notices.append(f"Test Windows XRT runs the chat suite alone in this merge queue entry: {run_of} passed "
                            f"both its parts on its own base, and the nightly runs every suite. CI_HRX_REST "
@@ -1311,7 +1646,7 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
             kept.append("the models-from-source tests run: CI_SOURCE_TESTS is always, which their if: reads")
         elif how:
             kept.append(f"the models-from-source tests run: {which} did not pass both with their Test step ({how})")
-        else:
+        elif holds(CUT_PARTS["source-tests"], "the models-from-source tests"):
             outputs["source-tests"] = "false"
             notices.append(f"Models-from-source tests not run in this merge queue entry: {run_of} passed them on its "
                            f"own base, their builds still run here, and the nightly runs both. {restore}")
@@ -1332,31 +1667,44 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
                             "(win-hrx-runs false), so it is the entry's one HRX hammer")
             elif how:
                 kept.append(f"{name} keeps its pressure hammer: {which} did not pass it with its Test step ({how})")
-            else:
+            elif holds(CUT_PARTS[key], f"the pressure hammer of {name}"):
                 outputs[key] = "off"
                 cut.append(name)
         if cut:
             notices.append(f"No Linux pressure hammer in this merge queue entry ({' and '.join(cut)}): {run_of} "
                            "hammered their chat models on its own base in its first attempt; Test Windows XRT (chat) "
                            f"still hammers here, and so do the models the change adds or republishes. {restore}")
+    # Each reason the record kept a cut's parts here: in the report, and a
+    # notice, as a cut has one.
+    kept += [f"{and_join(whats)} run here: {why}" for why, whats in record_kept.items()]
+    held = [f"This merge queue entry runs {and_join(whats)}: the merge queue's scope leaves them to {run_of} only "
+            f"where that run's selection record holds this entry's selection, and here {why}."
+            for why, whats in record_kept.items()]
     if not notices:
-        return verdict(f"it leaves nothing to {run_of}" + (f" ({'; '.join(kept)})" if kept else ""), [])
-    return verdict(f"{len(notices)} cut(s) left to {run_of}" + (f"; {'; '.join(kept)}" if kept else ""), notices)
+        return verdict(f"it leaves nothing to {run_of}" + (f" ({'; '.join(kept)})" if kept else ""), [], held)
+    return verdict(f"{len(notices)} cut(s) left to {run_of}" + (f"; {'; '.join(kept)}" if kept else ""), notices,
+                   held)
 
 
 # ---------------------------------------------------------------------------
 # The selection record (the report's "selection"): what each NPU test job's
 # selection is made of on this run, after the gates and the merge queue's
-# scope, as the changes job's outputs give it to the jobs, and the switches
-# that change what those jobs run with the same outputs. The merge queue
-# carry (the changes step "Queue carry") reads a pull request's run's (its
-# npu-scope artifact) and its entry's: it carries a part only when the
-# entry's selection of it is one the run's held. A run that staged dev-kit
-# files (devkit-stage "true") tested devkit-stage's selection, which its
-# staging manifests record. RECORD_SCHEMA changes with what a reader must
-# know.
+# scope, as the changes job's outputs give it to the jobs, the switches
+# that change what those jobs run with the same outputs, and the opt-in
+# (opt_in_state), which decides what of the Windows jobs a pull request's
+# run kept. Two readers: the merge queue carry (the changes step "Queue
+# carry") reads a pull request's run's (its npu-scope artifact) and its
+# entry's, and carries a part only when the entry's selection of it is one
+# the run's held; and the merge queue's scope (queue_scope) reads the pull
+# request's run's before it leaves a part to that run, and compares it
+# with the entry's own (this function's, on the gates' outputs) the same
+# way. A run that staged dev-kit files (devkit-stage "true") tested
+# devkit-stage's selection, which its staging manifests record.
+# RECORD_SCHEMA changes with what a reader must know: 2 added the opt-in
+# (push_carry reads the same schema; test_push_carry.py keeps the two
+# equal).
 
-RECORD_SCHEMA = 1
+RECORD_SCHEMA = 2
 # The changes job's outputs (detect-changes' and the HIPEP inputs) the test
 # jobs read, besides this step's own OUTPUTS: each from its argument.
 RECORD_INPUTS = ("suites", "source", "new-models", "families", "one-model-families", "kernel-models",
@@ -1372,17 +1720,34 @@ RECORD_SWITCHES = (("FLM_CASE_TIERS", "case_tiers"), ("CI_MQ_LIVE", "mq_live"), 
                    ("CI_HRX_REST", "hrx_rest"), ("CI_SOURCE_TESTS", "source_tests"), ("CI_MQ_SCOPE", "mq_scope"))
 
 
-def selection_record(args, outputs: dict) -> dict:
+def opt_in_state(change: Optional[Change]) -> Optional[str]:
+    """The opt-in as the selection record holds it: why the pull request
+    opts in its Windows jobs (Change.opt_in, the Windows gates' own: the
+    label run-windows, a description that closes an open ci-failure issue
+    of a Test Windows job, a pull request whose labels and description the
+    changes job could not read), "" when it does not (a push, which reads
+    no pull request, included), None when that cannot be told (no change
+    given; the read raised): no record holds an opt-in of None."""
+    if change is None:
+        return None
+    try:
+        return change.opt_in() or ""
+    except Exception:  # noqa: BLE001 - not known, so it matches nothing
+        return None
+
+
+def selection_record(args, outputs: dict, change: Optional[Change] = None) -> dict:
     """The run's selection record (above): its event, the switches as set
-    (stripped; unset is ""), and the outputs the NPU test jobs read: the
-    arguments of RECORD_INPUTS, hrx-suites as the changes job gives it (the
-    scope's, else detect-changes'), and this step's OUTPUTS."""
+    (stripped; unset is ""), the outputs the NPU test jobs read (the
+    arguments of RECORD_INPUTS, hrx-suites as the changes job gives it: the
+    scope's, else detect-changes'; and this step's OUTPUTS), and the opt-in
+    (opt_in_state of change)."""
     values = {name: (getattr(args, name.replace("-", "_"), "") or "").strip() for name in RECORD_INPUTS}
     values["hrx-suites"] = (outputs.get("hrx-suites") or args.hrx_suites or "").strip()
     values.update({k: v for k, v in outputs.items() if k != "hrx-suites"})
     return {"schema": RECORD_SCHEMA, "event": args.event,
             "switches": {var: (getattr(args, dest, "") or "").strip() for var, dest in RECORD_SWITCHES},
-            "outputs": values}
+            "outputs": values, "opt-in": opt_in_state(change)}
 
 
 # ---------------------------------------------------------------------------
@@ -1448,7 +1813,7 @@ def report_data(args, change: Change, why_not: str, results: list, outputs: dict
             "gates": [{"title": g.title, "variable": g.variable, "switch": getattr(args, g.switch, "") or "",
                        "outputs": v.outputs, "cut": v.cut, "why": v.why, "error": v.error}
                       for g, v in results],
-            "selection": selection_record(args, outputs)}
+            "selection": selection_record(args, outputs, change)}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1519,7 +1884,9 @@ def main(argv: Optional[list] = None, api=None) -> int:
         print(f"npu-scope: {g.title}: {', '.join(f'{k}={val}' for k, val in v.outputs.items())}: {v.why}")
         if v.cut and v.notice:
             print(f"::notice title=NPU scope::{one_line(v.notice)}")
-        for notice in v.notices if v.cut else []:
+        # The merge queue's scope's: one per cut, and one per reason it kept
+        # a cut's parts in the entry, which it says whether or not it cut.
+        for notice in v.notices:
             print(f"::notice title=NPU scope::{one_line(notice)}")
         if v.error:
             print(f"::warning title=NPU scope::{g.title}: {one_line(v.why)}")
