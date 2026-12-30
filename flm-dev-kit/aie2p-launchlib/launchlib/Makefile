@@ -65,5 +65,9 @@ test: build/test_txn build/test_rt build/test_build build/test_errors build/test
 	./build/test_state $(PKG) $(firstword $(APPS))
 	./build/test_columns $(PKG) $(firstword $(APPS))
 
+# Whether switch files wait for their packets (host only; tools/patch_switches.py patches existing files)
+test_switches:
+	python3 tests/test_patch_switches.py $(SWITCHES)
+
 clean:
 	rm -rf build

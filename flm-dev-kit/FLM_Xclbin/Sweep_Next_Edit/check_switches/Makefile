@@ -9,6 +9,7 @@ MODEL_TYPE ?= SWEEP_NEXT_EDIT_1_5B
 bitstream:
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	bash build.sh build/$(MODEL_TYPE)/xclbins $(MODEL_TYPE)
+	python3 ../../../aie2p-launchlib/launchlib/tests/test_patch_switches.py build/$(MODEL_TYPE)/xclbins/*.switches
 
 clean:
 	rm -rf build

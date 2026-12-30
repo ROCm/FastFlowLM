@@ -9,6 +9,7 @@ all: bitstream
 bitstream:
 	mkdir -p build/xclbins
 	bash build.sh build/xclbins
+	python3 ../../../aie2p-launchlib/launchlib/tests/test_patch_switches.py build/xclbins/*.switches
 
 clean_all:
 	rm -rf build
