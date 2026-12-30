@@ -58,8 +58,17 @@ public:
     bool eval(float* out, const float* X, const int* topk_ids, const float* topk_weights,
               const vnni::LayerHostMoe& exps, int T);
 
-    /// \brief Drain any in-flight work and release transient buffers.
+    /// \brief Wait for any pending job, discard its output, and release transient buffers
+    ///        if stream completion was confirmed.
     void trim();
+
+    struct scratch_bytes {
+        size_t pinned = 0;
+        size_t device = 0;
+        bool operator==(const scratch_bytes&) const = default;
+    };
+    // Live transient allocations only; excludes the persistent IQ tables.
+    scratch_bytes scratch_usage() const;
 
     double pack_us = 0.0;
     double gpu_us = 0.0;
@@ -77,7 +86,7 @@ private:
     std::string device_;
     std::string error_;
     gpu_moe_policy policy_;
-    bool poisoned_ = false;
+    bool disabled_ = false;
 };
 
 }  // namespace q4m

@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -186,6 +187,65 @@ bool check_large_output(const std::vector<float>& cpu, const std::vector<float>&
     return ok;
 }
 
+bool check_lifecycle(q4m::gpu_moe& gpu, std::string_view expected_failure) {
+    // Only the first eight experts are routed. Zero blocks give deterministic zero output.
+    q4m::vnni::LayerHostMoe exps{};
+    exps.gate_fmt = exps.up_fmt = exps.down_fmt = q4m::vnni::MoeWeightFmt::IQ3_S;
+    const size_t block = q4m::vnni::moe_fmt_block_bytes(exps.gate_fmt);
+    exps.gate_row_bytes = exps.up_row_bytes = (D / 256) * block;
+    exps.dn_row_bytes = (FF / 256) * block;
+    exps.gate_exp_bytes = exps.up_exp_bytes = FF * exps.gate_row_bytes;
+    exps.dn_exp_bytes = D * exps.dn_row_bytes;
+    std::vector<uint8_t> raw(TOPK * exps.gate_exp_bytes);
+    exps.gate_raw = exps.up_raw = exps.down_raw = raw.data();
+    const float x[D] = {};
+    const int ids[TOPK] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const float w[TOPK] = {0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f};
+    std::array<float, D> out;
+    const auto start = [&] { return gpu.start(x, ids, w, exps, 1); };
+    const auto output_is = [&](float value) {
+        return std::all_of(out.begin(), out.end(), [value](float v) { return v == value; });
+    };
+    const auto eval = [&] {
+        out.fill(1.0f);
+        return gpu.eval(out.data(), x, ids, w, exps, 1);
+    };
+    const auto fail = [&](const char* what) {
+        std::printf("FAIL lifecycle: %s (GPU error: %s)\n", what, gpu.error().c_str());
+        return false;
+    };
+
+    if (gpu.scratch_usage() != q4m::gpu_moe::scratch_bytes{} || !eval() || !output_is(0.0f))
+        return fail("initial evaluation");
+    const auto allocated = gpu.scratch_usage();
+    if (!allocated.pinned || !allocated.device) return fail("missing pinned or device scratch");
+    if (!expected_failure.empty()) {
+        if (eval() || gpu.error() != expected_failure || !output_is(1.0f) || gpu.scratch_usage() != allocated)
+            return fail("expected synthetic failure after scratch allocation");
+    }
+    gpu.trim();
+    if (gpu.scratch_usage() != q4m::gpu_moe::scratch_bytes{}) return fail("trim did not release all scratch");
+    gpu.trim();
+    if (gpu.scratch_usage() != q4m::gpu_moe::scratch_bytes{}) return fail("trim is not idempotent");
+    if (!expected_failure.empty()) {
+        if (gpu.worthwhile(std::numeric_limits<int>::max()) || start() || gpu.error() != expected_failure)
+            return fail("trim re-enabled a disabled GPU or lost its original error");
+    } else {
+        if (!eval() || !output_is(0.0f) || gpu.scratch_usage() != allocated)
+            return fail("evaluation after scratch reload");
+        if (!start()) return fail("start before discarding in-flight work");
+        gpu.trim();
+        if (gpu.scratch_usage() != q4m::gpu_moe::scratch_bytes{} || gpu.finish(out.data()) || !eval() || !output_is(0.0f))
+            return fail("trim must safely discard an outstanding result and allow another evaluation");
+        gpu.trim();
+        if (gpu.scratch_usage() != q4m::gpu_moe::scratch_bytes{}) return fail("trim after reuse");
+    }
+    std::printf("PASS lifecycle: released pinned=%zu device=%zu bytes%s%s\n", allocated.pinned, allocated.device,
+                expected_failure.empty() ? " and reloaded scratch" : " after ",
+                expected_failure.empty() ? "" : expected_failure.data());
+    return true;
+}
+
 bool gpu_unavailable(std::string_view why) {
     // create() exposes text only. HIP status 100 is hipErrorNoDevice; module load,
     // allocation and other unexpected init failures must remain test failures.
@@ -201,10 +261,16 @@ int main(int argc, char** argv) {
     const std::string_view arg = argc == 2 ? argv[1] : "";
     const bool large_parity_only = arg == "--large-parity";
     const bool format_parity_only = arg == "--format-parity";
-    if (argc != 1 && !large_parity_only && !format_parity_only) {
-        std::printf("Usage: qwen4_moe_gpu_moe_test [--large-parity|--format-parity]\n"
+    const bool start_fail = arg == "--lifecycle-start-fail";
+    const bool finish_fail = arg == "--lifecycle-finish-fail";
+    const bool lifecycle = arg == "--lifecycle" || start_fail || finish_fail;
+    if (argc != 1 && !large_parity_only && !format_parity_only && !lifecycle) {
+        std::printf("Usage: qwen4_moe_gpu_moe_test [--large-parity|--format-parity|--lifecycle|--lifecycle-start-fail|--lifecycle-finish-fail]\n"
                     "  --large-parity   check IQ3_S at T=512/2048 and mixed formats at T=2048 (no timing repeats)\n"
                     "  --format-parity  check small inputs in all supported formats (no timing repeats)\n"
+                    "  --lifecycle     verify releasing and reloading scratch with no fault injection\n"
+                    "  --lifecycle-start-fail   set Q4M_FAKE_GPU_MOE_FAIL_AT=2\n"
+                    "  --lifecycle-finish-fail  set Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT=2\n"
                     "  Exit 77 means no supported HIP GPU/runtime.\n");
         return arg == "--help" ? 0 : 1;
     }
@@ -232,6 +298,12 @@ int main(int argc, char** argv) {
     std::printf("GPU READY: %s | physical_cus=%d (wgp=%d) arch=%d.%d min_T=%d\n",
                 gpu->device().c_str(), gpu->policy().physical_cus, gpu->policy().wgp_count,
                 gpu->policy().arch_major, gpu->policy().arch_minor, gpu->policy().min_tokens);
+
+    if (lifecycle) {
+        const char* expected = start_fail ? "Q4M_FAKE_GPU_MOE_FAIL_AT"
+                             : finish_fail ? "Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT" : "";
+        return check_lifecycle(*gpu, expected) ? 0 : 1;
+    }
 
     using F = q4m::vnni::MoeWeightFmt;
     if (!large_parity_only) {

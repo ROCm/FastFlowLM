@@ -14,7 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
-#include <vector>
+#include <utility>
 
 #include "qwen4_moe_gpu_moe_code.hpp"
 #include "qwen4_moe_iq_tables.hpp"
@@ -95,6 +95,16 @@ struct GpuIqTables {
     void* iq1s = nullptr;
 };
 
+bool trace_scratch() {
+    static const bool enabled = std::getenv("Q4M_GPU_MOE_SCRATCH_TRACE") != nullptr;
+    return enabled;
+}
+
+void log_scratch(const char* action, gpu_moe::scratch_bytes before, gpu_moe::scratch_bytes after) {
+    std::fprintf(stderr, "qwen4_moe: GPU MoE scratch %s: pinned=%zu->%zu device=%zu->%zu bytes\n",
+                 action, before.pinned, after.pinned, before.device, after.device);
+}
+
 bool fake_fail() {
     static const int at = std::getenv("Q4M_FAKE_GPU_MOE_FAIL_AT") ? std::atoi(std::getenv("Q4M_FAKE_GPU_MOE_FAIL_AT")) : 0;
     static std::atomic<int> calls{0};
@@ -155,6 +165,15 @@ struct gpu_moe::hip_api {
     int (*event_destroy)(void*);
     int (*event_record)(void*, void*);
     int (*event_query)(void*);
+
+    std::string failure(int status, const char* what) const {
+        const char* detail = error_string(status);
+        return std::string(what) + " failed: " + (detail ? detail : "HIP error") + " (" + std::to_string(status) + ")";
+    }
+
+    std::string drain_failure(int status, const char* what) const {
+        return status == HIP_NOT_READY ? std::string(what) + " timed out" : failure(status, what);
+    }
 
     static const hip_api* get() {
 #ifdef _WIN32
@@ -244,6 +263,41 @@ struct gpu_moe::impl {
     dev_buf d_members;
     dev_buf d_coef;
 
+    scratch_bytes scratch;
+    bool stream_unconfirmed = false;
+
+    // An unsuccessful submission can leave earlier operations queued. Only a
+    // successful query makes the stream's buffers safe to reuse or free.
+    int drain_stream(const hip_api& hip) {
+        const double deadline = now_us() + WAIT_LIMIT_US;
+        for (;;) {
+            const int status = hip.stream_query(stream);
+            if (status == 0) stream_unconfirmed = false;
+            if (status != HIP_NOT_READY || now_us() > deadline) return status;
+            std::this_thread::yield();
+        }
+    }
+
+    int release(const hip_api& hip, dev_buf& b) {
+        if (!b.ptr) return 0;
+        const int status = hip.gpu_free(b.ptr);
+        if (status == 0) {
+            scratch.device -= b.bytes;
+            b = {};
+        }
+        return status;
+    }
+
+    int release(const hip_api& hip, mapped_buf& b) {
+        if (!b.host) return 0;
+        const int status = hip.host_free(b.host);
+        if (status == 0) {
+            scratch.pinned -= b.bytes;
+            b = {};
+        }
+        return status;
+    }
+
     // Dedicated background submission thread so start() returns immediately for NPU overlap.
     struct job_state {
         vnni::LayerHostMoe exps{};
@@ -261,9 +315,14 @@ struct gpu_moe::impl {
     std::condition_variable cv_done;
     bool stop = false;
     bool has_job = false;
-    bool in_flight = false;
+    bool finish_pending = false;  // caller owns the result until finish() or trim()
     job_state job{};
     std::thread worker;
+
+    void wait_for_worker() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return !has_job; });
+    }
 
     // Dedicated second copy thread so gate & up copy in parallel without touching q4m::pool().
     std::mutex cp_mu;
@@ -289,7 +348,11 @@ bool gpu_moe::supports(const vnni::LayerHostMoe& exps) {
 }
 
 bool gpu_moe::worthwhile(int T) const {
-    return !poisoned_ && T >= policy_.min_tokens;
+    return !disabled_ && T >= policy_.min_tokens;
+}
+
+gpu_moe::scratch_bytes gpu_moe::scratch_usage() const {
+    return p_->scratch;
 }
 
 std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
@@ -302,8 +365,7 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
     const hip_api& hip = *g->hip;
     auto check = [&](int st, const char* what) -> bool {
         if (st == 0) return true;
-        const char* detail = hip.error_string(st);
-        why = std::string(what) + " failed: " + (detail ? detail : "HIP error") + " (" + std::to_string(st) + ")";
+        why = hip.failure(st, what);
         return false;
     };
     char name[256] = {};
@@ -352,26 +414,31 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
     const size_t off_3s   = align64(off_3xxs + sizeof(vnni::iq3xxs_grid));
     const size_t off_1s   = align64(off_3s   + sizeof(vnni::iq3s_grid));
     const size_t tab_total = align64(off_1s  + sizeof(vnni::iq1s_grid_p1));
-    std::vector<uint8_t> host_tab(tab_total, 0);
-    std::memcpy(host_tab.data() + off_2xxs, vnni::iq2xxs_grid,  sizeof(vnni::iq2xxs_grid));
-    std::memcpy(host_tab.data() + off_2xs,  vnni::iq2xs_grid,   sizeof(vnni::iq2xs_grid));
-    std::memcpy(host_tab.data() + off_2s,   vnni::iq2s_grid,    sizeof(vnni::iq2s_grid));
-    std::memcpy(host_tab.data() + off_3xxs, vnni::iq3xxs_grid,  sizeof(vnni::iq3xxs_grid));
-    std::memcpy(host_tab.data() + off_3s,   vnni::iq3s_grid,    sizeof(vnni::iq3s_grid));
-    std::memcpy(host_tab.data() + off_1s,   vnni::iq1s_grid_p1, sizeof(vnni::iq1s_grid_p1));
+    auto host_tab = std::make_unique<uint8_t[]>(tab_total);
+    std::memcpy(host_tab.get() + off_2xxs, vnni::iq2xxs_grid,  sizeof(vnni::iq2xxs_grid));
+    std::memcpy(host_tab.get() + off_2xs,  vnni::iq2xs_grid,   sizeof(vnni::iq2xs_grid));
+    std::memcpy(host_tab.get() + off_2s,   vnni::iq2s_grid,    sizeof(vnni::iq2s_grid));
+    std::memcpy(host_tab.get() + off_3xxs, vnni::iq3xxs_grid,  sizeof(vnni::iq3xxs_grid));
+    std::memcpy(host_tab.get() + off_3s,   vnni::iq3s_grid,    sizeof(vnni::iq3s_grid));
+    std::memcpy(host_tab.get() + off_1s,   vnni::iq1s_grid_p1, sizeof(vnni::iq1s_grid_p1));
 
-    if (!check(hip.gpu_alloc(&P.tab_buf.ptr, tab_total), "hipMalloc(iq_tables)")
-        || !check(hip.copy_async(P.tab_buf.ptr, host_tab.data(), tab_total, HIP_H2D, P.stream), "upload(iq_tables)")) {
+    if (!check(hip.gpu_alloc(&P.tab_buf.ptr, tab_total), "hipMalloc(iq_tables)")) return nullptr;
+    P.tab_buf.bytes = tab_total;
+    P.stream_unconfirmed = true;
+    const int uploaded = hip.copy_async(P.tab_buf.ptr, host_tab.get(), tab_total, HIP_H2D, P.stream);
+    const int drained = P.drain_stream(hip);
+    if (drained != 0) {
+        // HIP might still read this upload source; retain it along with the device resources.
+        (void)host_tab.release();
+    }
+    if (!check(uploaded, "upload(iq_tables)")) {
+        if (drained != 0) why += "; " + hip.drain_failure(drained, "IQ table upload stream");
         return nullptr;
     }
-    P.tab_buf.bytes = tab_total;
-    const double deadline = now_us() + WAIT_LIMIT_US;
-    int st;
-    while ((st = hip.stream_query(P.stream)) == HIP_NOT_READY) {
-        if (now_us() > deadline) { why = "uploading IQ tables timed out"; return nullptr; }
-        std::this_thread::yield();
+    if (drained != 0) {
+        why = hip.drain_failure(drained, "IQ table upload stream");
+        return nullptr;
     }
-    if (!check(st, "sync(iq_tables)")) return nullptr;
 
     auto* base = static_cast<uint8_t*>(P.tab_buf.ptr);
     P.tables.iq2xxs = base + off_2xxs;
@@ -419,8 +486,7 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
         const hip_api& H = *self->hip;
         auto ok = [&](int s, const char* w, std::string& err) -> bool {
             if (s == 0) return true;
-            const char* d = H.error_string(s);
-            err = std::string(w) + " failed: " + (d ? d : "HIP error") + " (" + std::to_string(s) + ")";
+            err = H.failure(s, w);
             return false;
         };
         auto pack_experts = [](void* dst, const uint8_t* src, size_t exp_bytes, const int* eids, int n_active) {
@@ -445,15 +511,6 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
                 wg0 += n;
             }
             return true;
-        };
-        auto drain_stream = [&](std::string& err) -> bool {
-            const double dl = now_us() + WAIT_LIMIT_US;
-            int s;
-            while ((s = H.stream_query(I.stream)) == HIP_NOT_READY) {
-                if (now_us() > dl) { err = "GPU MoE stream timed out"; return false; }
-                std::this_thread::yield();
-            }
-            return ok(s, "GPU MoE stream", err);
         };
 
         for (;;) {
@@ -495,6 +552,7 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
             J.pack_us += now_us() - tp0;
 
             // 2. Upload activations/routing & launch quantize(X) + SwiGLU(gate, up).
+            I.stream_unconfirmed = true;
             bool good = ok(H.copy_async(I.d_x.ptr, I.h_x.host, static_cast<size_t>(T) * MOE_D * sizeof(float), HIP_H2D, I.stream), "copy x", J.err)
                      && ok(H.copy_async(I.d_entries.ptr, I.h_entries.host, static_cast<size_t>(J.n_entries) * sizeof(GpuEntry), HIP_H2D, I.stream), "copy entries", J.err)
                      && ok(H.copy_async(I.d_members.ptr, I.h_members.host, static_cast<size_t>(pairs) * sizeof(int), HIP_H2D, I.stream), "copy members", J.err)
@@ -563,14 +621,17 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
                 good = ok(H.launch(I.fn_add, add_grid, 1, 1, MOE_THREADS, 1, 1, 0, I.stream, add_args, nullptr), "add_routes", J.err)
                     && ok(H.copy_async(I.h_out.host, I.d_out.ptr, static_cast<size_t>(T) * MOE_D * sizeof(float), HIP_D2H, I.stream), "copy out", J.err);
             }
-            if (good) good = drain_stream(J.err);
+            const int drained = I.drain_stream(H);
+            if (drained != 0) {
+                if (!J.err.empty()) J.err += "; ";
+                J.err += H.drain_failure(drained, "GPU MoE stream");
+            }
 
             J.gpu_us = now_us() - t_start;
-            J.ok = good;
+            J.ok = good && drained == 0;
             {
                 std::lock_guard<std::mutex> lk(I.mu);
                 I.has_job = false;
-                I.in_flight = false;
             }
             I.cv_done.notify_one();
         }
@@ -582,6 +643,8 @@ std::unique_ptr<gpu_moe> gpu_moe::create(std::string& why) {
 gpu_moe::~gpu_moe() {
     if (p_) {
         impl& P = *p_;
+        // Let a queued job drain before stopping either worker.
+        trim();
         if (P.worker.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(P.mu);
@@ -598,8 +661,7 @@ gpu_moe::~gpu_moe() {
             P.cp_go.notify_one();
             P.cp_worker.join();
         }
-        trim();
-        if (hip && !poisoned_) {
+        if (hip && !P.stream_unconfirmed) {
             if (P.tab_buf.ptr) hip->gpu_free(P.tab_buf.ptr);
             if (P.ev_swiglu) hip->event_destroy(P.ev_swiglu);
             if (P.stream) hip->stream_destroy(P.stream);
@@ -611,34 +673,38 @@ gpu_moe::~gpu_moe() {
 void gpu_moe::trim() {
     if (!p_ || !hip) return;
     impl& P = *p_;
-    {
-        std::unique_lock<std::mutex> lk(P.mu);
-        P.cv_done.wait(lk, [&] { return !P.in_flight && !P.has_job; });
+    P.wait_for_worker();
+    if (std::exchange(P.finish_pending, false) && !P.job.ok) {
+        error_.swap(P.job.err);
+        disabled_ = true;
     }
-    if (poisoned_) return;
-    auto free_dev = [&](impl::dev_buf& b) {
-        if (b.ptr) hip->gpu_free(b.ptr);
-        b = {};
-    };
-    auto free_map = [&](impl::mapped_buf& b) {
-        if (b.host) hip->host_free(b.host);
-        b = {};
-    };
+    const auto before = P.scratch;
+    if (before == scratch_bytes{}) return;
+    if (P.stream_unconfirmed) {
+        if (trace_scratch()) log_scratch("retained (stream completion unconfirmed)", before, before);
+        return;
+    }
     for (auto* b : {&P.d_x, &P.d_q, &P.d_s, &P.d_hidden, &P.d_hq, &P.d_hs, &P.d_part, &P.d_out,
                     &P.d_entries, &P.d_members, &P.d_coef}) {
-        free_dev(*b);
+        P.release(*hip, *b);
     }
     for (auto* b : {&P.w_gate, &P.w_up, &P.w_down, &P.h_x, &P.h_out, &P.h_entries, &P.h_members, &P.h_coef}) {
-        free_map(*b);
+        P.release(*hip, *b);
     }
+    if (trace_scratch()) log_scratch("trim", before, P.scratch);
 }
 
 bool gpu_moe::start(const float* X, const int* topk_ids, const float* topk_weights,
                     const vnni::LayerHostMoe& exps, int T) {
-    if (poisoned_) return false;
+    if (disabled_) return false;
+    impl& P = *p_;
+    if (P.finish_pending) {
+        error_ = "previous GPU MoE job must be finished or trimmed";
+        return false;
+    }
     if (fake_fail()) {
         error_ = "Q4M_FAKE_GPU_MOE_FAIL_AT";
-        poisoned_ = true;
+        disabled_ = true;
         return false;
     }
     if (!X || !topk_ids || !topk_weights || T <= 0 || !supports(exps)) {
@@ -646,36 +712,31 @@ bool gpu_moe::start(const float* X, const int* topk_ids, const float* topk_weigh
         return false;
     }
 
-    impl& P = *p_;
-    // Ensure any prior job finished before mutating staging buffers.
-    {
-        std::unique_lock<std::mutex> lk(P.mu);
-        P.cv_done.wait(lk, [&] { return !P.in_flight && !P.has_job; });
-    }
-
     auto ok = [&](int st, const char* what) -> bool {
         if (st == 0) return true;
-        const char* detail = hip->error_string(st);
-        error_ = std::string(what) + " failed: " + (detail ? detail : "HIP error") + " (" + std::to_string(st) + ")";
+        error_ = hip->failure(st, what);
         return false;
     };
     auto reserve_dev = [&](impl::dev_buf& b, size_t bytes) -> bool {
         if (bytes <= b.bytes) return true;
-        if (b.ptr) { hip->gpu_free(b.ptr); b = {}; }
-        if (!ok(hip->gpu_alloc(&b.ptr, bytes), "hipMalloc")) { b = {}; return false; }
-        b.bytes = bytes;
+        void* ptr = nullptr;
+        if (!ok(P.release(*hip, b), "hipFree") || !ok(hip->gpu_alloc(&ptr, bytes), "hipMalloc")) return false;
+        b = {ptr, bytes};
+        P.scratch.device += bytes;
         return true;
     };
     auto reserve_map = [&](impl::mapped_buf& b, size_t bytes) -> bool {
-        if (bytes <= b.bytes) return true;
-        if (b.host) { hip->host_free(b.host); b = {}; }
-        if (!ok(hip->host_alloc(&b.host, bytes, HIP_HOST_MAPPED), "hipHostMalloc")
-            || !ok(hip->host_dev_ptr(&b.dev, b.host, 0), "hipHostGetDevicePointer")) {
-            if (b.host) hip->host_free(b.host);
-            b = {};
+        if (b.dev && bytes <= b.bytes) return true;
+        void* host = nullptr;
+        if (!ok(P.release(*hip, b), "hipHostFree") || !ok(hip->host_alloc(&host, bytes, HIP_HOST_MAPPED), "hipHostMalloc")) return false;
+        b = {host, nullptr, bytes};
+        P.scratch.pinned += bytes;
+        void* dev = nullptr;
+        if (!ok(hip->host_dev_ptr(&dev, host, 0), "hipHostGetDevicePointer")) {
+            P.release(*hip, b);
             return false;
         }
-        b.bytes = bytes;
+        b.dev = dev;
         return true;
     };
 
@@ -711,27 +772,28 @@ bool gpu_moe::start(const float* X, const int* topk_ids, const float* topk_weigh
     const size_t mem_bytes = static_cast<size_t>(pairs) * sizeof(int);
     const size_t coef_bytes = static_cast<size_t>(pairs) * sizeof(float);
 
-    if (!reserve_map(P.w_gate, g_bytes)
-        || !reserve_map(P.w_up, u_bytes)
-        || !reserve_map(P.w_down, d_bytes)
-        || !reserve_map(P.h_x, x_bytes)
-        || !reserve_map(P.h_out, x_bytes)
-        || !reserve_map(P.h_entries, ent_bytes)
-        || !reserve_map(P.h_members, mem_bytes)
-        || !reserve_map(P.h_coef, coef_bytes)
-        || !reserve_dev(P.d_x, x_bytes)
-        || !reserve_dev(P.d_q, static_cast<size_t>(T) * MOE_D)
-        || !reserve_dev(P.d_s, static_cast<size_t>(T) * (MOE_D / 32) * sizeof(float))
-        || !reserve_dev(P.d_hidden, static_cast<size_t>(pairs) * MOE_FF * sizeof(float))
-        || !reserve_dev(P.d_hq, static_cast<size_t>(pairs) * MOE_FF)
-        || !reserve_dev(P.d_hs, static_cast<size_t>(pairs) * (MOE_FF / 32) * sizeof(float))
-        || !reserve_dev(P.d_part, static_cast<size_t>(pairs) * MOE_D * sizeof(float))
-        || !reserve_dev(P.d_out, x_bytes)
-        || !reserve_dev(P.d_entries, ent_bytes)
-        || !reserve_dev(P.d_members, mem_bytes)
-        || !reserve_dev(P.d_coef, coef_bytes)) {
-        return false;
-    }
+    const auto before = P.scratch;
+    const bool reserved = reserve_map(P.w_gate, g_bytes)
+        && reserve_map(P.w_up, u_bytes)
+        && reserve_map(P.w_down, d_bytes)
+        && reserve_map(P.h_x, x_bytes)
+        && reserve_map(P.h_out, x_bytes)
+        && reserve_map(P.h_entries, ent_bytes)
+        && reserve_map(P.h_members, mem_bytes)
+        && reserve_map(P.h_coef, coef_bytes)
+        && reserve_dev(P.d_x, x_bytes)
+        && reserve_dev(P.d_q, static_cast<size_t>(T) * MOE_D)
+        && reserve_dev(P.d_s, static_cast<size_t>(T) * (MOE_D / 32) * sizeof(float))
+        && reserve_dev(P.d_hidden, static_cast<size_t>(pairs) * MOE_FF * sizeof(float))
+        && reserve_dev(P.d_hq, static_cast<size_t>(pairs) * MOE_FF)
+        && reserve_dev(P.d_hs, static_cast<size_t>(pairs) * (MOE_FF / 32) * sizeof(float))
+        && reserve_dev(P.d_part, static_cast<size_t>(pairs) * MOE_D * sizeof(float))
+        && reserve_dev(P.d_out, x_bytes)
+        && reserve_dev(P.d_entries, ent_bytes)
+        && reserve_dev(P.d_members, mem_bytes)
+        && reserve_dev(P.d_coef, coef_bytes);
+    if (before != P.scratch && trace_scratch()) log_scratch("reserve", before, P.scratch);
+    if (!reserved) return false;
 
     const double t0 = now_us();
     std::memcpy(P.h_x.host, X, x_bytes);
@@ -757,33 +819,33 @@ bool gpu_moe::start(const float* X, const int* topk_ids, const float* topk_weigh
     P.job.T = T;
     P.job.n_active = n_active;
     P.job.n_entries = n_entries;
+    P.finish_pending = true;
     {
         std::lock_guard<std::mutex> lk(P.mu);
         P.has_job = true;
-        P.in_flight = true;
     }
     P.cv_go.notify_one();
     return true;
 }
 
 bool gpu_moe::finish(float* out) {
+    if (disabled_) return false;
     if (!out) { error_ = "missing GPU MoE output buffer"; return false; }
     impl& P = *p_;
+    if (!P.finish_pending) { error_ = "no pending GPU MoE job"; return false; }
     const double t0 = now_us();
-    {
-        std::unique_lock<std::mutex> lk(P.mu);
-        P.cv_done.wait(lk, [&] { return !P.in_flight && !P.has_job; });
-    }
+    P.wait_for_worker();
     wait_us += now_us() - t0;
+    P.finish_pending = false;
     if (!P.job.ok) {
-        error_ = P.job.err.empty() ? "GPU MoE execution failed" : P.job.err;
-        poisoned_ = true;
+        error_.swap(P.job.err);
+        disabled_ = true;
         return false;
     }
-    // Inject only after the worker has completed, before exposing its output to the caller.
+    // Inject only after a successful stream drain, before exposing the output to the caller.
     if (fake_finish_fail()) {
         error_ = "Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT";
-        poisoned_ = true;
+        disabled_ = true;
         return false;
     }
     const double tc = now_us();

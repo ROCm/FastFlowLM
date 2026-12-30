@@ -43,6 +43,7 @@ MIN_COMMON_LOGPROBS = 10
 LOGPROB_ATOL = 0.1
 START = "Q4M_FAKE_GPU_MOE_FAIL_AT"
 FINISH = "Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT"
+DEFAULT_CASE = ("default", False, False, None)
 CASES = [("off", False, False, None), ("single", True, False, None), ("dual", True, True, None)] + [
     (f"{mode}-{stage}", True, mode == "dual", hook)
     for stage, hook in (("start", START), ("finish", FINISH))
@@ -260,7 +261,7 @@ def describe_comparison(stats):
 
 
 def phase_comparisons(name, phase, result, prior, atol):
-    references = ("off", "single") if name == "dual" else () if name == "off" else ("off",)
+    references = ("off", "single") if name == "dual" else () if name in {"off", "default"} else ("off",)
     comparisons, failures, stop = {}, [], False
     for reference in references:
         baseline = prior.get(reference, {}).get(phase)
@@ -407,6 +408,9 @@ def run_case(args, out, case, port, bodies, prior):
               "Q4M_GPU_HEADS": "0", "Q4M_GPU_MOE": str(int(gpu)), "Q4M_GPU_MOE_DUAL": str(int(dual)),
               "Q4M_GPU_MOE_MIN_T": str(GPU_MIN_T), "Q4M_GPU_MOE_PROF": "1", "Q4M_HOST_PROF": "1",
               "TEMP": str(work), "TMP": str(work), "TMPDIR": str(work)}
+    if name == "default":
+        del config["Q4M_GPU_MOE"]
+        del config["Q4M_GPU_MOE_DUAL"]
     if fault:
         config[fault] = "1"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("Q4M_", "FLM_"))}
@@ -473,9 +477,9 @@ def run_case(args, out, case, port, bodies, prior):
     return rows, failures
 
 
-def run_matrix(args, out, bodies, execute=run_case, store=save_json):
+def run_matrix(args, out, bodies, execute=run_case, store=save_json, cases=CASES):
     collected, failures = {}, {}
-    for port, case in enumerate(CASES, start=args.port):
+    for port, case in enumerate(cases, start=args.port):
         name = case[0]
         try:
             rows, errors = execute(args, out, case, port, bodies, collected)
@@ -759,6 +763,7 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-test", action="store_true", help="test assertions without FLM, sockets, files or devices")
+    parser.add_argument("--default-only", action="store_true", help="verify the CPU MoE path with both GPU MoE variables unset")
     parser.add_argument("--exe", type=Path, help="existing flm.exe with its matched build/package files")
     parser.add_argument("--model-path", type=Path, help=f"installed FLM_MODEL_PATH root, containing models/{MODEL_FOLDER}")
     parser.add_argument("--out-dir", type=Path, help="parent directory for this run's logs, payloads, responses and temp files")
@@ -798,11 +803,14 @@ def main():
               for phase, payload in payloads(args.cold_lines, args.append_lines).items()}
     for phase, data in bodies.items():
         (out / f"{phase}.request.json").write_bytes(data)
-    _, failures = run_matrix(args, out, bodies)
+    _, failures = run_matrix(args, out, bodies, cases=(DEFAULT_CASE,) if args.default_only else CASES)
     if failures:
         return 1
-    print("PASS: token, text, cache, and shared top-20 logprob checks; start and finish fallback in both GPU paths. "
-          "Full logits equivalence was not tested.")
+    if args.default_only:
+        print("PASS: default CPU routed MoE, with cold prefill and cached append")
+    else:
+        print("PASS: token, text, cache, and shared top-20 logprob checks; start and finish fallback in both GPU paths. "
+              "Full logits equivalence was not tested.")
     return 0
 
 

@@ -564,12 +564,12 @@ void model::state::init_gpu_moe(bool has_host_moe) {
     if (std::exchange(gmoe_init, true)) return;
     if (!has_host_moe) return;
     const char* env = std::getenv("Q4M_GPU_MOE");
-    if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0)) return;
+    if (!env || std::strcmp(env, "1") != 0) return;
     std::string why;
     gmoe = gpu_moe::create(why);
     if (!gmoe) return disable_gpu_moe(why);
     const char* dual_env = std::getenv("Q4M_GPU_MOE_DUAL");
-    gmoe_dual = dual_env ? (std::strcmp(dual_env, "0") != 0) : gmoe->policy().allow_dual_overlap;
+    gmoe_dual = dual_env ? std::strcmp(dual_env, "1") == 0 : gmoe->policy().allow_dual_overlap;
     std::fprintf(stderr, "qwen4_moe: GPU routed MoE ready on %s (cus=%d, min_T=%d, dual=%d)\n",
                  gmoe->device().c_str(), gmoe->policy().physical_cus, gmoe->policy().min_tokens, gmoe_dual ? 1 : 0);
 }
@@ -1638,14 +1638,12 @@ attention_input attn_input(const layer_weights& L, int il, state& s, const float
         float* const iq = s.buf(state::SC_IQ, (size_t)T * IDX_NH * IDX_DH);
         dense_mm(iq, L.idx_q, IDX_NH * IDX_DH, D, x, T);
         const float scale = 1.0f / std::sqrt((float)IDX_DH);
-        // Find the first selecting query in [0, T).
-        int t_first = 0;
-        while (t_first < T && (P0 + t_first + 1) / IDX_POOL <= IDX_TOPK) ++t_first;
-        const int n_sel = T - t_first;
-        // 1. RMS-norm + M-RoPE all selecting queries.
-        par_for(n_sel, [&](int i) {
-            const int t = t_first + i;
+        // Keep a work item per query so small verify batches use the whole pool.
+        par_dynamic(T, [&](int64_t ti, int) {
+            const int t = (int)ti;
             const int P = P0 + t;
+            const int nv = (P + 1) / IDX_POOL;
+            if (nv <= IDX_TOPK) return;
             float* q = iq + (size_t)t * IDX_NH * IDX_DH;
             float rc[ROPE_H], rs[ROPE_H];
             rope_cs(s.pos.data() + (size_t)P * 3, rc, rs);
@@ -1653,79 +1651,25 @@ attention_input attn_input(const layer_weights& L, int il, state& s, const float
                 rms_norm(q + h * IDX_DH, q + h * IDX_DH, L.idx_q_norm, IDX_DH);
                 rope(q + h * IDX_DH, rc, rs);
             }
-        });
-        // 2. Cache-tiled 4-query x 256-pool AVX-512 scoring: each pooled key is loaded once into
-        //    8 ZMM registers and reused across up to 4 queries x 4 heads (16x less idx_pool bandwidth).
-        constexpr int QB = 4;
-        constexpr int PB = 256;
-        const int n_qblk = (n_sel + QB - 1) / QB;
-        struct sel_scratch {
-            std::vector<float> scores[QB];
-            std::vector<int> idx;
-        };
-        static std::vector<sel_scratch> sbuf(pool().threads());
-        const float* const pool_base = s.idx_pool[a].data();
-        par_dynamic(n_qblk, [&](int64_t qb, int part) {
-            sel_scratch& sb = sbuf[part];
-            const int i0 = (int)qb * QB;
-            const int m = std::min(QB, n_sel - i0);
-            int nvs[QB] = {};
-            const float* qptrs[QB] = {};
-            int max_nv = 0;
-            for (int q = 0; q < m; ++q) {
-                const int t = t_first + i0 + q;
-                nvs[q] = (P0 + t + 1) / IDX_POOL;
-                qptrs[q] = iq + (size_t)t * IDX_NH * IDX_DH;
-                max_nv = std::max(max_nv, nvs[q]);
-                if ((int)sb.scores[q].size() < nvs[q]) sb.scores[q].resize(nvs[q]);
+            std::vector<float> score(nv);
+            for (int b = 0; b < nv; b++) {
+                const float* pk = s.idx_pool[a].data() + (size_t)b * IDX_DH;
+                float acc = 0.0f;
+                for (int h = 0; h < IDX_NH; h++) acc += std::max(0.0f, dot(q + h * IDX_DH, pk, IDX_DH));
+                score[b] = acc * scale;
             }
-            if ((int)sb.idx.size() < max_nv) sb.idx.resize(max_nv);
-
-            for (int b0 = 0; b0 < max_nv; b0 += PB) {
-                const int b1 = std::min(max_nv, b0 + PB);
-                for (int b = b0; b < b1; ++b) {
-                    const float* pk = pool_base + (size_t)b * IDX_DH;
-                    __m512 pv[IDX_DH / 16];
-                    for (int d = 0; d < IDX_DH / 16; ++d) pv[d] = _mm512_loadu_ps(pk + d * 16);
-                    for (int q = 0; q < m; ++q) {
-                        if (b >= nvs[q]) continue;
-                        const float* qt = qptrs[q];
-                        float acc = 0.0f;
-                        for (int h = 0; h < IDX_NH; ++h) {
-                            const float* qh = qt + h * IDX_DH;
-                            __m512 d0 = _mm512_mul_ps(pv[0], _mm512_loadu_ps(qh));
-                            __m512 d1 = _mm512_mul_ps(pv[1], _mm512_loadu_ps(qh + 16));
-                            for (int d = 2; d < IDX_DH / 16; d += 2) {
-                                d0 = _mm512_fmadd_ps(pv[d],     _mm512_loadu_ps(qh + d * 16), d0);
-                                d1 = _mm512_fmadd_ps(pv[d + 1], _mm512_loadu_ps(qh + d * 16 + 16), d1);
-                            }
-                            const float dp = _mm512_reduce_add_ps(_mm512_add_ps(d0, d1));
-                            if (dp > 0.0f) acc += dp;
-                        }
-                        sb.scores[q][b] = acc * scale;
-                    }
-                }
-            }
-
-            for (int q = 0; q < m; ++q) {
-                const int t = t_first + i0 + q;
-                const int P = P0 + t;
-                const int nv = nvs[q];
-                const float* sc = sb.scores[q].data();
-                int* idx = sb.idx.data();
-                for (int b = 0; b < nv; ++b) idx[b] = b;
-                std::nth_element(idx, idx + IDX_TOPK, idx + nv, [&](int u, int v) {
-                    return sc[u] != sc[v] ? sc[u] > sc[v] : u < v;
-                });
-                std::sort(idx, idx + IDX_TOPK);
-                std::vector<int>& p = sel[t];
-                p.reserve(IDX_DENSE);
-                for (int k = 0; k < IDX_TOPK; ++k) {
-                    const int base_p = idx[k] * IDX_POOL;
-                    for (int mm_i = 0; mm_i < IDX_POOL; ++mm_i) p.push_back(base_p + mm_i);
-                }
-                for (int j = nv * IDX_POOL; j <= P; ++j) p.push_back(j);
-            }
+            std::vector<int> idx(nv);
+            for (int b = 0; b < nv; b++) idx[b] = b;
+            std::nth_element(idx.begin(), idx.begin() + IDX_TOPK, idx.end(), [&](int u, int v) {
+                return score[u] != score[v] ? score[u] > score[v] : u < v;
+            });
+            idx.resize(IDX_TOPK);
+            std::sort(idx.begin(), idx.end());
+            std::vector<int>& p = sel[t];
+            p.reserve(IDX_DENSE);
+            for (int b : idx)
+                for (int m = 0; m < IDX_POOL; m++) p.push_back(b * IDX_POOL + m);
+            for (int j = nv * IDX_POOL; j <= P; j++) p.push_back(j);
         });
     }
     sp.lap("at_sel");
@@ -3269,6 +3213,11 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
         s.init_gpu();
         s.init_gpu_moe(has_host_moe);
     }
+    // A non-host layer can leave a shared-expert job in flight across the two chunks.
+    const bool pairable_moe = n > s.chunk && s.gmoe && s.gmoe_dual &&
+                              std::all_of(w_->layer, w_->layer + NL, [](const layer_weights& layer) {
+                                  return gpu_moe::supports(layer.host_moe);
+                              });
     s.gpu_used = false;
     s.gmoe_used = false;
     if (s.gpu) s.gpu->copy_us = s.gpu->wait_us = 0.0;
@@ -3279,10 +3228,13 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
             if (s.gpu && s.gpu_used && std::getenv("Q4M_GPU_ATTN_PROF"))
                 std::fprintf(stderr, "qwen4_moe: GPU attention copies %.2f ms, waits %.2f ms\n",
                              s.gpu->copy_us / 1000.0, s.gpu->wait_us / 1000.0);
-            if (s.gmoe && s.gmoe_used && std::getenv("Q4M_GPU_MOE_PROF"))
-                std::fprintf(stderr, "qwen4_moe: GPU MoE layers=%lld pack=%.1f ms gpu=%.1f ms wait=%.1f ms\n",
-                             (long long)s.gmoe->layers_run, s.gmoe->pack_us / 1000.0,
-                             s.gmoe->gpu_us / 1000.0, s.gmoe->wait_us / 1000.0);
+            if (s.gmoe && s.gmoe_used) {
+                if (std::getenv("Q4M_GPU_MOE_PROF"))
+                    std::fprintf(stderr, "qwen4_moe: GPU MoE layers=%lld pack=%.1f ms gpu=%.1f ms wait=%.1f ms\n",
+                                 (long long)s.gmoe->layers_run, s.gmoe->pack_us / 1000.0,
+                                 s.gmoe->gpu_us / 1000.0, s.gmoe->wait_us / 1000.0);
+                s.gmoe->trim();
+            }
         }
     } gpu_guard{s};
     for (int i = 0; i < n;) {
@@ -3293,7 +3245,7 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
                              !(imatrix_ && imatrix_->active) && !npu_checking() && !std::getenv("Q4M_TRACE") &&
                              !std::getenv("Q4M_ATTN_HEADS") &&
                              std::find(ids + i, ids + i + T + B, IMAGE_ID) == ids + i + T + B;
-        const bool pair_moe = pair_ok && s.gmoe && s.gmoe_dual && has_host_moe &&
+        const bool pair_moe = pair_ok && pairable_moe && s.gmoe && s.gmoe_dual &&
                               s.gmoe->worthwhile(T) && s.gmoe->worthwhile(B);
         const bool pair_attn = !pair_moe && pair_ok && s.gpu && s.gpu_dual &&
                                gpu_worthwhile(p, T) && gpu_worthwhile(p + T, B);
