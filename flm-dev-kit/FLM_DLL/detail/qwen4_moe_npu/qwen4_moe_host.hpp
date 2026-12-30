@@ -246,6 +246,8 @@ public:
     virtual ~mm_backend() = default;
     /// \brief a pass from row P0 starts: the device may have run something else since the last one
     virtual void begin(int P0) { (void)P0; }
+    /// \brief another chunk of the same prefill pass, with the overlay configuration still live
+    virtual void chunk_position(int P0) { (void)P0; }
     /// \brief a pass on another backend follows: end anything resident on the device
     virtual void idle() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
@@ -307,9 +309,11 @@ public:
     ///        [T][D]; the stacked matrices' rows) by the host meanwhile; proj_end() puts the device's rows into y
     virtual bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) { (void)out; (void)il; (void)x; (void)T; (void)host_rows; return false; }
     virtual void proj_end(bool out, int il, int T, float* y) { (void)out; (void)il; (void)T; (void)y; }
-    /// \brief o[T][QD] = the gated attention of T queries that see every key before them (qf[T][2 QD]: q normed and
-    ///        rotated | gate) over the bf16 caches kc, vc ([P0 + T][KVD]). false: no such path (o untouched)
-    virtual bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) { (void)qf; (void)kc; (void)vc; (void)P0; (void)T; (void)o; return false; }
+    /// \brief gated dense attention of T queries over the bf16 caches, writing heads [0, heads) in o[T][QD].
+    ///        qf[T][2 QD] holds rotated Q | gate. False leaves o untouched.
+    virtual bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, int heads = NH) {
+        (void)qf; (void)kc; (void)vc; (void)P0; (void)T; (void)o; (void)heads; return false;
+    }
     /// \brief an attn() of T queries is to come: what it needs set up may start meanwhile
     virtual void attn_ahead(int T) { (void)T; }
     /// \brief whether ple() runs the PLE block's products of a pass of T tokens (the pass then runs them in the block,
@@ -331,6 +335,11 @@ public:
     virtual bool gdn_layer(int il, const layer_weights& L, int P0, int T, const float* x,
                            float* ring, float* ssm, float* out) {
         (void)il; (void)L; (void)P0; (void)T; (void)x; (void)ring; (void)ssm; (void)out;
+        return false;
+    }
+    /// \brief NPU Q8_0 shared expert only (out[T][D] = sgate[t] * sh_out[t]) for GPU-routed host-MoE layers.
+    virtual bool moe_shared(int il, const float* x, int T, const float* sgate, float* out) {
+        (void)il; (void)x; (void)T; (void)sgate; (void)out;
         return false;
     }
 };
@@ -457,6 +466,8 @@ public:
 
     struct state;   // caches + the sequence position
 private:
+    void forward_pair(const int* ids, int A, int B, float* head, const inputs& in);
+    void forward_pair_moe(const int* ids, int A, int B, float* head, const inputs& in);
     float* tap_ = nullptr;
     std::unique_ptr<q4nx_file> file_;
     std::unique_ptr<weights> w_;

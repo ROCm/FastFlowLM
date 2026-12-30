@@ -32,6 +32,7 @@ public:
     /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full. P0: the
     ///        pass's first row (head_pass)
     void begin(int P0) override;
+    void chunk_position(int P0) override;
     void end() override;
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
     u16* hc_x(int T) override;
@@ -52,9 +53,10 @@ public:
     void moe_begin(int il, const float* x, int T) override;
     bool route_npu(int il, const float* x, int T, int* top, float* topw) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
+    bool moe_shared(int il, const float* x, int T, const float* sgate, float* out) override;
     /// \brief the attention kernel (attn_bfp16c.xclbin beside the overlay; qwen4_moe_attn_npu.hpp), on another
     ///        hw_context: the next product switches in full
-    bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) override;
+    bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, int heads) override;
     /// \brief Q4M_ATTN_PRESW (default 1): the switch to the attention's hw_context starts now (a run of one register
     ///        write), during the host's steps before attn(); attn() starts the switch back the same way
     void attn_ahead(int T) override;

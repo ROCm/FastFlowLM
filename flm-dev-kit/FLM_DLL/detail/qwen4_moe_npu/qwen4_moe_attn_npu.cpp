@@ -132,7 +132,7 @@ struct npu_attn::Impl {
     std::unique_ptr<buffer<u8>> qb, kvb;
     std::unique_ptr<buffer<u16>> ob;
     int q_rows = 0, kv_rows = 0;            // the buffers' rows (q: per head; kv: per part and kv head)
-    int seq_begin = -1, seq_rows = -1, seq_kv = -1;
+    int seq_begin = -1, seq_rows = -1, seq_kv = -1, seq_heads = -1;
     bool failed = false;
     // pre_switch(): its app (one write of RTP_WINDOW, which every run writes), a buffer for its arguments, the run
     std::unique_ptr<npu_app> pre_app;
@@ -153,7 +153,7 @@ struct npu_attn::Impl {
     }
 
     /// \brief the run's sequence (the kernel's host/seq_gen.hpp; q head h reads kv head h / (NH / NKV))
-    void gen_seq(int L_begin, int L) {
+    void gen_seq(int L_begin, int L, int heads) {
         npu_sequence* seq = app->seq();
         npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
         const int half_round = ROUND / 2;
@@ -167,7 +167,7 @@ struct npu_attn::Impl {
                 seq->rtp_write(tile, RTP_L_END, rounds);
                 seq->rtp_write(tile, RTP_WINDOW, window);
             }
-        for (int group = 0; group < NH / CU; group++) {
+        for (int group = 0; group < heads / CU; group++) {
             const int kvh = group * CU / (NH / NKV);
             for (int round = 0; round < rounds; round++) {
                 const int lq = L_begin + round * ROUND;
@@ -236,10 +236,11 @@ void npu_attn::pre_switch() {
     P.pre->start();
 }
 
-bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o,
+bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, int heads,
                    const std::function<void()>& done, bool cold) {
     Impl& P = *p_;
-    if (P.failed || T <= 0) return false;
+    if (P.failed || T <= 0 || heads <= 0 || heads > NH || heads % CU) return false;
+    const int kv_heads = (heads + NH / NKV - 1) / (NH / NKV);
     static const bool prof = std::getenv("Q4M_ATTN_PROF") != nullptr;
     static double acc[5];
     static int calls;
@@ -268,7 +269,7 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
     // q [head][L / 16] tiles; the rows past T zero
     u8* const qt = P.qb->data();
     const size_t q_head = (size_t)L * ROW_B;
-    par_for((int64_t)NH * (L / 16), [&](int64_t i) {
+    par_for((int64_t)heads * (L / 16), [&](int64_t i) {
         const int h = (int)(i / (L / 16)), r0 = (int)(i % (L / 16)) * 16;
         u8* const out = qt + h * q_head;
         for (int r = r0; r < r0 + 16; r++) {
@@ -287,7 +288,7 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
     u8* const kvt = P.kvb->data();
     const int end = P0 + T;
     const int groups = need / 16;
-    par_for((int64_t)NKV * groups, [&](int64_t i) {
+    par_for((int64_t)kv_heads * groups, [&](int64_t i) {
         const int h = (int)(i / groups), t0 = (int)(i % groups) * 16;
         u8* const k_out = kvt + (size_t)h * P.kv_rows * ROW_B;
         u8* const v_out = kvt + (size_t)(NKV + h) * P.kv_rows * ROW_B;
@@ -330,16 +331,19 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         }
     });
     lap(1);
-    if (P.seq_begin != P0 || P.seq_rows != L || P.seq_kv != P.kv_rows) {
-        P.gen_seq(P0, L);
+    if (P.seq_begin != P0 || P.seq_rows != L || P.seq_kv != P.kv_rows || P.seq_heads != heads) {
+        P.gen_seq(P0, L, heads);
         P.seq_begin = P0;
         P.seq_rows = L;
         P.seq_kv = P.kv_rows;
+        P.seq_heads = heads;
     }
-    P.qb->sync_to_device_bytes((size_t)NH * L * ROW_B);
-    if (need < P.kv_rows) {
+    P.qb->sync_to_device_bytes((size_t)heads * L * ROW_B);
+    if (need < P.kv_rows || kv_heads < NKV) {
         const size_t head_b = (size_t)P.kv_rows * ROW_B, used_b = (size_t)need * ROW_B;
-        for (int s = 0; s < 2 * NKV; s++) P.kvb->sync_range_to_device_exact((size_t)s * head_b, used_b);
+        for (int p = 0; p < 2; p++)
+            for (int h = 0; h < kv_heads; h++)
+                P.kvb->sync_range_to_device_exact((size_t)(p * NKV + h) * head_b, used_b);
     } else {
         P.kvb->sync_to_device();
     }
@@ -378,7 +382,8 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         const float* g = qf + (size_t)t * 2 * QD + QD;
         float* ot = o + (size_t)t * QD;
         const u16* yt = y + (size_t)t * QD;
-        for (int i = 0; i < QD; i += 16) _mm512_storeu_ps(ot + i, _mm512_mul_ps(load_bf16x16(yt + i), sigmoid16(_mm512_loadu_ps(g + i))));
+        for (int i = 0; i < heads * DH; i += 16)
+            _mm512_storeu_ps(ot + i, _mm512_mul_ps(load_bf16x16(yt + i), sigmoid16(_mm512_loadu_ps(g + i))));
     });
     lap(4);
     if (prof && ++calls % 10 == 0)

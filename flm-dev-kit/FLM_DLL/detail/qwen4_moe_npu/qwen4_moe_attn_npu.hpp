@@ -32,8 +32,9 @@ public:
 
     /// \brief o[t][QD] (t < T) = gate * softmax(q k^T / 16) v over keys 0 .. P0 + t of the bf16 caches kc, vc
     ///        ([P0 + T][KVD]); qf: [T][2 QD] (q normed and rotated | gate). false: not run (o untouched)
+    ///        heads: stop at this head (a multiple of 4); only those output columns are written.
     ///        done (if set): called once the device's run completed, before the host reads its output
-    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o,
+    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, int heads,
              const std::function<void()>& done = {}, bool cold = true);
     /// \brief start a run of one register write (the next run rewrites it): the hw_context switch happens meanwhile;
     ///        run() waits for it
