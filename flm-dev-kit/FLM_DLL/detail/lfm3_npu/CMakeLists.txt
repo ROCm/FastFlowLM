@@ -11,6 +11,9 @@ set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Before CMAKE_GENERATOR_PLATFORM is set: FindOpenMP's try_compile passes it on, and Ninja rejects it.
+find_package(OpenMP)
+
 # Force x64 architecture on Windows
 if(WIN32)
     set(CMAKE_GENERATOR_PLATFORM x64)
@@ -107,7 +110,6 @@ target_compile_definitions(lfm3_npu PUBLIC
 )
 
 # Enhanced compiler options for AVX-512 + OpenMP
-find_package(OpenMP)
 target_compile_options(lfm3_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2 -fopenmp>
