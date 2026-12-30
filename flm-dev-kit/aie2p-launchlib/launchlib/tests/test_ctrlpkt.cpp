@@ -247,6 +247,15 @@ int main(int argc, char **argv) {
     if (sync != ops.end())
       ops.erase(sync);
     expect("a Sync missing", check(apps, cps, c, t, ops, t.cp.packets, t.cp.packet_arg));
+    // An arrival MaskPoll gone (route restore / marker clear runs before arrival is confirmed).
+    ops = t.cp.ops;
+    auto poll = std::find_if(ops.begin(), ops.end(), [](const txn::Op &op) { return std::holds_alternative<txn::MaskPoll>(op); });
+    CHECK(poll != ops.end());
+    if (poll != ops.end())
+      ops.erase(poll);
+    const auto pe = check(apps, cps, c, t, ops, t.cp.packets, t.cp.packet_arg);
+    expect("an arrival MaskPoll missing", pe);
+    CHECK(any_has(pe, "arrived") || any_has(pe, "awaited"));
     // A TXN write into a switch register of the first chain's lane, before its Sync.
     const int push = first_push(t.cp.ops);
     const ctrlpkt::Lane *lane = push < 0 ? nullptr

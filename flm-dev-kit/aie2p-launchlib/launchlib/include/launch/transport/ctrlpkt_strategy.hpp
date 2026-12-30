@@ -36,12 +36,19 @@
 //            app is in the shim (an app stream through a toggled mem or core
 //            switch would take lane routes once its DMA runs); else TXN writes
 //            as TxnStrategy, after the toggles go back.
+//   arrive   Sync only says the shim DMA sent the last word, not that every
+//            packet reached its tile's TILE_CTRL. Before the first chain, an
+//            unused lock of each tile receiving packets is zeroed; the last
+//            chain appends a packet writing kArrivalMark (42) to that lock;
+//            after the last Sync, MaskPoll waits for every marker and Write32
+//            clears it back to 0.
 //   TXN      the toggles back to the app's values
 //
 // load_program(k): the lanes' registers (with CtrlPktOptions::rewrite_lanes,
 // and the lane's mux bit; else only the toggles) to lane values, per lane
-// column one chain of Core_Control 2, the program, Core_Control 0, 1 per core
-// row (one broadcast chunk when the rows are equal), Sync, the toggles back.
+// column one chain of Core_Control 2, the program, Core_Control 0, 1 and the
+// arrival marker per core row (one broadcast chunk when the rows are equal),
+// Sync, arrival MaskPoll + clear, the toggles back.
 //
 // A column without a lane, or with fewer free shim BDs than its chains need
 // (the sequence's own BDs are not touched), loads with TXN writes as in
@@ -129,8 +136,27 @@ public:
 
     // Chain A, and what goes by TXN writes meanwhile or after it.
     std::vector<txn::Op> late;
+    std::map<int, std::vector<Chunk>> chains_a, chains_b;
     for (const auto &[col, c] : cols)
-      send(k, c, chain_a(k, c, late));
+      chains_a[col] = chain_a(k, c, late);
+    const bool has_chain_b = !cols.empty() && opts_.starts_by_packet && plan.shim_only_toggles;
+    std::vector<uint32_t> markers;
+    if (has_chain_b) {
+      for (const auto &[col, c] : cols) {
+        chains_b[col] = chain_b(k, c);
+        std::set<int> rows = rows_of(*c.lane, chains_a[col]);
+        const std::set<int> rb = rows_of(*c.lane, chains_b[col]);
+        rows.insert(rb.begin(), rb.end());
+        mark_chain(c, chains_b[col], rows, markers);
+      }
+    } else {
+      for (const auto &[col, c] : cols)
+        mark_chain(c, chains_a[col], rows_of(*c.lane, chains_a[col]), markers);
+    }
+    for (uint32_t a : markers)
+      k.ops.push_back(txn::Write32{a, 0});
+    for (const auto &[col, c] : cols)
+      send(k, c, chains_a[col]);
     for (auto member : {&TileInit::program, &TileInit::data})
       for (const auto &[tile, init] : p.tiles)
         if (!by_packet(tile) || (member == &TileInit::data && tile.kind() == hw::Kind::mem && !opts_.memtile_data))
@@ -152,12 +178,12 @@ public:
             k.ops.push_back(w);
     for (const auto &[col, c] : cols)
       sync(k, c);
-    k.ops.insert(k.ops.end(), late.begin(), late.end());
 
-    // The starts.
-    if (!cols.empty() && opts_.starts_by_packet && plan.shim_only_toggles) {
+    // The starts, arrival wait, and route restore.
+    if (has_chain_b) {
+      k.ops.insert(k.ops.end(), late.begin(), late.end());
       for (const auto &[col, c] : cols)
-        send(k, c, chain_b(k, c));
+        send(k, c, chains_b[col]);
       for (const auto &[tile, init] : p.tiles)
         if (!by_packet(tile))
           for (const txn::Write32 &w : starts_of(init))
@@ -167,8 +193,11 @@ public:
           core_start(k.ops, core);
       for (const auto &[col, c] : cols)
         sync(k, c);
+      await_markers(k, markers);
       restore(k, plan);
     } else {
+      await_markers(k, markers);
+      k.ops.insert(k.ops.end(), late.begin(), late.end());
       restore(k, plan);
       for (const auto &[tile, init] : p.tiles)
         for (const txn::Write32 &w : starts_of(init))
@@ -199,6 +228,8 @@ public:
           lane[off] = plan.load_map.at(t).at(off);
         write_runs(k.ops, t, lane);
       }
+    std::map<int, std::vector<Chunk>> chains;
+    std::vector<uint32_t> markers;
     for (const auto &[col, c] : cols) {
       std::map<int, std::vector<ctrlpkt::Write>> rows;
       for (int row = hw::kFirstCoreRow; row <= c.lane->top; ++row) {
@@ -215,8 +246,13 @@ public:
         w.push_back({hw::kCoreControl, {0}});
         w.push_back({hw::kCoreControl, {hw::kCoreEnable}});
       }
-      send(k, c, per_row_or_broadcast(*c.lane, rows));
+      chains[col] = per_row_or_broadcast(*c.lane, rows);
+      mark_chain(c, chains[col], rows_of(*c.lane, chains[col]), markers);
     }
+    for (uint32_t a : markers)
+      k.ops.push_back(txn::Write32{a, 0});
+    for (const auto &[col, c] : cols)
+      send(k, c, chains[col]);
     for (const Tile &core : p.cores())
       if (!cols.count(core.col)) {
         core_hold(k.ops, core);
@@ -226,15 +262,20 @@ public:
       }
     for (const auto &[col, c] : cols)
       sync(k, c);
+    await_markers(k, markers);
     for (const auto &[t, m] : plan.toggles)
       if (cols.count(t.col))
         write_runs(k.ops, t, m);
   }
 
 private:
+  /// 6-bit lock value written by the arrival marker packet (not 0 and not kLockMax = 63).
+  static constexpr uint32_t kArrivalMark = 42;
+
   struct Column {
     const ctrlpkt::Lane *lane = nullptr;
-    std::vector<uint32_t> bds; ///< free shim BDs, highest first
+    std::vector<uint32_t> bds;         ///< free shim BDs, highest first
+    std::map<int, uint32_t> marker_off; ///< row (1..top) -> unused lock tile offset
   };
   struct Chunk {
     uint32_t id;
@@ -319,27 +360,148 @@ private:
     return rest.empty();
   }
 
+  /// Highest lock offset of `t` that neither `p` nor `seq` uses, or nullopt.
+  static std::optional<uint32_t> marker_lock(const Package &p, Tile t, const std::set<uint32_t> &seq) {
+    const hw::Bank bank = hw::locks(t.kind());
+    auto it = p.tiles.find(t);
+    for (int i = (int)bank.count - 1; i >= 0; --i) {
+      const uint32_t off = bank.at((uint32_t)i);
+      const uint32_t a = t.addr(off);
+      if (seq.count(a) || p.declared_locks.count(a) || p.waits.count(a))
+        continue;
+      bool named = false;
+      for (const auto &[_, lk] : p.lock_names)
+        if (lk.tile == t && lk.id == (uint32_t)i) {
+          named = true;
+          break;
+        }
+      if (named)
+        continue;
+      if (it != p.tiles.end()) {
+        auto li = it->second.locks.find(off);
+        if (li != it->second.locks.end() && li->second != 0)
+          continue;
+      }
+      return off;
+    }
+    return std::nullopt;
+  }
+
+  /// Every row targeted by at least one chunk in `chunks`.
+  static std::set<int> rows_of(const ctrlpkt::Lane &l, const std::vector<Chunk> &chunks) {
+    std::set<int> out;
+    for (const Chunk &ch : chunks) {
+      if (ch.id == ctrlpkt::kMemId)
+        out.insert(1);
+      else if (ch.id == ctrlpkt::kBroadcastId)
+        for (int r = hw::kFirstCoreRow; r <= l.top; ++r)
+          out.insert(r);
+      else if (ch.id >= ctrlpkt::row_id(hw::kFirstCoreRow))
+        out.insert(hw::kFirstCoreRow + (int)(ch.id - ctrlpkt::row_id(hw::kFirstCoreRow)));
+    }
+    return out;
+  }
+
+  /// Append arrival-marker writes to `chunks` for every row in `rows` and record
+  /// their array addresses in `markers`.
+  static void mark_chain(const Column &c, std::vector<Chunk> &chunks, const std::set<int> &rows,
+                         std::vector<uint32_t> &markers) {
+    if (rows.empty())
+      return;
+    const int col = c.lane->col;
+    if (rows.count(1)) {
+      const uint32_t off = c.marker_off.at(1);
+      Chunk *mem = nullptr;
+      for (auto it = chunks.rbegin(); it != chunks.rend(); ++it)
+        if (it->id == ctrlpkt::kMemId) {
+          mem = &*it;
+          break;
+        }
+      if (mem)
+        mem->writes.push_back({off, {kArrivalMark}});
+      else
+        chunks.push_back({ctrlpkt::kMemId, hw::Kind::mem, {{off, {kArrivalMark}}}});
+      markers.push_back(hw::address(col, 1, off));
+    }
+    std::set<int> core_rows;
+    for (int r : rows)
+      if (r >= hw::kFirstCoreRow)
+        core_rows.insert(r);
+    if (!core_rows.empty()) {
+      Chunk *last_core = nullptr;
+      for (auto it = chunks.rbegin(); it != chunks.rend(); ++it)
+        if (it->id != ctrlpkt::kMemId) {
+          last_core = &*it;
+          break;
+        }
+      const int ncore = c.lane->top - hw::kFirstCoreRow + 1;
+      bool can_broadcast = last_core && last_core->id == ctrlpkt::kBroadcastId && (int)core_rows.size() == ncore;
+      const uint32_t first_off = c.marker_off.at(*core_rows.begin());
+      if (can_broadcast)
+        for (int r : core_rows)
+          if (c.marker_off.at(r) != first_off)
+            can_broadcast = false;
+      if (can_broadcast) {
+        last_core->writes.push_back({first_off, {kArrivalMark}});
+      } else {
+        for (int r : core_rows) {
+          const uint32_t off = c.marker_off.at(r);
+          const uint32_t rid = ctrlpkt::row_id(r);
+          Chunk *row_ch = nullptr;
+          for (auto it = chunks.rbegin(); it != chunks.rend(); ++it)
+            if (it->id == rid) {
+              row_ch = &*it;
+              break;
+            }
+          if (row_ch)
+            row_ch->writes.push_back({off, {kArrivalMark}});
+          else
+            chunks.push_back({rid, hw::Kind::core, {{off, {kArrivalMark}}}});
+        }
+      }
+      for (int r : core_rows)
+        markers.push_back(hw::address(col, r, c.marker_off.at(r)));
+    }
+  }
+
+  static void await_markers(KernelContext &k, const std::vector<uint32_t> &markers) {
+    for (uint32_t a : markers)
+      k.ops.push_back(txn::MaskPoll{a, kArrivalMark, hw::kLockMax});
+    for (uint32_t a : markers)
+      k.ops.push_back(txn::Write32{a, 0});
+  }
+
   /// The lane columns that load by packet in this kernel, with their shim BDs.
   std::map<int, Column> packet_columns(const KernelContext &k) {
     std::map<int, Column> out;
     if (k.free_arg < 0 || !k.run)
       return out;
+    const std::set<uint32_t> seq = sequence_words(k);
     for (const ctrlpkt::Lane &l : plan_of(*k.run).lanes) {
       const int ncore = std::max(0, l.top - hw::kFirstCoreRow + 1);
       const size_t need = (size_t)ncore + 2;
       const std::set<uint32_t> used = used_shim_bds(k, l.col);
-      Column c{&l, {}};
+      Column c{&l, {}, {}};
       for (int bd = (int)hw::bds(hw::Kind::shim).count - 1; bd >= 0 && c.bds.size() < need; --bd)
         if (!used.count((uint32_t)bd))
           c.bds.push_back((uint32_t)bd);
       if (c.bds.size() < need)
         continue;
       // A program-only kernel writes the program by packet only: it must all fit.
+      // Every tile of the lane must also have an unused lock for the arrival marker.
       bool ok = true;
-      for (int row = hw::kFirstCoreRow; row <= l.top; ++row) {
-        auto it = k.run->tiles.find(Tile{l.col, row});
-        if (it != k.run->tiles.end() && !all_packets(hw::Kind::core, it->second.program))
+      for (int row = hw::kMemRows; row <= l.top; ++row) {
+        const Tile t{l.col, row};
+        auto m = marker_lock(*k.run, t, seq);
+        if (!m)
           ok = false;
+        else
+          c.marker_off[row] = *m;
+        if (row >= hw::kFirstCoreRow) {
+          auto it = k.run->tiles.find(t);
+          if (it != k.run->tiles.end() && !all_packets(hw::Kind::core, it->second.program))
+            ok = false;
+        }
       }
       if (ok)
         out.emplace(l.col, std::move(c));

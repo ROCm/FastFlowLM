@@ -27,7 +27,10 @@
 //   ordering  a TXN write between a push and the column's Sync into a register
 //             the chain writes, or one of the lane's switch registers (other
 //             than through the push of a new chain); a chain never synced;
-//             two chains on one column without a Sync between them.
+//             two chains on one column without a Sync between them; a TXN write
+//             into a lane switch register or a tile's packet-written register
+//             before a MaskPoll confirms the tile's last packet has arrived;
+//             or any tile whose packets are never awaited by MaskPoll.
 //   end state every word the TXN kernel leaves equals the control-packet
 //             kernel's, but for: the lane's residents (switch registers of
 //             `final_routes` the app does not set), the lane's DMA bit of a shim
@@ -104,9 +107,21 @@ void replay(Replay &st, const Package *run, const Plan *plan, bool memtile_data,
     int ch;
     sw::AddrSet writes; ///< what the chain writes
     sw::AddrSet lane;   ///< the switch registers of the lane
+    std::map<Tile, sw::AddrSet> tile_writes;
+    std::map<Tile, std::pair<uint32_t, uint32_t>> last_write; ///< last single-word packet (0,0 if multi-word)
+    std::map<uint32_t, uint32_t> before;                      ///< value before this chain wrote the address
+  };
+  struct TileFlight {
+    sw::AddrSet writes;
+    uint32_t last_addr = 0, last_val = 0;
+    bool changed = false;
+  };
+  struct Unawaited {
+    sw::AddrSet lane;
+    std::map<Tile, TileFlight> tiles;
   };
   std::map<int, Pending> pending;     // column -> its chain, until the Sync
-  sw::AddrSet raced;                  // written by a chain already synced
+  std::map<int, Unawaited> unawaited; // column -> synced tiles not yet confirmed arrived by MaskPoll
   std::map<uint32_t, uint32_t> patch; // BD address field -> packet offset (bytes)
   for (size_t at = 0; at < ops.size(); ++at) {
     const txn::Op &op = ops[at];
@@ -121,8 +136,36 @@ void replay(Replay &st, const Package *run, const Plan *plan, bool memtile_data,
     if (const auto *s = std::get_if<txn::Sync>(&op)) {
       auto p = pending.find((int)s->col);
       if (p != pending.end() && s->row == 0 && s->dir == (uint32_t)hw::Dir::mm2s && (int)s->channel == p->second.ch) {
-        raced.insert(p->second.writes);
+        Unawaited &u = unawaited[(int)s->col];
+        u.lane.insert(p->second.lane);
+        for (const auto &[t, tw] : p->second.tile_writes) {
+          TileFlight &tf = u.tiles[t];
+          tf.writes.insert(tw);
+          const auto [la, lv] = p->second.last_write[t];
+          tf.last_addr = la;
+          tf.last_val = lv;
+          tf.changed = la != 0 && p->second.before.at(la) != lv;
+        }
         pending.erase(p);
+      }
+      continue;
+    }
+    if (const auto *m = std::get_if<txn::MaskPoll>(&op)) {
+      if ((cp.get(m->addr) & m->mask) != m->value)
+        fail(std::format("{}: MaskPoll of {:#010x} for {:#x} (mask {:#x}) sees {:#x}", where(), m->addr, m->value,
+                         m->mask, cp.get(m->addr)));
+      for (auto it = unawaited.begin(); it != unawaited.end();) {
+        for (auto ti = it->second.tiles.begin(); ti != it->second.tiles.end();) {
+          const TileFlight &tf = ti->second;
+          if (tf.changed && tf.last_addr == m->addr && (tf.last_val & m->mask) == m->value)
+            ti = it->second.tiles.erase(ti);
+          else
+            ++ti;
+        }
+        if (it->second.tiles.empty())
+          it = unawaited.erase(it);
+        else
+          ++it;
       }
       continue;
     }
@@ -238,9 +281,15 @@ void replay(Replay &st, const Package *run, const Plan *plan, bool memtile_data,
                 fail(std::format("{}: a packet into the program of {} while its core runs", where(), t.describe()));
               for (size_t i = 0; i < k.words.size(); ++i) {
                 const uint32_t a = t.addr(k.offset + 4 * (uint32_t)i);
+                p.before.try_emplace(a, cp.get(a));
                 cp.write(a, k.words[i]);
                 p.writes.insert(a);
+                p.tile_writes[t].insert(a);
               }
+              if (k.words.size() == 1)
+                p.last_write[t] = {t.addr(k.offset), k.words[0]};
+              else
+                p.last_write[t] = {0, 0};
             }
           }
           const uint32_t w7 = cp.get(ba + 28);
@@ -252,15 +301,25 @@ void replay(Replay &st, const Package *run, const Plan *plan, bool memtile_data,
         continue;
       }
     }
-    // A TXN write into a word a synced chain wrote: the packets may be in flight.
+    // A TXN write into a lane switch or a word a synced chain wrote before arrival is confirmed.
     for (uint32_t a : txn::written(op))
-      if (raced.count(a))
-        fail(std::format("{}: a write of {:#010x} that a synced chain also wrote (the packets may be in flight)",
-                         where(), a));
+      for (const auto &[col, u] : unawaited) {
+        if (u.lane.count(a))
+          fail(std::format("{}: a write of {:#010x} into column {}'s lane before its packets have arrived ({} tile(s) "
+                           "unawaited)",
+                           where(), a, col, u.tiles.size()));
+        for (const auto &[t, tf] : u.tiles)
+          if (tf.writes.count(a))
+            fail(std::format("{}: a write of {:#010x} that a synced chain also wrote before {}'s packets arrived (the "
+                             "packets may be in flight)",
+                             where(), a, t.describe()));
+      }
     apply(cp, op);
   }
   for (const auto &[col, p] : pending)
     fail(std::format("column {}'s chain is never synced", col));
+  for (const auto &[col, u] : unawaited)
+    fail(std::format("column {}'s packets to {} tile(s) are never awaited", col, u.tiles.size()));
 }
 
 struct CheckInput {
