@@ -159,6 +159,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--asr-expected-key", default="",
                         help="Row of asr_eval/expected.json to check WER against, "
                              "e.g. linux-hrx (default: none, core checks only).")
+    parser.add_argument("--switch-arrival-canary", action="store_true",
+                        help="Run the column-4-last control-packet switch arrival canary on qwen3.5:4b "
+                             "even on the pr tier (changes touching aie2p-launchlib or switches).")
     parser.add_argument("--pressure-day", type=int, default=None, choices=range(7),
                         help="Override UTC weekday (0=Mon..6=Sun) for nightly pressure rotation "
                              "and Sunday weekly soak (default: today's UTC weekday).")
@@ -432,7 +435,8 @@ def main(argv=None) -> int:
                   model_extensions=args.model_extension, sensitive=args.sensitive,
                   mq_live=args.mq_live == "true", primary=args.primary_variant,
                   case_tiers=args.case_tiers == "on",
-                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()))
+                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()),
+                  switch_arrival_canary=args.switch_arrival_canary)
     ctx.asr_full = args.asr_full or args.tier == "full"
     if args.asr_full:
         # A change to speech recognition runs every asr case, the full tier's too.

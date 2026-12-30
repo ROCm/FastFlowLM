@@ -88,6 +88,9 @@ outputs:
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
     value: ${{ steps.changes.outputs.asr_full }}
+  switch-arrival-canary:
+    description: '"true" when aie2p-launchlib or control-packet switches changed, so the column-4-last NPU arrival canary runs on PRs.'
+    value: ${{ steps.changes.outputs.switch_arrival_canary }}
   suites:
     description: >
       "all", "none" when only oga-hipep code or GPU catalog entries changed or

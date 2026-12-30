@@ -723,6 +723,7 @@ jobs:
       one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
       kernel-models: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.kernel-models || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
+      switch-arrival-canary: ${{ steps.detect.outputs.switch-arrival-canary }}
       # The weekly run tests no product suite (see the top): its packages
       # get the install tests alone.
       tier: ${{ steps.packaging.outputs.weekly == 'true' && 'install' || steps.detect.outputs.tier }}
@@ -3576,6 +3577,7 @@ jobs:
           panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
+          switch-arrival-canary: ${{ needs.changes.outputs.switch-arrival-canary }}
           asr-expected-key: linux
           primary-variant: "true"
           api-modules: ${{ needs.changes.outputs.api-modules }}
@@ -3709,6 +3711,7 @@ jobs:
           panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
+          switch-arrival-canary: ${{ needs.changes.outputs.switch-arrival-canary }}
           asr-expected-key: linux-hrx
           sensitive: runtime
           # A pull request's pressure fails fast (see test-lin-xrt-portable).
@@ -4358,6 +4361,7 @@ jobs:
           panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
+          switch-arrival-canary: ${{ needs.changes.outputs.switch-arrival-canary }}
           asr-expected-key: windows
           api-modules: ${{ needs.changes.outputs.api-modules }}
           # No pressure hammer in the chat part on a pull request from a
@@ -4711,6 +4715,7 @@ jobs:
           panel: ${{ needs.changes.outputs.test-models-list == '' && needs.changes.outputs.panel || '' }}
           models: ${{ needs.changes.outputs.test-models || inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
+          switch-arrival-canary: ${{ needs.changes.outputs.switch-arrival-canary }}
           asr-expected-key: windows-hrx
           # No pressure hammer in the chat part, and a pull request's
           # fail-fast, as in test-win-xrt. The models the change adds or

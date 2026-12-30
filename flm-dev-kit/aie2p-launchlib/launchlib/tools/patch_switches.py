@@ -157,7 +157,9 @@ def reorder(txn, arg, order):
 
 
 def read(path):
-    b = open(path, "rb").read(); i = b.index(b"END\n"); lines = b[:i].decode().split("\n")[:-1]; pos = i + 4; out = []
+    with open(path, "rb") as fh:
+        b = fh.read()
+    i = b.index(b"END\n"); lines = b[:i].decode().split("\n")[:-1]; pos = i + 4; out = []
     for l in lines[1:]:
         f = l.split(); t, k = int(f[-2]), int(f[-1]); out.append((f[0], int(f[1]), b[pos:pos + t], b[pos + t:pos + t + k], f[1:-2])); pos += t + k
     if pos != len(b): raise ValueError("bytes left over")

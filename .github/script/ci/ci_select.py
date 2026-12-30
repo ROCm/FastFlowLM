@@ -690,6 +690,12 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             return d
 
     units = changes.load_build_units(root)
+    if any(
+        (f.startswith("flm-dev-kit/aie2p-launchlib/") or "switches/" in f or f.endswith(".switches"))
+        and not changes.is_non_code(f)
+        for f in files
+    ):
+        d.switch_arrival_canary = True
     bench = next((f for f in files if changes.is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench

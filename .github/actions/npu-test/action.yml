@@ -74,6 +74,10 @@ inputs:
     description: '"true" to run the whole ASR evaluation set on the pr tier.'
     required: false
     default: "false"
+  switch-arrival-canary:
+    description: '"true" to run the column-4-last control-packet switch arrival canary on qwen3.5:4b on the pr tier.'
+    required: false
+    default: "false"
   asr-expected-key:
     description: Row of asr_eval/expected.json to check WER against (linux, linux-hrx, windows, windows-hrx).
     required: false
@@ -334,6 +338,7 @@ runs:
         MAX_MODEL_GB: ${{ inputs.max-model-gb || '0' }}
         MODEL_EXTENSION: ${{ inputs.model-extension }}
         ASR_FULL: ${{ inputs.asr-full }}
+        SWITCH_ARRIVAL_CANARY: ${{ inputs.switch-arrival-canary }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
         SENSITIVE: ${{ inputs.sensitive }}
@@ -361,6 +366,7 @@ runs:
               --max-model-gb "${MAX_MODEL_GB}" --asr-expected-key "${ASR_KEY}"
               --output-dir "${GITHUB_WORKSPACE}/npu-test-results/${LABEL}")
         [ "${ASR_FULL}" = "true" ] && args+=(--asr-full)
+        [ "${SWITCH_ARRIVAL_CANARY}" = "true" ] && args+=(--switch-arrival-canary)
         [ -n "${MODEL_EXTENSION}" ] && args+=(--model-extension "${MODEL_EXTENSION}")
         # Passed only when set, so a harness-dir from before these options still runs.
         [ -n "${SENSITIVE}" ] && args+=(--sensitive "${SENSITIVE}")
@@ -417,6 +423,7 @@ runs:
         MAX_MODEL_GB: ${{ inputs.max-model-gb || '0' }}
         MODEL_EXTENSION: ${{ inputs.model-extension }}
         ASR_FULL: ${{ inputs.asr-full }}
+        SWITCH_ARRIVAL_CANARY: ${{ inputs.switch-arrival-canary }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
         SENSITIVE: ${{ inputs.sensitive }}
@@ -453,6 +460,7 @@ runs:
                      "--backend=$env:BACKEND", "--max-model-gb=$env:MAX_MODEL_GB",
                      "--asr-expected-key=$env:ASR_KEY", "--output-dir=$outDir")
         if ($env:ASR_FULL -eq 'true') { $cmdArgs += '--asr-full' }
+        if ($env:SWITCH_ARRIVAL_CANARY -eq 'true') { $cmdArgs += '--switch-arrival-canary' }
         if ($env:MODEL_EXTENSION) {
           $cmdArgs += "--model-extension=$env:MODEL_EXTENSION"
         }
