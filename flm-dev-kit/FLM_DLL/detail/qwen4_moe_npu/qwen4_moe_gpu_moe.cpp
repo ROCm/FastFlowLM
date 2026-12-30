@@ -101,6 +101,12 @@ bool fake_fail() {
     return at > 0 && ++calls == at;
 }
 
+bool fake_finish_fail() {
+    static const int at = std::getenv("Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT") ? std::atoi(std::getenv("Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT")) : 0;
+    static std::atomic<int> calls{0};
+    return at > 0 && ++calls == at;
+}
+
 }  // namespace
 
 gpu_moe_policy gpu_moe_policy::for_cus(int physical_cus, int wgp_count, int arch_major, int arch_minor, bool integrated) {
@@ -771,6 +777,12 @@ bool gpu_moe::finish(float* out) {
     wait_us += now_us() - t0;
     if (!P.job.ok) {
         error_ = P.job.err.empty() ? "GPU MoE execution failed" : P.job.err;
+        poisoned_ = true;
+        return false;
+    }
+    // Inject only after the worker has completed, before exposing its output to the caller.
+    if (fake_finish_fail()) {
+        error_ = "Q4M_FAKE_GPU_MOE_FAIL_FINISH_AT";
         poisoned_ = true;
         return false;
     }
