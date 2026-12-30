@@ -285,7 +285,8 @@ class Context:
                  verbose: bool = False,
                  model_extensions: list[str] | None = None,
                  sensitive: tuple = (), mq_live: bool = False, primary: bool = False,
-                 case_tiers: bool = True, core_only_models: tuple = ()):
+                 case_tiers: bool = True, core_only_models: tuple = (),
+                 switch_arrival_canary: bool = False):
         self.flm_bin = flm_bin
         self.label = label
         self.tier = tier
@@ -304,6 +305,7 @@ class Context:
         # API test modules the change touches (--api-modules): the api suite
         # runs every case of theirs but the manual ones (suites/api.py).
         self.api_modules: list[str] = []
+        self.switch_arrival_canary = switch_arrival_canary
         self.ran_once: set[tuple[str, str]] = set()
         self.deselected: list[dict] = []
         self.plan = plan

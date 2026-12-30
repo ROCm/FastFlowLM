@@ -2926,6 +2926,7 @@ class Decision:
     # for the models in kernel_models and kernel_outputs (KernelIndex.sizes).
     kernel_sizes: dict = field(default_factory=dict)
     asr_full: bool = False
+    switch_arrival_canary: bool = False
     # None: every suite. Otherwise the suites every changed file is scoped to.
     suites: Optional[set] = field(default_factory=set)
     # A changed file reaches an oga-hipep model (every suite running does too).
@@ -3700,6 +3701,7 @@ class Decision:
                 "one_model_families": ",".join(sorted(self.one_model_families())),
                 "kernel_models": self.kernel_models_value(),
                 "asr_full": str(self.asr_full).lower(),
+                "switch_arrival_canary": str(self.switch_arrival_canary).lower(),
                 # No product suite when no product code changed, even if the
                 # portable packages build with staged dev-kit files (whose
                 # own selection devkit_stage.py adds).
@@ -5849,6 +5851,12 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             return d
 
     units = load_build_units(root)
+    if any(
+        (f.startswith("flm-dev-kit/aie2p-launchlib/") or "switches/" in f or f.endswith(".switches"))
+        and not is_non_code(f)
+        for f in files
+    ):
+        d.switch_arrival_canary = True
     bench = next((f for f in files if is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench

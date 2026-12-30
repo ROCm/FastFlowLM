@@ -587,8 +587,34 @@ class RealTree(unittest.TestCase):
     def test_tree_passes(self):
         # A pull request that adds a slot has it pending until its swap commit (the CLI's --pending-ok);
         # the strict check runs on the swap commit and on main.
-        errors, _ = dc.run(dc.REPO_ROOT, pending=[])
+        errors, notes = dc.run(dc.REPO_ROOT, pending=[])
         self.assertEqual(errors, [])
+        self.assertTrue(any(n.startswith("switches arrival: ") and not n.startswith("switches arrival: 0 ")
+                            for n in notes), notes)
+
+    def test_switches_arrival_catches_unawaited(self):
+        """An unawaited .switches file (e.g. stripped of its MaskPoll ops) is flagged."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dst = root / dc.SHIPPED_XCLBINS / "Test-NPU2" / "bad.switches"
+            dst.parent.mkdir(parents=True)
+            # Build a minimal unawaited copy from one real shipped switch by removing POLL ops.
+            src = dc.REPO_ROOT / dc.SHIPPED_XCLBINS / "Qwen3.5-4B-NPU2" / "qwen3_5_decode.switches"
+            import sys as _sys
+            tools_dir = str(dc.REPO_ROOT / "flm-dev-kit/aie2p-launchlib/launchlib/tools")
+            if tools_dir not in _sys.path:
+                _sys.path.insert(0, tools_dir)
+            import patch_switches as P
+            magic, sw = P.read(str(src))
+            name, arg, txn, pkt, _ = sw[0]
+            head, ops = P.split(txn)
+            ops_no_poll = [o for o in ops if P.kind(o) != P.POLL]
+            bad_txn = P.join(head, ops_no_poll)
+            dst.write_bytes(f"{magic}\n{name} {arg} {len(bad_txn)} {len(pkt)}\nEND\n".encode() + bad_txn + pkt)
+            errors: list = []
+            self.assertEqual(dc.check_switches_arrival(root, errors), 1)
+            self.assertTrue(any("without awaiting packet arrival" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

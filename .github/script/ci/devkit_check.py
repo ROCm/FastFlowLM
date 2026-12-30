@@ -141,6 +141,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -1210,6 +1211,39 @@ def check_swap_wiring(repo: Path, errors: list) -> int:
     return count
 
 
+def check_switches_arrival(repo: Path, errors: list) -> int:
+    """Every shipped .switches file in src/xclbins/ must wait for packet arrival
+    before restoring toggled routes (launchlib/tests/test_patch_switches.py)."""
+    xclbins = repo / SHIPPED_XCLBINS
+    files = sorted(xclbins.glob("*/*.switches")) if xclbins.is_dir() else []
+    if not files:
+        return 0
+    checker_path = repo / "flm-dev-kit/aie2p-launchlib/launchlib/tests/test_patch_switches.py"
+    if not checker_path.is_file():
+        checker_path = REPO_ROOT / "flm-dev-kit/aie2p-launchlib/launchlib/tests/test_patch_switches.py"
+    if not checker_path.is_file():
+        errors.append(f"{checker_path}: missing switch arrival checker")
+        return 0
+    spec = importlib.util.spec_from_file_location("_flm_test_patch_switches", checker_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for path in files:
+        rel = path.relative_to(repo).as_posix()
+        try:
+            _, sw = mod.P.read(str(path))
+            for name, arg, txn, pkt, _ in sw:
+                left = mod.unawaited(txn, pkt, arg)
+                if left:
+                    errors.append(
+                        f"{rel}: switch {name!r} restores routes without awaiting packet arrival "
+                        f"on {len(left)} tile(s) (see #1787)"
+                    )
+        except Exception as exc:
+            errors.append(f"{rel}: switch arrival check failed: {exc}")
+    return len(files)
+
+
 def run(repo: Path, base: str = "", head: str = "HEAD",
         pending: Optional[list] = None) -> tuple[list[str], list[str]]:
     """(errors, notes) for the tree at repo; pending: see check_catalog."""
@@ -1244,6 +1278,7 @@ def run(repo: Path, base: str = "", head: str = "HEAD",
     notes.append(f"Bsymbolic: {check_bsymbolic(repo, errors)} Makefiles")
     notes.append(f"bench workflows: {check_bench_workflows(repo, errors)} checked")
     notes.append(f"swap wiring: {check_swap_wiring(repo, errors)} files checked")
+    notes.append(f"switches arrival: {check_switches_arrival(repo, errors)} files checked")
     if base.strip("0 "):
         notes.append(f"notices: {check_notices(repo, base, head, errors, notes)} added source/script files")
         check_rtp_lock_change(repo, base, head, assignment or {}, engines or {}, errors, notes)
