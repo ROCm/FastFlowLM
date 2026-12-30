@@ -393,6 +393,45 @@ class GreedyPrefixCacheComparison(unittest.TestCase):
         err, _ = session.compare_greedy("gsm", "Total: 72", "Total: 99", 46)
         self.assertIn("missing 72", err)
 
+    def test_prefill_cancel_checks_short_greedy_determinism(self):
+        ok_reply = SimpleNamespace(reasoning="", content="Total: 72", usage={"prompt_tokens_details": {"cached_tokens": 0}})
+        bad_reply = SimpleNamespace(reasoning="", content="Total: 99", usage={"prompt_tokens_details": {"cached_tokens": 0}})
+        cancelled = [False]
+
+        def fake_hangup(*a, **kw):
+            cancelled[0] = True
+            pressure.time.sleep(0.002)
+
+        def fake_chat(messages, max_tokens, **kw):
+            pressure.time.sleep(0.002)
+            # Simulate stale KV rows corrupting the greedy gsm reply after a prefill cancel.
+            if cancelled[0] and messages == [{"role": "user", "content": "gsm-q"}]:
+                return bad_reply
+            return ok_reply
+
+        fake_session = SimpleNamespace(
+            server=_fake_server(None),
+            model=CATALOG["qwen3:0.6b"],
+            partner=None,
+            prompts={"gsm": ([{"role": "user", "content": "gsm-q"}], 64, False)},
+            max_words=lambda n: 10,
+            chat=fake_chat,
+            hangup=fake_hangup,
+            compare_greedy=lambda name, exp, got, cached: (f"greedy {name} changed: {got!r}", None),
+            warnings=[],
+        )
+        with mock.patch.object(pressure, "rss_kb", return_value=5_000_000), \
+             mock.patch.object(pressure, "avail_kb", return_value=32_000_000):
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, errors, _ = pressure._hammer(
+                    fake_session, {"gsm": pressure.text_of(ok_reply)},
+                    min_seconds=0.05, max_seconds=2.0,
+                    min_counts={"greedy": 1, "long": 1, "multiturn": 1, "sampled": 1,
+                                "prefill_cancel": 1, "decode_cancel": 1, "switch": 0},
+                    poll_interval=0.01,
+                )
+        self.assertTrue(any("greedy gsm changed" in e for e in errors), errors)
+
 
 class CliPressureDay(unittest.TestCase):
     def test_run_py_accepts_pressure_day_0_to_6(self):

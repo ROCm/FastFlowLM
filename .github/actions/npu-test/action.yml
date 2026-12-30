@@ -207,6 +207,37 @@ runs:
           exit 1
         }
 
+    # A wedged Windows NPU driver (e.g. D3DKMTCreateContextVirtual 0xc01e0009,
+    # FLM#1755-#1765) makes xrt-smi hang too; failing fast here saves ~35 min
+    # of cascading HTTP 500s and keeps ci-alert from opening a burst of false
+    # code-regression issues.
+    - name: Check Windows NPU health
+      if: runner.os == 'Windows' && inputs.backend == ''
+      shell: powershell
+      run: |
+        $smiPath = $null
+        $cmd = Get-Command xrt-smi -ErrorAction SilentlyContinue
+        if ($cmd) {
+          $smiPath = $cmd.Source
+        } else {
+          $candidate = Join-Path $env:SystemRoot 'System32\AMD\xrt-smi.exe'
+          if (Test-Path -LiteralPath $candidate) { $smiPath = $candidate }
+        }
+        if (-not $smiPath) {
+          Write-Host "xrt-smi not found; skipping Windows NPU pre-flight check."
+          exit 0
+        }
+        $p = Start-Process -FilePath $smiPath -ArgumentList @('examine') -NoNewWindow -PassThru
+        if (-not $p.WaitForExit(10000)) {
+          try { $p.Kill() } catch {}
+          Write-Host "::error::xrt-smi examine timed out after 10 s on $env:RUNNER_NAME; the NPU driver appears wedged — reboot this runner."
+          exit 1
+        }
+        if ($p.ExitCode -ne 0) {
+          Write-Host "::error::xrt-smi examine exited with code $($p.ExitCode) on $env:RUNNER_NAME; the NPU driver may be wedged — reboot this runner."
+          exit 1
+        }
+
     # Models persist on the runner between jobs, so only the first job on a
     # runner pays for a download. The harness pulls missing models before the
     # suites, within a time budget on the pr tier (--pull-budget), except the

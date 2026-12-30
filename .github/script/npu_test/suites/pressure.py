@@ -480,8 +480,9 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
                                       f"after {time.monotonic() - t:.0f}s")
         return loop
 
-    def greedy(r) -> None:
-        name = r.choice(short)
+    def check_greedy(r, name: str | None = None) -> None:
+        if name is None:
+            name = r.choice(short)
         messages, tokens, think = session.prompts[name]
         reply = session.chat(messages, tokens, stream=r.random() < 0.5, think=think)
         got = text_of(reply)
@@ -493,6 +494,9 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
             elif note:
                 with lock:
                     session.warnings.append(note)
+
+    def greedy(r) -> None:
+        check_greedy(r)
         count("greedy")
 
     turn = [0]
@@ -516,7 +520,10 @@ def _hammer(session: _Run, ref: dict, *, min_seconds: float = MIN_SECONDS, max_s
         session.hangup(user(f"Cancel {r.random()}. " + words(session.max_words(2100), r.randrange(1 << 20))),
                    after=r.uniform(0.05, 0.6))
         count("prefill_cancel")
-        session.chat(user("Say hello in five words."), 16)
+        # Immediately verify a short greedy prompt against the reference so
+        # unzeroed dirty KV rows left behind by a cancelled/aborted long
+        # prefill are caught right away (FLM#1751, FLM#1765).
+        check_greedy(r, "gsm" if "gsm" in session.prompts else short[0])
 
     switch_at = [time.monotonic() + 45]
 
