@@ -1,16 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
 project(qwen3_8mtp_npu VERSION 1.0.0 LANGUAGES CXX)
 
-include(${CMAKE_CURRENT_LIST_DIR}/../CMakeLists.txt)
-npu_test_setup()
-
 # Find and enable OpenMP for multi-threading
+# Before npu_test_setup() sets CMAKE_GENERATOR_PLATFORM: FindOpenMP's try_compile passes it on, and Ninja rejects it.
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
     message(STATUS "OpenMP found - enabling multi-threading support for test")
 else()
     message(WARNING "OpenMP not found - some optimizations will run single-threaded")
 endif()
+
+include(${CMAKE_CURRENT_LIST_DIR}/../CMakeLists.txt)
+npu_test_setup()
 
 add_npu_test(
     test_qwen3_8mtp_npu
