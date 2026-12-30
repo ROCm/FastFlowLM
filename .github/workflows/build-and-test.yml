@@ -385,10 +385,11 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # less what the merge queue carry (below) carries (and so does a change to
 # the code that decides what runs: the NPU scope's decider rule). Its push
 # to main runs no NPU test job (below), but one that merged a pull request
-# with a Test models line runs the three Linux NPU test jobs, the whole pr
-# tier ("Queue-merged Test models lines", changes mq-pinned): that pull
-# request's run and entry tested the listed models alone, and the whole tier
-# on Linux caught #1696 and #1709 on bypass pushes.
+# with a Test models line (the one its entry tested, as its merge_group run
+# recorded it) runs the three Linux NPU test jobs, the whole pr tier
+# ("Queue-merged Test models lines", changes mq-pinned): that pull request's
+# run and entry tested the listed models alone, and the whole tier on Linux
+# caught #1696 and #1709 on bypass pushes.
 #
 # The merge queue carry (CI_MQ_CARRY, a repository variable, unset is "on";
 # changes' "Queue carry", push_carry.py judge --event merge_group, which
@@ -1550,20 +1551,24 @@ jobs:
       # for each commit of the push on main's first-parent history (a push
       # may merge several entries: 7 of 68 queue merges shared one), the
       # merge_group run whose head it is, the pull request its queue branch
-      # names, and that description's Test models line (changes.py's
-      # parser; a line of GPU models alone counts, #1644). Main's copy
-      # before the push judges (event.before's .github/script/ci, as the
-      # carried push's step, below, runs it), never the pushed one; with
-      # python3 -I. It reads the API (this job's actions: read and
-      # pull-requests: read) and git in this clone. Any error, a main
-      # before the push without the subcommand, a failed step or its time
-      # limit gives "true": the Linux tests run. Its report (the mq-pinned
-      # artifact) tells the nightly net which pushes these were, and their
-      # merge_group run, whose Windows hammer counts for them. Not while
-      # CI_PUSH_RETEST is "true": every NPU test job runs then. Nor on a
-      # push that builds and tests nothing (detect run not "true":
-      # documentation, CI no build uses), whose Linux NPU test jobs would
-      # skip with their builds whatever this said.
+      # names, and the Test models line that entry tested, as that run's
+      # selection record holds it (its npu-scope artifact: an edit of the
+      # description since, which starts no run, does not count); where the
+      # record cannot be read (an entry that tested nothing, an expired or
+      # older one, an API error), that description's line at the push, as
+      # before, and a notice says so (changes.py's parser; a line of GPU
+      # models alone counts, #1644). Main's copy before the push judges
+      # (event.before's .github/script/ci, as the carried push's step,
+      # below, runs it), never the pushed one; with python3 -I. It reads
+      # the API (this job's actions: read and pull-requests: read) and git
+      # in this clone. Any other error, a main before the push without the
+      # subcommand, a failed step or its time limit gives "true": the Linux
+      # tests run. Its report (the mq-pinned artifact) tells the nightly net
+      # which pushes these were, and their merge_group run, whose Windows
+      # hammer counts for them. Not while CI_PUSH_RETEST is "true": every
+      # NPU test job runs then. Nor on a push that builds and tests nothing
+      # (detect run not "true": documentation, CI no build uses), whose
+      # Linux NPU test jobs would skip with their builds whatever this said.
       - name: Queue-merged Test models lines
         id: mq-pinned
         if: >-

@@ -1148,7 +1148,8 @@ class Nightly(NightlyCase):
 class Pinned(unittest.TestCase):
     """push_carry.py pinned: whether a push the merge queue tested merged a
     pull request with a Test models line, read from the merge_group run of
-    each commit of the push and its pull request's description; any doubt
+    each commit of the push: the line its selection record holds (the one
+    that entry tested), else its pull request's description now; any doubt
     runs the Linux tests (pinned "true")."""
 
     def setUp(self):
@@ -1169,6 +1170,14 @@ class Pinned(unittest.TestCase):
             self.api.pulls[pr] = {"number": pr, "body": body}
         return sha
 
+    def recorded(self, run_id: int, line: str, event: str = "merge_group", **fields) -> None:
+        """The merge_group run's npu-scope report: its selection record,
+        whose Test models line (test-models-list, marked) is line."""
+        record = {**scope_record(event, **{"test-models-list": line,
+                                           "test-models": line.replace(changes.FULL_API_MARK, "")}), **fields}
+        self.api.add_artifact(str(run_id), pc.SCOPE_ARTIFACT,
+                              tds.zip_of({pc.SCOPE_FILE: json.dumps({"selection": record}).encode()}))
+
     def pinned(self, sha: str, before: str | None = None) -> tuple[dict, dict, str]:
         """(the report, the outputs, the log) of the step."""
         out, report = self.tmp / "out", self.tmp / "pinned" / "report.json"
@@ -1185,13 +1194,89 @@ class Pinned(unittest.TestCase):
 
     def test_a_pull_request_with_a_line(self):
         sha = self.entry(7, "Fixes it.\n\nTest models: qwen3:0.6b, qwen3.5:2b (full api)\n", 301)
+        self.recorded(301, "qwen3:0.6b,qwen3.5:2b+api")
         data, outputs, log = self.pinned(sha)
         self.assertEqual(outputs, {"pinned": "true"})
         self.assertEqual((data["pinned"], data["mq_run"], data["sha"]), (True, 301, sha))
-        self.assertEqual(data["pulls"], [{"commit": sha, "pr": 7, "run": 301, "line": ["qwen3:0.6b", "qwen3.5:2b"]}])
+        self.assertEqual(data["pulls"], [{"commit": sha, "pr": 7, "run": 301, "line": ["qwen3:0.6b", "qwen3.5:2b"],
+                                          "from": "record"}])
         self.assertIn("pull request #7 (merged as", log)
-        self.assertIn("This push runs the Linux NPU test jobs (the whole pr tier)",
+        self.assertIn("(as merge_group run 301 recorded the line it tested): Test models: qwen3:0.6b, qwen3.5:2b", log)
+        self.assertNotIn("::notice", log)
+        summary = (self.tmp / "summary").read_text(encoding="utf-8")
+        self.assertIn("This push runs the Linux NPU test jobs (the whole pr tier)", summary)
+        # What its entry ran, as the merge queue's scope cuts it: the chat
+        # suite alone only where the record held the entry's selection.
+        self.assertIn("A merge queue entry with a Test models line runs the listed models alone, and their chat suite "
+                      "alone where its pull request's run's selection record holds its selection (CI_MQ_SCOPE).",
+                      summary)
+
+    def test_the_line_its_entry_tested(self):
+        """#1739's review: the line counts as the merge queue entry tested it
+        (its merge_group run's selection record), not as the description
+        reads at the push: one deleted after the entry ran still pins the
+        push, and one added after it does not (the entry ran the pull
+        request's selection)."""
+        sha = self.entry(7, "Fixes it.", 301)
+        self.recorded(301, "qwen3:0.6b")
+        data, outputs, log = self.pinned(sha)
+        self.assertEqual((outputs, data["pulls"][0]["line"], data["pulls"][0]["from"]),
+                         ({"pinned": "true"}, ["qwen3:0.6b"], "record"))
+        self.api.pulls[7]["body"] = "Test models: qwen3:0.6b"
+        self.api.artifacts_by_run.clear()
+        self.recorded(301, "")
+        data, outputs, log = self.pinned(sha)
+        self.assertEqual((outputs, data["pulls"][0]["line"], data["pulls"][0]["from"]),
+                         ({"pinned": "false"}, None, "record"))
+        self.assertIn("This push runs no NPU test job: no pull request of the push's 1 commit(s) has a Test models "
+                      "line (as its merge queue entry recorded it, else its description)",
                       (self.tmp / "summary").read_text(encoding="utf-8"))
+        # The description is not read at all then.
+        self.assertNotIn(("pull", 7), self.api.calls)
+
+    def test_a_record_that_does_not_read(self):
+        """No record of the entry's run (it tested nothing, or its NPU scope
+        step failed), or one that does not read: the description now tells,
+        as before this record, and a notice and the report say so."""
+        cases = (("no record", None, "merge_group run {run} has no npu-scope artifact"),
+                 ("schema 1", dict(schema=1), "holds no selection record of schema 2"),
+                 ("a pull request run's record", dict(event="pull_request"),
+                  "merge_group run {run}'s selection record is of a pull_request run"),
+                 ("a line that does not read", dict(line="qwen3:0.6b,<b>"), "holds a Test models line that does "
+                                                                             "not read"),
+                 ("the API fails", dict(raises=ds.SwapError("GitHub API x: HTTP 502")),
+                  "merge_group run {run}'s selection record cannot be read (GitHub API x: HTTP 502)"))
+        for i, (name, how, needle) in enumerate(cases):
+            with self.subTest(name):
+                pr, run = 20 + i, 400 + i
+                needle = needle.format(run=run)
+                self.api = FakeApi()
+                before = self.repo.git("rev-parse", "HEAD").strip()
+                sha = self.entry(pr, "Test models: qwen3:0.6b", run)
+                how = dict(how or {})
+                if "raises" in how:
+                    self.api.raises = {"artifacts": how.pop("raises")}
+                if name != "no record":
+                    if "event" in how:
+                        self.recorded(run, "qwen3:0.6b", event=how.pop("event"))
+                    else:
+                        self.recorded(run, how.pop("line", "qwen3:0.6b"), **how)
+                data, outputs, log = self.pinned(sha, before)
+                self.assertEqual(outputs, {"pinned": "true"}, log)
+                self.assertEqual((data["pulls"][0]["line"], data["pulls"][0]["from"]), (["qwen3:0.6b"], "description"))
+                notice = next(l for l in log.splitlines() if l.startswith("::notice title=Queue-merged Test models "
+                                                                          "lines::"))
+                self.assertIn(needle, notice)
+                self.assertIn(f"so pull request #{pr}'s description, read now, tells its Test models line", notice)
+                self.assertIn("(as its description reads now): Test models: qwen3:0.6b", log)
+                self.assertIn(needle, " ".join(data["reasons"]))
+        # Without a line there either: not pinned, and still said.
+        self.api = FakeApi()
+        before = self.repo.git("rev-parse", "HEAD").strip()
+        sha = self.entry(30, "No line.", 410)
+        data, outputs, log = self.pinned(sha, before)
+        self.assertEqual(outputs, {"pinned": "false"})
+        self.assertIn("::notice title=Queue-merged Test models lines::merge_group run 410 has no npu-scope", log)
 
     def test_none_without_a_line(self):
         sha = self.entry(7, "Fixes it.\n\n```\nTest models: qwen3:0.6b\n```\n", 301)
@@ -1201,13 +1286,15 @@ class Pinned(unittest.TestCase):
 
     def test_a_push_of_several_entries(self):
         """7 of 68 queue merges shared a push (#1625 and #1675): each commit
-        of it on main's first-parent history is read."""
+        of it on main's first-parent history is read, each by its own
+        record, or description where it has none."""
         first = self.entry(8, "No line here.", 302)
         second = self.entry(9, "Test models: qwen3:0.6b", 303)
+        self.recorded(302, "")
         data, outputs, _ = self.pinned(second)
         self.assertEqual(outputs, {"pinned": "true"})
-        self.assertEqual([(p["commit"], p["pr"], p["line"]) for p in data["pulls"]],
-                         [(first, 8, None), (second, 9, ["qwen3:0.6b"])])
+        self.assertEqual([(p["commit"], p["pr"], p["line"], p["from"]) for p in data["pulls"]],
+                         [(first, 8, None, "record"), (second, 9, ["qwen3:0.6b"], "description")])
         self.api.pulls[9]["body"] = "No line either."
         self.assertEqual(self.pinned(second)[1], {"pinned": "false"})
 

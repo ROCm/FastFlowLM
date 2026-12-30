@@ -96,9 +96,11 @@ list the merges a gate skipped. The report also holds the run's selection
 record (selection_record: the values every NPU test job's selection is
 made of, after the scope, the switches that change what they run, and the
 opt-in), which the merge queue carry (the changes step "Queue carry")
-compares between a merge queue entry and its pull request's run, and the
-merge queue's scope reads of the pull request's run before it cuts; the
-record's own arguments decide nothing here.
+compares between a merge queue entry and its pull request's run, the merge
+queue's scope reads of the pull request's run before it cuts, and a push
+the merge queue tested reads of its merge_group run (push_carry's pinned:
+the Test models line that entry tested); the record's own arguments
+decide nothing here.
 
 Standard library only, with changes.py, platform_hunks.py,
 npu_test/plan.py and, for the record, the merge queue carry's module
@@ -1692,13 +1694,15 @@ def queue_scope(args, change: Change, why_not: str, outputs: dict) -> Optional[V
 # scope, as the changes job's outputs give it to the jobs, the switches
 # that change what those jobs run with the same outputs, and the opt-in
 # (opt_in_state), which decides what of the Windows jobs a pull request's
-# run kept. Two readers: the merge queue carry (the changes step "Queue
+# run kept. Three readers: the merge queue carry (the changes step "Queue
 # carry") reads a pull request's run's (its npu-scope artifact) and its
 # entry's, and carries a part only when the entry's selection of it is one
-# the run's held; and the merge queue's scope (queue_scope) reads the pull
+# the run's held; the merge queue's scope (queue_scope) reads the pull
 # request's run's before it leaves a part to that run, and compares it
 # with the entry's own (this function's, on the gates' outputs) the same
-# way. A run that staged dev-kit files (devkit-stage "true") tested
+# way; and a push the merge queue tested reads its merge_group run's
+# (push_carry's pinned: test-models-list, the Test models line the entry
+# tested). A run that staged dev-kit files (devkit-stage "true") tested
 # devkit-stage's selection, which its staging manifests record.
 # RECORD_SCHEMA changes with what a reader must know: 2 added the opt-in
 # (push_carry reads the same schema; test_push_carry.py keeps the two

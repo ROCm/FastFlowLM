@@ -284,10 +284,20 @@ jobs again (pinned "true", changes mq-pinned): each commit of the push on
 main's first-parent history (event.before..the push: 7 of 68 queue merges
 shared a push, #1625 and #1675 one) is the head of a merge_group run of
 Build and Test, whose queue branch (QUEUE_BRANCH) names its pull request,
-whose description changes.py's parser reads (models_line_tags); a line
-naming GPU models alone counts (#1644: its NPU jobs tested none of the
-tier). Any error (a commit no merge_group run, or several pull requests,
-claims; an API or git failure; a line the parser rejects) is "true": the
+and whose selection record (its npu-scope artifact, npu_scope.py
+selection_record, read as the merge queue carry reads it: tested_line)
+holds the Test models line that entry tested (test-models-list), which
+counts: an edit of the description after the entry ran (it starts no
+run, and keeps the approvals) would otherwise leave a push unpinned, or
+pinned, by a line no run tested (#1739's review). Where that record
+cannot be read (none: an entry that tested nothing, or whose NPU scope
+step failed; expired; another schema; an API error) the pull request's
+description at the push tells, read by changes.py's parser
+(models_line_tags), as before, and a notice and the report say so ("from"
+in each pull's entry). A line naming GPU models alone counts (#1644: its
+NPU jobs tested none of the tier). Any other error (a commit no
+merge_group run, or several pull requests, claims; an API or git
+failure; a description whose line the parser rejects) is "true": the
 tests run. --report writes the answer as JSON (PINNED_ARTIFACT, which the
 nightly net reads with the merge_group run, --mq-run).
 
@@ -1937,15 +1947,54 @@ def cmd_notice(args) -> int:
 class Pinned:
     pinned: bool
     reasons: list = field(default_factory=list)
-    # One per commit of the push: {"commit", "pr", "run", "line"}: the
-    # merge_group run whose head it is, its pull request and that one's
-    # Test models line (its tags; None without one).
+    # One per commit of the push: {"commit", "pr", "run", "line", "from"}:
+    # the merge_group run whose head it is, its pull request, the Test
+    # models line that entry tested (its tags; None without one), and
+    # where that was read: "record", that run's selection record, or
+    # "description", the pull request's description at the push, when the
+    # record cannot be read.
     pulls: list = field(default_factory=list)
+    # Why each record that could not be read was not (the description was
+    # read instead): the step prints a notice of each.
+    fallbacks: list = field(default_factory=list)
+
+
+def tested_line(api, run_id, tmp: Path) -> tuple[Optional[list], str]:
+    """(the models of the Test models line a merge_group run tested, [] for
+    none, "") as its selection record holds it (its npu-scope artifact, the
+    newest of that name, read_record: test-models-list, in the line's order,
+    each it marks (full api) followed by changes.FULL_API_MARK, which this
+    drops), or (None, why it cannot be read): no run, no such artifact
+    (the run tested nothing, or its NPU scope step failed), one that does
+    not read (expired, too large, another schema), a record of another
+    event's run, or a list that is no list of model ids. An API error
+    raises."""
+    if not isinstance(run_id, int):
+        return None, "no merge_group run is known"
+    artifact = newest_artifacts(api.artifacts(str(run_id))).get(SCOPE_ARTIFACT)
+    if artifact is None:
+        return None, f"merge_group run {run_id} has no {SCOPE_ARTIFACT} artifact"
+    record = read_record(read_artifact(api, artifact, SCOPE_FILE, MAX_REPORT_BYTES, tmp))
+    if record is None:
+        return None, (f"merge_group run {run_id}'s {SCOPE_ARTIFACT} artifact holds no selection record of schema "
+                      f"{RECORD_SCHEMA} (expired, unreadable, or another copy's)")
+    if record.get("event") != "merge_group":
+        return None, f"merge_group run {run_id}'s selection record is of a {record.get('event') or 'no'} run"
+    value = record["outputs"].get("test-models-list")
+    if not isinstance(value, str):
+        return None, f"merge_group run {run_id}'s selection record holds no Test models line"
+    models = [m.strip().removesuffix(changes.FULL_API_MARK) for m in value.split(",") if m.strip()]
+    if not all(MODEL.match(m) for m in models):
+        return None, f"merge_group run {run_id}'s selection record holds a Test models line that does not read"
+    return models, ""
 
 
 def pinned(api, git: ds.Git, sha: str, before: str) -> Pinned:
     """Whether a queue-tested push merged a pull request with a Test models
-    line (see the docstring). SwapError on anything it cannot tell."""
+    line (see the docstring): the line its merge queue entry tested, as its
+    merge_group run's selection record holds it (tested_line), else, and
+    saying so, its description now. SwapError on anything it cannot
+    tell."""
     if not (ds.SHA1.match(before or "") and before.strip("0")):
         raise ds.SwapError(f"the push has no commit before it ({before or 'none'})")
     commits = git.run("rev-list", "--first-parent", "--reverse", f"{before}..{sha}").split()
@@ -1961,20 +2010,37 @@ def pinned(api, git: ds.Git, sha: str, before: str) -> Pinned:
         if len(numbers) != 1:
             raise ds.SwapError(f"commit {commit[:10]} is the head of {len(numbers) or 'no'} merge queue entries' "
                                "runs, so which pull request it merged is not known")
-        body = (api.pull(numbers[0]) or {}).get("body") or ""
-        try:
-            tags = changes.models_line_tags(str(body))
-        except changes.ModelsLineError as exc:
-            raise ds.SwapError(f"pull request #{numbers[0]}'s Test models line does not read ({exc})") from None
         run = max((r["id"] for r in runs if isinstance(r.get("id"), int) and queue_pull(r) == numbers[0]), default=None)
-        out.pulls.append({"commit": commit, "pr": numbers[0], "run": run, "line": tags})
+        # The line the entry tested, which an edit of the description since
+        # (it starts no run) does not change; an API error falls back too.
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                listed, why = tested_line(api, run, Path(tmp))
+        except ds.SwapError as exc:
+            listed, why = None, f"merge_group run {run}'s selection record cannot be read ({exc})"
+        if listed is not None:
+            tags, where = listed or None, "record"
+        else:
+            body = (api.pull(numbers[0]) or {}).get("body") or ""
+            try:
+                tags = changes.models_line_tags(str(body))
+            except changes.ModelsLineError as exc:
+                raise ds.SwapError(f"pull request #{numbers[0]}'s Test models line does not read ({exc})") from None
+            where = "description"
+            out.fallbacks.append(f"{why}, so pull request #{numbers[0]}'s description, read now, tells its Test models "
+                                 "line, which may have been edited since its merge queue entry ran")
+        out.pulls.append({"commit": commit, "pr": numbers[0], "run": run, "line": tags, "from": where})
         if tags is not None:
             out.pinned = True
-            out.reasons.append(f"pull request #{numbers[0]} (merged as {commit[:10]}) names its models: "
+            how = (f"as merge_group run {run} recorded the line it tested" if where == "record"
+                   else "as its description reads now")
+            out.reasons.append(f"pull request #{numbers[0]} (merged as {commit[:10]}) names its models ({how}): "
                                f"Test models: {', '.join(tags[:SHOWN])}{', ...' if len(tags) > SHOWN else ''}")
     if not out.pinned:
-        out.reasons.append(f"no pull request of the push's {len(commits)} commit(s) has a Test models line: each "
-                           "merge queue entry ran its pull request's selection")
+        out.reasons.append(f"no pull request of the push's {len(commits)} commit(s) has a Test models line (as its "
+                           "merge queue entry recorded it, else its description): each entry ran its pull request's "
+                           "selection")
+    out.reasons += out.fallbacks
     return out
 
 
@@ -1995,9 +2061,18 @@ def cmd_pinned(args, api) -> int:
     data = {"pinned": found.pinned, "reasons": found.reasons, "pulls": found.pulls, "sha": args.sha,
             "mq_run": int(mq_run) if mq_run.isdigit() else None}
     print(f"queue-merged Test models lines: pinned={str(found.pinned).lower()}: {'; '.join(found.reasons)}")
+    for why in found.fallbacks:
+        print(f"::notice title=Queue-merged Test models lines::{' '.join(why.split())}")
     print(f"push_carry: {json.dumps(data, separators=(',', ':'), sort_keys=True)}")
-    note = (f"This push runs the Linux NPU test jobs (the whole pr tier): {'; '.join(found.reasons)}. Its merge "
-            "queue entry ran the listed models alone, and their chat suite only (CI_MQ_SCOPE)."
+    # What the merge queue tested of such a pull request: its entry ran the
+    # listed models alone, and their chat suite alone only where the merge
+    # queue's scope found that its pull request's run's selection record
+    # held the entry's (npu_scope.py queue_scope); with the description
+    # read instead, the line may not even be the one it tested (the
+    # fallback's reason says so).
+    note = (f"This push runs the Linux NPU test jobs (the whole pr tier): {'; '.join(found.reasons)}. A merge queue "
+            "entry with a Test models line runs the listed models alone, and their chat suite alone where its pull "
+            "request's run's selection record holds its selection (CI_MQ_SCOPE)."
             if found.pinned else f"This push runs no NPU test job: {'; '.join(found.reasons)}.")
     try:
         if args.report:
