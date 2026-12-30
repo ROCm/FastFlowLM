@@ -20,6 +20,7 @@
 #include "qwen4_moe_prefill.hpp"
 #include "qwen4_moe_verify.hpp"
 #include "speculate/dflash2_draft.hpp"
+#include "utils/hybrid_state.hpp"
 
 namespace q4m {
 
@@ -87,7 +88,14 @@ private:
 ///        from kv_from on (the rows a host replay of the sequence needs)
 struct saved_context {
     static constexpr uint32_t MAGIC = 0x5134534du;
+    /// \brief native packed plane4 KV chunks (snapshot::packed); bf16 states use q4m::tq4::kKvRowsBf16
+    static constexpr uint32_t kKvPackedPlane4 = 0x50345034u;  // "P4P4"
     uint32_t magic = MAGIC;
+    // dense bf16 snapshot ABI for the bf16 cache, native packed plane4 chunks for
+    // the plane4 cache; the source word records which cache produced the rows so
+    // a plane4/bf16 state cannot be mixed.
+    uint32_t kv_format = 0;
+    uint32_t kv_source = 0;
     snapshot snap;
     std::vector<u16> rows;   // [image tokens among tokens[kv_from, length)][D] bf16
     q4m_dflash2::drafter::context df;   // the drafter's context at `length` (none: the drafter starts over after it)

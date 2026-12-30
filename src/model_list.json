@@ -2063,7 +2063,8 @@
                 "modified_at": "2026-12-05T00:00:00Z",
                 "size": 44954043078,
                 "flm_min_version": "1.0.15",
-                "default_context_length": 131072,
+                "default_context_length": 393216,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "files": [
                     "config.json",
@@ -2104,7 +2105,8 @@
                 "modified_at": "2026-12-08T00:00:00Z",
                 "size": 38440288618,
                 "flm_min_version": "1.0.16",
-                "default_context_length": 131072,
+                "default_context_length": 393216,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "files": [
                     "config.json",
@@ -2151,7 +2153,8 @@
                 "vlm": true,
                 "asr": false,
                 "tools": true,
-                "default_context_length": 131072,
+                "default_context_length": 393216,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "details": {
                     "format": "NPU2",
@@ -2188,7 +2191,8 @@
                 "vlm": true,
                 "asr": false,
                 "tools": true,
-                "default_context_length": 131072,
+                "default_context_length": 393216,
+                "max_context_length": 393216,
                 "max_prefill_len": 4096,
                 "details": {
                     "format": "NPU2",
