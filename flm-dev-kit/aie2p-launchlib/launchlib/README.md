@@ -302,6 +302,11 @@ free); `Session` passes it, other hosts use `xrt/packets.hpp`. Reset and rerun k
     floorplan (~330 ops); the same end state, which the check compares.
 - Words the runtime sequence writes too (an RTP lock) go by TXN after the chains: a packet still in flight
   could land after the sequence's write.
+- **The last `Sync` says that the shim DMA has sent the chain, not that the packets have arrived.** The toggles go back
+  right behind it, so a word still on its way can stay in front of the app's data (wrong data until the next reload, or a
+  hang). `tools/patch_switches.py` makes a `.switches` file wait: the last packet to each tile sets a lock no app
+  uses, and the command processor polls those locks before the toggles. `tests/test_patch_switches.py` checks a file for
+  it. The switches of qwen3.5:4b are built with it; the generator itself does not do it yet.
 - A column without a lane, or without enough free shim BDs, loads by TXN writes; so does every column of a
   kernel whose sequence uses all five kernel arguments.
 - `memtile_data` (default off): mem-tile data by packet too. `starts_by_packet` (default on): DMA and core

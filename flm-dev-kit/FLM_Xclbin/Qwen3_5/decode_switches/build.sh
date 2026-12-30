@@ -62,6 +62,14 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$H
     -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps layer,lm --file qwen3_5_decode.switches
 
+# The switches wait until their packets have arrived before they turn the routes back (launchlib/README.md, section 4.1).
+# SWITCH_AWAIT=0 leaves this out.
+if [ "${SWITCH_AWAIT:-1}" != 0 ]; then
+    python3 "$LL/tools/patch_switches.py" "$OUT/qwen3_5_decode.switches" "$WORK/qwen3_5_decode.switches"
+    mv "$WORK/qwen3_5_decode.switches" "$OUT/qwen3_5_decode.switches"
+    python3 "$LL/tests/test_patch_switches.py" "$OUT/qwen3_5_decode.switches"
+fi
+
 # The base xclbin the switches were built against (the engine's layer context is this unit's xclbin).
 cp "$WORK/layer/layer.xclbin" "$OUT/qwen3_5_decode_switches_base.xclbin"
 ls -l "$OUT"

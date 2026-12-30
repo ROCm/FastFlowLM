@@ -6,7 +6,7 @@
 .PHONY: bitstream clean
 bitstream:
 	mkdir -p build/xclbins
-	KERNEL_PEANO_EXTRA="-DGDN_AP_LOW=1 -DGDN_AP_UNROLL=2 -DGDN_XLO=0" PREFILL_LM_MODEL=QWEN3_5_2B bash ../prefill_switches/build.sh build/xclbins share
+	SWITCH_AWAIT=0 KERNEL_PEANO_EXTRA="-DGDN_AP_LOW=1 -DGDN_AP_UNROLL=2 -DGDN_XLO=0" PREFILL_LM_MODEL=QWEN3_5_2B bash ../prefill_switches/build.sh build/xclbins share
 
 clean:
 	rm -rf build

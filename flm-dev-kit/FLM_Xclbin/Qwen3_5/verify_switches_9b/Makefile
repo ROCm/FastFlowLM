@@ -7,7 +7,7 @@
 .PHONY: bitstream clean
 bitstream:
 	mkdir -p build/xclbins
-	VERIFY_MODEL=9b bash ../verify_switches/build.sh build/xclbins
+	SWITCH_AWAIT=0 VERIFY_MODEL=9b bash ../verify_switches/build.sh build/xclbins
 
 clean:
 	rm -rf build

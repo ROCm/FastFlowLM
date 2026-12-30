@@ -127,6 +127,14 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$H
     ${Y_PAIRS:+--y-pairs "$Y_PAIRS"} \
     --file "$NAME.switches"
 
+# The switches wait until their packets have arrived before they turn the routes back (launchlib/README.md, section 4.1).
+# SWITCH_AWAIT=0 leaves this out.
+if [ "${SWITCH_AWAIT:-1}" != 0 ]; then
+    python3 "$LL/tools/patch_switches.py" "$OUT/$NAME.switches" "$WORK/$NAME.switches"
+    mv "$WORK/$NAME.switches" "$OUT/$NAME.switches"
+    python3 "$LL/tests/test_patch_switches.py" "$OUT/$NAME.switches"
+fi
+
 # The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).
 cp "$WORK/mm/mm.xclbin" "$OUT/${NAME}_switches_base.xclbin"
 ls -l "$OUT"

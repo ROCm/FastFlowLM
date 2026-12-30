@@ -91,6 +91,14 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$H
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps gdn,attn,lm8,draft,attn2 --file qwen3_5_verify.switches \
     --cold draft --pairs gdn:attn,attn:gdn,attn:lm8,lm8:gdn,draft:gdn,gdn:attn2,attn2:gdn,attn2:lm8
 
+# The switches wait until their packets have arrived before they turn the routes back (launchlib/README.md, section 4.1).
+# SWITCH_AWAIT=0 leaves this out.
+if [ "${SWITCH_AWAIT:-1}" != 0 ]; then
+    python3 "$LL/tools/patch_switches.py" "$OUT/qwen3_5_verify.switches" "$WORK/qwen3_5_verify.switches"
+    mv "$WORK/qwen3_5_verify.switches" "$OUT/qwen3_5_verify.switches"
+    python3 "$LL/tests/test_patch_switches.py" "$OUT/qwen3_5_verify.switches"
+fi
+
 # The xclbin the switches were built against (the engine's verify context is this unit's gdn xclbin).
 cp "$WORK/gdn/gdn.xclbin" "$OUT/verify.xclbin"
 ls -l "$OUT"
