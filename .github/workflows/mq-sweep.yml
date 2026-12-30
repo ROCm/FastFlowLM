@@ -8,12 +8,28 @@ name: Merge queue sweep
 # left), GitHub deletes the old gh-readonly-queue/main/... branch but leaves
 # that branch's run going, on NPU runners, for a tree nothing will merge.
 # .github/script/ci/mq_sweep.py says which runs it cancels and why that is
-# safe. Every ten minutes, and by hand (dry-run by default by hand). Turn it
-# off with `gh workflow disable mq-sweep.yml -R ROCm/FastFlowLM`.
+# safe. Every ten minutes, and by hand (dry-run by default by hand); and,
+# while the repository variable CI_MQ_FAST_DROP is not "off", on each push
+# to main: a bypass merge moves main under every entry, which the queue
+# rebuilds, so their old runs end within about two minutes, not at a later
+# cron slot (the ten-minute sweeps ran 9.4 minutes apart at the median, 17
+# at p90). Such a push's run settles (mq_sweep.py --settle 120): a run whose
+# branch is still there at its first look is looked at again for up to two
+# minutes, as GitHub deletes a dropped entry's branch some seconds after the
+# push. The queue's own merge (a merge_group run has the pushed commit as
+# its head) drops no entry, so its push looks once. An entry the queue
+# rebuilds because one ahead of it failed or left waits for the cron. Turn
+# the push runs off with
+#   gh variable set CI_MQ_FAST_DROP -R ROCm/FastFlowLM --body off
+# (.github/ci/manifest.yml switches: has its dates; each push still starts
+# a run, whose job is then skipped), every sweep with
+#   gh workflow disable mq-sweep.yml -R ROCm/FastFlowLM
 
 on:
   schedule:
     - cron: '3-59/10 * * * *'
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry-run:
@@ -23,12 +39,19 @@ on:
 
 permissions: {}
 
+# One sweep at a time, and one run waiting: a newer run takes a waiting
+# one's place (GitHub cancels it). So with CI_MQ_FAST_DROP "off" a push's
+# run, whose job is skipped, can still displace a waiting cron run; the
+# next cron slot sweeps then.
 concurrency:
   group: mq-sweep
   cancel-in-progress: false
 
 jobs:
   sweep:
+    # The cron and a dispatch always; a push to main while CI_MQ_FAST_DROP
+    # is not "off".
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || vars.CI_MQ_FAST_DROP != 'off'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -42,12 +65,19 @@ jobs:
           persist-credentials: false
 
       # bash -eo pipefail: a run list the script cannot read fails the job.
+      # A push settles for 120 s (mq_sweep.py --settle) when it bypassed the
+      # queue, which the script tells from the pushed commit (--pushed-sha).
       - name: Cancel the runs of dropped queue entries
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && '--dry-run' || '' }}
+          EVENT: ${{ github.event_name }}
         run: |
-          python3 .github/script/ci/mq_sweep.py --repository "${GITHUB_REPOSITORY}" ${DRY_RUN} \
+          settle=()
+          case "${EVENT}" in
+            push) settle=(--settle 120 --pushed-sha "${GITHUB_SHA}") ;;
+          esac
+          python3 .github/script/ci/mq_sweep.py --repository "${GITHUB_REPOSITORY}" ${DRY_RUN} "${settle[@]}" \
             | tee -a "${GITHUB_STEP_SUMMARY}"
           exit "${PIPESTATUS[0]}"

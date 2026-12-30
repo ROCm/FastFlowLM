@@ -43,7 +43,14 @@ PR, PR_HEAD = 1432, "c" * 40
 # failed.
 TESTED = [{"name": "Linux XRT portable / build", "conclusion": "success"},
           {"name": "Test Linux XRT portable", "conclusion": "success"},
-          {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+          {"name": "Test Windows XRT", "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
+# A pull request's run the NPU scope's Windows XRT gate left Windows XRT out
+# of (CI_WIN_XRT_GATE): its Linux XRT passed, its Windows XRT was skipped.
+GATED = [{"name": "Linux XRT portable / build", "conclusion": "success"},
+         {"name": "Test Linux XRT portable", "conclusion": "success"},
+         {"name": "Test Linux XRT portable (chat)", "conclusion": "success"},
+         {"name": "Test Windows XRT", "conclusion": "skipped"},
+         {"name": "Test Windows XRT (chat)", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
 DRAFT = [{"name": "Linux XRT portable / build", "conclusion": "success"},
          {"name": "Test Linux XRT portable", "conclusion": "skipped"},
          {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
@@ -321,6 +328,11 @@ class NpuView(unittest.TestCase):
         head = text.replace("            .github/script\n", "            .github/script\n            src/test\n", 1)
         self.assertEqual(changes.bat_npu_change(bat_git(head, text)), "job changes: Collect test scripts changed")
         self.assertIn("changes: Upload test scripts", view)
+        # The NPU start gate's steps, anchored in two NPU test jobs, are in
+        # every one's view but the install tests' (test_early_exit.py).
+        for job in jobs - set(changes.NPU_GATE_JOBS):
+            with self.subTest(gate=job):
+                self.assertEqual("        name: NPU start gate" in view[job], not job.startswith("install-"))
 
     def test_what_the_npu_jobs_take_from_other_jobs_is_in_their_view(self):
         # An anchor an NPU test job aliases is defined in the view (an NPU
@@ -757,12 +769,34 @@ class PrNpuRun(unittest.TestCase):
                                           {"event": "pull_request", "head_sha": PR_HEAD, "per_page": 100})])
         self.assertEqual(api.calls[2], ("actions/runs/77/jobs", {"filter": "latest", "per_page": 30, "page": 1}))
         # The chat part of a product test job, Test Windows HIPEP and the
-        # install tests are NPU test jobs too; a build is not.
-        for name, want in (("Test Linux XRT portable (chat)", "77"), ("Test Windows HIPEP (stx-halo)", "77"),
-                           ("Install test Linux XRT .deb", "77"), ("Linux XRT portable / build", None)):
+        # install tests are NPU test jobs too; a build is not. Linux XRT
+        # without Windows XRT is the Windows XRT gate's run (below).
+        for name, want in (("Test Linux HRX portable (chat)", "77"), ("Test Windows XRT (chat)", "77"),
+                           ("Test Windows HIPEP (stx-halo)", "77"), ("Install test Linux XRT .deb", "77"),
+                           ("Linux XRT portable / build", None), ("Test Linux XRT portable (chat)", None)):
             with self.subTest(name=name):
                 jobs = [{"name": name, "conclusion": "success"}, {"name": "summary", "conclusion": "success"}]
                 self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))[0], want)
+
+    def test_a_run_the_windows_xrt_gate_left_out(self):
+        # Its Linux XRT passed and its Windows XRT did not run: the NPU test
+        # code was tested on Linux only, so the entry runs its selection
+        # (Windows XRT among it). One part of Windows XRT that passed is
+        # enough, and so is a run that tested no Linux XRT (Test Windows
+        # HIPEP alone).
+        run, why = self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: GATED}))
+        self.assertIsNone(run)
+        self.assertEqual(why, f"run 77, the newest completed one on pull request #{PR}'s head {PR_HEAD[:10]}, "
+                              "did not run its Test Windows XRT (the Windows XRT gate, CI_WIN_XRT_GATE): the entry "
+                              "runs its selection")
+        for name in ("Test Windows XRT", "Test Windows XRT (chat)"):
+            with self.subTest(name=name):
+                jobs = [dict(j, conclusion="success") if j["name"] == name else j for j in GATED]
+                self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: jobs}))[0], "77")
+        hipep = [{"name": "Test Windows HIPEP (npu-runners)", "conclusion": "success"},
+                 {"name": "Test Linux XRT portable", "conclusion": "skipped"},
+                 {"name": "Test Windows XRT", "conclusion": "skipped"}, {"name": "summary", "conclusion": "success"}]
+        self.assertEqual(self.ask(FakeApi([pr_run(77, "2026-12-18T20:00:00Z")], {77: hipep}))[0], "77")
 
     def test_a_drafts_run_tested_nothing(self):
         # Its summary passed with every NPU job held: marked ready, the pull
@@ -943,10 +977,11 @@ class NpuJudgeStep(unittest.TestCase):
                 self.assertEqual(mq.text(mq.render(head, ctx)), want_head)
                 self.assertEqual(mq.text(mq.render(queue_ref, ctx)), want_ref)
         # The token reads the pull request and its runs: the changes job
-        # may read pull requests and actions, as release.yml grants.
+        # may read pull requests and actions, as release.yml grants (and
+        # issues, for the NPU scope's opt-in).
         self.assertEqual(mq.value(self.step, "GH_TOKEN", 10), "${{ github.token }}")
         self.assertEqual(mq.permissions(self.changes, 4),
-                         {"contents": "read", "actions": "read", "pull-requests": "read"})
+                         {"contents": "read", "actions": "read", "pull-requests": "read", "issues": "read"})
 
     def test_when_it_runs(self):
         # A pull request unless CI_ONLY_NPU is "run"; a merge queue entry

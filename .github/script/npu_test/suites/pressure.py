@@ -1,12 +1,18 @@
 """Pressure: concurrent stability, memory leak and determinism checks on Linux
 and Windows, XRT and HRX, so a model or perf pull request needs no separate
-pressure run.
+pressure run. On a pull request and a push to main the Windows jobs leave the
+chat models' hammer to the Linux ones, and on a merge queue entry the Linux
+jobs leave it to the pull request's own run, but for the models the change
+adds or republishes (below); the nightly, a dispatch and a release hammer on
+both, and a merge queue entry on Windows.
 
 Chat models (plan.py Plan.pressure: on a pull request the chat models its Test
 models line names or it adds, else up to PRESSURE_MAX_MODELS touched chat
 models or a small fallback on shared changes; nightly a rotating weekday
-architecture set, or a single model on Sunday for a 30-45 minute weekly soak),
-on one server with the default settings:
+architecture set, or a single model on Sunday for a 30-45 minute weekly soak;
+on either, the --pressure-first models ahead of those, but after the Sunday
+soak's model, which alone gets the soak's length), on one server with the
+default settings:
 
   reference        greedy prompts (GSM8K, code, with think on when the model
                    has a switch, a picture for a vision model), each plain and
@@ -35,6 +41,31 @@ on one server with the default settings:
                    above 0 warns.
   reference-after  the reference again: it must not have changed.
 
+The chat part of the Windows XRT and HRX jobs hammers no chat model on a pull
+request from a branch of this repository and on a push to main (run.py
+--pressure-hammer off, which Build and Test passes there unless the
+repository variable CI_PRESSURE_WIN_HAMMER is "on"): their reference, perf and
+reference-after still run, and the hammer case is a SKIP whose detail starts
+"windows hammer skipped" and says where Windows hammers instead
+(hammer_skipped). The Linux job of the same runtime hammers the same models in
+the same run. The models the change adds or republishes keep the hammer
+(--pressure-hammer-keep) on Windows XRT, and on a push on Windows HRX too.
+The chat part of the Linux XRT and HRX jobs hammers no chat model on a merge
+queue entry whose pull request's own run hammered them on its own base in
+its first attempt (Build and Test's merge queue scope, CI_MQ_SCOPE: the same
+--pressure-hammer off, and --pressure-hammer-keep with the models the change
+adds or republishes): the hammer case is a SKIP whose detail starts "linux
+hammer skipped" and says why. The entry's Windows XRT job still hammers.
+
+A pull request fails fast (--pr-fail-fast, which Build and Test passes on
+pull_request alone): its models go smallest first (Plan.pressure, which
+hammers the same ones), a model whose reference FAILed gets no hammer and
+no reference-after, and once a pressure case FAILed each model after it runs
+only its reference and perf, on the same server (_FailFast). Each case it
+skips is a SKIP, summed up in one WARN, and the next run tests it; a push
+to main, a merge queue entry and the nightly run every case. Only a FAIL
+the report keeps counts: a known failure (a WARN) stops nothing.
+
 Non-chat models (plan.py Plan.pressure_nonchat: ASR, embedding, rerank and TTS
 models named/added/touched on a PR, plus one rotating model Mon-Sat nightly):
 
@@ -46,7 +77,8 @@ models named/added/touched on a PR, plus one rotating model Mon-Sat nightly):
   nonchat-reference-after  the baseline again: it must not have changed.
 
 It runs in the portable test jobs (run.py with_pressure), on Linux and Windows,
-XRT and HRX; by hand: run.py --suites pressure.
+XRT and HRX (the Windows hammer as above; the fail-fast leaves the non-chat
+models alone); by hand: run.py --suites pressure.
 """
 
 from __future__ import annotations
@@ -66,8 +98,8 @@ import time
 from . import asr as asr_suite
 from . import embedding as embedding_suite
 from ..client import HttpError
-from ..harness import WARN, Result, ServerGone, expect, skip, warn
-from ..plan import pressure_nonchat_kind
+from ..harness import FAIL, WARN, Result, ServerGone, expect, skip, warn
+from ..plan import PRESSURE_MAX_MODELS, PRESSURE_NIGHTLY_ROTATION, pressure_nonchat_kind
 from ..server import ServerError
 
 NAME = "pressure"
@@ -152,30 +184,139 @@ TTS_REF_TEXT = ("Romanticism had a large element of cultural determinism, "
 def run(ctx) -> None:
     models = ctx.plan.pressure()
     for model_id in ctx.plan.pressure_left_out():
-        ctx.record(Result(NAME, "not-hammered", WARN, model_id,
-                          f"at most {len(models)} models a job: name it first on the Test models line, "
-                          f"or run the suite by hand"))
+        ctx.record(Result(NAME, "not-hammered", WARN, model_id, left_out(ctx.plan, models, model_id)))
+    for model_id, why in ctx.plan.pressure_first_ignored():
+        ctx.record(Result(NAME, "pressure-first", WARN, model_id,
+                          f"--pressure-first names it, but {why}: ignored"))
     nonchat = ctx.plan.pressure_nonchat()
     for model_id in ctx.plan.pressure_nonchat_left_out():
         ctx.record(Result(NAME, "not-hammered", WARN, model_id,
                           f"at most {len(nonchat)} non-chat models a job: name it first on the Test models line, "
                           f"or run the suite by hand"))
-    weekly_soak = ctx.plan.pressure_is_weekly_soak()
     if models:
+        fast = _FailFast(ctx) if ctx.plan.pr_fail_fast else None
         try:
             with ctx.server(NAME) as server:
                 for index, model_id in enumerate(models):
                     try:
+                        # The soak's length for the Sunday soak's model alone.
                         _model_cases(ctx, server, ctx.plan.model(model_id), ctx.plan.pressure_partner(model_id),
-                                     weekly_soak=weekly_soak)
+                                     weekly_soak=ctx.plan.pressure_soaks(model_id), fast=fast)
                     except ServerGone as exc:
                         ctx.not_attempted(NAME, models[index + 1:], str(exc))
                         raise
+                    if fast is not None:
+                        # A FAIL in any of its cases: the models after it fail fast.
+                        fast.note(model_id)
         except ServerError as exc:
             ctx.not_attempted(NAME, models, f"server did not start: {exc}")
             raise
+        finally:
+            if fast is not None:
+                fast.summary()
     if nonchat:
         _run_nonchat(ctx, nonchat)
+
+
+class _FailFast:
+    """A pull request's fail-fast (run.py --pr-fail-fast; see the top).
+
+    The first FAIL a pressure case of a chat model recorded arms it: the
+    status Context.record kept, after the known failures (one of those is a
+    WARN, and arms nothing), never an exception the suite saw. Armed, it
+    skips the hammer and reference-after of that model, when its reference
+    FAILed (perf still runs), and of each model after it, whose reference
+    and perf still run on the same server: a model that loads and answers
+    after another one failed is a check of its own (#1698-#1700 showed on
+    the model that loaded after a hung one). Each case it skips is a SKIP,
+    since ctx.not_attempted would record a FAIL for a model that never
+    failed, and summary() sums them up in one WARN."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.failed_on = ""  # the model whose case FAILed first
+        self.start = 0
+        self.skipped: list[str] = []
+
+    def begin(self) -> None:
+        """A model's cases start: its records are those from here on."""
+        self.start = len(self.ctx.results)
+
+    def note(self, model_id: str) -> None:
+        """Arms it when a pressure case of model_id recorded FAIL since begin()."""
+        if not self.failed_on and any(r.suite == NAME and r.model == model_id and r.status == FAIL
+                                      for r in self.ctx.results[self.start:]):
+            self.failed_on = model_id
+
+    def skip_case(self, case: str, model_id: str) -> None:
+        """Inside a case: ends it as a SKIP when armed."""
+        if self.failed_on:
+            self.skipped.append(f"{case} [{model_id}]")
+            skip(f"pull-request fail-fast after FAIL on {self.failed_on}; the next run tests it")
+
+    def summary(self) -> None:
+        if self.skipped:
+            self.ctx.record(Result(NAME, "fail-fast", WARN, self.failed_on,
+                                   f"pull-request fail-fast after FAIL on {self.failed_on}: skipped "
+                                   f"{', '.join(self.skipped)}; the next run tests them"))
+
+
+def left_out(plan, models: list[str], model_id: str) -> str:
+    """The not-hammered WARN's detail for a chat model the cap leaves out
+    (Plan.pressure_left_out): what took the slots."""
+    cap = f"at most {len(models)} models a job"
+    if model_id in plan.pressure_first:
+        soak = ", the weekly soak's model first" if plan.pressure_is_weekly_soak() else ""
+        return f"{cap}: --pressure-first names it, but {' and '.join(models)} took the slots{soak}"
+    first = [m for m in models if m in plan.pressure_first]
+    if first:
+        return (f"{cap}: --pressure-first's {' and '.join(first)} went ahead of it"
+                + (" (the nightly's Windows catch-up)" if plan.tier == "full" else ""))
+    return f"{cap}: name it first on the Test models line, or run the suite by hand"
+
+
+# For hammer_skipped: PRESSURE_NIGHTLY_ROTATION's weekdays, and the labels of
+# Build and Test's Linux chat parts, which skip the hammer on a merge queue
+# entry alone (build-and-test.yml's lin-xrt-hammer and lin-hrx-hammer).
+WEEKDAYS = ("Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays")
+QUEUE_LINUX_CHAT = ("linux-xrt-portable-chat", "linux-hrx-portable-chat")
+
+
+def hammer_skipped(ctx, model, system: str) -> str:
+    """Why this job does not hammer model (run.py --pressure-hammer off, which
+    Build and Test gives the Windows jobs' chat part on a pull request and a
+    push, and the Linux XRT and HRX jobs' chat part on a merge queue entry),
+    "" when it does.
+
+    It starts "<os> hammer skipped": the nightly's Windows catch-up takes a
+    Windows chat job's SKIP of the hammer on a push to main for a model
+    Windows did not hammer, and names it in the npu-test action's
+    pressure-first. The rest says why and where the hammer runs instead, as
+    conditions, since none is certain for this model: on Windows, the Linux
+    job of this runtime in the same run (unless a pull request's fail-fast
+    skips it there), and on Windows a merge queue entry, a push's new models
+    and the nightly, whose rotation names few models and whose catch-up
+    takes at most PRESSURE_MAX_MODELS; on Linux (a merge queue entry's), the
+    pull request's own run, the entry's Windows XRT job and the nightly. A
+    run by hand elsewhere says what it was told."""
+    if ctx.plan.hammers(model.id):
+        return ""
+    if system == "linux" and ctx.label in QUEUE_LINUX_CHAT:
+        return ("linux hammer skipped: in a merge queue entry the pull request's own run hammered the chat models "
+                "on its own base in its first attempt (Build and Test's merge queue scope); Windows XRT hammers "
+                "them in this entry, the models the change adds or republishes keep the hammer here, and the "
+                "nightly hammers its rotation. The repository variable CI_MQ_SCOPE set to pr hammers here again")
+    if system != "windows":
+        return f"{system} hammer skipped: --pressure-hammer off"
+    runtime = "HRX" if "hrx" in ctx.label else "XRT"
+    days = [WEEKDAYS[day] for day, ids in sorted(PRESSURE_NIGHTLY_ROTATION.items()) if model.id in ids]
+    rotation = f" (this model on {' and '.join(days)}, when the catch-up leaves it a slot)" if days else ""
+    return (f"windows hammer skipped: on a pull request and a push to main Linux hammers the chat models (Linux "
+            f"{runtime} this one in this run, unless a pull request's fail-fast skips it); Windows hammers in a "
+            f"merge queue entry, on a push to main the models it adds or republishes, and in the nightly its "
+            f"weekday rotation{rotation} and, first, up to {PRESSURE_MAX_MODELS} models a push to main hammered "
+            f"on Linux and not on Windows. The repository variable CI_PRESSURE_WIN_HAMMER set to on hammers here "
+            f"again")
 
 
 def text_of(reply) -> str:
@@ -357,12 +498,15 @@ def digest(texts: dict) -> dict:
     return {k: hashlib.sha1(v.encode("utf-8")).hexdigest()[:12] for k, v in texts.items()}
 
 
-def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False) -> None:
+def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False,
+                 fast: _FailFast | None = None) -> None:
     session = _Run(ctx, server, model, partner)
     where = dict(host(), runtime="hrx" if "hrx" in ctx.label else "xrt")
     min_counts = SOAK_MIN_COUNTS if weekly_soak else MIN_COUNTS
     min_seconds = SOAK_MIN_SECONDS if weekly_soak else MIN_SECONDS
     max_seconds = SOAK_MAX_SECONDS if weekly_soak else MAX_SECONDS
+    if fast is not None:
+        fast.begin()
     ref: dict = {}
     with ctx.case(NAME, "reference", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
         ref, problems = session.reference(record_cache=True)
@@ -371,6 +515,9 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
         path = ctx.out_dir / f"pressure-{model.id.replace(':', '_')}-reference.json"
         path.write_text(json.dumps(ref, indent=1, ensure_ascii=False), encoding="utf-8")
         expect(not problems, "; ".join(problems))
+    if fast is not None:
+        # A FAILed reference: this model's own hammer and reference-after fail fast too.
+        fast.note(model.id)
     if not ref:
         return
 
@@ -398,8 +545,14 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
         if None in (case.data["ttft_s"], case.data["decode_tps"], case.data["prefill_tps"]):
             warn("the server's usage did not give every timing")
 
-    stopped = False
+    stopped = hammered = False
     with ctx.case(NAME, "hammer", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
+        why = hammer_skipped(ctx, model, where["os"])
+        if why:
+            skip(why)
+        if fast is not None:
+            fast.skip_case("hammer", model.id)
+        hammered = True
         counts, errors, growth = _hammer(session, ref, min_seconds=min_seconds, max_seconds=max_seconds,
                                          min_counts=min_counts)
         case.data.update(counts=counts, rss_growth_gb=growth, weekly_soak=weekly_soak)
@@ -420,6 +573,8 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
         return
 
     with ctx.case(NAME, "reference-after", model.id, server, tier="core", sensitive=("os", "runtime")) as case:
+        if fast is not None:
+            fast.skip_case("reference-after", model.id)
         again, problems = session.reference()
         changed = []
         notes = []
@@ -432,7 +587,8 @@ def _model_cases(ctx, server, model, partner: str, *, weekly_soak: bool = False)
             elif note:
                 notes.append(note)
         expect(not problems, "; ".join(problems))
-        expect(not changed, "changed after the hammer: " + ", ".join(changed))
+        expect(not changed, ("changed after the hammer: " if hammered else "changed after perf: ")
+               + ", ".join(changed))
         if notes:
             warn("; ".join(notes))
 

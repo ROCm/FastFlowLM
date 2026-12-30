@@ -4,7 +4,10 @@
 name: Test models comment
 
 # Posts a pull request's Test models comment: what its Build and Test run
-# tested for the Test models line of its description, and what of the usual
+# tested for the Test models line of its description (family by family, the
+# listed models that run the whole api contract and those capped to a part
+# of it, and one line that shows how to keep a capped one's whole contract:
+# "(full api)" after it, on that run's own line), and what of the usual
 # selection no model of the line covers (.github/script/ci/changes.py, "The
 # Test models line"), from the reports that run's changes and devkit-stage
 # jobs uploaded (the test-models and test-models-devkit artifacts). One

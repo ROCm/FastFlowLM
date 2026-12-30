@@ -33,6 +33,8 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
 | `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails the nightly instead, as its merge queue entry runs the same panel (`changes.py` gives the stand-in panel, `model`, only without it) |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
+| `--api-line a,b+api` | A pull request's Test models line for the `api` suite (`changes.py` `test_models_api`): its models in order, `+api` after one that keeps the whole contract (marked `(full api)`, or added, with new weights or an edited catalog entry); on the pr tier the later models of a family but draft models run a part of it (see the Test models line below) |
+| `--api-extra-core a,b` | Chat models the `api` suite runs after its own, on any tier, with their core cases and the `--sensitive` ones; a model the backend does not serve (any, with `--backend`) or the suite runs anyway is left out, and the log header names each it leaves out, with why |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
@@ -124,7 +126,8 @@ backend's models in place of its NPU list, so the OpenAI contract tests, tool
 calls included, run on the GPU too.
 
 On a pull request and its merge queue entry, which selects as the pull
-request does, `.github/script/ci/changes.py` also picks the suites: only
+request does (but for the merge queue's scope, below),
+`.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
@@ -146,8 +149,10 @@ the `http` panel, or `server` beside other code no family owns, and the
 suites their fixed models; the rest of the server code `serving` tests (the
 NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
 change, and no `serving` case. A push to main the queue did not test and
-the nightly keep the whole tier; the nightly's `full` tier is the only run
-that tests every family whatever changed. On a pull request and in the merge
+the nightly keep the whole tier (such a push skips a Windows job its pull
+request's last run passed on the same tree: `build-and-test.yml`'s carried
+push); the nightly's `full` tier is the only run that tests every family
+whatever changed. On a pull request and in the merge
 queue alike, a family the change reaches only through code every model of it
 runs, its frontend or engine (`one_model_families`), runs one model,
 `PR_CHAT`'s pick, else its smallest; one it reaches through kernels runs the
@@ -186,6 +191,20 @@ the dev kit and the CI that only selects tests do not run it on their own. A cha
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 
+The merge queue's scope (`build-and-test.yml`'s "Merge queue", the
+repository variable `CI_MQ_SCOPE`, unset or `chat`) then narrows a merge
+queue entry's selection to what its pull request's own run did not already
+pass on its own base (that run: the newest on its head that passed and ran
+an NPU test job, or the run whose staged files its verified swap commit
+holds): Test Linux XRT portable, the HRX jobs and Test Windows XRT run the
+`chat` suite alone where the selection holds `chat` and that run passed
+their rest part (Windows XRT: both parts), the models-from-source tests do
+not run where it passed them, and the Linux chat parts hammer no chat model
+where it passed them in its first attempt (`pressure`, below). An entry
+whose pull request has no such run (a draft's, an unreadable one) keeps its
+selection; `pr` runs the pull request's selection there again, and the
+nightly runs every suite.
+
 A manual run of Build and Test can name the models to test, for example
 `gh workflow run build-and-test.yml --ref <branch> -f models=qwen3.5-oga-hipep:9b`:
 every package then runs only those, and one whose catalog lacks them runs
@@ -199,13 +218,16 @@ description:
 
 Its runs, and its merge queue entry's, then test exactly those models of
 `src/model_list.json` and the ones the change adds or gives new weights, in
-the suites the change reaches: each test job passes them as `--models` and
+the suites the change reaches (a merge queue entry's narrowed by the merge
+queue's scope, above: `chat` alone where its pull request's run passed the
+rest): each test job passes them as `--models` and
 `--required-models`, so a chat model runs `chat`, `prefix_cache` and `api`
-(not on HRX), an audio model `asr` too, a decision model `decision`, an
-oga-hipep model Test Windows HIPEP's suites, and nothing else loads: no
-family, panel, kernel pick, smoke model or job's own model. A job none of
-whose models the list names tests nothing and passes (the model-extension
-jobs always do: their model is the extension's own, in no catalog). The
+(not on HRX; a family's later models on the line a part of it, below),
+an audio model `asr` too, a decision model `decision`, an oga-hipep model
+Test Windows HIPEP's suites, and nothing else loads: no family, panel,
+kernel pick, smoke model or job's own model. A job none of whose models
+the list names tests nothing and passes (the model-extension jobs always
+do: their model is the extension's own, in no catalog). The
 builds, the dev-kit staging and the swap are as without the line, so the
 listed models run on the staged binaries. `.github/script/ci/changes.py`
 ("The Test models line") still works out the usual selection, and the
@@ -224,17 +246,54 @@ The description is read when a run starts and an edit of it starts none, so
 after editing the line re-run the pull request's checks with Re-run all
 jobs (Re-run failed jobs keeps the changes job, and the list it read): the
 merge queue fails an entry whose list differs from the one its pull
-request's last run tested ("the test list changed after the last PR run;
-re-run the PR").
+request's last run tested, in its order or its marks too ("the test list
+changed after the last PR run; re-run the PR").
+
+In `api`, several models of one family on the line do not each run the
+whole contract, about 230 cases, mostly the same ones (#1726's four gemma4e
+and draft models took 23 to 26 minutes of each XRT job). The XRT jobs
+(`--api-line`, `changes.py`'s `test_models_api`) run it on the first model
+of each family on the line that the job runs, and on each later one the
+core cases, those sensitive to the job (`--sensitive`) and every case of
+the modules the change edits; one of the nightly's `api` list
+(`SUITE_MODELS`' full one), whose every case runs within a day, runs only
+`test_response_shape` and the edited modules (`plan.py`
+`API_LINE_FULL_MARK`, `line_api_caps`). The order is the author's: list
+first the model the change targets. A model the line marks `(full api)`
+keeps the whole contract wherever it stands, and so does one the change
+adds, gives new weights or whose catalog entry it edits (its tools,
+thinking, vision or context fields are what `api` checks):
+
+    Test models: qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b (full api)
+
+(#1708 listed `qwen3.5:2b` first but fixed `qwen3.5:4b` and `qwen3.5:9b`.)
+Every draft model (one with a `base_model`, of any draft family:
+`qwen3.5-dflash2:4b` and `:9b` each draft for their own target) keeps the
+contract too. A family's first model that a job cannot run (another
+backend's, larger than the runner holds, one that did not pull) leaves the
+contract to the next on that job. The other suites test every listed
+model as before, and the capped models' left-out cases say why in
+`results.json`. The changes job's summary and the pull request's comment
+name, family by family, the models that run the whole contract and the
+capped ones, and so does a notice on the run's checks, there while the
+test jobs still run (the comment comes when the run completes). An NPU
+job's log header names the capped ones as planned, and the `api` suite's
+log each one's cut when its turn comes. The repository variable
+`CI_API_LINE_CAP` set to `off` turns the cap off (the changes job passes
+`--api-line-cap off`, and `test_models_api` is empty): every listed model
+then runs the whole contract, as before (`.github/ci/manifest.yml` has
+the switch's dates).
 
 ## HIPEP bench
 
-On the `full` tier (the nightly) Test Windows HIPEP then benches the models it
+On the `full` tier (the STX Halo's: the nightly runs it every 7 days, see
+[HIPEP machines](#hipep-machines)) Test Windows HIPEP then benches the models it
 tested: `bench.py` runs `flm bench <model>` for each, smallest first, with
 flm's defaults (1k to 32k tokens of context, two iterations). It is not a
 suite and fails no job: a model that fails or times out is a warning. The
 numbers go to the job summary and to the `hipep-bench-windows-hipep-<id>`
-artifact, kept 90 days: `results.json` (the machine, flm's version, each
+artifact, kept 45 days (the step asks for 90; the repository allows 45), about
+six weekly full-tier runs: `results.json` (the machine, flm's version, each
 model's status and rows), `bench.csv` (every model's rows in one table),
 `summary.md`, flm's own CSV files (`csv/`) and each run's output (`logs/`).
 The step has 165 minutes for all the models (`--budget-minutes`; those it
@@ -242,9 +301,9 @@ leaves are skipped, with a warning) and 45 for one (`--timeout-minutes`), and
 the job 180 more than without it (`hipep_machines.py`'s `BENCH_MINUTES`).
 
 The same command gives the same files on another machine or OS, e.g. a Linux
-HIPEP box, to compare with the nightly's. From `.github/script`, with
-`$FLM_MODEL_PATH` naming the models (nothing is downloaded: a model not on the
-machine is skipped):
+HIPEP box, to compare with the STX Halo's full-tier run (weekly). From
+`.github/script`, with `$FLM_MODEL_PATH` naming the models (nothing is
+downloaded: a model not on the machine is skipped):
 
 ```bash
 python3 -m npu_test.bench --flm-bin /path/to/flm --label linux-hipep-my-machine
@@ -264,7 +323,19 @@ memory dedicated to each GPU, which Windows leaves out of its own figure
 
 - `stx-halo`: an STX Halo of its own (xconucstrhalo86), labelled `oga-hipep`
   and `stx-halo`, which no NPU job asks for, so it runs beside the NPU tests.
-  It tests every model nightly. It is on `standby` below the `full` tier, so
+  It tests every model on the `full` tier, which takes it 5 to 7 hours, every
+  7 days (`full-every-days`): the nightly's changes job (its step "HIPEP
+  full-tier cadence", `.github/script/ci/hipep_cadence.py`) runs it when its
+  last full run, the newest nightly that ran it to an end, is a week old, or
+  when since then the hip-ep and OGA runtime (`src/common/oga/`,
+  `src/include/oga/`), an oga-hipep catalog entry larger than `npu-runners`
+  holds, or a change it would test on the `pr` tier came; any error runs
+  it. On the other nights its step summary says when it last ran and when it
+  runs next. A dispatch with tier `full` runs it whatever the cadence says,
+  and a release warns when it last ran more than 2 days ago. The repository
+  variable `CI_HALO_FULL` set to `nightly` runs it every night, as before
+  (`.github/ci/manifest.yml` has its dates). It is on `standby` below the
+  `full` tier, so
   that one machine does not test every pull request: it runs only when
   `npu-runners` cannot test the change, that is when the change gives models
   new weights (added, republished or moved onto the GPU), which it tests as
@@ -299,7 +370,7 @@ memory dedicated to it plus half the memory Windows reports (64 GB on a
 machine that dedicates little; the job prints both), a current NPU driver,
 and room for those models in `FLM_MODEL_PATH`. NPU jobs do not ask for the
 label, so they still use every runner. Never add `stx-halo` to a shared
-runner: the nightly's every-model job would then land on it.
+runner: the full tier's every-model job would then land on it.
 
 | Field | Meaning |
 |---|---|
@@ -310,6 +381,7 @@ runner: the nightly's every-model job would then land on it.
 | `max-tier` | The highest tier its job runs (`install`, `pr` or `full`, the default); a run of a higher tier runs this one there |
 | `changed-models` | `false` leaves the models the change gives new weights (added, republished or moved onto the GPU) to the kinds that test them (`true`, the default), whose job requires them (`--required-models`) and gets 600 minutes; when no kind that runs is `true`, every kind that runs tests them |
 | `standby` | `true`: below the `full` tier the kind runs only when the other kinds that run cannot test the change: none of them runs, the change has models it takes (`changed-models`), or a model the run tests (one per family the change touches, as `PR_GPU` picks it, or those a dispatch names) is larger than every one of their `max-model-gb`. `false` (the default): it runs on every tier |
+| `full-every-days` | How often, in days (1 to 28), the nightly runs the kind's `full` tier: when it last ran that long ago (less half a day), when a change since needs it (the HIPEP full-tier cadence, above), or when no other kind would run. Only for a kind whose `max-tier` is `full`. Absent (the default): every nightly |
 
 A runner of a kind of its own (xconucstrhalo86 for `stx-halo`):
 
@@ -319,7 +391,7 @@ A runner of a kind of its own (xconucstrhalo86 for `stx-halo`):
    `self-hosted`, `windows`, `x64`, `oga-hipep` and the kind's label
    (`stx-halo`), and neither `npu` nor `sweep`, or NPU test jobs would take it.
 3. `FLM_MODEL_PATH`, in the runner's `.env`, on a disk with room for every
-   model it tests (about 560 GB for all of them, which the nightly tests, and
+   model it tests (about 560 GB for all of them, which its full tier tests, and
    room for a new revision); otherwise they go to the machine's own
    `FLM_MODEL_PATH`, which installing flm may have set, or else to
    `%USERPROFILE%\.flm`.
@@ -351,7 +423,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `rerank` | Each reranking model served alone: `src/test/openai_api_test/test_rerank.py` (reply shape, `top_n`, `return_documents`, route aliases, scores independent of the other documents, relevance order, HTTP 400s). A pull request runs it only when it touches or adds a reranking family, or changes the suite or its test script |
 | `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
-| `pressure` | Runs after the other suites in the chat part of each portable test job (`--part chat`, Linux and Windows, XRT and HRX), or in `--part rest` when a change selects only non-chat suites (`asr`, `embedding`, `rerank`, `tts`); no other job runs it, and `--suites pressure` runs it by hand. **Chat models** (at most 2 a job, the rest a `not-hammered` warning): on a pull request, the chat models the change requires (`Test models:`, new models), else representative touched chat models (kernel picks first, then one per touched family), else `qwen3:0.6b` on shared server/runtime/launchlib changes (skipped for `families_only` / stand-in `model` panel or non-chat-only changes); on the nightly (`--tier full`), rotates by UTC weekday (`--pressure-day 0..6`, Mon–Sat: 2 diverse dense/VLM/MoE/DFlash2 models; Sun: a 30–45 min weekly soak on `qwen3.5-dflash2:9b` across Linux/Windows × XRT/HRX). Per chat model: `reference` (greedy answers to fixed prompts, a think prompt and an image if the model has them, streamed equal to unstreamed), `perf` (median of 3 short and 3 ~2K-token prompts: TTFT, decode and prefill speed; a light reading, not a benchmark), `hammer` (4 threads for 300–600 s, or 1800–2700 s on Sunday soak, until each kind of request reaches its count: greedy, long prompts near the context, multi-turn, sampled, requests hung up during prefill and decode, switches to a small partner model (`qwen3:0.6b`, else `llama3.2:1b`) and back; any error, or server memory growing over 6 GB or free memory under 2 GB, fails it) and `reference-after` (the same answers again). **Non-chat models** (ASR, embedding, rerank, TTS; at most 2 a job): explicit or touched non-chat models on PRs, and 1 rotating model on Mon–Sat nightlies (none on Sun soak), running `nonchat-reference`, `nonchat-hammer` (3 concurrent threads for 120–180 s, at least 12 requests, server RSS growth ≤ 2 GB and free memory ≥ 2 GB) and `nonchat-reference-after` (determinism check). The run's summary sets Windows beside Linux per chat model and runtime: a warning, never a failure, when a greedy answer starts differently (within its first 16 characters), or on the same CPU when TTFT, decode or prefill differ by more than 25% (`ci/merge_reports.py`); answers parting later are listed: the host numerics differ between the OSes, so a near tie goes one way on each |
+| `pressure` | Runs after the other suites in the chat part of each portable test job (`--part chat`, Linux and Windows, XRT and HRX), or in `--part rest` when a change selects only non-chat suites (`asr`, `embedding`, `rerank`, `tts`); no other job runs it, and `--suites pressure` runs it by hand. **Chat models** (at most 2 a job, the rest a `not-hammered` warning): on a pull request, the chat models the change requires (`Test models:`, new models), else representative touched chat models (kernel picks first, then one per touched family), else `qwen3:0.6b` on shared server/runtime/launchlib changes (skipped for `families_only` / stand-in `model` panel or non-chat-only changes); on the nightly (`--tier full`), rotates by UTC weekday (`--pressure-day 0..6`, Mon–Sat: 2 diverse dense/VLM/MoE/DFlash2 models; Sun: a 30–45 min weekly soak on `qwen3.5-dflash2:9b` across Linux/Windows × XRT/HRX); on either, `--pressure-first a,b` puts those chat models ahead of the rest, within the 2, so they can leave a weekday's rotation models out (`not-hammered`), but on Sunday after the soak's model, the only one hammered for the soak's length (the nightly's Windows jobs name the models whose Windows hammer a push to main skipped; one the job cannot hammer, such as no NPU chat model of its catalog, is a `pressure-first` warning). Per chat model: `reference` (greedy answers to fixed prompts, a think prompt and an image if the model has them, streamed equal to unstreamed), `perf` (median of 3 short and 3 ~2K-token prompts: TTFT, decode and prefill speed; a light reading, not a benchmark), `hammer` (4 threads for 300–600 s, or 1800–2700 s on Sunday soak, until each kind of request reaches its count: greedy, long prompts near the context, multi-turn, sampled, requests hung up during prefill and decode, switches to a small partner model (`qwen3:0.6b`, else `llama3.2:1b`) and back; any error, or server memory growing over 6 GB or free memory under 2 GB, fails it) and `reference-after` (the same answers again). **No Windows hammer on a pull request or a push to main**: there the chat part of the Windows XRT and HRX jobs passes `--pressure-hammer off` (unless the repository variable `CI_PRESSURE_WIN_HAMMER` is `on`; a fork's pull request, whose run gets no repository variable, hammers), so each chat model's `hammer` is a skip whose detail starts `windows hammer skipped` and says why (the job summary names those models), while its `reference`, `perf` and `reference-after` still run and the Linux job of the same runtime hammers it in the same run; the models the change adds or republishes keep the hammer (`--pressure-hammer-keep`) on Windows XRT, and on a push on Windows HRX too, and a merge queue entry, the nightly, a dispatch and a release hammer on Windows too. **No Linux hammer in a merge queue entry** whose pull request's own run passed the Linux XRT or HRX chat part in its first attempt (the merge queue's scope, `CI_MQ_SCOPE` unset or `chat`): that chat part passes `--pressure-hammer off`, with the models the change adds or republishes in `--pressure-hammer-keep`, so each other chat model's `hammer` is a skip whose detail starts `linux hammer skipped` (the job summary names them), while the entry's Windows XRT chat part still hammers; Linux HRX keeps its hammer while Test Windows HRX does not run there, and `pr` hammers there again. **A pull request fails fast** (`--pr-fail-fast`, on `pull_request` runs only): its chat models go smallest first (catalog size plus a draft's target; the same models, the line's first ones), a model whose `reference` fails gets no `hammer` or `reference-after`, and after the first failure the models left run only `reference` and `perf`; each case left out is a skip, summed up in one `fail-fast` warning, and the next run tests it (a known failure stops nothing; non-chat pressure still runs). **Non-chat models** (ASR, embedding, rerank, TTS; at most 2 a job): explicit or touched non-chat models on PRs, and 1 rotating model on Mon–Sat nightlies (none on Sun soak), running `nonchat-reference`, `nonchat-hammer` (3 concurrent threads for 120–180 s, at least 12 requests, server RSS growth ≤ 2 GB and free memory ≥ 2 GB) and `nonchat-reference-after` (determinism check). The run's summary sets Windows beside Linux per chat model and runtime: a warning, never a failure, when a greedy answer starts differently (within its first 16 characters), or on the same CPU when TTFT, decode or prefill differ by more than 25% (`ci/merge_reports.py`); answers parting later are listed: the host numerics differ between the OSes, so a near tie goes one way on each |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable). `/bye` on every model; below the full tier the two Ctrl+C exits, which end in one process-wide handler, on the smallest model only |
 
 ## Layout

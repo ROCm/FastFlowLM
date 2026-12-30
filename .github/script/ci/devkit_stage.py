@@ -143,6 +143,11 @@ Manifest, schema 2:
                   or devkit-xclbins, and the path inside it), for fetch
     size, sha256, git_sha1 (the git blob id of the bytes)
     new           true when the checkout has no file at repo_path
+and selection, the outputs below that pick what the four portable test jobs
+test (SELECTION_OUTPUTS: the same in every manifest of a run), which the
+merge queue carry reads (Build and Test's changes step "Queue carry": a
+staged run's test jobs tested these, not the changes job's selection); a
+reader of the files ignores it.
 The product test job of that system and runtime must pass for its files to
 count as tested (devkit_swap.py TEST_JOBS).
 
@@ -180,6 +185,9 @@ from npu_test.plan import NON_CHAT_FAMILIES, PANELS, PR_CHAT, SUITE_MODELS  # no
 REPO_ROOT = HERE.parents[2]
 MANIFEST_SCHEMA = 2
 SUMS_FILE = "devkit-stage.sha256"
+# The outputs a manifest records as its selection (above).
+SELECTION_OUTPUTS = ("staged", "suites", "hrx-suites", "families", "one-model-families", "required", "hrx-required",
+                     "kernel-models")
 # (os, runtime) pairs, in output order.
 TARGETS = (("linux", "xrt"), ("linux", "hrx"), ("windows", "xrt"), ("windows", "hrx"))
 # detect-changes' HRX suites for "all": the HRX packages skip api and serving.
@@ -723,6 +731,7 @@ def write(args, plan: Plan) -> None:
             "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
             "head_sha": args.head_sha, "base_sha": args.base_sha,
             "full_refresh": bool(args.full_refresh), "files": entries,
+            "selection": {k: str(plan.outputs.get(k, "")) for k in SELECTION_OUTPUTS},
         }
         mdir = out / f"manifest-{os_name}-{runtime}"
         mdir.mkdir(parents=True, exist_ok=True)

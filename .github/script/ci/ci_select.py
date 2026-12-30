@@ -31,16 +31,20 @@ selection (devkit_bench_select.py), the headers the from-source build
 includes, the audio wording of shared server lines, the swap-commit rules,
 and what a pull request and its merge queue entry read by content rather
 than path (a new model's wiring, changes.model_wiring; comment-only Python
-and engine build timings, changes.drop_unchanged). Until the cutover the two
+and dev-kit build timings, changes.drop_unchanged). Until the cutover the two
 must agree;
 test_select.py replays the last 100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
 (the manifest's overlays.windows: its pure-Windows paths, and with a diff
-the changed lines platform_hunks.py finds in Windows-only regions). It
-fails closed: unknown files, a base without a merge base or a diff git
-cannot give count as a Windows change. Shown in the shadow report only;
-no job reads it yet.
+the changed lines platform_hunks.py finds in Windows-only regions), and
+windows_variants the Windows packages those hits name (win-hrx, win-xrt;
+empty when windows is false), whatever the hit's kind. It fails closed:
+unknown files, a base without a merge base or a diff git cannot give count
+as a Windows change of both packages. The changes job's NPU scope
+(npu_scope.py) reads the two, with --github-output, as its Windows signal:
+a Windows change keeps the Windows test jobs of its packages, and no answer
+(an error writes none) keeps them all. Every other output stays in shadow.
 
 --compare also runs changes.py's decision on the same inputs, and --report
 appends a markdown table of the keys that differ and of the rule each
@@ -674,7 +678,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             return d
 
     # changes.py's content rules for a pull request and its merge queue entry
-    # (changes.drop_unchanged): comment-only Python and engine build timings
+    # (changes.drop_unchanged): comment-only Python and dev-kit build timings
     # are no change.
     if pull_request:
         unchanged = len(d.inert)
@@ -1036,7 +1040,9 @@ def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
 
 
 def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
-    """(outputs, reasons) of the manifest's decision, "windows" included."""
+    """(outputs, reasons, hits) of the manifest's decision, "windows" and
+    "windows_variants" included: the Windows packages its hits name, sorted
+    (an unknown change's hit names both), empty when windows is false."""
 
     def decide_fn(files, git, head_catalog_text, engines, engine_libs, repo):
         return decide(files, manifest, git, head_catalog_text, engines, engine_libs, repo)
@@ -1045,7 +1051,9 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
                pull_request=inp.pull_request or inp.merge_group)
     outputs = finish(d, inp, decide_fn)
     hits = windows_hits(manifest, inp.files, inp.git, inp.repo)
-    outputs["windows"] = str(bool(hits) and not inp.swap_verified).lower()
+    windows = bool(hits) and not inp.swap_verified
+    outputs["windows"] = str(windows).lower()
+    outputs["windows_variants"] = ",".join(sorted(set().union(*(h.variants for h in hits)))) if windows else ""
     return outputs, d.reasons, hits
 
 
@@ -1071,7 +1079,9 @@ def report(path: Path, inp: Inputs, manifest: Manifest, ours: Optional[dict], le
             out.append("Every output agrees with changes.py.")
         out.append("")
     if ours is not None:
-        out.append(f"windows (new, read by no job yet): **{ours.get('windows')}**")
+        variants = ours.get("windows_variants") or ""
+        out.append(f"windows (the NPU scope's Windows signal): **{ours.get('windows')}**"
+                   + (f" ({variants})" if variants else ""))
         out += [f"- `{h.line()}`" for h in hits[:limit]]
         out.append("")
     if inp.files:
@@ -1134,8 +1144,9 @@ def main(argv: Optional[list] = None) -> int:
     if args.report:
         report(args.report, inp, manifest, ours, legacy, hits, error)
     if error:
-        # In shadow (--report) no job reads this answer: a warning, so a
-        # passing run carries no error annotation for a file it did not touch.
+        # In shadow (--report) a warning, so a passing run carries no error
+        # annotation for a file it did not touch. Nothing is written to
+        # $GITHUB_OUTPUT: the NPU scope takes no answer as a Windows change.
         level = "warning" if args.report else "error"
         print(f"::{level} file={MANIFEST}::" + error.replace("\n", "%0A"))
         return 1

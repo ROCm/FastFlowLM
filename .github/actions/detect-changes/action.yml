@@ -38,6 +38,15 @@ inputs:
       models comment. Empty: nowhere.
     required: false
     default: ""
+  api-line-cap:
+    description: >
+      The repository variable CI_API_LINE_CAP: "off" turns off the api
+      suite's cap on a Test models line's later models of a family
+      (changes.py --api-line-cap off): test-models-api is then empty, every
+      listed model runs the whole api contract, as before the cap, and the
+      report shows no cap. Anything else, or empty: the cap is on.
+    required: false
+    default: ""
 
 outputs:
   run:
@@ -333,12 +342,13 @@ outputs:
     description: >
       The models the pull request's Test models line names (changes.py
       test_models_list: a line "Test models: a, b" in its description,
-      pr-body-file), comma-separated in its order. With one, every test job
-      tests exactly its models among them and those the change gives new
-      weights (the outputs below), in the suites the change reaches, and no
-      other selection output; its merge queue entry tests the same list.
-      Empty without a line, and on every event but a pull request and its
-      merge queue entry.
+      pr-body-file), comma-separated in its order, each it marks
+      "(full api)" followed by +api. With one, every test job tests exactly
+      its models among them and those the change gives new weights (the
+      outputs below), in the suites the change reaches, and no other
+      selection output; its merge queue entry tests the same list, which
+      its check compares with order and marks. Empty without a line, and
+      on every event but a pull request and its merge queue entry.
     value: ${{ steps.changes.outputs.test_models_list }}
   test-models:
     description: >
@@ -347,6 +357,18 @@ outputs:
       line's and those the change gives new weights (new-models). Empty
       without a line, or when there are none: those jobs then test nothing.
     value: ${{ steps.changes.outputs.test_models }}
+  test-models-api:
+    description: >
+      With a Test models line, test-models for the api suite of the XRT test
+      jobs (their api-line input), each that keeps the whole api contract
+      wherever it stands followed by +api: one the line marks "(full api)",
+      one the change gives new weights, one whose catalog entry it edits.
+      Those jobs run the whole contract on the first model of each family
+      they run and on every draft model, and a part of it on the later
+      ones: their core cases, or the response shape for one the nightly
+      tests in full (changes.py line_api_table, npu_test plan.py
+      line_api_caps). Empty without a line, and with api-line-cap "off".
+    value: ${{ steps.changes.outputs.test_models_api }}
   test-models-hipep:
     description: >
       With a Test models line, the oga-hipep models Test Windows HIPEP tests:
@@ -386,12 +408,15 @@ runs:
         EVENT: ${{ github.event_name }}
         PR_BODY_FILE: ${{ inputs.pr-body-file }}
         TEST_MODELS_REPORT: ${{ inputs.test-models-report }}
+        API_LINE_CAP: ${{ inputs.api-line-cap }}
       run: |
         # The description's file and the report's path only when given (the
-        # description itself never reaches the command line).
+        # description itself never reaches the command line); the api line
+        # cap's switch only when off.
         extra=()
         if [ -n "${PR_BODY_FILE}" ]; then extra+=(--pr-body-file "${PR_BODY_FILE}"); fi
         if [ -n "${TEST_MODELS_REPORT}" ]; then extra+=(--test-models-report "${TEST_MODELS_REPORT}"); fi
+        if [ "${API_LINE_CAP}" = "off" ]; then extra+=(--api-line-cap off); fi
         python3 .github/script/ci/changes.py --base "${BASE}" --head "${HEAD}" \
           --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}" --github-output \
           "${extra[@]}"

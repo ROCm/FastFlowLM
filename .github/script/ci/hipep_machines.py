@@ -3,7 +3,7 @@
 
     hipep_machines.py [--tier pr] [--changed-models a,b] [--families a,b] [--models a,b]
                       [--only stx-halo,npu-runners] [--merge-queue | --queue-tested]
-                      [--github-output]
+                      [--cadence-due false [--cadence-note <text>]] [--github-output]
 
 .github/hipep-machines.json has one entry per kind of machine, each tested
 by a job of its own:
@@ -46,6 +46,19 @@ by a job of its own:
                    So the STX Halo tests the pull requests that need it, and
                    the shared runners the rest. false (the default): it runs
                    on every tier
+  full-every-days  how often, in days (a whole number from 1 to 28), the
+                   nightly runs the kind's full tier; absent (the default):
+                   every nightly. Only for a kind whose max-tier is full.
+                   Build and Test's step "HIPEP full-tier cadence" finds the
+                   last nightly that ran it to an end and passes
+                   --cadence-due false while that run is less than this many
+                   days old, less half a day for the schedule's delays, and
+                   nothing since needs it: a change to the hip-ep and OGA
+                   runtime (src/common/oga/, src/include/oga/), to an
+                   oga-hipep catalog entry only this kind holds, or that it
+                   would test on the pr tier. So the STX Halo's 5 to 7 hours
+                   of every model run weekly, and the night after such a
+                   change
 
 --merge-queue (a merge_group run): a standby kind runs only when no other kind
 runs or the change gives models new weights, not for a model larger than the
@@ -61,6 +74,15 @@ Test's "Judge the NPU tests from main's copy", --queue-judge): the kinds the
 queue runs had nothing to test there that the pull request's own run did
 not, and the push cannot tell such a run from one that ran them. The two
 flags are for different events and exclusive.
+--cadence-due false (the nightly, when its step "HIPEP full-tier cadence"
+finds every kind with full-every-days not due): those kinds sit the full
+tier out, each with a line saying so that ends with --cadence-note (the
+step's note: when it last ran, and when it runs next), unless no other kind
+would run: FLM_HIPEP_MACHINES naming only such kinds (the lever while no
+shared oga-hipep runner is up), or no other kind enabled. The nightly never
+goes without a HIPEP kind. "true" and "" change nothing, and so does the flag
+below the full tier and with --merge-queue or --queue-tested: a dispatch, a
+release, the merge queue and a push to main never pass it.
 --tier is the run's tier; each machine in the matrix carries the tier its job
 runs, and the job's minutes (its timeout-minutes; MINUTES below).
 --changed-models, the change's (changes.py's hipep_models), goes to the
@@ -104,6 +126,11 @@ TIERS = ("install", "pr", "full")
 MINUTES = {"changed": 600, "full": 360, "below": 120}
 LONG_RUN_MINUTES = 120
 BENCH_MINUTES = 180
+# full-every-days: a whole number of days in this range, or absent.
+EVERY_DAYS = range(1, 29)
+# why_standby_runs' reason when the standby kind is the only one: the HIPEP
+# full-tier cadence does not count it as a change the kind must test.
+NO_OTHER_KIND = "no other kind runs"
 
 
 def load(text: str) -> list[dict]:
@@ -138,8 +165,18 @@ def load(text: str) -> list[dict]:
             raise ValueError(f"{mid}: changed-models must be true or false")
         if not isinstance(standby, bool):
             raise ValueError(f"{mid}: standby must be true or false")
+        # Strict: a typo (7.0, "7", true, 0) must not turn the cadence off or
+        # into something else unnoticed; the config check fails the run.
+        every = entry.get("full-every-days")
+        if "full-every-days" in entry and (isinstance(every, bool) or not isinstance(every, int)
+                                           or every not in EVERY_DAYS):
+            raise ValueError(f"{mid}: full-every-days must be a whole number of days from {EVERY_DAYS[0]} "
+                             f"to {EVERY_DAYS[-1]}, or absent (every nightly)")
+        if every is not None and max_tier != "full":
+            raise ValueError(f"{mid}: full-every-days needs max-tier full: the kind runs no full tier")
         out.append({"id": mid, "runs-on": labels, "enabled": enabled, "max-model-gb": limit,
-                    "max-tier": max_tier, "changed-models": changed, "standby": standby})
+                    "max-tier": max_tier, "changed-models": changed, "standby": standby,
+                    "full-every-days": every})
     return out
 
 
@@ -191,7 +228,7 @@ def why_standby_runs(machine: dict, others: list[dict], changed: str,
     that run (others), or None when they test everything it would. In the
     merge queue a model too large for the others is no reason (--merge-queue)."""
     if not others:
-        return "no other kind runs"
+        return NO_OTHER_KIND
     if changed and machine["changed-models"]:
         return f"it tests the change's models ({changed})"
     if merge_queue:
@@ -204,11 +241,15 @@ def why_standby_runs(machine: dict, others: list[dict], changed: str,
 
 
 def standby(chosen: list[dict], tier: str, changed: str, families: set, models: list,
-            catalog_text: Optional[str], merge_queue: bool = False) -> tuple[list[dict], list[str]]:
+            catalog_text: Optional[str], merge_queue: bool = False,
+            reasons: Optional[dict] = None) -> tuple[list[dict], list[str]]:
     """chosen less the standby kinds that need not run, and a line per
     standby kind on whether it runs. Every kind runs on the full tier, and
     a standby one runs when the catalog cannot be read. merge_queue: see
-    --merge-queue; the line then names the models no kind that runs holds."""
+    --merge-queue; the line then names the models no kind that runs holds.
+    reasons, when given, gets each standby kind's reason to run by id (None:
+    not needed), so a caller (Build and Test's HIPEP full-tier cadence) need
+    not parse the lines."""
     if tier == "full":
         return chosen, []
     others = [m for m in chosen if not m["standby"]]
@@ -223,6 +264,8 @@ def standby(chosen: list[dict], tier: str, changed: str, families: set, models: 
             continue
         why = (why_standby_runs(m, others, changed, tested, sizes, merge_queue) if catalog_text is not None
                else f"{MODEL_LIST} unreadable")
+        if reasons is not None:
+            reasons[m["id"]] = why
         note = f"{m['id']} (standby): " + (f"runs, {why}" if why else "not needed")
         if not why and merge_queue:
             big = [f"{t} ({sizes[t][1]:.0f} GB)" for t in tested
@@ -256,6 +299,24 @@ def left_out_by_the_queue(chosen: list[dict], tier: str, changed: str, families:
         return left, (f"queue-tested push: {', '.join(m['id'] for m in left)} only, which the merge queue "
                       f"leaves out (it chooses {', '.join(sorted(ran)) or 'none'})")
     return left, "queue-tested push: no kind, the merge queue chooses every kind this push would"
+
+
+def cadence_skip(chosen: list[dict], tier: str, note: str = "") -> tuple[list[dict], list[str]]:
+    """chosen less the kinds with full-every-days, for a nightly whose step
+    "HIPEP full-tier cadence" found them not due (--cadence-due false), and
+    a line per kind; chosen as it is below the full tier, and when that
+    would leave no kind (the nightly never goes without one)."""
+    timed = [m for m in chosen if m.get("full-every-days")]
+    if tier != "full" or not timed:
+        return chosen, []
+    rest = [m for m in chosen if not m.get("full-every-days")]
+    note = " ".join(note.split())  # one line, whatever the step wrote
+    if not rest:
+        return chosen, [f"{m['id']} (full tier every {m['full-every-days']} days): runs tonight though not due: "
+                        "no other kind runs (FLM_HIPEP_MACHINES names no other kind, or no other kind is enabled)"
+                        for m in timed]
+    return rest, [f"{m['id']} (full tier every {m['full-every-days']} days): not tonight; "
+                  + (note or "the HIPEP full-tier cadence step found it not due") for m in timed]
 
 
 def tier_on(machine: dict, tier: str) -> str:
@@ -326,6 +387,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--queue-tested", action="store_true",
                         help="A push to main its merge_group run tested: only the kinds that run "
                              "left out (left_out_by_the_queue).")
+    parser.add_argument("--cadence-due", choices=("true", "false", ""), default="",
+                        help='The nightly\'s "HIPEP full-tier cadence": "false" leaves out the kinds with '
+                             "full-every-days on the full tier, unless no other kind runs.")
+    parser.add_argument("--cadence-note", default="",
+                        help="With --cadence-due false: that step's note (the last full run, the next).")
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the matrix to $GITHUB_OUTPUT.")
     args = parser.parse_args(argv)
@@ -353,6 +419,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         notes = [note]
     else:
         chosen, notes = standby(chosen, args.tier, changed, families, models, catalog_text, args.merge_queue)
+    if args.cadence_due == "false" and not (args.merge_queue or args.queue_tested):
+        chosen, skipped = cadence_skip(chosen, args.tier, args.cadence_note)
+        notes += skipped
     for note in notes:
         print(note)
     if changed and not chosen and not args.queue_tested:

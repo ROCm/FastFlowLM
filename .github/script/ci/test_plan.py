@@ -6,6 +6,7 @@ change-detection tests: both tables must follow src/model_list.json."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
 from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOUCHED_MODEL,  # noqa: E402
-                            API_PR_BY_OS,  # noqa: E402
+                            API_LINE_FULL_MARK, API_PR_BY_OS,  # noqa: E402
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
@@ -273,7 +274,8 @@ class Required(unittest.TestCase):
         aside), only the OS pick, the server panel, the draft families'
         models and the added models keep the full api contract; the other
         picks are capped (api_capped). A narrow change, another tier, a GPU
-        backend and a run that names its models cap nothing."""
+        backend and a run that names its models cap nothing here (a Test
+        models line caps a family's later models instead: LineApiCaps)."""
         n = API_BROAD_FAMILIES + 1
         models = [Model(id=f"fam{i}:1b", family=f"fam{i}", size=1e9) for i in range(n)]
         models += [Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
@@ -445,6 +447,268 @@ def fo_catalog() -> dict:
         Model(id="d1:2b", family="d1", size=2e9),
         Model(id="embed-gemma:300m", family="embed-gemma", size=0.3e9),
     )}
+
+
+def line_catalog() -> dict:
+    return {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="gemma4-it:e2b", family="gemma4e", size=2e9, asr=True),
+        Model(id="gemma4-it:e4b", family="gemma4e", size=4e9, asr=True),
+        Model(id="nemotron3.5-bolt:e4b", family="gemma4e", size=4e9, asr=True),
+        Model(id="gemma4-mtp:e4b", family="gemma4e-dflash", size=0.16e9, base="gemma4-it:e4b"),
+        Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=0.27e9, base="gemma4-it:e4b"),
+        Model(id="gemma4-it-oga-hipep:26b-a4b", family="gemma4e", size=17e9, backend="oga-hipep"),
+        Model(id="qwen3.5:2b", family="qwen3.5", size=2e9),
+        Model(id="qwen3.5:4b", family="qwen3.5", size=4e9),
+        Model(id="qwen3.5:9b", family="qwen3.5", size=9e9),
+        # A draft family of one kind of drafter, each drafting for its own target.
+        Model(id="qwen3.5-dflash2:4b", family="qwen3.5-dflash2", size=0.6e9, base="qwen3.5:4b"),
+        Model(id="qwen3.5-dflash2:9b", family="qwen3.5-dflash2", size=1.1e9, base="qwen3.5:9b"),
+        Model(id="d3:edge", family="d3", size=0.6e9, labels=["decision"]),
+        Model(id="d3:lite", family="d3", size=0.8e9, labels=["decision"]),
+        Model(id="nofamily:1b", size=1e9),
+        Model(id="nofamily:2b", size=2e9),
+    )}
+
+
+def line_plan(line: list, tier: str = "pr", cat: dict | None = None, **kw) -> Plan:
+    """The plan of a test job with a Test models line: its models as
+    --models and --required-models (models_npu), and as --api-line
+    (test_models_api: line, with its +api marks)."""
+    models = [m.removesuffix(API_LINE_FULL_MARK) for m in line]
+    kw.setdefault("host_os", "linux")
+    return Plan(cat or line_catalog(), tier, [], only_models=models, required=models, api_line=list(line), **kw)
+
+
+class LineApiCaps(unittest.TestCase):
+    """A Test models line's later models of a family run the api core cases
+    (or, of the nightly's api list, the response shape module): the first
+    the job runs of each family keeps the whole contract, and so do every
+    draft model, a marked one and a new or edited one (changes.py marks
+    those). Every other suite tests them all, every case (required)."""
+
+    def test_pr_1726(self):
+        # gemma4-it:e2b is on the nightly's api list: the response shape;
+        # nemotron3.5-bolt:e4b the core cases; gemma4-mtp:e4b a draft family's.
+        line = ["gemma4-it:e4b", "gemma4-it:e2b", "gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"]
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = line_plan(line, host_os=host)
+                self.assertEqual(p.line_api_caps(), {"gemma4-it:e2b": "shape", "nemotron3.5-bolt:e4b": "core"})
+                # They still run api, and every other suite of their kind as required models.
+                self.assertEqual(set(p.suite("api")), set(line))
+                self.assertEqual(set(p.suite("prefix_cache")), set(line))
+                self.assertEqual(p.chat(), line)
+                self.assertEqual(p.required, line)
+                self.assertEqual(p.pressure(), line[:PRESSURE_MAX_MODELS])
+        # Listed first, e2b keeps the contract (#1727's line).
+        self.assertEqual(line_plan(["gemma4-it:e2b", "gemma4-it:e4b"]).line_api_caps(), {"gemma4-it:e4b": "core"})
+
+    def test_pr_1708_and_the_full_api_mark(self):
+        line = ["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"]
+        self.assertEqual(line_plan(line).line_api_caps(), {"qwen3.5:4b": "core", "qwen3.5:9b": "core"})
+        # The fixed models marked (full api): none capped; one marked, the other capped.
+        marked = ["qwen3.5:2b", "qwen3.5:4b" + API_LINE_FULL_MARK, "qwen3.5:9b" + API_LINE_FULL_MARK]
+        self.assertEqual(line_plan(marked).line_api_caps(), {})
+        p = line_plan(["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b" + API_LINE_FULL_MARK])
+        self.assertEqual(p.line_api_caps(), {"qwen3.5:4b": "core"})
+        self.assertEqual((p.api_line, p.api_line_full), (line, {"qwen3.5:9b"}))
+        # A marked model stands for its family when first, as any first one.
+        self.assertEqual(line_plan(["qwen3.5:4b" + API_LINE_FULL_MARK, "qwen3.5:9b"]).line_api_caps(),
+                         {"qwen3.5:9b": "core"})
+        # qwen3.5:2b is on the nightly's api list: listed later, the response shape.
+        self.assertEqual(line_plan(["qwen3.5:9b", "qwen3.5:2b"]).line_api_caps(), {"qwen3.5:2b": "shape"})
+
+    def test_families_apart_and_what_is_not_capped(self):
+        # Each family's first keeps the contract; a decision model is no
+        # chat model and stands for nothing; a model with no family is its own.
+        line = ["qwen3.5:9b", "d3:edge", "gemma4-it:e4b", "qwen3.5:2b", "d3:lite", "gemma4-it:e2b",
+                "nofamily:1b", "nofamily:2b", "qwen3:0.6b"]
+        self.assertEqual(line_plan(line).line_api_caps(), {"qwen3.5:2b": "shape", "gemma4-it:e2b": "shape"})
+        # Both drafters of a draft family keep it: one of two kinds of
+        # drafter (API_EVERY_TOUCHED_MODEL), or of one kind, each drafting
+        # for its own target (a base), after their targets or before them.
+        self.assertEqual(line_plan(["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"]).line_api_caps(), {})
+        self.assertEqual(line_plan(["qwen3.5-dflash2:4b", "qwen3.5-dflash2:9b"]).line_api_caps(), {})
+        self.assertEqual(line_plan(["qwen3.5:4b", "qwen3.5-dflash2:4b", "qwen3.5-dflash2:9b", "qwen3.5:9b"])
+                         .line_api_caps(), {"qwen3.5:9b": "core"})
+        # One model a family: nothing to cap.
+        self.assertEqual(line_plan(["qwen3.5:9b", "gemma4-it:e2b", "qwen3:0.6b"]).line_api_caps(), {})
+
+    def test_a_first_model_this_job_cannot_run_hands_on_the_contract(self):
+        line = ["qwen3.5:9b", "qwen3.5:4b", "qwen3.5:2b"]
+        p = line_plan(line)
+        self.assertEqual(p.line_api_caps(), {"qwen3.5:4b": "core", "qwen3.5:2b": "shape"})
+        # Not pulled, or larger than the runner holds (--max-model-gb): the
+        # next model keeps the contract, when the suite asks.
+        p.unavailable.add("qwen3.5:9b")
+        self.assertEqual(p.line_api_caps(), {"qwen3.5:2b": "shape"})
+        # Another backend's first model (Test Windows HIPEP's), or one this
+        # package does not list, stands for nothing on an NPU job.
+        for first in ("gemma4-it-oga-hipep:26b-a4b", "gemma4-it:gone"):
+            with self.subTest(first=first):
+                self.assertEqual(line_plan([first, "gemma4-it:e4b", "nemotron3.5-bolt:e4b"]).line_api_caps(),
+                                 {"nemotron3.5-bolt:e4b": "core"})
+        # Nor does a model the api suite does not run (one the line's
+        # --models leave out, which changes.py never does).
+        p = Plan(line_catalog(), "pr", [], only_models=["qwen3.5:4b"], required=["qwen3.5:4b"],
+                 api_line=["qwen3.5:9b", "qwen3.5:4b"], host_os="linux")
+        self.assertEqual(p.line_api_caps(), {})
+
+    def test_only_on_the_npu_pr_tier_with_a_line(self):
+        line = ["qwen3.5:2b", "qwen3.5:4b"]
+        for tier in ("install", "full"):
+            with self.subTest(tier=tier):
+                self.assertEqual(line_plan(line, tier).line_api_caps(), {})
+        self.assertEqual(line_plan(line, backend="oga-hipep").line_api_caps(), {})
+        # --models alone (a dispatch) is no line.
+        self.assertEqual(Plan(line_catalog(), "pr", [], only_models=line, required=line).line_api_caps(), {})
+        self.assertEqual(Plan(line_catalog(), "pr", []).line_api_caps(), {})
+
+    def test_the_real_catalog(self):
+        """#1726's, #1727's and #1708's lines on an aie2p runner's catalog."""
+        models = runner_catalog(real_catalog())
+        for line, caps in (
+                (["gemma4-it:e4b", "gemma4-it:e2b", "gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"],
+                 {"gemma4-it:e2b": "shape", "nemotron3.5-bolt:e4b": "core"}),
+                (["gemma4-it:e2b", "gemma4-it:e4b"], {"gemma4-it:e4b": "core"}),
+                (["qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"], {"qwen3.5:4b": "core", "qwen3.5:9b": "core"}),
+                (["qwen3.5:2b", "qwen3.5:4b+api", "qwen3.5:9b+api"], {}),
+                # The DFlash 2 drafts: two of each family, each for its own target.
+                (["qwen3.5-dflash2:4b", "qwen3.5-dflash2:9b", "qwen4-dflash2:35b-a3b",
+                  "qwen4-lowmem-dflash2:35b-a3b"], {})):
+            for host in ("linux", "windows"):
+                with self.subTest(line=line, host=host):
+                    self.assertEqual(line_plan(line, cat=models, host_os=host).line_api_caps(), caps)
+
+    def test_the_nightly_api_list_is_in_the_catalog(self):
+        cat = real_catalog()
+        for model in SUITE_MODELS["api"]["full"]:
+            with self.subTest(model=model):
+                self.assertIn(model, cat)
+
+
+class ApiExtraCore(unittest.TestCase):
+    """--api-extra-core: chat models the api suite runs after its own list
+    (suites/api.py: their core and sensitive cases), those this backend
+    serves only."""
+
+    def test_after_the_list_and_only_what_the_backend_serves(self):
+        extra = ["qwen3.5:9b", "gemma4-it:e2b", "d3:edge", "gemma4-it-oga-hipep:26b-a4b", "gone:1b",
+                 "qwen3.5:4b", "qwen3.5:9b"]
+        for tier, host, own in (("full", "windows", None), ("pr", "windows", ["qwen3:0.6b"]),
+                                ("pr", "linux", ["gemma4-it:e2b"])):
+            with self.subTest(tier=tier, host=host):
+                p = Plan(line_catalog(), tier, [], host_os=host, api_extra_core=extra)
+                usual = Plan(line_catalog(), tier, [], host_os=host).suite("api")
+                if own is not None:
+                    self.assertEqual(usual, own)
+                # Not a model the list holds (it keeps its own selection), a
+                # decision model, another backend's or one the catalog lacks.
+                want = [m for m in ("qwen3.5:9b", "gemma4-it:e2b", "qwen3.5:4b") if m not in usual]
+                self.assertEqual(p.api_extra(), want)
+                self.assertEqual(p.suite("api"), usual + want)
+                # Planned, so pulled before the suites.
+                self.assertLessEqual(set(want), set(p.planned(["api"])))
+                # No other suite's list changes.
+                plain = Plan(line_catalog(), tier, [], host_os=host)
+                self.assertEqual((p.chat(), p.suite("prefix_cache")), (plain.chat(), plain.suite("prefix_cache")))
+        p = Plan(line_catalog(), "full", [], api_extra_core=["qwen3.5:9b", "qwen3.5:4b"])
+        p.unavailable.add("qwen3.5:9b")
+        self.assertEqual(p.api_extra(), ["qwen3.5:4b"])
+        # Beside named models too; a GPU backend run takes none.
+        p = Plan(line_catalog(), "full", [], only_models=["qwen3:0.6b"], api_extra_core=["qwen3.5:4b"])
+        self.assertEqual(p.suite("api"), ["qwen3:0.6b", "qwen3.5:4b"])
+        hipep = Plan(line_catalog(), "full", [], backend="oga-hipep",
+                     api_extra_core=["gemma4-it-oga-hipep:26b-a4b", "qwen3.5:4b"])
+        self.assertEqual((hipep.api_extra(), hipep.suite("api")), ([], ["gemma4-it-oga-hipep:26b-a4b"]))
+        self.assertEqual(Plan(line_catalog(), "full", []).api_extra(), [])
+
+    def test_what_it_leaves_out_says_why(self):
+        """api_extra_ignored: each model api_extra leaves out, with why, for
+        the log header (a model the nightly net meant to run that runs
+        nowhere shows there)."""
+        extra = ["qwen3.5:9b", "d3:edge", "gemma4-it-oga-hipep:26b-a4b", "gone:1b", "qwen3:0.6b", "qwen3.5:4b"]
+        p = Plan(line_catalog(), "pr", [], host_os="windows", api_extra_core=extra)
+        p.unavailable.add("qwen3.5:4b")
+        self.assertEqual(p.api_extra(), ["qwen3.5:9b"])
+        self.assertEqual(p.api_extra_ignored(), [
+            ("d3:edge", "it is not a chat model"),
+            ("gemma4-it-oga-hipep:26b-a4b", "another backend runs it"),
+            ("gone:1b", "`flm list --json --filter all` does not list it on this machine"),
+            ("qwen3:0.6b", "the job's api list holds it, with its own cases"),
+            ("qwen3.5:4b", "it is not available here")])
+        # Each model is kept or ignored, never both.
+        self.assertEqual(set(p.api_extra()) | {m for m, _ in p.api_extra_ignored()}, set(extra))
+        self.assertFalse(set(p.api_extra()) & {m for m, _ in p.api_extra_ignored()})
+        hipep = Plan(line_catalog(), "full", [], backend="oga-hipep", api_extra_core=["qwen3.5:4b"])
+        self.assertEqual(hipep.api_extra_ignored(), [("qwen3.5:4b", "the oga-hipep backend takes none")])
+        self.assertEqual(Plan(line_catalog(), "full", []).api_extra_ignored(), [])
+
+
+class RunTakesTheApiInputs(unittest.TestCase):
+    """run.py --api-line and --api-extra-core reach the plan, and the log
+    header names what the api suite cuts; the npu-test action passes both
+    on both systems."""
+
+    def run_main(self, *argv: str) -> tuple:
+        import subprocess
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest import mock
+        from npu_test import run
+        plans = []
+        suite = SimpleNamespace(NAME="api", DESCRIPTION="records the plan", run=lambda ctx: plans.append(ctx.plan))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "on"}), \
+                mock.patch.object(run, "load_catalog", return_value=line_catalog()), \
+                mock.patch.object(run.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, "FLM v0.0.0", "")), \
+                mock.patch.object(run.Context, "pull", lambda self, models, timeout, budget, required=False: None), \
+                mock.patch.dict(run.SUITES, {"api": suite}), redirect_stdout(StringIO()) as out:
+            run.main(["--label", "x", "--suites", "api", "--output-dir", tmp, *argv])
+        return plans[0], out.getvalue()
+
+    def test_the_line(self):
+        from npu_test import run
+        self.assertEqual((run.parse_args(["--label", "x"]).api_line, run.parse_args(["--label", "x"]).api_extra_core),
+                         ("", ""))
+        models = "gemma4-it:e4b,gemma4-it:e2b,gemma4-mtp:e4b,nemotron3.5-bolt:e4b"
+        p, out = self.run_main("--models", models, "--required-models", models, "--api-line",
+                               "gemma4-it:e4b, gemma4-it:e2b,gemma4-mtp:e4b+api,nemotron3.5-bolt:e4b")
+        self.assertEqual(p.line_api_caps(), {"gemma4-it:e2b": "shape", "nemotron3.5-bolt:e4b": "core"})
+        self.assertIn(", api capped by the Test models line on the later models of a family (as planned; the api "
+                      "suite names each when it runs): gemma4-it:e2b (response shape), nemotron3.5-bolt:e4b (core "
+                      "cases),", out)
+        # The rollback switch (FLM_CASE_TIERS off) runs every case: no cap to name.
+        _, out = self.run_main("--models", models, "--required-models", models, "--case-tiers", "off",
+                               "--api-line", "gemma4-it:e4b,gemma4-it:e2b")
+        self.assertNotIn("api capped by the Test models line", out)
+
+    def test_the_extra_core_models(self):
+        from npu_test import run
+        p, out = self.run_main("--tier", "full", "--sensitive", "os", "--api-extra-core", "qwen3.5:4b, d3:edge")
+        self.assertEqual(p.api_extra(), ["qwen3.5:4b"])
+        self.assertIn(", api core cases also on: qwen3.5:4b (--api-extra-core)", out)
+        # What it leaves out, and why; all of it on a job with no api.
+        self.assertIn(", --api-extra-core ignored: d3:edge (it is not a chat model)", out)
+        self.assertEqual(run.extra_ignored_text(p, ["chat", "pressure"]),
+                         ", --api-extra-core ignored: this job runs no api")
+        self.assertEqual(run.extra_ignored_text(Plan(line_catalog(), "full", []), ["chat"]), "")
+        _, out = self.run_main("--tier", "full", "--api-extra-core", "qwen3.5:4b")
+        self.assertNotIn("--api-extra-core ignored", out)
+
+    def test_the_action_passes_them_on_both_systems(self):
+        action = (changes.REPO_ROOT / ".github/actions/npu-test/action.yml").read_text(encoding="utf-8")
+        for name, env, option in (("api-line", "API_LINE", "--api-line"),
+                                  ("api-extra-core", "API_EXTRA_CORE", "--api-extra-core")):
+            with self.subTest(name=name):
+                self.assertIn(f"\n  {name}:\n", action)
+                self.assertEqual(action.count(f"{env}: ${{{{ inputs.{name} }}}}"), 2)
+                self.assertIn(f'[ -n "${{{env}}}" ] && args+=({option} "${{{env}}}")', action)
+                self.assertIn(f'if ($env:{env}) {{ $cmdArgs += "{option}=$env:{env}" }}', action)
 
 
 class Parts(unittest.TestCase):
@@ -1543,6 +1807,171 @@ class Pressure(unittest.TestCase):
         self.assertEqual(with_pressure(["chat"], ""), ["chat"])
         self.assertEqual(with_pressure([], "chat"), [])
         self.assertEqual(with_pressure(["chat", "pressure"], "chat"), ["chat", "pressure"])
+
+
+class PressureOptions(unittest.TestCase):
+    """The pressure plan's run options (plan.py, below PRESSURE_PR_FALLBACK):
+    --pressure-first, --pressure-hammer off with --pressure-hammer-keep, and
+    --pr-fail-fast's order, on the real catalog."""
+
+    # #1726's Test models line: two models hammered, two left out.
+    LINE_1726 = ["gemma4-it:e4b", "gemma4-it:e2b", "gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"]
+
+    def setUp(self):
+        self.cat = runner_catalog(real_catalog())
+
+    def listed(self, models, **kw) -> Plan:
+        """A pull request's plan with a Test models line (required and --models)."""
+        return Plan(self.cat, "pr", [], required=list(models), only_models=list(models), **kw)
+
+    def test_pressure_first_goes_ahead_within_the_cap(self):
+        monday = list(PRESSURE_NIGHTLY_ROTATION[0])
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", monday[0]])
+        self.assertEqual(p.pressure_left_out(), monday[1:])
+        self.assertEqual(p.pressure_first_ignored(), [])
+        self.assertIn("qwen3:0.6b", p.planned(["pressure"]))
+        # Two take the cap: the rotation's models are left out (not-hammered),
+        # on any day but the soak's (test_the_weekly_soak_keeps_its_slot_and_length).
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b", "lfm2:1.2b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", "lfm2:1.2b"])
+        self.assertEqual(p.pressure_left_out(), monday)
+        # A rotation model named first is hammered once, first.
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=[monday[1]])
+        self.assertEqual(p.pressure(), [monday[1], monday[0]])
+        self.assertEqual(p.pressure_left_out(), [])
+        # On the pr tier too, ahead of the touched families' picks.
+        self.assertEqual(Plan(self.cat, "pr", ["qwen3"], pressure_first=["lfm2:1.2b"]).pressure(),
+                         ["lfm2:1.2b", "qwen3:0.6b"])
+        # Without it, the plan is as before.
+        self.assertEqual(Plan(self.cat, "full", [], pressure_day=0, pressure_first=[]).pressure(), monday)
+        # No pressure on the install tier or for a GPU backend, named first or not.
+        self.assertEqual(Plan(self.cat, "install", [], pressure_first=["qwen3:0.6b"]).pressure(), [])
+        self.assertEqual(Plan(self.cat, "pr", [], backend="oga-hipep", pressure_first=["qwen3:0.6b"]).pressure(), [])
+
+    def test_pressure_first_ignores_what_is_no_npu_chat_model_here(self):
+        embed = next(m.id for m in self.cat.values() if pressure_nonchat_kind(m) == "embedding")
+        gpu = next(m.id for m in self.cat.values() if m.backend == "oga-hipep" and is_chat(m))
+        p = Plan(self.cat, "full", [], pressure_day=0,
+                 pressure_first=["gone:1b", embed, gpu, "qwen3:0.6b", "qwen3:0.6b"])
+        self.assertEqual(p.pressure(), ["qwen3:0.6b", PRESSURE_NIGHTLY_ROTATION[0][0]])
+        ignored = dict(p.pressure_first_ignored())
+        self.assertEqual(list(ignored), ["gone:1b", embed, gpu])
+        self.assertIn("does not list it", ignored["gone:1b"])
+        self.assertEqual(ignored[embed], "it is not a chat model")
+        self.assertEqual(ignored[gpu], "another backend runs it")
+        # Nor does it reach the non-chat pressure.
+        self.assertEqual(p.pressure_nonchat(), list(PRESSURE_NIGHTLY_NONCHAT_ROTATION[0]))
+        self.assertNotIn(embed, p.pressure_nonchat())
+        # One the run cannot hammer for another reason is a warning too, not
+        # left out unsaid: --models leaves it out, it was not pulled, or the
+        # run hammers no chat model at all.
+        p = self.listed(["gemma4-it:e2b"], pressure_first=["qwen3:0.6b", "lfm2:1.2b"])
+        p.unavailable.add("lfm2:1.2b")
+        self.assertEqual(p.pressure(), ["gemma4-it:e2b"])
+        self.assertEqual(p.pressure_first_ignored(),
+                         [("qwen3:0.6b", "--models leaves it out"),
+                          ("lfm2:1.2b", "this run could not pull it, or it is larger than the runner holds")])
+        self.assertEqual(Plan(self.cat, "install", [], pressure_first=["qwen3:0.6b"]).pressure_first_ignored(),
+                         [("qwen3:0.6b", "the install tier hammers no chat model")])
+        self.assertEqual(Plan(self.cat, "pr", [], backend="oga-hipep", pressure_first=[gpu]).pressure_first_ignored(),
+                         [(gpu, "a --backend oga-hipep run hammers no chat model")])
+        # One the cap leaves out is pressure_left_out()'s, not ignored.
+        p = Plan(self.cat, "full", [], pressure_day=0, pressure_first=["qwen3:0.6b", "lfm2:1.2b", "llama3.2:1b"])
+        self.assertEqual(p.pressure_left_out(), ["llama3.2:1b", *PRESSURE_NIGHTLY_ROTATION[0]])
+        self.assertEqual(p.pressure_first_ignored(), [])
+
+    def test_the_weekly_soak_keeps_its_slot_and_length(self):
+        """On the soak day --pressure-first goes after the soak's model, so
+        both OSes soak the same model first on a fresh server, and only the
+        soak's model gets its length; the others the usual one."""
+        (soak,) = PRESSURE_NIGHTLY_ROTATION[PRESSURE_WEEKLY_SOAK_DAY]
+        sunday = dict(pressure_day=PRESSURE_WEEKLY_SOAK_DAY)
+        self.assertEqual(Plan(self.cat, "full", [], **sunday).pressure(), [soak])
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b"], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(p.pressure_left_out(), [])
+        self.assertEqual([p.pressure_soaks(m) for m in p.pressure()], [True, False])
+        # Two named: the second is left out (not-hammered), not the soak.
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b", "qwen4-lowmem:35b-a3b"], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(p.pressure_left_out(), ["qwen4-lowmem:35b-a3b"])
+        # The soak's model named too: once, first, still the soak.
+        p = Plan(self.cat, "full", [], pressure_first=["qwen4-dflash2:35b-a3b", soak], **sunday)
+        self.assertEqual(p.pressure(), [soak, "qwen4-dflash2:35b-a3b"])
+        self.assertEqual([p.pressure_soaks(m) for m in p.pressure()], [True, False])
+        # No soak on another day, on the pr tier or for a GPU backend.
+        for plan in (Plan(self.cat, "full", [], pressure_day=day) for day in range(7) if day != PRESSURE_WEEKLY_SOAK_DAY):
+            self.assertFalse(any(plan.pressure_soaks(m) for m in plan.pressure()))
+        self.assertFalse(Plan(self.cat, "pr", [], required=[soak], **sunday).pressure_soaks(soak))
+        self.assertFalse(Plan(self.cat, "full", [], backend="oga-hipep", **sunday).pressure_soaks(soak))
+
+    def test_fail_fast_sorts_the_capped_list_and_keeps_who_is_hammered(self):
+        plain, fast = self.listed(self.LINE_1726), self.listed(self.LINE_1726, pr_fail_fast=True)
+        self.assertEqual(plain.pressure(), ["gemma4-it:e4b", "gemma4-it:e2b"])
+        self.assertEqual(fast.pressure(), ["gemma4-it:e2b", "gemma4-it:e4b"])
+        # Sorted after the cap: the same models, and the same ones left out.
+        self.assertEqual(fast.pressure_left_out(), plain.pressure_left_out())
+        self.assertEqual(fast.pressure_left_out(), ["gemma4-mtp:e4b", "nemotron3.5-bolt:e4b"])
+        self.assertEqual(set(fast.planned(["pressure"])), set(plain.planned(["pressure"])))
+        # Sorted before it, the drafter, smaller than both, would be hammered
+        # and the line's first model left out.
+        self.assertLess(self.cat["gemma4-mtp:e4b"].size, self.cat["gemma4-it:e2b"].size)
+        # Kernel picks and touched families: the same set, smallest first.
+        kw = dict(kernel_models=["qwen3.5:4b"])
+        plain = Plan(self.cat, "pr", ["qwen3", "llama3.2", "gemma4e"], **kw)
+        fast = Plan(self.cat, "pr", ["qwen3", "llama3.2", "gemma4e"], pr_fail_fast=True, **kw)
+        self.assertEqual(plain.pressure()[0], "qwen3.5:4b")
+        self.assertEqual(set(fast.pressure()), set(plain.pressure()))
+        self.assertEqual(fast.pressure(), sorted(plain.pressure(), key=fast.size_with_base))
+        self.assertEqual(fast.pressure_left_out(), plain.pressure_left_out())
+
+    def test_fail_fast_orders_a_draft_by_its_target_too(self):
+        """qwen4-dflash2's 0.43 GB draft loads the 45 GB qwen4 target: it goes
+        after qwen4-lowmem (38 GB), which raw catalog size would reverse."""
+        line = ["qwen4-dflash2:35b-a3b", "qwen4-lowmem:35b-a3b"]
+        draft, lowmem = (self.cat[m] for m in line)
+        self.assertLess(draft.size, lowmem.size)
+        p = self.listed(line, pr_fail_fast=True)
+        self.assertEqual(p.size_with_base("qwen4-dflash2:35b-a3b"), draft.size + self.cat[draft.base].size)
+        self.assertEqual(p.size_with_base("qwen4-lowmem:35b-a3b"), lowmem.size)
+        self.assertEqual(p.size_with_base("gone:1b"), 0.0)
+        self.assertEqual(p.pressure(), ["qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"])
+        self.assertEqual(self.listed(line).pressure(), line)
+        # Whether the target is installed does not matter (missing() counts
+        # the base only when it is not).
+        self.cat[draft.base].installed = True
+        self.assertEqual(self.listed(line, pr_fail_fast=True).pressure(), line[::-1])
+        # A tie keeps the line's order.
+        twins = ["nemotron3.5-bolt-dflash-flash:e4b", "nemotron3.5-bolt-dflash:e4b"]
+        self.assertEqual(p.size_with_base(twins[0]), p.size_with_base(twins[1]))
+        for line in (twins, twins[::-1]):
+            with self.subTest(line=line):
+                self.assertEqual(self.listed(line, pr_fail_fast=True).pressure(), line)
+
+    def test_the_nightly_and_a_push_keep_the_plans_order(self):
+        """Only --pr-fail-fast reorders: the nightly's rotation and a push's
+        picks (the pr tier too) come as they always did."""
+        for day in range(7):
+            with self.subTest(day=day):
+                self.assertEqual(Plan(self.cat, "full", [], pressure_day=day).pressure(),
+                                 list(PRESSURE_NIGHTLY_ROTATION[day]))
+        self.assertEqual(self.listed(self.LINE_1726).pressure(), self.LINE_1726[:PRESSURE_MAX_MODELS])
+
+    def test_the_hammer_off_but_for_the_kept_models(self):
+        line = ["gemma4-it:e2b", "qwen3.5:4b"]
+        on = self.listed(line)
+        self.assertTrue(all(on.hammers(m) for m in line))
+        off = self.listed(line, pressure_hammer=False, pressure_hammer_keep=["qwen3.5:4b"])
+        self.assertEqual([off.hammers(m) for m in line], [False, True])
+        # The same models run reference, perf and reference-after either way.
+        self.assertEqual(off.pressure(), on.pressure())
+        # A partner only for a hammered model: no other case switches models.
+        self.assertEqual(on.planned(["pressure"]), line + ["qwen3:0.6b"])
+        self.assertEqual(off.planned(["pressure"]), line + ["qwen3:0.6b"])
+        none = self.listed(line, pressure_hammer=False)
+        self.assertEqual(none.planned(["pressure"]), line)
+        self.assertFalse(any(none.hammers(m) for m in line))
 
 
 if __name__ == "__main__":

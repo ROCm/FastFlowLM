@@ -51,6 +51,11 @@ A macro #defined only inside Windows-only code and then tested by an #if
 (a derived macro) counts as Windows for the rest of the file
 (derived_macros).
 
+hrx_only_hits asks another question of the same regions, for the NPU
+scope's HRX gates (npu_scope.py): which changed lines compile on an HRX
+package asked about and on no XRT package (the FLM_USE_HRX code), which
+the HRX test jobs run and no XRT test job does, wherever the file is.
+
 Standard library only.
 """
 
@@ -781,6 +786,71 @@ def analyze(path: str, hunks: list, old_lines: Optional[list], new_lines: Option
                 hits.append(Hit(path, "G", pair[0][0] ^ pair[1][0], forced or "npu", False,
                                 f"{pair[0][1]}->{pair[1][1]} (a line moved into or out of Windows)"))
                 break
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# HRX-only lines, for the NPU scope's HRX gates (npu_scope.py
+# hrx_only_lines): a changed line that only HRX packages compile (the
+# FLM_USE_HRX regions: in src/CMakeLists.txt the hrx package, its link and
+# MSVC's configuration of its imported target, in main.cpp and the model
+# frontends the HRX paths) reaches the HRX test jobs however shared its file
+# is, and no XRT test job runs it.
+
+XRT = frozenset({"lin-xrt", "win-xrt"})
+WIN_HRX = frozenset({"win-hrx"})
+
+
+def hrx_only(s: Optional[frozenset], packages: frozenset = WIN_HRX) -> bool:
+    """Whether a line compiled on the variants s compiles on one of the HRX
+    packages asked about (Windows HRX's by default) and on neither XRT
+    package."""
+    return bool(s) and bool(s & packages) and not s & XRT
+
+
+def hrx_only_hits(diff: str, show: Callable[[str, str], Optional[str]], unknown: Iterable[str] = (),
+                  packages: frozenset = WIN_HRX) -> list:
+    """The HRX-only changed lines of a git diff -U0 (parse_diff), for the
+    HRX packages asked about (hrx_only), at most one Hit per file: rule X, a
+    changed C/C++, CMake or Makefile line (a removed one judged in the base
+    file, an added one in the head file) that hrx_only says is; rule G, a
+    file whose edited condition moved unchanged lines into or out of that
+    set; rule U, a hunk whose side show() cannot give (absent or binary
+    where the diff has lines), so its lines are unknown. show(side, path) as
+    for analyze_diff."""
+    unknown = frozenset(unknown)
+    hits: list = []
+    for path, hunks in parse_diff(diff).items():
+        lang = language(path)
+        if lang not in CONDITIONAL_LINE or not hunks:
+            continue
+        old, new = show("base", path), show("head", path)
+        old_lines = old.splitlines() if old is not None else None
+        new_lines = new.splitlines() if new is not None else None
+        maps = {"-": regions(path, old_lines, unknown) if old_lines is not None else None,
+                "+": regions(path, new_lines, unknown) if new_lines is not None else None}
+        hit, guard_edited = None, False
+        for hunk in hunks:
+            for side, number, text in hunk:
+                where = f"{'old' if side == '-' else 'new'}:{number}"
+                s = maps[side].at(number) if maps[side] is not None else None
+                if s is None:
+                    hit = hit or Hit(path, "U", packages, "npu", False,
+                                     f"{where} (its {'base' if side == '-' else 'head'} side cannot be read)")
+                    continue
+                if CONDITIONAL_LINE[lang].match(text):
+                    guard_edited = True
+                if hrx_only(s, packages):
+                    hit = hit or Hit(path, "X", s & ALL, "npu", False, where)
+        if hit is None and guard_edited and maps["-"] is not None and maps["+"] is not None:
+            moved = [(a + 1, b + 1) for a, b in _unchanged_pairs(old_lines, new_lines, hunks)
+                     if hrx_only(maps["-"].at(a + 1), packages) != hrx_only(maps["+"].at(b + 1), packages)
+                     and new_lines[b].strip() and not maps["+"].directive[b + 1]]
+            if moved:
+                hit = Hit(path, "G", packages, "npu", False,
+                          f"old:{moved[0][0]}->new:{moved[0][1]}, {len(moved)} unchanged line(s)")
+        if hit:
+            hits.append(hit)
     return hits
 
 

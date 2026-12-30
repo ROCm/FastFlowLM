@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -55,6 +56,21 @@ class Parse(unittest.TestCase):
         self.assertEqual(len(fs), 1)
         self.assertEqual(fs[0].suite, "job")
         self.assertIn("MiniCPM#/moe_decoding", fs[0].case)
+
+    def test_a_checkout_tried_again_names_no_failure(self):
+        # The first try of a checkout timed out and an identical step tried
+        # again (devkit-xclbins.yml, Checkouts): what failed later names the
+        # failure; a retry that timed out too names itself.
+        log = TS + "##[error]The action 'Checkout code' has timed out after 5 minutes.\n" + BUILD_LOG
+        fs = ca.parse_log("devkit-xclbins-main / build (shard 6)", log, "Build kernels")
+        self.assertIn("MiniCPM#/moe_decoding", fs[0].case)
+        self.assertEqual(ca.error_lines(log), ["MiniCPM5/moe_decoding: make bitstream failed (exit 2)",
+                                               "Kernel builds that failed: xclbins-MiniCPM5_moe_decoding"])
+        log = "\n".join(TS + line for line in [
+            "##[error]The action 'Checkout code' has timed out after 5 minutes.",
+            "##[error]The action 'Checkout code (retry)' has timed out after 15 minutes."])
+        fs = ca.parse_log("devkit-xclbins-main / build (shard 6)", log, "Checkout code (retry)")
+        self.assertIn("'Checkout code (retry)' has timed out", fs[0].case)
 
     def test_empty_log(self):
         fs = ca.parse_log("j", "", "Test")
@@ -439,10 +455,12 @@ class PlanTests(unittest.TestCase):
         # Monday's nightly bisects from Sunday's nightly, not from it.
         weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
                   "created_at": "2026-12-10T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
-        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+        nightly = {"id": 8, "event": "schedule", "display_title": "Build and Test", "status": "success",
                    "created_at": "2026-12-10T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
         run = {**run_dict(event="schedule"), "display_title": "Build and Test"}
-        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly])
+        # The green nightly passed the job that fails now.
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly],
+                      run_jobs={"8": [{**JOB, "conclusion": "success"}]})
         body = ca.plan_alert(api, 9, "o/r").issues[0][2]
         self.assertIn("last green schedule run of main: nightly", body)
         self.assertIn("since the previous nightly (nightly)", body)
@@ -481,6 +499,219 @@ class PlanTests(unittest.TestCase):
         text = ca.pull_note_text(plan.pull_note, numbers)
         self.assertIn("#100", text)
         self.assertNotIn("a new issue", text)
+
+
+HALO = "Test Windows HIPEP (stx-halo)"
+SHARED = "Test Windows HIPEP (npu-runners)"
+HALO_LOG = TS + "  FAIL chat/answer [gpt-oss-oga-hipep:120b] (40.7s): HttpError: HTTP 500"
+
+
+class LastRanApi(FakeApi):
+    """The nightly's earlier nightlies (newest first, ids 101, 102, ...,
+    a day apart): their jobs by run id, each green (status=success) when
+    every job of it passed or was skipped, the pull requests merged since
+    each by its sha, and the run ids whose jobs the API does not give."""
+
+    def __init__(self, nights: list, broken=(), **kw):
+        runs = [{"id": 101 + i, "event": "schedule", "display_title": "Build and Test", "status": "completed",
+                 "conclusion": "success" if all(j.get("conclusion") in ("success", "skipped") for j in jobs)
+                 else "failure",
+                 "created_at": (datetime(2026, 12, 10, 6, 17) - timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "html_url": f"https://x/runs/{101 + i}", "head_sha": str(i + 1)[-1] * 40}
+                for i, jobs in enumerate(nights)]
+        super().__init__(runs=runs, run_jobs={str(101 + i): jobs for i, jobs in enumerate(nights)}, **kw)
+        self.broken, self.compared, self.read = set(broken), [], []
+
+    def runs(self, params, limit=100):
+        return [r for r in super().runs(params, limit)
+                if params.get("status") is None or r.get("conclusion") == params["status"]]
+
+    def jobs(self, run_id):
+        self.read.append(int(run_id))
+        if int(run_id) in self.broken:
+            raise ca.ds.SwapError(f"GitHub API actions/runs/{run_id}/jobs: HTTP 502")
+        return super().jobs(run_id)
+
+    def compare_commits(self, base, head):
+        self.compared.append((base, head))
+        return [{"commit": {"message": f"x (#{1300 + int(base[0])})"}}]
+
+
+def ran(name: str, conclusion: str = "success", jid=None) -> dict:
+    return {"name": name, "conclusion": conclusion, "status": "completed", **({"id": jid} if jid else {})}
+
+
+class LastRanTests(unittest.TestCase):
+    """A failed job the previous nightly did not run (the STX Halo's HIPEP
+    job, whose full tier runs every 7 days) is bisected from the nightly
+    that last ran it; one the run's last green did not pass gets its own."""
+
+    def plan(self, nights, failed=(HALO,), event_title="Build and Test", issues=None, broken=(), log=HALO_LOG,
+             notes=None):
+        jobs = [{"id": i + 1, "name": n, "conclusion": "failure", "html_url": f"https://x/job/{i + 1}"}
+                for i, n in enumerate(failed)]
+        run = {**run_dict(event="schedule"), "display_title": event_title}
+        api = LastRanApi(nights, broken=broken, run=run, jobs=jobs, logs={j["id"]: log for j in jobs},
+                         issues=issues, notes=notes)
+        return ca.plan_alert(api, 9, "o/r"), api
+
+    def test_it_bisects_from_the_nightly_that_last_ran_it(self):
+        plan, api = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(SHARED), ran(HALO)], [ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103 (`3333333333`, 2026-12-08); the "
+                      "nightlies in between did not run it (HIPEP cadence): bisect from that run", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/103 (`333333333333`)", body)
+        self.assertIn(f"- pull requests merged since the nightly that last ran {ca.code(HALO)} "
+                      "(https://x/runs/103): #1303", body)
+        self.assertNotIn("since the previous nightly", body)
+        self.assertNotIn("last green schedule run of main", body)
+        self.assertIn(("3" * 40, "m" * 40), api.compared)
+
+    def test_failed_there_it_looks_for_its_own_last_green(self):
+        """The nightly that last ran it failed it too: the run's last green
+        (101) left it out, so its green is the newest nightly that passed
+        it, or none of them did."""
+        plan, _ = self.plan([[ran(SHARED)], [ran(HALO, "failure")]])
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102 (`2222222222`, 2026-12-09); the nightlies in between "
+                      "did not run it (HIPEP cadence); it failed there too, so it may be older", body)
+        self.assertNotIn("bisect from that run", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: none of the 2 nightlies before this one passed it; the "
+                      "last green schedule run of main (https://x/runs/101) did not run it", body)
+        self.assertNotIn("last green schedule run of main:", body)
+        # ci_alert_green's case: 104 passed it; 103 and 101, green, left it out.
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure")], [ran(SHARED)],
+                             [ran(SHARED), ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/104 (`444444444444`): bisect between it "
+                      "and this commit", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/102)", body)
+
+    def test_the_previous_nightly_ran_it_and_the_last_green_did_not(self):
+        """Run the night before (a trigger), but the run's last green is a
+        nightly the cadence left it out of: its own green, the previous
+        nightly's context."""
+        for nights, green in (([[ran(SHARED), ran(HALO, "failure")], [ran(SHARED)], [ran(SHARED), ran(HALO)]], 103),
+                              ([[ran(SHARED, "failure"), ran(HALO)], [ran(SHARED)]], 101)):
+            with self.subTest(green=green):
+                plan, api = self.plan(nights)
+                body = plan.issues[0][2]
+                self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/{green} ", body)
+                self.assertNotIn("last green schedule run of main", body)
+                self.assertIn("- pull requests merged since the previous nightly (https://x/runs/101): #1301", body)
+                self.assertNotIn("last ran", body)
+                self.assertEqual(api.compared, [("1" * 40, "m" * 40)])
+
+    def test_its_last_green_may_be_the_runs_when_that_passed_it(self):
+        """None of the nightlies read passed it, but the run's last green,
+        older than they are, did: that one stands."""
+        nights = ([[ran(SHARED, "failure")], [ran(SHARED, "failure"), ran(HALO, "failure")]]
+                  + [[ran(SHARED, "failure")] for _ in range(8)] + [[ran(SHARED), ran(HALO)]])
+        plan, _ = self.plan(nights)
+        body = plan.issues[0][2]
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/111 (`111111111111`)", body)
+
+    def test_why_names_what_the_nightlies_in_between_did(self):
+        plan, _ = self.plan([[ran(HALO, "cancelled")], [], [ran(HALO)]])
+        self.assertIn("did not run it (cancelled, not listed): bisect from that run", plan.issues[0][2])
+        # A skipped HIPEP job is listed by its unexpanded name, no kind's:
+        # nothing left the Halo out but that.
+        plan, _ = self.plan([[{"name": "Test Windows HIPEP (${{ matrix.id }})", "conclusion": "skipped"}],
+                             [ran(HALO)]])
+        self.assertIn("did not run it (not listed): bisect from that run", plan.issues[0][2])
+
+    def test_a_lost_runner_is_no_run(self):
+        """As hipep_cadence.py's LOST: a failure whose annotations say the
+        runner was lost did not run the job to an end."""
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure", jid=50)], [ran(HALO)]],
+                            notes={50: LOST})
+        self.assertIn("last ran in nightly https://x/runs/103 (`3333333333`, 2026-12-08); the nightlies in between "
+                      "did not run it (HIPEP cadence, lost its runner): bisect from that run", plan.issues[0][2])
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO, "failure", jid=50)], [ran(HALO)]])
+        self.assertIn("last ran in nightly https://x/runs/102", plan.issues[0][2])
+
+    def test_a_job_the_previous_nightly_ran_is_unchanged(self):
+        """The previous nightly ran it and the run's last green passed it:
+        the run's context, as before the HIPEP cadence."""
+        plan, api = self.plan([[ran(HALO, "failure")], [ran(HALO)]])
+        body = plan.issues[0][2]
+        self.assertIn("- last green schedule run of main: https://x/runs/102 (`222222222222`)", body)
+        self.assertIn("- pull requests merged since the previous nightly (https://x/runs/101): #1301", body)
+        self.assertNotIn("last ran", body)
+        self.assertNotIn("last green run of `", body)
+        self.assertEqual(api.compared, [("1" * 40, "m" * 40)])
+        self.assertEqual(sorted(set(api.read) - {9}), [101, 102])
+
+    def test_none_of_the_last_ten(self):
+        plan, api = self.plan([[ran(SHARED)] for _ in range(12)])
+        body = plan.issues[0][2]
+        self.assertIn(f"- {ca.code(HALO)} ran in none of the {ca.LAST_RAN_NIGHTLIES} nightlies before this one", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: none of the {ca.LAST_RAN_NIGHTLIES} nightlies before "
+                      "this one passed it", body)
+        self.assertIn("since the previous nightly (https://x/runs/101)", body)
+        self.assertEqual(sorted(set(api.read) - {9}), list(range(101, 101 + ca.LAST_RAN_NIGHTLIES)))
+
+    def test_unreadable_jobs_claim_nothing(self):
+        for broken in ({101}, {102}):
+            with self.subTest(broken=broken):
+                plan, _ = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(HALO)]], broken=broken)
+                body = plan.issues[0][2]
+                self.assertNotIn("last ran", body)
+                self.assertNotIn("last green run of `", body)
+                self.assertIn("since the previous nightly (https://x/runs/101)", body)
+
+    def test_a_signature_of_two_jobs_keeps_the_runs_context(self):
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED), ran(HALO)]], failed=(HALO, SHARED))
+        (sig, _, body, _), = plan.issues
+        self.assertEqual(sig, "chat/answer [gpt-oss-oga-hipep:120b]")
+        self.assertIn("since the previous nightly (https://x/runs/101)", body)
+        self.assertIn("- last green schedule run of main: https://x/runs/101", body)
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/102", body)
+        self.assertNotIn(f"{ca.code(SHARED)} last ran", body)
+        self.assertNotIn(f"last green run of {ca.code(SHARED)}", body)
+
+    def test_an_open_issue_gets_it_in_its_comment(self):
+        issue = {"number": 77, "body": ca.MARKER.format(ca.sig_id("chat/answer [gpt-oss-oga-hipep:120b]"))}
+        plan, _ = self.plan([[ran(SHARED)], [ran(HALO)]], issues=[issue])
+        (number, body), = plan.comments
+        self.assertEqual(number, 77)
+        self.assertIn("last ran in nightly https://x/runs/102", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/102)", body)
+
+    def test_the_overflow_issue_gets_it_too(self):
+        """More new failures than MAX_NEW_ISSUES in the one Halo job: the
+        issue for the rest names the nightly that last ran it, as the others."""
+        names = [f"case{chr(97 + i)}" for i in range(ca.MAX_NEW_ISSUES + 3)]
+        log = "\n".join(f"{TS}  FAIL chat/{n} [m{n}-oga-hipep:1b] (1.0s): {n.capitalize()}Error: {n} broke"
+                        for n in names)
+        plan, _ = self.plan([[ran(SHARED)], [ran(SHARED)], [ran(SHARED), ran(HALO)]], log=log)
+        self.assertEqual(len(plan.issues), ca.MAX_NEW_ISSUES + 1)
+        title, body = plan.issues[-1][1:3]
+        self.assertEqual(title, "CI failure on main: 3 more failures in run 9")
+        self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103", body)
+        self.assertIn(f"since the nightly that last ran {ca.code(HALO)} (https://x/runs/103)", body)
+        self.assertIn(f"- last green run of {ca.code(HALO)}: https://x/runs/103", body)
+        for _, _, body, _ in plan.issues[:-1]:
+            self.assertIn(f"- {ca.code(HALO)} last ran in nightly https://x/runs/103", body)
+
+    def test_not_for_the_weekly_run(self):
+        weekly = [{"id": 201, "event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "completed",
+                   "conclusion": "success", "created_at": "2026-12-06T13:43:00Z", "html_url": "https://x/runs/201",
+                   "head_sha": "7" * 40}]
+        jobs = [{"id": 1, "name": HALO, "conclusion": "failure", "html_url": "https://x/job/1"}]
+        run = {**run_dict(event="schedule"), "display_title": ca.WEEKLY_TITLE}
+        api = LastRanApi([], run=run, jobs=jobs, logs={1: HALO_LOG})
+        api._runs = weekly
+        api._run_jobs = {"201": []}
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("since the previous weekly run (https://x/runs/201)", body)
+        self.assertNotIn("last ran", body)
+        self.assertNotIn("ran in none", body)
+        self.assertNotIn("last green run of `", body)
+        self.assertNotIn(201, api.read)
 
 
 MAIN = "b" * 40          # main, where the group starts
@@ -738,6 +969,133 @@ class MergeQueueTests(unittest.TestCase):
         # summary alone is the failure
         alone = ca.JobOutcome("summary", 2, "u", False, errors=[checks_line])
         self.assertEqual(ca.drop_summary_restatements([alone]), [alone])
+
+    def test_lines_that_name_a_job_restate_only_its_failure(self):
+        """summary's lines naming another job (ca.SUMMARY_NAMED) restate
+        only when that job is among the failed ones: npu-gate's for a fork's
+        entry, and changes' twice (Dev-kit checks, and CI checks for the
+        ci-checks a queue entry skips when changes failed)."""
+        lines = {"npu-gate": "npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's "
+                             "pull request)",
+                 "changes": "changes did not succeed, so the dev-kit and build jobs were skipped",
+                 "ci-checks-skip": "ci-checks did not run: the changes job failed on this merge queue entry, "
+                                   "which ends its run there (see changes)",
+                 "ci-checks": "ci-checks did not pass (failure): the CI unit tests ... see that job"}
+        for key, line in lines.items():
+            named = {"ci-checks-skip": "changes"}.get(key, key)
+            with self.subTest(line=key):
+                self.assertTrue(ca.is_restatement(line, frozenset({named, "summary"})))
+                self.assertFalse(ca.is_restatement(line, frozenset({"summary", "Test Linux XRT portable"})))
+        self.assertFalse(ca.is_restatement(lines["ci-checks-skip"], frozenset({"ci-checks"})))
+
+    def fork_entry_jobs(self, fork: bool = True) -> tuple:
+        """A merge_group run whose changes job failed (at the fork step for
+        a fork's entry, whose npu-gate failed too): the jobs and logs as
+        Build and Test's steps print them."""
+        changes = {"id": 3, "name": "changes", "conclusion": "failure", "html_url": "https://x/job/3",
+                   "steps": [{"name": "Refuse a fork's queue entry" if fork else "Detect changes",
+                              "conclusion": "failure"}]}
+        gate = {"id": 4, "name": "npu-gate", "conclusion": "failure", "html_url": "https://x/job/4",
+                "steps": [{"name": "Check whether the run is trusted", "conclusion": "failure"}]}
+        fork_line = ("pull request #1302 is from a fork (someone/r): the merge queue runs no fork's code on the "
+                     "NPU runners, as nobody approves its last push. A maintainer takes it through a branch of "
+                     "this repository (push its commits to a branch here, open a pull request from that branch "
+                     "and queue that one instead)")
+        logs = {3: TS + "##[error]" + (fork_line + "; do not add it to the queue again." if fork else
+                                       "detect-changes failed"),
+                4: TS + "##[error]" + fork_line + ".",
+                2: "\n".join(TS + "##[error]" + line for line in (
+                    ("npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull request)"
+                     if fork else "a package failed to build or its tests failed, or ci-checks did not pass (see "
+                                  "the CI checks step)"),
+                    "Process completed with exit code 1.",
+                    "ci-checks did not run: the changes job failed on this merge queue entry, which ends its run "
+                    "there (see changes: a fork's entry fails at \"Refuse a fork's queue entry\")",
+                    "Process completed with exit code 1.",
+                    "changes did not succeed, so the dev-kit and build jobs were skipped",
+                    "Process completed with exit code 1."))}
+        return ([changes, gate, SUMMARY] if fork else [changes, SUMMARY]), logs
+
+    def test_a_fork_s_entry_is_told_to_come_through_a_branch(self):
+        """#1523 and #1622 were added back after "Fix the failure and add
+        the pull request to the queue again": a fork's entry can never pass."""
+        jobs, logs = self.fork_entry_jobs()
+        api = QueueApi(state={"isCrossRepository": True}, jobs=jobs, logs=logs)
+        plan = ca.plan_alert(api, 9, "o/r")
+        body = plan.queue_note[1]
+        self.assertIn(ca.FORK_VERDICT, body)
+        self.assertIn("take it through a branch of this repository", body.lower())
+        self.assertIn("do not add this one again", body)
+        for said in ("Fix the failure", "Add it to the queue again", "add it to the queue again", "| summary |"):
+            self.assertNotIn(said, body)
+        self.assertIn("| changes | `job/Refuse a fork's queue entry: pull request ## is from a fork", body)
+        self.assertIn("| npu-gate |", body)
+        self.assertIsNone(plan.requeue)
+        # Whatever failed, a fork's entry gets the same word: lost runners
+        # do not bring it back either.
+        job = {**JOB, "runner_name": "r1"}
+        plan = ca.plan_alert(QueueApi(state={"isCrossRepository": True}, jobs=[job], logs={1: ""},
+                                      notes={1: LOST}), 9, "o/r")
+        self.assertIn(ca.FORK_VERDICT, plan.queue_note[1])
+        self.assertNotIn("Only runners were lost", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+        self.assertIn("#1302 is not added to the queue again: it is a fork's", ca.render(plan))
+
+    def test_an_entry_whose_changes_failed_names_changes_alone(self):
+        """A branch of this repository: summary's lines restate changes'
+        failure (and the gate's line any failure), so only changes is in
+        the table, and the usual verdict stands."""
+        jobs, logs = self.fork_entry_jobs(fork=False)
+        body = ca.plan_alert(QueueApi(jobs=jobs, logs=logs), 9, "o/r").queue_note[1]
+        self.assertIn("| changes | `job/Detect changes: detect-changes failed`", body)
+        self.assertNotIn("| summary |", body)
+        self.assertIn("Fix the failure", body)
+        self.assertNotIn(ca.FORK_VERDICT, body)
+
+    def test_a_lost_changes_or_npu_gate_runner_requeues(self):
+        """summary's lines that name changes or npu-gate (SUMMARY_NAMED)
+        restate that job's failure, so an entry of this repository whose
+        changes or npu-gate job only lost its runner reads as one that
+        lost runners only: it goes back into the queue once per head,
+        with no summary row. (Before CI_MQ_FAST_DROP's change summary's
+        own lines named it, and the entry got "Fix the failure".)"""
+        changes_lines = ("a package failed to build or its tests failed, or ci-checks did not pass (see the CI "
+                         "checks step)",
+                         "ci-checks did not run: the changes job failed on this merge queue entry, which ends its "
+                         "run there (see changes: a fork's entry fails at \"Refuse a fork's queue entry\")",
+                         "changes did not succeed, so the dev-kit and build jobs were skipped")
+        gate_lines = ("npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull "
+                      "request)",)
+        for name, lines in (("changes", changes_lines), ("npu-gate", gate_lines)):
+            with self.subTest(job=name):
+                lost = {"id": 3, "name": name, "conclusion": "failure", "html_url": "https://x/job/3",
+                        "runner_name": "GitHub Actions 7"}
+                log = "\n".join(TS + f"##[error]{line}\n" + TS + "##[error]Process completed with exit code 1."
+                                for line in lines)
+                plan = ca.plan_alert(QueueApi(jobs=[lost, SUMMARY], logs={3: "", 2: log}, notes={3: LOST}),
+                                     9, "o/r")
+                body = plan.queue_note[1]
+                self.assertIn("Only runners were lost", body)
+                self.assertIn(f"- infra: `{name}` lost its runner", body)
+                self.assertNotIn("| summary |", body)
+                self.assertNotIn("Fix the failure", body)
+                self.assertEqual(plan.requeue, (1302, PR_HEAD))
+
+    def test_restatements_are_lines_summary_prints(self):
+        """Each line ci_alert.py reads as summary restating another job
+        (SUMMARY_RESTATEMENT, SUMMARY_NAMED) is an ::error:: line of Build
+        and Test's summary job, and each job it names is a job there: one
+        side reworded alone would bring summary's row back into the queue
+        comments and main's alerts, as a failure of its own."""
+        wf = (Path(__file__).resolve().parents[2] / "workflows" / "build-and-test.yml").read_text(encoding="utf-8")
+        summary = wf.split("\n  summary:\n", 1)[1]
+        jobs = set(re.findall(r"(?m)^  ([\w-]+):\n", wf.split("\njobs:\n", 1)[1]))
+        for prefix in (ca.SUMMARY_RESTATEMENT, *(prefix for prefix, _ in ca.SUMMARY_NAMED)):
+            with self.subTest(line=prefix):
+                self.assertIn(f'echo "::error::{prefix}', summary)
+        for _, name in ca.SUMMARY_NAMED:
+            with self.subTest(job=name):
+                self.assertIn(name, jobs)
 
     def test_summary_restating_known_failures_still_requeues(self):
         plan = ca.plan_alert(QueueApi(jobs=[JOB, SUMMARY], logs={1: NPU_LOG, 2: SUMMARY_LOG},
@@ -998,8 +1356,9 @@ class BypassTests(unittest.TestCase):
 
     def test_the_issue_says_what_to_check(self):
         """The issue body carries the steps for each push itself; what they
-        quote is build-and-test.yml's (the provenance step, its warning, any
-        tier they ask a dispatch for), and every file it names exists."""
+        quote is build-and-test.yml's (the provenance step, its warning,
+        summary's Carried push step, any tier they ask a dispatch for), and
+        every file it names exists."""
         body = ca.bypass_issue_body("- commit: x")
         self.assertIn("\n\n- commit: x\n\n", body)
         for n, step in enumerate(ca.BYPASS_STEPS, 1):
@@ -1008,6 +1367,10 @@ class BypassTests(unittest.TestCase):
         wf = self.WORKFLOWS.joinpath("build-and-test.yml").read_text(encoding="utf-8")
         self.assertIn("\n      - name: Merge queue provenance\n", wf)
         self.assertIn("::warning title=Merge queue bypass::merge queue bypass: ", wf)
+        # Step 2's carried push: summary's notice step of that name.
+        self.assertIn('summary\'s "Carried push" notice', ca.BYPASS_STEPS[1])
+        summary = wf.split("\n  summary:\n", 1)[1]
+        self.assertIn("\n      - name: Carried push\n", summary)
         tiers = re.search(r"(?m)^  workflow_dispatch:\n    inputs:\n      tier:\n(?:        .*\n)*?"
                           r"        options: \[(.*)\]$", wf)
         for tier in re.findall(r"-f tier=([\w-]+)", body):
