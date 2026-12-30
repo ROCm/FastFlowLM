@@ -15,7 +15,7 @@
 
 FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** support on AMD Ryzen™ AI, on both the **NPU** and the **iGPU** for full SoC support. Setup takes minutes.
 
-The iGPU path (`oga-hipep`) runs on Windows and on Linux with glibc 2.39 and the libstdc++ of GCC 14 or newer (Ubuntu 24.04 or later); on Linux it needs `libamdhip64.so.7` (Ubuntu 26.04: `libamdhip64-7`; Ubuntu 24.04: ROCm 7.2.2), which the XRT `.deb` recommends on distributions that package it.
+The iGPU path (`oga-hipep`) runs on Windows and on Linux with glibc 2.39 and the libstdc++ of GCC 14 or newer (Ubuntu 24.04 or later); on Linux it needs `libamdhip64.so.7` (Ubuntu 26.04: `libamdhip64-7`; Ubuntu 24.04: ROCm 7.2.2, registered with `ldconfig` as in the [CLI guide](https://fastflowlm.com/docs/instructions/cli/)), which the XRT `.deb` recommends on distributions that package it.
 
 
 - 🔋 **No discrete GPU needed.** Over 10× more power-efficient than GPU-first stacks, and faster.
