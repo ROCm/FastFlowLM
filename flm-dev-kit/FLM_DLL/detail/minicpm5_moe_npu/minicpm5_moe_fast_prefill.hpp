@@ -844,7 +844,7 @@ public:
         rl_cold.reset();
         rl_cold.add(sw_run("cold_mm"));
         rl_cold.execute();
-        flm::npu::wait_for_completion(rl_cold, "mc5_fast cold_mm");
+        wait_rl(rl_cold, "mc5_fast cold_mm");
 
         bool pending_res_f32 = false;
         for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
@@ -918,7 +918,7 @@ public:
             rl_attn.add(attn_app.create_run(y_attn_bo, q_bfp_bo, kv_bfp_bo));
             rl_attn.add(sw_run("attn_then_mm"));
             rl_attn.execute();
-            flm::npu::wait_for_completion(rl_attn, "mc5_fast attn");
+            wait_rl(rl_attn, "mc5_fast attn");
             parallel_sync_from_device(y_attn_bo, (size_t)L * DQ * sizeof(bf16));
             print_stat("attn", l, y_attn_bo.data(), (size_t)L * DQ);
             if (dbg && l <= 1) {
@@ -967,7 +967,7 @@ public:
                 rl_dense.add(mc.dense_ug.create_run(hid_bo, x_bo, dense_w[l]));
                 rl_dense.add(mc.dense_dn.create_run(y_proj_bo, hid_bo, dense_w[l]));
                 rl_dense.execute();
-                flm::npu::wait_for_completion(rl_dense, "mc5_fast dense_mlp");
+                wait_rl(rl_dense, "mc5_fast dense_mlp");
                 y_proj_bo.sync_from_device_bytes((size_t)L * D * sizeof(bf16));
                 print_stat("dense_dn", l, y_proj_bo.data(), (size_t)L * D);
                 add_rows(x, y_proj_bo.data(), (size_t)L * D);
@@ -1083,6 +1083,13 @@ public:
                     }
                     max_xw = std::max(max_xw, st.xw);
                     max_yw = std::max(max_yw, st.yw);
+                }
+                // Never allocate/destroy XRT BOs while rl_shexp is in flight (Windows XRT WDDM/MCDM
+                // can stall and hit ERT_CMD_STATE_TIMEOUT on concurrent BO growth).
+                bool shexp_waited = false;
+                if (needs_moe_buffers(max_xw, max_yw)) {
+                    wait_rl(rl_shexp, "mc5_fast shexp");
+                    shexp_waited = true;
                 }
                 ensure_moe_buffers(max_xw, max_yw);
 
@@ -1240,7 +1247,7 @@ public:
                 }
 
                 // Wait for shared expert, immediately launch stage 0 on NPU!
-                flm::npu::wait_for_completion(rl_shexp, "mc5_fast shexp");
+                if (!shexp_waited) wait_rl(rl_shexp, "mc5_fast shexp");
 #ifdef _WIN32
                 for (size_t s = 0; s < ns; s++) build_elf(s);
 #endif
@@ -1272,7 +1279,7 @@ public:
                         elf_futs[s + 1].get();  // stage s+1 ELF already assembled in parallel!
 #endif
                     }
-                    flm::npu::wait_for_completion(rl_moes[s], "mc5_fast moe");
+                    wait_rl(rl_moes[s], "mc5_fast moe");
                     if (s + 1 < ns) {
                         rl_moes[s + 1].execute();
                     }
@@ -1464,6 +1471,18 @@ private:
         if (y_proj_bo.size() < need_proj) y_proj_bo = attn_app.create_bo_buffer<bf16>(need_proj);
         if (q_bfp_bo.size() < need_qbfp) q_bfp_bo = attn_app.create_bo_buffer<uint8_t>(need_qbfp);
         if (kv_bfp_bo.size() < need_kvbfp) kv_bfp_bo = attn_app.create_bo_buffer<uint8_t>(need_kvbfp);
+    }
+
+    static void wait_rl(flm_rt::runlist& rl, const char* op) {
+        try {
+            flm::npu::wait_for_completion(rl, op);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string(op) + ": " + e.what());
+        }
+    }
+
+    bool needs_moe_buffers(uint32_t max_xw, uint32_t max_yw) const {
+        return (max_xw > 0 && moe_x_a.size() < max_xw) || (max_yw > 0 && moe_y_a.size() < max_yw);
     }
 
     void ensure_moe_buffers(uint32_t max_xw, uint32_t max_yw) {
