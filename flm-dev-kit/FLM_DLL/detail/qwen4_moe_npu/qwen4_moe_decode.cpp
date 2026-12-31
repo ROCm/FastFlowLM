@@ -518,6 +518,8 @@ struct npu_decode::Impl {
     struct pphase { std::vector<pentry> e; std::vector<size_t> sent; };
     using ptask = std::vector<pphase>;
     bool pst = false, pst_on = false;   // persist decode; its run going
+    clk::time_point pst_t0;
+    static double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
     size_t P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0;
     // the MoE's: VY the shared down round's OP_YX unit, then the gate | up y (one BD); MY channel c's y at c MY_CU
     // units: the shared down's G, then the routed expert's 16 (one BD)
@@ -699,6 +701,7 @@ struct npu_decode::Impl {
         flush_lines(b + P_CMD, UNIT);
         pst_seq = 0;
         std::fill_n(pst_pk, 8, PST_PK);   // as the run's sequence sets the BDs the hub programs
+        pst_t0 = clk::now();
         pst_run.start();
         pst_on = true;
         pst_runs++;
@@ -783,12 +786,28 @@ struct npu_decode::Impl {
         pst_reap();
     }
 
+    /// \brief max wall-clock ms a resident run stays open before closing between phases (Q4M_PERSIST_MAX_MS, default 500; 0 disables)
+    static int pst_max_ms() {
+        static const int ms = std::getenv("Q4M_PERSIST_MAX_MS") ? std::atoi(std::getenv("Q4M_PERSIST_MAX_MS")) : 500;
+        return ms;
+    }
+
+    /// \brief close the resident run between phases once its wall-clock duration reaches the budget,
+    ///        so host-CPU contention cannot stretch one xrt::run past the kernel driver's TDR timeout
+    void pst_maybe_end() {
+        const int max_ms = pst_max_ms();
+        if (pst_on && max_ms > 0 && ms_since(pst_t0) >= max_ms) pst_end();
+    }
+
     /// \brief wait for an already-issued persistent phase; on watchdog end (r == 1) restart and retry once.
     ///        false: phase did not end, persistent run ended by K_END_SINK and persist turned off.
     bool pst_wait_issued(const pphase& p, prof_cat cat) {
         for (int attempt = 0;; attempt++) {
             const int r = pst_wait(p, 2000);
-            if (r == 0) return true;
+            if (r == 0) {
+                pst_maybe_end();
+                return true;
+            }
             if (r == 1 && attempt == 0) {
                 pst_reap();
                 pst_restarts++;
@@ -1280,6 +1299,7 @@ void npu_decode::moe(int il, const float* x, float* out) {
             vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, 0, TOPK / 2);
             if (P.pst_wait_issued(sh_t[0], P_MOE)) {
                 // Phase 1: NPU GLU + sh_down overlapped with second half of CPU routed experts + shexp_gate
+                if (!P.pst_on) P.pst_start();
                 P.pst_issue(sh_t[1]);
                 vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, TOPK / 2, TOPK);
                 for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];

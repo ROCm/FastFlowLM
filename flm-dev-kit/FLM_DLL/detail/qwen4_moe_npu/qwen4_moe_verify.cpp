@@ -166,6 +166,7 @@ struct npu_verify8::Impl {
     npu_app *a_cap = nullptr, *a_pst = nullptr;
     run_t pst_run;
     bool pst_on = false;
+    clk::time_point pst_t0;
     // moe_begin(): the shared expert's gate | up phase in flight, of layer sh_il
     int sh_il = -1;
     pphase sh_p;
@@ -353,6 +354,7 @@ struct npu_verify8::Impl {
         flush_lines(b + P_CMD, UNIT);
         pst_seq = 0;
         std::fill_n(pst_pk, 8, PST_PK);
+        pst_t0 = clk::now();
         pst_run.start();
         pst_on = true;
         pst_runs++;
@@ -434,6 +436,19 @@ struct npu_verify8::Impl {
         pst_reap();
     }
 
+    /// \brief max wall-clock ms a resident run stays open before closing between phases (Q4M_PERSIST_MAX_MS, default 500; 0 disables)
+    static int pst_max_ms() {
+        static const int ms = std::getenv("Q4M_PERSIST_MAX_MS") ? std::atoi(std::getenv("Q4M_PERSIST_MAX_MS")) : 500;
+        return ms;
+    }
+
+    /// \brief close the resident run between phases once its wall-clock duration reaches the budget,
+    ///        so host-CPU contention cannot stretch one xrt::run past the kernel driver's TDR timeout
+    void pst_maybe_end() {
+        const int max_ms = pst_max_ms();
+        if (pst_on && max_ms > 0 && ms_since(pst_t0) >= max_ms) pst_end();
+    }
+
     /// \brief start a phase on the resident run (started on demand); the previous phase must have ended
     void issue(const pphase& p) {
         if (p.e.size() > (size_t)MAX_E) throw std::runtime_error("qwen4_moe verify: a phase of too many entries");
@@ -464,6 +479,7 @@ struct npu_verify8::Impl {
         f.calls++;
         f.run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         f.bytes += bytes;
+        pst_maybe_end();
     }
 
     /// \brief y[T][ldy] (rows 0 .. min(rows, ldy)) = the round's product of x[T][ldx] on the weights at device address wa
