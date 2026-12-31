@@ -89,6 +89,11 @@ PR_NO_PHOTO_FAMILIES = {"qwen3.8-mtp", "qwen3.6-moe"}
 # a warning, since the question is outside what it was tuned for.
 OFF_FORMAT_PREFIXES = ("lfm2-trans",)
 
+# Families whose 35b-a3b MoE tags use the qwen4_moe_npu persistent pst_run path
+# (verify8 + decode). Checked with Q4M_PERSIST_MAX_MS=1 to exercise mid-pass
+# pst_end()/pst_start() transitions (#1449, #1798).
+QWEN4_PERSIST_FAMILIES = frozenset({"qwen4", "qwen4-dflash2"})
+
 MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
 
@@ -101,11 +106,12 @@ def run(ctx) -> None:
     # vision model only (a run that takes the full tier's extras,
     # ctx.runs_full(), runs them with every model).
     rejected: set = set()
+    answers: dict[str, str] = {}
     try:
         with ctx.server("chat") as server:
             for index, model_id in enumerate(models):
                 try:
-                    _model_cases(ctx, server, ctx.plan.model(model_id), rejected)
+                    _model_cases(ctx, server, ctx.plan.model(model_id), rejected, answers)
                 except ServerGone as exc:
                     ctx.not_attempted(NAME, models[index + 1:], str(exc))
                     raise
@@ -115,6 +121,15 @@ def run(ctx) -> None:
 
     if "qwen3.5:4b" in models and not getattr(ctx.plan, "backend", ""):
         _switch_arrival_canary(ctx, ctx.plan.model("qwen3.5:4b"))
+    if not getattr(ctx.plan, "backend", ""):
+        qwen4_moe = [
+            ctx.plan.model(m) for m in models
+            if m.endswith(":35b-a3b") and ctx.plan.model(m).family in QWEN4_PERSIST_FAMILIES
+        ]
+        if qwen4_moe:
+            # Prefer a dflash2 tag when present: it exercises both verify8 and decode pst_run paths.
+            pick = next((m for m in qwen4_moe if "dflash2" in m.family), qwen4_moe[0])
+            _qwen4_persist_budget(ctx, pick, answers.get(pick.id))
 
 
 def _reject_non_generation_models(ctx, server, model_id) -> None:
@@ -162,7 +177,7 @@ def reasoning_only_tokens(ctx, model) -> int:
     return PR_REASONING_ONLY_TOKENS
 
 
-def _model_cases(ctx, server, model, rejected: set) -> None:
+def _model_cases(ctx, server, model, rejected: set, answers: dict[str, str] | None = None) -> None:
     client = server.client
     # A model that crashed the server once is likely to again; its remaining
     # cases are dropped to leave the restart budget for the other models.
@@ -206,6 +221,8 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
             if model.id.startswith(OFF_FORMAT_PREFIXES):
                 warn(message)
             raise AssertionError(message)
+        if answers is not None:
+            answers[model.id] = reply.content.strip()
 
     if crashed():
         return
@@ -431,6 +448,37 @@ def _switch_arrival_canary(ctx, model) -> None:
             text = (reply.content or reply.reasoning).strip()
             expect(text, "switch-arrival-order: empty reply")
             expect(not text.startswith("!!!!"), f"switch-arrival-order: NaN/token-0 output ({text[:60]!r})")
+
+
+def _qwen4_persist_budget(ctx, model, baseline: str | None) -> None:
+    """Forces mid-pass resident pst_run close+reopen (Q4M_PERSIST_MAX_MS=1)
+    on qwen4_moe_npu (verify8 + decode) and verifies greedy output matches
+    the default 500 ms budget (#1449, #1798)."""
+    with ctx.case(
+        NAME, "qwen4-persist-budget", model.id, tier="core",
+        sensitive=("os", "runtime"),
+        guards="mid-pass pst_end()/pst_start() close+reopen under Q4M_PERSIST_MAX_MS=1 (#1449)",
+    ) as case:
+        case.gate()
+        max_tok = THINKING_TOKENS if model.always_thinks else ANSWER_TOKENS
+        with ctx.server("qwen4-persist-budget", env={"Q4M_PERSIST_MAX_MS": "1"}) as srv:
+            reply = srv.client.chat(
+                model.id,
+                [{"role": "user", "content": ANSWER_PROMPT}],
+                stream=True,
+                think=False,
+                max_tokens=max_tok,
+                **GREEDY,
+            )
+        case.data.update(_timing(reply), content=reply.content[:200], persist_max_ms=1)
+        expect(reply.finish_reason, "qwen4-persist-budget: no finish_reason")
+        expect(reply.content.strip(), "qwen4-persist-budget: empty content")
+        expect(ANSWER_WORD in reply.content.lower(),
+               f"qwen4-persist-budget: expected {ANSWER_WORD!r} in {reply.content[:120]!r}")
+        if baseline is not None:
+            expect(reply.content.strip() == baseline,
+                   f"qwen4-persist-budget: Q4M_PERSIST_MAX_MS=1 diverged from default "
+                   f"({reply.content.strip()[:120]!r} != {baseline[:120]!r})")
 
 
 def _translate_prompt(model_id: str, text: str) -> str:
