@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.22)
 project(qwen3vl_flash VERSION 1.0.0 LANGUAGES CXX)
 
 # Find and enable OpenMP for multi-threading
-# Before npu_test_setup() sets CMAKE_GENERATOR_PLATFORM: FindOpenMP's try_compile passes it on, and Ninja rejects it.
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
     message(STATUS "OpenMP found - enabling multi-threading support for test")
