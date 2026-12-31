@@ -12,7 +12,6 @@ function(npu_test_setup)
 
     # Force x64 architecture on Windows
     if(WIN32)
-        set(CMAKE_GENERATOR_PLATFORM x64 PARENT_SCOPE)
         set(CMAKE_VS_PLATFORM_NAME "x64" PARENT_SCOPE)
     endif()
 
