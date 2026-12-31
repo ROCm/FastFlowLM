@@ -431,5 +431,78 @@ class NonStreamedReply(unittest.TestCase):
             self.assertEqual(getattr(plain, name), getattr(streamed, name), name)
 
 
+class Qwen4PersistBudget(unittest.TestCase):
+    """Regression coverage for #1449 / #1798: chat.run launches a dedicated
+    Q4M_PERSIST_MAX_MS=1 server for qwen4_moe_npu tags (preferring dflash2)
+    and checks greedy equivalence against the default-budget answer."""
+
+    def _run(self, models, *, budget_reply="Paris.", backend=""):
+        catalog = {
+            "qwen4:35b-a3b": Model(id="qwen4:35b-a3b", family="qwen4", size=35e9),
+            "qwen4-dflash2:35b-a3b": Model(id="qwen4-dflash2:35b-a3b", family="qwen4-dflash2", size=35e9),
+            "qwen4:4b": Model(id="qwen4:4b", family="qwen4", size=4e9),
+            "qwen3:0.6b": Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        }
+        plan = SimpleNamespace(
+            catalog=catalog,
+            touched_families=set(),
+            required=set(),
+            backend=backend,
+            chat=lambda: list(models),
+            model=lambda m: catalog[m],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(flm_bin="flm", label="t", tier="pr", plan=plan,
+                          out_dir=Path(tmp), request_timeout=1)
+            launched: list[tuple[str, dict]] = []
+
+            class _BudgetClient(FakeClient):
+                def chat(self, model, messages, *, stream=True, **extra):
+                    res = super().chat(model, messages, stream=stream, **extra)
+                    return ChatResult(content=budget_reply, reasoning=res.reasoning,
+                                      finish_reason=res.finish_reason, usage=res.usage)
+
+            @contextlib.contextmanager
+            def fake_server(name, args=None, *, env=None, **_kw):
+                launched.append((name, dict(env or {})))
+                client = _BudgetClient() if name == "qwen4-persist-budget" else FakeClient()
+                srv = FakeServer(client)
+                srv.client.get_json = lambda _p: {"models": [{"name": models[0]}]}
+                def _post_json(_p, body):
+                    from npu_test.client import HttpError
+                    tag = body["model"]
+                    if tag == "no-such-model:missing":
+                        raise HttpError(404, '{"error": {"param": "model", "message": "does not exist"}}')
+                    raise HttpError(400, '{"error": {"param": "model", "message": "embedding model"}}')
+                srv.client.post_json = _post_json
+                yield srv
+
+            ctx.server = fake_server
+            with contextlib.redirect_stdout(io.StringIO()):
+                chat.run(ctx)
+        return ctx, launched
+
+    def test_prefers_dflash2_and_passes_env(self):
+        ctx, launched = self._run(["qwen4:35b-a3b", "qwen4-dflash2:35b-a3b"])
+        self.assertIn(("qwen4-persist-budget", {"Q4M_PERSIST_MAX_MS": "1"}), launched)
+        res = [r for r in ctx.results if r.case == "qwen4-persist-budget"]
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].model, "qwen4-dflash2:35b-a3b")
+        self.assertEqual(res[0].status, PASS)
+
+    def test_fails_when_budget_output_diverges_from_baseline(self):
+        ctx, _ = self._run(["qwen4-dflash2:35b-a3b"], budget_reply="Paris, France.")
+        res = [r for r in ctx.results if r.case == "qwen4-persist-budget"]
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].status, FAIL)
+        self.assertIn("diverged from default", res[0].detail)
+
+    def test_skips_dense_qwen4_and_gpu_backend(self):
+        _, launched_dense = self._run(["qwen4:4b", "qwen3:0.6b"])
+        self.assertEqual([n for n, _ in launched_dense], ["chat"])
+        _, launched_gpu = self._run(["qwen4-dflash2:35b-a3b"], backend="oga-hipep")
+        self.assertEqual([n for n, _ in launched_gpu], ["chat"])
+
+
 if __name__ == "__main__":
     unittest.main()
