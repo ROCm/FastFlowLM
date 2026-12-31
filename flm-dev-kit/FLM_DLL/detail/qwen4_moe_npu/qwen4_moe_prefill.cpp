@@ -1242,6 +1242,8 @@ void npu_prefill::begin(int P0) {
     if (P.ll.ready && !P.arr_lock) P.arr_lock = std::make_unique<pf_array_lock>();
 }
 
+void npu_prefill::chunk_position(int P0) { p_->P0 = P0; }
+
 void npu_prefill::end() {
     Impl& P = *p_;
     if (P.configured == OP_MM8S) {
@@ -1270,18 +1272,18 @@ void npu_prefill::attn_ahead(int T) {
     P.at->pre_switch();
 }
 
-bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
+bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, int heads) {
     Impl& P = *p_;
     if (!P.at || (T < attn_min_t() && !head_pass(P.P0, T))) return false;
     P.pre_wait();
     if (P.ll.ready) {
-        const bool ok = P.at->run(qf, kc, vc, P0, T, o, {}, pf_cold());
+        const bool ok = P.at->run(qf, kc, vc, P0, T, o, heads, {}, pf_cold());
         P.configured = ok ? (P.ll.use_mm8s ? OP_MM8S : ov::OP_SX_FRESH) : OP_NONE;
         return ok;
     }
     P.configured = OP_NONE;   // another hw_context runs: the overlay's next run switches in full
-    if (!attn_presw()) return P.at->run(qf, kc, vc, P0, T, o);
-    return P.at->run(qf, kc, vc, P0, T, o, [&P] {
+    if (!attn_presw()) return P.at->run(qf, kc, vc, P0, T, o, heads);
+    return P.at->run(qf, kc, vc, P0, T, o, heads, [&P] {
         if (!P.pre_app) {
             P.pre_app = std::make_unique<npu_app>(P.am->create_app());
             use_elf_writer(*P.pre_app);
@@ -1711,6 +1713,53 @@ bool npu_prefill::route_npu(int il, const float* xin, int T, int* top, float* to
     (void)il; (void)xin; (void)T; (void)top; (void)topw;
     return false;
 #endif
+}
+
+bool npu_prefill::moe_shared(int il, const float* xin, int T, const float* sgate, float* out) {
+    Impl& P = *p_;
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    if (!L.host_moe.valid()) return false;
+    const auto t0 = clk::now();
+    const int R = (int)ov::dq_rows(T);
+    const bool sh_started = P.sh_inflight && P.sh_inflight_il == il && P.sh_inflight_T == T;
+    if (sh_started) P.sh_inflight = false;
+    const bool host_moe_mm8s = P.sh_sx && P.mm8s_on && (ov::sx_rows((uint32_t)T) % 512 == 0);
+    buffer<u8>& w = P.dec->dense_buffer(il);
+    if (host_moe_mm8s) {
+        const int R_sx = (int)ov::sx_rows((uint32_t)T);
+        buffer<u16>& x_sx = P.ensure(P.xa, xq_elems(R_sx, D));
+        buffer<u16>& sh_y = P.ensure(P.ya, (size_t)R_sx * (2 * SFF));
+        buffer<u16>& sh_x = P.ensure(P.sh_in, xq_elems(R_sx, SFF));
+        buffer<u16>& sd_sx = P.ensure(P.yb, (size_t)R_sx * D);
+        P.put_sx(x_sx, xin, D, T, R_sx);
+        P.dense_sx(P_SH, npu_decode::SH_GU, w, T, D, x_sx, sh_y, 2 * SFF, 2.0 * T * D * 2 * SFF);
+        P.sync_from(sh_y, (size_t)T * (2 * SFF));
+        const auto tglu = clk::now();
+        glu_pack_sx(reinterpret_cast<u8*>(sh_x.data()), sh_y.data(), T, R_sx);
+        P.conv_ms += ms_since(tglu);
+        P.sync_to(sh_x, xq_elems(R_sx, SFF));
+        P.dense_sx(P_SH, npu_decode::SH_D, w, T, SFF, sh_x, sd_sx, D, 2.0 * T * SFF * D);
+        P.sync_from(sd_sx, (size_t)T * D);
+    } else {
+        buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
+        buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
+        buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
+        if (!sh_started) P.put(x, D, xin, D, T, R);
+        P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+        P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+        P.sync_from(sd, (size_t)R * D);
+    }
+    const auto tg = clk::now();
+    const u16* const sd_data = P.yb->data();
+    par_for(T, [&](int t) {
+        float* o = out + (size_t)t * D;
+        const u16* s = sd_data + (size_t)t * D;
+        const float sg = sgate[t];
+        for (int d = 0; d < D; d++) o[d] = sg * bf2f(s[d]);
+    });
+    P.conv_ms += ms_since(tg);
+    P.moe_ms += ms_since(t0);
+    return true;
 }
 
 void npu_prefill::moe(int il, const float* xin, int T, const int* top, const float* topw, const float* sgate, float* out) {

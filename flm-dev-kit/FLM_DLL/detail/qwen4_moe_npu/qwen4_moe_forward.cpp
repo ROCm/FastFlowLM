@@ -28,6 +28,8 @@
 #include <omp.h>
 #endif
 
+#include "qwen4_moe_gpu_attention.hpp"
+#include "qwen4_moe_gpu_moe.hpp"
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
@@ -531,7 +533,63 @@ struct model::state {
     }
 
     std::vector<u16> res16;   // a long pass's bf16 residual (qwen4_moe_res16.hpp), a work buffer as scratch
+
+    std::unique_ptr<gpu_attention> gpu;
+    bool gpu_init = false, gpu_dual = false, gpu_auto = false;
+    int gpu_heads = 0;
+    int gpu_choice[2] = {-1, -1};   // unset until timed: dense and sparse have different costs
+    bool gpu_used = false;
+
+    std::unique_ptr<gpu_moe> gmoe;
+    bool gmoe_init = false, gmoe_dual = false, gmoe_used = false;
+
+    void init_gpu();
+    void disable_gpu(const std::string& why);
+    void init_gpu_moe(bool has_host_moe);
+    void disable_gpu_moe(const std::string& why);
 };
+
+void model::state::disable_gpu(const std::string& why) {
+    std::fprintf(stderr, "qwen4_moe: GPU prefill attention disabled (%s); using the NPU/host\n", why.c_str());
+    gpu.reset();
+}
+
+void model::state::disable_gpu_moe(const std::string& why) {
+    std::fprintf(stderr, "qwen4_moe: GPU routed MoE disabled (%s); using CPU VNNI\n", why.c_str());
+    gmoe.reset();
+    gmoe_dual = false;
+}
+
+void model::state::init_gpu_moe(bool has_host_moe) {
+    if (std::exchange(gmoe_init, true)) return;
+    if (!has_host_moe) return;
+    const char* env = std::getenv("Q4M_GPU_MOE");
+    if (!env || std::strcmp(env, "1") != 0) return;
+    std::string why;
+    gmoe = gpu_moe::create(why);
+    if (!gmoe) return disable_gpu_moe(why);
+    const char* dual_env = std::getenv("Q4M_GPU_MOE_DUAL");
+    gmoe_dual = dual_env ? std::strcmp(dual_env, "1") == 0 : gmoe->policy().allow_dual_overlap;
+    std::fprintf(stderr, "qwen4_moe: GPU routed MoE ready on %s (cus=%d, min_T=%d, dual=%d)\n",
+                 gmoe->device().c_str(), gmoe->policy().physical_cus, gmoe->policy().min_tokens, gmoe_dual ? 1 : 0);
+}
+
+void model::state::init_gpu() {
+    if (std::exchange(gpu_init, true)) return;
+    const std::string share = std::getenv("Q4M_GPU_HEADS") ? std::getenv("Q4M_GPU_HEADS") : "0";
+    if (share.empty() || share == "0") return;
+    gpu_auto = share == "auto";
+    if (gpu_auto) gpu_heads = NH / 2;
+    else if (share == "4" || share == "8" || share == "12") gpu_heads = std::stoi(share);
+    else return disable_gpu("Q4M_GPU_HEADS must be 0, 4, 8, 12 or auto");
+    const char* dual = std::getenv("Q4M_GPU_DUAL_CHUNK");
+    gpu_dual = dual && std::strcmp(dual, "1") == 0;
+    std::string why;
+    gpu = gpu_attention::create(why);
+    if (!gpu) return disable_gpu(why);
+    std::fprintf(stderr, "qwen4_moe: GPU prefill attention ready on %s (heads=%s, dual=%d)\n",
+                 gpu->device().c_str(), share.c_str(), gpu_dual);
+}
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
 model::~model() {
@@ -1075,8 +1133,7 @@ void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, 
 
 /// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
 ///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs; mm: the products on it
-void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, mm_backend* mm = nullptr) {
-    const int P0 = (int)s.tokens.size();
+void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int P0, int T, mm_backend* mm = nullptr) {
     s.ple_emb.resize((size_t)T * PLE_DIM);
     s.ple_key.resize((size_t)T * HCD);
     s.ple_value.resize((size_t)T * D);
@@ -1095,13 +1152,12 @@ void ple_products(const layer_weights& L, const ple_table& tab, state& s, const 
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the
 ///        products run on s.side (waited for here)
-void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted,
+void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int P0, int T, float* res, bool posted,
                mm_backend* mm) {
     sub_prof& sp = sub(T);
     sp.start();
-    const int P0 = (int)s.tokens.size();
     if (posted) s.side.wait();
-    else ple_products(L, tab, s, ids, T, mm);
+    else ple_products(L, tab, s, ids, P0, T, mm);
     sp.lap(posted ? "ple_wait" : "ple_mm");
     float* const key = s.ple_key.data();
     const float* const value = s.ple_value.data();
@@ -1167,9 +1223,9 @@ struct attn_scratch {
 };
 
 /// \brief the R rows' scaled queries of tokens t0 .. and kv head kvh into w.q; w.o, running max and sum cleared
-inline void block_begin(const float* qf, int t0, int R, int kvh, float scale, attn_scratch& w) {
+inline void block_begin(const float* qf, int t0, int R, int kvh, int G, float scale, attn_scratch& w) {
     for (int r = 0; r < R; r++) {
-        const float* q = qf + (size_t)(t0 + r / AB_G) * 2 * QD + (kvh * AB_G + r % AB_G) * DH;
+        const float* q = qf + (size_t)(t0 + r / G) * 2 * QD + (kvh * AB_G + r % G) * DH;
         const __m512 sc = _mm512_set1_ps(scale);
         for (int d = 0; d < DH; d += 16) {
             _mm512_store_ps(w.q + r * DH + d, _mm512_mul_ps(_mm512_loadu_ps(q + d), sc));
@@ -1296,9 +1352,9 @@ inline void block_pv(attn_scratch& w, int R, int nk) {
 }
 
 /// \brief o of the R rows = gate * o / sum
-inline void block_end(const float* qf, int t0, int R, int kvh, float* o, attn_scratch& w) {
+inline void block_end(const float* qf, int t0, int R, int kvh, int G, float* o, attn_scratch& w) {
     for (int r = 0; r < R; r++) {
-        const int t = t0 + r / AB_G, h = kvh * AB_G + r % AB_G;
+        const int t = t0 + r / G, h = kvh * AB_G + r % G;
         float* ot = o + (size_t)t * QD + h * DH;
         const float* g = qf + (size_t)t * 2 * QD + QD + h * DH;
         const __m512 inv = _mm512_set1_ps(1.0f / w.l[r]);
@@ -1308,10 +1364,10 @@ inline void block_end(const float* qf, int t0, int R, int kvh, float* o, attn_sc
 }
 
 /// \brief o[t][h DH ..] (t in [t0, t0 + nq), h of kv head kvh) = gate * softmax(q k^T) v over every key up to P0 + t
-void attn_dense(const float* qf, const u16* kc, const u16* vc, int P0, int t0, int nq, int kvh, float scale, float* o,
-                attn_scratch& w) {
-    const int R = nq * AB_G;
-    block_begin(qf, t0, R, kvh, scale, w);
+void attn_dense(const float* qf, const u16* kc, const u16* vc, int P0, int t0, int nq, int kvh, int G, float scale,
+                float* o, attn_scratch& w) {
+    const int R = nq * G;
+    block_begin(qf, t0, R, kvh, G, scale, w);
     const int last = P0 + t0 + nq - 1;
     for (int kb = 0; kb <= last; kb += AB_K) {
         const int nk = std::min(AB_K, last + 1 - kb);
@@ -1319,15 +1375,14 @@ void attn_dense(const float* qf, const u16* kc, const u16* vc, int P0, int t0, i
         for (int j = 0; j < nk; j++) pos[j] = kb + j;
         block_load(kc, vc, kvh, pos, nk, w);
         block_scores(w, R);
-        // causal mask
         for (int r = 0; r < R; r++) {
-            const int nv = std::min(nk, P0 + t0 + r / AB_G - kb + 1);
+            const int nv = std::min(nk, P0 + t0 + r / G - kb + 1);
             if (nv <= 0) std::memset(w.p + r * AB_K, 0, AB_K * sizeof(float));
             else block_softmax(w, r, nv);
         }
         block_pv(w, R, nk);
     }
-    block_end(qf, t0, R, kvh, o, w);
+    block_end(qf, t0, R, kvh, G, o, w);
 }
 
 /// \brief the keys of a block of selecting tokens: the union of their selections, ascending, and per key the tokens
@@ -1357,10 +1412,10 @@ void sparse_union(const std::vector<std::vector<int>>& sel, int t0, int nq, std:
 
 /// \brief attn_dense for tokens t0 .. t0 + nq - 1 that attend to their selections only: the block reads the union of
 ///        the selections once, each row masks the keys its token did not select
-void attn_sparse(const float* qf, const u16* kc, const u16* vc, const sparse_keys& u, int t0, int nq, int kvh, float scale,
-                 float* o, attn_scratch& w) {
-    const int R = nq * AB_G;
-    block_begin(qf, t0, R, kvh, scale, w);
+void attn_sparse(const float* qf, const u16* kc, const u16* vc, const sparse_keys& u, int t0, int nq, int kvh, int G,
+                 float scale, float* o, attn_scratch& w) {
+    const int R = nq * G;
+    block_begin(qf, t0, R, kvh, G, scale, w);
     const int n = (int)u.pos.size();
     for (int kb = 0; kb < n; kb += AB_K) {
         const int nk = std::min(AB_K, n - kb);
@@ -1370,11 +1425,11 @@ void attn_sparse(const float* qf, const u16* kc, const u16* vc, const sparse_key
             uint16_t any = 0;
             for (int j = 0; j < nk; j++) any |= u.who[kb + j];
             if (!(any >> i & 1)) {
-                std::memset(w.p + i * AB_G * AB_K, 0, (size_t)AB_G * AB_K * sizeof(float));
+                std::memset(w.p + i * G * AB_K, 0, (size_t)G * AB_K * sizeof(float));
                 continue;
             }
-            for (int g = 0; g < AB_G; g++) {
-                const int r = i * AB_G + g;
+            for (int g = 0; g < G; g++) {
+                const int r = i * G + g;
                 float* pr = w.p + r * AB_K;
                 for (int j = 0; j < nk; j++)
                     if (!(u.who[kb + j] >> i & 1)) pr[j] = -1e30f;
@@ -1383,7 +1438,41 @@ void attn_sparse(const float* qf, const u16* kc, const u16* vc, const sparse_key
         }
         block_pv(w, R, nk);
     }
-    block_end(qf, t0, R, kvh, o, w);
+    block_end(qf, t0, R, kvh, G, o, w);
+}
+
+/// \brief Fast path for SQ == 1: attends directly to one token's sorted `sel_row` without
+///        O(P) sparse_union mark scans, who-bitmask checks, or 16x16 K transposes.
+void attn_sparse_single(const float* qf, const u16* kc, const u16* vc, const std::vector<int>& sel_row,
+                        int t0, int kvh, int G, float scale, float* o, attn_scratch& w) {
+    block_begin(qf, t0, G, kvh, G, scale, w);
+    const int n = (int)sel_row.size();
+    const int* const pos = sel_row.data();
+    for (int kb = 0; kb < n; kb += AB_K) {
+        const int nk = std::min(AB_K, n - kb);
+        for (int j = 0; j < nk; j++) {
+            const size_t row_off = (size_t)pos[kb + j] * KVD + kvh * DH;
+            const u16* k = kc + row_off;
+            __m512 kv[DH / 16];
+            for (int d = 0; d < DH / 16; d++) kv[d] = load_bf16x16(k + d * 16);
+            for (int g = 0; g < G; g++) {
+                const float* qg = w.q + g * DH;
+                __m512 a0 = _mm512_mul_ps(kv[0], _mm512_load_ps(qg));
+                __m512 a1 = _mm512_mul_ps(kv[1], _mm512_load_ps(qg + 16));
+                for (int d = 2; d < DH / 16; d += 2) {
+                    a0 = _mm512_fmadd_ps(kv[d],     _mm512_load_ps(qg + d * 16), a0);
+                    a1 = _mm512_fmadd_ps(kv[d + 1], _mm512_load_ps(qg + d * 16 + 16), a1);
+                }
+                w.p[g * AB_K + j] = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+            }
+            const u16* v = vc + row_off;
+            float* vw = w.v + j * DH;
+            for (int d = 0; d < DH; d += 16) _mm512_store_ps(vw + d, load_bf16x16(v + d));
+        }
+        for (int g = 0; g < G; g++) block_softmax(w, g, nk);
+        block_pv(w, G, nk);
+    }
+    block_end(qf, t0, G, kvh, G, o, w);
 }
 
 /// \brief one token's attention (decode): items (kv head, key chunk) over DECODE_THREADS threads, each scoring its kv
@@ -1472,10 +1561,16 @@ void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vecto
     }, DECODE_THREADS);
 }
 
-/// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
-void attn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
+struct attention_input {
+    float* qf;
+    std::vector<std::vector<int>> sel;  // empty row: dense; otherwise the original QSA key indices
+    int dense;
+};
+
+/// \brief project Q/K/V, update the cache and pick the sparse keys (identical regardless of the attention device)
+attention_input attn_input(const layer_weights& L, int il, state& s, const float* x, int P0, int T,
+                           mv_backend* be, mm_backend* mm, bool pre_switch) {
     const int a = il / 4;
-    const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
     float* const qf = s.buf(state::SC_A, (size_t)T * 2 * QD);
@@ -1495,7 +1590,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     }
     sp.lap("at_in");
     // the device's attention to come (its first token dense, see below): it may get ready during the host's steps
-    if (mm && T > 1 && (P0 + 1) / IDX_POOL <= IDX_TOPK && !std::getenv("Q4M_ATTN_HEADS")) mm->attn_ahead(T);
+    if (pre_switch && mm && T > 1 && (P0 + 1) / IDX_POOL <= IDX_TOPK && !std::getenv("Q4M_ATTN_HEADS")) mm->attn_ahead(T);
     // the indexer's raw keys straight into the cache
     dense_mm(s.idx_raw[a].data() + (size_t)P0 * IDX_DH, L.idx_k, IDX_DH, D, x, T);
     sp.lap("at_idxk");
@@ -1543,6 +1638,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         float* const iq = s.buf(state::SC_IQ, (size_t)T * IDX_NH * IDX_DH);
         dense_mm(iq, L.idx_q, IDX_NH * IDX_DH, D, x, T);
         const float scale = 1.0f / std::sqrt((float)IDX_DH);
+        // Keep a work item per query so small verify batches use the whole pool.
         par_dynamic(T, [&](int64_t ti, int) {
             const int t = (int)ti;
             const int P = P0 + t;
@@ -1577,8 +1673,16 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         });
     }
     sp.lap("at_sel");
+    int td = 0;
+    while (td < T && sel[td].empty()) td++;
+    return {qf, std::move(sel), td};
+}
 
-    float* const o = s.buf(state::SC_O, (size_t)T * QD);
+void attn_core(const attention_input& in, int il, state& s, int P0, int T, float* o, mm_backend* mm, int heads = NH) {
+    if (heads == 0) return;
+    const int a = il / 4, td = in.dense, kv_heads = (heads + AB_G - 1) / AB_G;
+    const float* const qf = in.qf;
+    const auto& sel = in.sel;
     const float scale = 1.0f / std::sqrt((float)DH);
     // one (token, head) per work item; sc: the caller thread's scores
     auto head = [&](int64_t i, std::vector<float>& sc) {
@@ -1615,21 +1719,19 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     if (T == 1 && !per_head) {
         attn_decode(qf, s.kc[a].data(), s.vc[a].data(), sel[0], sel[0].empty() ? P0 + 1 : (int)sel[0].size(), scale, o);
     } else if (T > 1) {
-        int td = 0;
-        while (td < T && sel[td].empty()) td++;
-        // the dense tokens on the device when it has the attention
-        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, s.kc[a].data(), s.vc[a].data(), P0, td, o);
+        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, s.kc[a].data(), s.vc[a].data(), P0, td, o, heads);
         const int nb = dev ? 0 : (td + AB_Q - 1) / AB_Q;
-        const int64_t blocks = (int64_t)nb * NKV;
+        const int64_t blocks = (int64_t)nb * kv_heads;
+        const auto group = [heads](int h) { return std::min(AB_G, heads - h * AB_G); };
         static std::vector<std::unique_ptr<attn_scratch>> scratch(pool().threads());
         if (per_head) {
             std::vector<std::vector<float>> scs(pool().threads());
-            par_dynamic(blocks + (int64_t)(T - td) * NH, [&](int64_t i, int part) {
-                if (i >= blocks) return head(td * NH + (i - blocks), scs[part]);
-                const int b = nb - 1 - (int)(i / NKV);
+            par_dynamic(blocks + (int64_t)(T - td) * heads, [&](int64_t i, int part) {
+                if (i >= blocks) return head((td + (i - blocks) / heads) * NH + (i - blocks) % heads, scs[part]);
+                const int b = nb - 1 - (int)(i / kv_heads), h = (int)(i % kv_heads);
                 if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
-                attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
-                           o, *scratch[part]);
+                attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), h, group(h),
+                           scale, o, *scratch[part]);
             });
         } else {
             // SQ selecting tokens per block (Q4M_SPARSE_Q): 1 by default, as the selections of nearby tokens differ
@@ -1637,27 +1739,43 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             // 50.6 s at 4, 57.4 s at 16)
             static const int SQ = std::clamp(std::getenv("Q4M_SPARSE_Q") ? std::atoi(std::getenv("Q4M_SPARSE_Q")) : 1, 1, AB_Q);
             const int ns = (T - td + SQ - 1) / SQ;
-            std::vector<sparse_keys> keys(ns);
-            static std::vector<std::vector<uint16_t>> marks(pool().threads());
-            par_dynamic(ns, [&](int64_t b, int part) {
-                if (marks[part].size() < (size_t)(P0 + T)) marks[part].assign(std::max(P0 + T, s.max_len), 0);
-                sparse_union(sel, td + (int)b * SQ, std::min(SQ, T - td - (int)b * SQ), marks[part], keys[b]);
-            });
-            // the sparse blocks first (similar cost each), then the dense ones, the latest first
-            const int64_t sblocks = (int64_t)ns * NKV;
-            par_dynamic(sblocks + blocks, [&](int64_t i, int part) {
-                if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
-                if (i < sblocks) {
-                    const int b = (int)(i / NKV);
-                    attn_sparse(qf, s.kc[a].data(), s.vc[a].data(), keys[b], td + b * SQ, std::min(SQ, T - td - b * SQ),
-                                (int)(i % NKV), scale, o, *scratch[part]);
-                    return;
-                }
-                i -= sblocks;
-                const int b = nb - 1 - (int)(i / NKV);
-                attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale,
-                           o, *scratch[part]);
-            });
+            if (SQ == 1) {
+                const int64_t sblocks = (int64_t)ns * kv_heads;
+                par_dynamic(sblocks + blocks, [&](int64_t i, int part) {
+                    if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
+                    if (i < sblocks) {
+                        const int b = (int)(i / kv_heads), h = (int)(i % kv_heads);
+                        attn_sparse_single(qf, s.kc[a].data(), s.vc[a].data(), sel[td + b], td + b, h, group(h),
+                                           scale, o, *scratch[part]);
+                        return;
+                    }
+                    i -= sblocks;
+                    const int b = nb - 1 - (int)(i / kv_heads), h = (int)(i % kv_heads);
+                    attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), h, group(h),
+                               scale, o, *scratch[part]);
+                });
+            } else {
+                std::vector<sparse_keys> keys(ns);
+                static std::vector<std::vector<uint16_t>> marks(pool().threads());
+                par_dynamic(ns, [&](int64_t b, int part) {
+                    if (marks[part].size() < (size_t)(P0 + T)) marks[part].assign(std::max(P0 + T, s.max_len), 0);
+                    sparse_union(sel, td + (int)b * SQ, std::min(SQ, T - td - (int)b * SQ), marks[part], keys[b]);
+                });
+                const int64_t sblocks = (int64_t)ns * kv_heads;
+                par_dynamic(sblocks + blocks, [&](int64_t i, int part) {
+                    if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
+                    if (i < sblocks) {
+                        const int b = (int)(i / kv_heads), h = (int)(i % kv_heads);
+                        attn_sparse(qf, s.kc[a].data(), s.vc[a].data(), keys[b], td + b * SQ, std::min(SQ, T - td - b * SQ),
+                                    h, group(h), scale, o, *scratch[part]);
+                        return;
+                    }
+                    i -= sblocks;
+                    const int b = nb - 1 - (int)(i / kv_heads), h = (int)(i % kv_heads);
+                    attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), h, group(h),
+                               scale, o, *scratch[part]);
+                });
+            }
         }
     } else {
         static std::vector<float> scs[DECODE_THREADS];
@@ -1666,13 +1784,77 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             for (int i = next.fetch_add(1); i < NH; i = next.fetch_add(1)) head(i, scs[part]);
         }, DECODE_THREADS);
     }
-    sp.lap("at_core");
+}
+
+void attn_project(const layer_weights& L, int il, int T, float* o, float* out, mv_backend* be, mm_backend* mm) {
     trace("attn_o", il, o, QD, T);
     if (be || mm)
         decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : proj_mm(mm, true, il, o, T, p, D, {L.o}); },
                   {{L.o, o, 0}}, out, D, T);
     else qmm1(L.o, o, T, out);
-    sp.lap("at_out");
+    sub(T).lap("at_out");
+}
+
+bool gpu_start(state& s, const attention_input& in, int il, int P0, int T, int first_head) {
+    const int a = il / 4;
+    if (!s.gpu) return false;
+    if (!s.gpu->start(in.qf, s.kc[a].data(), s.vc[a].data(), P0, T, first_head, in.sel)) {
+        const std::string why = s.gpu->error();
+        s.disable_gpu(why);
+        return false;
+    }
+    s.gpu_used = true;
+    return true;
+}
+
+bool gpu_finish(state& s, const attention_input& in, float* o, int il, int P0, int T, int heads, bool pair = false) {
+    if (!s.gpu->finish(o, in.qf)) {
+        const std::string why = s.gpu->error();
+        s.disable_gpu(why);
+        return false;
+    }
+    if (std::getenv("Q4M_GPU_ATTN_PROF"))
+        std::fprintf(stderr, "qwen4_moe: GPU attention mode=%s layer=%d pos=%d rows=%d dense=%d heads=%d\n",
+                     pair ? "dual" : "hybrid", il, P0, T, in.dense, heads);
+    return true;
+}
+
+bool gpu_worthwhile(int P0, int T) {
+    return T > 8 && (int64_t)T * std::min(P0 + T, IDX_DENSE) >= 2'000'000;
+}
+
+void attn_block(const layer_weights& L, int il, state& s, const float* x, int P0, int T, float* out, mv_backend* be, mm_backend* mm) {
+    const attention_input in = attn_input(L, il, s, x, P0, T, be, mm, true);
+    float* const o = s.buf(state::SC_O, (size_t)T * QD);
+    const bool eligible = mm && s.gpu && gpu_worthwhile(P0, T) && !s.spec.on && !npu_checking() &&
+                          !std::getenv("Q4M_ATTN_HEADS") && !std::getenv("Q4M_TRACE");
+    int& choice = s.gpu_choice[in.dense != T];
+    const bool probe = eligible && s.gpu_auto && choice < 0;
+    const int share = !eligible ? 0 : !s.gpu_auto ? s.gpu_heads : probe ? (in.dense == T ? 8 : 12) : choice;
+    bool ready = false;
+    if (probe) {
+        // Measure this layer once per mask kind. Keep the baseline output if the split does not pay for staging.
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        attn_core(in, il, s, P0, T, o, mm);
+        const auto baseline = clock::now() - t0;
+        std::vector<float> split((size_t)T * QD);
+        const auto t1 = clock::now();
+        const bool started = gpu_start(s, in, il, P0, T, NH - share);
+        if (started) attn_core(in, il, s, P0, T, split.data(), mm, NH - share);
+        const bool finished = started && gpu_finish(s, in, split.data(), il, P0, T, share);
+        const auto hybrid = clock::now() - t1;
+        choice = finished && hybrid < baseline * 0.97 ? share : 0;
+        if (choice) std::memcpy(o, split.data(), split.size() * sizeof(float));
+        std::fprintf(stderr, "qwen4_moe: GPU attention auto (%s) chose %d heads\n", in.dense == T ? "dense" : "sparse", choice);
+        ready = true;
+    } else if (share && gpu_start(s, in, il, P0, T, NH - share)) {
+        attn_core(in, il, s, P0, T, o, mm, NH - share);
+        ready = gpu_finish(s, in, o, il, P0, T, share);
+    }
+    if (!ready) attn_core(in, il, s, P0, T, o, mm);
+    sub(T).lap("at_core");
+    attn_project(L, il, T, o, out, be, mm);
 }
 
 /// \brief gated delta net
@@ -1858,9 +2040,8 @@ void delta_head_chunk(const layer_weights& L, int j, float* S, const float* c, c
     }
 }
 
-void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm,
+void gdn_block(const layer_weights& L, int il, state& s, const float* x, int P0, int T, float* out, mv_backend* bk, mm_backend* mm,
                const std::function<void(int)>* tail = nullptr) {
-    const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
     float* const qkv = s.buf(state::SC_A, (size_t)T * GCONV_CH);
@@ -2229,7 +2410,8 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
 /// \brief routed experts (top 8 of 256, renormalized softmax weights) + the gated shared expert; be (single token) or
 ///        mm (a pass of T, the router and the shared expert's gate on the host): the backend
 void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm,
-               model::imatrix_collector* im = nullptr, bool collect_im = false) {
+               model::imatrix_collector* im = nullptr, bool collect_im = false,
+               const std::function<void()>& before_experts = {}, model::state* gstate = nullptr) {
     // Collect imatrix strictly when requested by a prompt-prefill caller and on Q4_K (non-Host-MoE) layers,
     // avoiding generated decode tokens (including 1-token final chunks of multi-token prefills being dropped).
     const bool do_im = (collect_im && im && im->active && !L.host_moe.valid());
@@ -2271,6 +2453,44 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     if (mm) {
         std::vector<float> sgate(T);
         par_for(T, [&](int t) { sgate[t] = sigmoid(dot_bf16(L.shexp_gate, x + (size_t)t * D, D)); });
+        if (before_experts) before_experts();
+        if (gstate && gstate->gmoe && L.host_moe.valid() && gstate->gmoe->worthwhile(T) &&
+            gpu_moe::supports(L.host_moe) && !npu_checking() && !std::getenv("Q4M_TRACE")) {
+            if (gstate->gmoe->start(x, top.data(), topw.data(), L.host_moe, T)) {
+                gstate->gmoe_used = true;
+                const bool sh_ok = mm->moe_shared(il, x, T, sgate.data(), out);
+                std::vector<float> routed((size_t)T * D);
+                if (gstate->gmoe->finish(routed.data())) {
+                    if (sh_ok) {
+                        par_for(T, [&](int t) {
+                            float* o = out + (size_t)t * D;
+                            const float* r = routed.data() + (size_t)t * D;
+                            for (int d = 0; d < D; d += 16)
+                                _mm512_storeu_ps(o + d, _mm512_add_ps(_mm512_loadu_ps(o + d), _mm512_loadu_ps(r + d)));
+                        });
+                    } else {
+                        std::vector<float> sg((size_t)T * SFF), su((size_t)T * SFF), sd((size_t)T * D);
+                        std::vector<mm_job> jobs = {{L.sh_gate, x, D, T, sg.data(), SFF}, {L.sh_up, x, D, T, su.data(), SFF}};
+                        qmm(jobs);
+                        for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
+                        jobs = {{L.sh_down, sg.data(), SFF, T, sd.data(), D}};
+                        qmm(jobs);
+                        par_for(T, [&](int t) {
+                            float* o = out + (size_t)t * D;
+                            const float* st = sd.data() + (size_t)t * D;
+                            const float* rt = routed.data() + (size_t)t * D;
+                            const float sgt = sgate[t];
+                            for (int d = 0; d < D; d++) o[d] = sgt * st[d] + rt[d];
+                        });
+                    }
+                    sp.lap("moe_mm");
+                    return;
+                }
+                gstate->disable_gpu_moe(gstate->gmoe->error());
+            } else {
+                gstate->disable_gpu_moe(gstate->gmoe->error());
+            }
+        }
         mm->moe(il, x, T, top.data(), topw.data(), sgate.data(), out);
         sp.lap("moe_mm");
         if (npu_checking()) {
@@ -2563,7 +2783,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
             if (active) vnni::release_host_moe_batch_scratch();
         }
     } scratch_guard{any_host_moe};
-    if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
+    if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, P0, T); });
     // a pass of several tokens (Q4M_COMB_FUSE=0: off): each hc_combine runs inside the next mixer's norm sweep (pend:
     // the output it adds, with inj's weights)
     static const bool comb_fuse = !(std::getenv("Q4M_COMB_FUSE") && std::atoi(std::getenv("Q4M_COMB_FUSE")) == 0);
@@ -2585,7 +2805,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
             if (r16 && p) res16::combine(res16, p, inj.data(), T);
             else if (p) hc_combine(res, p, inj.data(), T);
             if (r16) res16::widen(res, res16, T);
-            ple_block(L, *ple_, s, ids, T, res, posted, ple_mm);
+            ple_block(L, *ple_, s, ids, P0, T, res, posted, ple_mm);
             if (r16) res16::narrow(res16, res, T);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
@@ -2613,8 +2833,8 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         const std::function<void(int)> tail_fn = [&](int rows) {
             if (res16::hc_norm_ahead(L.hc_ffn, res16, T, mm, out, inj.data(), rows, tail_rinv)) done = rows;
         };
-        if (is_attn(il)) attn_block(L, il, s, x, T, out, be, mm);
-        else gdn_block(L, il, s, x, T, out, be, mm, r16 && cf && tail_norm ? &tail_fn : nullptr);
+        if (is_attn(il)) attn_block(L, il, s, x, P0, T, out, be, mm);
+        else gdn_block(L, il, s, x, P0, T, out, be, mm, r16 && cf && tail_norm ? &tail_fn : nullptr);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
         combine();
@@ -2629,7 +2849,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         }
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
-        moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
+        moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im, {}, &s);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
         combine();
@@ -2670,18 +2890,377 @@ void model::lm_head(const float* head, int T, float* logits) const {
     qmm1(w_->lm_head, head, T, logits);
 }
 
+void model::forward_pair(const int* ids, int A, int B, float* head, const inputs& in) {
+    state& s = *s_;
+    const weights& w = *w_;
+    mm_backend* const mm = mm_;
+    const int P0 = (int)s.tokens.size();
+    if (P0 + A + B > s.max_len) throw std::runtime_error("qwen4_moe: paired prefill exceeds the max length");
+    for (int t = 0; t < A + B; t++)
+        if (ids[t] < 0 || ids[t] >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
+    if (be_) be_->idle();
+    if (vb_) vb_->idle();
+    mm->begin(P0);
+    struct pair_guard {
+        state& s;
+        mm_backend* mm;
+        int old_size;
+        bool complete = false;
+        ~pair_guard() {
+            mm->end();
+            vnni::release_host_moe_batch_scratch();
+            if (!complete) s.tokens.resize(old_size);
+        }
+    } guard{s, mm, P0};
+    const bool cf = !(std::getenv("Q4M_COMB_FUSE") && std::atoi(std::getenv("Q4M_COMB_FUSE")) == 0);
+    static const bool tail_norm = !(std::getenv("Q4M_TAIL_NORM") && std::atoi(std::getenv("Q4M_TAIL_NORM")) == 0);
+    const auto use_r16 = [](int p, int t) { return res16::on() && (t >= res16::min_t() || head_pass(p, t)); };
+    struct chunk {
+        const int* ids;
+        int p, t;
+        float *res, *x, *out;
+        u16* r;
+        std::vector<float> inj, rinv;
+        const float* pend = nullptr;
+    };
+    const bool a16 = use_r16(P0, A), b16 = use_r16(P0 + A, B);
+    if (a16 && s.res16.size() < (size_t)A * HCD) s.res16.resize((size_t)A * HCD);
+    std::vector<u16> res_b16(b16 ? (size_t)B * HCD : 0);
+    std::vector<float> res_b(a16 && b16 ? 0 : (size_t)B * HCD), x_b((size_t)B * D), out_b((size_t)B * D);
+    chunk a{ids, P0, A, s.buf(state::SC_RES, (size_t)A * HCD), s.buf(state::SC_X, (size_t)A * D),
+            s.buf(state::SC_OUT, (size_t)A * D), a16 ? s.res16.data() : nullptr, std::vector<float>((size_t)A * HC)};
+    chunk b{ids + A, P0 + A, B, res_b.empty() ? a.res : res_b.data(), x_b.data(), out_b.data(),
+            b16 ? res_b16.data() : nullptr, std::vector<float>((size_t)B * HC)};
+    auto embed = [&](chunk& c) {
+        par_for(c.t, [&](int t) {
+            float* row = c.res + (size_t)t * HCD;
+            embed_token(c.ids[t], row);
+            for (int st = 1; st < HC; st++) std::memcpy(row + st * D, row, D * sizeof(float));
+        });
+        if (c.r) res16::narrow(c.r, c.res, c.t);
+    };
+    embed(a);
+    embed(b);
+    for (int t = 0; t < A + B; t++)
+        for (int k = 0; k < 3; k++) s.pos[(size_t)(P0 + t) * 3 + k] = s.next_pos + t;
+    s.tokens.insert(s.tokens.end(), ids, ids + A);  // B's PLE hash sees the immediately preceding ids
+    auto mix = [&](chunk& c, const hc_mixer& m, int il, bool ffn, int done = 0) {
+        const float* p = std::exchange(c.pend, nullptr);
+        if (c.r) hc_mix16(m, c.r, c.t, c.x, c.inj.data(), il, ffn, mm, p, p ? c.inj.data() : nullptr, p ? done : 0, &c.rinv);
+        else hc_mix(s, m, c.res, c.t, c.x, c.inj.data(), il, ffn, nullptr, mm, p, p ? c.inj.data() : nullptr);
+    };
+    auto combine = [&](chunk& c, bool defer) {
+        if (defer) c.pend = c.out;
+        else if (c.r) res16::combine(c.r, c.out, c.inj.data(), c.t);
+        else hc_combine(c.res, c.out, c.inj.data(), c.t);
+    };
+    auto mlp = [&](chunk& c, const layer_weights& L, int il, const std::function<void()>& launch = {}) {
+        moe_block(L, il, c.x, c.t, c.out, nullptr, mm, nullptr, false, launch);
+        combine(c, cf);
+    };
+    using clock = std::chrono::steady_clock;
+    double expert_us = 0;
+    const double wait0 = s.gpu->wait_us;
+    for (int il = 0; il < NL; il++) {
+        const layer_weights& L = w.layer[il];
+        if (!is_attn(il)) {
+            // Each recurrent layer consumes A then B, and PLE's history follows that same order.
+            for (chunk* ptr : {&a, &b}) {
+                chunk& c = *ptr;
+                mm->chunk_position(c.p);
+                if (il == PLE_LAYER) {
+                    if (std::exchange(c.pend, nullptr)) combine(c, false);
+                    if (c.r) res16::widen(c.res, c.r, c.t);
+                    ple_block(L, *ple_, s, c.ids, c.p, c.t, c.res, false, mm->ple_on(c.t) ? mm : nullptr);
+                    if (c.r) res16::narrow(c.r, c.res, c.t);
+                }
+                mix(c, L.hc_attn, il, false);
+                int done = 0;
+                const std::function<void(int)> tail = [&](int rows) {
+                    if (res16::hc_norm_ahead(L.hc_ffn, c.r, c.t, mm, c.out, c.inj.data(), rows, c.rinv)) done = rows;
+                };
+                gdn_block(L, il, s, c.x, c.p, c.t, c.out, nullptr, mm, c.r && cf && tail_norm ? &tail : nullptr);
+                combine(c, cf);
+                mix(c, L.hc_ffn, il, true, done);
+                mlp(c, L, il);
+            }
+            continue;
+        }
+        // B's KV and index rows must not be visible before A finishes this layer's attention.
+        mm->chunk_position(a.p);
+        mix(a, L.hc_attn, il, false);
+        attn_block(L, il, s, a.x, a.p, a.t, a.out, nullptr, mm);
+        combine(a, cf);
+        mix(a, L.hc_ffn, il, true);
+        mm->chunk_position(b.p);
+        mix(b, L.hc_attn, il, false);
+        const attention_input att = attn_input(L, il, s, b.x, b.p, b.t, nullptr, mm, false);
+        mm->chunk_position(a.p);
+        bool started = false;
+        clock::time_point expert_start;
+        mlp(a, L, il, [&] {
+            started = gpu_start(s, att, il, b.p, b.t, 0);  // after the router; no NPU work is issued for B here
+            expert_start = clock::now();
+        });
+        if (started) expert_us += std::chrono::duration<double, std::micro>(clock::now() - expert_start).count();
+        mm->chunk_position(b.p);
+        float* o = s.buf(state::SC_O, (size_t)b.t * QD);
+        sub(b.t).start();
+        if (!started || !gpu_finish(s, att, o, il, b.p, b.t, NH, true)) attn_core(att, il, s, b.p, b.t, o, mm);
+        sub(b.t).lap("at_core");
+        attn_project(L, il, b.t, o, b.out, nullptr, mm);
+        combine(b, cf);
+        mix(b, L.hc_ffn, il, true);
+        mlp(b, L, il);
+    }
+    // The engine only requests the next-token logits; A's head mixer is not needed.
+    const float* p = b.pend;
+    if (b.r) hc_mix16(w.hc_head, b.r, B, head, nullptr, -1, false, mm, p, p ? b.inj.data() : nullptr);
+    else hc_mix(s, w.hc_head, b.res, B, head, nullptr, -1, false, nullptr, mm, p, p ? b.inj.data() : nullptr);
+    s.tokens.insert(s.tokens.end(), ids + A, ids + A + B);
+    s.next_pos = in.next >= 0 ? in.next : s.next_pos + A + B;
+    guard.complete = true;
+    if (s.gpu && s.gpu_auto && s.gpu->wait_us - wait0 > expert_us + 20'000.0) {
+        s.gpu_dual = false;
+        std::fprintf(stderr, "qwen4_moe: GPU did not keep up with paired chunks; using single chunks\n");
+    }
+}
+
+void model::forward_pair_moe(const int* ids, int A, int B, float* head, const inputs& in) {
+    state& s = *s_;
+    const weights& w = *w_;
+    mm_backend* const mm = mm_;
+    const int P0 = (int)s.tokens.size();
+    if (P0 + A + B > s.max_len) throw std::runtime_error("qwen4_moe: paired MoE prefill exceeds the max length");
+    for (int t = 0; t < A + B; t++)
+        if (ids[t] < 0 || ids[t] >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
+    if (be_) be_->idle();
+    if (vb_) vb_->idle();
+    mm->begin(P0);
+    struct pair_guard {
+        state& s;
+        mm_backend* mm;
+        int old_size;
+        bool complete = false;
+        ~pair_guard() {
+            mm->end();
+            vnni::release_host_moe_batch_scratch();
+            if (!complete) s.tokens.resize(old_size);
+        }
+    } guard{s, mm, P0};
+    const bool cf = !(std::getenv("Q4M_COMB_FUSE") && std::atoi(std::getenv("Q4M_COMB_FUSE")) == 0);
+    static const bool tail_norm = !(std::getenv("Q4M_TAIL_NORM") && std::atoi(std::getenv("Q4M_TAIL_NORM")) == 0);
+    const auto use_r16 = [](int p, int t) { return res16::on() && (t >= res16::min_t() || head_pass(p, t)); };
+    struct chunk {
+        const int* ids;
+        int p, t;
+        float *res, *x, *out;
+        u16* r;
+        std::vector<float> inj, rinv, topw, sgate, routed;
+        std::vector<int> top;
+        const float* pend = nullptr;
+        bool gpu_started = false;
+        bool sh_ok = false;
+    };
+    const bool a16 = use_r16(P0, A), b16 = use_r16(P0 + A, B);
+    if (a16 && s.res16.size() < (size_t)A * HCD) s.res16.resize((size_t)A * HCD);
+    std::vector<u16> res_b16(b16 ? (size_t)B * HCD : 0);
+    std::vector<float> res_b(a16 && b16 ? 0 : (size_t)B * HCD), x_b((size_t)B * D), out_b((size_t)B * D);
+    chunk a{ids, P0, A, s.buf(state::SC_RES, (size_t)A * HCD), s.buf(state::SC_X, (size_t)A * D),
+            s.buf(state::SC_OUT, (size_t)A * D), a16 ? s.res16.data() : nullptr,
+            std::vector<float>((size_t)A * HC), {}, std::vector<float>((size_t)A * TOPK),
+            std::vector<float>((size_t)A), std::vector<float>((size_t)A * D), std::vector<int>((size_t)A * TOPK)};
+    chunk b{ids + A, P0 + A, B, res_b.empty() ? a.res : res_b.data(), x_b.data(), out_b.data(),
+            b16 ? res_b16.data() : nullptr,
+            std::vector<float>((size_t)B * HC), {}, std::vector<float>((size_t)B * TOPK),
+            std::vector<float>((size_t)B), std::vector<float>((size_t)B * D), std::vector<int>((size_t)B * TOPK)};
+    auto embed = [&](chunk& c) {
+        par_for(c.t, [&](int t) {
+            float* row = c.res + (size_t)t * HCD;
+            embed_token(c.ids[t], row);
+            for (int st = 1; st < HC; st++) std::memcpy(row + st * D, row, D * sizeof(float));
+        });
+        if (c.r) res16::narrow(c.r, c.res, c.t);
+    };
+    embed(a);
+    embed(b);
+    for (int t = 0; t < A + B; t++)
+        for (int k = 0; k < 3; k++) s.pos[(size_t)(P0 + t) * 3 + k] = s.next_pos + t;
+    s.tokens.insert(s.tokens.end(), ids, ids + A);
+    auto mix = [&](chunk& c, const hc_mixer& m, int il, bool ffn, int done = 0) {
+        const float* p = std::exchange(c.pend, nullptr);
+        if (c.r) hc_mix16(m, c.r, c.t, c.x, c.inj.data(), il, ffn, mm, p, p ? c.inj.data() : nullptr, p ? done : 0, &c.rinv);
+        else hc_mix(s, m, c.res, c.t, c.x, c.inj.data(), il, ffn, nullptr, mm, p, p ? c.inj.data() : nullptr);
+    };
+    auto combine = [&](chunk& c, bool defer) {
+        if (defer) c.pend = c.out;
+        else if (c.r) res16::combine(c.r, c.out, c.inj.data(), c.t);
+        else hc_combine(c.res, c.out, c.inj.data(), c.t);
+    };
+
+    // Everything before routed MoE for chunk c in layer il (runs strictly on NPU + CPU, never touches GPU).
+    auto run_pre_moe = [&](chunk& c, int il) {
+        const layer_weights& L = w.layer[il];
+        mm->chunk_position(c.p);
+        if (il == PLE_LAYER) {
+            if (std::exchange(c.pend, nullptr)) combine(c, false);
+            if (c.r) res16::widen(c.res, c.r, c.t);
+            ple_block(L, *ple_, s, c.ids, c.p, c.t, c.res, false, mm->ple_on(c.t) ? mm : nullptr);
+            if (c.r) res16::narrow(c.r, c.res, c.t);
+        }
+        mix(c, L.hc_attn, il, false);
+        int done = 0;
+        if (is_attn(il)) {
+            attn_block(L, il, s, c.x, c.p, c.t, c.out, nullptr, mm);
+        } else {
+            const std::function<void(int)> tail = [&](int rows) {
+                if (res16::hc_norm_ahead(L.hc_ffn, c.r, c.t, mm, c.out, c.inj.data(), rows, c.rinv)) done = rows;
+            };
+            gdn_block(L, il, s, c.x, c.p, c.t, c.out, nullptr, mm, c.r && cf && tail_norm ? &tail : nullptr);
+        }
+        combine(c, cf);
+        mix(c, L.hc_ffn, il, true, done);
+        if (!mm->route_npu(il, c.x, c.t, c.top.data(), c.topw.data())) {
+            route(L, c.x, c.t, c.top.data(), c.topw.data());
+        }
+        par_for(c.t, [&](int t) { c.sgate[t] = sigmoid(dot_bf16(L.shexp_gate, c.x + (size_t)t * D, D)); });
+    };
+
+    auto launch_moe = [&](chunk& c, int il) {
+        const layer_weights& L = w.layer[il];
+        c.gpu_started = false;
+        c.sh_ok = false;
+        if (s.gmoe && L.host_moe.valid() && s.gmoe->worthwhile(c.t) && gpu_moe::supports(L.host_moe)) {
+            if (s.gmoe->start(c.x, c.top.data(), c.topw.data(), L.host_moe, c.t)) {
+                c.gpu_started = true;
+                s.gmoe_used = true;
+                mm->chunk_position(c.p);
+                c.sh_ok = mm->moe_shared(il, c.x, c.t, c.sgate.data(), c.out);
+            } else {
+                s.disable_gpu_moe(s.gmoe->error());
+            }
+        }
+    };
+
+    auto finish_moe = [&](chunk& c, int il) {
+        const layer_weights& L = w.layer[il];
+        if (c.gpu_started) {
+            if (s.gmoe && s.gmoe->finish(c.routed.data())) {
+                if (c.sh_ok) {
+                    par_for(c.t, [&](int t) {
+                        float* o = c.out + (size_t)t * D;
+                        const float* r = c.routed.data() + (size_t)t * D;
+                        for (int d = 0; d < D; d += 16)
+                            _mm512_storeu_ps(o + d, _mm512_add_ps(_mm512_loadu_ps(o + d), _mm512_loadu_ps(r + d)));
+                    });
+                } else {
+                    std::vector<float> sg((size_t)c.t * SFF), su((size_t)c.t * SFF), sd((size_t)c.t * D);
+                    std::vector<mm_job> jobs = {{L.sh_gate, c.x, D, c.t, sg.data(), SFF}, {L.sh_up, c.x, D, c.t, su.data(), SFF}};
+                    qmm(jobs);
+                    for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
+                    jobs = {{L.sh_down, sg.data(), SFF, c.t, sd.data(), D}};
+                    qmm(jobs);
+                    par_for(c.t, [&](int t) {
+                        float* o = c.out + (size_t)t * D;
+                        const float* st = sd.data() + (size_t)t * D;
+                        const float* rt = c.routed.data() + (size_t)t * D;
+                        const float sgt = c.sgate[t];
+                        for (int d = 0; d < D; d++) o[d] = sgt * st[d] + rt[d];
+                    });
+                }
+                combine(c, cf);
+                return;
+            }
+            if (s.gmoe) s.disable_gpu_moe(s.gmoe->error());
+        }
+        mm->chunk_position(c.p);
+        mm->moe(il, c.x, c.t, c.top.data(), c.topw.data(), c.sgate.data(), c.out);
+        combine(c, cf);
+    };
+
+    // 40-layer bidirectional ping-pong:
+    //   GPU: Routed MoE(A, il) || NPU+CPU: GDN/Attn(B, il)
+    //   GPU: Routed MoE(B, il) || NPU+CPU: GDN/Attn(A, il + 1)
+    run_pre_moe(a, 0);
+    for (int il = 0; il < NL; ++il) {
+        launch_moe(a, il);
+        run_pre_moe(b, il);
+        finish_moe(a, il);
+
+        launch_moe(b, il);
+        if (il + 1 < NL) run_pre_moe(a, il + 1);
+        finish_moe(b, il);
+    }
+
+    const float* p = b.pend;
+    if (b.r) hc_mix16(w.hc_head, b.r, B, head, nullptr, -1, false, mm, p, p ? b.inj.data() : nullptr);
+    else hc_mix(s, w.hc_head, b.res, B, head, nullptr, -1, false, nullptr, mm, p, p ? b.inj.data() : nullptr);
+    s.tokens.insert(s.tokens.end(), ids + A, ids + A + B);
+    s.next_pos = in.next >= 0 ? in.next : s.next_pos + A + B;
+    guard.complete = true;
+}
+
 void model::run(const int* ids, int n, float* logits, const inputs& in) {
     std::vector<float> head;
     inputs pass = in;
     const bool collect_im = (n > 1);
-    for (int i = 0; i < n; i += s_->chunk) {
-        const int T = std::min(s_->chunk, n - i);
-        head.resize((size_t)T * D);
-        pass.next = i + T == n ? in.next : -1;
-        forward(ids + i, T, head.data(), pass, collect_im);
-        if (pass.pos) pass.pos += (size_t)T * 3;
-        if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
-        if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);
+    state& s = *s_;
+    bool has_host_moe = false;
+    for (int il = 0; il < NL; ++il) {
+        if (w_->layer[il].host_moe.valid()) { has_host_moe = true; break; }
+    }
+    if (mm_ && n > 8) {
+        s.init_gpu();
+        s.init_gpu_moe(has_host_moe);
+    }
+    // A non-host layer can leave a shared-expert job in flight across the two chunks.
+    const bool pairable_moe = n > s.chunk && s.gmoe && s.gmoe_dual &&
+                              std::all_of(w_->layer, w_->layer + NL, [](const layer_weights& layer) {
+                                  return gpu_moe::supports(layer.host_moe);
+                              });
+    s.gpu_used = false;
+    s.gmoe_used = false;
+    if (s.gpu) s.gpu->copy_us = s.gpu->wait_us = 0.0;
+    if (s.gmoe) { s.gmoe->pack_us = s.gmoe->gpu_us = s.gmoe->wait_us = 0.0; s.gmoe->layers_run = 0; }
+    struct gpu_scratch_guard {
+        state& s;
+        ~gpu_scratch_guard() {
+            if (s.gpu && s.gpu_used && std::getenv("Q4M_GPU_ATTN_PROF"))
+                std::fprintf(stderr, "qwen4_moe: GPU attention copies %.2f ms, waits %.2f ms\n",
+                             s.gpu->copy_us / 1000.0, s.gpu->wait_us / 1000.0);
+            if (s.gmoe && s.gmoe_used) {
+                if (std::getenv("Q4M_GPU_MOE_PROF"))
+                    std::fprintf(stderr, "qwen4_moe: GPU MoE layers=%lld pack=%.1f ms gpu=%.1f ms wait=%.1f ms\n",
+                                 (long long)s.gmoe->layers_run, s.gmoe->pack_us / 1000.0,
+                                 s.gmoe->gpu_us / 1000.0, s.gmoe->wait_us / 1000.0);
+                s.gmoe->trim();
+            }
+        }
+    } gpu_guard{s};
+    for (int i = 0; i < n;) {
+        const int T = std::min(s.chunk, n - i);
+        const int B = std::min(s.chunk, n - i - T);
+        const int p = position();
+        const bool pair_ok = mm_ && B >= T / 2 && !tap_ && !pass.pos && !s.spec.armed && !s.spec.on &&
+                             !(imatrix_ && imatrix_->active) && !npu_checking() && !std::getenv("Q4M_TRACE") &&
+                             !std::getenv("Q4M_ATTN_HEADS") &&
+                             std::find(ids + i, ids + i + T + B, IMAGE_ID) == ids + i + T + B;
+        const bool pair_moe = pair_ok && pairable_moe && s.gmoe && s.gmoe_dual &&
+                              s.gmoe->worthwhile(T) && s.gmoe->worthwhile(B);
+        const bool pair_attn = !pair_moe && pair_ok && s.gpu && s.gpu_dual &&
+                               gpu_worthwhile(p, T) && gpu_worthwhile(p + T, B);
+        const bool pair = pair_moe || pair_attn;
+        const int used = pair ? T + B : T;
+        const int last = pair ? B : T;
+        head.resize((size_t)last * D);
+        pass.next = i + used == n ? in.next : -1;
+        if (pair_moe) forward_pair_moe(ids + i, T, B, head.data(), pass);
+        else if (pair_attn) forward_pair(ids + i, T, B, head.data(), pass);
+        else forward(ids + i, T, head.data(), pass, collect_im);
+        if (pass.pos) pass.pos += (size_t)used * 3;
+        if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + used, IMAGE_ID) * D;
+        i += used;
+        if (logits && i == n) lm_head(head.data() + (size_t)(last - 1) * D, 1, logits);
     }
 }
 
