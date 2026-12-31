@@ -845,11 +845,11 @@
             "0.6b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Parakeet-TDT-0.6B-v3-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Parakeet-TDT-0.6B-v3-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Parakeet-TDT-0.6B-v3-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Parakeet-TDT-0.6B-v3-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Parakeet-TDT-0.6B-v3-NPU2/resolve/flm_1.0.17",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Parakeet-TDT-0.6B-v3-NPU2/tree/flm_1.0.17",
+                "ms_url": "https://modelscope.cn/models/amd/Parakeet-TDT-0.6B-v3-NPU2/resolve/flm_1.0.17",
                 "modified_at": "2026-12-14T00:00:00Z",
-                "size": 1256186353,
+                "size": 1256186380,
                 "flm_min_version": "1.0.17",
                 "default_context_length": 4096,
                 "files": [
