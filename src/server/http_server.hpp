@@ -165,7 +165,7 @@ public:
         std::function<std::optional<json>()> choose_again;
     };
     // Prepare a chat request before admission. Invokes `done(early_error, is_async)` either
-    // synchronously (is_async=false, returns false) or asynchronously on turn_workers_
+    // synchronously (is_async=false, returns false) or asynchronously on npu_turn_worker_
     // (is_async=true, returns true) when an exclusive optional decision turn is run.
     using ChatPrepare = std::function<bool(
         ChatRequestState&,
@@ -177,7 +177,7 @@ public:
     void release_decision_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
     bool post_turn_work(std::function<void()> task) {
         if (!running) return false;
-        auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
+        auto executor = net::prefer(npu_turn_worker_.get_executor(), net::execution::outstanding_work.tracked);
         net::post(executor, [this, task = std::move(task)]() mutable {
             if (!running) return;
             task();
@@ -220,7 +220,10 @@ private:
     net::executor_work_guard<net::io_context::executor_type> io_work_{ioc.get_executor()};
     std::unique_ptr<net::thread_pool> workers_;
     // Synchronous inference must not occupy the workers that admit or reject new requests.
-    net::thread_pool turn_workers_{2};
+    // Pin NPU/exclusive/decision turns to one thread and GPU turns to another so each device
+    // keeps a single warm OpenMP master/team instead of rotating across a multi-thread pool.
+    net::thread_pool npu_turn_worker_{1};
+    net::thread_pool gpu_turn_worker_{1};
     std::unique_ptr<net::thread_pool> batch_workers_;
     ///@brief acceptor
     tcp::acceptor acceptor;

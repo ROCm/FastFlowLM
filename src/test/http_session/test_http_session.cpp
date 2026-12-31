@@ -1362,6 +1362,111 @@ void messages_and_responses_auto_route_headers() {
     server.stop();
 }
 
+// Issue #961: Pin NPU/exclusive/decision turns to a single worker thread and GPU turns to their
+// own single worker thread so libgomp builds at most one OpenMP team per device instead of
+// rotating requests across cold teams on a multi-thread pool.
+void turn_workers_pinned_per_device() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(4);
+    server.set_idle_timeout(2s);
+    server.set_read_timeout(2s);
+    server.set_write_timeout(2s);
+    using Target = AcceleratorRequestCoordinator::Target;
+    server.set_chat_classifier([](const json& body, bool) {
+        const std::string model = body.value("model", std::string());
+        if (model == "npu") return Target::npu;
+        if (model == "gpu") return Target::gpu;
+        return Target::exclusive;
+    });
+
+    std::mutex mu;
+    std::set<std::thread::id> npu_threads;
+    std::set<std::thread::id> gpu_threads;
+    std::atomic<bool> gpu_entered{false};
+    std::atomic<bool> release_gpu{false};
+
+    server.register_handler("POST", "/v1/chat/completions", [&](const auto& req, auto reply, auto, auto session, auto) {
+        const json body = take_request_body(req, session);
+        const std::string model = body.value("model", std::string());
+        const bool hold = body.value("hold", false);
+        const auto tid = std::this_thread::get_id();
+        {
+            std::lock_guard lock(mu);
+            if (model == "gpu") gpu_threads.insert(tid);
+            else npu_threads.insert(tid);
+        }
+        if (hold) {
+            gpu_entered.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!release_gpu.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(2ms);
+        }
+        reply(json{{"model", model}});
+    });
+    server.register_handler("POST", "/v1/systemone", [&](const auto&, auto reply, auto, auto, auto) {
+        {
+            std::lock_guard lock(mu);
+            npu_threads.insert(std::this_thread::get_id());
+        }
+        reply(json{{"ok", true}});
+    });
+    server.start();
+
+    net::io_context io;
+    const auto post_json = [&](const char* path, const json& body) {
+        auto peer = connect(io, server);
+        const std::string bytes = body.dump();
+        send(peer, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                   "Content-Type: application/json\r\nContent-Length: " + std::to_string(bytes.size()) +
+                   "\r\n\r\n" + bytes);
+        return peer;
+    };
+
+    // 1. Sequential NPU, exclusive, and decision turns across fresh connections must all share one thread.
+    for (int i = 0; i < 16; ++i) {
+        auto p1 = post_json("/v1/chat/completions", json{{"model", "npu"}});
+        response(p1, 200);
+        auto p2 = post_json("/v1/systemone", json{{"q", i}});
+        response(p2, 200);
+        auto p3 = post_json("/v1/chat/completions", json{{"model", "excl"}});
+        response(p3, 200);
+    }
+    {
+        std::promise<void> done;
+        require(server.try_acquire_decision_turn(), "expected idle decision lease");
+        require(server.post_turn_work([&] {
+            {
+                std::lock_guard lock(mu);
+                npu_threads.insert(std::this_thread::get_id());
+            }
+            server.release_decision_turn();
+            done.set_value();
+        }), "post_turn_work failed");
+        require(done.get_future().wait_for(2s) == std::future_status::ready, "decision turn timed out");
+    }
+
+    // 2. Concurrent GPU + NPU turns: GPU must overlap on its own single thread while NPU stays pinned.
+    for (int i = 0; i < 4; ++i) {
+        gpu_entered.store(false);
+        release_gpu.store(false);
+        auto gpu_peer = post_json("/v1/chat/completions", json{{"model", "gpu"}, {"hold", true}});
+        const auto wait_start = std::chrono::steady_clock::now();
+        while (!gpu_entered.load()) {
+            require(std::chrono::steady_clock::now() - wait_start < 2s, "gpu turn never started");
+            std::this_thread::sleep_for(2ms);
+        }
+        auto npu_peer = post_json("/v1/chat/completions", json{{"model", "npu"}});
+        response(npu_peer, 200);
+        release_gpu.store(true);
+        response(gpu_peer, 200);
+    }
+
+    server.stop();
+    require(npu_threads.size() == 1, "NPU/exclusive/decision turns ran on more than one worker thread");
+    require(gpu_threads.size() == 1, "GPU turns ran on more than one worker thread");
+    require(*npu_threads.begin() != *gpu_threads.begin(), "NPU and GPU turns shared one worker thread");
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
@@ -1370,6 +1475,7 @@ int main() {
              {"messages_and_responses_auto_route_headers", messages_and_responses_auto_route_headers},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
+             {"turn_workers_pinned_per_device", turn_workers_pinned_per_device},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
              {"close_right_after_reply", close_right_after_reply},

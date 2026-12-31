@@ -781,7 +781,8 @@ void WebServer::stop() {
     });
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
-    turn_workers_.join();
+    npu_turn_worker_.join();
+    gpu_turn_worker_.join();
     if (batch_workers_) batch_workers_->join();
     io_work_.reset();
     
@@ -1171,8 +1172,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             session->close_connection();
             return true;
         }
-        // Keep the turn executor alive across pending admissions and handoffs during stop().
-        auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
+        // Keep both turn executors alive across pending admissions and handoffs during stop().
+        auto npu_executor = net::prefer(npu_turn_worker_.get_executor(), net::execution::outstanding_work.tracked);
+        auto gpu_executor = net::prefer(gpu_turn_worker_.get_executor(), net::execution::outstanding_work.tracked);
         AcceleratorRequestCoordinator::Admission admission;
         if (is_chat_completions && batch_chat_) {
             auto batch_executor = net::prefer(batch_workers_->get_executor(), net::execution::outstanding_work.tracked);
@@ -1180,20 +1182,23 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 return batch_chat_(session->chat_request.body);
             }, [this, session] {
                 return classify_chat_(session->chat_request.body, true);
-            }, [executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
+            }, [npu_executor, gpu_executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
                 auto run = [task = std::move(task), target, shared, request_use = std::move(request_use)] {
                     task(target, true, shared);
                 };
                 if (shared) net::post(batch_executor, std::move(run));
-                else net::post(executor, std::move(run));
+                else if (target == Target::gpu) net::post(gpu_executor, std::move(run));
+                else net::post(npu_executor, std::move(run));
             });
         } else {
             admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat, is_chat_completions] {
                 return is_chat ? classify_chat_(session->chat_request.body, is_chat_completions) : Target::exclusive;
-            }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
-                net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+            }, [npu_executor, gpu_executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+                auto run = [task = std::move(task), target, request_use = std::move(request_use)] {
                     task(target, true, false);
-                });
+                };
+                if (target == Target::gpu) net::post(gpu_executor, std::move(run));
+                else net::post(npu_executor, std::move(run));
             });
         }
         if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
