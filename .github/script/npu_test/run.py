@@ -17,7 +17,7 @@ import time
 
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
-from .plan import GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
+from .plan import API_LINE_FULL_MARK, GPU_BACKENDS, PANELS, TIERS, Plan, load_catalog
 from .suites import SUITES, ORDER
 
 # Per model. A GPU backend's models are large (qwen3.5-oga-hipep:9b is 7.5 GB)
@@ -94,6 +94,20 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated API test modules the change adds or edits "
                              "(changes.py api_modules): on the pr tier the api suite runs "
                              "every case of theirs but the manual ones, whatever its tier.")
+    parser.add_argument("--api-line", default="",
+                        help="A pull request's Test models line for the api suite (changes.py "
+                             "test_models_api): its NPU models in order, then the ones the change adds, "
+                             f"each that keeps the whole contract followed by {API_LINE_FULL_MARK} (marked "
+                             "(full api), or added, with new weights or an edited catalog entry). On the pr "
+                             "tier, of each family the first this job runs keeps the whole contract, and so "
+                             "does every draft model, and the later ones run the core cases, the sensitive "
+                             "ones and --api-modules (one of the nightly's api list: test_response_shape and "
+                             "--api-modules; plan.py API_LINE_FULL_MARK).")
+    parser.add_argument("--api-extra-core", default="",
+                        help="Comma-separated chat models the api suite runs after its own models, on any "
+                             "tier, with their core cases and the --sensitive ones; ignored for a model the "
+                             "backend does not serve, a GPU backend run and a model the suite runs anyway, "
+                             "each of which the log header names with why.")
     parser.add_argument("--one-model-families", default="",
                         help="Comma-separated families the change reaches only through code every "
                              "model of them runs, their frontend or engine (changes.py "
@@ -145,9 +159,40 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--asr-expected-key", default="",
                         help="Row of asr_eval/expected.json to check WER against, "
                              "e.g. linux-hrx (default: none, core checks only).")
+    parser.add_argument("--switch-arrival-canary", action="store_true",
+                        help="Run the column-4-last control-packet switch arrival canary on qwen3.5:4b "
+                             "even on the pr tier (changes touching aie2p-launchlib or switches).")
     parser.add_argument("--pressure-day", type=int, default=None, choices=range(7),
                         help="Override UTC weekday (0=Mon..6=Sun) for nightly pressure rotation "
                              "and Sunday weekly soak (default: today's UTC weekday).")
+    # The pressure options (plan.py, below PRESSURE_PR_FALLBACK; suites/pressure.py).
+    # Unlike --mq-live and --case-tiers, none reads the environment: Build and
+    # Test gives each, as an npu-test input, to the jobs it is for, and its
+    # workflow env CI_PRESSURE_WIN_HAMMER, which every job sees, must not take
+    # the hammer from the Linux jobs.
+    parser.add_argument("--pressure-first", default="",
+                        help="Comma-separated chat models the pressure suite hammers ahead of its usual "
+                             "picks, within its cap (plan.py PRESSURE_MAX_MODELS), on the pr and full tiers, "
+                             "but after the Sunday soak's model, at the usual length: the nightly's Windows "
+                             "jobs name those whose Windows hammer a push to main skipped. One this run cannot "
+                             "hammer (no NPU chat model this job's backend serves, left out by --models or not "
+                             "pulled) is ignored, with a warning.")
+    parser.add_argument("--pressure-hammer", choices=("on", "off"), default="on",
+                        help="off: the pressure suite hammers no chat model but the --pressure-hammer-keep "
+                             "ones; the hammer is a SKIP saying why, and reference, perf and reference-after "
+                             "still run. Build and Test's Windows XRT and HRX test jobs pass it in their chat "
+                             "part on a pull request from a branch of this repository and on a push to main, "
+                             "unless the repository variable CI_PRESSURE_WIN_HAMMER is on (default: on).")
+    parser.add_argument("--pressure-hammer-keep", default="",
+                        help="Comma-separated chat models still hammered with --pressure-hammer off: the "
+                             "models the change adds or republishes (detect-changes new-models), on Windows "
+                             "XRT, and on a push on Windows HRX too.")
+    parser.add_argument("--pr-fail-fast", action="store_true",
+                        help="A pull request's run (Build and Test passes it on pull_request alone): the "
+                             "pressure suite hammers its chat models smallest first (catalog size plus the "
+                             "base's), a model whose reference fails gets no hammer and no reference-after, "
+                             "and after the first failure the models left run only reference and perf; each "
+                             "case skipped is a SKIP, which the next run tests.")
     parser.add_argument("--output-dir", default="npu-test-results")
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--pull-budget", type=float, default=None, metavar="MINUTES",
@@ -237,10 +282,13 @@ def with_pressure(names: list[str], part: str, selected: list[str] | None = None
     """The suites a job runs, with pressure after the others in the chat part
     of a portable test job (the jobs that pass --part): it hammers the chat
     and non-chat models a change requires or touches (suites/pressure.py), on
-    Linux and Windows, XRT and HRX. When a change selects only non-chat suites
-    (so the chat part does not run), the rest part runs pressure instead. Not
-    in ORDER: no other job runs it, nor does changes.py select it (a hand run
-    names it: --suites pressure)."""
+    Linux and Windows, XRT and HRX, but for the chat models' hammer in the
+    Windows jobs' chat part on a pull request and a push to main, which Build
+    and Test leaves to Linux (--pressure-hammer off). When a change selects
+    only non-chat suites (so the chat part does not run), the rest part runs
+    pressure instead, with the hammer on every system. Not in ORDER: no other
+    job runs it, nor does changes.py select it (a hand run names it: --suites
+    pressure)."""
     if "pressure" in names:
         return names
     if part == "chat" and ("chat" in names or any(s in PRESSURE_NONCHAT_SUITES for s in names)):
@@ -250,6 +298,20 @@ def with_pressure(names: list[str], part: str, selected: list[str] | None = None
             and any(s in PRESSURE_NONCHAT_SUITES for s in names)):
         return [*names, "pressure"]
     return names
+
+
+def pressure_header(plan: Plan) -> str:
+    """The log header's words for the pressure options this run was given
+    (--pressure-first, --pressure-hammer off, --pr-fail-fast), "" for none."""
+    out = ""
+    if plan.pressure_first:
+        out += f", pressure first: {', '.join(plan.pressure_first)}"
+    if not plan.pressure_hammer:
+        keep = sorted(plan.pressure_hammer_keep)
+        out += ", no pressure hammer" + (f" but on {', '.join(keep)}" if keep else "")
+    if plan.pr_fail_fast:
+        out += ", pressure fails fast (pull request)"
+    return out
 
 
 def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
@@ -296,6 +358,26 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
             ctx.record(Result("setup", "new model", WARN, model, f"{where} ({', '.join(suites)}) tests it"))
 
 
+def line_caps_text(caps: dict[str, str]) -> str:
+    """The log header's account of the api models a Test models line caps
+    (plan.line_api_caps), in the line's order."""
+    return ", ".join(f"{model} ({'core cases' if depth == 'core' else 'response shape'})"
+                     for model, depth in caps.items())
+
+
+def extra_ignored_text(plan: Plan, names: list[str]) -> str:
+    """The log header's account of the --api-extra-core models this job
+    leaves out (plan.api_extra_ignored), each with why; all of them when it
+    runs no api. "" for none."""
+    if not plan.api_extra_core:
+        return ""
+    if "api" not in names:
+        return ", --api-extra-core ignored: this job runs no api"
+    ignored = plan.api_extra_ignored()
+    return (", --api-extra-core ignored: " + ", ".join(f"{model} ({why})" for model, why in ignored)
+            if ignored else "")
+
+
 def stamp(cache: ModelCache | None, plan: Plan, pulled: list[str]) -> None:
     """Remembers the models a GPU backend run just pulled, and so verified."""
     if cache is None:
@@ -337,23 +419,37 @@ def main(argv=None) -> int:
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     kernel = [m.strip() for m in args.kernel_models.split(",") if m.strip()]
+    first = [m.strip() for m in args.pressure_first.split(",") if m.strip()]
+    keep = [m.strip() for m in args.pressure_hammer_keep.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
                 families_only=args.families_only, panel=args.panel, one_model_families=one_model,
-                asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day)
+                asr_full=args.asr_full, kernel_models=kernel, pressure_day=args.pressure_day,
+                pressure_first=first, pressure_hammer=args.pressure_hammer == "on",
+                pressure_hammer_keep=keep, pr_fail_fast=args.pr_fail_fast,
+                api_line=[m.strip() for m in args.api_line.split(",") if m.strip()],
+                api_extra_core=[m.strip() for m in args.api_extra_core.split(",") if m.strip()])
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
                   model_extensions=args.model_extension, sensitive=args.sensitive,
                   mq_live=args.mq_live == "true", primary=args.primary_variant,
                   case_tiers=args.case_tiers == "on",
-                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()))
+                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()),
+                  switch_arrival_canary=args.switch_arrival_canary)
     ctx.asr_full = args.asr_full or args.tier == "full"
     if args.asr_full:
         # A change to speech recognition runs every asr case, the full tier's too.
         ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
     ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
+    # What the api suite cuts for one model alone (suites/api.py
+    # case_selection), as planned before the downloads: a family's first
+    # model that then does not pull hands its whole contract to the next
+    # when the suite runs (plan.line_api_caps).
+    tiers_on = args.case_tiers != "off" and os.environ.get("FLM_CASE_TIERS", "on") != "off"
+    line_caps = plan.line_api_caps() if "api" in names and tiers_on else {}
+    extra = plan.api_extra() if "api" in names else []
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(sorted(plan.families))}"
@@ -371,10 +467,15 @@ def main(argv=None) -> int:
           + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
           + (f", broad change: api capped on {len(plan.api_capped())} picks"
-             if "api" in names and args.case_tiers != "off"
-             and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
+             if "api" in names and tiers_on and plan.api_capped() else "")
+          + (f", api capped by the Test models line on the later models of a family (as planned; the api "
+             f"suite names each when it runs): {line_caps_text(line_caps)}" if line_caps else "")
+          + (f", api {'core cases ' if tiers_on else ''}also on: {', '.join(extra)} (--api-extra-core)"
+             if extra else "")
+          + extra_ignored_text(plan, names)
           + (f", backend: {args.backend}" if args.backend else "")
-          + (f", new models: {', '.join(required)}" if required else ""))
+          + (f", new models: {', '.join(required)}" if required else "")
+          + (pressure_header(plan) if "pressure" in names else ""))
     if plan.families_only and catalog and not plan.planned(names):
         # A green run with no case is not coverage: say why it tests nothing (a
         # family with no NPU model, e.g. an oga-hipep-only template family).

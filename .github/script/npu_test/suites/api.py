@@ -99,6 +99,15 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # CI tier too, so a new or changed case runs on the pull request that adds it,
 # and so does each run_all.py module that imports from it (with_importers),
 # whose cases run the changed module's helpers.
+# A model the change requires runs every case: one it adds, a kernel pick,
+# and a model its Test models line names, but a later model of a family on
+# the line (plan.py API_LINE_FULL_MARK), which runs a part of them: its core
+# cases, the sensitive ones and the changed modules ("core"), or, one of the
+# nightly's api list, the response shape module's pr-tier cases and the
+# changed modules alone, as a broad change's capped pick does ("shape": no
+# sensitive case of another module, no usage script). A model the job adds
+# to its list for its core cases (--api-extra-core) runs those and the
+# sensitive ones on any tier.
 PR_CASE_TIERS = ["core", "variant"]
 CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
 # Label prefixes of the primary packages: Linux XRT for the NPU backends,
@@ -135,6 +144,23 @@ MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
 # it does not run, reported with this reason rather than their tier's.
 CAPPED_WHY = ("broad change: api capped to test_response_shape and the changed "
               "modules (plan.API_BROAD_FAMILIES)")
+# A later model of its family on a pull request's Test models line
+# (plan.line_api_caps, plan.py API_LINE_FULL_MARK): the cases it leaves out
+# say so with these reasons, not their tier's. "core": its core cases, the
+# ones sensitive to what the job names and every case of the changed
+# modules; "shape", one of the nightly's api list: the response shape
+# module and the changed ones. harness.render_markdown counts them apart by
+# LINE_PREFIX.
+LINE_PREFIX = "Test models line:"
+LINE_CORE_WHY = (f"{LINE_PREFIX} a later model of its family on the line runs the api core cases (mark it "
+                 "(full api) on the line for every case)")
+LINE_CAPPED_WHY = (f"{LINE_PREFIX} a later model of its family on the line, whose every case the nightly runs, "
+                   "runs test_response_shape and the changed modules (mark it (full api) on the line for every "
+                   "case)")
+# A model the job adds to its api list (--api-extra-core, plan.api_extra) for
+# its core cases and the sensitive ones the job names: the others say so.
+EXTRA_PREFIX = "extra core:"
+EXTRA_CORE_WHY = f"{EXTRA_PREFIX} this job runs the api core and sensitive cases of the model (--api-extra-core)"
 
 # A case of scope once (flm_api.SCOPES) checks what the server does before
 # any model sees the request, or what no model changes: a refusal, a route,
@@ -145,9 +171,11 @@ CAPPED_WHY = ("broad change: api capped to test_response_shape and the changed "
 # so a case that skipped on a model (an image case on a text model) or that
 # its run did not reach (a crash, a timeout) still runs on the next one. A
 # model whose selection is cut for it alone (a --core-only-models smoke
-# model, a capped pick, the Windows nightly's core-and-os models) anchors
-# nothing; a model the change adds runs every case, and every model runs
-# every case of the modules the change touches. Not tagged once, as each
+# model, a capped pick, a Test models line's later model of a family, an
+# --api-extra-core model, the Windows nightly's core-and-os models) anchors
+# nothing; a model the change adds runs every case (but one the line caps,
+# which skips them as any model does), and every model runs every case of
+# the modules the change touches. Not tagged once, as each
 # model's own code runs them: the cases of test_connections that send a
 # chat request (a dropped connection reaches the frontend's own cancel
 # checks, #608; the slots its requests hold), continue_final_message
@@ -163,21 +191,27 @@ class CaseSelection:
     of which every case of a CI tier runs whatever the tiers, and so of
     every_tier, which the job runs in full for other reasons. why is the
     reason deselect() gives for the cases the tiers leave out, if not
-    their tier."""
+    their tier; capped_why, for the cases of the modules only_modules
+    leaves out."""
 
     def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
                  modules: list[str] | None = None, only_modules: list[str] | None = None,
-                 every_tier: list[str] | None = None, why: str = "", partial: bool = False):
+                 every_tier: list[str] | None = None, why: str = "", partial: bool = False,
+                 capped_why: str = CAPPED_WHY):
         self.tiers = tiers
         self.sensitive = sensitive
         self.modules = list(modules or [])
-        # A capped pick of a broad change (plan.api_capped): run_all.py runs
-        # only these modules and the changed ones, and the usage script not.
+        # A capped pick of a broad change (plan.api_capped), or a Test models
+        # line's later model of a family of the nightly's api list
+        # (plan.line_api_caps "shape"): run_all.py runs only these modules
+        # and the changed ones, and the usage script not.
         self.only_modules = None if only_modules is None else list(only_modules)
         self.every_tier = list(every_tier or [])
         self.why = why
-        # Cut for this model alone (core-only, capped, the Windows nightly's
-        # core-and-os rule): the scope-once cases it runs anchor nothing.
+        self.capped_why = capped_why
+        # Cut for this model alone (core-only, capped, a line's later model
+        # of a family, an extra core model, the Windows nightly's core-and-os
+        # rule): the scope-once cases it runs anchor nothing.
         self.partial = partial
         # The cases of scope once this model leaves out (--skip-once).
         self.skip_once: list[str] = []
@@ -222,14 +256,30 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     ctx.core_only_models; the sensitivities the job names (ctx.sensitive)
     run whatever their tier, and so does every case of a CI tier in the
     modules the change touches (ctx.api_modules). Without those harness
-    fields they follow from the label and CI_MQ_LIVE.
+    fields they follow from the label and CI_MQ_LIVE. A Test models line's
+    later model of a family (plan.line_api_caps), which the change requires
+    and so adds as far as ctx.added says, runs its core cases, the job's
+    sensitive cases and the changed modules ("core"), or, one of the
+    nightly's api list, only the pr tier's cases of the response shape
+    module and the changed modules, as a broad change's capped pick
+    ("shape"); an extra model of the job's (--api-extra-core,
+    plan.api_extra) runs its core and sensitive cases, on any tier.
     """
     tier = getattr(ctx, "tier", None)
     label = getattr(ctx, "label", "") or ""
     modules = list(getattr(ctx, "api_modules", None) or [])
     added = getattr(ctx, "added", None)
-    if (os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False
-            or (model and callable(added) and added(model))):
+    if os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False:
+        return CaseSelection(None, None, modules)
+    plan = getattr(ctx, "plan", None)
+    # Before the added models' every case: the line's models are all
+    # required (--required-models), its later ones of a family too.
+    line = line_cap(plan, model)
+    if line == "core" or (model and model in extra_core(plan)):
+        sensitive = job_sensitivities(ctx, label)
+        return CaseSelection(["core"], sorted(sensitive) if sensitive else None, modules,
+                             why=LINE_CORE_WHY if line else EXTRA_CORE_WHY, partial=True)
+    if not line and model and callable(added) and added(model):
         return CaseSelection(None, None, modules)
     if tier != "pr":
         if nightly_windows_core(ctx, model):
@@ -253,12 +303,46 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     # API_BROAD_FAMILIES): such a model runs the response shape module and the
     # changed ones; the full contract stays on the OS pick (the stand-in on
     # both OSes with plan.py's stand-in panel, "model") and the server panel.
-    plan = getattr(ctx, "plan", None)
+    # So does a Test models line's later model of a family the nightly's api
+    # list holds (line "shape").
     capped = plan.api_capped() if model and plan is not None and hasattr(plan, "api_capped") else set()
-    only_modules = list(API_CAPPED_MODULES) if model in capped else None
+    only_modules = list(API_CAPPED_MODULES) if line == "shape" or model in capped else None
     return CaseSelection(list(tiers) if tiers is not None else None,
                          sorted(sensitive) if sensitive else None, modules, only_modules,
-                         partial=core_only or only_modules is not None)
+                         partial=core_only or only_modules is not None,
+                         capped_why=LINE_CAPPED_WHY if line else CAPPED_WHY)
+
+
+def line_cap(plan, model: str) -> str:
+    """How a Test models line caps model's api cases (plan.line_api_caps):
+    "core", "shape", or "" for not at all."""
+    if not model or plan is None or not hasattr(plan, "line_api_caps"):
+        return ""
+    return plan.line_api_caps().get(model, "")
+
+
+def extra_core(plan) -> list[str]:
+    """The models the job adds to its api list for their core cases
+    (--api-extra-core, plan.api_extra)."""
+    return list(plan.api_extra()) if plan is not None and hasattr(plan, "api_extra") else []
+
+
+def selection_note(selection: CaseSelection) -> str:
+    """The log's line for a selection the Test models line or
+    --api-extra-core cuts for its model alone, as it runs: the run.py
+    header names the line's caps as planned before the downloads, and a
+    family's first model that then did not pull hands its contract on.
+    "" for any other selection."""
+    mark = "mark it (full api) on the line for every case"
+    if selection.why == LINE_CORE_WHY:
+        return ("the core cases, the sensitive ones and the changed modules: a later model of its family on the "
+                f"Test models line ({mark})")
+    if selection.only_modules is not None and selection.capped_why == LINE_CAPPED_WHY:
+        return ("test_response_shape and the changed modules: a later model of its family on the Test models line, "
+                f"whose every case the nightly runs ({mark})")
+    if selection.why == EXTRA_CORE_WHY:
+        return "the core cases and the sensitive ones (--api-extra-core)"
+    return ""
 
 
 def once_per_job(ctx) -> bool:
@@ -279,9 +363,12 @@ def once_skips(ctx, model: str, selection: CaseSelection, once: dict[str, str] |
     """The cases of scope once model leaves out, each with the model it ran
     with: those in once (the job's anchors, case -> model) whose scope the
     listing (scopes, case_tags) says is once, but none for a model the
-    change adds and none of the modules the change touches."""
+    change adds, which runs every case (a Test models line's later model of
+    a family, whose selection is cut, partial, leaves them out as any
+    model does), and none of the modules the change touches."""
     added = getattr(ctx, "added", None)
-    if not once or scopes is None or not once_per_job(ctx) or (callable(added) and added(model)):
+    if (not once or scopes is None or not once_per_job(ctx)
+            or (callable(added) and added(model) and not selection.partial)):
         return {}
     changed = set(selection.modules)
     skips = {name: ran_with for name, ran_with in once.items()
@@ -414,15 +501,17 @@ def run_all_modules(run_all: Path) -> set[str] | None:
 
 def deselect(ctx, model: str, every_case: dict[str, str] | None,
              picked: dict[str, str] | None, run_modules: set[str] | None = None,
-             why: str = "", once: dict[str, str] | None = None) -> None:
+             why: str = "", once: dict[str, str] | None = None, capped_why: str = CAPPED_WHY) -> None:
     """Reports the cases of run_all.py this job leaves out for model in
     ctx.deselected, as the harness does its own (Case.gate): the summary
     counts them and results.json lists them. A manual case is among them on
     every job, the nightly too. run_modules, for a capped pick of a broad
-    change, the modules it runs: the cases of the others say so (CAPPED_WHY).
-    once, the cases of scope once it leaves out (once_skips): each names the
-    model it ran with (ONCE_WHY). why, if given, is the reason of the others
-    in place of their tier (CaseSelection.why)."""
+    change or a Test models line's capped model, the modules it runs: the
+    cases of the others say so (capped_why: CAPPED_WHY, or the selection's,
+    CaseSelection.capped_why). once, the cases of scope once it leaves out
+    (once_skips): each names the model it ran with (ONCE_WHY). why, if
+    given, is the reason of the others in place of their tier
+    (CaseSelection.why)."""
     if every_case is None or picked is None:
         return
     for name, tier in every_case.items():
@@ -431,7 +520,7 @@ def deselect(ctx, model: str, every_case: dict[str, str] | None,
             if tier != "manual" and once and name in once:
                 reason = ONCE_WHY.format(model=once[name])
             if tier != "manual" and run_modules is not None and name.split(".")[0] not in run_modules:
-                reason = CAPPED_WHY
+                reason = capped_why
             ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier, "why": reason})
 
 
@@ -586,6 +675,9 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
     selection = case_selection(ctx, model)
+    note = selection_note(selection)
+    if note:
+        print(f"  [{NAME}] {model}: {note}", flush=True)
     # A changed module's helpers run in the modules that import them, which
     # run every case too; run_all.py refuses a module it does not run
     # (test_backend_metadata), and would then run nothing: only its MODULES
@@ -617,7 +709,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
     run_modules = (None if selection.only_modules is None else
                    set(selection.only_modules) | {m for m in selection.modules if m != USAGE_MODULE}
                    | set(selection.every_tier))
-    deselect(ctx, model, every_case, picked, run_modules, selection.why, skips)
+    deselect(ctx, model, every_case, picked, run_modules, selection.why, skips, selection.capped_why)
     with ctx.case(NAME, "openai_api_test", model, server, tier="core",
                   os_reviewed="runs run_all.py as a process; its modules' cases carry "
                               "their own sensitivities") as case:
@@ -641,7 +733,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path,
         capped = selection.only_modules is not None and tier != "manual"
         ctx.deselected.extend(
             {"suite": NAME, "case": name, "model": model, "tier": tier or "full",
-             "why": MANUAL_WHY if tier == "manual" else CAPPED_WHY if capped
+             "why": MANUAL_WHY if tier == "manual" else selection.capped_why if capped
              else selection.why or f"{tier or 'full'} tier"}
             for name in USAGE_TESTS.values())
         return

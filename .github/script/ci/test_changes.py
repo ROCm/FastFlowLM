@@ -606,7 +606,13 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "test_models_list", "test_models", "test_models_hipep", "test_models_source", "test_models_bench", "summary"])
+                         ["run_tests", "families", "one_model_families", "kernel_models", "asr_full", "switch_arrival_canary", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "test_models_list", "test_models", "test_models_api", "test_models_hipep", "test_models_source", "test_models_bench", "summary"])
+
+    def test_switch_arrival_canary(self):
+        self.assertEqual(cli("--files", "flm-dev-kit/aie2p-launchlib/launchlib/include/launch/transport/ctrlpkt_strategy.hpp")["switch_arrival_canary"], "true")
+        self.assertEqual(cli("--files", "flm-dev-kit/FLM_Xclbin/Qwen3_5/prefill_switches/build.sh")["switch_arrival_canary"], "true")
+        self.assertEqual(cli("--files", "src/xclbins/Qwen3.5-4B-NPU2/qwen3_5_acc16s.switches")["switch_arrival_canary"], "true")
+        self.assertEqual(cli("--files", "src/server/server.cpp")["switch_arrival_canary"], "false")
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2249,9 +2255,11 @@ class BuildAndTestHipep(unittest.TestCase):
         view = changes.hipep_bat_view(text)
         self.assertEqual(set(view) - {None}, set(changes.HIPEP_BAT_JOBS))
         # The Windows steps anchored in test-win-xrt, in its view as they run: it downloads
-        # the test scripts the changes job collects, and checks out nothing.
+        # the test scripts the changes job collects, and checks out nothing; then the NPU
+        # start gate's two steps (test_early_exit.py Workflow).
         hipep = "\n".join(view["test-win-hipep"])
-        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts"):
+        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts", "NPU start gate",
+                     "Not run (NPU start gate)"):
             with self.subTest(step=name):
                 self.assertIn(f"        name: {name}", hipep)
         self.assertIn("          name: test-scripts", hipep)
@@ -3790,7 +3798,8 @@ class DevKitSmoke(unittest.TestCase):
     # The dev-kit CI but the engine build CI (ENGINE_BUILD_CI), which keeps
     # the full build (test_the_engine_build_ci_builds_every_engine).
     RUN = (".github/workflows/devkit-xclbins.yml", ".github/actions/devkit-xclbin-plan/action.yml",
-           ".github/script/ci/devkit_check.py", ".github/script/ci/aie_image_hash.py")
+           ".github/script/ci/devkit_check.py", ".github/script/ci/aie_image_hash.py",
+           ".github/script/ci/devkit_xclbin_seconds.json")
     ENGINE_CI = (".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-lin/action.yml",
                  ".github/actions/devkit-build-lib-win/action.yml",
                  ".github/actions/devkit-build-lib-assemble/action.yml",
@@ -5211,6 +5220,9 @@ class Build(unittest.TestCase):
         ".github/script/ci/changes.py": "selects the jobs and suites a change runs",
         ".github/script/ci/ci_select.py": "the shadow selector; reads .github/ci/manifest.yml to decide what runs",
         ".github/script/ci/platform_hunks.py": "ci_select.py's Windows-hunk detector; a docstring names the manifest",
+        ".github/script/ci/npu_scope.py": "the NPU scope: picks the NPU test jobs and suites a run leaves out; "
+                                          "names the manifest and the per-OS ASR expectations as paths a change "
+                                          "may touch",
         ".github/script/ci/devkit_swap.py": "selects what a dev-kit swap commit may touch",
         ".github/script/ci/devkit_xclbin_plan.py": "selects the xclbins a change rebuilds",
         ".github/script/ci/devkit_check.py": "checks dev-kit sources; reads no NO_BINARY file",
@@ -5478,10 +5490,12 @@ class BuildJudge(unittest.TestCase):
         # What a build workflow or action runs, and what a script it runs
         # imports, stays: devkit_stage.py (devkit_check.py imports it; the
         # staging action's description alone names it), the seconds
-        # devkit_engine_shards.py reads (changes.py names them by their
-        # path), and what changes.py imports, the bench selection included.
+        # devkit_engine_shards.py and devkit_xclbin_plan.py read (changes.py
+        # names them by their path), and what changes.py imports, the bench
+        # selection included.
         for name in ("check_no_copyleft_libs.sh", "setup_windows_deps.ps1", "devkit_stage.py",
                      "devkit_engine_shards.py", "devkit_engine_seconds.json", "devkit_xclbin_plan.py",
+                     "devkit_xclbin_seconds.json",
                      "devkit_check.py", "devkit_swap.py", "devkit_overlay.py", "devkit_rtp_lock.py",
                      "aie_image_hash.py", "devkit_bench_select.py"):
             path = f".github/script/ci/{name}"
@@ -5547,15 +5561,19 @@ class BuildJudge(unittest.TestCase):
         in a comment, a description or a docstring) is in that closure, bar
         the deciding code, no judged build input wherever it stands
         (judged_walk_misses): devkit_engine_shards.py reads
-        devkit_engine_seconds.json by its name, which changes.py names by
-        its path."""
+        devkit_engine_seconds.json by its name, and devkit_xclbin_plan.py
+        devkit_xclbin_seconds.json, which changes.py names by their
+        paths."""
         root = changes.REPO_ROOT
         judged = changes.build_closure(judged=True)
         self.assertIsNotNone(judged)
         ci = root / ".github/script/ci"
-        self.assertIn(".github/script/ci/devkit_engine_shards.py", judged)
-        self.assertIn("devkit_engine_seconds.json",
-                      code_names(ci / "devkit_engine_shards.py", {p.name for p in ci.iterdir() if p.is_file()}))
+        names = {p.name for p in ci.iterdir() if p.is_file()}
+        for script, seconds in (("devkit_engine_shards.py", "devkit_engine_seconds.json"),
+                                ("devkit_xclbin_plan.py", "devkit_xclbin_seconds.json")):
+            self.assertIn(f".github/script/ci/{script}", judged)
+            self.assertIn(seconds, code_names(ci / script, names))
+            self.assertIn(f".github/script/ci/{seconds}", judged)
         self.assertEqual(judged_walk_misses(root), [],
                          "files of the judged build closure name these where they could run, read or import them, "
                          "by a name the judged walk (changes.runs_closure) does not follow: if a build does use one, "
@@ -5723,8 +5741,8 @@ class ApiModules(unittest.TestCase):
 # whose engine the models-from-source build defines (src/detail); and newm,
 # whose catalog entry, engine, frontend header and timings are in but whose
 # registrations and link line are not: what ModelWiring's pull requests add.
-# Beside them, the dev-kit engine build timings, a dev-kit CI script and an
-# API test module.
+# Beside them, the dev-kit engine and kernel build timings, a dev-kit CI
+# script and an API test module.
 WIRING_FRONTENDS = """/// \\file builtin_frontends.cpp
 #include "AutoModel/model_frontend.hpp"
 
@@ -5823,6 +5841,8 @@ target_link_libraries(flm PUBLIC ${FLM_ENGINE_LINK_LIBS})
 WIRING_SECONDS = {"_doc": "Measured build seconds of the dev-kit engine units.",
                   "lin-xrt": {"setup": 54, "tail": 5, "units": {"alpha_npu": 9, "dequant": 4, "newm_npu": 12}},
                   "win-xrt": {"setup": 90, "tail": 7, "units": {"alpha_npu": 20, "dequant": 6, "newm_npu": 30}}}
+WIRING_XCLBIN_SECONDS = {"_doc": "Measured seconds of the dev kit's kernel builds.", "default": 25,
+                         "shared": {"Fam": 200}, "builds": {"xclbins-Alpha_decoding": 30, "xclbins-Fam_a_X": 4}}
 WIRING_CLASH = '''#!/usr/bin/env python3
 """Fails when two engine libraries define the same symbol."""
 import sys
@@ -5867,6 +5887,7 @@ def wiring_files() -> dict:
              changes.PRODUCT_CMAKE: WIRING_CMAKE,
              "src/detail/CMakeLists.txt": "add_library(gemma4e_npu SHARED ${GEMMA4E_SOURCES})\n",
              changes.ENGINE_SECONDS: json.dumps(WIRING_SECONDS, indent=2),
+             changes.XCLBIN_SECONDS: json.dumps(WIRING_XCLBIN_SECONDS, indent=2),
              ".github/script/ci/devkit_symbol_clash.py": WIRING_CLASH,
              "src/test/openai_api_test/test_alpha.py": WIRING_API_TEST}
     for name, cls in (("alpha", "Alpha"), ("gpufam", "Gpu"), ("speech", "Speech"), ("newm", "NewM")):
@@ -5920,7 +5941,7 @@ class WiringRepo:
 class ModelWiring(unittest.TestCase):
     """On a pull request, a new model's lines in the shared registries and
     the engine link list reach its families alone (model_wiring), and
-    comment-only Python and engine build timings are no change
+    comment-only Python and dev-kit build timings are no change
     (drop_unchanged); anything else in those files, no git, and every other
     event decide by the path, as before. A real repository: both rules read
     the two sides from git."""
@@ -6312,7 +6333,8 @@ class ModelWiring(unittest.TestCase):
         self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_engines"], out["build"]),
                          ("false", "none", "false", "", "false"))
         self.assertEqual(d.inert, [changes.ENGINE_SECONDS])
-        self.assertIn("engine build timings", out["summary"])
+        self.assertIn("dev-kit build timings", out["summary"])
+        self.assertIn("only engine build timings changed", " ".join(d.reasons))
         # Beside a model's own change it unconfines nothing.
         out = self.out(changes.ENGINE_SECONDS, "src/include/models/newm/flm/aie2p/newm_npu.hpp")
         self.assertEqual((out["one_model_families"], out["families_only"], out["panel"], out["suites"],
@@ -6343,6 +6365,62 @@ class ModelWiring(unittest.TestCase):
         self.repo.write(changes.ENGINE_SECONDS, json.dumps({**WIRING_SECONDS, "_doc": "refreshed"}))
         out = self.out(changes.ENGINE_SECONDS)
         self.assertEqual((out["devkit_engines"], out["suites"], out["panel"]), ("all", "all", "server"))
+
+    def test_kernel_build_timings(self):
+        # A new kernel build's row, a refreshed one, a family whose builds
+        # share a compile, the default: devkit_xclbin_plan.py only packs the
+        # builds it planned into shards by them.
+        self.repo.edit(changes.XCLBIN_SECONDS, '"xclbins-Fam_a_X": 4',
+                       '"xclbins-Fam_a_X": 3.5,\n    "xclbins-NewM_decoding": 12')
+        self.repo.edit(changes.XCLBIN_SECONDS, '"Fam": 200', '"Fam": 230,\n    "Other": 90')
+        self.repo.edit(changes.XCLBIN_SECONDS, '"default": 25', '"default": 20')
+        d = self.decide(changes.XCLBIN_SECONDS)
+        out = d.outputs()
+        self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_areas"], out["devkit_engines"],
+                          out["build"]), ("false", "none", "false", "", "", "false"))
+        self.assertEqual(d.inert, [changes.XCLBIN_SECONDS])
+        self.assertIn("dev-kit build timings", out["summary"])
+        self.assertIn("only kernel build timings changed", " ".join(d.reasons))
+        # Beside a model's own change it unconfines nothing, and beside the
+        # engine timings both are no change.
+        out = self.out(changes.XCLBIN_SECONDS, "src/include/models/newm/flm/aie2p/newm_npu.hpp")
+        self.assertEqual((out["one_model_families"], out["families_only"], out["panel"], out["suites"],
+                          out["devkit"]), ("newm", "true", "", "chat,prefix_cache,api", "false"))
+        self.repo.edit(changes.ENGINE_SECONDS, '"newm_npu": 12', '"newm_npu": 13')
+        d = self.decide(changes.ENGINE_SECONDS, changes.XCLBIN_SECONDS)
+        self.assertEqual((d.inert, d.outputs()["run_tests"]),
+                         ([changes.ENGINE_SECONDS, changes.XCLBIN_SECONDS], "false"))
+        # Every other event decides it by the path: dev-kit CI (a smoke build), shared code.
+        for event, out in self.outs(changes.XCLBIN_SECONDS).items():
+            if event not in self.PR_EVENTS:
+                with self.subTest(event=event):
+                    self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"], out["devkit_engines"]),
+                                     ("true", "all", "xclbin,dll,converter,pybind,launchlib", "smoke"))
+        # More than timings: as before, on a pull request too.
+        self.repo.reset()
+        self.repo.write(changes.XCLBIN_SECONDS, json.dumps({**WIRING_XCLBIN_SECONDS, "target": 300}))
+        d = self.decide(changes.XCLBIN_SECONDS)
+        out = d.outputs()
+        self.assertEqual((out["devkit_engines"], out["suites"], out["panel"]), ("smoke", "all", "server"))
+        self.assertIn("more than kernel build timings changed (keys added or removed at the top)", " ".join(d.reasons))
+
+    def test_kernel_timing_table_edits(self):
+        base = json.dumps(WIRING_XCLBIN_SECONDS)
+        for why, edit, inert in (
+                ("a build added", lambda s: s["builds"].update({"xclbins-NewM_decoding": 9}), True),
+                ("a build removed", lambda s: s["builds"].pop("xclbins-Alpha_decoding"), True),
+                ("every build removed", lambda s: s["builds"].clear(), True),
+                ("a family sharing a compile added", lambda s: s["shared"].update({"Other": 60}), True),
+                ("the default", lambda s: s.update({"default": 30.5}), True),
+                ("a top key added", lambda s: s.update({"target": 300}), False),
+                ("the _doc edited", lambda s: s.update({"_doc": "refreshed"}), False),
+                ("a default that is a string", lambda s: s.update({"default": "25"}), False),
+                ("a negative compile", lambda s: s["shared"].update({"Fam": -1}), False),
+                ("builds that are a list", lambda s: s.update({"builds": [30]}), False)):
+            with self.subTest(why=why):
+                seconds = json.loads(base)
+                edit(seconds)
+                self.assertEqual(changes.timing_table_edit(base, json.dumps(seconds)) is None, inert)
 
     def test_comment_only_python(self):
         self.repo.edit(self.CLASH, "# The symbols every engine compiles from one header.",

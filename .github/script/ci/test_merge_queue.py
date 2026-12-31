@@ -10,13 +10,20 @@ not as text.
 What they hold: while CI_MQ_LIVE is unset or "false" every event runs what it
 ran before the merge_group trigger, but for a push to main the queue tested,
 which runs no NPU test job (only Test Windows HIPEP on a kind the queue left
-out) unless CI_PUSH_RETEST is "true"; whatever CI_MQ_LIVE says, it narrows
+out, and the three Linux NPU test jobs when it merged a pull request with a
+Test models line: the merge queue's scope, PinnedPush) unless
+CI_PUSH_RETEST is "true", and for a bypass push's Windows jobs
+its pull request's run passed on the same tree (the carried push, whose
+conditions test_push_carry.py holds); whatever CI_MQ_LIVE says, it narrows
 only the cases of a pull request and its merge queue entry, which selects
 as the pull request does, so a bypass push and a dispatch test every
 variant; a merge queue entry (merge_group) is gated and judged by summary
 as a pull request is, and an entry's run never cancels another's. One main's
 copy judges CI or NPU test code only (CI_MQ_JUDGE; the judge step itself is
-test_npu_judge.py's) builds and tests nothing, and its summary passes.
+test_npu_judge.py's) builds and tests nothing, and its summary passes. A
+fork's entry fails in the changes job, and an entry whose changes job failed
+runs no ci-checks, while CI_MQ_FAST_DROP is not "off"; summary still fails
+both (FastDrop).
 """
 
 from __future__ import annotations
@@ -421,9 +428,10 @@ class MergeGroupRun(unittest.TestCase):
         for name in ("changes", "ci-checks"):
             sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
             heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
-        # detect-changes, the manifest selector, main's build and NPU judges, ci-checks.
-        self.assertEqual(len(sources), 5)
-        self.assertEqual(len(heads), 5)
+        # detect-changes, the manifest selector, the NPU scope, main's build
+        # and NPU judges, ci-checks' scope and unit tests.
+        self.assertEqual(len(sources), 7)
+        self.assertEqual(len(heads), 7)
         want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",
                 "schedule": "", "workflow_dispatch": ""}
         for event, base in want.items():
@@ -607,6 +615,210 @@ class MergeGroupRun(unittest.TestCase):
                 self.assertFalse(truthy(render(cancel, ctx)))
 
 
+# Stands in for gh in "Refuse a fork's queue entry": logs its arguments to
+# $GH_LOG, answers a pull request (pulls/<n>) with $PR_HEAD_REPO, the --jq
+# the step asks for, and fails when $GH_FAILS is set.
+FAKE_GH = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG}"
+[ -n "${GH_FAILS}" ] && exit 1
+case "$1 $2" in
+  "api repos/${GITHUB_REPOSITORY}/pulls/"*) echo "${PR_HEAD_REPO}"; exit 0 ;;
+esac
+exit 2
+"""
+
+
+class FastDrop(unittest.TestCase):
+    """CI_MQ_FAST_DROP: a fork's merge queue entry fails in the changes job
+    ("Refuse a fork's queue entry") instead of at summary once everything
+    built, and ci-checks skips an entry whose changes job failed. summary,
+    the required check, keeps its needs and its verdict: it still fails both
+    (Dev-kit checks, CI checks, and npu-gate's own failure for a fork's)."""
+
+    FORK_STEP = "Refuse a fork's queue entry"
+    SWITCH = (None, "", "on", "off", "OFF")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.changes = job(cls.wf, "changes")
+        cls.summary = job(cls.wf, "summary")
+
+    def script(self, block: str) -> str:
+        run = block.split("        run: |\n", 1)[1]
+        return "\n".join(line[10:] for line in run.splitlines() if line.startswith(" " * 10) or not line.strip())
+
+    def ctx(self, event: str, switch, changes: str = "success") -> dict:
+        c = context(event, variables={} if switch is None else {"CI_MQ_FAST_DROP": switch})
+        c["needs"]["changes"]["result"] = changes
+        return c
+
+    def test_ci_checks_skips_an_entry_whose_changes_failed(self):
+        cond = value(job(self.wf, "ci-checks"), "if", 4)
+        for event in EVENTS:
+            for result in ("success", "failure"):
+                for switch in self.SWITCH:
+                    with self.subTest(event=event, changes=result, switch=switch):
+                        want = not (event == "merge_group" and result == "failure"
+                                    and str(switch).lower() != "off")
+                        self.assertEqual(truthy(evaluate(cond, self.ctx(event, switch, result))), want)
+        # A pull request whose changes failed still runs them: its author
+        # sees every check that can fail before the next push.
+        self.assertTrue(truthy(evaluate(cond, self.ctx("pull_request", None, "failure"))))
+
+    def test_the_fork_step_comes_right_after_the_description(self):
+        names = [l.strip()[len("- name: "):] for l in self.changes.splitlines() if l.startswith("      - name: ")]
+        at = names.index(self.FORK_STEP)
+        self.assertEqual(names[at - 1], "Read the pull request's description")
+        self.assertEqual(names[at + 1], "Detect changes")
+        block = step(self.changes, self.FORK_STEP)
+        self.assertNotIn("continue-on-error", block)
+        self.assertNotIn("${{", block.split("        run: |\n", 1)[1])
+        cond = value(block, "if", 8)
+        for event in EVENTS:
+            for switch in self.SWITCH:
+                with self.subTest(event=event, switch=switch):
+                    want = event == "merge_group" and str(switch).lower() != "off"
+                    self.assertEqual(truthy(evaluate(cond, self.ctx(event, switch))), want)
+
+    def run_fork_step(self, head_repo="ROCm/FastFlowLM", ref=QUEUE_REF, gh_fails=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, log = Path(tmp) / "gh", Path(tmp) / "gh.log"
+            fake.write_text(FAKE_GH, encoding="utf-8")
+            fake.chmod(0o755)
+            log.write_text("", encoding="utf-8")
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "GH_LOG": str(log),
+                   "GITHUB_REPOSITORY": "ROCm/FastFlowLM", "GH_TOKEN": "t", "QUEUE_REF": ref,
+                   "PR_HEAD_REPO": head_repo, "GH_FAILS": "1" if gh_fails else ""}
+            res = subprocess.run([BASH, "-e", "-c", self.script(step(self.changes, self.FORK_STEP))], env=env,
+                                 capture_output=True, text=True, check=False)
+            return res, log.read_text(encoding="utf-8").splitlines()
+
+    @unittest.skipUnless(BASH and shutil.which("timeout"), "needs bash and timeout")
+    def test_a_fork_s_entry_fails_with_npu_gate_s_words(self):
+        gate = re.search(r'echo "::error::(pull request #\$\{pr\} is from a fork .*?)"\n',
+                         job(self.wf, "npu-gate")).group(1)
+        for head_repo, shown in (("someone/FastFlowLM", "someone/FastFlowLM"), ("", "deleted")):
+            with self.subTest(head_repo=head_repo):
+                res, asked = self.run_fork_step(head_repo)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                want = gate.replace("${pr}", "1432").replace("${head_repo:-deleted}", shown)
+                self.assertTrue(want.endswith("."))
+                self.assertIn(f"::error::{want[:-1]}; do not add it to the queue again.\n", res.stdout)
+                self.assertEqual(asked, ["api repos/ROCm/FastFlowLM/pulls/1432 --jq .head.repo.full_name // \"\""])
+
+    @unittest.skipUnless(BASH and shutil.which("timeout"), "needs bash and timeout")
+    def test_it_fails_open(self):
+        """A branch of this repository passes; what cannot be read only
+        warns: npu-gate, which fails closed, decides then."""
+        res, _ = self.run_fork_step()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Pull request #1432 is from a branch of this repository, not a fork", res.stdout)
+        for name, kwargs in (("gh fails", {"gh_fails": True}),
+                             ("no pull request in the ref", {"ref": "refs/heads/gh-readonly-queue/main/x"}),
+                             ("not a queue ref", {"ref": "refs/heads/main"})):
+            with self.subTest(name):
+                res, _ = self.run_fork_step("someone/FastFlowLM", **kwargs)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("::warning title=Merge queue::", res.stdout)
+                self.assertIn("npu-gate", res.stdout)
+                self.assertNotIn("::error::", res.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_summary_still_fails_them(self):
+        """The CI checks step: a queue entry whose changes failed fails
+        there with a line of its own (ci_alert.py SUMMARY_NAMED reads it as
+        a restatement of changes); every other non-success as before."""
+        block = step(self.summary, "CI checks")
+        for line in ("CI_CHECKS: ${{ needs.ci-checks.result }}", "CHANGES: ${{ needs.changes.result }}",
+                     "EVENT: ${{ github.event_name }}"):
+            self.assertIn(line, block)
+        for checks, changes, event, rc, says in (
+                ("skipped", "failure", "merge_group", 1, "::error::ci-checks did not run: the changes job failed"),
+                ("skipped", "failure", "pull_request", 1, "::error::ci-checks did not pass (skipped)"),
+                ("skipped", "success", "merge_group", 1, "::error::ci-checks did not pass (skipped)"),
+                ("failure", "failure", "merge_group", 1, "::error::ci-checks did not pass (failure)"),
+                ("cancelled", "success", "push", 1, "::error::ci-checks did not pass (cancelled)"),
+                ("success", "failure", "merge_group", 0, "ci-checks: success")):
+            with self.subTest(checks=checks, changes=changes, event=event):
+                env = dict(os.environ, CI_CHECKS=checks, CHANGES=changes, EVENT=event)
+                res = subprocess.run([BASH, "-e", "-c", self.script(block)], env=env, capture_output=True,
+                                     text=True, check=False)
+                self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
+                self.assertIn(says, res.stdout)
+        # Dev-kit checks fails an entry whose changes failed, and Gate and
+        # verdict one whose npu-gate failed (a fork's), as before.
+        devkit = step(self.summary, "Dev-kit checks")
+        self.assertIn('case "${CHANGES}" in success) ;; *) echo "::error::changes did not succeed', devkit)
+        gate = step(self.summary, "Gate and verdict")
+        self.assertIn('*) echo "::error::npu-gate did not succeed', gate)
+        for name in ("Dev-kit checks", "Gate and verdict", "CI checks"):
+            with self.subTest(step=name):
+                ctx = self.ctx("merge_group", None, "failure")
+                self.assertTrue(truthy(evaluate(value(step(self.summary, name), "if", 8), ctx)))
+
+    # The jobs summary does not need: itself, carry-verdict (pull requests
+    # only; nothing waits for it) and the two source builds, which it
+    # waits for through their test jobs (test-lin-source-portable,
+    # test-win-source).
+    NOT_SUMMARY_NEEDS = {"summary", "carry-verdict", "build-lin-source-portable", "build-win-source"}
+
+    def jobs(self) -> list:
+        return re.findall(r"(?m)^  ([\w-]+):\n", self.wf.split("\njobs:\n", 1)[1])
+
+    def needs(self, name: str) -> list:
+        """A job's needs: needs: x, needs: [x, y] or a list under needs:."""
+        block = job(self.wf, name)
+        m = re.search(r"(?m)^    needs:(.*)$", block)
+        if not m:
+            return []
+        if m.group(1).strip():
+            return re.findall(r"[\w-]+", m.group(1))
+        out = []
+        for line in block[m.end() + 1:].split("\n"):
+            item = re.fullmatch(r"      - ([\w-]+)", line)
+            if not item:
+                break
+            out.append(item.group(1))
+        return out
+
+    def test_summary_keeps_its_needs(self):
+        """The required check's meaning does not change: summary runs
+        always() and needs every job but NOT_SUMMARY_NEEDS, Windows ones
+        included, so it judges each job an entry runs. A new job is one
+        more need of summary, or a change to what the required check means."""
+        self.assertEqual(value(self.summary, "if", 4), "always()")
+        self.assertEqual(sorted(self.needs("summary")), sorted(set(self.jobs()) - self.NOT_SUMMARY_NEEDS))
+        self.assertIn("test-win-xrt", self.needs("summary"))
+        self.assertEqual(self.wf.count("\n  summary:\n"), 1)
+        self.assertNotRegex(self.wf, r"(?m)^    name: .*summary")
+
+    def test_an_entry_s_run_ends_with_summary(self):
+        """Every job a merge_group run can start is among summary's needs,
+        directly or through another job's, so an entry's run has ended once
+        summary, the check the queue merges on, has passed: the push of the
+        queue's merge finds that run completed and leaves it alone, though
+        its branch is gone (mq_sweep.py; test_mq_sweep.py
+        test_a_merged_entry_s_run_is_left_alone). A job outside them must
+        have an if: that a merge_group run reads as false."""
+        graph = {name: self.needs(name) for name in self.jobs()}
+        waited, todo = set(), ["summary"]
+        while todo:
+            for name in graph[todo.pop()]:
+                if name not in waited:
+                    waited.add(name)
+                    todo.append(name)
+        self.assertLessEqual(set(graph) - {"summary"} - waited, self.NOT_SUMMARY_NEEDS)
+        outside = sorted(set(graph) - {"summary"} - waited)
+        self.assertEqual(outside, ["carry-verdict"])
+        for name in outside:
+            cond = value(job(self.wf, name), "if", 4)
+            for variables in ({}, {"CI_CARRY_VERDICT": "shadow"}, {"CI_CARRY_VERDICT": "off"}):
+                with self.subTest(job=name, variables=variables):
+                    self.assertIsNotNone(cond)
+                    self.assertFalse(truthy(evaluate(cond, context("merge_group", variables=variables))))
+
+
 class DevkitBuildCallers(unittest.TestCase):
     """A pull request's dev-kit build that stages something is
     devkit-engines' or devkit-xclbins': devkit-stage, and so every product
@@ -737,11 +949,12 @@ class PushToMain(unittest.TestCase):
                     self.assertTrue(runs(self.wf, name, ctx))
 
     def test_a_bypass_push_runs_every_variant(self):
-        """A push the queue did not test runs every NPU test job with the
-        variant cases on every variant, whatever CI_MQ_LIVE says: the
-        workflow env the npu-test action reads is false on any push, so
-        none of them narrows the pr tier as a pull request's or a merge
-        queue entry's job does. A
+        """A push the queue did not test runs every NPU test job (but for
+        the Windows ones it carries from its pull request's run, changes
+        win-carried-*: test_push_carry.py) with the variant cases on every
+        variant, whatever CI_MQ_LIVE says: the workflow env the npu-test
+        action reads is false on any push, so none of them narrows the pr
+        tier as a pull request's or a merge queue entry's job does. A
         queue-tested push that CI_PUSH_RETEST re-tests runs them all too."""
         source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
         for live in LIVE_VALUES:
@@ -768,8 +981,12 @@ class PushToMain(unittest.TestCase):
         for name in others + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
             with self.subTest(job=name):
                 cond = value(job(self.wf, name), "if", 4)
-                self.assertIn("(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true')",
-                              cond)
+                # The three Linux NPU test jobs also run a pinned push
+                # (PinnedPush below).
+                term = ("(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true' "
+                        "|| needs.changes.outputs.mq-pinned == 'true')" if name in PINNED_LINUX else
+                        "(vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true')")
+                self.assertIn(term, cond)
                 self.assertNotIn("CI_MQ_LIVE", cond)
         # Test Windows HIPEP leaves it to its matrix: "Pick HIPEP machines"
         # passes --queue-tested exactly when the other jobs skip the push.
@@ -813,14 +1030,17 @@ class PushToMain(unittest.TestCase):
         # would: the runs' ids, then per run the id of a passed summary job
         # (empty when summary failed or is missing). None: the call fails.
         # A tested push also names the run whose summary passed (run, which
-        # summary's "Queue-tested push" names).
+        # summary's "Queue-tested push" names). Of the bypasses, only one with
+        # no merge_group run listed at all says bypass=true, the one the
+        # carried push acts on (test_push_carry.py): not one whose run
+        # failed, nor an answer the API did not give.
         bypass, unknown = "bypass", "unknown"
         for name, queue, runs, jobs, want, warns in (
                 ("no queue (today)", "false", "11", {"11": "7"}, {}, None),
                 ("rules unreadable", None, "11", {"11": "7"}, {}, unknown),
                 ("summary passed", "true", "11", {"11": "7"}, {"tested": "true", "run": "11"}, None),
                 ("summary failed, run failed or passed", "true", "11", {"11": ""}, {}, bypass),
-                ("no merge_group run on the sha", "true", "", {}, {}, bypass),
+                ("no merge_group run on the sha", "true", "", {}, {"bypass": "true"}, bypass),
                 ("runs unreadable", "true", None, {}, {}, bypass),
                 ("jobs unreadable", "true", "11", {"11": None}, {}, bypass),
                 ("an earlier run failed, a later one passed", "true", "11\n12", {"11": "", "12": "7"},
@@ -851,6 +1071,11 @@ class PushToMain(unittest.TestCase):
                                  warns == bypass, res.stdout)
                 self.assertEqual("::warning title=Merge queue provenance::" in res.stdout, warns == unknown,
                                  res.stdout)
+                # The warning names the carried push only where it may act.
+                self.assertEqual("this push runs the NPU tests, but for any Windows one the step Carried push "
+                                 "carries\n" in res.stdout, "bypass" in want, res.stdout)
+                if warns == bypass and "bypass" not in want:
+                    self.assertIn("); this push runs the NPU tests\n", res.stdout)
 
     def test_the_provenance_rule(self):
         """Exact SHA, the summary job's conclusion; no whole-run status."""
@@ -899,6 +1124,38 @@ class PushToMain(unittest.TestCase):
         # Not a check: a push to main is not judged, and the note never fails it.
         self.assertNotIn("exit 1", block)
         self.assertNotIn("::error", block)
+
+    @unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
+    def test_the_summary_note_of_a_pinned_push(self):
+        """A push that merged a pull request with a Test models line (changes
+        mq-pinned) ran its Linux NPU test jobs: the note names those that
+        ran, with their results; as before when none did (a newer push
+        cancelled them before a runner took them is still a result)."""
+        block = step(job(self.wf, "summary"), "Queue-tested push")
+        ctx = context("push", outputs={"mq-tested": "true", "mq-pinned": "true"})
+        for name, result in (("test-lin-xrt-portable", "success"), ("test-lin-hrx-portable", "failure"),
+                             ("test-lin-source-portable", "skipped")):
+            ctx["needs"][name] = {"result": result, "outputs": {}}
+        linux = text(render(value(block, "LINUX", 10), ctx))
+        self.assertEqual(text(render(value(block, "PINNED", 10), ctx)), "true")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        for pinned, given, want, unwanted in (
+                ("true", linux, "A pull request it merged has a Test models line, so this push ran its builds and "
+                 "its Linux NPU test jobs, the whole pr tier (Test Linux XRT portable (success), Test Linux HRX "
+                 "portable (failure); \"Queue-merged Test models lines\"), and none of its Windows ones (that run's "
+                 "summary has their reports). CI_PUSH_RETEST", "none of its NPU test jobs"),
+                ("true", "Test_Linux_XRT_portable=skipped Test_Linux_HRX_portable=skipped "
+                 "Test_Linux_models-from-source_portable=skipped", "none of its NPU test jobs", "Test models line"),
+                ("false", linux, "none of its NPU test jobs", "Test models line")):
+            with self.subTest(pinned=pinned, linux=given), TempOutput() as summary:
+                env = dict(os.environ, MQ_RUN="11", RETEST="false", RUN="true", HIPEP="[]", HIPEP_RESULT="skipped",
+                           PINNED=pinned, LINUX=given, GITHUB_SHA="d" * 40, GITHUB_SERVER_URL="https://github.com",
+                           GITHUB_REPOSITORY="ROCm/FastFlowLM", GITHUB_STEP_SUMMARY=str(summary))
+                res = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", script], env=env, capture_output=True,
+                                     text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(want, res.stdout)
+                self.assertNotIn(unwanted, res.stdout)
 
     @unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
     def test_the_summary_note(self):
@@ -962,6 +1219,85 @@ class PushToMain(unittest.TestCase):
                         self.assertIn(words, shown)
                     for words in unwanted:
                         self.assertNotIn(words, shown)
+
+
+# The Linux NPU test jobs a pinned queue-tested push runs (changes mq-pinned:
+# the merge queue's scope, "Queue-merged Test models lines").
+PINNED_LINUX = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable")
+
+
+class PinnedPush(unittest.TestCase):
+    """A push the merge queue tested that merged a pull request with a Test
+    models line (changes mq-pinned "true") runs the three Linux NPU test
+    jobs, the whole pr tier, while every other self-hosted test job skips
+    it as any queue-tested push; CI_PUSH_RETEST "true" runs them all, and
+    nothing changes on another event. The step that decides runs only on
+    such a push while CI_MQ_SCOPE is not "pr" (test_push_carry.py
+    PinnedStep runs its script), and its output fails open."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.changes = job(cls.wf, "changes")
+
+    def test_the_jobs(self):
+        for live in LIVE_VALUES:
+            for pinned in ("true", "false", ""):
+                for retest in (None, "true"):
+                    ctx = context("push", live, outputs={"mq-tested": "true", "mq-pinned": pinned,
+                                                         "hipep-machines": "[]"},
+                                  variables={} if retest is None else {"CI_PUSH_RETEST": retest})
+                    for name in SELF_HOSTED:
+                        with self.subTest(live=live, pinned=pinned, retest=retest, job=name):
+                            want = retest == "true" and name != "test-win-hipep" or (
+                                pinned == "true" and name in PINNED_LINUX)
+                            self.assertEqual(runs(self.wf, name, ctx), want)
+        # Every other event as before, whatever the output says.
+        for event in ("pull_request", "merge_group", "schedule", "workflow_dispatch", "push-tag"):
+            for name in PINNED_LINUX:
+                with self.subTest(event=event, job=name):
+                    ctx = context(event, outputs={"mq-tested": "true", "mq-pinned": "true"})
+                    self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_output_fails_open(self):
+        expr = value(self.changes, "mq-pinned", 6)
+        for outcome, said, want in (("skipped", "", "false"), ("success", "false", "false"),
+                                    ("success", "true", "true"), ("failure", "", "true"),
+                                    ("failure", "false", "false"), ("cancelled", "", "true")):
+            with self.subTest(outcome=outcome, said=said):
+                ctx = context("push")
+                ctx["steps"] = {"mq-pinned": {"outcome": outcome, "outputs": {"pinned": said}}}
+                self.assertEqual(text(render(expr, ctx)), want)
+
+    def test_when_the_step_runs(self):
+        """On a queue-tested push to main that builds and tests something
+        (detect run: a documentation push's Linux jobs skip with their
+        builds, so it would only say they run), while CI_MQ_SCOPE is not
+        pr and CI_PUSH_RETEST not true."""
+        block = step(self.changes, "Queue-merged Test models lines")
+        cond = value(block, "if", 8)
+        for event in EVENTS:
+            for tested in ("", "true"):
+                for scope in (None, "", "chat", "pr", "PR"):
+                    for retest in (None, "true", "false"):
+                        for run in ("true", "false", ""):
+                            with self.subTest(event=event, tested=tested, scope=scope, retest=retest, run=run):
+                                variables = {k: v for k, v in (("CI_MQ_SCOPE", scope), ("CI_PUSH_RETEST", retest))
+                                             if v is not None}
+                                ctx = context(event, variables=variables)
+                                ctx["steps"] = {"provenance": {"outputs": {"tested": tested}},
+                                                "detect": {"outputs": {"run": run}}}
+                                want = (event == "push" and tested == "true" and (scope or "").lower() != "pr"
+                                        and retest != "true" and run == "true")
+                                self.assertEqual(truthy(evaluate(cond, ctx)), want)
+        self.assertEqual(value(block, "continue-on-error", 8), "true")
+        self.assertEqual(value(block, "timeout-minutes", 8), "3")
+        self.assertIn("        id: mq-pinned\n", block)
+        upload = step(self.changes, "Upload the queue-merged Test models lines")
+        self.assertIn("          name: mq-pinned\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/mq-pinned/report.json", upload)
+        self.assertIn('--report "${RUNNER_TEMP}/mq-pinned/report.json"', block)
+        self.assertEqual(value(upload, "continue-on-error", 8), "true")
 
 
 LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
@@ -1169,6 +1505,20 @@ class TestJobParts(unittest.TestCase):
             "test-win-xrt": ("Test Windows XRT", "windows-xrt", "suites"),
             "test-lin-hrx-portable": ("Test Linux HRX portable", "linux-hrx-portable", "hrx-suites"),
             "test-win-hrx": ("Test Windows HRX", "windows-hrx", "hrx-suites")}
+    # The output that, when set, replaces a job's suites output (the NPU
+    # scope's narrower set, test_npu_scope.py HrxRest, and the merge queue's
+    # scope's, QueueScope): the same selection through it must run the same
+    # parts.
+    NARROWED = {"test-win-xrt": "win-xrt-suites", "test-lin-xrt-portable": "lin-xrt-suites"}
+
+    @classmethod
+    def feeds(cls, jid: str, output: str, suites: str, staged: bool) -> list:
+        """The changes outputs that select suites for a job: through its
+        own output, and through the one that replaces it."""
+        own = {output: "none" if staged else suites}
+        if jid not in cls.NARROWED:
+            return [own]
+        return [own, {output: "none" if staged else "all", cls.NARROWED[jid]: "" if staged else suites}]
 
     @classmethod
     def setUpClass(cls):
@@ -1215,22 +1565,23 @@ class TestJobParts(unittest.TestCase):
             for suites, want in cases:
                 for part, expected in want.items():
                     for staged in (False, True):
-                        with self.subTest(job=jid, suites=suites, part=part, staged=staged):
-                            # devkit-stage's selection when it staged files, the product's otherwise.
-                            outputs = {output: "none" if staged else suites}
-                            ctx = context("pull_request", outputs=outputs)
-                            if staged:
-                                ctx["needs"]["devkit-stage"] = {"result": "success",
-                                                                "outputs": {"staged": "true", output: suites}}
-                            ctx["matrix"] = {"part": part}
-                            self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+                        for outputs in self.feeds(jid, output, suites, staged):
+                            with self.subTest(job=jid, suites=suites, part=part, staged=staged, outputs=outputs):
+                                # devkit-stage's selection when it staged files, the product's otherwise.
+                                ctx = context("pull_request", outputs=outputs)
+                                if staged:
+                                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                    "outputs": {"staged": "true", output: suites}}
+                                ctx["matrix"] = {"part": part}
+                                self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
 
 
 class PartRunsAgreesWithRunPy(unittest.TestCase):
     """PART_RUNS repeats run.py's part split (part_suites, chat_part): for
     every selection of one or two suites and all of them, with and without
     a panel (each of plan.py PANELS, the stand-in "model" too), from changes
-    or from devkit-stage, a part runs iff run.py gives it a suite. The HRX
+    (through the NPU scope's win-xrt-suites too, for Test Windows XRT) or
+    from devkit-stage, a part runs iff run.py gives it a suite. The HRX
     jobs' selections never hold api or serving (detect-changes and
     devkit_stage.py drop them)."""
 
@@ -1257,15 +1608,16 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
                 for panel in ("", *PANELS):
                     for staged in (False, True):
                         for part in ("chat", "rest"):
-                            with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part):
-                                outputs = {output: "none" if staged else suites, "panel": panel}
-                                ctx = context("pull_request", outputs=outputs)
-                                if staged:
-                                    ctx["needs"]["devkit-stage"] = {"result": "success",
-                                                                    "outputs": {"staged": "true", output: suites}}
-                                ctx["matrix"] = {"part": part}
-                                want = bool(part_suites(names, part, panel))
-                                self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
+                            for outputs in TestJobParts.feeds(jid, output, suites, staged):
+                                with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part,
+                                                  outputs=outputs):
+                                    ctx = context("pull_request", outputs={**outputs, "panel": panel})
+                                    if staged:
+                                        ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                        "outputs": {"staged": "true", output: suites}}
+                                    ctx["matrix"] = {"part": part}
+                                    want = bool(part_suites(names, part, panel))
+                                    self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
         # "all" is the same as every suite.
         for jid, (_, _, output) in self.JOBS.items():
             for panel in ("", *PANELS):
@@ -1335,8 +1687,11 @@ class WindowsTestScripts(unittest.TestCase):
 
     def test_every_windows_test_job_starts_with_them(self):
         steps = self.xrt.split("    steps:\n", 1)[1]
-        first = re.findall(r"^      - (\S.*)$", steps, re.M)[:4]
-        self.assertEqual(first, [f"&{a}" for a, _ in self.STEPS] + ["name: Download package"])
+        # Then the NPU start gate, which runs the downloaded early_exit.py
+        # (test_early_exit.py Workflow holds its steps), then the package.
+        first = re.findall(r"^      - (\S.*)$", steps, re.M)[:6]
+        self.assertEqual(first, [f"&{a}" for a, _ in self.STEPS] + ["&npu-start-gate-win", "&npu-start-stop-win",
+                                                                    "name: Download package"])
         for anchor, name in self.STEPS:
             self.assertIn(f"      - &{anchor}\n        name: {name}\n", steps)
         aliases = "".join(f"      - *{a}\n" for a, _ in self.STEPS)

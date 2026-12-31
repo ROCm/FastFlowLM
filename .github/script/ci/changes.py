@@ -111,7 +111,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              changed files unknown or none, a catalog that cannot be compared
              or whose fields every entry reads: hipep_full), when it then
              tests the whole GPU panel; and on every other event: the nightly
-             tests the panel and the full tier
+             tests the panel and the full tier (the STX Halo's every 7 days,
+             or the night after a change that needs it)
   hipep_core_only
              the smoke model when it runs only as a stand-in for shared code
              (hipep_smoke, and no touched family's model is it): Test Windows
@@ -416,7 +417,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              models alone. A new model's lines in the shared registries and
              engine link list count as confined to its families
              (model_wiring; a speech family's do not), and comment-only
-             Python and engine build timings as no change (drop_unchanged):
+             Python and dev-kit build timings as no change (drop_unchanged):
              see below
   panel      "server" on a pull request or its merge queue entry whose
              change reaches beyond the families it names (code no family
@@ -449,14 +450,16 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the models the pull request's Test models line names (its
              description, --pr-body-file: a line "Test models: a, b"; see
              "The Test models line" below), the catalog's ids in the line's
-             order: every test job then tests exactly its models among them
-             and those the change gives new weights (the outputs below), in
-             the suites the change reaches, and none of the selection outputs
-             above (families, one_model_families, kernel_models,
-             families_only, panel, hipep_smoke's, devkit-stage's), which
-             still say what the usual selection would test: the report
-             (--test-models-report) says what of it no listed model covers.
-             Its merge queue entry checks it against its pull request's run
+             order, each the line marks "(full api)" followed by
+             FULL_API_MARK: every test job then tests exactly its models
+             among them and those the change gives new weights (the outputs
+             below), in the suites the change reaches, and none of the
+             selection outputs above (families, one_model_families,
+             kernel_models, families_only, panel, hipep_smoke's,
+             devkit-stage's), which still say what the usual selection
+             would test: the report (--test-models-report) says what of it
+             no listed model covers. Its merge queue entry checks it, its
+             order and marks too, against its pull request's run
              (--test-models-guard). Empty without a line, and on every event
              but a pull request and its merge queue entry: every output is
              then as it was
@@ -465,6 +468,19 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              (Linux and Windows, XRT and HRX) test, as their models and
              required models: the line's NPU models, then new_models. Empty
              without a line, or when there are none: those jobs test nothing
+  test_models_api
+             with a Test models line, test_models for the api suite of the
+             XRT test jobs (npu_test run.py --api-line), each model that
+             keeps the whole api contract wherever it stands followed by
+             FULL_API_MARK: one the line marks "(full api)", one of
+             new_models, one whose catalog entry the change edits
+             (models_full_api). Those jobs run the whole contract on the
+             first model of each family they run and the core cases on its
+             later ones (on one of the nightly's api list,
+             test_response_shape), draft models aside (line_api_table).
+             Empty without a line, and with --api-line-cap off (the
+             repository variable CI_API_LINE_CAP), which runs the whole
+             contract on every model, as before the cap
   test_models_hipep
              with a Test models line, the oga-hipep models Test Windows
              HIPEP tests: the line's, then hipep_models; none, and that job
@@ -506,7 +522,8 @@ a family with an oga-hipep entry) or the models-from-source jobs (but for a
 library they build or link against it) as code no family owns. A change
 that leaves what every build, test and dev-kit job runs the same counts as
 none (drop_unchanged): a Python file's comments or formatting (the same
-syntax tree and tokens), the seconds in devkit_engine_seconds.json.
+syntax tree and tokens), the seconds in devkit_engine_seconds.json and
+devkit_xclbin_seconds.json.
 Anything else in those files, a wiring change that reaches no family the
 head catalog lists, and no git base (--files without --base) keep the
 path's rules (a registry or the link list is then code no family owns:
@@ -514,13 +531,28 @@ beside the families a pull request touches, the stand-in panel, model;
 beside a family speech code serves, speech code too, which its wiring
 read would be: the server panel and the whole ASR set, add_unread_wiring).
 A push to main and every other event always do: a push the queue did not
-test (a bypass) runs the NPU and HIPEP tiers whole, and the nightly's full
-tier, now the only run that tests every family whatever changed, is the
-net for what a pull request's selection leaves out; the dev kit, which no
-merge queue run builds, is built by the push to main (devkit-engines-main:
-every engine for the engine build CI, the timings among it, a smoke build
-for the rest of the dev-kit CI) and whole by the nightly, and the CI unit
-tests run on every event.
+test (a bypass) runs the NPU tier whole on Linux, and the NPU and HIPEP
+tiers whole on Windows but for each Windows NPU test job (Test Windows
+HIPEP among them) its pull request's last NPU run passed on the tree it
+pushes (build-and-test.yml's carried push: the delta is documentation and
+that run's verified dev-kit swap), and the nightly's full tier, now the
+only run that tests every family whatever changed, is the net for what a
+pull request's selection leaves out. On Windows that net is narrower than
+the full tier: chat on every model, every api case on 2 models (npu_test
+suites/api.py NIGHTLY_WINDOWS_FULL_API) and the core and os cases on the
+other 7 of its api list, pressure on 2 chat models a night from a weekday
+rotation of 12 (npu_test plan.py PRESSURE_NIGHTLY_ROTATION), and what its
+nightly net adds from the pushes since the last nightly (the api core
+cases of up to 6 models a carried push ran api on in Linux XRT, and up to
+2 models a push hammered on Linux and not on Windows, hammered first in
+those 2 slots, so a weekday's rotation models give theirs up to them, and
+after Sunday's soak model, which keeps its slot, in the one left); the
+dev kit, which no merge queue run builds, is built by the push to main
+(devkit-engines-main: every engine for the engine build CI, the timings
+among it, a smoke build for the rest of the dev-kit CI) and whole by the
+nightly, and the CI unit
+tests run on every event (for every change but one of documentation alone
+or a verified swap commit's binaries: ci-checks' scope).
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
 range git cannot diff (shallow clone, force-push), counts as "everything
@@ -581,8 +613,8 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 # The path tables below also live in .github/ci/manifest.yml, which
 # ci_select.py runs in shadow until it replaces them: change a rule here and
 # there together. While in shadow, a difference fails a pull request only when
-# it changes the selector side; otherwise the changes job's "Manifest selector
-# drift" step warns (test_select.py decides a path both ways).
+# it changes the selector side; otherwise ci-checks' "Manifest selector drift"
+# step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
 # of these skips the NPU tests. THIRD_PARTY_NOTICES.txt is not here: the
@@ -717,7 +749,10 @@ DEVKIT_ONLY = (
 # build shows (an engine the change breaks) shows on the nightly, which
 # builds every engine and kernel whatever changed (devkit-engines-main,
 # devkit-xclbins-main); dev-kit source keeps the builds it had
-# (devkit_engines).
+# (devkit_engines). On a pull request, an edit of nothing but the seconds
+# in devkit_xclbin_seconds.json (a new kernel build's row), by which
+# devkit_xclbin_plan.py only packs the kernel builds into shards, is no
+# change at all (drop_unchanged), as for the engine build timings below.
 #
 # The code that only decides what a run tests, or reports on it, is no part
 # of it, so it selects no dev-kit area by itself (DECIDERS): no dev-kit job
@@ -1162,12 +1197,14 @@ BENCH_CI = re.compile(
 
 
 # Files no job of a pull request's Build and Test run builds, packages or
-# reads, beyond the ci-checks job's checks (the CI unit tests,
-# check_internal_refs.py), which run on every event, and the summary job's
-# merge_reports.py, which runs on every run whatever changed (an NPU suite
-# only feeds it reports; test_merge_reports.py tests it on reports the
-# npu_test harness writes, so a harness change, which runs every suite,
-# checks the contract both ways): a change made only of
+# reads, beyond the ci-checks job's checks (the CI unit tests, their runner
+# and what scopes them, check_internal_refs.py), which run on every event
+# (the unit tests for every change but one of documentation alone or a
+# verified swap commit's binaries, which these files never are), and the
+# summary job's merge_reports.py, which runs on every run whatever
+# changed (an NPU suite only feeds it reports; test_merge_reports.py tests
+# it on reports the npu_test harness writes, so a harness change, which
+# runs every suite, checks the contract both ways): a change made only of
 # these (and documentation) builds and tests nothing, and they select no
 # dev-kit area. Other workflows test them on the same pull request where
 # they can: cpu-tests.yml builds and runs the src/test and src/tests
@@ -1197,11 +1234,18 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
     r"|ci_alert\.py|mq_sweep\.py)$"
+    # ci-checks' runner of the CI unit tests, the class times it packs its
+    # processes by and the scope that picks what it runs: as the tests they
+    # run, read by that job alone.
+    r"|\.github/script/ci/(run_unit_tests\.py|unit_test_seconds\.json|ci_checks_scope\.py)$"
     # The manifest selector in shadow (ci_select.py, its Windows hunk
     # detector, the manifest and the unit tests' fixtures): the changes job
-    # runs it beside this file for its step summary only, and no job reads
-    # its answer yet, so a change to it runs the CI unit tests alone. The
-    # cutover to the manifest takes these out again.
+    # runs it beside this file for its step summary, and only the NPU
+    # scope (npu_scope.py) reads its Windows answer, which changes no
+    # package and no NPU test of the run that changes the selector (the
+    # scope's decider rule cuts nothing then), so a change to it runs the
+    # CI unit tests alone. The cutover to the manifest takes these out
+    # again.
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"
@@ -1209,6 +1253,19 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # runs main's copy, never the pull request's, and no job reads its
     # answer.
     r"|\.github/script/ci/carry_verdict\.py$"
+    # The carried push and the nightly net (Build and Test's "Carried push",
+    # "Nightly net" and summary's "Carried push"): no pull request's or merge
+    # queue entry's run runs the script; a push to main runs main's copy
+    # before the push, the nightly and summary main's own, and when it fails
+    # every Windows job runs and the nightly runs as without it. The CI unit
+    # tests test it.
+    r"|\.github/script/ci/push_carry\.py$"
+    # The HIPEP full-tier cadence (Build and Test's step of that name): no
+    # pull request's or merge queue entry's run runs the script; the
+    # nightly and a release run their own copy, and when it fails the STX
+    # Halo runs its full tier and a release warns of nothing. The CI unit
+    # tests test it.
+    r"|\.github/script/ci/hipep_cadence\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
@@ -1781,11 +1838,15 @@ GPU_ONLY_SUITES = {"shutdown"}
 # backend's own code (GPU_BACKEND_CODE) and its suites' tests
 # (gpu_suite_test). Of two smallest models of a family the one with more
 # features is the pick (gpu_features). The whole GPU panel
-# (npu_test plan.py PR_GPU) and the full tier are the nightly's, and a
-# change whose reach is not known file by file still runs the panel (files
-# unknown or none, as a release's tag; a catalog that cannot be compared or
-# whose fields every entry reads: hipep_full): a fault that shows on one
-# large model only is found there.
+# (npu_test plan.py PR_GPU) is the nightly's, the full tier the nightly's on
+# the STX Halo's cadence (every 7 days, and the night after a change to the
+# oga-hipep backend, to an entry only the Halo holds, or that the Halo would
+# test here: build-and-test.yml's "HIPEP full-tier cadence" decides the
+# changes since its last full run as a push), and a change whose reach is
+# not known file by file still runs the panel (files unknown or none, as a
+# release's tag; a catalog that cannot be compared or whose fields every
+# entry reads: hipep_full): a fault that shows on one large model only is
+# found there, within a week.
 HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
@@ -1841,7 +1902,15 @@ EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|sc
 # those jobs run too, and on a pull request a new engine library in
 # src/CMakeLists.txt's link list, unless it is one these jobs build or one
 # that compiles the code of one they build (model_wiring,
-# source_build_reach).
+# source_build_reach). Of the jobs this selects, the two models-from-source
+# test jobs run on a pull request, a merge queue entry and a push to main
+# only for the source build's own files among these: the NPU scope
+# (npu_scope.py source_tests, CI_SOURCE_TESTS) skips them when every one
+# the change touches is an input every package shares (its SOURCE_SHARED:
+# the top-level CMake files but for lines naming the source build, the
+# command line, the codecs' CMake files, third_party, the build and test CI
+# and the Windows dependencies); the builds and the extension jobs keep
+# this rule.
 SOURCE_BUILD = re.compile(
     r"^(src/detail/"
     r"|src/test/model_extension_(gemma4e|consumer)/"
@@ -2112,8 +2181,10 @@ def ci_closure(repo: Path, starts: tuple, gone: frozenset = frozenset()) -> Opti
     if not all((gh / "workflows" / s).is_file() for s in starts):
         return None
     ci = gh / "script" / "ci"
-    # The CI unit tests (test_*) run in the ci-checks job on every event and
-    # call no other script: they are neither followed nor collected.
+    # The CI unit tests (test_*) run in the ci-checks job on every event (but
+    # for a change of documentation alone or a verified swap commit's
+    # binaries: ci-checks' scope) and call no other script: they are neither
+    # followed nor collected.
     names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
     names = {n for n in names | set(gone) if not n.startswith("test_")}
     named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
@@ -2236,7 +2307,8 @@ NO_BINARY = re.compile(
 # bare name is no path the walk follows, so test_changes.py BuildJudge
 # checks that every file the judged closure names outside comments and
 # docstrings is in it (devkit_engine_shards.py reads
-# devkit_engine_seconds.json, which this file names by its path). The walk
+# devkit_engine_seconds.json and devkit_xclbin_plan.py reads
+# devkit_xclbin_seconds.json, which this file names by their paths). The walk
 # follows every import of a file it takes in, so what this file imports
 # stays a build input: devkit_check.py, and the bench selection
 # (devkit_bench_select.py), which only decide() runs. The pull request's
@@ -2474,6 +2546,12 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # A merge queue entry's ref (merge_group.head_ref), which names its pull
 # request, as npu-gate reads it: gh-readonly-queue/<base>/pr-<n>-<commit>.
 QUEUE_REF = re.compile(r"^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$")
+# Test Linux and Test Windows XRT, both parts: a pull request's run whose
+# Linux XRT passed while its Windows XRT did not (the NPU scope's Windows
+# XRT gate skips it on a pull request alone: npu_scope.py win_xrt_runs)
+# tested its NPU test code on Linux only, and so its entry runs them.
+LINUX_XRT_JOBS = ("Test Linux XRT portable", "Test Linux XRT portable (chat)")
+WINDOWS_XRT_JOBS = ("Test Windows XRT", "Test Windows XRT (chat)")
 # The self-hosted test jobs of build-and-test.yml, which npu-gate holds for a
 # draft (the NPU product tests and their chat parts, Test Windows HIPEP, the
 # install tests): the carried verdict's NPU_TEST_JOB, which
@@ -2529,23 +2607,27 @@ def _record(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
-    """(the run, which it is) when the pull request a merge queue entry's ref
-    names (QUEUE_REF) had its head tested on the NPU: the newest completed
-    pull_request run of Build and Test on that head passed its summary job
-    and ran an NPU test job (NPU_TEST_JOB) that passed, in its latest
-    attempt (the jobs API's filter=latest). Newer runs still in progress at
-    their first attempt (the one marking a draft ready starts) are passed
-    over; a re-run in progress is not, as its result is not known yet.
-    (None, why not) otherwise, a GitHub API failure included."""
+def pr_newest_run(api, queue_ref: str) -> tuple[Optional[dict], list, str, str]:
+    """(the run, its latest attempt's jobs, which head it is on, "") for the
+    pull request a merge queue entry's ref names (QUEUE_REF): the newest
+    completed pull_request run of Build and Test on its head, with its jobs
+    as the jobs API's filter=latest lists them. Newer runs still in
+    progress at their first attempt (the one marking a draft ready starts)
+    are passed over; a re-run in progress is not, as its result is not
+    known yet. (None, [], which head, why not) otherwise, a GitHub API
+    failure included. pr_npu_run judges that run; the NPU scope's merge
+    queue rule (npu_scope.py tested_run) reads the parts it passed and its
+    attempt, or those of the run whose staged files its verified swap
+    commit holds."""
     m = QUEUE_REF.match(queue_ref or "")
     if not m:
-        return None, f"the merge queue ref {queue_ref or '(none)'} names no pull request"
+        return None, [], "", f"the merge queue ref {queue_ref or '(none)'} names no pull request"
     number = int(m.group(1))
+    where = f"pull request #{number}'s head"
     try:
         head = str(_record(_record(api.get(f"pulls/{number}")).get("head")).get("sha") or "")
         if not SHA.match(head):
-            return None, f"pull request #{number} names no head commit"
+            return None, [], where, f"pull request #{number} names no head commit"
         where = f"pull request #{number}'s head {head[:10]}"
         listed = _record(api.get(f"actions/workflows/{Path(BUILD_AND_TEST).name}/runs",
                                  {"event": "pull_request", "head_sha": head, "per_page": 100})).get("workflow_runs")
@@ -2558,19 +2640,43 @@ def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
                 run = r
                 break
             if str(r.get("run_attempt") or 1) != "1":
-                return None, f"run {r['id']} on {where} is being re-run: its result is not known yet"
+                return None, [], where, f"run {r['id']} on {where} is being re-run: its result is not known yet"
         if run is None:
-            return None, f"no completed pull_request run of Build and Test on {where}"
-        jobs: list = []
-        for page in range(1, 21):
-            items = _record(api.get(f"actions/runs/{run['id']}/jobs",
-                                    {"filter": "latest", "per_page": JOBS_PER_PAGE, "page": page})).get("jobs")
-            items = items if isinstance(items, list) else []
-            jobs += [j for j in items if isinstance(j, dict)]
-            if len(items) < JOBS_PER_PAGE:
-                break
+            return None, [], where, f"no completed pull_request run of Build and Test on {where}"
+        jobs = latest_jobs(api, run["id"])
     except GitHubError as exc:
-        return None, str(exc)
+        return None, [], where, str(exc)
+    return run, jobs, where, ""
+
+
+def latest_jobs(api, run_id) -> list:
+    """A run's jobs as the jobs API's filter=latest lists them (its latest
+    attempt's), a page of JOBS_PER_PAGE at a time; GitHubError when a page
+    cannot be read."""
+    jobs: list = []
+    for page in range(1, 21):
+        items = _record(api.get(f"actions/runs/{run_id}/jobs",
+                                {"filter": "latest", "per_page": JOBS_PER_PAGE, "page": page})).get("jobs")
+        items = items if isinstance(items, list) else []
+        jobs += [j for j in items if isinstance(j, dict)]
+        if len(items) < JOBS_PER_PAGE:
+            break
+    return jobs
+
+
+def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
+    """(the run, which it is) when the pull request a merge queue entry's ref
+    names (QUEUE_REF) had its head tested on the NPU: the newest completed
+    pull_request run of Build and Test on that head (pr_newest_run) passed
+    its summary job and ran an NPU test job (NPU_TEST_JOB) that passed, in
+    its latest attempt, and, when its Test Linux XRT passed, a Test Windows
+    XRT job that passed too: one the NPU scope's Windows XRT gate skipped
+    (CI_WIN_XRT_GATE) left that test to the queue, so the entry runs its
+    selection, Windows XRT among it. (None, why not) otherwise, a GitHub
+    API failure included."""
+    run, jobs, where, why = pr_newest_run(api, queue_ref)
+    if run is None:
+        return None, why
     name = f"run {run['id']}, the newest completed one on {where},"
     summary = next((j for j in jobs if j.get("name") == "summary"), None)
     if summary is None or summary.get("conclusion") != "success":
@@ -2578,6 +2684,10 @@ def pr_npu_run(api, queue_ref: str) -> tuple[Optional[str], str]:
                       f"({summary.get('conclusion') if summary else 'not listed'})")
     if not any(NPU_TEST_JOB.match(str(j.get("name"))) and j.get("conclusion") == "success" for j in jobs):
         return None, f"{name} ran no NPU test job that passed (e.g. a draft's run without the run-npu label)"
+    passed = {str(j.get("name")) for j in jobs if j.get("conclusion") == "success"}
+    if passed & set(LINUX_XRT_JOBS) and not passed & set(WINDOWS_XRT_JOBS):
+        return None, (f"{name} did not run its Test Windows XRT (the Windows XRT gate, CI_WIN_XRT_GATE): the entry "
+                      "runs its selection")
     return str(run["id"]), f"run {run['id']} on {where}"
 
 
@@ -2816,6 +2926,7 @@ class Decision:
     # for the models in kernel_models and kernel_outputs (KernelIndex.sizes).
     kernel_sizes: dict = field(default_factory=dict)
     asr_full: bool = False
+    switch_arrival_canary: bool = False
     # None: every suite. Otherwise the suites every changed file is scoped to.
     suites: Optional[set] = field(default_factory=set)
     # A changed file reaches an oga-hipep model (every suite running does too).
@@ -2884,9 +2995,9 @@ class Decision:
     # Changed files whose change no package reads: src/model_info.json when
     # only records of files no catalog entry downloads changed
     # (inert_model_info), and on a pull request a Python file whose change is
-    # comments or formatting alone (comment_only_python) and the engine build
-    # timings (timing_table_edit; drop_unchanged). Nothing is built or tested
-    # for them.
+    # comments or formatting alone (comment_only_python) and the dev-kit
+    # build timings (timing_table_edit; drop_unchanged). Nothing is built or
+    # tested for them.
     inert: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
@@ -2946,12 +3057,22 @@ class Decision:
     # models it names, in its order; None without a line, and off a pull
     # request and its merge queue entry. test_gpu: those of them the
     # oga-hipep backend runs (Test Windows HIPEP's); the NPU runs the rest.
+    # test_full_api: those it marks "(full api)" (TEST_MODELS_FULL_API), in
+    # its order, which keep the whole api contract wherever they stand.
+    # api_line_cap: whether the XRT jobs' api suite caps a family's later
+    # models on the line (--api-line-cap, the repository variable
+    # CI_API_LINE_CAP; off: test_models_api is empty and the report shows
+    # no cap).
     test_models: Optional[list] = None
     test_gpu: list = field(default_factory=list)
+    test_full_api: list = field(default_factory=list)
+    api_line_cap: bool = True
     # The catalog entries model_list.json has on both sides, edited: their
-    # families run in full (families), and the Test models report names each
+    # families run in full (families), the Test models report names each
     # that no listed model is and that has no new weights (new_models, which
-    # join the list; models_line_report). In no output.
+    # join the list; models_line_report), and a listed one keeps the whole
+    # api contract (models_full_api). In no output but test_models_api's
+    # marks.
     edited_models: set = field(default_factory=set)
 
     def unconfine(self, why: str, kind: str) -> None:
@@ -3072,6 +3193,17 @@ class Decision:
         in the nightly's full tier, the only run that tests every family
         whatever changed: the merge queue selects as the pull request does
         (pr_selection), and a push to main the queue tested runs no NPU test.
+        A push the queue did not test (a bypass) runs the whole tier on
+        Linux, but on Windows it skips each NPU test job its pull request's
+        last NPU run passed on the same tree (build-and-test.yml's carried
+        push), so Windows-only behaviour beyond the pull request's selection
+        reaches Windows in the nightly alone, whose Windows reach is chat on
+        every model, every api case on 2 models and the core and os cases on
+        7 more (npu_test suites/api.py), pressure on 2 chat models a night
+        from a weekday rotation of 12 (npu_test plan.py), and its nightly
+        net's models from the pushes since the last nightly, which take
+        those 2 pressure slots first, but for Sunday's soak (see the
+        docstring).
 
         So does a new model's wiring (model_wiring): its registrations and
         #includes in the frontend and backend registries and its library in
@@ -3085,7 +3217,7 @@ class Decision:
         the rest of the file, and link order and symbol interposition between
         engine libraries (devkit_check's -Bsymbolic-functions rule and
         devkit_symbol_clash.py cover part of that, on the engines a model
-        pull request builds). Comment-only Python and engine build timings
+        pull request builds). Comment-only Python and dev-kit build timings
         (drop_unchanged) count as no change. Both on a pull request and its
         merge queue entry (pr_selection) only: the nightly's full tier is
         their net."""
@@ -3179,9 +3311,13 @@ class Decision:
         keeps the whole tier. The nightly's full tier is then the only run
         that tests every family whatever changed: a push to main the queue
         tested runs no NPU test job, and one it did not (a bypass) the whole
-        pr tier. Only a pull request may test main's packages (builds); the
-        dev-kit staging, benches and swap checks are build-and-test.yml's,
-        for a pull request alone."""
+        pr tier, on Linux always and on Windows in each NPU test job its pull
+        request's last NPU run did not pass on the same tree (the carried
+        push of build-and-test.yml skips the others; the nightly net of the
+        module docstring is what Windows then gets of the rest). Only a pull
+        request may test main's packages (builds); the dev-kit staging,
+        benches and swap checks are build-and-test.yml's, for a pull request
+        alone."""
         return self.pull_request or self.merge_group
 
     def keep_swap(self, swap: str, since: "Decision") -> None:
@@ -3435,7 +3571,7 @@ class Decision:
                         "developer scripts): NPU tests, HIPEP and dev-kit jobs skipped")
             if self.inert:
                 what = ([f"{MODEL_INFO} records no download reads"] if MODEL_INFO in self.inert else []) + (
-                    ["comment-only Python or engine build timings"] if set(self.inert) - {MODEL_INFO} else [])
+                    ["comment-only Python or dev-kit build timings"] if set(self.inert) - {MODEL_INFO} else [])
                 return f"{', '.join(what)}, or documentation: NPU tests skipped" + devkit
             return "documentation only: NPU tests skipped" + devkit
         return self._product_summary() + devkit
@@ -3515,6 +3651,27 @@ class Decision:
         listed = [m for m in self.test_models if m not in self.test_gpu]
         return listed + [m for m in self.new_models if m not in listed]
 
+    def models_line(self) -> list:
+        """test_models_list: the line's models in its order, each it marks
+        "(full api)" followed by FULL_API_MARK (marked)."""
+        return marked(self.test_models or (), self.test_full_api)
+
+    def models_api(self) -> list:
+        """test_models_api: models_npu, each that keeps the whole api
+        contract wherever it stands (models_full_api) followed by
+        FULL_API_MARK; none with the cap off (api_line_cap), so the XRT
+        jobs run the whole contract on every model, as without it."""
+        return marked(self.models_npu(), self.models_full_api()) if self.api_line_cap else []
+
+    def models_full_api(self) -> list:
+        """The models that keep the whole api contract wherever they stand
+        on a Test models line (test_models_api's marks, line_api_table):
+        those it marks "(full api)", those the change adds or gives new
+        weights (new_models), and those whose catalog entries it edits
+        (edited_models), whose fields (tools, thinking, vision, context)
+        are what the api suite checks."""
+        return [*self.test_full_api, *self.new_models, *sorted(self.edited_models)]
+
     def models_hipep(self) -> list:
         """test_models_hipep: the line's oga-hipep models, then those the
         change adds or gives new weights (gpu_models, hipep_models)."""
@@ -3544,6 +3701,7 @@ class Decision:
                 "one_model_families": ",".join(sorted(self.one_model_families())),
                 "kernel_models": self.kernel_models_value(),
                 "asr_full": str(self.asr_full).lower(),
+                "switch_arrival_canary": str(self.switch_arrival_canary).lower(),
                 # No product suite when no product code changed, even if the
                 # portable packages build with staged dev-kit files (whose
                 # own selection devkit_stage.py adds).
@@ -3576,8 +3734,9 @@ class Decision:
                 "panel": self.panel(),
                 # The Test models line (see the docstring): empty without one,
                 # so nothing changes for a run whose description has none.
-                "test_models_list": ",".join(self.test_models or ()),
+                "test_models_list": ",".join(self.models_line()),
                 "test_models": ",".join(self.models_npu()),
+                "test_models_api": ",".join(self.models_api()),
                 "test_models_hipep": ",".join(self.models_hipep()),
                 "test_models_source": ",".join(self.models_source()),
                 "test_models_bench": json.dumps(bench, separators=(",", ":")) if bench else "",
@@ -3849,13 +4008,15 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # and dev-kit job runs the same, beside a new model's own files
 # (drop_unchanged): a Python file's comments or formatting
 # (comment_only_python: the same syntax tree and tokens), and the measured
-# engine build seconds devkit_engine_seconds.json holds (timing_table_edit),
-# which a new engine gains a row of and by which devkit_engine_shards.py
-# only splits an every-engine build into shards and picks a smoke build's
-# engines (the fastest of each build). As files they are dev-kit CI
-# (DEVKIT_CI: every dev-kit area, a smoke build; ENGINE_BUILD_CI, the
-# timings among it: every engine), shared code (every suite and the server
-# panel), the harness or a test, so a comment edited in
+# build seconds devkit_engine_seconds.json and devkit_xclbin_seconds.json
+# hold (timing_table_edit), which a new engine or kernel build gains a row
+# of: by the engine seconds devkit_engine_shards.py only splits an
+# every-engine build into shards and picks a smoke build's engines (the
+# fastest of each build), by the kernel seconds devkit_xclbin_plan.py only
+# packs the kernel builds it planned into shards. As files they are dev-kit
+# CI (DEVKIT_CI: every dev-kit area, a smoke build; ENGINE_BUILD_CI, the
+# engine timings among it: every engine), shared code (every suite and the
+# server panel), the harness or a test, so a comment edited in
 # devkit_symbol_clash.py ran the whole tier and rebuilt every engine. On a
 # pull request, with both sides readable, they count as no change for every
 # NPU test, dev-kit and HIPEP decision (inert): nothing is built, tested or
@@ -3865,17 +4026,22 @@ def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
 # runs the NPU and HIPEP tiers whole, and the nightly every family. No merge
 # queue run builds the dev kit (build-and-test.yml's devkit-engines* and
 # devkit-xclbins* jobs), so for the dev kit their net is the push to main,
-# whose dev-kit build (devkit-engines-main) these files select (every engine
-# for the engine build CI, a smoke build for the rest of the dev-kit CI),
-# and the nightly, which builds every engine; before the merge, the CI unit
-# tests, which run on every event whatever changed (the ci-checks job has no if:;
-# test_devkit_engine_shards.py plans shards from the seconds file itself).
+# whose dev-kit builds (devkit-engines-main, devkit-xclbins-main) these
+# files select (every engine for the engine build CI, a smoke build for the
+# rest of the dev-kit CI; the kernels the product ships), and the nightly,
+# which builds every engine and kernel; before the merge, the CI unit
+# tests, which run for every change but one of documentation alone or a
+# verified swap commit's binaries (ci-checks runs on every run that is not
+# cancelled; test_devkit_engine_shards.py and test_devkit_xclbin_plan.py
+# plan shards from the seconds files themselves).
 # The internal reference scan runs on every event too, and CPU Tests on
 # every change but one of documentation or of CI files none of its jobs
 # reads (cpu-tests.yml's paths filter), so a comment is still checked there. The
 # packaging files (BUILD_ONLY: msi_smoke.py), which select no suite anyway,
 # keep their rule.
 ENGINE_SECONDS = ".github/script/ci/devkit_engine_seconds.json"
+XCLBIN_SECONDS = ".github/script/ci/devkit_xclbin_seconds.json"
+TIMING_TABLES = (ENGINE_SECONDS, XCLBIN_SECONDS)
 # PEP 263's coding declaration, on a Python file's first or second line: a
 # comment that decides how the file's bytes read (comment_only_python).
 PY_CODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
@@ -3992,23 +4158,29 @@ def comment_only_python(git, path: str) -> Optional[str]:
 
 
 def is_seconds(value) -> bool:
-    """A build time devkit_engine_seconds.json can hold: a finite number of
-    seconds, not negative (no JSON true or false)."""
+    """A build time a timing table (TIMING_TABLES) can hold: a finite number
+    of seconds, not negative (no JSON true or false)."""
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and value >= 0)
 
 
 def timing_table_edit(base_text: Optional[str], head_text: Optional[str]) -> Optional[str]:
-    """Why a change to devkit_engine_seconds.json is more than an edit of its
-    timings, or None when it is no more: both sides parse as JSON and have the
-    same shape, and differ only in seconds (is_seconds) and in the keys of a
-    map of seconds below the top (a runtime's "units": an engine added or
-    removed). A new runtime, setup or tail key, an edited _doc, a value
-    that is no longer seconds: a reason. devkit_engine_shards.py splits an
-    every-engine build by these numbers, and picks a smoke build's engines
-    by them (the fastest of each build); nothing is built from them, so
-    such an edit changes no engine, package or test, at most which engines
-    a smoke build compiles."""
+    """Why a change to a timing table (TIMING_TABLES) is more than an edit of
+    its timings, or None when it is no more: both sides parse as JSON and
+    have the same shape, and differ only in seconds (is_seconds) and in the
+    keys of a map of seconds below the top (a runtime's "units" in
+    devkit_engine_seconds.json: an engine added or removed; "builds" or
+    "shared" in devkit_xclbin_seconds.json: a kernel build, or a family
+    whose builds share a compile, which test_devkit_xclbin_plan.RealSeconds
+    checks against the Makefiles in the CI unit tests, which run for any
+    change to either). A new runtime, setup or tail key, an edited _doc, a
+    value that is no longer seconds: a reason.
+    devkit_engine_shards.py splits an every-engine build by the engine
+    seconds, and picks a smoke build's engines by them (the fastest of each
+    build); devkit_xclbin_plan.py packs the kernel builds it planned into
+    shards by the kernel seconds. Nothing is built from them, so such an
+    edit changes no engine, kernel, package or test, at most which engines
+    a smoke build compiles and which shard builds a kernel."""
     if base_text is None or head_text is None:
         return "a side cannot be read"
     try:
@@ -4036,25 +4208,26 @@ def timing_table_edit(base_text: Optional[str], head_text: Optional[str]) -> Opt
 def drop_unchanged(d: Decision, files: list[str], git) -> list[str]:
     """files without those whose change no package, test or dev-kit build
     reads on a pull request (see ENGINE_SECONDS): a timing-table edit of
-    devkit_engine_seconds.json and comment-only Python, which d then records
-    (inert, and why). Only for a pull request (_decide); without git every
-    file stays."""
+    devkit_engine_seconds.json or devkit_xclbin_seconds.json (TIMING_TABLES)
+    and comment-only Python, which d then records (inert, and why). Only for
+    a pull request (_decide); without git every file stays."""
     if git is None:
         return files
     python = sorted({f for f in files if f.endswith(".py") and not is_non_code(f) and not BUILD_ONLY.match(f)})
     if hasattr(git, "prefetch"):
-        git.prefetch(python + [f for f in files if f == ENGINE_SECONDS])
+        git.prefetch(python + [f for f in files if f in TIMING_TABLES])
     sides = python_sides(git, python)
     keep = []
     for path in files:
-        if path == ENGINE_SECONDS:
+        if path in TIMING_TABLES:
+            what, builds = ("engine", "every-engine build") if path == ENGINE_SECONDS else ("kernel", "kernel build")
             why = timing_table_edit(git.show("base", path), git.show("head", path))
             if why is None:
                 d.inert.append(path)
-                d.reasons.append(f"{path}: only engine build timings changed (timing_table_edit): on a pull "
-                                 "request no dev-kit area, every-engine build or suite for it")
+                d.reasons.append(f"{path}: only {what} build timings changed (timing_table_edit): on a pull "
+                                 f"request no dev-kit area, {builds} or suite for it")
                 continue
-            d.reasons.append(f"{path}: more than engine build timings changed ({why}): dev-kit CI as before")
+            d.reasons.append(f"{path}: more than {what} build timings changed ({why}): dev-kit CI as before")
         elif path in sides and not isinstance(sides[path], str) and python_change(*sides[path]) is None:
             d.inert.append(path)
             d.reasons.append(f"{path}: only comments or formatting changed (the same Python syntax tree and "
@@ -5592,7 +5765,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     devkit_engines is the head engines.json; None reads the checkout's.
     engine_libs is engine_library_files' answer; None reads the checkout.
     pull_request: a pull request's change or its merge queue entry's,
-    whose comment-only Python and engine build timings count as no change
+    whose comment-only Python and dev-kit build timings count as no change
     (drop_unchanged) and whose model's wiring reaches that model's families
     alone (model_wiring); both need git, and every other event decides those
     files by their paths.
@@ -5666,7 +5839,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
-    # A pull request's comment-only Python and engine build timings change
+    # A pull request's comment-only Python and dev-kit build timings change
     # nothing a build or test reads (see ENGINE_SECONDS).
     if pull_request:
         unchanged = len(d.inert)
@@ -5678,6 +5851,12 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             return d
 
     units = load_build_units(root)
+    if any(
+        (f.startswith("flm-dev-kit/aie2p-launchlib/") or "switches/" in f or f.endswith(".switches"))
+        and not is_non_code(f)
+        for f in files
+    ):
+        d.switch_arrival_canary = True
     bench = next((f for f in files if is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench
@@ -6109,6 +6288,36 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # the kernels it stages, and the suites and engines that adds). Without a
 # line every output is as it was and the test_models ones are empty.
 #
+# In the api suite, several models of one family on a line would each run
+# its whole contract, about 230 cases, mostly the same ones (#1726's four
+# gemma4e and draft models: 23 to 26 minutes of each XRT job). So the XRT
+# test jobs, which run api, run the whole contract on the first model of
+# each family on the line that the job runs, and on each later one the
+# core cases, those sensitive to the job and every case of the modules the
+# change edits (one of the nightly's api list, whose every case runs
+# within a day, runs the response shape module and the edited ones), draft
+# models aside (a base_model: each pairs a target of its own with its
+# drafter, in any draft family, TWO_DRAFTER_FAMILIES' too): npu_test
+# plan.py API_LINE_FULL_MARK, from test_models_api. The order is the
+# author's: list first the model the change targets. A model the line
+# marks "(full api)" keeps the whole contract wherever it stands,
+#
+#     Test models: qwen3.5:2b, qwen3.5:4b (full api), qwen3.5:9b (full api)
+#
+# (#1708 listed 2b first and fixed 4b and 9b), and so does one the change
+# adds, gives new weights or whose catalog entry it edits
+# (models_full_api). Every other suite tests each listed model as before.
+# The report names, family by family, the models that run the whole
+# contract and the capped ones (line_api_table), and so do the changes
+# job's log and a notice it prints for each such family, which the run's
+# checks show while its test jobs still run (the comment waits for the
+# whole run); each then says, in one line, how to keep a later model's
+# whole contract: "(full api)" after it, shown on the run's own line
+# (FULL_API_HOW, full_api_how).
+# --api-line-cap off (the repository variable CI_API_LINE_CAP) turns the
+# cap off: test_models_api is empty and every listed model runs the whole
+# contract, as before.
+#
 # The changes job reads the description through the API when the run starts
 # (a re-run replays the event that started the run, and the event's copy of
 # the description is the old one), into a file (--pr-body-file): it is
@@ -6120,8 +6329,10 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # in after a blank line (a list item's paragraph indented as much counts as
 # code too: models_line_tags errs on the side of no line, the usual
 # selection). Its tags are split on commas and white space and stripped of
-# the punctuation around them. Every such line counts, in order, without
-# repeats. The changes job of every pull request and merge queue entry reads
+# the punctuation around them; "(full api)" after a tag marks it
+# (TEST_MODELS_FULL_API), and one after no tag is an error. Every such line
+# counts, in order, without repeats (a tag marked once is marked). The
+# changes job of every pull request and merge queue entry reads
 # the description, line or none, so reading it takes time linear in its
 # length, whatever it holds. Each tag must be a model of the head's
 # src/model_list.json (whatever its case) that a test runner runs (an NPU
@@ -6136,9 +6347,10 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
 # each pull request run tested (TEST_MODELS_RECORD: the run, and its attempt
 # that completed), and an entry with a list waits for the record of its
 # pull request's last run on its head and fails when there is none or the
-# lists differ (--test-models-guard, models_line_guard). A verified dev-kit
-# swap's run tests nothing and records the list of the run whose verdict it
-# carries.
+# lists differ, in their order or their (full api) marks too, which pick
+# what api runs on each model (--test-models-guard, models_line_guard). A
+# verified dev-kit swap's run tests nothing and records the list of the run
+# whose verdict it carries.
 #
 # The line: quote markers, a list bullet, then decoration (bold, italics,
 # code, strike-through) and white space around the key and its colon. A run
@@ -6163,6 +6375,16 @@ TEST_MODELS_SPLIT = re.compile(r"[,\s]+")
 # A tag: a token from its first letter or digit to its last, without the
 # punctuation around it (a quote, brackets, a full stop).
 TEST_MODELS_TAG = re.compile(r"[A-Za-z0-9](?:.*[A-Za-z0-9])?")
+# The mark of a tag whose model keeps the whole api contract wherever it
+# stands on the line: "(full api)" after it, in any case, with white space,
+# a hyphen or an underscore (or nothing) between the words. Each part of
+# the pattern takes a character no other part next to it does, so a line
+# is split by it in time linear in its length. FULL_API_MARK is how
+# test_models_list, test_models_api and the comment's record write it
+# after the model (npu_test plan.py API_LINE_FULL_MARK; test_models_line.py
+# keeps the two equal): no model id has a "+" (MODEL_ID).
+TEST_MODELS_FULL_API = re.compile(r"\(\s*full[\s_-]*api\s*\)", re.IGNORECASE | re.ASCII)
+FULL_API_MARK = "+api"
 # How many unknown tags a message names (the rest are counted).
 TEST_MODELS_SHOWN = 10
 # The models-from-source jobs' own models (build-and-test.yml
@@ -6199,6 +6421,13 @@ SUITE_PR_MODELS = {
 }
 PANEL_ASR_SPEECH = ("gemma4-it:e4b", "gemma4-it:12b")
 STAND_IN_SUITES = ("api", "prefix_cache")
+# npu_test plan.py SUITE_MODELS["api"]["full"], the nightly's api list, whose
+# every case runs within a day: a Test models line's later model of a family
+# among them runs only the response shape module and the edited ones in
+# api, any other its core cases (line_api_table; test_models_line.py keeps
+# the two equal).
+NIGHTLY_API_MODELS = ("qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
+                      "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b")
 # The draft package of a family of two kinds of drafter
 # (TWO_DRAFTER_FAMILIES) that holds this is an MTP assistant
 # (load_mtp_assistant); one without it, a DFlash draft (drafter_kind).
@@ -6208,13 +6437,15 @@ MTP_DRAFT_FILE = "mtp_weight.q4nx"
 # pull request run it reports tested, on a line of its own: the run and
 # the attempt of it that completed (a re-run of failed jobs is the same
 # run's next attempt, and keeps the changes job that read the line), and
-# the models, none for a run with no line. A run that tested nothing for a
-# verified dev-kit swap (swap_verified) records the list of the run whose
-# verdict it carries, the previous record's (models_line_comment).
+# the models in the line's order, each it marks (full api) followed by
+# FULL_API_MARK (test_models_list), none for a run with no line. A run that
+# tested nothing for a verified dev-kit swap (swap_verified) records the
+# list of the run whose verdict it carries, the previous record's
+# (models_line_comment).
 TEST_MODELS_MARKER = "<!-- flm-test-models -->"
 TEST_MODELS_BOT = "github-actions[bot]"
 TEST_MODELS_RECORD = re.compile(r"^<!-- flm-test-models-record head=([0-9a-f]{40}) run=([0-9]+) "
-                                r"attempt=([0-9]+) models=([A-Za-z0-9._:,-]*) -->$", re.MULTILINE)
+                                r"attempt=([0-9]+) models=([A-Za-z0-9._:,+-]*) -->$", re.MULTILINE)
 # How long a merge queue entry waits for the record of its pull request's
 # last run on its head (posted when that run completes), and how often it
 # looks.
@@ -6274,6 +6505,7 @@ TEST_MODELS_ERRORS = {
     "unknown": "a tag of it is no model of src/model_list.json",
     "unrunnable": "a model of it runs on no NPU a test runner has",
     "empty": "a line of it names no model",
+    "mark": "a (full api) mark of it follows no model",
 }
 
 
@@ -6307,18 +6539,29 @@ def markdown_line(line: str) -> tuple[bool, int, str]:
 
 
 def models_line_tags(body: str) -> Optional[list]:
+    """The tags of a description's Test models lines, in order, without
+    repeats; None when it has none (models_line_marked_tags, without the
+    marks)."""
+    items = models_line_marked_tags(body)
+    return None if items is None else [tag for tag, _ in items]
+
+
+def models_line_marked_tags(body: str) -> Optional[list]:
     """The tags of a description's Test models lines (TEST_MODELS_LINE), in
-    order, without repeats; None when it has none. A line that names none
-    raises ModelsLineError. A line in an HTML comment or a code block does
-    not count. Code is a fenced block (TEST_MODELS_FENCE, at any indentation
-    and after quote markers; a block a quote opened ends with the quote, at
-    a line without markers; a closing fence is the opening one's kind and at
-    least its length, indented at most three columns further), or a line
-    indented four columns or more after a blank line or another such line,
-    which is CommonMark's indented code block outside a list, and a list
-    item's paragraph inside one: this reads it as code too, and so no line,
-    the usual selection, rather than a line its author did not mean. Linear
-    in the length of the body (TEST_MODELS_LINE)."""
+    order, without repeats, each with whether a "(full api)" after it marks
+    it (TEST_MODELS_FULL_API; at any of its places): [(tag, marked)]; None
+    when it has none. A line that names none, or a mark that follows no tag
+    of its line, raises ModelsLineError. A line in an HTML comment or a code
+    block does not count. Code is a fenced block (TEST_MODELS_FENCE, at any
+    indentation and after quote markers; a block a quote opened ends with
+    the quote, at a line without markers; a closing fence is the opening
+    one's kind and at least its length, indented at most three columns
+    further), or a line indented four columns or more after a blank line or
+    another such line, which is CommonMark's indented code block outside a
+    list, and a list item's paragraph inside one: this reads it as code
+    too, and so no line, the usual selection, rather than a line its author
+    did not mean. Linear in the length of the body (TEST_MODELS_LINE,
+    TEST_MODELS_FULL_API)."""
     text = body.replace("\r\n", "\n").replace("\r", "\n")
     text = TEST_MODELS_HIDDEN.sub(lambda m: "\n" * m.group(0).count("\n"), text)
     rests: list = []
@@ -6352,15 +6595,27 @@ def models_line_tags(body: str) -> Optional[list]:
             rests.append(m.group("rest"))
     if not rests:
         return None
-    tags: list = []
+    items: dict = {}
     for rest in rests:
-        found = [m.group(0) for m in (TEST_MODELS_TAG.search(token) for token in TEST_MODELS_SPLIT.split(rest)) if m]
+        found: list = []
+        # The text between the marks: each mark is the last tag's before it.
+        pieces = TEST_MODELS_FULL_API.split(rest)
+        for i, piece in enumerate(pieces):
+            tags = [m.group(0) for m in (TEST_MODELS_TAG.search(token) for token in TEST_MODELS_SPLIT.split(piece))
+                    if m]
+            followed = i < len(pieces) - 1
+            if followed and not tags:
+                raise ModelsLineError("Test models: a \"(full api)\" of the description follows no model on its "
+                                      "line; write it after the model whose whole api contract runs, as in \"Test "
+                                      "models: qwen3.5:2b, qwen3.5:4b (full api)\"", "mark")
+            found += [(tag, followed and n == len(tags) - 1) for n, tag in enumerate(tags)]
         if not found:
             raise ModelsLineError("Test models: a line of the description names no model; write "
                                   "\"Test models: <model>, <model>\" with models of src/model_list.json, or "
                                   "delete the line for the usual selection", "empty")
-        tags += found
-    return list(dict.fromkeys(tags))
+        for tag, mark in found:
+            items[tag] = items.get(tag, False) or mark
+    return list(items.items())
 
 
 def check_line_models(tags: list, catalog: dict[str, dict]) -> list:
@@ -6404,27 +6659,115 @@ def apply_models_line(d: Decision, body: Optional[str], head_catalog_text: Optio
     """The pull request's Test models line (see TEST_MODELS_LINE), body its
     description as the API gave it (None: not read), on a pull request or
     its merge queue entry (Decision.pr_selection): d.test_models, the
-    catalog models it names, and d.test_gpu, those of them the oga-hipep
-    backend runs. Nothing without a line or off those events. Raises
-    ModelsLineError for a line CI cannot use. After the event and the swap
-    commit are known: main and ci_select.py's finish call it alike, so the
-    two selectors agree."""
+    catalog models it names, d.test_gpu, those of them the oga-hipep
+    backend runs, and d.test_full_api, those it marks "(full api)". Nothing
+    without a line or off those events. Raises ModelsLineError for a line
+    CI cannot use. After the event and the swap commit are known: main and
+    ci_select.py's finish call it alike, so the two selectors agree."""
     if body is None or not d.pr_selection():
         return
-    tags = models_line_tags(body)
-    if tags is None:
+    items = models_line_marked_tags(body)
+    if items is None:
         return
     catalog = load_catalog(head_catalog_text)
-    models = check_line_models(tags, catalog)
+    models = check_line_models([tag for tag, _ in items], catalog)
+    lower = {m.lower(): m for m in catalog}
+    full = {tag if tag in catalog else lower[tag.lower()] for tag, mark in items if mark}
     d.test_models = models
     d.test_gpu = [m for m in models if runs_on_gpu(m, catalog[m])]
+    d.test_full_api = [m for m in models if m in full]
     added = d.models_added()
-    d.reasons.append("the description's Test models line names " + ", ".join(models)
+    d.reasons.append("the description's Test models line names " + shown_tokens(d.models_line())
                      + (f", and {', '.join(added)} come{'s' if len(added) == 1 else ''} with new weights"
                         if added else "")
                      + ": every test job tests those of them it runs, as its models and required models, and "
-                       "nothing else (test_models); the usual selection only decides what of it the report says "
-                       "no listed model covers")
+                       "nothing else (test_models), "
+                     + ("but in api the later models of a family run a part of its contract (test_models_api)"
+                        if d.api_line_cap else
+                        "every case of api too (the api line cap is off: --api-line-cap, CI_API_LINE_CAP)")
+                     + "; the usual selection only decides what of it the report says no listed model covers")
+
+
+def marked(models: Iterable[str], full: Iterable[str]) -> list:
+    """models, each of full followed by FULL_API_MARK: the form of
+    test_models_list, test_models_api and the comment's record."""
+    full = set(full)
+    return [m + FULL_API_MARK if m in full else m for m in models]
+
+
+def shown_tokens(tokens: Iterable[str]) -> str:
+    """Models in the form of test_models_list (marked) as a message shows
+    them: a marked one followed by " (full api)", as the line writes it."""
+    return ", ".join(t[:-len(FULL_API_MARK)] + " (full api)" if t.endswith(FULL_API_MARK) else t for t in tokens)
+
+
+def line_api_table(models: Iterable[str], full: Iterable[str], catalog: dict[str, dict]) -> list:
+    """What the api suite runs on the models of a Test models line
+    (npu_test plan.py line_api_caps, which each XRT test job applies among
+    the models it runs, so a family whose first model a job cannot run
+    keeps the whole contract on the next there): of models (models_npu, in
+    the line's order), the chat models (model_suites) of each family but
+    the draft models (a base_model, TWO_DRAFTER_FAMILIES' among them), the
+    first of which and those in full (Decision.models_full_api: marked
+    (full api), new or edited) run the whole contract; each later one the
+    core cases ("core"), or one of NIGHTLY_API_MODELS only the response
+    shape module ("shape"), with the changed modules either way.
+    [{"family", "full", "core", "shape"}], for the families with a capped
+    model, in the line's order."""
+    full = set(full)
+    rows: dict = {}
+    for model in models:
+        entry = catalog.get(model)
+        if entry is None or runs_on_gpu(model, entry) or "api" not in model_suites(entry):
+            continue
+        name = family_of(entry)
+        if not name or name in TWO_DRAFTER_FAMILIES or entry.get("base_model"):
+            continue
+        row = rows.get(name)
+        if row is None:
+            rows[name] = {"family": name, "full": [model], "core": [], "shape": []}
+        elif model in full:
+            row["full"].append(model)
+        else:
+            row["shape" if model in NIGHTLY_API_MODELS else "core"].append(model)
+    return [row for row in rows.values() if row["core"] or row["shape"]]
+
+
+# How the report, the changes job's log and its notice of each family with a
+# capped model tell an author to keep a later model's whole api contract
+# (#1739's review: a later model runs the core cases even when a changed
+# kernel loads in it alone): the "(full api)" mark after it on the line
+# (TEST_MODELS_FULL_API), shown on the run's own line (full_api_how).
+FULL_API_HOW = ("To keep a later model's whole api contract (the one the change targets, or the only one a changed "
+                "kernel loads in), write {mark} after it on the line, as in {line}.")
+
+
+def full_api_example(tokens: Iterable[str], rows: Iterable[dict]) -> str:
+    """The Test models line as its author writes it ("Test models: a, b
+    (full api)"), tokens (in the form of test_models_list: in its order,
+    each it marks followed by FULL_API_MARK) with the first model rows cap
+    (line_api_table's core and shape, in the line's order) marked too, so
+    that one runs its whole api contract; "" when rows cap none of tokens.
+    Model ids alone, besides the key and the marks."""
+    tokens = list(tokens)
+    capped = {m for row in rows for m in (*row["core"], *row["shape"])}
+    first = next((t for t in tokens if t in capped), None)
+    if first is None:
+        return ""
+    return "Test models: " + shown_tokens(t + FULL_API_MARK if t == first else t for t in tokens)
+
+
+def full_api_how(tokens: Iterable[str], rows: Iterable[dict], code: bool = False) -> str:
+    """FULL_API_HOW on the run's own line (full_api_example of tokens and
+    rows), the mark and the line in code spans for Markdown (code), or in
+    quotes and plain for a log line and a notice; "" when rows cap none of
+    tokens."""
+    example = full_api_example(tokens, rows)
+    if not example:
+        return ""
+    if code:
+        return FULL_API_HOW.format(mark="`(full api)`", line=f"`{example}`")
+    return FULL_API_HOW.format(mark='"(full api)"', line=example)
 
 
 def rebuilt_engines(engines: Optional[DevkitEngines], family: str, built: Optional[set]) -> list:
@@ -6524,13 +6867,15 @@ def suite_items(suites: Iterable[str], panel: str, asr_full: bool, tested: set, 
 
 def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[DevkitEngines]) -> dict:
     """The report of a run with a Test models line: the line's models
-    (list), those added for their new weights (added), what each test job
-    tests with it (jobs: the NPU test jobs, Test Windows HIPEP, the
-    models-from-source jobs, the benches) and whether it runs (runs), and
-    the items: what the change reaches that the usual selection tests and no
-    model the jobs test covers, each with the smallest model a runner runs
-    that would (cover, by download_size), or the models a panel, a suite of
-    its own, the HIPEP smoke test or the models-from-source jobs would run.
+    (list), those it marks "(full api)" (full_api), those added for their
+    new weights (added), what each test job tests with it (jobs: the NPU
+    test jobs, Test Windows HIPEP, the models-from-source jobs, the
+    benches) and whether it runs (runs), what api runs on the models of a
+    family with several (api_line: line_api_table), and the items: what
+    the change reaches that the usual selection tests and no model the
+    jobs test covers, each with the smallest model a runner runs that
+    would (cover, by download_size), or the models a panel, a suite of its
+    own, the HIPEP smoke test or the models-from-source jobs would run.
 
     A listed model is tested when it loads: an NPU one in a suite of its
     kind the change selects (listed_suites; any while the dev kit may stage
@@ -6636,16 +6981,23 @@ def models_line_report(d: Decision, catalog: dict[str, dict], engines: Optional[
                 add("untested", model, [], ["hipep"])
         elif model not in tested and not d.devkit_stage():
             add("untested", model, [], ["kind" if product else "npu"])
+    # The api suite's cap on a family's later models (line_api_table), when
+    # the XRT jobs may run api: the change selects it, or the dev kit
+    # stages and devkit_stage.py may add it; none with the cap off.
+    api = ((product and "api" in suites) or d.devkit_stage()) and d.api_line_cap
     # A verified dev-kit swap (skip_for_swap) builds and tests nothing: its
     # verdict is the run's that tested the commit the swap was made on, and
     # so is the list the comment records for it (carried).
     return {"version": 1, "source": "changes", "list": list(d.test_models or ()), "added": d.models_added(),
+            "full_api": list(d.test_full_api),
             "jobs": {"npu": d.models_npu(), "hipep": d.models_hipep(), "source": d.models_source(),
                      "bench": d.models_bench()},
             "runs": {"npu": bool(product or d.devkit_stage()), "hipep": d.runs_hipep(),
                      "source": bool(d.run_tests and d.source_build), "bench": d.bench()},
             "bench_picks": list(d.bench_models() or ()) if d.bench() else [],
             "carried": d.swap_verified,
+            "api_line": line_api_table(d.models_npu(), d.models_full_api(), catalog)
+            if api and not d.swap_verified else [],
             "items": [] if d.swap_verified else items}
 
 
@@ -6700,6 +7052,18 @@ def check_models_report(data, source: str) -> dict:
         if not isinstance(carried, bool):
             raise ValueError("carried is not true or false")
         out["carried"] = carried
+        # Neither in the report of a branch from before the api cap.
+        out["full_api"] = _ids(data.get("full_api", []), 100)
+        api_line = data.get("api_line", [])
+        if not isinstance(api_line, list) or len(api_line) > 100:
+            raise ValueError("api_line is no list of at most 100 families")
+        out["api_line"] = []
+        for row in api_line:
+            if (not isinstance(row, dict) or set(row) != {"family", "full", "core", "shape"}
+                    or not isinstance(row["family"], str) or not REPORT_NAME.fullmatch(row["family"])):
+                raise ValueError(f"a malformed api_line row: {str(row)[:80]!r}")
+            out["api_line"].append({"family": row["family"],
+                                    **{key: _ids(row[key], 100) for key in ("full", "core", "shape")}})
     items = data.get("items")
     if not isinstance(items, list) or len(items) > 500:
         raise ValueError("no list of at most 500 items")
@@ -6721,6 +7085,20 @@ def _code(names: Iterable[str], limit: int = 0) -> str:
     shown = names[:limit] if limit else names
     more = f" and {len(names) - len(shown)} more" if len(shown) < len(names) else ""
     return ", ".join(f"`{n}`" for n in shown) + more
+
+
+def _code_tokens(tokens: Iterable[str]) -> str:
+    """Models in the form of test_models_list (marked: a record's, checked
+    by TEST_MODELS_RECORD, or a report's) in code spans, each marked one
+    followed by "(full api)"."""
+    return ", ".join(f"`{t[:-len(FULL_API_MARK)]}` (full api)" if t.endswith(FULL_API_MARK) else f"`{t}`"
+                     for t in tokens)
+
+
+def report_tokens(report: dict) -> list:
+    """A changes report's list in the form of test_models_list: in its
+    order, each model it marks (full api) followed by FULL_API_MARK."""
+    return marked(report.get("list", []), report.get("full_api", ()))
 
 
 def item_text(item: dict) -> str:
@@ -6784,7 +7162,7 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
             return f"| {what} | {state} |"
 
         out += ["| | Models |", "|---|---|",
-                f"| Listed | {_code(report['list'])} |",
+                f"| Listed | {_code_tokens(report_tokens(report))} |",
                 f"| Added for their new weights | {_code(report['added']) or 'none'} |",
                 job("npu", "NPU test jobs (Linux, Windows; XRT, HRX)"),
                 job("hipep", "Test Windows HIPEP")]
@@ -6797,6 +7175,21 @@ def render_models_report(report: Optional[dict], staged: Optional[dict] = None) 
             out.append(f"| Dev-kit benches (when on) | {_code(report['jobs']['bench']) or 'none'}"
                        + (f" of the picks {_code(picks)}" if picks else "") + " |")
         out.append("")
+        if report.get("api_line") and report["runs"]["npu"]:
+            # line_api_table: what api runs on each family's models, and
+            # how to keep a capped one's whole contract, on this line.
+            how = full_api_how(report_tokens(report), report["api_line"], code=True)
+            out += ["**api on a family's later models.** The XRT test jobs run the whole api contract on the first "
+                    "model of each family on the line that the job runs, on a model the line marks `(full api)`, on "
+                    "one the change adds or whose catalog entry it edits, and on every draft model; on the family's "
+                    "later models, the core cases, those sensitive to the job and the modules the change edits (on "
+                    "one of the nightly's api list, whose every case runs within a day, `test_response_shape` and "
+                    "the edited modules). Family by family:", "",
+                    "| Family | Whole contract | Core cases | Response shape |", "|---|---|---|---|",
+                    *(f"| `{row['family']}` | {_code(row['full'])} | {_code(row['core']) or 'none'} | "
+                      f"{_code(row['shape']) or 'none'} |" for row in report["api_line"][:100]), ""]
+            if how:
+                out += [how, ""]
     # One row per what and subject, both reports' items merged: one reason
     # per kind (the vias of its items together), and the models that would
     # cover them.
@@ -6842,14 +7235,17 @@ def models_line_comment(changes_report: Optional[dict], devkit_report: Optional[
     the run tested (TEST_MODELS_RECORD; none without a line, or when the
     line could not be used; for a verified dev-kit swap's run, carried, the
     one previous, the text of the comment it replaces, records), and
-    render_models_report's text. The reports must be check_models_report's;
-    run_id, run_attempt and head_sha come from the workflow_run event."""
+    render_models_report's text. The record holds the list as
+    test_models_list does: in its order, each model it marks (full api)
+    followed by FULL_API_MARK (report_tokens). The reports must be
+    check_models_report's; run_id, run_attempt and head_sha come from the
+    workflow_run event."""
     run = re.sub(r"\D", "", run_id)
     attempt = re.sub(r"\D", "", run_attempt) or "1"
     head = re.sub(r"[^0-9a-f]", "", head_sha.lower())
     if not run or not SHA.match(head):
         raise ValueError("no run id or head commit")
-    listed = changes_report.get("list", []) if changes_report else []
+    listed = report_tokens(changes_report) if changes_report else []
     carried = bool(changes_report and changes_report.get("carried"))
     if carried:
         listed = (comment_record(previous) or {}).get("models", [])
@@ -6866,22 +7262,23 @@ def models_line_comment(changes_report: Optional[dict], devkit_report: Optional[
         lines += [f"{name} for `{head[:10]}`:", "", render_models_report(changes_report)]
         return "\n".join(lines)
     if carried:
-        tested = f"tested {_code(listed)}" if listed else "tested no Test models list"
+        tested = f"tested {_code_tokens(listed)}" if listed else "tested no Test models list"
         lines += [f"{name} for `{head[:10]}` built and tested nothing: its head is a verified dev-kit swap "
                   "commit, or carries the verdict of one, which is the verdict of the run that tested the commit "
                   f"the swap was made on. So this records the list of the run recorded here before it: that run "
                   f"{tested}."]
-        if sorted(changes_report["list"]) != sorted(listed):
-            lines += ["", f"The description now names {_code(changes_report['list'])}, which no run of this "
-                          "pull request tested on these binaries: the merge queue fails an entry with that list. "
-                          "Set the line back, or push a commit whose run tests the new list."]
+        now = report_tokens(changes_report)
+        if now != listed:
+            lines += ["", f"The description now names {_code_tokens(now)}, which no run of this pull request "
+                          "tested on these binaries (in this order, with these marks): the merge queue fails an "
+                          "entry with that list. Set the line back, or push a commit whose run tests the new list."]
         return "\n".join(lines) + "\n"
     lines += [f"{name} for `{head[:10]}` tested the models the description's **Test models** line names, and "
               "those the change gives new weights, in the suites the change reaches, instead of the usual "
               "selection:", "", render_models_report(changes_report, devkit_report),
               "The merge queue tests the list the description names then, and fails when it differs from the one "
-              "this run tested: after editing the line, re-run this pull request's checks (Re-run all jobs, or a "
-              "push) before queueing it."]
+              "this run tested, in its order or its (full api) marks too: after editing the line, re-run this pull "
+              "request's checks (Re-run all jobs, or a push) before queueing it."]
     return "\n".join(lines) + "\n"
 
 
@@ -6941,16 +7338,19 @@ def pr_last_run(api, head: str) -> tuple[Optional[dict], str]:
 
 def models_line_guard(api, queue_ref: str, models: list, wait: float = TEST_MODELS_WAIT,
                       pause: float = TEST_MODELS_PAUSE, sleep=time.sleep, clock=time.monotonic) -> Optional[str]:
-    """Why a merge queue entry whose Test models line names models cannot
-    test them, or None when it can: the pull request its queue ref names
-    (QUEUE_REF; its head from the API, as the ref holds the entry's base)
-    must have a Test models comment whose record (models_line_record) is of
-    its last run on that head (pr_last_run: that run, and the attempt of it
-    that completed last) and holds the same models, in any order. The
-    comment is updated when that run completes, so an entry queued at once
-    waits up to wait seconds for it, looking every pause seconds; an older
-    record (an earlier run's, or the same run's before a re-run) is not
-    that run's list."""
+    """Why a merge queue entry whose Test models line names models (in the
+    form of test_models_list: in its order, each it marks (full api)
+    followed by FULL_API_MARK) cannot test them, or None when it can: the
+    pull request its queue ref names (QUEUE_REF; its head from the API, as
+    the ref holds the entry's base) must have a Test models comment whose
+    record (models_line_record) is of its last run on that head
+    (pr_last_run: that run, and the attempt of it that completed last) and
+    holds the same models in the same order with the same marks, which
+    pick the model of each family whose whole api contract runs
+    (line_api_table). The comment is updated when that run completes, so
+    an entry queued at once waits up to wait seconds for it, looking every
+    pause seconds; an older record (an earlier run's, or the same run's
+    before a re-run) is not that run's list."""
     lead = "the test list changed after the last PR run; re-run the PR"
     m = QUEUE_REF.match(queue_ref or "")
     if not m:
@@ -6985,11 +7385,12 @@ def models_line_guard(api, queue_ref: str, models: list, wait: float = TEST_MODE
                 f"{record['attempt']}) on {record['head'][:10]}, not its last run on its head {head[:10]}, run "
                 f"{last['id']} (attempt {last['attempt']}); re-run the Test models comment run of that run if it "
                 "failed, or re-run its checks, then queue it again")
-    if sorted(record["models"]) != sorted(models):
+    if record["models"] != list(models):
         return (f"{lead}: run {record['run']} of pull request #{number} tested "
-                + (", ".join(record["models"]) if record["models"] else "with no Test models line")
-                + f", and its description now names {', '.join(models)}; re-run its checks with the line as it is "
-                "now, then queue it again")
+                + (shown_tokens(record["models"]) if record["models"] else "with no Test models line")
+                + f", and its description now names {shown_tokens(models)} (the order and the (full api) marks "
+                "count: they pick the models that run the whole api contract); re-run its checks with the line as "
+                "it is now, then queue it again")
     return None
 
 
@@ -7064,11 +7465,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="With a Test models line: write its report (models_line_report: the models each job "
                              "tests, and what of the usual selection no listed model covers) to this file, as "
                              "JSON, for the pull request's Test models comment (test-models-comment.yml).")
+    parser.add_argument("--api-line-cap", choices=("on", "off"), default="on",
+                        help="With a Test models line, whether the XRT jobs' api suite runs only a part of its "
+                             "contract on a family's later models (on, the default; test_models_api, "
+                             "line_api_table), or the whole contract on every model, as before the cap (off: "
+                             "test_models_api is empty and the report shows no cap). The repository variable "
+                             "CI_API_LINE_CAP, through detect-changes.")
     parser.add_argument("--test-models-guard", default=None, metavar="MODELS",
                         help="Only check, for a merge queue entry (--queue-ref) whose Test models line names "
-                             "MODELS (comma-separated: test_models_list), that its pull request's run on its head "
-                             "tested the same list, as that pull request's Test models comment records it "
-                             "(models_line_guard): exit 1 when it did not.")
+                             "MODELS (comma-separated, in its order, marked: test_models_list), that its pull "
+                             "request's run on its head tested the same list, as that pull request's Test models "
+                             "comment records it (models_line_guard): exit 1 when it did not.")
     parser.add_argument("--test-models-comment", type=Path, default=None, metavar="DIR",
                         help="Only print the Test models comment, {\"body\": ...} as JSON, for the reports a "
                              "Build and Test run uploaded (DIR/changes/report.json, DIR/devkit/report.json), with "
@@ -7094,7 +7501,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if why:
             print(f"::error title=Test models::{why}")
             return 1
-        print(f"Test models: the pull request's run on its head tested the same list ({', '.join(models)})")
+        print(f"Test models: the pull request's run on its head tested the same list ({shown_tokens(models)})")
         return 0
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
@@ -7134,6 +7541,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     decision.pull_request = args.event == "pull_request"
     decision.merge_group = args.event == "merge_group"
     decision.push = args.event == "push"
+    decision.api_line_cap = args.api_line_cap == "on"
     if args.swap_verified == "true":
         decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
@@ -7216,6 +7624,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         report = models_line_report(decision, load_catalog(head_catalog), devkit_engines)
         for item in report["items"]:
             print(f"changes: Test models: not covered: {render_item(item)}")
+        tokens = report_tokens(report)
+        for row in report["api_line"]:
+            text = (f"api on the {row['family']} family: the whole contract on {', '.join(row['full'])}"
+                    + (f"; core cases on {', '.join(row['core'])}" if row["core"] else "")
+                    + (f"; the response shape on {', '.join(row['shape'])}" if row["shape"] else ""))
+            print(f"changes: Test models: {text}")
+            # An annotation too: the run's checks show it while the NPU jobs
+            # still run, where the pull request's comment comes only when the
+            # whole run completes. It says how to keep the whole contract of
+            # this family's first capped model, on the run's own line.
+            how = full_api_how(tokens, [row])
+            data = f"{text}.{' ' + how if how else ''}".replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::notice title=Test models::{data}")
+        how = full_api_how(tokens, report["api_line"])
+        if how:
+            print(f"changes: Test models: {how[:1].lower()}{how[1:]}")
         if args.test_models_report is not None:
             write_models_report(args.test_models_report, report)
         if summary:

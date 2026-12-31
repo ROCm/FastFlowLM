@@ -302,6 +302,13 @@ free); `Session` passes it, other hosts use `xrt/packets.hpp`. Reset and rerun k
     floorplan (~330 ops); the same end state, which the check compares.
 - Words the runtime sequence writes too (an RTP lock) go by TXN after the chains: a packet still in flight
   could land after the sequence's write.
+- **Arrival wait before restoring routes:** `Sync` only says the shim DMA has sent the last word of a chain,
+  not that every packet has reached its tile's `TILE_CTRL`. Before the first chain, `CtrlPktStrategy` zeroes
+  an unused lock on each tile that receives packets; the last chain appends a packet writing a marker (`42`)
+  to that lock; after the last `Sync`, `MaskPoll` waits for every marker and `Write32` clears it back to `0`
+  before toggled routes are turned back. `ctrlpkt_check.hpp` enforces that no lane route is restored before
+  every tile's arrival marker has been polled. `tools/patch_switches.py` and `tests/test_patch_switches.py`
+  can patch and verify existing `.switches` files on the host.
 - A column without a lane, or without enough free shim BDs, loads by TXN writes; so does every column of a
   kernel whose sequence uses all five kernel arguments.
 - `memtile_data` (default off): mem-tile data by packet too. `starts_by_packet` (default on): DMA and core

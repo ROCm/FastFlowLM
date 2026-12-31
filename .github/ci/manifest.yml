@@ -5,10 +5,12 @@
 #
 # Read by .github/script/ci/ci_select.py, which runs in shadow beside
 # changes.py in Build and Test's changes job: it gives the same outputs from
-# these rules, and its step summary shows where the two differ. No job
-# reads its answer yet, so a change to this file alone runs the CI unit
-# tests only (changes.py OUTSIDE_BUILD_AND_TEST; rules[] below says the
-# same). Until the cutover, changes.py is frozen except for bug fixes: a new
+# these rules, and its step summary shows where the two differ. Of its
+# answer only the Windows overlay's is read, by the NPU scope
+# (npu_scope.py), which cuts nothing on a run that changes this file or the
+# selector (its decider rule), so a change to this file alone runs the CI
+# unit tests only (changes.py OUTSIDE_BUILD_AND_TEST; rules[] below says
+# the same). Until the cutover, changes.py is frozen except for bug fixes: a new
 # rule goes here, and test_select.py's golden replay of the last 100 merged
 # pull requests shows what it changes.
 #
@@ -22,8 +24,8 @@
 #           the dev-kit link inputs. A change's answer is the union over
 #           its files.
 #   overlays.windows: pure-Windows paths and the hunk detector
-#           (platform_hunks.py) for the "windows" output; it adds and never
-#           replaces.
+#           (platform_hunks.py) for the "windows" and "windows_variants"
+#           outputs; it adds and never replaces.
 #
 # The YAML is a subset (ci_select.parse_yaml): block mappings, flow lists
 # and mappings (which may span lines), quoted strings. Quote every glob.
@@ -104,20 +106,31 @@ rules:
   - {paths: ["docker/aie-build*", "flm-dev-kit/FLM_Xclbin/toolchain.lock", ".github/workflows/devkit-aie-image.yml"],
      impact: kernel-image}
 
-  # The manifest selector in shadow: its answer is read by no job yet.
+  # The manifest selector in shadow: only its Windows answer is read, by the
+  # NPU scope, which cuts nothing for a change to these (its decider rule).
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
   # The carried verdict in shadow: Build and Test's carry-verdict job runs
   # main's copy, never the pull request's, and no job reads its answer.
   - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
+  # The carried push and the nightly net: no pull request's or merge queue
+  # entry's run runs it. A push to main runs main's copy before the push,
+  # the nightly and summary main's own, and any failure of it skips nothing.
+  - {paths: [".github/script/ci/push_carry.py"], impact: ci-unit}
+  # The HIPEP full-tier cadence: no pull request's or merge queue entry's
+  # run runs it. The nightly and a release run their own copy, and any
+  # failure of it runs the STX Halo's full tier.
+  - {paths: [".github/script/ci/hipep_cadence.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
   # a new script/ci file matches no rule until someone says which kind it is.
   - {paths: [".github/script/ci/test_*.py", ".github/script/ci/check_internal_refs.py",
              ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
-             ".github/script/ci/mq_sweep.py",
+             ".github/script/ci/mq_sweep.py", ".github/script/ci/{run_unit_tests.py,unit_test_seconds.json}",
+             ".github/script/ci/ci_checks_scope.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
+             ".github/script/ci/swap_gate.py",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
@@ -145,7 +158,9 @@ rules:
              ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}"], impact: packaging}
 
   # CI that Build and Test runs (what changes.py's build_and_test_closure
-  # finds today, written out).
+  # finds today, written out). early_exit.py, the NPU start gate, runs in
+  # every NPU test job of a pull request, its own copy: a change to it runs
+  # them.
   - {paths: [".github/hipep-machines.json", ".github/script/ci/hipep_machines.py"], impact: gpu}
   - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1"], impact: win-deps}
   - {paths: [".github/workflows/{build-and-test,lin-build,win-build,devkit-engines,devkit-xclbins}.yml",
@@ -157,8 +172,8 @@ rules:
              ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
-             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
-             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
+             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json,devkit_xclbin_seconds.json}",
+             ".github/script/ci/{early_exit,package_plan,reuse_main,npu_scope}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
@@ -371,7 +386,9 @@ also:
 overlays:
   # D1(2): code only a Windows package compiles forces Windows onto the pull
   # request. Additive, evaluated on every changed file. ci_select.py reports
-  # it as the "windows" output; no job reads it yet.
+  # it as the "windows" output and the packages its hits name as
+  # "windows_variants", which the NPU scope (npu_scope.py) reads: a Windows
+  # change keeps the Windows test jobs of its packages.
   windows:
     paths:
       - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1",
@@ -428,7 +445,11 @@ quarantine: []
 # D7: every dual-path switch (a repository variable choosing between the
 # old and new behaviour) with its deadline. Observed for at most two weeks
 # from activation (the day it merged), then the old path is kept at most
-# two more weeks as the rollback and deleted. ci/test_switches.py fails
+# two more weeks as the rollback and deleted; a switch whose risk only the
+# nightly and the Sunday soak show is observed four weeks instead
+# (ci/test_switches.py LONG_OBSERVE: CI_PRESSURE_WIN_HAMMER, and the NPU
+# scope's CI_WIN_HRX_GATE, CI_WIN_XRT_GATE and CI_HRX_REST), and keeps
+# its old path the same two weeks after. ci/test_switches.py fails
 # once the commit under test is dated past delete_by (warning a week
 # before), and fails on a vars.X a workflow reads that
 # is in neither this list nor variables: below. A later delete_by needs a
@@ -449,6 +470,11 @@ quarantine: []
 # there any more. Tag the case sensitive=("os",)
 # where it is Windows-specific or sensitive=("runtime",) where it is
 # HRX-specific, then set it to "true" again.
+#
+# CI_MQ_SCOPE and CI_MQ_CARRY have no dates yet either (test_switches.py
+# DATELESS, their notes say why): every merge bypasses the merge queue
+# today, so dated they would expire before any merge queue entry ran under
+# them.
 switches:
   CI_TRUST_MODE:
     values: [list, same-repo]
@@ -468,7 +494,13 @@ switches:
     owner: zaneni6
   # The manifest selector's shadow run in Build and Test's changes job
   # (P4). legacy skips it; the cutover adds "manifest" (the selector
-  # decides) and changes.py goes by delete_by.
+  # decides) and changes.py goes by delete_by. Its windows and
+  # windows_variants outputs are the NPU scope's Windows signal (steps.select
+  # in the changes job): legacy, which writes none, keeps every Windows job
+  # and suite the scope could leave out, and the cutover must keep writing
+  # them where the scope reads them, or the Windows gates (CI_WIN_HRX_GATE,
+  # CI_WIN_XRT_GATE) and the HRX rest gate (CI_HRX_REST) cut nothing until
+  # it is rewired.
   CI_SELECTOR:
     values: [legacy, shadow]
     default: shadow
@@ -507,7 +539,9 @@ switches:
   # The carried verdict's shadow run in Build and Test's carry-verdict job
   # (carry_verdict.py: would a pull request's run carry an earlier run's
   # verdict). "off" skips it; the "on" mode, which skips what a carried run
-  # need not test again, is a later change, made on the shadow data.
+  # need not test again, is a later change, made on the shadow data. The
+  # carried push (push_carry.py, CI_PUSH_WIN_CARRY) judges with its rules:
+  # deleting the job keeps carry_verdict.py, or moves them there first.
   CI_CARRY_VERDICT:
     values: ["off", shadow]
     default: shadow
@@ -527,7 +561,7 @@ switches:
     # pull request and merge queue coverage. What "true" changes is in
     # build-and-test.yml ("Merge queue" at the top); test_merge_queue.py
     # holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and so does its merge_group run, which selects as the pull request does when it runs any (none when main's copy judges the entry CI or NPU test code only: CI_MQ_JUDGE), less what CI_MQ_SCOPE leaves to the pull request's run (the suites but chat); false or unset: today's coverage on every event. Only a pull request and a merge_group run read it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
   # A push to main the merge queue tested runs no NPU test job; "true"
   # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
@@ -543,7 +577,29 @@ switches:
     activated: "2026-12-17"
     observe_until: "2026-12-31"
     delete_by: "2027-01-14"
-    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
+    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push runs them as before but for the Windows ones it carries (CI_PUSH_WIN_CARRY), and every other event as before. true: a queue-tested push runs them too, as before 2026-12-17"
+    owner: zaneni6
+  # A push to main that bypassed the merge queue skips each Windows NPU test
+  # job (Test Windows XRT, HRX, HIPEP, models-from-source) its pull
+  # request's last NPU run passed on the tree it pushes, but for that run's
+  # verified dev-kit swap and documentation (build-and-test.yml "Carried
+  # push", push_carry.py judge); its Linux jobs keep the whole pr tier, and
+  # the nightly net (push_carry.py nightly) puts first on Windows what such
+  # pushes left out. Checked weekly while observed: for each Windows-only
+  # failure of the nightly (a Windows job failed a case the Linux jobs
+  # passed), find its first bad commit and whether that push was carried
+  # (its summary's "Carried push" notice). The dates are this change's
+  # placeholders: activated, observe_until and delete_by move to the day it
+  # merges (+14, +28 days).
+  # Rollback: gh variable set CI_PUSH_WIN_CARRY -R ROCm/FastFlowLM --body off.
+  CI_PUSH_WIN_CARRY:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "on or unset: a bypass push (Merge queue provenance found no merge_group run on it) skips each of Test Windows XRT, HRX, HIPEP and models-from-source its pull request's newest NPU run (at most 7 days old, every NPU test job passed, summary failed at most at Dev-kit swap pending; no merge_group run of the pull request since it failed or still runs) passed on every part and kind of machine the push runs, each part testing and Windows XRT's and HRX's chat part hammering the models the push adds, when every file that differs between that run's merge commit and the push is documentation or a file it staged, byte for byte from a swap commit that verifies against it, and the carried verdict's rules hold; every Linux job runs, and so does Re-run all jobs. off: every bypass push runs every Windows job, as before. Roll back (off) after 1 or more Windows-only nightly failures within two weeks whose first bad commit was a carried push"
     owner: zaneni6
   # A pull request main's copy of changes.py judges CI only (npu false:
   # build-and-test.yml "Judge the NPU tests from main's copy") builds no
@@ -580,6 +636,282 @@ switches:
     delete_by: "2027-01-16"
     note: "on or unset: a merge_group run whose every changed file that counts is CI no package build or NPU test job runs, or NPU test code no package is built from (the npu_test harness and suites, the test assets, the API test scripts) that its pull request's own run tested on the NPU (read from the GitHub API), as main's copy of changes.py judges it (npu false, --queue-judge), builds no package and runs no NPU test job; a push to main it tested is still queue-tested. off: no merge_group run is judged, and each runs its pull request's selection, as before"
     owner: zaneni6
+  # Build and Test's ci-checks runs no CI unit test and no manifest drift
+  # check for a change whose every file is documentation no unit test reads,
+  # and for a verified dev-kit swap commit only the unit tests that read the
+  # swapped binaries (ci_checks_scope.py, the step "Decide the CI unit-test
+  # scope"); its scans still run. The dates are this change's placeholders:
+  # activated, observe_until and delete_by move to the day it merges (+14,
+  # +28 days).
+  # Rollback: gh variable set CI_CHECKS_SCOPE -R ROCm/FastFlowLM --body off.
+  CI_CHECKS_SCOPE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "on or unset: ci-checks runs no CI unit test and no manifest drift check for a pull request, merge queue entry or push whose every changed file is documentation no unit test reads, and for a pull request whose head the changes job verified as a dev-kit swap commit (on a base its tested run had, but for documentation) only the unit tests that read src/lib and src/xclbins (ci_checks_scope.py, as main's copy judges it; the nightly, a dispatch and a release run them all; a documentation push to main passes without them, so ci_alert.py's last green run of main may come after a break the nightly then shows); off: every run runs them all, as before"
+    owner: zaneni6
+  # The chat part of the Windows XRT and HRX test jobs runs no pressure
+  # hammer on a pull request from a branch of this repository or a push to
+  # main (build-and-test.yml's workflow env of this name, npu-test
+  # pressure-hammer off): each chat model's reference, perf and
+  # reference-after still run there, the Linux XRT and HRX jobs of the same
+  # run hammer the same models, and the models the change adds or
+  # republishes keep the hammer on Test Windows XRT, and on a push on Test
+  # Windows HRX too. Observed four weeks, not two (test_switches.py
+  # LONG_OBSERVE): only the merge queue, the nightly and the Sunday soak
+  # still hammer every model on Windows, so a Windows-only load or leak bug
+  # this lets through shows there first, and four weeks see four soaks. The
+  # dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+28, +42 days). Rollback: gh
+  # variable set CI_PRESSURE_WIN_HAMMER -R ROCm/FastFlowLM --body on.
+  CI_PRESSURE_WIN_HAMMER:
+    values: [unset, "on"]
+    default: unset
+    legacy: "on"
+    activated: "2026-12-30"
+    observe_until: "2027-01-27"
+    delete_by: "2027-02-10"
+    note: "unset (anything but on): on a pull request from a branch of this repository and on a push to main the chat part of the Windows XRT and HRX test jobs skips the pressure hammer, a SKIP whose detail starts 'windows hammer skipped' (reference, perf and reference-after still run; the change's new or republished catalog models keep it on Windows XRT, and on a push on Windows HRX too); a merge queue entry, a fork's pull request (whose run gets no repository variable), the nightly, the weekly run, a dispatch and a release hammer on Windows whatever the value, and the Linux jobs on every event but a merge queue entry the merge queue's scope narrows (CI_MQ_SCOPE). on: those Windows jobs hammer too, as before. Roll back (on) after any Windows-only hammer FAIL in the nightly or the Sunday soak (one the Linux job of that runtime did not have), or after a user report of a Windows-only load or leak bug"
+    owner: zaneni6
+  # A pull request's Test models line runs the api suite's whole contract
+  # on the first model of each family it names that an XRT test job runs,
+  # and a part of it on the later ones (changes.py test_models_api, read by
+  # the detect step with --api-line-cap; npu_test plan.py line_api_caps).
+  # Its own switch, apart from FLM_CASE_TIERS, which would turn every
+  # case tier off with it. The dates are this change's placeholders:
+  # activated, observe_until and delete_by move to the day it merges (+14,
+  # +28 days).
+  # Rollback: gh variable set CI_API_LINE_CAP -R ROCm/FastFlowLM --body off.
+  CI_API_LINE_CAP:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "on or unset: on a pull request and its merge queue entry with a Test models line (an entry runs no api while CI_MQ_SCOPE leaves it chat alone), the XRT test jobs' api suite runs the whole contract on the first model of each family on the line that the job runs, on every draft model and on one the line marks (full api) or the change adds, gives new weights or edits the catalog entry of, and on each later model its core cases, the job's sensitive ones and the changed modules (one of the nightly's api list: test_response_shape and the changed modules); off: changes.py's test_models_api is empty and every listed model runs the whole contract, as before. The (full api) marks are read and the merge queue's check compares them either way"
+    owner: zaneni6
+  # The NPU start gate (build-and-test.yml's step "NPU start gate",
+  # early_exit.py): on a pull request's first attempt, an NPU test job that
+  # starts once ci-checks has failed one of its checks stops at once and
+  # fails; Re-run failed jobs runs it. Not when main's newest completed push
+  # run or nightly failed the same check too, nor at the unit tests while a
+  # switch here is past its delete_by (test_switches.py then fails every
+  # pull request, by its test merge commit's date, but main's runs only once
+  # a commit dated past it merges). A failure every run gets from some
+  # moment on (a hosted runner image, a dependency) shows on main only once
+  # its next push run or nightly concludes that check: until then it stops
+  # every pull request's NPU jobs, and off spares the ones after. It merges
+  # in shadow (unset), where each such job only prints a notice, "would
+  # stop: ci-checks failed its step '...'".
+  # After 7 days whose notices each name a ci-checks step that failed in
+  # the same attempt, and with no "NPU start gate" warning that it failed
+  # open but for a passing GitHub API error (a gate that cannot decide
+  # prints no notice either), turn it on:
+  #   gh variable set CI_NPU_EARLY_EXIT -R ROCm/FastFlowLM --body on
+  # The dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_NPU_EARLY_EXIT -R ROCm/FastFlowLM --body off
+  # (the gate's step is skipped; not on a fork's pull request, whose run
+  # gets no repository variable: there the gate stays in shadow, where it
+  # stops nothing).
+  CI_NPU_EARLY_EXIT:
+    values: ["off", shadow, "on"]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "shadow or unset: on a pull request's first attempt, each Linux and Windows NPU test job (but the install tests, and a part with nothing to run) that starts once ci-checks has a step of early_exit.py TRIGGER_STEPS concluded failure (the npu_test imports, the CI unit tests, the internal-reference and sampler-default scans; also while ci-checks still runs), which main's newest completed push run and nightly did not fail too, and not the unit tests while a switch is past its delete_by, prints a notice that it would stop, and runs; on: it stops at once and fails (Not run (NPU start gate)), and Re-run failed jobs, whose attempt 2 has no gate, runs it; off: no gate, as before. A merge queue entry, a push, the nightly, a dispatch and a release never run it, and a fork's pull request (whose run gets no repository variable) stays in shadow. A failure every run gets from some moment on stops the jobs that start before main's next push run or nightly concludes that check. Any error fails open, with a warning. Turn it on after 7 days whose notices each name a failed ci-checks step of the same attempt, with no failed-open warning but for a passing GitHub API error; roll back (off) after a stop whose attempt's ci-checks had failed none of those steps, or after one that held back an NPU finding a later run did not give"
+    owner: zaneni6
+  # The NPU scope (npu_scope.py, Build and Test's changes step "NPU scope"),
+  # one switch per gate; each cuts only on a pull request from a branch of
+  # this repository, a merge queue entry or a push to main (CI_WIN_XRT_GATE:
+  # a pull request alone), never on a change to the code that decides what
+  # runs (its decider rule), and the scope's notices and npu-scope artifacts
+  # (30 days) list what each cut, which its rollback rule reads. The dates
+  # are this change's placeholders: activated, observe_until and delete_by
+  # move to the day it merges (+28 and +42 days for the three observed four
+  # weeks, test_switches.py LONG_OBSERVE: a break they let through first
+  # shows in the nightly; +14 and +28 for CI_SOURCE_TESTS). The Windows
+  # code they keep jobs for is the manifest selector's answer
+  # (overlays.windows below) and, in the npu_test harness, a line in an OS
+  # branch: a Windows-only file the overlay misses counts as none, and the
+  # overlay's checks against every tracked path only warn (ci-checks'
+  # "Manifest selector drift"), so after a Windows-only failure look first
+  # for a gated run whose change the overlay should have named.
+  # Test Windows HRX (both parts) runs only for a change that reaches it.
+  # CI_SELECTOR legacy, or a failed NPU scope step, leaves it on in effect:
+  # no Windows answer keeps the job. On a merge queue entry it gates, the
+  # job's Windows pressure hammer goes too (the queue keeps it,
+  # CI_PRESSURE_WIN_HAMMER), and the nightly net, which reads pushes alone,
+  # does not take it up: those models wait for the nightly's rotation on
+  # Windows HRX (Test Windows XRT hammers them in the entry). Before the
+  # queue carries most merges, tell the pressure owner, or have the nightly
+  # net read the merge_group run behind a queue-tested push.
+  # Rollback: gh variable set CI_WIN_HRX_GATE -R ROCm/FastFlowLM --body off.
+  CI_WIN_HRX_GATE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-27"
+    delete_by: "2027-02-10"
+    note: "on or unset: a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Windows HRX (both parts) when the change reaches no HRX or NPU runtime or binary, no code only a Windows package or only an HRX package compiles, no Windows build or test CI and no Windows HRX job, adds or republishes no model and stages no dev-kit file, unless the pull request opts in (the label run-windows, or a description that closes an open ci-failure issue of a Test Windows job); the nightly runs it, and ci_alert.py's last green push of main may be one that skipped it; on a gated merge queue entry its Windows pressure hammer goes too, which the nightly net (reading pushes) does not take up. off: every run runs Test Windows HRX, as before. Roll back (off) after any Windows-HRX-only failure (nightly, push or merge queue) whose first bad commit was a change the gate skipped"
+    owner: zaneni6
+  # The HRX jobs' rest part and Test Windows XRT's non-chat suites run only
+  # for a change that touches a model family, speech, the runtime, HRX-only
+  # or Windows-only code, a non-chat endpoint or the jobs it narrows, or
+  # picks its suites, or for a pull request that opts in.
+  # Rollback: gh variable set CI_HRX_REST -R ROCm/FastFlowLM --body always.
+  # The carried push cannot see which suites its anchor's Windows XRT ran:
+  # a merge whose pull request's run had the narrower suites still carries
+  # that job after the rollback (or when the push's NPU scope fails), so its
+  # non-chat Windows XRT suites wait for the nightly.
+  CI_HRX_REST:
+    values: [always, touched]
+    default: touched
+    legacy: always
+    activated: "2026-12-30"
+    observe_until: "2027-01-27"
+    delete_by: "2027-02-10"
+    note: "touched or unset (on a merge queue entry the merge queue's scope, CI_MQ_SCOPE, then narrows the HRX jobs and Windows XRT to chat whatever this says: always does not undo it there): a pull request from a branch of this repository, a merge queue entry and a push to main that select every suite and touch no family whose models are not chat ones or hear audio, no speech code (asr-full), no HRX or NPU runtime, no code only an HRX or a Windows package compiles, no non-chat endpoint (the embedding, rerank and speech handlers, or a line of the shared server files naming one) and neither the jobs whose suites it narrows nor the npu-test action, with no dev-kit staging, new model, Test models line, families-only selection or kernel model, and whose pull request does not opt in (the label run-windows, or a description that closes an open ci-failure issue of Test Linux HRX portable, Test Windows HRX or Test Windows XRT), run the HRX jobs' chat part alone (hrx-suites chat: no prefix_cache, asr, decision, embedding, rerank or tts there) and on Test Windows XRT chat, serving, prefix_cache, api and shutdown (win-xrt-suites); Linux XRT and the nightly run every suite, and ci_alert.py's last green push of main may be one that skipped these. always: every run keeps the HRX rest part and Windows XRT's non-chat suites, as before (a bypass push whose pull request's run had the narrower Windows XRT suites still carries that job). Roll back (always) after any nightly failure of prefix_cache, asr, decision, embedding, rerank or tts, on HRX or on Windows XRT, that a pull request's or push's run would have reached"
+    owner: zaneni6
+  # A pull request's Test Windows XRT runs only for a change that reaches
+  # it; its merge queue entry, its push (merged around the queue) and the
+  # nightly run it whatever changed.
+  # Rollback: gh variable set CI_WIN_XRT_GATE -R ROCm/FastFlowLM --body off.
+  CI_WIN_XRT_GATE:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-27"
+    delete_by: "2027-02-10"
+    note: "on or unset: a pull request from a branch of this repository skips Test Windows XRT (both parts) when its change reaches no XRT or NPU runtime or binary, no code only a Windows XRT package compiles, no Windows build or test CI and no Windows XRT job, adds or republishes no model and stages no dev-kit file, unless it opts in (the label run-windows, or a description that closes an open ci-failure issue of a Test Windows job), and then Test Linux XRT's rest part runs the api core and os-sensitive cases of Windows' api model (npu_test plan.py API_PR_BY_OS) unless a Test models line names the models; its merge queue entry runs Windows XRT (main's queue judge treats such a run as no NPU test of it), as do a bypass push of it (whose anchor did not pass the job, so it carries none) and the nightly. off: every pull request runs Test Windows XRT and Linux XRT gets no stand-in, as before. Roll back (off) on the first Windows-XRT-only failure on a merge queue entry, push or nightly that traces to a gated pull request and costs more than a quick fix"
+    owner: zaneni6
+  # The models-from-source test jobs run only for their own code, not for a
+  # shared build input alone; their hosted builds still compile every such
+  # change.
+  # Rollback: gh variable set CI_SOURCE_TESTS -R ROCm/FastFlowLM --body always.
+  CI_SOURCE_TESTS:
+    values: [always, own]
+    default: own
+    legacy: always
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "own or unset (a merge queue entry also skips both while CI_MQ_SCOPE is not pr, but while this is always, which their if: reads): a pull request from a branch of this repository, a merge queue entry and a push to main skip Test Linux and Test Windows models-from-source when every models-from-source input the change touches is a shared one (the command line, src/CMakeLists.txt and CMakePresets.json lines that do not name the source build, third_party, the codecs' CMake files, the Windows dependencies, the build and test CI without such lines) and it adds no model, changes no job on their path and lists none of their models; their builds still run, and the nightly runs both. always: every run whose source output is true runs them, as before. Roll back (always) after any nightly models-from-source failure whose first bad commit had only a shared trigger"
+    owner: zaneni6
+  # The merge queue's scope (npu_scope.py queue_scope; build-and-test.yml
+  # "Merge queue" at the top): a merge queue entry runs the chat suite alone
+  # on Test Linux XRT portable, the HRX jobs and Test Windows XRT, no
+  # models-from-source test, and no Linux pressure hammer, each where its
+  # pull request's run that tested it on the NPU (the newest on its head, or
+  # the run its verified swap commit names) passed what it leaves out, the
+  # hammer in its first attempt (Linux HRX keeps it while Test Windows HRX
+  # does not run there), and that run's selection record (its npu-scope
+  # artifact, read as CI_MQ_CARRY reads it, made by the changes job of that
+  # run's latest attempt) holds the entry's selection of it: the same
+  # switches and Test models line, the same opt-in for a Windows job's part,
+  # each part's suites and models a subset (an XRT job's chat part too,
+  # whose panel extras the suites cut takes). With no such run (a draft's,
+  # an unreadable one) it cuts nothing, and with no record that holds it
+  # nothing there, saying why in a notice; and a queue-tested push that
+  # merged a pull request with a Test models line (as its merge_group run
+  # recorded the line it tested) runs the Linux NPU test jobs, the whole pr
+  # tier ("Queue-merged Test models lines"). No dates yet (test_switches.py
+  # DATELESS): every merge bypasses the queue today. After the first
+  # merge_group run under it, set activated to that day and observe it four
+  # weeks (observe_until +28, delete_by +42, test_switches.py LONG_OBSERVE),
+  # in a pull request a code owner approves.
+  # Rollback: gh variable set CI_MQ_SCOPE -R ROCm/FastFlowLM --body pr.
+  CI_MQ_SCOPE:
+    values: [chat, pr]
+    default: chat
+    legacy: pr
+    activated: "2026-12-30"
+    observe_until: null
+    delete_by: null
+    note: "chat or unset: a merge queue entry (merge_group) whose NPU scope may cut (not a release, not a change to the code that decides what runs, an NPU test main's copy judges it needs; npu-gate fails a fork's entry) and whose pull request has a run that tested it on the NPU (its newest completed run on its head that passed summary and ran an NPU test job, or the run whose staged files its verified swap commit holds; none, as for a draft's run or a read that failed, cuts nothing) runs chat alone where its selection holds chat and that run passed the rest part with its Test step (changes lin-xrt-suites, hrx-suites, and win-xrt-suites when it passed both Test Windows XRT parts), skips the models-from-source tests when it passed both (but while CI_SOURCE_TESTS is always) and hammers no chat model in the Linux XRT and HRX chat parts that run passed in its first attempt (lin-xrt-hammer, lin-hrx-hammer off; the change's new models keep it; Linux HRX keeps it while Test Windows HRX does not run there), each only where that run's selection record (its npu-scope artifact, schema 2, read as CI_MQ_CARRY reads it and made by the changes job of that run's latest attempt; a staged run's staging selection) holds the entry's selection of what it leaves out: the same switches and Test models line (its order and (full api) marks: an entry whose line was deleted, added or changed since that run keeps every part), for a part of a Windows job the same opt-in (the label run-windows or a description that closes an open ci-failure issue of a Test Windows job; one added since that run keeps those parts), and each part's suites and models a subset (part_view, view_held; an XRT job's chat part too, whose panel extras its suites cut takes); no record, an unreadable, older or earlier attempt's one, any difference, an entry that stages dev-kit files, or a change to the code that writes or reads the records keeps those parts, and a notice says why; Test Windows XRT's chat part still hammers, every job the entry runs counts in summary as before, and CI_HRX_REST always does not undo it; a push to main the queue tested whose pull request had a Test models line (the one its entry tested, as its merge_group run's selection record holds it; else, with a notice, its description at the push; or when that cannot be told) runs the three Linux NPU test jobs, the whole pr tier (changes mq-pinned). pr: every entry runs its pull request's selection (less what CI_MQ_CARRY carries: on a carried entry the Linux hammer and the rest parts come back with CI_MQ_CARRY off too) and a queue-tested push no NPU test job, as before. Dates: none until the first merge_group run under it (every merge bypasses the queue today), then four weeks observed (+28, +42). Roll back (pr) after a nightly or REAL_MAIN failure in a suite or hammer the entry no longer runs whose first bad commit is a queue-merged pull request whose own run passed it"
+    owner: zaneni6
+  # The merge queue carry (push_carry.py judge --event merge_group;
+  # build-and-test.yml "Merge queue" at the top, its changes step "Queue
+  # carry"): a merge queue entry whose tree its pull request's last NPU run
+  # tested (at most 48 hours old), but for documentation and that run's
+  # verified swap, skips each test part that run passed with the selection
+  # the entry runs (a subset, the switches equal) and tests that run's
+  # packages. No dates yet (test_switches.py DATELESS): every merge bypasses
+  # the queue today. After the first merge_group run under it, set activated
+  # to that day and observe it four weeks (observe_until +28, delete_by +42,
+  # test_switches.py LONG_OBSERVE), in a pull request a code owner approves.
+  # Its change builds on CI_MQ_SCOPE's (the selection record holds that
+  # scope's outputs, and its tests that scope's fixtures): to take the code
+  # out, revert this change before CI_MQ_SCOPE's. Each switch rolls back
+  # alone.
+  # Rollback: gh variable set CI_MQ_CARRY -R ROCm/FastFlowLM --body off.
+  CI_MQ_CARRY:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: null
+    delete_by: null
+    note: "on or unset: a merge queue entry (merge_group) that builds and tests something, whose pull request (from a branch of this repository, open, into main) had a pull_request run in the last 48 hours that ran an NPU test job, passed every one and passed summary but at Dev-kit swap pending (the anchor; no queue run of it since failed or still runs, not this one), on its first attempt, one commit on its base, whose tree differs from the anchor's merge commit only by documentation and the files the anchor staged byte for byte from a swap commit that verifies, with no verdict input of the pull request's own, no known failure expiring, and no change to the code that records the selections: skips each part of Test Linux XRT and HRX portable, Test Windows XRT's and HRX's rest part, Test Windows HIPEP (as a whole: every kind it runs) and models-from-source that the anchor passed (its Test step run; no earlier attempt of the anchor's run failed it, timed out in it or was cancelled in it once a runner took it) with a selection the entry's is a subset of (the NPU scope's selection records, the staging manifests' for a staged anchor, the switches equal), and tests the anchor's packages (its four builds passed, their artifacts last a day more, no MSI smoke test, no models-from-source build); Test Windows XRT's and HRX's chat parts always run, and so does Test Linux HRX portable's while Test Windows HRX does not run on the entry (its one HRX hammer), and summary counts a carried part or job as passed, as a carried push's. off: every entry runs and builds what it selects, as before. Dates: none until the first merge_group run under it (every merge bypasses the queue today), then four weeks observed (+28, +42). Roll back (off) after a later failure of a carried part whose first bad commit is a carried entry, or after a reuse error (a test job that could not download the anchor's packages)"
+    owner: zaneni6
+  # The nightly runs the STX Halo's Test Windows HIPEP full tier (every
+  # oga-hipep model, then its bench: 5 to 7 hours) only when it is due
+  # (build-and-test.yml's "HIPEP full-tier cadence", hipep_cadence.py;
+  # hipep-machines.json full-every-days 7): its last full run is 7 days
+  # old, less half a day, or since it the hip-ep and OGA runtime, an
+  # oga-hipep catalog entry only the Halo holds, or a change the Halo would
+  # test on the pr tier came. The shared runners' panel (npu-runners) runs
+  # every night, and a dispatch with tier full runs the Halo's full tier
+  # whatever the cadence says. Observed four weeks, not two (test_switches.py
+  # LONG_OBSERVE): what it delays shows on the weekly full tier, which two
+  # weeks would see twice. Re-measure then: the failures only the Halo's
+  # full tier found and how long after their first bad commit, its failures
+  # on the weekly night, and the nights each trigger fired. halo86's AMD
+  # driver auto-update stays off (#1680): a break of the Halo itself that
+  # fails cases counts as a full run, so it now shows weekly, or on the
+  # next pull request that needs the standby Halo.
+  # The dates are this change's placeholders: activated, observe_until and
+  # delete_by move to the day it merges (+28, +42 days). Rollback: gh
+  # variable set CI_HALO_FULL -R ROCm/FastFlowLM --body nightly (or delete
+  # full-every-days from hipep-machines.json).
+  CI_HALO_FULL:
+    values: [cadence, nightly]
+    default: cadence
+    legacy: nightly
+    activated: "2026-12-30"
+    observe_until: "2027-01-27"
+    delete_by: "2027-02-10"
+    note: "cadence or unset (anything but nightly): the nightly runs a HIPEP kind's full tier (the STX Halo's) every full-every-days (7) days, less half a day, and the night after a change to src/common/oga/ or src/include/oga/, to an oga-hipep catalog entry larger than every other kind holds, or that the kind would test on the pr tier (changes.py as a push, hipep_machines.py standby), since its last full run; cancelled, skipped and lost-runner runs and one that failed before its Test step count as not run (a failed case, whatever broke it, counts as run), and any error runs it; a release warns when that run is more than 2 days old; a dispatch, the weekly run, pull requests, the merge queue and pushes are unchanged. nightly: the step is skipped and the full tier runs every night, as before. Roll back (nightly) after a failure only the Halo's full tier found more than a day after its first bad commit, or when a release cannot wait for a fresh full-tier run"
+    owner: zaneni6
+  # A merge queue entry that cannot pass, or whose tree will not merge,
+  # stops at once: a fork's entry fails in Build and Test's changes job
+  # ("Refuse a fork's queue entry"), not 9 to 23 minutes later at summary
+  # once every build and ci-checks ran (npu-gate fails it either way, and
+  # stays the gate); ci-checks skips an entry whose changes job failed
+  # (summary fails it through Dev-kit checks and CI checks all the same);
+  # and mq-sweep.yml also sweeps on each push to main, so the runs of the
+  # entries a bypass merge dropped end within about two minutes, not at a
+  # later cron slot. The dates are this change's placeholders: activated,
+  # observe_until and delete_by move to the day it merges (+14, +28 days).
+  # Rollback: gh variable set CI_MQ_FAST_DROP -R ROCm/FastFlowLM --body off
+  # (gh workflow disable mq-sweep.yml still stops every sweep).
+  CI_MQ_FAST_DROP:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-30"
+    observe_until: "2027-01-13"
+    delete_by: "2027-01-27"
+    note: "on or unset: a merge_group run whose pull request the API reads as a fork's (its head repository is not this one; a deleted fork's counts) fails in the changes job at once, and a merge_group run whose changes job failed skips ci-checks (summary still fails it); a read error or a queue ref that names no pull request only warns there, and npu-gate, which fails closed, still decides; a fork's own pull request runs as before. mq-sweep.yml also runs on a push to main: one that bypassed the queue looks again for up to 120 s at the runs whose branch was the queue's, by the cron's rules (GRACE_SECONDS; a 404 or another commit), and the queue's own merge looks once. off: a fork's entry fails at npu-gate when summary reports, ci-checks runs on every entry, and mq-sweep sweeps on its cron and by hand only, as before, though each push to main still starts a run, whose job is skipped (it can take a waiting cron run's place in the mq-sweep group). ci_alert.py reads no switch: it tells a fork's pull request to come through a branch of this repository, and reads summary's changes and npu-gate lines as restating those jobs, so a same-repo entry whose changes or npu-gate job only lost its runner goes back into the queue, once per head. Roll back (off) if a push's sweep cancels a live entry's run, or a same-repo entry fails the fork step"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:
@@ -591,3 +923,4 @@ variables:
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
   CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"
   SKILLGAUGE_ANTHROPIC_MODEL: "selects the model used for SkillGauge behavioral evaluations"
+  CI_PR_FAIL_FAST: "an outage lever, not an old/new path: on adds the NPU start gate's rule b (early_exit.py --fail-fast on; CI_NPU_EARLY_EXIT decides whether the gate stops or only notes it): a pull request's NPU test job that starts after a portable test job (Linux or Windows, XRT or HRX, either part) of the same attempt failed its Test step stops too, with no check of main (a flaky or main-caused failure then costs the other jobs a run); set it while 3 or fewer Windows NPU runners are online, unset it after the outage"

@@ -12,6 +12,9 @@ only the nightly does.
 from __future__ import annotations
 
 import base64
+import importlib.util
+import os
+import tempfile
 from pathlib import Path
 
 from ..client import HttpError
@@ -109,6 +112,9 @@ def run(ctx) -> None:
     except ServerError as exc:
         ctx.not_attempted(NAME, models, f"server did not start: {exc}")
         raise
+
+    if "qwen3.5:4b" in models and not getattr(ctx.plan, "backend", ""):
+        _switch_arrival_canary(ctx, ctx.plan.model("qwen3.5:4b"))
 
 
 def _reject_non_generation_models(ctx, server, model_id) -> None:
@@ -355,6 +361,76 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)
         case.data.update(_timing(reply), content=reply.content[:200])
         check_reply(reply, "photo")
+
+
+def _switch_arrival_canary(ctx, model) -> None:
+    """Reorders qwen3_5_acc16s.switches so column 4 loads last (the order that
+    reproduces #1787 on the first 1K+ token prompt when arrival polling is
+    missing) and verifies a ~1.2K-token prefill + decode answers cleanly."""
+    with ctx.case(
+        NAME, "switch-arrival-order", model.id, tier="full",
+        os_reviewed="reorders a .switches file into a temp dir and starts a temporary server with QWEN35_SWITCH_DIR",
+        guards="control-packet switches wait for packet arrival before restoring routes (#1787)",
+    ) as case:
+        case.gate(changed=bool(getattr(ctx, "switch_arrival_canary", False)))
+        repo_root = Path(__file__).resolve().parents[4]
+        patcher = repo_root / "flm-dev-kit/aie2p-launchlib/launchlib/tools/patch_switches.py"
+        if not patcher.is_file():
+            skip(f"patch_switches.py not found at {patcher}")
+        flm_dir = Path(ctx.flm_bin).resolve().parent
+        xclbin_roots = [
+            Path(os.environ["FLM_XCLBIN_PATH"]) if os.environ.get("FLM_XCLBIN_PATH") else None,
+            flm_dir / "xclbins",
+            flm_dir.parent / "xclbins",
+            flm_dir.parent / "share" / "flm" / "xclbins",
+            repo_root / "src/xclbins",
+        ]
+        sw_path = None
+        for root in xclbin_roots:
+            if not root:
+                continue
+            for fname in ("qwen3_5_acc16s.switches", "qwen3_5_acc16.switches"):
+                cand = root / "Qwen3.5-4B-NPU2" / fname
+                if cand.is_file():
+                    sw_path = cand
+                    break
+            if sw_path is not None:
+                break
+        if sw_path is None:
+            skip("Qwen3.5-4B-NPU2 .switches file not found beside package")
+        spec = importlib.util.spec_from_file_location("_flm_patch_switches", patcher)
+        assert spec and spec.loader
+        P = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(P)
+        order = [0, 1, 2, 3, 5, 6, 7, 4]
+        with tempfile.TemporaryDirectory(prefix="flm_sw_canary_") as tmpdir:
+            _, sw = P.read(str(sw_path))
+            out_dir = Path(tmpdir)
+            lines = []
+            for name, arg, txn, pkt, _ in sw:
+                reordered = P.reorder(txn, arg, order)
+                (out_dir / f"{name}.txn").write_bytes(reordered)
+                (out_dir / f"{name}.pkt").write_bytes(pkt)
+                lines.append(f"{name} packet_arg {arg}\n")
+            (out_dir / "switches.txt").write_text("".join(lines), encoding="utf-8")
+            prompt = (
+                "Summarize the following text in one short sentence: "
+                + ("The quick brown fox jumps over the lazy dog near the quiet river bank. " * 85)
+            )
+            with ctx.server("switch-arrival", env={"QWEN35_SWITCH_DIR": tmpdir}) as srv:
+                reply = srv.client.chat(
+                    model.id,
+                    [{"role": "user", "content": prompt}],
+                    stream=True,
+                    max_tokens=64,
+                    think=False,
+                    **GREEDY,
+                )
+            case.data.update(_timing(reply), switches=sw_path.name, content=reply.content[:200])
+            expect(reply.finish_reason, "switch-arrival-order: no finish_reason")
+            text = (reply.content or reply.reasoning).strip()
+            expect(text, "switch-arrival-order: empty reply")
+            expect(not text.startswith("!!!!"), f"switch-arrival-order: NaN/token-0 output ({text[:60]!r})")
 
 
 def _translate_prompt(model_id: str, text: str) -> str:

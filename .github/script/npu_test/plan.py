@@ -64,6 +64,11 @@ only edits counts its family as touched (--families) instead. The kernel
 picks join them: on the NPU pr tier the --kernel-models models (above) bar
 one of a family in --families, which runs in full; on another tier, or with
 --models or --backend, every --kernel-models model the catalog lists.
+A pull request's Test models line requires the models it names, and api
+runs its whole contract on the first of each family the job runs and a
+part of it on the later ones: their core cases, or only the response
+shape for one the nightly tests in full (--api-line; API_LINE_FULL_MARK
+says which models keep the contract wherever they stand).
 """
 
 from __future__ import annotations
@@ -326,6 +331,8 @@ SUITE_MODELS = {
     #   touched/explicit non-chat models (ASR/embed/rerank/TTS) run a 2-3 min loop.
     # - full (nightly): rotates by UTC weekday (PRESSURE_NIGHTLY_ROTATION +
     #   PRESSURE_NIGHTLY_NONCHAT_ROTATION), with Sunday a 30-45 min weekly soak.
+    # - pr and full: --pressure-first's chat models ahead of those (below), but
+    #   after the Sunday soak's model.
     "pressure": {
         "install": [],
         "pr": [],
@@ -333,15 +340,58 @@ SUITE_MODELS = {
     },
 }
 
-# The pressure suite hammers at most this many chat models a job (the Test models
-# line's first, or touched families' picks), and switches each to the first of
-# PRESSURE_PARTNERS that is not the model itself: small models every runner keeps.
+# The pressure suite takes at most this many chat models a job (the Test models
+# line's first, or touched families' picks), and switches each one it hammers
+# (Plan.hammers) to the first of PRESSURE_PARTNERS that is not the model itself:
+# small models every runner keeps.
 PRESSURE_MAX_MODELS = 2
 PRESSURE_NONCHAT_MAX_MODELS = 2
 PRESSURE_PARTNERS = ("qwen3:0.6b", "llama3.2:1b")
 # Fallback chat model hammered on shared server/runtime/launchlib PRs that touch
 # no specific family and name no Test models line.
 PRESSURE_PR_FALLBACK = ("qwen3:0.6b",)
+
+# Three run options shape the chat models' pressure beyond the picks above
+# (run.py; build-and-test.yml decides where each is given, never by the tier,
+# which a push to main and a release share with a pull request):
+#   --pressure-first     chat models hammered ahead of the usual picks,
+#                        within PRESSURE_MAX_MODELS, on the pr and full
+#                        tiers: the nightly's Windows jobs name models whose
+#                        Windows hammer a push to main skipped (below), which
+#                        would otherwise get no Windows load test before the
+#                        weekday rotation reaches them, if it ever does; so
+#                        they can leave a weekday's rotation models out
+#                        (not-hammered), but not the weekly soak's: on that
+#                        day the soak model keeps its slot and runs first, at
+#                        the soak's length, on a fresh server as on Linux,
+#                        where no catch-up runs, and they take the slot left,
+#                        at the usual length (pressure_soaks). One this run
+#                        cannot hammer (no NPU chat model this backend
+#                        serves, left out by --models or not pulled, the
+#                        install tier) is ignored with a warning
+#                        (pressure_first_ignored).
+#   --pressure-hammer off
+#                        no hammer: a SKIP for each chat model but the
+#                        --pressure-hammer-keep ones (hammers()), whose
+#                        reference, perf and reference-after still run. The
+#                        chat part of the Windows XRT and HRX jobs on a pull
+#                        request from a branch of this repository and on a
+#                        push to main (the repository variable
+#                        CI_PRESSURE_WIN_HAMMER "on" hammers there again): the
+#                        Linux jobs of the same run hammer the same models.
+#                        The models the change adds or republishes (changes
+#                        new-models) keep the hammer on Windows XRT, and on a
+#                        push on Windows HRX too. A merge queue entry hammers
+#                        on Windows: the push it tested runs no NPU test job,
+#                        so the nightly's catch-up never sees that push. From
+#                        12-17 to 12-28 no bug was found by the Windows hammer
+#                        alone, and in 12-22..12-27 it took 15% of the Windows
+#                        NPU runners' time.
+#   --pr-fail-fast       a pull request's run: the hammered models smallest
+#                        first (pressure(): the capped list sorted by
+#                        size_with_base(), so which models run is
+#                        unchanged), and suites/pressure.py stops hammering
+#                        after a FAIL.
 
 # Nightly (full tier) pressure schedule by UTC weekday (0=Mon .. 6=Sun).
 # Mon-Sat rotate across diverse chat architectures (dense, VLM, MoE, DFlash2)
@@ -502,6 +552,37 @@ API_CAPPED_MODULES = ["test_response_shape"]
 # in family order make up the number, so no broad change runs it on none.
 API_BROAD_MIN_FULL = len(PANELS["server"])
 
+# A pull request's Test models line (changes.py "The Test models line") names
+# the models its test jobs require, which run every suite of their kind, and
+# so the whole api contract, about 230 cases. Several models of one family
+# repeat most of it: #1726's line (gemma4-it:e4b, gemma4-it:e2b,
+# gemma4-mtp:e4b, nemotron3.5-bolt:e4b) ran 1408 s of api on Linux XRT and
+# 1547 s on Windows XRT, 325 to 404 s a model. So in api, the first model of
+# each family on the line that this job runs keeps the whole contract (the
+# line's order is the author's: list the model the change targets first),
+# and each later one runs the core cases, those sensitive to what the job
+# names (--sensitive) and every case of the modules the change edits, about
+# 40% of its time (line_api_caps: "core"). One the nightly's api list
+# holds (SUITE_MODELS' full one), whose every case runs within a day, runs
+# only API_CAPPED_MODULES and the edited modules ("shape"), as a broad
+# change's capped pick does. Its other suites (chat, prefix_cache, asr,
+# pressure) are any required model's, every case. A draft model keeps the
+# contract, of any draft family (Model.base; API_EVERY_TOUCHED_MODEL's two
+# among them): each pairs a target of its own with its drafter, and
+# speculative decoding is where that contract broke before (#1252, #1347).
+# So does a model the change adds, gives new weights or whose catalog entry
+# it edits, and one the line marks "(full api)": #1708 listed qwen3.5:2b
+# first but fixed qwen3.5:4b and 9b. changes.py's
+# test_models_api (--api-line) names the line's NPU models in order, then
+# the new ones, each that keeps the contract wherever it stands followed by
+# this mark. Only among the models this job's api suite runs: a family's
+# first model that another backend runs, that is larger than the runner
+# holds or that did not pull stands for nothing here, and the next one
+# keeps the contract on this job. The NPU pr tier only, with the case tiers
+# on (FLM_CASE_TIERS). The repository variable CI_API_LINE_CAP "off" turns
+# the cap alone off: the changes job then gives no --api-line.
+API_LINE_FULL_MARK = "+api"
+
 INSTALL_CHAT = ["qwen3:0.6b"]
 
 
@@ -583,7 +664,11 @@ class Plan:
                  families_only: bool = False, panel: str = "",
                  one_model_families: list[str] | None = None, asr_full: bool = False,
                  kernel_models: list[str] | None = None,
-                 pressure_day: int | None = None):
+                 pressure_day: int | None = None, pressure_first: list[str] | None = None,
+                 pressure_hammer: bool = True, pressure_hammer_keep: list[str] | None = None,
+                 pr_fail_fast: bool = False,
+                 api_line: list[str] | None = None,
+                 api_extra_core: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -593,6 +678,12 @@ class Plan:
         self.catalog = catalog
         self.tier = tier
         self.pressure_day = datetime.now(timezone.utc).weekday() if pressure_day is None else pressure_day
+        # The pressure options (see PRESSURE_PR_FALLBACK above): --pressure-first,
+        # --pressure-hammer and --pressure-hammer-keep, --pr-fail-fast.
+        self.pressure_first = list(dict.fromkeys(pressure_first or ()))
+        self.pressure_hammer = pressure_hammer
+        self.pressure_hammer_keep = set(pressure_hammer_keep or ())
+        self.pr_fail_fast = pr_fail_fast
         # --one-model-families (changes.py one_model_families, on a pull
         # request and its merge queue entry; devkit_stage.py's when it stages
         # the dev kit): families the change reaches only through code every
@@ -666,6 +757,18 @@ class Plan:
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
+        # --api-line (changes.py test_models_api, with a pull request's Test
+        # models line): its NPU models in order, then the new ones, each that
+        # keeps the whole api contract wherever it stands followed by
+        # API_LINE_FULL_MARK (api_line_full). line_api_caps reads them.
+        line = [m for m in api_line or () if m]
+        self.api_line = list(dict.fromkeys(
+            m[:-len(API_LINE_FULL_MARK)] if m.endswith(API_LINE_FULL_MARK) else m for m in line))
+        self.api_line_full = {m[:-len(API_LINE_FULL_MARK)] for m in line if m.endswith(API_LINE_FULL_MARK)}
+        # --api-extra-core (build-and-test.yml: the nightly's Windows jobs):
+        # models the api suite runs after the job's own, with their core
+        # cases and those sensitive to what the job names (api_extra).
+        self.api_extra_core = list(dict.fromkeys(m for m in api_extra_core or () if m))
 
     def _serves(self, model_id: str) -> bool:
         """Whether the backend under test runs this model, and it is not unavailable."""
@@ -773,6 +876,74 @@ class Plan:
         full += [m for m in picks if m not in keep][:max(0, API_BROAD_MIN_FULL - len(full))]
         return {m for m in picks if m not in full}
 
+    def line_api_caps(self) -> dict[str, str]:
+        """The api models a Test models line caps (--api-line, see
+        API_LINE_FULL_MARK): model -> "core" (its core cases, the job's
+        sensitive ones and the changed modules) or "shape" (one of the
+        nightly's api list: API_CAPPED_MODULES and the changed modules). Of
+        the line's models this job's api suite runs, in the line's order,
+        the second and later of each family, draft models aside, bar those
+        marked. Read when each model's turn comes, so a model that did not
+        pull leaves its family's contract to the next. Empty off the NPU pr
+        tier and without a line."""
+        if not self.api_line or self.tier != "pr" or self.backend:
+            return {}
+        runs = set(self._suite("api"))
+        first: set[str] = set()
+        caps: dict[str, str] = {}
+        for model in self.api_line:
+            if model not in runs:
+                continue
+            # A draft model (base: the package it loads on top of) pairs a
+            # target of its own with its drafter, whatever its family.
+            info = self.catalog[model]
+            family = info.family
+            if not family or family in API_EVERY_TOUCHED_MODEL or info.base:
+                continue
+            if family not in first:
+                first.add(family)
+            elif model not in self.api_line_full:
+                caps[model] = "shape" if model in SUITE_MODELS["api"]["full"] else "core"
+        return caps
+
+    def api_extra(self) -> list[str]:
+        """The --api-extra-core models the api suite runs after the job's own
+        list (suites/api.py: their core cases and the job's sensitive ones),
+        in their order: chat models of the catalog this backend serves, an
+        NPU run only, that the list does not hold (one it holds keeps its
+        own selection), whatever --models names."""
+        return self._api_extra(self._suite("api"))
+
+    def _api_extra(self, listed: list[str]) -> list[str]:
+        if self.backend:
+            return []
+        return [m for m in self.api_extra_core
+                if m in self.catalog and m not in listed and self._serves(m) and is_chat(self.catalog[m])]
+
+    def api_extra_ignored(self) -> list[tuple[str, str]]:
+        """(model, why) for each --api-extra-core model api_extra leaves
+        out, in their order: the run.py log header names them, so a model
+        the nightly net meant to run that runs nowhere shows."""
+        listed = self._suite("api")
+        out = []
+        for model_id in self.api_extra_core:
+            if self.backend:
+                why = f"the {self.backend} backend takes none"
+            elif model_id not in self.catalog:
+                why = "`flm list --json --filter all` does not list it on this machine"
+            elif not is_chat(self.catalog[model_id]):
+                why = "it is not a chat model"
+            elif not self.backend_serves(model_id):
+                why = "another backend runs it"
+            elif model_id in self.unavailable:
+                why = "it is not available here"
+            elif model_id in listed:
+                why = "the job's api list holds it, with its own cases"
+            else:
+                continue
+            out.append((model_id, why))
+        return out
+
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
         if self.only_models:
@@ -853,9 +1024,57 @@ class Plan:
         """Whether this run uses the Sunday weekly longer soak (30-45 min)."""
         return not self.backend and self.tier == "full" and self.pressure_day == PRESSURE_WEEKLY_SOAK_DAY
 
+    def pressure_soaks(self, model_id: str) -> bool:
+        """Whether the pressure suite hammers model_id for the weekly soak's
+        length: on the soak day, its model alone (PRESSURE_NIGHTLY_ROTATION's
+        Sunday). Any other model a Sunday run hammers (a --pressure-first
+        one, one the run requires) gets the usual length."""
+        return (self.pressure_is_weekly_soak()
+                and model_id in PRESSURE_NIGHTLY_ROTATION.get(PRESSURE_WEEKLY_SOAK_DAY, ()))
+
     def _pressure_all(self) -> list[str]:
         if self.backend or self.tier == "install":
             return []
+        # --pressure-first ahead of the usual picks: the nightly's Windows
+        # catch-up (see PRESSURE_PR_FALLBACK above). On the weekly soak day
+        # after them instead: the soak model keeps its slot, so both OSes
+        # soak the same model, and runs first, on a fresh server, as on
+        # Linux, where no catch-up runs.
+        if self.pressure_is_weekly_soak():
+            return self._known(self._pressure_picks() + self._pressure_first())
+        return self._known(self._pressure_first() + self._pressure_picks())
+
+    def _pressure_first(self) -> list[str]:
+        """The --pressure-first models the suite can hammer: NPU chat models
+        of the catalog this backend serves, in their order."""
+        return [m for m in self.pressure_first
+                if m in self.catalog and is_chat(self.catalog[m]) and self.backend_serves(m)]
+
+    def pressure_first_ignored(self) -> list[tuple[str, str]]:
+        """(model, why) for each --pressure-first model this run cannot
+        hammer, whatever the cap: _pressure_first() leaves it out, or
+        _known() does (--models, a model not pulled), or the run hammers
+        no chat model; suites/pressure.py warns of each. One the cap leaves
+        out is pressure_left_out()'s."""
+        out = []
+        for model_id in self.pressure_first:
+            if model_id not in self.catalog:
+                out.append((model_id, "`flm list --json --filter all` does not list it on this machine"))
+            elif not is_chat(self.catalog[model_id]):
+                out.append((model_id, "it is not a chat model"))
+            elif not self.backend_serves(model_id):
+                out.append((model_id, "another backend runs it"))
+            elif self.backend or self.tier == "install":
+                out.append((model_id, f"{f'a --backend {self.backend} run' if self.backend else 'the install tier'} "
+                                      f"hammers no chat model"))
+            elif model_id in self.unavailable:
+                out.append((model_id, "this run could not pull it, or it is larger than the runner holds"))
+            elif not self._known([model_id]):
+                out.append((model_id, "--models leaves it out"))
+        return out
+
+    def _pressure_picks(self) -> list[str]:
+        """The chat models a run hammers without --pressure-first, in order."""
         explicit = [m for m in self.given if m in self.catalog and is_chat(self.catalog[m])]
         if self.only_models:
             explicit += [m for m in self.only_models if m in self.catalog and is_chat(self.catalog[m])]
@@ -880,12 +1099,41 @@ class Plan:
         return []
 
     def pressure(self) -> list[str]:
-        """The chat models the pressure suite hammers (up to PRESSURE_MAX_MODELS)."""
-        return self._pressure_all()[:PRESSURE_MAX_MODELS]
+        """The chat models the pressure suite hammers (up to PRESSURE_MAX_MODELS).
+
+        With --pr-fail-fast (a pull request's run) the same models,
+        smallest first by size_with_base() (ties keep their order): a
+        failure of the smaller one shows sooner, and suites/pressure.py then
+        stops hammering. Only the capped list is sorted, so which models
+        run, and pressure_left_out(), are the same either way (the Test
+        models line's first ones); sorted before the cap, a smaller model
+        listed later would push the one the change is about out."""
+        models = self._pressure_all()[:PRESSURE_MAX_MODELS]
+        if self.pr_fail_fast:
+            models = sorted(models, key=self.size_with_base)
+        return models
 
     def pressure_left_out(self) -> list[str]:
         """The chat models pressure() leaves out for its cap."""
         return self._pressure_all()[PRESSURE_MAX_MODELS:]
+
+    def size_with_base(self, model_id: str) -> float:
+        """A model's catalog size plus its base's: a draft (DFlash or MTP)
+        loads its target too, so qwen4-dflash2:35b-a3b is 0.43 GB of draft
+        on a 45 GB target. The same sum as missing()'s download cost when
+        neither is installed, but whatever is installed (and not the
+        catalog's footprint field, which load_catalog does not read)."""
+        model = self.catalog.get(model_id)
+        if model is None:
+            return 0.0
+        base = self.catalog.get(model.base) if model.base else None
+        return model.size + (base.size if base is not None else 0.0)
+
+    def hammers(self, model_id: str) -> bool:
+        """Whether the pressure suite hammers this chat model in this run:
+        always, but with --pressure-hammer off only a --pressure-hammer-keep
+        model (see PRESSURE_PR_FALLBACK above)."""
+        return self.pressure_hammer or model_id in self.pressure_hammer_keep
 
     def pressure_partner(self, model_id: str) -> str:
         """The model the pressure suite switches model_id to and back, "" for none."""
@@ -893,9 +1141,14 @@ class Plan:
                      if m != model_id and m in self.catalog and self._serves(m)), "")
 
     def suite(self, name: str) -> list[str]:
-        """Models for a suite with a fixed list in SUITE_MODELS."""
+        """Models for a suite with a fixed list in SUITE_MODELS; for api,
+        then the --api-extra-core models (api_extra)."""
         if name == "pressure":
             return list(dict.fromkeys(self.pressure() + self.pressure_nonchat()))
+        models = self._suite(name)
+        return models + self._api_extra(models) if name == "api" else models
+
+    def _suite(self, name: str) -> list[str]:
         if self.backend and name in BACKEND_SUITES:
             return self.chat()
         table = SUITE_MODELS[name]
@@ -972,7 +1225,9 @@ class Plan:
                 ids += self.suite("whisper") + self.suite("asr_chat")
             elif name == "pressure":
                 models = self.pressure()
-                ids += models + [p for p in map(self.pressure_partner, models) if p]
+                # A partner only for a model the run hammers: no other case
+                # switches models.
+                ids += models + [p for p in map(self.pressure_partner, filter(self.hammers, models)) if p]
                 ids += self.pressure_nonchat()
             elif name in SUITE_MODELS:
                 ids += self.suite(name)

@@ -180,6 +180,11 @@ class Engines(StageCase):
         e = next(f for f in m.files if f.repo_path == "src/lib/xrt/qwen3_npu.dll")
         self.assertEqual(e.sha256, hashlib.sha256(prebuilt("xrt", "qwen3_npu.dll").read_bytes()).hexdigest())
         self.assertNotIn(b"\r\n", (self.out / "manifest-windows-xrt" / ds.MANIFEST_FILE).read_bytes())
+        # The selection its test jobs test (the merge queue carry reads it),
+        # the same in every manifest: the outputs SELECTION_OUTPUTS names.
+        self.assertEqual(m.selection, {k: out[k] for k in st.SELECTION_OUTPUTS})
+        self.assertEqual({tuple(sorted(self.manifest(*k).selection.items())) for k in ds.TEST_JOBS},
+                         {tuple(sorted(m.selection.items()))})
         # The swap reads exactly these: both systems of each runtime.
         manifests = {k: self.manifest(*k) for k in ds.TEST_JOBS}
         entries, _, errors = ds.plan_swap(manifests, "100", HEAD)

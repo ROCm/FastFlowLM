@@ -375,11 +375,19 @@ void generate_gate_delta_net_prefill_sequence_ex(npu_sequence &seq,
 
 
 
+                // MM2S ch1 pushes 3 separate BDs per chunk (alpha/beta, q/k, v) with only the
+                // 3rd issuing a completion token. The AIE2P SHIM DMA hardware task queue is 4
+                // entries deep, so max_queue_size=2 allowed up to 2*3 = 6 tasks in flight and
+                // overflowed the task queue once L > 256 (3+ MT chunks) on slower memory buses
+                // (e.g. Krackan Point / Ryzen AI 7 350, #1786). Capping at 1 keeps <= 3 tasks
+                // in the SHIM queue while preserving MT ping/pong double-buffering.
+                constexpr int max_qkv_queue_size = 1;
                 wait_DMA_queue_if_full(
                     seq, cur_col_idx, 
                     alpha_beta_qkv_in_bd_queue_counter,
                     shim_tiles.at(cur_col_idx),
-                    MM2S,it_channel_1
+                    MM2S,it_channel_1,
+                    max_qkv_queue_size
                 );
                 // both alpha, beta
                 if (ab_head_major) {
@@ -448,7 +456,8 @@ void generate_gate_delta_net_prefill_sequence_ex(npu_sequence &seq,
                 update_ping_pong_flag(alpha_beta_qkv_BD_ping_pong.at(cur_col_idx));
                 increment_DMA_queue(
                     seq, cur_col_idx, 
-                    alpha_beta_qkv_in_bd_queue_counter
+                    alpha_beta_qkv_in_bd_queue_counter,
+                    max_qkv_queue_size
                 );
 
 

@@ -6,21 +6,32 @@ the CI refactor plan.
 A switch is a repository variable that picks between an old and a new CI
 path. Each is registered with its deadline: observed for at most two weeks
 from activation (the day it merged), the old path kept at most two weeks
-more as the rollback, then deleted. These tests fail:
+more as the rollback, then deleted. A switch in LONG_OBSERVE is observed for
+exactly its days instead, at least four weeks, and keeps its old path the
+same two weeks after: its risk shows only in the nightly and the Sunday
+soak. These tests fail:
   - when a workflow or action reads a vars.X that is neither a registered
     switch nor a listed non-switch variable (variables:), so a new switch
     cannot slip in unregistered;
   - when a registered switch lacks a field, has dates out of order or
-    beyond the four weeks, or is read by no workflow (stale);
+    beyond the four weeks (LONG_OBSERVE's beyond theirs), or is read by no
+    workflow (stale);
   - once the commit under test is dated past a switch's delete_by: delete
     the old path and the switch, or move the date in a pull request a code
     owner approves. The commit's date, not today's: an old commit or tag
     (a hotfix release) stays buildable, and every new pull request, push
-    and nightly fails. A week before, the run prints a ::warning::.
-CI_MQ_LIVE alone has no dates yet (null, with a note): they wait for P6d,
-the day it is set to "true". The comment above switches: in manifest.yml
-says what P6d waits for, where the merge queue's exit criteria are now and
-when to roll CI_MQ_LIVE back.
+    and nightly fails, but for one that runs no CI unit test or only a
+    verified swap commit's (ci_checks_scope.py: documentation alone, a
+    swap's binaries), which the next other run or the nightly then fails
+    for it. A week before, the run prints a ::warning::.
+CI_MQ_LIVE has no dates yet (null, with a note): they wait for P6d, the
+day it is set to "true". The comment above switches: in manifest.yml says
+what P6d waits for, where the merge queue's exit criteria are now and when
+to roll CI_MQ_LIVE back. CI_MQ_SCOPE and CI_MQ_CARRY have none either:
+they change merge queue entries alone, and every merge bypasses the queue
+today, so dated they would expire with no entry seen under them; their
+dates come with the first merge_group run under them (their notes say
+how).
 """
 
 from __future__ import annotations
@@ -38,11 +49,25 @@ sys.path.insert(0, str(HERE))
 import ci_select  # noqa: E402
 
 FIELDS = {"values", "default", "legacy", "activated", "observe_until", "delete_by", "owner"}
-# The one switch whose dates wait for P6d (the comment above switches: in
-# manifest.yml says when that is).
-DATELESS = {"CI_MQ_LIVE"}
+# The switches whose dates wait: CI_MQ_LIVE's for P6d (the comment above
+# switches: in manifest.yml says when that is), and CI_MQ_SCOPE's and
+# CI_MQ_CARRY's for the first merge queue entry that runs under them (their
+# notes). Adding one needs a code owner's approval of this file.
+DATELESS = {"CI_MQ_LIVE", "CI_MQ_SCOPE", "CI_MQ_CARRY"}
 OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28
+# Switches observed longer, and for how many days: CI_PRESSURE_WIN_HAMMER
+# leaves a pull request's and a push's Windows pressure hammer to the
+# nightly and the Sunday soak, which two weeks would see only twice; the
+# NPU scope's CI_WIN_HRX_GATE, CI_WIN_XRT_GATE and CI_HRX_REST leave Windows
+# HRX, a pull request's Windows XRT and the non-chat suites of runs they
+# cannot reach to the nightly (and the queue), whose few failures a week
+# need four weeks to show; and CI_HALO_FULL the STX Halo's full tier to a
+# weekly nightly, which two weeks would see twice (manifest.yml says when
+# to roll each back). Each keeps LIFETIME_DAYS - OBSERVE_DAYS after its
+# observation.
+LONG_OBSERVE = {"CI_PRESSURE_WIN_HAMMER": 28, "CI_WIN_HRX_GATE": 28, "CI_WIN_XRT_GATE": 28, "CI_HRX_REST": 28,
+                "CI_HALO_FULL": 28}
 WARN_DAYS = 7
 VARS = re.compile(r"\bvars\.([A-Z][A-Z0-9_]*)\b")
 
@@ -129,10 +154,19 @@ class Switches(unittest.TestCase):
                 observe, delete = date(s["observe_until"]), date(s["delete_by"])
                 self.assertLessEqual(activated, observe)
                 self.assertLessEqual(observe, delete)
-                self.assertLessEqual((observe - activated).days, OBSERVE_DAYS)
-                self.assertLessEqual((delete - activated).days, LIFETIME_DAYS)
+                days = LONG_OBSERVE.get(name, OBSERVE_DAYS)
+                if name in LONG_OBSERVE:
+                    # Not shortened unnoticed: four Sunday soaks at least.
+                    self.assertGreaterEqual(days, 28)
+                    self.assertEqual((observe - activated).days, days)
+                self.assertLessEqual((observe - activated).days, days)
+                self.assertLessEqual((delete - activated).days, days + LIFETIME_DAYS - OBSERVE_DAYS)
 
-    def test_only_one_switch_is_dateless(self):
+    def test_long_observations_are_dated_switches(self):
+        self.assertLessEqual(set(LONG_OBSERVE), set(self.switches))
+        self.assertFalse(set(LONG_OBSERVE) & DATELESS)
+
+    def test_only_the_listed_switches_are_dateless(self):
         dateless = {n for n, s in self.switches.items() if s.get("delete_by") is None}
         self.assertLessEqual(dateless, DATELESS)
 

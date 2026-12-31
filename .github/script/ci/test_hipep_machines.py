@@ -39,7 +39,26 @@ class Load(unittest.TestCase):
     def test_defaults(self):
         (m,) = hipep_machines.load(config(machine("stx-halo", "stx-halo")))
         self.assertEqual((m["enabled"], m["max-model-gb"], m["max-tier"], m["changed-models"],
-                          m["standby"]), (True, 0, "full", True, False))
+                          m["standby"], m["full-every-days"]), (True, 0, "full", True, False, None))
+
+    def test_full_every_days(self):
+        """A whole number of days from 1 to 28 on a kind with a full tier;
+        anything else, a typo among it, fails the config, whose check fails
+        the run, rather than turning the cadence off or into something else."""
+        for days in (1, 7, 28):
+            with self.subTest(days=days):
+                (m,) = hipep_machines.load(config(machine("stx-halo", "stx-halo", **{"full-every-days": days})))
+                self.assertEqual(m["full-every-days"], days)
+        for days in (0, 29, -7, 7.0, 6.5, "7", True, False, None, [7]):
+            with self.subTest(days=days):
+                with self.assertRaisesRegex(ValueError, "^stx-halo: full-every-days must be a whole number"):
+                    hipep_machines.load(config(machine("stx-halo", "stx-halo", **{"full-every-days": days})))
+        with self.assertRaisesRegex(ValueError, "^npu-runners: full-every-days needs max-tier full"):
+            hipep_machines.load(config({**NPU_RUNNERS, "full-every-days": 7}))
+        # The committed config: the STX Halo's full tier weekly, the shared runners' panel nightly.
+        text = (hipep_machines.REPO_ROOT / hipep_machines.CONFIG).read_text(encoding="utf-8")
+        self.assertEqual({m["id"]: m["full-every-days"] for m in hipep_machines.load(text)},
+                         {"stx-halo": 7, "npu-runners": None})
 
     def test_shares_the_npu_runners(self):
         (m,) = hipep_machines.load(config(NPU_RUNNERS))
@@ -216,6 +235,22 @@ class Standby(unittest.TestCase):
     def test_it_runs_when_no_other_kind_does(self):
         self.assertEqual(self.ids(only="stx-halo"), ["stx-halo"])
 
+    def test_reasons_by_kind(self):
+        """reasons gets each standby kind's why_standby_runs answer, as the
+        lines say it: hipep_cadence.py reads it, not their wording."""
+        cases = (("", (), "", None),
+                 ("gemma3-oga-hipep:4b", (), "", "it tests the change's models (gemma3-oga-hipep:4b)"),
+                 ("", ("gpt-oss",), "", "gpt-oss-oga-hipep:120b (69 GB) is larger than the other kinds hold"),
+                 ("", (), "stx-halo", hipep_machines.NO_OTHER_KIND))
+        for changed, families, only, why in cases:
+            with self.subTest(why=why):
+                reasons: dict = {}
+                chosen, _ = hipep_machines.pick(self.MACHINES, only)
+                _, notes = hipep_machines.standby(chosen, "pr", changed, set(families), [], CATALOG, reasons=reasons)
+                self.assertEqual(reasons, {"stx-halo": why})
+                self.assertEqual(notes, [f"stx-halo (standby): runs, {why}" if why
+                                         else "stx-halo (standby): not needed"])
+
     def test_an_unreadable_catalog_keeps_it(self):
         self.assertEqual(self.ids(catalog=None), ["stx-halo", "npu-runners"])
 
@@ -248,6 +283,78 @@ class Standby(unittest.TestCase):
         self.assertEqual(ids(families=["gpt-oss"]), ["stx-halo", "npu-runners"])
         self.assertEqual(ids(families=["step3.5"]), ["stx-halo", "npu-runners"])
         self.assertEqual(ids(tier="full"), ["stx-halo", "npu-runners"])
+
+
+class Cadence(unittest.TestCase):
+    """--cadence-due false, which the nightly passes when its HIPEP
+    full-tier cadence step finds the full tier not due: the kinds with
+    full-every-days sit the full tier out, unless no other kind would run."""
+    MACHINES = hipep_machines.load(config(machine("stx-halo", "stx-halo", standby=True, **{"full-every-days": 7}),
+                                          NPU_RUNNERS))
+
+    def skip(self, tier="full", only="", note="last full run x; not due, next on 2027-01-03"):
+        chosen, _ = hipep_machines.pick(self.MACHINES, only)
+        kept, _ = hipep_machines.standby(chosen, tier, "", set(), [], CATALOG)
+        kept, notes = hipep_machines.cadence_skip(kept, tier, note)
+        return [m["id"] for m in kept], notes
+
+    def test_the_nightly_leaves_the_kind_out(self):
+        self.assertEqual(self.skip(), (["npu-runners"], [
+            "stx-halo (full tier every 7 days): not tonight; last full run x; not due, next on 2027-01-03"]))
+        # One line, whatever the note held.
+        self.assertEqual(self.skip(note="a\nb")[1], ["stx-halo (full tier every 7 days): not tonight; a b"])
+
+    def test_never_without_a_kind(self):
+        # FLM_HIPEP_MACHINES naming the Halo alone (no shared oga-hipep runner up).
+        ids, notes = self.skip(only="stx-halo")
+        self.assertEqual(ids, ["stx-halo"])
+        self.assertIn("runs tonight though not due", notes[0])
+        machines = hipep_machines.load(config(machine("stx-halo", "stx-halo", **{"full-every-days": 7}),
+                                              {**NPU_RUNNERS, "enabled": False}))
+        kept, notes = hipep_machines.cadence_skip(hipep_machines.pick(machines, "")[0], "full")
+        self.assertEqual([m["id"] for m in kept], ["stx-halo"])
+        self.assertEqual(hipep_machines.cadence_skip([], "full"), ([], []))
+
+    def test_only_on_the_full_tier(self):
+        # Below it the standby rule alone decides (the Halo for gpt-oss).
+        chosen, _ = hipep_machines.pick(self.MACHINES, "")
+        kept, _ = hipep_machines.standby(chosen, "pr", "", {"gpt-oss"}, [], CATALOG)
+        self.assertEqual(hipep_machines.cadence_skip(kept, "pr"), (kept, []))
+        self.assertEqual([m["id"] for m in kept], ["stx-halo", "npu-runners"])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.catalog = Path(tmp.name) / "model_list.json"
+        self.catalog.write_text(CATALOG, encoding="utf-8")
+
+    def run_cli(self, *args: str) -> tuple[list, str]:
+        text = config(machine("stx-halo", "stx-halo", standby=True, **{"full-every-days": 7}), NPU_RUNNERS)
+        code, out, lines = run_cli("--catalog", str(self.catalog), *args, text=text)
+        self.assertEqual(code, 0, out)
+        return [(m["id"], m["tier"]) for m in json.loads(lines[0].split("=", 1)[1])], out
+
+    def test_cli(self):
+        both = [("stx-halo", "full"), ("npu-runners", "pr")]
+        rows, out = self.run_cli("--tier", "full", "--cadence-due", "false", "--cadence-note", "last full run x")
+        self.assertEqual(rows, [("npu-runners", "pr")])
+        self.assertIn("stx-halo (full tier every 7 days): not tonight; last full run x", out)
+        # Due, or no answer (the step failed or was skipped): every kind, as a dispatch of the full tier gets.
+        for flag in (("--cadence-due", "true"), ("--cadence-due", ""), ()):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.run_cli("--tier", "full", *flag)[0], both)
+        rows, out = self.run_cli("--tier", "full", "--only", "stx-halo", "--cadence-due", "false")
+        self.assertEqual(rows, [("stx-halo", "full")])
+        self.assertIn("runs tonight though not due", out)
+
+    def test_no_effect_on_the_queue_queue_tested_pushes_or_the_pr_tier(self):
+        for flag in ("--merge-queue", "--queue-tested"):
+            with self.subTest(flag=flag):
+                with_flag, _ = self.run_cli("--tier", "full", flag, "--cadence-due", "false", "--families", "gpt-oss")
+                without, _ = self.run_cli("--tier", "full", flag, "--families", "gpt-oss")
+                self.assertEqual(with_flag, without)
+        rows, _ = self.run_cli("--tier", "pr", "--families", "gpt-oss", "--cadence-due", "false")
+        self.assertEqual(rows, [("stx-halo", "pr"), ("npu-runners", "pr")])
 
 
 class Minutes(unittest.TestCase):
@@ -298,16 +405,21 @@ class Minutes(unittest.TestCase):
         self.assertEqual(self.minutes("full", sizes=sizes), [("stx-halo", 660), ("npu-runners", 120)])
 
 
+def run_cli(*args: str, text: str) -> tuple[int, str, list[str]]:
+    """The script on a config of text: its exit code, output and $GITHUB_OUTPUT lines."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path, target = Path(tmp) / "machines.json", Path(tmp) / "out"
+        path.write_text(text, encoding="utf-8")
+        res = subprocess.run([sys.executable, str(SCRIPT), "--config", str(path), "--github-output", *args],
+                             capture_output=True, text=True,
+                             env={**os.environ, "GITHUB_OUTPUT": str(target)})
+        lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    return res.returncode, res.stdout, lines
+
+
 class Cli(unittest.TestCase):
     def run_cli(self, *args: str, text: str) -> tuple[int, str, list[str]]:
-        with tempfile.TemporaryDirectory() as tmp:
-            path, target = Path(tmp) / "machines.json", Path(tmp) / "out"
-            path.write_text(text, encoding="utf-8")
-            res = subprocess.run([sys.executable, str(SCRIPT), "--config", str(path), "--github-output", *args],
-                                 capture_output=True, text=True,
-                                 env={**os.environ, "GITHUB_OUTPUT": str(target)})
-            lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
-        return res.returncode, res.stdout, lines
+        return run_cli(*args, text=text)
 
     def test_github_output(self):
         code, _, lines = self.run_cli("--tier", "full", "--only", "", "--changed-models", "gemma3-oga-hipep:4b",

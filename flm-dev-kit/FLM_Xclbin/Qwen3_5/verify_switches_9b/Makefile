@@ -8,6 +8,7 @@
 bitstream:
 	mkdir -p build/xclbins
 	VERIFY_MODEL=9b bash ../verify_switches/build.sh build/xclbins
+	python3 ../../../aie2p-launchlib/launchlib/tests/test_patch_switches.py build/xclbins/*.switches
 
 clean:
 	rm -rf build

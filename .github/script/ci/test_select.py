@@ -21,8 +21,11 @@ skipped with FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when the
 selector side (the manifest, ci_select.py, platform_hunks.py, this file, the
 fixtures) did not change, and on a run with no base. While the selector runs
 in shadow, a pull request that only changes changes.py or adds a path
-somewhere new is not held up by the manifest: the step "Manifest selector
-drift" runs them on every run and only warns, the shadow summary shows the
+somewhere new is not held up by the manifest: ci-checks' drift check runs
+them and only warns (started in the background by "Start the manifest
+selector drift check", reported by "Manifest selector drift") on every run
+that runs the CI unit tests whole, not on a documentation-only or verified
+swap commit's run (ci_checks_scope.py), the shadow summary shows the
 difference, and the manifest catches up. At the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
@@ -204,10 +207,20 @@ class Coverage(unittest.TestCase):
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
             ".github/script/ci/carry_verdict.py": "ci-unit",     # in shadow, and main's copy runs
+            # No pull request's run runs it, and a push to main runs main's copy before it.
+            ".github/script/ci/push_carry.py": "ci-unit",
+            # Only the nightly and a release run it, and a failure runs the STX Halo's full tier.
+            ".github/script/ci/hipep_cadence.py": "ci-unit",
             ".github/ci/manifest.yml": "ci-unit",
             ".github/script/ci/test_select.py": "ci-unit",
+            # ci-checks' runner of the unit tests, its weights and its scope: that job alone reads them.
+            ".github/script/ci/run_unit_tests.py": "ci-unit",
+            ".github/script/ci/unit_test_seconds.json": "ci-unit",
+            ".github/script/ci/ci_checks_scope.py": "ci-unit",
             ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
             ".github/script/ci/changes.py": "workflow",
+            # The NPU start gate: every NPU test job of a pull request runs its own copy.
+            ".github/script/ci/early_exit.py": "workflow",
             ".github/script/ci/setup_windows_deps.ps1": "win-deps",
             ".github/script/ci/hipep_machines.py": "gpu",
             ".github/script/ci/msi_smoke.py": "packaging",
@@ -804,7 +817,7 @@ class Rules(unittest.TestCase):
     def test_a_models_wiring_and_unchanged_files_agree(self):
         # changes.model_wiring and changes.drop_unchanged decide for both, from
         # git: on a pull request a new model's registrations and link line
-        # reach its family alone, and comment-only Python and engine build
+        # reach its family alone, and comment-only Python and dev-kit build
         # timings are no change; anything else in those files, and every
         # other event, keep the path's rule (test_changes.ModelWiring). The
         # unconfined files' kinds agree too (differing): beside code no family
@@ -817,7 +830,8 @@ class Rules(unittest.TestCase):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
         repo, s = tc.WiringRepo(root), Shared.load()
-        clash, seconds = ".github/script/ci/devkit_symbol_clash.py", changes.ENGINE_SECONDS
+        clash = ".github/script/ci/devkit_symbol_clash.py"
+        seconds, kernels = changes.ENGINE_SECONDS, changes.XCLBIN_SECONDS
         edits = {
             "a new model": [(changes.BUILTIN_BACKENDS, '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n',
                              '    RegisterFlm<gpufam_npu>(registry, "gpufam");\n    RegisterFlm<newm_npu>(registry, "newm");\n'),
@@ -825,9 +839,11 @@ class Rules(unittest.TestCase):
                              '    Register<Alpha>(registry, "alpha");\n    Register<NewM>(registry, "newm");\n'),
                             (changes.PRODUCT_CMAKE, "    gpufam_npu\n)\n", "    gpufam_npu\n    newm_npu\n)\n"),
                             (seconds, '"newm_npu": 12', '"newm_npu": 13'),
+                            (kernels, '"xclbins-Alpha_decoding": 30', '"xclbins-Alpha_decoding": 31'),
                             (clash, "# The symbols every", "# The symbols that every")],
             "more than that": [(changes.PRODUCT_CMAKE, "VERSION 3.22", "VERSION 3.24"),
                                (seconds, "Measured build", "Measured median build"),
+                               (kernels, "Measured seconds", "Measured median seconds"),
                                (clash, '"flm::npu::ert_failure_detail",', '"flm::npu::ert_failure_detail", "x",')],
             # Comments alone and a line moved into the #ifndef block keep the
             # path's rule; a speech engine's lines run the whole ASR set and
@@ -1369,6 +1385,26 @@ class Hunks(unittest.TestCase):
         outputs, _, got = ci_select.select_outputs(inp, Shared.load().manifest)
         self.assertEqual(outputs["windows"], "true")
         self.assertEqual([h.rule for h in got], ["U"])
+        # Both Windows packages, for the NPU scope's Windows gates.
+        self.assertEqual(outputs["windows_variants"], "win-hrx,win-xrt")
+
+    def test_windows_variants(self):
+        """windows_variants: the Windows packages the hits name, sorted,
+        whatever their kind; empty when windows is false (no hit, or a
+        verified swap). changes.py has no such output (differing compares
+        its keys alone)."""
+        s = Shared.load()
+        for files, swap, windows, variants in (
+                (["src/wix/flm.wxs"], False, "true", "win-xrt"),
+                (["src/lib/hrx/libqwen3_npu.dll"], False, "true", "win-hrx"),
+                (["src/wix/flm.wxs", ".github/windows-deps/x.txt"], False, "true", "win-hrx,win-xrt"),
+                (["src/server/server.cpp"], False, "false", ""),
+                (["src/wix/flm.wxs"], True, "false", "")):
+            with self.subTest(files=files, swap=swap):
+                inp = ci_select.Inputs(files, None, None, s.engines, s.libs, REPO, swap)
+                outputs, _, _ = ci_select.select_outputs(inp, s.manifest)
+                self.assertEqual((outputs["windows"], outputs["windows_variants"]), (windows, variants))
+        self.assertNotIn("windows_variants", changes.decide([]).outputs())
 
     def test_overlay_paths(self):
         m = Shared.load().manifest
