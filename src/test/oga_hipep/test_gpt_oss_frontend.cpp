@@ -165,23 +165,27 @@ public:
     }
 
     std::string apply_chat_template(nlohmann::ordered_json&,
-                                    nlohmann::ordered_json,
+                                    nlohmann::ordered_json tools,
                                     bool) override {
+        last_tools_ = std::move(tools);
         return "fake rendered prompt";
     }
 
     const std::vector<int>& history() const { return token_history; }
     FakeEngine& engine() const { return *engine_; }
+    const nlohmann::ordered_json& last_tools() const { return last_tools_; }
 
     void set_template(const std::string& source) {
         chat_tmpl = std::make_unique<minja::chat_template>(source, "", "");
     }
-    std::string render_base_template(nlohmann::ordered_json& messages) {
-        return GPT_OSS::apply_chat_template(messages);
+    std::string render_base_template(nlohmann::ordered_json& messages,
+                                     nlohmann::ordered_json tools = nlohmann::ordered_json::object()) {
+        return GPT_OSS::apply_chat_template(messages, std::move(tools));
     }
 
 private:
     FakeEngine* engine_{};
+    nlohmann::ordered_json last_tools_;
 };
 
 void Require(bool condition, const std::string& message) {
@@ -416,6 +420,29 @@ void ReasoningEffortRejectsInvalidLevels() {
     Require(render() == "Reasoning: low", "gpt-oss must render Reasoning: low after restore");
 }
 
+void ToolsReachTheChatTemplate() {
+    Harness model;
+    model.set_template("{% if tools %}{% for t in tools %}{{ t.function.name }}{% endfor %}{% else %}none{% endif %}");
+    nlohmann::ordered_json messages = nlohmann::ordered_json::array();
+    messages.push_back({{"role", "user"}, {"content", "Book a flight"}});
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+    tools.push_back({{"type", "function"}, {"function", {{"name", "book_flight"}}}});
+
+    Require(model.render_base_template(messages) == "none",
+            "gpt-oss without tools must render no tool definitions");
+    Require(model.render_base_template(messages, tools) == "book_flight",
+            "gpt-oss apply_chat_template must pass offered tools into the template");
+
+    Reset(kPrompt, {kChannel});
+    lm_uniform_input_t rest;
+    rest.messages = messages;
+    rest.tools = tools;
+    auto meta = Meta();
+    Require(model.insert(meta, rest), "insert with offered tools must succeed");
+    Require(model.last_tools() == tools,
+            "gpt-oss insert must forward input.tools to apply_chat_template");
+}
+
 }  // namespace
 
 Tokenizer::Tokenizer(const std::string&) { is_doubled_encoded = false; }
@@ -495,6 +522,7 @@ int main() {
     run("an engine that rewinds restores the checkpoint", AnEngineThatRewindsRestoresTheCheckpoint);
     run("images are refused on OGA", ImagesAreRefusedOnOga);
     run("reasoning_effort rejects levels outside low/medium/high", ReasoningEffortRejectsInvalidLevels);
+    run("offered tools reach the chat template", ToolsReachTheChatTemplate);
     if (failures == 0) std::cout << "GPT-OSS frontend regression tests passed\n";
     return failures == 0 ? 0 : 1;
 }
