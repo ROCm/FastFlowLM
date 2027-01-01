@@ -469,6 +469,7 @@ which packs `sne_check.switches`, the switches that run the check pass in the de
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
+| `gemma4e_decode.switches` | `xclbins-Gemma4_decode_switches_e4b` | Peano |
 | `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
@@ -492,6 +493,7 @@ Q4_1 (converted from NVIDIA's Q4_K_M GGUF), as for `gemma4-it:e4b`.
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
+| `gemma4e_decode.switches` | `xclbins-Gemma4_decode_switches_e4b` | Peano |
 | `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |

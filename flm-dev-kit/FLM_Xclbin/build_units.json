@@ -407,6 +407,12 @@
         "xclbins-Gemma4_prefill_switches_e4b"
       ]
     },
+    "Gemma4/decode_switches_e4b": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_decode_switches_e4b"
+      ]
+    },
     "Gemma4/mtp_assistant": {
       "model_types": [],
       "artifacts": [

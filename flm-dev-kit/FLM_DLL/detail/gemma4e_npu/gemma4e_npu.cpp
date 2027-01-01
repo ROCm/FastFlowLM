@@ -165,7 +165,18 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
         this->layers_run = layer_app_manager->create_runlist();
     }
 
+#if !defined(FLM_USE_HRX)
+    if (!this->npu->is_preemption_enabled() &&
+        dec_sw.ensure(layer_app_manager, utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4e_decode.switches"))){
+        header_print("gemma4e", "decode lm_head shares the layer hardware context (control-packet switches)");
+        lm_head_app_manager = layer_app_manager;
+    }
+    else{
+        lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+    }
+#else
     lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+#endif
     this->lm_head = lm_head_app_manager->create_app();
 
     // allocate all buffers
@@ -226,8 +237,22 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
     );
 
     this->sequence->gen_lm_head_seq(this->lm_head.seq(), final_logit_softcapping);
+#if !defined(FLM_USE_HRX)
+    if (dec_sw.ready){
+        std::vector<gemma4e_decode_launch::hop> hops(1);
+        hops[0].to = "layer_then_lm";
+        hops[0].runs.push_back(FLM_OVERRIDE(lm_head,
+            this->lm_head.create_run(this->logits, this->lm_head_weights, this->x)));
+        this->lm_head_window = dec_sw.build(layer_app_manager, hops, "lm_then_layer");
+    }
+    else{
+        this->lm_head_run = FLM_OVERRIDE(lm_head,
+            this->lm_head.create_run(this->logits, this->lm_head_weights, this->x));
+    }
+#else
     this->lm_head_run = FLM_OVERRIDE(lm_head,
         this->lm_head.create_run(this->logits, this->lm_head_weights, this->x));
+#endif
 
     // empty seq for preload xclbin
     npu_sequence* pre_load_seq = this->layer_pre_load.seq();
@@ -264,8 +289,28 @@ void gemma4e_npu::Impl::_set_rope_rms_weights(int idx){
             memcpy(w_rope_ptr + DH / 2, sin_buf.data(), DH * sizeof(bf16) / 2);
         }
         // the cos / sin table is the buffer's first (DH or SWA_DH) elements; everything after it is static
-        this->rope_rms_weights[i].sync_range_to_device(0, (is_swa_layer(layer_types[i]) ? SWA_DH : DH) * sizeof(bf16));
+        this->rope_rms_weights[i].sync_range_to_device_exact(0, (is_swa_layer(layer_types[i]) ? SWA_DH : DH) * sizeof(bf16));
     }
+}
+
+void gemma4e_npu::Impl::_lm_head_start(){
+#if !defined(FLM_USE_HRX)
+    if (dec_sw.ready){
+        this->lm_head_window.execute();
+        return;
+    }
+#endif
+    this->lm_head_run.start();
+}
+
+void gemma4e_npu::Impl::_lm_head_wait(const char* label){
+#if !defined(FLM_USE_HRX)
+    if (dec_sw.ready){
+        flm::npu::wait_for_completion(this->lm_head_window, label);
+        return;
+    }
+#endif
+    flm::npu::wait_for_completion(this->lm_head_run, label);
 }
 
 void gemma4e_npu::Impl::set_context_length(int L){
@@ -316,12 +361,15 @@ void gemma4e_npu::Impl::set_context_length(int L){
 
 buffer<bf16> gemma4e_npu::Impl::forward(int ids){
 #ifdef GEMMA4E_PROF
-    static double dec_t[8] = {0}; static int dec_n = 0; static const char* dec_name[8] = {"preload_wait", "embed", "layers", "lm_head_start+set_ctx", "lm_head_wait", "logits_sync", "preload_create", "total"};
+    static double dec_t[9] = {0}; static int dec_n = 0; static const char* dec_name[9] = {"preload_wait", "embed", "layers", "lm_head_start", "set_ctx", "lm_head_wait", "logits_sync", "preload_create", "total"};
     auto dec_last = gemma4e_prof::now(); const auto dec_t0 = dec_last;
     auto dec_tick = [&](int k){ auto n = gemma4e_prof::now(); dec_t[k] += std::chrono::duration<double>(n - dec_last).count(); dec_last = n; };
 #define DEC_TICK(k) dec_tick(k)
 #else
 #define DEC_TICK(k) do {} while (0)
+#endif
+#if !defined(FLM_USE_HRX)
+    gemma4e_array_lock array_lock(dec_sw.ready);
 #endif
     // The embedding work only touches host memory and buffer syncs, so it runs while the empty preload run is still
     // switching the NPU back to the layer design; the layers are the first thing that needs the NPU.
@@ -375,25 +423,34 @@ buffer<bf16> gemma4e_npu::Impl::forward(int ids){
     this->x.sync_to_device();
     )
 
-    this->lm_head_run.start();
-    this->set_context_length(this->current_context_length + 1);
+    this->_lm_head_start();
     DEC_TICK(3);
-    flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
+    this->set_context_length(this->current_context_length + 1);
     DEC_TICK(4);
-    this->logits.sync_from_device();
+    this->_lm_head_wait("Gemma4 LM head");
     DEC_TICK(5);
+    this->logits.sync_from_device();
+    DEC_TICK(6);
     DEBUG_BLOCK(2,
     header_print("info", "Finished LM head run for the current token " + std::to_string(current_context_length));
     utils::print_matrix(this->logits_valid, vocab_size);
     )
 
-    this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run()); // create run for the preload xclbin, which has an empty sequence and will be used to preload the next layer's weights in the background while the current token is being processed
+#if !defined(FLM_USE_HRX)
+    if (!dec_sw.ready){
+        this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
+        this->pre_load_run.start();
+        is_preload_launched = true;
+    }
+#else
+    this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
     this->pre_load_run.start();
     is_preload_launched = true;
-    DEC_TICK(6);
+#endif
+    DEC_TICK(7);
 #ifdef GEMMA4E_PROF
-    dec_t[7] += std::chrono::duration<double>(gemma4e_prof::now() - dec_t0).count();
-    if (++dec_n % 32 == 0) { std::fprintf(stderr, "[decode-prof] ms/token over %d tokens:", dec_n); for (int k = 0; k < 8; k++) std::fprintf(stderr, " %s %.2f |", dec_name[k], 1e3 * dec_t[k] / dec_n); std::fprintf(stderr, "\n"); }
+    dec_t[8] += std::chrono::duration<double>(gemma4e_prof::now() - dec_t0).count();
+    if (++dec_n % 32 == 0) { std::fprintf(stderr, "[decode-prof] ms/token over %d tokens:", dec_n); for (int k = 0; k < 9; k++) std::fprintf(stderr, " %s %.2f |", dec_name[k], 1e3 * dec_t[k] / dec_n); std::fprintf(stderr, "\n"); }
 #endif
     return this->logits_valid;
 }
@@ -462,9 +519,11 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* pa
     utils::print_matrix(valid_x, 256);
     )
     this->lm_head_weights.sync_to_device();
-    this->lm_head_run.start();
-    flm::npu::wait_for_completion(
-        this->lm_head_run, "Gemma4 prefill LM head");
+#if !defined(FLM_USE_HRX)
+    gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
+    this->_lm_head_start();
+    this->_lm_head_wait("Gemma4 prefill LM head");
     this->logits.sync_from_device();
 
     return logits_valid;
@@ -679,18 +738,29 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
             }
             memcpy(this->x.data(), this->prefill_ctx->residual_row(s.L_effective - 1).data(), D * sizeof(bf16));
             this->x.sync_to_device();
+#if !defined(FLM_USE_HRX)
+            gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
             prepared_skip_rl->execute();
             prepared_skip_rl->wait();
             PROF_TICK("shared_layers_decode");
-            this->lm_head_run.start();
+            this->_lm_head_start();
             this->set_context_length(this->current_context_length + s.L_effective);
-            flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
+            this->_lm_head_wait("Gemma4 LM head");
             this->logits.sync_from_device();
             PROF_TICK("lm_head_logits");
             PROF_REPORT(std::chrono::duration<double>(std::chrono::steady_clock::now() - prof_wall0__).count());
+#if !defined(FLM_USE_HRX)
+            if (!dec_sw.ready){
+                this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
+                this->pre_load_run.start();
+                is_preload_launched = true;
+            }
+#else
             this->pre_load_run = FLM_OVERRIDE(layer_pre_load, this->layer_pre_load.create_run());
             this->pre_load_run.start();
             is_preload_launched = true;
+#endif
             return logits_valid;
         }
     } else
@@ -755,10 +825,13 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         // When acc16 ran, layer (non_skip_layers - 1) only filled its KV cache; run its 1-token forward here too.
         this->_decode_shared_layers(last_id, this->prefill_ctx->residual_row(s.L_effective - 1), s.L_end, use_acc16);
         PROF_TICK("shared_layers_decode");
-        this->lm_head_run.start();
+#if !defined(FLM_USE_HRX)
+        gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
+        this->_lm_head_start();
         // Overlap next-token decode sequence + runlist setup with LM head on NPU (saves ~8 ms)
         this->set_context_length(this->current_context_length + s.L_effective);
-        flm::npu::wait_for_completion(this->lm_head_run, "Gemma4 LM head");
+        this->_lm_head_wait("Gemma4 LM head");
         this->logits.sync_from_device();
         PROF_TICK("lm_head_logits");
     }
@@ -865,11 +938,13 @@ void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden
 }
 
 buffer<bf16> gemma4e_npu::Impl::get_logits(buffer<bf16>& predict){
+#if !defined(FLM_USE_HRX)
+    gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
     memcpy(this->x.data(), predict.data(), D * sizeof(bf16));
     this->x.sync_to_device();
-    this->lm_head_run.start();
-    flm::npu::wait_for_completion(
-        this->lm_head_run, "Gemma4 LM head");
+    this->_lm_head_start();
+    this->_lm_head_wait("Gemma4 LM head");
     this->logits.sync_from_device();
     return this->logits_valid;
 }
