@@ -1489,6 +1489,39 @@ void multipart_form_parameters() {
                           parts["model"].content == "whisper-v3:turbo" && parts["model"].filename.empty();
         require(same, form.client);
     }
+
+    // Whitespace after '=', backslash-escaped quotes in quoted values, and subsequent headers after Content-Disposition.
+    {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, "multipart/form-data; boundary= \"x=1\"");
+        req.body() =
+            "--x=1\r\n"
+            "Content-Disposition: form-data; note=\"say \\\"; name=wrong\"; name= \"file\"; filename=\"a\\\"b.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+            "RIFF\r\n"
+            "--x=1\r\n"
+            "Content-Disposition: form-data; name= \"model\"\r\n"
+            "Content-Type: text/plain; filename=\"ignored.wav\"\r\n\r\n"
+            "whisper-v3:turbo\r\n"
+            "--x=1--\r\n";
+        auto parts = parse_multipart(req);
+        require(parts.size() == 2 && parts["file"].content == "RIFF" && parts["file"].filename == "a\"b.wav" &&
+                    parts["model"].content == "whisper-v3:turbo" && parts["model"].filename.empty(),
+                "whitespace after =, escaped quotes, and header line isolation");
+    }
+
+    // Missing or empty boundary must be rejected.
+    for (const char* bad_ct : {"multipart/form-data", "multipart/form-data; boundary=\"\"", "multipart/form-data; boundary="}) {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, bad_ct);
+        bool threw = false;
+        try {
+            (void)parse_multipart(req);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, bad_ct);
+    }
 }
 
 int main() {

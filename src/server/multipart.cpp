@@ -17,17 +17,43 @@ namespace {
 std::string header_param(std::string_view header, std::string_view name) {
     size_t pos = header.find_first_of(";,");  // RFC 1867 clients write "multipart/form-data, boundary=x"
     while (pos != std::string_view::npos) {
+        ++pos;
         const size_t eq = header.find('=', pos);
         if (eq == std::string_view::npos) break;
-        const size_t key = header.find_last_of(";,", eq) + 1;
-        const bool quoted = header.substr(eq + 1, 1) == "\"";
-        const size_t start = eq + (quoted ? 2 : 1);
-        const size_t end = header.find_first_of(quoted ? "\"" : ";\r\n", start);
-        if (flm::http_guard::lower(flm::http_guard::trim(header.substr(key, eq - key))) == name) {
-            const std::string_view value = header.substr(start, end - start);
-            return quoted ? std::string(value) : flm::http_guard::trim(value);
+        const size_t delim = header.find_first_of(";,", pos);
+        if (delim != std::string_view::npos && delim < eq) {
+            pos = delim;
+            continue;
         }
-        pos = header.find(';', end);
+        const std::string key = flm::http_guard::lower(flm::http_guard::trim(header.substr(pos, eq - pos)));
+
+        size_t val_start = eq + 1;
+        while (val_start < header.size() && (header[val_start] == ' ' || header[val_start] == '\t')) {
+            ++val_start;
+        }
+
+        std::string value;
+        size_t next_pos = std::string_view::npos;
+        if (val_start < header.size() && header[val_start] == '"') {
+            size_t i = val_start + 1;
+            while (i < header.size() && header[i] != '"') {
+                if (header[i] == '\\' && i + 1 < header.size()) {
+                    ++i;
+                }
+                value.push_back(header[i++]);
+            }
+            next_pos = (i < header.size()) ? header.find_first_of(";,", i + 1) : std::string_view::npos;
+        } else {
+            const size_t end = header.find_first_of(";\r\n", val_start);
+            value = flm::http_guard::trim(
+                end == std::string_view::npos ? header.substr(val_start) : header.substr(val_start, end - val_start));
+            next_pos = (end != std::string_view::npos && header[end] == ';') ? end : std::string_view::npos;
+        }
+
+        if (key == name) {
+            return value;
+        }
+        pos = next_pos;
     }
     return "";
 }
@@ -77,8 +103,12 @@ std::map<std::string, MultipartPart> parse_multipart(const http::request<http::s
         // Parse the headers (Content-Disposition)
         size_t cd_pos = flm::http_guard::lower(headers_sv).find("content-disposition:");
         if (cd_pos != std::string_view::npos) {
-            part.name = header_param(headers_sv.substr(cd_pos), "name");
-            part.filename = header_param(headers_sv.substr(cd_pos), "filename");
+            size_t cd_end = headers_sv.find("\r\n", cd_pos);
+            std::string_view cd_line = cd_end == std::string_view::npos
+                                           ? headers_sv.substr(cd_pos)
+                                           : headers_sv.substr(cd_pos, cd_end - cd_pos);
+            part.name = header_param(cd_line, "name");
+            part.filename = header_param(cd_line, "filename");
         }
 
         if (!part.name.empty()) {
