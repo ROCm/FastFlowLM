@@ -5,12 +5,12 @@
 Junk input (哈 x 200, a base64 string) made the model repeat itself until the context was full,
 ~20 s per request. Two stops in `modeling_hunyuan.cpp`:
 
-* **Cap, only when the caller sent no `max_tokens`.** The server passes 4096 as `length_limit`
-  when the request has no `max_tokens`, so `generate()` cannot tell "no limit" from "4096". It
-  reads `input.requested_max_new_tokens` in `insert()` instead: that is only set when the client
-  sent one. Then the reply is capped at `2 x prompt tokens + 64` (the whole templated prompt,
-  system turn included). A translation is about as long as its source, so this only hits runaway
-  replies. A caller's own `max_tokens` is never changed.
+* **Cap, only when the caller sent no `max_tokens`.** When the request has no `max_tokens`, the
+  server passes `-1` as `length_limit` and leaves `input.requested_max_new_tokens` unset. `insert()`
+  reads `input.requested_max_new_tokens` (only set when the client sent one) and caps the reply at
+  `2 x prompt tokens + 64` (the whole templated prompt, system turn included). A translation is
+  about as long as its source, so this only hits runaway replies. A caller's own `max_tokens` is
+  never changed.
 * **Loop stop, always on.** After every token, `_stop_generation()` checks whether the reply ends in
   one block of 1..32 tokens repeated at least 4 times and covering at least 64 tokens. Checked from
   the shortest block up; the needed span only grows with the block length, so it stops at the

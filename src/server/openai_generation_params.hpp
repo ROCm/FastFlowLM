@@ -48,4 +48,27 @@ inline std::optional<json> validate_generation_params(const json& request, bool 
         return error_model::make_error(400, "top_logprobs requires logprobs to be true", "top_logprobs");
     return std::nullopt;
 }
+
+/// Sentinel passed to AutoModel::generate / generate_batch when the client omitted
+/// an output token budget: generation is bounded only by the active context window
+/// (and any backend max_output_tokens capability), not by an arbitrary fixed ceiling.
+inline constexpr int kUnboundedLengthLimit = -1;
+
+/// Extract the requested output token budget from an OpenAI-compatible request.
+/// Returns std::nullopt when neither max_tokens nor max_completion_tokens is set (or both are null).
+inline std::optional<int> output_budget(const json& request) {
+    for (auto key : {"max_tokens", "max_completion_tokens"}) {
+        const auto it = request.find(key);
+        if (it != request.end() && !it->is_null()) {
+            return it->get<int>();
+        }
+    }
+    return std::nullopt;
+}
+
+/// Resolve an optional per-request output budget into the engine length_limit.
+/// An omitted budget (or <= 0, e.g. Ollama num_predict: -1) maps to kUnboundedLengthLimit (-1).
+inline int resolve_length_limit(std::optional<int> budget) {
+    return (budget && *budget > 0) ? *budget : kUnboundedLengthLimit;
+}
 }  // namespace flm::openai

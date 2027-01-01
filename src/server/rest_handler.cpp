@@ -668,13 +668,6 @@ static bool stream_include_usage(const json& request) {
     return include_usage != options->end() && include_usage->is_boolean() && include_usage->get<bool>();
 }
 
-/// Both completion routes use the same budget for context admission and generation.
-static std::optional<int> output_budget(const json& request) {
-    for (auto key : {"max_tokens", "max_completion_tokens"})
-        if (has_value(request, key)) return request.at(key).get<int>();
-    return std::nullopt;
-}
-
 ///@brief Read an OpenAI chat request's continue_final_message (vLLM's extension) and check
 ///       that the request can continue its final message.
 ///@param messages the request's messages, as sent
@@ -1792,7 +1785,7 @@ void RestHandler::handle_generate(const json& request,
             send_response(OllamaErrorResponse(flm::error_model::make_error(400, budget_error, budget_param)));
             return;
         }
-        int length_limit = raw_budget.value_or(4096);
+        int length_limit = flm::openai::resolve_length_limit(raw_budget);
         auto load_start_time = time_utils::now();
         // TODO: Use Another Check Function avoid loading again
         if (auto error = generation_model_error(model)) {
@@ -1953,7 +1946,7 @@ void RestHandler::handle_chat(const json& request,
             send_response(OllamaErrorResponse(flm::error_model::make_error(400, budget_error, budget_param)));
             return;
         }
-        int length_limit = raw_budget.value_or(4096);
+        int length_limit = flm::openai::resolve_length_limit(raw_budget);
 
         auto load_start_time = time_utils::now();
         if (auto error = generation_model_error(model)) {
@@ -3988,8 +3981,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::string model = has_value(request, "model") ? request.at("model").get<std::string>() : current_chat_tag();
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
-        const auto budget = output_budget(request);
-        const int length_limit = budget.value_or(4096);
+        const auto budget = flm::openai::output_budget(request);
+        const int length_limit = flm::openai::resolve_length_limit(budget);
         json tools = value_or(request, "tools", json::array());
 
         // tool_choice, parallel_tool_calls and response_format become a decoding constraint
@@ -4840,8 +4833,8 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
         }
         std::string model = value_or(request, "model", current_chat_tag());
         const std::string request_backend = value_or(request, "backend", std::string());
-        const auto budget = output_budget(request);
-        const int length_limit = budget.value_or(4096);
+        const auto budget = flm::openai::output_budget(request);
+        const int length_limit = flm::openai::resolve_length_limit(budget);
         if (auto error = generation_model_error(model, /*supports_auto_hint=*/true)) {
             const auto& body = error->at("error");
             fail({body.at("code").get<int>(), body.at("type").get<std::string>(),
@@ -5279,8 +5272,8 @@ void RestHandler::handle_openai_completion(const json& request,
             return;
         }
 
-        const auto budget = output_budget(request);
-        const int length_limit = budget.value_or(4096);
+        const auto budget = flm::openai::output_budget(request);
+        const int length_limit = flm::openai::resolve_length_limit(budget);
 
         std::string refusal;
         int refusal_status = 0;

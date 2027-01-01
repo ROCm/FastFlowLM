@@ -62,7 +62,7 @@ Each entry keeps the OpenAI fields (`id`, `object`, `created`, `owned_by`) and t
 
 The capability words are the ones Ollama uses; `context_length`, `architecture` and `supported_parameters` are the names OpenRouter uses for an OpenAI-style model list. All of them are read from one record per model, so they never disagree with each other.
 
-FLM reports no output limit, because it enforces none. A request without `max_tokens` gets 4,096 tokens.
+FLM reports no output limit, because it enforces none. A request without `max_tokens` can use the rest of the context window.
 
 ---
 
