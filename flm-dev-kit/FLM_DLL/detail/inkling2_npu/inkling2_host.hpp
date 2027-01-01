@@ -87,9 +87,11 @@ inline int layer_slot(int layer, int pass) {
 }
 
 // ---- quantized matrices: q4nx blocks of 32 rows x 256 columns, [row block][column block]
-enum class qfmt { q4k, q41, q80 };
+// iq2xxs / q20: llama.cpp IQ2_XXS / Q2_0 blocks as stored in the GGUF, the 32 rows' blocks for a
+// 256-column span row after row (IQ2_XXS: 1 x 66 B per row; Q2_0: 4 x 18 B per row). Host path only.
+enum class qfmt { q4k, q41, q80, iq2xxs, q20 };
 constexpr int QROWS = 32, QCOLS = 256;
-constexpr size_t Q4K_BYTES = 4736, Q41_BYTES = 5120, Q80_BYTES = 8704;
+constexpr size_t Q4K_BYTES = 4736, Q41_BYTES = 5120, Q80_BYTES = 8704, IQ2XXS_BYTES = 32 * 66, Q20_BYTES = 32 * 4 * 18;
 
 /// \brief one Q4_K block (scales u8 [8 g][32 row], mins likewise, qs [256 col][16 B] with row 2i in the low nibble of
 ///        byte i, S bf16 [32], M bf16 [32]) into the NPU kernel's order. The two cores of a row pair take rows
@@ -167,7 +169,10 @@ struct qmat {
     ///        and up rows of the same 32 channels; row block numbers stay logical
     int glu = 0;
 
-    size_t block_bytes() const { return fmt == qfmt::q4k ? Q4K_BYTES : fmt == qfmt::q41 ? Q41_BYTES : Q80_BYTES; }
+    size_t block_bytes() const {
+        return fmt == qfmt::q4k ? Q4K_BYTES : fmt == qfmt::q41 ? Q41_BYTES : fmt == qfmt::iq2xxs ? IQ2XXS_BYTES
+             : fmt == qfmt::q20 ? Q20_BYTES : Q80_BYTES;
+    }
     int col_blocks() const { return K / QCOLS; }
     int row_blocks() const { return N / QROWS; }
     const u8* block(int rb, int cb) const {
@@ -222,6 +227,7 @@ struct weights {
     const float* final_query = nullptr;
     const float* norm = nullptr;
     qmat lm_head;                      // Q8_0 [VOCAB_PAD] x D
+    const u8* lm_head_iq4 = nullptr;   // local: the source's IQ4_XS rows (lm_head_iq4xs.bin), used by lm_head when set
     layer_weights layer[NL];
 };
 

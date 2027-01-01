@@ -16,6 +16,7 @@
 ///       arguments 2, 3: the global slots' regions (4 each); argument 4: the loop controllers' weights (bf16 units:
 ///       per looped layer attention down 384, ffn down 128, attention up 432, ffn up 144).
 #pragma once
+#include <cstdio>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -43,6 +44,7 @@ public:
     struct layer_src {
         buffer<uint8_t>* w;
         size_t o, gate_up, down;
+        int gu_fmt = 0, dn_fmt = 0;   // expert formats (0 Q4_K, 1 IQ2_XXS, 2 Q2_0)
     };
     /// \brief application j: weight layer, loop pass, cache slot; global attention; starts a block; block states the
     ///        attention mix sees
@@ -72,6 +74,12 @@ public:
     bool run_app(int j, int stages);
     /// \brief run all of the token's applications (ST_ALL | ST_Z), `chain` applications per run at most
     bool run_token();
+    double ctrl_ms() const { return this->t_ctrl; }   // local: host controller time so far
+    void times(double* o) const { o[0] = t_seq; o[1] = t_run; o[2] = t_sync; }   // local
+    void dump_by() const {   // local: run time per step mask
+        for (int m = 0; m < 128; m++)
+            if (n_by[m]) fprintf(stderr, "[tok]   steps 0x%02x: %6d runs, %.3f ms avg, %.0f ms total\n", m, n_by[m], t_by[m] / n_by[m], t_by[m]);
+    }
     int chain = NAPP;       // INKLING2_FUSED_CHAIN
     bool sync_all = true;   // false: after a run only the ranges the host reads (XC, MSG, XF, XZ) come back
     // the loop controllers run on the device, inside the runs (a token is one run); INKLING2_HOST_CTRL=1 or
@@ -86,6 +94,7 @@ public:
     ///        false if they do not load (the host's lm_head then)
     bool enable_lm_head(npu_xclbin_manager* npu, const std::string& switches);
     bool lm_on_npu() const { return this->lmh != nullptr; }
+    bool lm_want = true;   // local: false skips the lm_head of a run (prompt tokens through decode)
     /// \brief with the lm_head on the NPU, after run_token: the token's logits[VOCAB]
     void logits(float* out) { this->lmh->finish(out); }
     std::unique_ptr<inkling2_lm_head> lmh;
@@ -94,6 +103,7 @@ public:
     int position() const { return this->pos; }
 
     // ---- the io layout (byte offsets) and its host copy after the last run, for tests
+    size_t HDRT = 0;   // per-layer expert headers (128 B each)
     size_t H1 = 0, H3 = 0, PY = 0, AH = 0, OH = 0, OY = 0, ST = 0, R_HDR = 0, E_HDR = 0, RY = 0, TY = 0, EY = 0, MH = 0,
            MHX = 0, MZ = 0, FIN = 0, XC = 0, XZ = 0, XF = 0, MSG = 0, BANK = 0, BM = 0;
     size_t BP[inkling2_host::NPASS - 1] = {};
@@ -132,7 +142,7 @@ private:
     void add_mix(const mix_cfg& C, size_t MH_, size_t S0, size_t P0, size_t B0, size_t cur_at, size_t out_at);
     bool run_steps(int j, int stages);
     void add_steps(int j, int stages);
-    bool submit(int stages);
+    bool submit(int stages, bool lm = false);   // local: lm runs the lm_head in the same window
     std::chrono::steady_clock::time_point t_build;
     std::vector<std::pair<size_t, size_t>> want;   // io ranges (offset, bytes) the host reads after the run
     void host_attn_ctrl(int j);

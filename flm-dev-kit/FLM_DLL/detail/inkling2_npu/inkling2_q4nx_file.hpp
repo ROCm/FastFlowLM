@@ -80,6 +80,14 @@ public:
         return reinterpret_cast<const u16*>(get(name, "BF16", shape).data);
     }
     qmat q(const std::string& name, qfmt fmt, int N, int K) const {
+        // a Q4_K slot may hold IQ2_XXS / Q2_0 tiles instead, told apart by the block size
+        if (fmt == qfmt::q4k) {
+            const auto it = tensors_.find(name);
+            if (it != tensors_.end() && it->second.shape.size() == 3) {
+                if (it->second.shape[2] == (int64_t)IQ2XXS_BYTES) fmt = qfmt::iq2xxs;
+                else if (it->second.shape[2] == (int64_t)Q20_BYTES) fmt = qfmt::q20;
+            }
+        }
         qmat m{fmt, N, K, nullptr};
         m.data = get(name, "I8", {N / QROWS, K / QCOLS, (int64_t)m.block_bytes()}).data;
         return m;

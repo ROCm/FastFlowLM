@@ -157,7 +157,8 @@ struct FLM_ENGINE_LOCAL inkling2_npu::Impl {
     int write_state_kv(const hybrid_engine_state& st);
     bool state_fits(const hybrid_engine_state& st) const;
     /// \brief one decode token on the NPU (host fallback if a run fails): logits_f32
-    void decode_npu(int id);
+    void decode_npu(int id, bool want_logits = true);   // local: want_logits false skips the lm_head (prompt tokens)
+    bool two_bit = false;   // local: 2-bit expert layers (their prefill experts run on the host: prompts go through decode)
     /// \brief the batched verify on the NPU (false: not available / a run failed, nothing changed: the host verifies);
     ///        retry: the rerun after recover_npu
     bool verify_npu(const int* ids, float* logits, bool retry = false);

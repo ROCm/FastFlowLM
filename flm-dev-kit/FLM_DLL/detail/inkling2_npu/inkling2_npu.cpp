@@ -1,3 +1,4 @@
+#include <cmath>
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
@@ -91,7 +92,8 @@ void inkling2_npu::Impl::make_fused() {
     std::vector<inkling2_fused::layer_src> src;
     for (int il = 0; il < NL; il++) {
         const auto l = this->prefill->device_layer(il);
-        src.push_back({l.w, l.o, l.gate_up, l.down});
+        src.push_back({l.w, l.o, l.gate_up, l.down, l.gu_fmt, l.dn_fmt});
+        if (l.gu_fmt || l.dn_fmt) this->two_bit = true;
     }
     try {
         this->fused = std::make_unique<inkling2_fused>(
@@ -103,10 +105,13 @@ void inkling2_npu::Impl::make_fused() {
         return;
     }
     // the lm_head on the NPU, in the decode's hardware context (control-packet switches built with this decode.xclbin);
-    // INKLING2_NPU_LMH=0: on the host
+    // INKLING2_NPU_LMH=0: on the host. Local: with the IQ4_XS lm_head (half the bytes of the NPU's Q8_0 copy) the host
+    // is faster, so the NPU's needs INKLING2_NPU_LMH=1
     const char* lmh = std::getenv("INKLING2_NPU_LMH");
+    const bool npu_lmh = lmh ? std::strcmp(lmh, "0") != 0 : this->model.w().lm_head_iq4 == nullptr;
     const std::string sw = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "inkling2_decode.switches");
-    if (!(lmh && std::strcmp(lmh, "0") == 0) && std::filesystem::exists(sw)) {
+    if (!npu_lmh && this->model.w().lm_head_iq4) header_print("inkling2", "lm_head on the host (IQ4_XS)");
+    if (npu_lmh && std::filesystem::exists(sw)) {
         if (this->fused->enable_lm_head(this->npu, sw)) header_print("inkling2", "lm_head on the NPU (" << sw << ")");
         else header_print_r("FLM", "inkling2: lm_head on the host (the decode switches did not load)");
     }
@@ -123,7 +128,7 @@ void inkling2_npu::Impl::sync_host() {
 }
 
 #if !defined(FLM_USE_HRX)
-void inkling2_npu::Impl::decode_npu(int id) {
+void inkling2_npu::Impl::decode_npu(int id, bool want_logits) {
     if (this->v8) this->v8->mirror_ok = false;
     if (!this->on_device) {
         this->fused->load_state(this->model);
@@ -132,7 +137,16 @@ void inkling2_npu::Impl::decode_npu(int id) {
     }
     for (int attempt = 0;; attempt++) {
         this->fused->begin_token(id);
-        if (!this->fused->run_token()) {
+        this->fused->lm_want = want_logits;
+        static const bool tm = std::getenv("INKLING2_TOKEN_TIME") != nullptr;   // local: per-token timing
+        const auto tt0 = std::chrono::steady_clock::now();
+        const bool ok_run = this->fused->run_token();
+        const auto tt1 = std::chrono::steady_clock::now();
+        if (tm) { double t3[3]; this->fused->times(t3);
+                  fprintf(stderr, "[tok] run_token %.1f ms (totals so far: ctrl %.0f seq %.0f run %.0f sync %.0f ms)\n",
+                        std::chrono::duration<double, std::milli>(tt1 - tt0).count(), this->fused->ctrl_ms(), t3[0], t3[1], t3[2]);
+                  static int ntok = 0; if (++ntok % 40 == 0) this->fused->dump_by(); }
+        if (!ok_run) {
             // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
             header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
             this->fused.reset();
@@ -142,8 +156,25 @@ void inkling2_npu::Impl::decode_npu(int id) {
             this->model.run(&id, 1, this->logits_f32.data());
             return;
         }
-        if (this->fused->lm_on_npu()) {
+        if (!want_logits) {
+        } else if (this->fused->lm_on_npu()) {
             this->fused->logits(this->logits_f32.data());
+            if (std::getenv("INKLING2_LMH_CHECK")) {   // local debug: the NPU logits against the host lm_head of the same x
+                const uint16_t* xo = this->fused->x_out();
+                std::vector<float> xf(D), ref(VOCAB_PAD);
+                for (int c = 0; c < D; c++) { const uint32_t u = (uint32_t)xo[c] << 16; std::memcpy(&xf[c], &u, 4); }
+                lm_head(this->model.w(), xf.data(), ref.data());
+                double dot = 0, na = 0, nb = 0; int am = 0, bm = 0;
+                for (int i = 0; i < VOCAB; i++) {
+                    const double a = this->logits_f32[i], b = ref[i];
+                    dot += a * b; na += a * a; nb += b * b;
+                    if (a > this->logits_f32[am]) am = i;
+                    if (b > ref[bm]) bm = i;
+                }
+                fprintf(stderr, "[lmhchk] cos %.4f |npu| %.1f |host| %.1f argmax npu %d host %d  npu[0..3] %.3f %.3f %.3f host %.3f %.3f %.3f\n",
+                        dot / std::sqrt(na * nb + 1e-30), std::sqrt(na), std::sqrt(nb), am, bm, this->logits_f32[0], this->logits_f32[1],
+                        this->logits_f32[2], ref[0], ref[1], ref[2]);
+            }
         } else {
             const uint16_t* x = this->fused->x_out();
             this->fused_x.resize(D);
@@ -151,9 +182,11 @@ void inkling2_npu::Impl::decode_npu(int id) {
                 const uint32_t u = (uint32_t)x[c] << 16;
                 std::memcpy(&this->fused_x[c], &u, 4);
             }
+            const auto tl0 = std::chrono::steady_clock::now();
             lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
+            if (tm) fprintf(stderr, "[tok] host lm_head %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count());
         }
-        if (!sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1)) break;
+        if (!sick_output(this->fused->x_out(), 1, want_logits ? this->logits_f32.data() : nullptr, VOCAB_PAD, 1)) break;
         if (attempt == 0) {
             header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
             this->recover_npu();
@@ -178,6 +211,7 @@ bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* l
     // bit tests: -ffast-math folds isfinite away
     for (size_t i = 0; i < (size_t)rows * D; i++)
         if ((x[i] & 0x7F80u) == 0x7F80u) return true;
+    if (!logits) return false;   // local: a prompt token's run (no lm_head)
     for (int t = 0; t < rows; t++) {
         const float* f = logits + (size_t)t * ld;
         int pinned = 0, n = 0;
@@ -955,6 +989,28 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
         throw std::runtime_error("inkling2: empty prompt");
     }
     Impl* d = this->_impl;
+#if !defined(FLM_USE_HRX)
+    // a short prompt (below the NPU prefill's min_T, whose experts would run on the host) goes through
+    // the NPU decode one token at a time, the lm_head only for the last; longer ones take the NPU prefill (2-bit experts
+    // transcoded per group). INKLING2_PREFILL_DECODE=0 / 1 forces it off / on.
+    static const char* pd = std::getenv("INKLING2_PREFILL_DECODE");
+    const bool short_prompt = !d->prefill || (int)ids.size() < d->prefill->min_T;
+    if (!images && d->fused && (pd ? std::strcmp(pd, "0") != 0 : d->two_bit && short_prompt)) {
+        d->verify_base = -1;
+        d->spec_prime_pending = true;
+        d->compute.call([d, &ids] {
+            const int n = (int)ids.size();
+            for (int i = 0; i < n; i++) {
+                if (!d->fused) {   // a run failed: decode_npu ran that token on the host, the rest follows there
+                    d->model.run(ids.data() + i, n - i, d->logits_f32.data());
+                    return;
+                }
+                d->decode_npu(ids[i], i + 1 == n);
+            }
+        });
+        return this->_impl->publish_logits();
+    }
+#endif
     // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
     inkling2_array_lock array(d->prefill && d->prefill->switched());
     d->verify_base = -1;

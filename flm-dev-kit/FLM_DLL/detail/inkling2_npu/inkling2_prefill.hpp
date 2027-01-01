@@ -61,8 +61,12 @@ public:
     struct dev_layer {
         buffer<uint8_t>* w;
         size_t o, gate_up, down;
+        int gu_fmt = 0, dn_fmt = 0;
     };
-    dev_layer device_layer(int il) { return {&this->layers[il].w, this->layers[il].o, this->layers[il].gate_up, this->layers[il].down}; }
+    dev_layer device_layer(int il) {
+        const layer_buf& B = this->layers[il];
+        return {const_cast<buffer<uint8_t>*>(&B.w), B.o, B.gate_up, B.down, B.gu_fmt, B.dn_fmt};
+    }
 
     /// \brief one small o-projection run per layer, each taking its layer's weight buffer as a run argument (the caller
     ///        holds inkling2_array_lock when switched()). The NPU decode and verify read these buffers by device address
@@ -74,6 +78,8 @@ private:
     struct layer_buf {
         buffer<uint8_t> w;
         size_t o = 0, gate_up = 0, down = 0;   // byte offsets of o, gate_up, down (attention at 0)
+        bool exp_npu = true;   // false when the experts are not Q4_K (they stay on the host)
+        int gu_fmt = 0, dn_fmt = 0;   // decode's expert formats (0 Q4_K, 1 IQ2_XXS, 2 Q2_0)
     };
 
     // INKLING2_PROF: seconds per phase (attn_in, attn_out, expert pack, gate_up submit, situ + down submit, down wait, unpack)
@@ -101,6 +107,7 @@ private:
     std::mutex npu_mu;     // the NPU runs, the apps and their sequences
     std::mutex alloc_mu;   // device buffer allocation
     buffer<bf16> ex, egu, ea, ey;
+    buffer<uint8_t> stage_gu[2], stage_dn[2];   // local: 2-bit experts transcoded to Q4_K, one group each (stage_tiles)
     // attention: its xclbin (or the mm context with the switches), one app per frame: a new sequence costs its
     // ELF and kernel (~0.5 ms each call); the layers and passes of a prompt repeat a few frames
     npu_app_manager* att_mgr = nullptr;   // the context attention runs in (mgr with the switches)
