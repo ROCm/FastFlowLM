@@ -668,8 +668,6 @@ static bool stream_include_usage(const json& request) {
     return include_usage != options->end() && include_usage->is_boolean() && include_usage->get<bool>();
 }
 
-/// Both completion routes use flm::openai::output_budget for context admission and generation.
-
 ///@brief Read an OpenAI chat request's continue_final_message (vLLM's extension) and check
 ///       that the request can continue its final message.
 ///@param messages the request's messages, as sent
