@@ -18,13 +18,15 @@ std::string header_param(std::string_view header, std::string_view name) {
     size_t pos = header.find_first_of(";,");  // RFC 1867 clients write "multipart/form-data, boundary=x"
     while (pos != std::string_view::npos) {
         ++pos;
-        const size_t eq = header.find('=', pos);
-        if (eq == std::string_view::npos) break;
         const size_t delim = header.find_first_of(";,", pos);
-        if (delim != std::string_view::npos && delim < eq) {
+        const size_t seg_end = delim == std::string_view::npos ? header.size() : delim;
+        const size_t eq_rel = header.substr(pos, seg_end - pos).find('=');
+        if (eq_rel == std::string_view::npos) {
+            if (delim == std::string_view::npos) break;
             pos = delim;
             continue;
         }
+        const size_t eq = pos + eq_rel;
         const std::string key = flm::http_guard::lower(flm::http_guard::trim(header.substr(pos, eq - pos)));
 
         size_t val_start = eq + 1;

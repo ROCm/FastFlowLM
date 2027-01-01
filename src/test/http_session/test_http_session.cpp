@@ -1510,6 +1510,23 @@ void multipart_form_parameters() {
                 "whitespace after =, escaped quotes, and header line isolation");
     }
 
+    // Many valueless segments before a parameter must scan in linear time.
+    {
+        std::string cd = "Content-Disposition: form-data";
+        cd.reserve(cd.size() + 3 * 16384 + 32);
+        for (int i = 0; i < 16384; ++i) {
+            cd += "; x";
+        }
+        cd += "; name=file; filename=clip.wav";
+
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, "multipart/form-data; boundary=b");
+        req.body() = "--b\r\n" + cd + "\r\n\r\nRIFF\r\n--b--\r\n";
+        auto parts = parse_multipart(req);
+        require(parts.size() == 1 && parts["file"].content == "RIFF" && parts["file"].filename == "clip.wav",
+                "linear scan over many valueless segments");
+    }
+
     // Missing or empty boundary must be rejected.
     for (const char* bad_ct : {"multipart/form-data", "multipart/form-data; boundary=\"\"", "multipart/form-data; boundary="}) {
         http::request<http::string_body> req;
