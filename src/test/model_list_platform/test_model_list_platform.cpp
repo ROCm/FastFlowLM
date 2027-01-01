@@ -1172,6 +1172,28 @@ void test_the_openai_listing_reports_capabilities() {
     TEST_REQUIRE(resized.at("data").size() == listing.at("data").size());
 }
 
+void test_the_openai_listing_includes_whisper_models() {
+    auto models = open_stock();
+    const auto listing = models.get_all_models_openai();
+    std::map<std::string, nlohmann::json> by_id;
+    for (const auto& entry : listing.at("data")) {
+        by_id[entry.at("id").get<std::string>()] = entry;
+    }
+    for (const char* tag : {"whisper-v3:turbo", "whisper:medium"}) {
+        TEST_REQUIRE(by_id.contains(tag));
+        const auto& entry = by_id.at(tag);
+        TEST_REQUIRE(entry.at("object") == "model");
+        TEST_REQUIRE(entry.at("owned_by") == "FastFlowLM");
+        TEST_REQUIRE(entry.at("capabilities") == nlohmann::json::array({"audio"}));
+        TEST_REQUIRE(entry.at("architecture").at("input_modalities") ==
+                     nlohmann::json::array({"audio"}));
+        TEST_REQUIRE(entry.at("architecture").at("output_modalities") ==
+                     nlohmann::json::array({"text"}));
+        TEST_REQUIRE(entry.at("supported_parameters").empty());
+        TEST_REQUIRE(!entry.contains("context_length"));
+    }
+}
+
 void test_the_openai_listing_describes_the_source_in_use() {
     // get_model_info hands the loader the entry with preferred_source merged
     // in once that source is the one in use; the listing reads the same entry.
@@ -1330,6 +1352,8 @@ int main() {
             "the OpenAI listing describes the source in use");
     RunTest(test_the_openai_listing_reports_capabilities,
             "the OpenAI listing reports capabilities");
+    RunTest(test_the_openai_listing_includes_whisper_models,
+            "the OpenAI listing includes Whisper models");
     std::cout << "All model_list platform tests passed\n";
     return 0;
 }

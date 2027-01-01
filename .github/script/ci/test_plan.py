@@ -54,12 +54,12 @@ class Tables(unittest.TestCase):
         self.assertEqual(set(PR_CHAT) - npu - PR_CHAT_AHEAD_OF_CATALOG, set())
         self.assertEqual(set(PR_CHAT) & NON_CHAT_FAMILIES, set())
 
-    def test_whisper_models_are_not_expected_in_v1_models(self):
-        """The serving suite leaves them out of /v1/models by catalog name."""
+    def test_whisper_models_are_expected_in_v1_models(self):
+        """The serving suite expects Whisper models in /v1/models."""
         for model_id, entry in real_catalog().items():
             if changes.family_of(entry) in WHISPER_FAMILIES:
                 with self.subTest(model=model_id):
-                    self.assertIn(model_id.split(":")[0], serving.NOT_LISTED)
+                    self.assertNotIn(model_id.split(":")[0], serving.NOT_LISTED)
 
     def test_pr_chat_models_are_npu_models_of_their_family(self):
         cat = real_catalog()

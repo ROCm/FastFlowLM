@@ -172,7 +172,7 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
     status_m, _, all_models = call(api, "GET", "/v1/models")
     expect(status_m == 200, f"/v1/models: {status_m} {all_models}")
     catalog_ids = {r["id"] for r in all_models["data"]}
-    # Unlike d3, Whisper and embed-gemma, r2t2 is listed by OpenAI discovery.
+    # Unlike d3 and embed-gemma, r2t2 and Whisper are listed by OpenAI discovery.
     # These particular catalog entries are all aie2p-only; none requires installed weights here.
     r2t2 = "r2t2:1.7b"
     is_aie2p = r2t2 in catalog_ids
