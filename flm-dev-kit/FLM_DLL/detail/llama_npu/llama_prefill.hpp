@@ -265,6 +265,7 @@ struct llama_attn_block_prefill_context {
 
         auto run_k = this->k_proj.create_run(this->k, common_bufs->x, qkvo_weights);
         run_k.start();
+        #pragma omp parallel for schedule(static) if(llama_cpu_func::host_opt_enabled() && s.L_in >= 64)
         for (int ll = 0; ll < s.L_in; ll++) {
             llama_cpu_func::_rope(this->q_2d[ll], ll + s.L_begin, desc->DH, desc->inv_freq);
         }
@@ -274,6 +275,7 @@ struct llama_attn_block_prefill_context {
 
         auto run_v = this->v_proj.create_run(this->v, common_bufs->x, qkvo_weights);
         run_v.start();
+        #pragma omp parallel for schedule(static) if(llama_cpu_func::host_opt_enabled() && s.L_in >= 64)
         for (int ll = 0; ll < s.L_in; ll++) {
             llama_cpu_func::_rope(this->k_2d[ll], ll + s.L_begin, desc->DH, desc->inv_freq);
         }
@@ -283,7 +285,18 @@ struct llama_attn_block_prefill_context {
         PREFILL_PROF_TICK("attn:qkv_proj");
 
         this->fill_kv_cache(kv_cache, s);
-        kv_cache.sync_to_device();
+        if (llama_cpu_func::host_opt_enabled()) {
+            const size_t k_row_bytes = (size_t)(desc->DK / 2) * sizeof(bf16);
+            const size_t v_row_bytes = (size_t)(desc->DV / 2) * sizeof(bf16);
+            const size_t k_bytes = (size_t)s.L_in * k_row_bytes;
+            const size_t v_bytes = (size_t)s.L_in * v_row_bytes;
+            kv_cache.sync_range_to_device_exact((this->K03_offset + (size_t)s.L_begin * (desc->DK / 2)) * sizeof(bf16), k_bytes);
+            kv_cache.sync_range_to_device_exact((this->K47_offset + (size_t)s.L_begin * (desc->DK / 2)) * sizeof(bf16), k_bytes);
+            kv_cache.sync_range_to_device_exact((this->V03_offset + (size_t)s.L_begin * (desc->DV / 2)) * sizeof(bf16), v_bytes);
+            kv_cache.sync_range_to_device_exact((this->V47_offset + (size_t)s.L_begin * (desc->DV / 2)) * sizeof(bf16), v_bytes);
+        } else {
+            kv_cache.sync_to_device();
+        }
         PREFILL_PROF_TICK("attn:fill_kv_cache");
 
         this->attn_out.sync_from_device();
@@ -307,7 +320,18 @@ struct llama_attn_block_prefill_context {
         tensor_2d<bf16> k_half(this->k, DK / 2, s.L_offset * 2);
         tensor_2d<bf16> v_half(this->v, DV / 2, s.L_offset * 2);
 
-        kv_cache.sync_from_device();
+        if (llama_cpu_func::host_opt_enabled()) {
+            const size_t k_row_bytes = (size_t)(DK / 2) * sizeof(bf16);
+            const size_t v_row_bytes = (size_t)(DV / 2) * sizeof(bf16);
+            const size_t k_bytes = (size_t)s.L_in * k_row_bytes;
+            const size_t v_bytes = (size_t)s.L_in * v_row_bytes;
+            kv_cache.sync_range_from_device_exact((this->K03_offset + (size_t)s.L_begin * (DK / 2)) * sizeof(bf16), k_bytes);
+            kv_cache.sync_range_from_device_exact((this->K47_offset + (size_t)s.L_begin * (DK / 2)) * sizeof(bf16), k_bytes);
+            kv_cache.sync_range_from_device_exact((this->V03_offset + (size_t)s.L_begin * (DV / 2)) * sizeof(bf16), v_bytes);
+            kv_cache.sync_range_from_device_exact((this->V47_offset + (size_t)s.L_begin * (DV / 2)) * sizeof(bf16), v_bytes);
+        } else {
+            kv_cache.sync_from_device();
+        }
 
         bf16* k_03_ptr = kv_cache.data() + this->K03_offset + (size_t)s.L_begin * DK / 2;
         bf16* k_47_ptr = kv_cache.data() + this->K47_offset + (size_t)s.L_begin * DK / 2;
@@ -526,6 +550,7 @@ struct llama_prefill_context {
 
         // step 1: dequantize this layer's weights, overlapping the input norm
         this->dequant_block->start(proj_weights);
+        #pragma omp parallel for schedule(static) if(llama_cpu_func::host_opt_enabled() && s.L_in >= 64)
         for (int i = 0; i < s.L_in; i++) {
             llama_cpu_func::_rms_norm(common_bufs.x_2d[i], common_bufs.residual_2d[i], rms_w[0]);
         }
@@ -539,6 +564,7 @@ struct llama_prefill_context {
         PREFILL_PROF_TICK("layer:attn_block_total");
 
         // step 3: post-attention norm
+        #pragma omp parallel for schedule(static) if(llama_cpu_func::host_opt_enabled() && s.L_in >= 64)
         for (int i = 0; i < s.L_in; i++) {
             llama_cpu_func::_rms_norm(common_bufs.x_2d[i], common_bufs.residual_2d[i], rms_w[1]);
         }
