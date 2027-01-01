@@ -2,6 +2,7 @@
 /// \brief Open the shared NPU device only when a model needs it.
 #include "utils/utils.hpp"
 #include "AutoModel/backend_contract.hpp"
+#include "utils/load_trace.hpp"
 
 #include <mutex>
 #include <system_error>
@@ -79,6 +80,7 @@ static flm_rt::device* open_npu_device() {
 /// and is given kWaitMs; it normally returns in ~0.15 s. A failure or a timeout costs only the power
 /// mode: the NPU keeps its current mode and the model still loads (#1199).
 static void configure_power_mode(const std::string& power_mode) {
+    flm::load_trace::Scope scope("xrt_smi.configure_pmode");
     constexpr DWORD kWaitMs = 10000;
     wchar_t system_dir[MAX_PATH];
     const UINT length = GetSystemDirectoryW(system_dir, MAX_PATH);
@@ -94,6 +96,7 @@ static void configure_power_mode(const std::string& power_mode) {
                         nullptr, &startup, &process)) {
         header_print("WARNING", "Could not start xrt-smi to set the NPU power mode (Windows error "
                                     << GetLastError() << "); the NPU keeps its current power mode");
+        scope.code(static_cast<int>(GetLastError()));
         return;
     }
     CloseHandle(process.hThread);
@@ -101,15 +104,18 @@ static void configure_power_mode(const std::string& power_mode) {
     DWORD exit_code = 0;
     if (wait == WAIT_TIMEOUT) {
         TerminateProcess(process.hProcess, 1);
+        scope.code(-1);
         header_print("WARNING", "xrt-smi did not set the NPU power mode within " << kWaitMs / 1000
                                     << " s; stopped it, the NPU keeps its current power mode");
     } else if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(process.hProcess, &exit_code)) {
+        exit_code = static_cast<DWORD>(-2);
         header_print("WARNING", "Lost track of xrt-smi while setting the NPU power mode; the NPU may keep "
                                 "its current power mode");
     } else if (exit_code != 0) {
         header_print("WARNING", "xrt-smi could not set the NPU power mode to " << power_mode << " (exit code "
                                     << exit_code << "); the NPU keeps its current power mode");
     }
+    scope.code(static_cast<int>(exit_code));
     CloseHandle(process.hProcess);
 }
 #endif

@@ -52,6 +52,7 @@
 #include "hrx_cpp/hrx_cpp.hpp"
 #include "buffer.hpp"
 #include "utils/debug_utils.hpp"
+#include "utils/load_trace.hpp"
 #include <cmath>
 
 #include "npu_instr_utils.hpp"
@@ -540,6 +541,8 @@ public:
         }
         #endif
         LOG_VERBOSE(2, "Loading xclbin: " << xclbin_name);
+        const std::string trace_phase = flm::load_trace::phase_token("xclbin.register", xclbin_name);
+        flm::load_trace::Scope xclbin_scope(trace_phase);
         auto this_xclbin = hrx::xclbin(xclbin_name);
         // int verbosity = VERBOSE;
         std::string Node = "MLIR_AIE";
@@ -855,6 +858,7 @@ public:
 #include "xrt/xrt_kernel.h"
 #include "buffer.hpp"
 #include "utils/debug_utils.hpp"
+#include "utils/load_trace.hpp"
 #include <cmath>
 
 #include "xrt/experimental/xrt_kernel.h"
@@ -1305,6 +1309,8 @@ public:
         }
         #endif
         LOG_VERBOSE(2, "Loading xclbin: " << xclbin_name);
+        const std::string trace_phase = flm::load_trace::phase_token("xclbin.register", xclbin_name);
+        flm::load_trace::Scope xclbin_scope(trace_phase);
         auto this_xclbin = xrt::xclbin(xclbin_name);
         // int verbosity = VERBOSE;
         std::string Node = "MLIR_AIE";
