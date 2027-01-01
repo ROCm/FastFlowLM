@@ -519,6 +519,9 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* pa
     utils::print_matrix(valid_x, 256);
     )
     this->lm_head_weights.sync_to_device();
+#if !defined(FLM_USE_HRX)
+    gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
     this->_lm_head_start();
     this->_lm_head_wait("Gemma4 prefill LM head");
     this->logits.sync_from_device();
@@ -935,6 +938,9 @@ void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden
 }
 
 buffer<bf16> gemma4e_npu::Impl::get_logits(buffer<bf16>& predict){
+#if !defined(FLM_USE_HRX)
+    gemma4e_array_lock array_lock(dec_sw.ready);
+#endif
     memcpy(this->x.data(), predict.data(), D * sizeof(bf16));
     this->x.sync_to_device();
     this->_lm_head_start();
