@@ -55,7 +55,7 @@ jobs:
                   if path.is_file() and path.stat().st_size > 100 * 1024:
                       raise SystemExit(f"File exceeds the catalog limit: {path}")
           PY
-      - uses: amd/skillgauge@e4479d9b3977efffb5cb93e33d5b7651b0182825
+      - uses: amd/skillgauge@d5c9e79f8a3a58aec4267aab681bdfffca51d215
         with:
           command: structural
           skills: "skills/*"
