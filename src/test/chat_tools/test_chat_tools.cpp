@@ -3141,6 +3141,104 @@ void test_gemma4_continue_tool_turn() {
     CHECK_EQ(gemma4_continue_tool_turn("<|turn>user\nhi<turn|>\n"), "<|turn>user\nhi<turn|>\n");
 }
 
+void test_gemma4_tool_call_envelope() {
+    std::printf("gemma4 unwraps call:tool_call{args,id} envelope (issue #722)\n");
+    const chat_format_spec spec = chat_format_make(chat_format_kind::GEMMA4, false);
+    const std::string Q = "<|\"|>";
+
+    // exact pattern from #722 (plain quotes in args, <|"|> around id)
+    const std::string reported =
+        "<|tool_call>call:tool_call{args:{query:\"тренировки на пресс или ноги\"},id:" + Q + "memory_search" + Q +
+        "}<tool_call|>";
+    {
+        chat_msg m = chat_parse(spec, reported, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 1);
+        if (m.tool_calls.size() == 1) {
+            CHECK_EQ(m.tool_calls[0].name, "memory_search");
+            CHECK(json::parse(m.tool_calls[0].arguments) ==
+                  (json{{"query", "тренировки на пресс или ноги"}}));
+        }
+        // streaming prefix invariant: never emit "tool_call" before the envelope closes
+        for (size_t cut = 0; cut <= reported.size(); cut++) {
+            if (cut < reported.size() && (reported[cut] & 0xC0) == 0x80) continue;
+            chat_msg p = chat_parse(spec, reported.substr(0, cut), cut < reported.size(), chat_parse_options{});
+            CHECK(p.tool_calls.size() <= m.tool_calls.size());
+            if (!p.tool_calls.empty()) {
+                CHECK_EQ(p.tool_calls[0].name, "memory_search");
+                CHECK(m.tool_calls[0].arguments.starts_with(p.tool_calls[0].arguments));
+            }
+        }
+    }
+
+    // standard <|"|> quotes, name/arguments aliases, and empty/omitted args
+    {
+        const std::string t =
+            "<|tool_call>call:tool_call{args:{city:" + Q + "Paris" + Q + ",days:3},id:" + Q + "get_weather" + Q +
+            "}<tool_call|>";
+        chat_msg m = chat_parse(spec, t, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "get_weather");
+        if (m.tool_calls.size() == 1) {
+            CHECK(json::parse(m.tool_calls[0].arguments) == (json{{"city", "Paris"}, {"days", 3}}));
+        }
+    }
+    {
+        const std::string t =
+            "<|tool_call>call:tool_call{arguments:{city:" + Q + "Tokyo" + Q + "},name:" + Q + "get_weather" + Q +
+            "}<tool_call|>";
+        chat_msg m = chat_parse(spec, t, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "get_weather");
+        if (m.tool_calls.size() == 1) {
+            CHECK(json::parse(m.tool_calls[0].arguments) == (json{{"city", "Tokyo"}}));
+        }
+    }
+    for (const std::string& t : {
+             "<|tool_call>call:tool_call{id:" + Q + "ping" + Q + "}<tool_call|>",
+             "<|tool_call>call:tool_call{args:{},id:" + Q + "ping" + Q + "}<tool_call|>",
+             "<|tool_call>call:tool_call{args:null,id:" + Q + "ping" + Q + "}<tool_call|>",
+         }) {
+        chat_msg m = chat_parse(spec, t, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "ping" && m.tool_calls[0].arguments == "{}");
+    }
+
+    // multiple calls: wrapped followed by direct
+    {
+        const std::string t =
+            "<|tool_call>call:tool_call{args:{q:" + Q + "a" + Q + "},id:" + Q + "search" + Q + "}<tool_call|>"
+            "<|tool_call>call:get_time{}<tool_call|>";
+        chat_msg m = chat_parse(spec, t, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 2);
+        if (m.tool_calls.size() == 2) {
+            CHECK_EQ(m.tool_calls[0].name, "search");
+            CHECK(json::parse(m.tool_calls[0].arguments) == (json{{"q", "a"}}));
+            CHECK_EQ(m.tool_calls[1].name, "get_time");
+            CHECK_EQ(m.tool_calls[1].arguments, "{}");
+        }
+    }
+
+    // caller explicitly declares a tool named "tool_call": do NOT unwrap
+    {
+        const json declared = json::array({{{"type", "function"}, {"function", {{"name", "tool_call"}}}}});
+        chat_parse_options opts;
+        opts.tools = &declared;
+        chat_msg m = chat_parse(spec, reported, false, opts);
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "tool_call");
+    }
+
+    // non-envelope shapes keep outer name and never drop fields
+    for (const std::string& t : {
+             "<|tool_call>call:tool_call{id:" + Q + "x" + Q + ",extra:1}<tool_call|>",
+             "<|tool_call>call:tool_call{args:42,id:" + Q + "x" + Q + "}<tool_call|>",
+             "<|tool_call>call:tool_call{args:{a:1},id:" + Q + Q + "}<tool_call|>",
+             std::string("<|tool_call>call:tool_call{args:{query:\"abc\""),
+         }) {
+        chat_msg m = chat_parse(spec, t, false, chat_parse_options{});
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "tool_call");
+        if (m.tool_calls.size() == 1) {
+            CHECK(!json::parse(m.tool_calls[0].arguments, nullptr, false).is_discarded());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3189,6 +3287,7 @@ int main() {
     test_gemma4_template_messages();
     test_gemma4_image_turn_boundaries();
     test_gemma4_continue_tool_turn();
+    test_gemma4_tool_call_envelope();
     test_gemma4_tool_responses();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

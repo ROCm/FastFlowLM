@@ -207,6 +207,20 @@ public:
         return types;
     }
 
+    /// \return whether the request declares a tool with this name
+    bool has_tool(const std::string& tool) const {
+        if (tools_ == nullptr || !tools_->is_array()) {
+            return false;
+        }
+        for (const auto& entry : *tools_) {
+            const json& fn = entry.contains("function") ? entry["function"] : entry;
+            if (fn.is_object() && fn.value("name", "") == tool) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 private:
     const json* tools_;
 };
@@ -735,7 +749,46 @@ void parse_lfm2_block(const std::string& body, bool closed, std::vector<chat_too
     }
 }
 
-void parse_gemma4_block(const std::string& body, bool closed, std::vector<chat_tool_call>& calls) {
+/// \brief Unwrap Gemma4's `call:tool_call{args:{...},id:<|"|>real_name<|"|>}` envelope
+/// \note Gemma4 occasionally wraps a tool invocation in an outer `tool_call` call whose
+///       `id` (or `name`) holds the real tool name and `args` (or `arguments`) holds the
+///       inner argument object. Only unwraps when every key is a recognized envelope key so
+///       no parameter is ever silently dropped.
+bool unwrap_gemma4_tool_call_envelope(const std::string& raw_json, std::string& inner_name,
+                                      std::string& inner_args) {
+    const json parsed = json::parse(raw_json, nullptr, /* allow_exceptions= */ false);
+    if (!parsed.is_object()) {
+        return false;
+    }
+    const json* name_val = nullptr;
+    const json* args_val = nullptr;
+    for (const auto& [k, v] : parsed.items()) {
+        if (k == "id" || k == "name") {
+            if (name_val != nullptr) return false;
+            name_val = &v;
+        } else if (k == "args" || k == "arguments") {
+            if (args_val != nullptr) return false;
+            args_val = &v;
+        } else {
+            return false;
+        }
+    }
+    if (name_val == nullptr || !name_val->is_string() || name_val->get<std::string>().empty()) {
+        return false;
+    }
+    if (args_val == nullptr || args_val->is_null()) {
+        inner_args = "{}";
+    } else if (args_val->is_object()) {
+        inner_args = args_val->dump();
+    } else {
+        return false;
+    }
+    inner_name = name_val->get<std::string>();
+    return true;
+}
+
+void parse_gemma4_block(const std::string& body, bool closed, const param_types& types,
+                        std::vector<chat_tool_call>& calls) {
     static const std::string CALL_PREFIX = "call:";
     size_t p = 0;
     while (true) {
@@ -756,7 +809,22 @@ void parse_gemma4_block(const std::string& body, bool closed, std::vector<chat_t
         }
         std::string name = trim(body.substr(p, brace - p));
         chat_relaxed_result r = chat_relaxed_args_to_json(body, brace, chat_relaxed_dialect::GEMMA4, closed);
-        add_call(calls, name, r.json);
+        if (name == "tool_call" && !types.has_tool(name)) {
+            // Hold back while streaming until the object closes: `args` precedes `id` alphabetically,
+            // so emitting "tool_call" early would break the streaming prefix invariant.
+            if (!r.closed && !closed) {
+                return;
+            }
+            std::string inner_name;
+            std::string inner_args;
+            if (unwrap_gemma4_tool_call_envelope(r.json, inner_name, inner_args)) {
+                add_call(calls, inner_name, inner_args);
+            } else {
+                add_call(calls, name, r.json);
+            }
+        } else {
+            add_call(calls, name, r.json);
+        }
         if (!r.closed) {
             return;
         }
@@ -783,7 +851,7 @@ void parse_tool_block(const chat_format_spec& spec, const std::string& body, boo
             parse_lfm2_block(body, closed, calls);
             break;
         case chat_format_kind::GEMMA4:
-            parse_gemma4_block(body, closed, calls);
+            parse_gemma4_block(body, closed, types, calls);
             break;
         case chat_format_kind::CONTENT_ONLY:
         case chat_format_kind::HARMONY:
