@@ -11,6 +11,7 @@
 #include "gemma4e_audio.hpp"
 #include "embedding_q8_0.hpp"
 #include "gemma4e_prefill.hpp"
+#include "gemma4e_decode_launch.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct gemma4e_npu::Impl{
@@ -118,6 +119,10 @@ struct gemma4e_npu::Impl{
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
+#if !defined(FLM_USE_HRX)
+    gemma4e_decode_launch dec_sw;
+    xrt::runlist lm_head_window;
+#endif
     flm_rt::runlist dequant_all;
     int current_context_length;
 
@@ -137,6 +142,8 @@ struct gemma4e_npu::Impl{
     void _load_attn_layer_weights(Q4NX& q4nx, int layer_idx);
     void _load_linear_layer_weights(Q4NX& q4nx, int layer_idx);
 
+    void _lm_head_start();
+    void _lm_head_wait(const char* label);
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
@@ -196,7 +203,7 @@ struct gemma4e_npu::Impl{
             const size_t pli_offset = desc.get_pli_embed_offset(layer_types[i]);
             memcpy(this->rope_rms_weights[i].data() + pli_offset, p_pli, PLI_D * sizeof(bf16));
             p_pli += PLI_D;
-            this->rope_rms_weights[i].sync_range_to_device(pli_offset * sizeof(bf16), PLI_D * sizeof(bf16));
+            this->rope_rms_weights[i].sync_range_to_device_exact(pli_offset * sizeof(bf16), PLI_D * sizeof(bf16));
         }
     }
 
