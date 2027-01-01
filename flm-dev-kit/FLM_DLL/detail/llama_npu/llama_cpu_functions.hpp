@@ -3,6 +3,7 @@
 #ifndef __LLAMA_CPU_FUNCTIONS_HPP__
 #define __LLAMA_CPU_FUNCTIONS_HPP__
 #include <cmath>
+#include <cstdlib>
 #include "typedef.hpp"
 #include "buffer.hpp"
 
@@ -12,11 +13,21 @@
 ///        on the model.
 namespace llama_cpu_func {
 
+/// @brief Kill switch: set LLAMA_NO_HOST_OPT=1 to restore the original single-threaded path.
+inline bool host_opt_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("LLAMA_NO_HOST_OPT");
+        return !(v && v[0] == '1');
+    }();
+    return enabled;
+}
+
 /// @brief dest = a * b, elementwise over the whole of a.
 inline void _elementwise_mul(buffer<bf16>& dest, buffer<bf16>& a, buffer<bf16>& b) {
     int n = a.size();
 #ifdef __AVX512F__
     const int simd_width = 16;
+    #pragma omp parallel for schedule(static) if(host_opt_enabled() && n >= 65536)
     for (int i = 0; i < n; i += simd_width) {
         __m256i bf16_vals_a = _mm256_loadu_si256((__m256i*)&a[i]);
         __m256i bf16_vals_b = _mm256_loadu_si256((__m256i*)&b[i]);
@@ -123,6 +134,7 @@ inline void _residual_add(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& r
     int n = src.size();
     const int simd_width = 16;
 
+    #pragma omp parallel for schedule(static) if(host_opt_enabled() && n >= 65536)
     for (int i = 0; i < n; i += simd_width) {
         __m256i bf16_vals = _mm256_loadu_si256((__m256i*)&src[i]);
         __m256i bf16_vals_r = _mm256_loadu_si256((__m256i*)&residual[i]);

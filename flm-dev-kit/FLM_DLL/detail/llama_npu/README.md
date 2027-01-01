@@ -132,6 +132,12 @@ the mha. Buffers grow but never shrink (`L_max`). `set_kv_layout` and
   unconditionally.
 * The `_prefill_with_mv` fallback (`-DMVPREFILL`) still walks the decode path one
   token at a time and does not touch `llama_prefill_context`.
+* `fill_kv_cache` uses `sync_range_{from,to}_device_exact` on just the newly
+  written `[L_begin, L_begin + L_in)` rows and prefill host loops are
+  OpenMP-parallelized; set `LLAMA_NO_HOST_OPT=1` to restore the original
+  single-threaded whole-buffer sync path. Keep `_rope` and `_rms_norm`
+  arithmetic verbatim (rewriting `_rope` into a helper triggers GCC
+  `-ffast-math` FMA contraction and shifts KLD).
 
 ## Refactor record (2026-09-02)
 
