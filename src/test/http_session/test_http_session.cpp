@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "multipart.hpp"
 
 #include <atomic>
 #include <barrier>
@@ -1467,11 +1468,85 @@ void turn_workers_pinned_per_device() {
     require(*npu_threads.begin() != *gpu_threads.begin(), "NPU and GPU turns shared one worker thread");
 }
 
+// Clients write the same form in different ways: curl quotes the names, .NET quotes the boundary and not the names,
+// Dart writes the part headers in lower case.
+void multipart_form_parameters() {
+    struct Form { const char* client; const char* boundary; const char* file; const char* model; };
+    for (const auto& form : {
+             Form{"curl", "x=1", "Content-Disposition: form-data; name=\"file\"; filename=\"a;b.wav\"\r\nContent-Type: audio/wav",
+                  "Content-Disposition: form-data; name=\"model\""},
+             Form{".NET", "\"x=1\"", "Content-Type: audio/wav\r\nContent-Disposition: form-data; name=file; filename=\"a;b.wav\"; "
+                  "filename*=utf-8''a%3Bb.wav",
+                  "Content-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=model"},
+             Form{"Dart", "x=1", "content-type: audio/wav\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a;b.wav\"",
+                  "content-disposition: form-data; name=\"model\""}}) {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, std::string("multipart/form-data; boundary=") + form.boundary);
+        req.body() = std::string("--x=1\r\n") + form.file + "\r\n\r\nRIFF\r\n\r\n--x=1\r\n" + form.model +
+                     "\r\n\r\nwhisper-v3:turbo\r\n--x=1--\r\n";
+        auto parts = parse_multipart(req);
+        const bool same = parts.size() == 2 && parts["file"].content == "RIFF\r\n" && parts["file"].filename == "a;b.wav" &&
+                          parts["model"].content == "whisper-v3:turbo" && parts["model"].filename.empty();
+        require(same, form.client);
+    }
+
+    // Whitespace after '=', backslash-escaped quotes in quoted values, and subsequent headers after Content-Disposition.
+    {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, "multipart/form-data; boundary= \"x=1\"");
+        req.body() =
+            "--x=1\r\n"
+            "Content-Disposition: form-data; note=\"say \\\"; name=wrong\"; name= \"file\"; filename=\"a\\\"b.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+            "RIFF\r\n"
+            "--x=1\r\n"
+            "Content-Disposition: form-data; name= \"model\"\r\n"
+            "Content-Type: text/plain; filename=\"ignored.wav\"\r\n\r\n"
+            "whisper-v3:turbo\r\n"
+            "--x=1--\r\n";
+        auto parts = parse_multipart(req);
+        require(parts.size() == 2 && parts["file"].content == "RIFF" && parts["file"].filename == "a\"b.wav" &&
+                    parts["model"].content == "whisper-v3:turbo" && parts["model"].filename.empty(),
+                "whitespace after =, escaped quotes, and header line isolation");
+    }
+
+    // Many valueless segments before a parameter must scan in linear time.
+    {
+        std::string cd = "Content-Disposition: form-data";
+        cd.reserve(cd.size() + 3 * 16384 + 32);
+        for (int i = 0; i < 16384; ++i) {
+            cd += "; x";
+        }
+        cd += "; name=file; filename=clip.wav";
+
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, "multipart/form-data; boundary=b");
+        req.body() = "--b\r\n" + cd + "\r\n\r\nRIFF\r\n--b--\r\n";
+        auto parts = parse_multipart(req);
+        require(parts.size() == 1 && parts["file"].content == "RIFF" && parts["file"].filename == "clip.wav",
+                "linear scan over many valueless segments");
+    }
+
+    // Missing or empty boundary must be rejected.
+    for (const char* bad_ct : {"multipart/form-data", "multipart/form-data; boundary=\"\"", "multipart/form-data; boundary="}) {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, bad_ct);
+        bool threw = false;
+        try {
+            (void)parse_multipart(req);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, bad_ct);
+    }
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
+             {"multipart_form_parameters", multipart_form_parameters},
              {"messages_and_responses_auto_route_headers", messages_and_responses_auto_route_headers},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
