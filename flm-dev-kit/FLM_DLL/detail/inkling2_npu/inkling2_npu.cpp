@@ -21,6 +21,28 @@ using namespace inkling2_host;
 
 namespace {
 
+bool detect_majorana1_opt_in(const LM_Config& cfg) {
+    if (const char* env = std::getenv("INKLING2_MAJORANA1"); env && env[0]) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) return false;
+        return std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0;
+    }
+    return cfg._json_config.value("majorana1_packed", false) ||
+           cfg._json_config.value("format", std::string()) == "inkling_packed_v1";
+}
+
+void verify_majorana1_manifest(const std::string& model_path) {
+    const std::string mpath = utils::path_join(model_path, "MANIFEST.json");
+    std::ifstream mf(mpath);
+    if (!mf) {
+        throw std::runtime_error("majorana1: opt-in enabled but MANIFEST.json not found in " + model_path);
+    }
+    const auto mj = nlohmann::json::parse(mf);
+    const std::string fmt = mj.value("format", std::string());
+    if (fmt != "inkling_packed_v1") {
+        throw std::runtime_error("majorana1: unsupported MANIFEST.json format '" + fmt + "' (expected 'inkling_packed_v1')");
+    }
+}
+
 /// \brief throw if config.json does not describe the model this engine was written for
 void check_config(const LM_Config& config) {
     const nlohmann::json& t = config.sub("text_config");
@@ -483,18 +505,28 @@ inkling2_npu::inkling2_npu(LM_Config config, npu_xclbin_manager* npu_instance, i
 inkling2_npu::~inkling2_npu() { delete this->_impl; }
 
 void inkling2_npu::load_weights(Q4NX& q4nx) {
-    (void)q4nx;   // the host model maps model.q4nx itself: nothing is copied
+    (void)q4nx;   // the host model maps model.q4nx (or Majorana-1 packed safetensors) itself: nothing is copied
     Impl* d = this->_impl;
     // on a thread of its own (not std::async: MSVC runs it on a pool thread that lives on): the OpenMP pool the
     // load grows ends with it (inkling2_host.cpp, use_core_threads)
     std::exception_ptr err;
     std::thread([d, &err] {
         try {
-            if (const char* kv_env = std::getenv("INKLING2_KV_FMT"); kv_env && kv_env[0]) {
-                if (std::strcmp(kv_env, "int8") == 0) d->model.set_kv_fmt(kv_fmt::int8);
-                else if (std::strcmp(kv_env, "q84") == 0 || std::strcmp(kv_env, "q8k_q4v") == 0) d->model.set_kv_fmt(kv_fmt::q8k_q4v);
-                else if (std::strcmp(kv_env, "bf16_paged") == 0) d->model.set_kv_fmt(kv_fmt::bf16, true);
+            const bool is_majorana1 = detect_majorana1_opt_in(d->config);
+            if (is_majorana1) verify_majorana1_manifest(d->config.model_path);
+            const kv_env_choice kv = parse_kv_fmt_env(is_majorana1);
+            if (kv.apply) d->model.set_kv_fmt(kv.fmt, kv.paged);
+
+            if (is_majorana1) {
+                d->model.load_majorana1(d->config.model_path);
+                d->model.set_max_length(d->MAX_L);
+                header_print("FLM", "Majorana-1 packed model loaded (" << d->config.model_path
+                                    << ", format=inkling_packed_v1, CPU-only: no NPU prefill/decode, no vision, kv="
+                                    << kv.label << ", ctx=" << d->MAX_L << ")");
+                d->load_drafter();
+                return;
             }
+
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
             d->model.set_max_length(d->MAX_L);
             // the image tower: vision_weight.q4nx beside model.q4nx (INKLING2_VISION=0 leaves it out)
@@ -606,7 +638,8 @@ void inkling2_npu::Impl::load_drafter() {
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
-    const bool allow_host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool is_majorana1 = this->model.w().m1 != nullptr;
+    const bool allow_host_verify = is_majorana1 || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
     static_assert(dflash2::D == D && dflash2::NTAP == NTAP && dflash2::BLOCK == VERIFY_ROWS, "drafter / target shapes");
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
     const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
@@ -690,7 +723,7 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
     };
     constexpr int R = VERIFY_ROWS;
     const int k = std::min(max_draft, R - 1);
-    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool host_verify = (this->model.w().m1 != nullptr) || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
 #if !defined(FLM_USE_HRX)
     const int pos = this->on_device ? this->fused->position() : this->model.position();
 #else
@@ -858,7 +891,7 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
 
 bool inkling2_npu::supports_speculation() const {
     const Impl* d = this->_impl;
-    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool host_verify = (d->model.w().m1 != nullptr) || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
     return d->df != nullptr && !d->df_broken && (d->fused != nullptr || host_verify);
 }
 

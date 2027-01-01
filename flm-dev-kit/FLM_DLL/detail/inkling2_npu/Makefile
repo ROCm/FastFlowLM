@@ -39,7 +39,7 @@ CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += $(FLM_MARCH) -ffast-math
 # the loop controller uses AVX-512 BF16 intrinsics (vdpbf16ps). FLM_MARCH (the product AVX-512 set) does not
 # enable them; every Ryzen AI host (Zen 4 or later) has them.
-CXX_FLAGS += -mavx512bf16 -mavx512vnni -mf16c
+CXX_FLAGS += -mavx512bf16 -mavx512vnni -mavx512vbmi2 -mf16c
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
