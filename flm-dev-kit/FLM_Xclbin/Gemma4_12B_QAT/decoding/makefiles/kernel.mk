@@ -22,6 +22,20 @@ KERNEL_OBJS += ${SWA_KERNEL_OBJS}
 ENABLE_CHESSCC ?= 0
 
 # Build kernels
+# For attn_kvbfp under Peano, compile the lock-loop entrypoints at -O1 and the
+# pure lock-free BFP16 matrix scorer / online-softmax math at -O2, then merge
+# into a single relocatable object so inner scoring keeps full -O2 speed.
+${KERNEL_O_DIR}/attn_kvbfp.o: ${HOME_DIR}/kernels/attn_kvbfp.cc ${KERNEL_HEADERS}
+	mkdir -p ${@D}
+ifeq ($(ENABLE_CHESSCC),1)
+	cd ${@D} && xchesscc_wrapper ${CHESSCCWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} -c $< -o ${@F}
+else
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -O1 -DKVBFP_PART_CTRL -DNPU2 ${KERNEL_ARGS} -c $< -o attn_kvbfp_ctrl.o
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -O2 -DKVBFP_PART_MATH -DNPU2 ${KERNEL_ARGS} -c $< -o attn_kvbfp_math.o
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/ld.lld -r attn_kvbfp_ctrl.o attn_kvbfp_math.o -o ${@F}
+	rm -f ${@D}/attn_kvbfp_ctrl.o ${@D}/attn_kvbfp_math.o
+endif
+
 ${KERNEL_O_DIR}/%.o: ${HOME_DIR}/kernels/%.cc ${KERNEL_HEADERS}
 	mkdir -p ${@D}
 ifeq ($(ENABLE_CHESSCC),1)

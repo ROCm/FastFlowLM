@@ -165,6 +165,7 @@ private:
     // scratch, grown to the largest chunk seen
     int capacity = 0;
     std::vector<bf16> xn, qkv_out, k_new, v_new, attn_out, proj_out, fused, hid;
+    std::vector<bf16> global_kv_k, global_kv_v;  // transient BF16 scratch for global prefill attention (shared across layers)
     std::vector<float> dense_n, logits, moe_sum;
     std::vector<uint8_t> xn_xb;   // the batched experts' xn rows as bfp16 (overlay to_bfp16)
     std::vector<float> rope_cos[2], rope_sin[2];   // this forward()'s rope_table, [0] sliding, [1] global
@@ -174,7 +175,8 @@ private:
     /// \brief s_attn = attention of the chunk's q (s_qkv, row stride q_stride) on the
     ///        host, k_new / v_new then stored into the decode cache
     void _attention_host(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, const int* blk,
-                         int q_stride, bf16* s_attn, const bf16* s_qkv, std::chrono::steady_clock::time_point& t);
+                         int q_stride, bf16* s_attn, const bf16* s_qkv, std::chrono::steady_clock::time_point& t,
+                         uint32_t MAX_L);
     /// \brief staging 0 = attention of staging 1's q on the NPU: the chunk's K / V already
     ///        in the global layer's cache, or in the sliding layer's unrolled window (row
     ///        0 = position win_begin), whose rows then go into the ring too
@@ -182,7 +184,7 @@ private:
     /// \param split, qkv_rest 0, or q|k|v rows split .. L - 1 still computed by the run
     ///        *qkv_rest (_mm_in_parts): the rows before split readied while it runs
     void _attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, int win_begin,
-                        int q_stride, const std::function<void(int, int)>& rope, int split = 0,
+                        int q_stride, const std::function<void(int, int)>& rope, uint32_t MAX_L, int split = 0,
                         flm_rt::run* qkv_rest = nullptr);
     /// \brief split if _mm_in_parts can run W at it (on the overlay, staging buffers big
     ///        enough), else 0: one run

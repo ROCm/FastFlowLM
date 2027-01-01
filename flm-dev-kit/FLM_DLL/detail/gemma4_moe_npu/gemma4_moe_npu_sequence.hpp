@@ -17,8 +17,8 @@ struct gemma4_moe_npu_sequence{
     /// \brief RTP slots of layer.xclbin (rtp_addresses.txt next to it, see
     ///        FLM_Xclbin/rtp_addresses.lock.txt). A kernel rebuild that moves one of them
     ///        must update this table.
-    static constexpr uint32_t L_attn_qk_address     = 57344; //!< global attention, qk cores (2,2) (4,2)
-    static constexpr uint32_t L_attn_kv_address     = 14976; //!< global attention, kv cores (3,2) (5,2)
+    static constexpr uint32_t L_attn_kvbfp_south_address = 50048; //!< global kvbfp attention, south cores (2,2) (4,2)
+    static constexpr uint32_t L_attn_kvbfp_north_address = 45440; //!< global kvbfp attention, north cores (3,2) (5,2)
     static constexpr uint32_t L_swa_attn_qk_address = 9216;  //!< sliding attention, qk cores (2,4) (4,4)
     static constexpr uint32_t L_swa_attn_kv_address = 40960; //!< sliding attention, kv cores (3,4) (5,4)
     static constexpr uint32_t proj_swa_address      = 25856; //!< every proj core
