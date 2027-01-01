@@ -994,7 +994,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             header_print("LOG", "Invalid JSON request body: " + json_log::what(e, flm::log_privacy::content_enabled()));
             cancellation_token->complete();
             apply_error_response(res_ref, route_proto,
-                                 flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)});
+                                 flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON request body"});
 
             // Only write from callback when deferred
             if (is_deferred && session) session->write_response_from_callback();
@@ -1130,9 +1130,11 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             // A route that parses the body itself (any Content-Type) got a malformed one: 400.
             // A parse error on anything else (model output, a file) stays a 500.
             const bool bad_body = !json::accept(req_ref.body());
+            header_print("ERROR", std::string(bad_body ? "Invalid JSON request body: " : "Internal JSON parse error: ") +
+                                  json_log::what(e, flm::log_privacy::content_enabled()));
             finish_with_error(bad_body
-                ? flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)}
-                : flm::error_model::ErrorValue{500, "server_error", std::string("Handler exception: ") + e.what()});
+                ? flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON request body"}
+                : flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
         }
         catch (const ModelRequestError& e) {
             flm::error_model::ErrorValue err;
@@ -1144,9 +1146,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             finish_with_error(err);
         }
         catch (const std::exception& e) {
-            auto err = flm::error_model::exception_error(e);
-            if (err.status == 500) err.message = "Handler exception: " + err.message;
-            finish_with_error(err);
+            header_print("ERROR", "Handler exception: " + std::string(e.what()));
+            finish_with_error(flm::error_model::exception_error(e));
         }
         catch (...) {
             finish_with_error(flm::error_model::ErrorValue{500, "server_error", "Unknown handler exception"});

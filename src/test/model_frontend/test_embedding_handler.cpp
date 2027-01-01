@@ -29,7 +29,7 @@ std::optional<bool> preferred_pull;
 }
 flm_rt::device* utils::require_npu_device(flm_rt::device* device, const std::string&) {
     static flm_rt::device fake_device;
-    if (!npu_available) throw std::runtime_error(flm::backend::kNoNpuDevice);
+    if (!npu_available) throw flm::backend::NpuUnavailable(flm::backend::kNoNpuDevice);
     return device ? device : &fake_device;
 }
 ModelDownloader::ModelDownloader(model_list& models) : supported_models(models) {}

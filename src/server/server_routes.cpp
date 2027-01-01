@@ -453,8 +453,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             }
 
             if (!request_json.contains("request_id")) {
-                json error_response = {{"error", "request_id is required"}};
-                send_response(error_response);
+                send_response(flm::error_model::make_error(400, "request_id is required", "request_id"));
                 return;
             }
 

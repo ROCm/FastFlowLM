@@ -163,16 +163,23 @@ inline bool is_std_conversion_error(const std::exception& e) {
 /// JSON access errors are the client's only while the request is read; inside the engine they come
 /// from model files or model output. Engines reject bad input with std::invalid_argument, which stays
 /// 400 at either stage, except a bare std::sto* conversion failure, which is never the client's.
+/// Library-internal exception text (nlohmann::json::* and 500 internal faults) is replaced with a
+/// fixed message so internal details and echoed request bytes are never leaked on the wire; callers
+/// should log e.what() server-side.
 inline ErrorValue exception_error(const std::exception& e, Stage stage = Stage::Request) {
     const bool json_access = dynamic_cast<const nlohmann::json::type_error*>(&e) ||
                              dynamic_cast<const nlohmann::json::out_of_range*>(&e) ||
                              dynamic_cast<const nlohmann::json::invalid_iterator*>(&e);
-    const bool client_fault = json_access ? stage == Stage::Request
-                                          : dynamic_cast<const std::invalid_argument*>(&e) && !is_std_conversion_error(e);
-    if (client_fault) {
+    if (json_access) {
+        if (stage == Stage::Request) {
+            return ErrorValue{400, "invalid_request_error", "Invalid request"};
+        }
+        return ErrorValue{500, "server_error", "Internal server error"};
+    }
+    if (dynamic_cast<const std::invalid_argument*>(&e) && !is_std_conversion_error(e)) {
         return ErrorValue{400, "invalid_request_error", e.what()};
     }
-    return ErrorValue{500, "server_error", e.what()};
+    return ErrorValue{500, "server_error", "Internal server error"};
 }
 
 /// Resolve a non-cancelled prefill failure (chat_meta_info_t::error_code defaults to 0):
