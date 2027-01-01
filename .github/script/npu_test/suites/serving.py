@@ -17,7 +17,7 @@ import uuid
 
 from ..client import HttpError
 from ..harness import ServerGone, expect, skip, warn
-from ..plan import EMBEDDING_FAMILIES, WHISPER_FAMILIES
+from ..plan import EMBEDDING_FAMILIES
 from ..server import ServerError
 
 NAME = "serving"
@@ -65,8 +65,8 @@ AFTER_LOAD_TIERS = {"queue-full": "core", "concurrent-complete": "core",
 QUEUE_ONLY = "queue and thread logic only; the CPU http-guard tests cover admission"
 
 # Families /v1/models leaves out (get_all_models_openai in model_list.hpp):
-# they are served by their own endpoints, not chat.
-NOT_LISTED = WHISPER_FAMILIES | EMBEDDING_FAMILIES | {"d3", "d1-omni", "d1"}
+# built-in embedding and decision models, which answer their own endpoints.
+NOT_LISTED = EMBEDDING_FAMILIES | {"d3", "d1-omni", "d1"}
 
 
 def run(ctx) -> None:

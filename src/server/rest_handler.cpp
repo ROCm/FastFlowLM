@@ -5230,6 +5230,9 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         else {
             header_print("Warning", "No asr model loaded, cannot load audio file");
+            send_response(flm::error_model::make_error(
+                400, "no speech-to-text model is loaded; start flm serve with --asr 1 or -a <tag>"));
+            return;
         }
         send_response(response);
         //this->whisper_engine->clear_context();
