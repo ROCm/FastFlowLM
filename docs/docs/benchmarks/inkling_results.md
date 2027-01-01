@@ -11,7 +11,7 @@ Latest benchmark results for **Inkling-2-Mini** (`inkling-2:mini`, `inkling-2-df
 
 > **Note:**
 > - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Linux), default **Performance** NPU power mode. Needs ~20 GB RAM (64 GB+ recommended).
-> - Base numbers from **v1.0.14**; DFlash 2 from **v1.0.15+**.
+> - Base numbers from **v1.0.14** (`flm bench`); DFlash 2 table: both columns measured on the same **v1.0.15+** build via `flm serve` (one request at a time).
 
 ---
 
@@ -25,6 +25,8 @@ Latest benchmark results for **Inkling-2-Mini** (`inkling-2:mini`, `inkling-2-df
 > Vision tower encoding: ~0.3 s at 640×480 (192 tokens), ~0.6 s at 525 tokens, ~7.6 s at 2560×2560 (4,096 tokens).
 
 ---
+
+<a id="-dflash-2-draft-decode-speed"></a>
 
 ### ⚡ DFlash 2 Speculative Decoding (`inkling-2-dflash2:mini`, TPS)
 
@@ -43,7 +45,7 @@ Latest benchmark results for **Inkling-2-Mini** (`inkling-2:mini`, `inkling-2-df
 | Document (4k prompt) | 11.5 | 13.5 | 1.17x |
 | Document (8k prompt) | 11.1 | 12.1 | 1.09x |
 
-> Over 71 mixed requests, total time dropped 32% (804 s vs. 1,176 s). TTFT adds ~0.1 s for the draft.
+> Over 71 mixed requests, total time dropped 32% (804 s vs. 1,176 s). One step (7 drafted tokens, 8 positions checked) takes ~190 ms on a short code prompt (~13 ms is the draft) and commits ~5 tokens. TTFT adds ~0.1 s for the draft.
 
 ---
 
@@ -55,3 +57,5 @@ Mean KL divergence vs. BF16 (32 × 512 tokens; lower is better):
 |---|---:|---:|
 | WikiText-2 | 0.0184 | 0.0162 |
 | Code & docs | 0.0135 | 0.0115 |
+
+> Image embeddings: relative L2 error **0.11–0.15** vs. BF16 (48–4,096 image tokens; BF16 itself is 0.06 from FP32).

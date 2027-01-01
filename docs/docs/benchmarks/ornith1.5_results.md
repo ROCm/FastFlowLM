@@ -11,7 +11,7 @@ Latest benchmark results for **Ornith-1.5-9B** (`ornith1.5:9b`, `ornith1.5-dflas
 
 > **Note:**
 > - **Test system:** AMD Ryzen™ AI 9 HX 370 (Strix Point, 64 GB DRAM, Linux), default **Performance** NPU power mode.
-> - Prefill updated on **v1.0.18**; decode, vision, and DFlash measured on **v1.0.17**.
+> - Prefill measured with `qwen3.5:9b` (same NPU kernels) on **v1.0.18**; decode, vision, and DFlash measured on **v1.0.17**.
 
 ---
 

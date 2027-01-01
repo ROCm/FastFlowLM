@@ -10,7 +10,7 @@ nav_order: 27
 Latest results for **Qwen3-Reranker-8B** (`qwen3-reranker:8b`) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI 9 HX 370 (Strix Point, 64 GB, Ubuntu 24.04 XRT), FLM **v1.0.17**, default **Performance** NPU power mode.
+> - **Test system:** AMD Ryzen™ AI 9 HX 370 (Strix Point, 64 GB, Ubuntu 24.04 XRT), FLM **v1.0.17** (pre-release build), default **Performance** NPU power mode.
 > - End-to-end client times via `POST /v1/rerank` (median of 3 runs).
 
 ---

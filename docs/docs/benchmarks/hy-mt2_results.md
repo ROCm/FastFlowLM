@@ -11,7 +11,7 @@ Latest benchmark results for **Hy-MT2-1.8B** on NPU with FastFlowLM (FLM).
 
 > **Note:**
 > - **Test system:** AMD Ryzen™ AI 9 370 (Strix Point, 32 GB DRAM), default **Performance** NPU power mode.
-> - **1k–4k:** FLM **v1.0.13** (Q4_K); **8k–16k:** FLM **v1.0.5** (Q4_0). Benchmarked up to 16k context.
+> - **1k–4k:** FLM **v1.0.13** (Q4_K); **8k–16k:** FLM **v1.0.5** (Q4_0; not directly comparable with 1k–4k). Benchmarked up to 16k context.
 
 ---
 

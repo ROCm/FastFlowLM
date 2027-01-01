@@ -11,7 +11,7 @@ Latest benchmark results for **Bonsai-8B** (`bonsai:8b`, 1-bit) and **Ternary Bo
 
 > **Note:**
 > - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Ubuntu 24.04 XRT), default **Performance** NPU power mode.
-> - **`bonsai:8b`** measured on **v1.0.17** (`-c 16384`); **`bonsai2.5:27b`** measured on **v1.0.18** (`-c 32768`), mean of 2 runs.
+> - **`bonsai:8b`** measured on a **v1.0.17 pre-release** build (`-c 16384`); **`bonsai2.5:27b`** on a **v1.0.18 pre-release** build (`-c 32768`); `flm bench`, 2 iterations each.
 
 ---
 

@@ -37,7 +37,7 @@ Latest benchmark results for MiniCPM-V 4.7 on NPU with FastFlowLM (FLM).
 
 ### 🖼️ Image Input TTFT (Seconds)
 
-Prompt: `"Describe this image."` (prefix cache off). TTFT stays flat from 1080p up because images are capped at 9 tiles.
+Prompt: `"Describe this image."` (Q8_0/BF16 rows: median of 3 runs, prefix cache off). TTFT stays flat from 1080p up because images are capped at 9 tiles.
 
 | **Model** | **720p (1280×720)** | **1080p (1920×1080)** | **2K (2560×1440)** | **4K (3840×2160)** |
 |---|---:|---:|---:|---:|
@@ -62,7 +62,7 @@ Prompt: `"Describe this image."` (prefix cache off). TTFT stays flat from 1080p 
 
 ### 🎯 Accuracy
 
-**1B variants (VLMEvalKit, greedy, thinking off):**
+**1B variants (VLMEvalKit, greedy, thinking off; FLM v1.0.16):**
 
 | **Model** | **MMBench-CN** | **OCRBench** |
 |---|---:|---:|

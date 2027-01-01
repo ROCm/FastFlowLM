@@ -10,7 +10,7 @@ nav_order: 11
 Latest benchmark results for **EXAONE-3.5-2.4B-Instruct** (`exaone3.5:2.4b` Q4_K, `exaone3.5-q80:2.4b` Q8_0) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Ubuntu 24.04 XRT), FLM **v1.0.18**, default **Performance** NPU power mode.
+> - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Ubuntu 24.04 XRT), FLM **v1.0.18** (development build), default NPU power mode.
 > - Weights are for **research and non-commercial use only**.
 
 ---

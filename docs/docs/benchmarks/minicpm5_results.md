@@ -10,8 +10,8 @@ nav_order: 24
 Latest benchmark results for **MiniCPM5-15B-A2.5B** (`minicpm5:15b-a2.5b`) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Measured under FLM's default **Performance** NPU power mode (`flm bench minicpm5:15b-a2.5b -c 32768 --bench-iterations 3`).
-> - Strix Halo results are from **v1.0.18**; Krackan Point results are from **v1.0.16**.
+> - **Strix Halo:** FLM's default **Performance** NPU power mode, **v1.0.18** (`flm bench minicpm5:15b-a2.5b -c 32768 --bench-iterations 3`).
+> - **Krackan Point:** AC power with OS **Performance** platform profile, **v1.0.16**.
 > - All layers (attention, router, 16 routed experts, shared expert, LM head) run on the NPU.
 
 ---

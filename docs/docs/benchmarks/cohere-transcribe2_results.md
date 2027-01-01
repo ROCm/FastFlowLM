@@ -11,11 +11,11 @@ Latest results for **Cohere Transcribe 2 Nano** (`cohere-transcribe2:nano`) on N
 
 > **Note:**
 > - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Linux XRT), FLM **v1.0.16**, default **Performance** NPU power mode.
-> - Runs in `bfp16` from BF16 weights (no 4-bit quantization). Memory: ~2.3 GB loaded, ~2.5 GB peak.
+> - Runs in `bfp16` from BF16 weights (no 4-bit quantization). Memory: ~2.3 GB loaded, ~2.5 GB peak (5-minute recording with word timestamps).
 
 ---
 
-### 🚀 Speed (`v1/audio/transcriptions`)
+### 🚀 Speed (`v1/audio/transcriptions`, FLEURS English)
 
 | **Audio length** | **Recordings** | **Time** | **Per second of audio** |
 |---|---:|---:|---:|

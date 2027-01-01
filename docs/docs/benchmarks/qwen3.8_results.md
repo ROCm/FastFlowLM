@@ -53,7 +53,7 @@ Greedy decode, 160 new tokens, short prompts, thinking off. Prefill speed is ide
 | SQL query + explanation | 4.10 | 4.42 | 1.08x |
 | C linked-list reversal | 3.57 | 5.25 | 1.47x |
 | Math word problem | 3.40 | 4.24 | 1.25x |
-| Translation (French / German) | 2.65 | 2.30 | 0.87x |
+| Translation (French / German, 60 tokens) | 2.65 | 2.30 | 0.87x |
 | JSON object | 3.98 | 4.87 | 1.22x |
 | **Mean** | **3.23** | **3.74** | **1.16x** |
 

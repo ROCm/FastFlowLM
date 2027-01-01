@@ -26,7 +26,7 @@ Latest benchmark results for Qwen 3.5 on NPU with FastFlowLM (FLM).
 | **Qwen3.5-4B** | XDNA2 | v1.0.15+ | 18.8 | 18.4 | 17.6 | 16.1 | 13.9 | 10.9 |
 | **Qwen3.5-9B** | XDNA2 | v1.0.18 | 10.0 | 9.9 | 9.6 | 9.2 | 8.4 | 7.2 |
 
-> `flm bench <tag> -c 32768`, mean of 2–3 runs.
+> `flm bench <tag> -c 32768` (2B / 9B: mean of 2 runs; 4B: mean of 3 runs).
 
 ### 🚀 Prefill Speed (TPS)
 
@@ -93,4 +93,4 @@ Strix Halo (Linux, greedy decode). An adaptive guard falls back to standard deco
 | CJK | 10 | 10.7 | 11.8 | 1.11× |
 | **All** | **104** | **10.6** | **21.4** | **2.01×** |
 
-> Mean top-20 KL vs. `qwen3.5:9b`: 0.0007 (99.5% top-1 match); vs. BF16: 0.027 (95.6% top-1 match).
+> Mean top-20 KL vs. `qwen3.5:9b`: 0.0007 (99.5% top-1 match); vs. BF16: 0.027 (95.6% top-1 match; `qwen3.5:9b` 0.024, 96.1%).

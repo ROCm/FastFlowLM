@@ -10,7 +10,7 @@ nav_order: 23
 Latest speech-to-text benchmarks for **`whisper-v3:turbo`** and **`whisper:medium`** on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - Under FLM's default **Performance** NPU power mode (**v1.0.16**).
+> - Under FLM's default **Performance** NPU power mode (**v1.0.16**; the Strix Halo 6.4 s clip row, Windows note, and turbo `WHISPER_CACHE_DEQUANT=0` figures are from the FastFlowLM#941 release).
 > - Both encoder (30 s windows) and decoder run on the NPU.
 > - **Real-time factor (RTF)** = processing time / audio time (lower is faster).
 
@@ -73,4 +73,4 @@ Word error rate (WER; CER for Japanese and Chinese), lower is better.
 | After transcribing | 2.3–2.4 GB | 1.9–2.0 GB |
 | With `WHISPER_CACHE_DEQUANT=0` | 1.0 GB | 1.2 GB |
 
-> `WHISPER_CACHE_DEQUANT=0` drops the dequantized encoder cache (adds ~0.8 s/window on turbo, ~0.23 s/window on medium).
+> `WHISPER_CACHE_DEQUANT=0` drops the dequantized encoder cache (encoder takes ~0.8 s/window on turbo vs. 606 ms cached, adding ~0.2 s/window; ~0.66 s/window on medium vs. 431 ms cached, adding ~0.23 s/window).

@@ -19,7 +19,7 @@ Latest results for **Qwen3-ASR-1.7B** (`qwen3-asr:1.7b`) on NPU with FastFlowLM 
 
 | **Metric** | **Result** |
 |---|---:|
-| Whole set, wall time | 388 s (**7.9× real time**, 0.13× RTF) |
+| Whole set, wall time | 388 s (**7.9× real time**, RTF 0.13) |
 | Decoding | 26.0 ms/token (38.4 TPS) |
 | Prompt processing (encoder + prefill) | 1.5 ms/prompt token (~0.2 s for 10 s audio) |
 

@@ -10,7 +10,7 @@ nav_order: 14
 Latest benchmark results for **Hy-Memory-30B-A3B** on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI MAX+ (Strix Halo, 128 GB DRAM), FLM **v1.0.13**, default **Performance** NPU power mode.
+> - **Test system:** AMD Ryzen™ AI MAX+ (Strix Halo, 128 GB DRAM), FLM **v1.0.13** (pre-release build), default **Performance** NPU power mode.
 
 ---
 

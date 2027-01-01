@@ -10,8 +10,8 @@ nav_order: 28
 Latest results for **EmbeddingGemma 2** (`embed-gemma2:740m`) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI 9 HX 370 (Strix Point, 64 GB, Ubuntu 24.04 XRT), FLM **v1.0.17**, default **Performance** NPU power mode.
-> - End-to-end client times via `POST /v1/embeddings` (median of 5 runs).
+> - **Test system:** AMD Ryzen™ AI 9 HX 370 (Strix Point, 64 GB, Ubuntu 24.04 XRT), FLM **v1.0.17** (pre-release build), default NPU power mode.
+> - End-to-end client times via `POST /v1/embeddings` (single-input times: median of 5 runs after warm-up).
 
 ---
 
@@ -41,6 +41,7 @@ Latest results for **EmbeddingGemma 2** (`embed-gemma2:740m`) on NPU with FastFl
 | **Input set** | **Items** | **Cosine mean** | **Cosine min** |
 |---|---:|---:|---:|
 | Text (short / medium / long / code / multilingual) | 897 | 0.99968 | 0.99859 |
+| Truncated dimensions (512 / 256 / 128) | 18 | 0.99975 | 0.99958 |
 | Image | 110 | 0.99952 | 0.99892 |
 | Audio (speech) | 78 | 0.99918 | 0.99310 |
 | Mixed text + image + audio | 36 | 0.99930 | 0.99550 |

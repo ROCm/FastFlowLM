@@ -15,7 +15,7 @@ Latest results for **Qwen3-TTS-12Hz-1.7B** (`qwen3-tts:1.7b-customvoice`, `qwen3
 
 ---
 
-### 🚀 Speed (`qwen3-tts:1.7b-customvoice`, SSE streaming)
+### 🚀 Speed (`qwen3-tts:1.7b-customvoice`, `v1/audio/speech`)
 
 | **Speech length** | **Frames** | **Time / frame** | **Real-time factor** | **First audio (SSE)** |
 |---|---:|---:|---:|---:|

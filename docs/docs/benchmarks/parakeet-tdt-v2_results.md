@@ -12,7 +12,7 @@ Latest results for **Parakeet-TDT 0.6B v2** (`parakeet-tdt-v2:0.6b`) and **v3** 
 > **Note:**
 > - **FLM v1.0.17**, Linux (XRT), default **Performance** NPU power mode.
 > - **v2:** Ryzen™ AI 5 340 (Krackan Point, 96 GB). **v3:** Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB).
-> - Runs in `bfp16` from BF16 weights (no 4-bit quantization).
+> - NPU computes in `bfp16` from BF16 weights (no 4-bit quantization); front end, subsampling, and attention core run on the CPU.
 
 ---
 

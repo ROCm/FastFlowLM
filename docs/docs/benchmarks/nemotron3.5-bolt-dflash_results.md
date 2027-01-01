@@ -10,7 +10,7 @@ nav_order: 22
 Latest benchmark results for **`nemotron3.5-bolt-dflash:e4b`** (Nemotron-3.5-Bolt-E4B with NVIDIA's DFlash draft) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Linux), FLM **v1.0.12**, default **Performance** NPU power mode.
+> - **Test system:** AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo, 128 GB DRAM, Linux), FLM **v1.0.12** (local build of the release branch), default **Performance** NPU power mode.
 > - Draft proposes 7 tokens per step; NPU verifies all 8 positions in one pass. Prefill speed matches `nemotron3.5-bolt:e4b`.
 
 ---
@@ -35,7 +35,7 @@ Latest benchmark results for **`nemotron3.5-bolt-dflash:e4b`** (Nemotron-3.5-Bol
 | **Bolt E4B DFlash** | XDNA2 | 17.9 | 18.9 | 18.3 | 21.9 | 11.0 | 7.3 |
 | Bolt E4B | XDNA2 | 13.2 | 12.8 | 12.2 | 11.1 | 9.5 | 7.4 |
 
-> At 32k, speculation turns off automatically to match baseline speed.
+> `flm bench` decodes ~30 tokens of one prompt per length, a coarse measure of speculative decoding; see the `flm serve` table above. At 32k, speculation turns off automatically to match baseline speed.
 
 ---
 

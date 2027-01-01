@@ -31,7 +31,7 @@ Latest benchmark results for **Phi-4-mini-instruct** on NPU with FastFlowLM (FLM
 
 ## 🧪 Core Backend (`phi4-mini-it-core:4b`, Q8_0 GGUF)
 
-Single-run measurements on Windows 11 (`dev04`, `-c 4096`, `max_tokens: 8`, model load 1.0–1.2 s).
+Single-run measurements on Windows 11 (`dev04`, FLM commit `16943bc4`, corelib `0.11.0`, 2026-10-01, `-c 4096`, `max_tokens: 8`, model load 1.0–1.2 s); not comparable to the NPU2 tables above.
 
 | **Prompt tokens** | **Prefill** | **Prefill rate** | **Decode (8 tokens)** |
 |---:|---:|---:|---:|
@@ -39,3 +39,5 @@ Single-run measurements on Windows 11 (`dev04`, `-c 4096`, `max_tokens: 8`, mode
 | 259 | 0.12 s | ~2,100 tok/s | 47.3 tok/s |
 | 1,027 | 0.62 s | ~1,660 tok/s | 42.1 tok/s |
 | 2,051 | 1.59 s | ~1,290 tok/s | 40.7 tok/s |
+
+> The first (67-token) row is the server's first request and includes one-time setup.

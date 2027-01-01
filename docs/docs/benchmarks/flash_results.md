@@ -10,7 +10,7 @@ nav_order: 22
 Latest benchmark results for single-turn **Flash** models (fixed 1k context) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI 9 370 (Strix Point, 32 GB DRAM), default **Performance** NPU power mode (`flm serve`, median of 7 runs; `nemotron3.5-bolt-dflash-flash:e4b` on Strix Halo).
+> - **Test system:** AMD Ryzen™ AI 9 370 (Strix Point, 32 GB DRAM), default **Performance** NPU power mode (TTFT/prefill: `flm serve`, median of 7 runs; `nemotron3.5-bolt-dflash-flash:e4b` on Strix Halo, where `gemma4e-flash:e4b` measures 0.32 / 0.32 / 0.58 / 1.17 / 2.52 s).
 > - FLM **v1.0.12** (`hy-mt2-flash:1.8b` from **v1.0.13**). Flash optimizes prefill only; decode matches the base model.
 
 ---
@@ -45,4 +45,4 @@ Latest benchmark results for single-turn **Flash** models (fixed 1k context) on 
 | **`qwen3vl-flash:4b`** | XDNA2 | 19.6 | [Qwen 3](../qwen3_results/) |
 | **`hy-mt2-flash:1.8b`** | XDNA2 | 43.2 | [Hy-MT2](../hy-mt2_results/) |
 
-> `nemotron3.5-bolt-dflash-flash:e4b` uses speculative decoding (code/structured answers reach 33–40 TPS; open prose ~20 TPS).
+> `nemotron3.5-bolt-dflash-flash:e4b` uses speculative decoding: its 18.2 TPS above is `flm bench` (~30 decoded tokens, mean of 3 runs; code/structured answers reach 33–40 TPS, open prose ~20 TPS).

@@ -11,7 +11,7 @@ Latest benchmark results for Gemma 4 on NPU with FastFlowLM (FLM).
 
 > **Note:**
 > - Under FLM's default **Performance** NPU power mode.
-> - **Gemma 4 E2B & E4B** prefill/decode updated for **v1.0.18** (8-bit KV cache for global attention).
+> - **Gemma 4 E2B** updated for **v1.0.18** (8-bit KV cache for global attention on decode); **E4B** v1.0.18 rows below were measured before the 8-bit KV cache change.
 > - **Gemma 4 26B-A4B** measured on **v1.0.17**; **12B** and image TTFT tables (except 26B-A4B) from **v1.0.4**.
 
 ---
@@ -36,9 +36,11 @@ Latest benchmark results for Gemma 4 on NPU with FastFlowLM (FLM).
 
 | **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Gemma 4 E2B** | XDNA2 | 7,385 | 9,499 | 9,597 | 9,420 | 7,555 | 5,580 |
+| **Gemma 4 E2B** | XDNA2 | 7,385* | 9,499 | 9,597 | 9,420 | 7,555 | 5,580 |
 | **Gemma 4 E4B** | XDNA2 | 3,219 | 3,922 | 4,355 | 4,366 | — | — |
 | **Gemma 4 26B-A4B** | XDNA2 | 1,201 | 1,537 | 1,533 | 1,479 | 1,367 | 1,189 |
+
+> - `*` E2B 1k prefill (`7,385`) predates the v1.0.18 8-bit KV cache; after it, 1k prefill is **6,590 tok/s** (2k+ within 2%).
 
 > - On exact 2k-token `/api/chat` requests (warm median, prefix cache off), E2B reaches **11,676 tok/s** (175.4 ms TTFT) and E4B reaches **4,794 tok/s** (427.2 ms TTFT; **5,102 tok/s** at 4k).
 > - **Gemma 4 26B-A4B** peak memory is 19.8 GB; accuracy vs. BF16: 96.0% top-1, mean KL 0.0444.

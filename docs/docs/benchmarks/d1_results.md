@@ -16,7 +16,9 @@ Latest accuracy and latency results for Decision d1 (`d1:2b`, `d1-omni:2b`, `d1-
 
 ---
 
-## ⚡ `d1-omni:2b` & `d1:2b` (v1.0.18 Text Speedup, Strix Point)
+## ⚡ `d1-omni:2b` & `d1:2b`
+
+### v1.0.18 Text Speedup (Strix Point)
 
 AMD Ryzen™ AI 9 HX 370 (Strix Point), Ubuntu 24.04, FLM **v1.0.18** (`Q4_0` linear layers by default; `D1_NO_Q4_0=1` keeps `bfp16`).
 
@@ -30,17 +32,17 @@ AMD Ryzen™ AI 9 HX 370 (Strix Point), Ubuntu 24.04, FLM **v1.0.18** (`Q4_0` li
 - **Memory:** ~1.1–1.3 GB (`d1-omni:2b`), ~1.0–1.1 GB (`d1:2b`).
 - **Agreement vs. v1.0.17:** 17/18 (`d1-omni:2b`, 1 near-tie) and 16/16 (`d1:2b`).
 
-### Accuracy vs. Upstream BF16 (Strix Halo, v1.0.16–v1.0.17)
+### Accuracy vs. Upstream BF16 (Strix Halo; `d1:2b` v1.0.17, `d1-omni:2b` v1.0.16)
 
 | **Model** | **Requests** | **Answers** | **Same answer** | **Ties excluded** |
 |---|---|---:|---:|---:|
 | **`d1:2b`** | Text only (111) | 264 | 96.2% | 97.2% |
 | **`d1:2b`** | With pictures (24) | 106 | 96.2% | 97.1% |
 | **`d1-omni:2b`** | Text only (111) | 264 | 98.5% | 99.6% |
-| **`d1-omni:2b`** | Pictures & audio (54) | 199 | 96.5% | 96.9% |
-| **`d1-omni:2b`** | Audio only (27) | 84 | 100% | 100% |
+| **`d1-omni:2b`** | Pictures, audio or speech (54) | 199 | 96.5% | 96.9% |
+| **`d1-omni:2b`** | ↳ of which audio clips / spoken questions (27) | 84 | 100% | 100% |
 
-### Full Context & Media Latency (Strix Halo, v1.0.16–v1.0.17)
+### Full Context & Media Latency (Strix Halo; `d1:2b` v1.0.17, `d1-omni:2b` v1.0.16)
 
 | **Request** | **Input tokens** | **`d1:2b`** | **`d1-omni:2b`** |
 |---|---:|---:|---:|

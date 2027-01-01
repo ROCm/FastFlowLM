@@ -17,7 +17,7 @@ Latest benchmark results for **Sweep Next-Edit 1.5B** (`sweep-next-edit:1.5b`) a
 
 ### 🚀 Decoding Speed (TPS, Speculative vs. Plain)
 
-Greedy decode, up to 512 reply tokens (`POST /api/generate`).
+Greedy decode, up to 512 reply tokens (`POST /api/generate`); the 0.5B's tokenizer makes the same prompts slightly shorter.
 
 | **Model / Mode** | **157 tok** | **0.5k–1.4k** | **2k** | **6.6k** | **7.6k** | **Median (19 prompts)** |
 |---|---:|---:|---:|---:|---:|---:|
@@ -34,7 +34,7 @@ Greedy decode, up to 512 reply tokens (`POST /api/generate`).
 
 | **Model** | **156–157 tok** | **1k** | **2k** | **6.4k–6.6k** | **7.6k** |
 |---|---:|---:|---:|---:|---:|
-| **1.5B** | 0.10 | 0.40 | 0.75–0.90 | 3.1–3.4 | 3.6–3.9 |
+| **1.5B** | 0.10 | 0.41 | 0.74–0.89 | 3.27–3.35 | — |
 | **0.5B** | 0.06 | 0.20 | 0.39–0.41 | 2.07–2.24 | — |
 
 > On `flm bench sweep-next-edit:1.5b` (fixed 8k context, 1k stage): 0.33 s TTFT, 2,923 tok/s prefill, 36.9 tok/s decode.
