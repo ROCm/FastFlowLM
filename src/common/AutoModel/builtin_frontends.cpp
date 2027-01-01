@@ -45,6 +45,7 @@
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
 #include "AutoEmbeddingModel/modeling_embedding_gemma2.hpp"
+#include "AutoEmbeddingModel/modeling_bert_embedding.hpp"
 
 #include "device_runtime.hpp"
 
@@ -81,6 +82,9 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     });
     registry.register_embedding("embed-gemma2", [](void* device) {
         return std::make_unique<EmbeddingGemma2>(static_cast<flm_rt::device*>(device));
+    });
+    registry.register_embedding("bert-embed", [](void* device) {
+        return std::make_unique<Bert_Embedding>(static_cast<flm_rt::device*>(device));
     });
     Register<Llama3>(registry, "llama3");
     Register<DeepSeek_r1_8b>(registry, "deepseek-r1");

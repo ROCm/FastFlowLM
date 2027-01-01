@@ -6591,6 +6591,84 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "bge-small:en-v1.5": [
+        {
+            "type": "file",
+            "size": 827,
+            "sha256": "0df894ba00b2a25da03f17d2b382b8d00ab55f4052bc63a8858c2d1a2c8efe25",
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "size": 76186568,
+            "sha256": "a8f4c1e2a00cc6b2d57c3a838823d3253daf6806a82d656fb511fb9107609afb",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "size": 711396,
+            "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "size": 366,
+            "sha256": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3",
+            "path": "tokenizer_config.json"
+        }
+    ],
+    "all-minilm:l6-v2": [
+        {
+            "type": "file",
+            "size": 697,
+            "sha256": "1f3d9c0c40a549b35adcf8d42909044417ff0a9430279ed9f47f0bd4b542d725",
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "size": 61932488,
+            "sha256": "f998fdbf2cfc62592813926523a8960dc61d2a5889a068a9279cd2331b140ad8",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "size": 717708,
+            "sha256": "a2a8839e9daebc6aa219740cf579990da3926a8a2c18abba25572c47a0da2948",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "size": 350,
+            "sha256": "acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b",
+            "path": "tokenizer_config.json"
+        }
+    ],
+    "bge-base:en-v1.5": [
+        {
+            "type": "file",
+            "size": 861,
+            "sha256": "49b3c5ed46424d6e0477ead16eb351de194175fea2e307c67a722c44ee73926d",
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "size": 208790984,
+            "sha256": "c7ca1c8502ae25dd61de8e34369a88c640a479044f11f04b6ae11b4249874c6d",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "size": 711396,
+            "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "size": 366,
+            "sha256": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3",
+            "path": "tokenizer_config.json"
+        }
+    ],
     "embed-gemma2:740m": [
         {
             "type": "file",

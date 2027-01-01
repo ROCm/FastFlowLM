@@ -87,4 +87,11 @@ public:
     virtual EmbeddingResult embed(const json& request,
                                   std::function<bool()> cancelled = [] { return false; },
                                   EmbeddingPolicy policy = EmbeddingPolicy::Legacy) = 0;
+
+    /// \brief Embed an array of inputs; defaults to sequential embed() calls.
+    ///        Engines with batch packing override this to pack multiple texts per NPU dispatch.
+    virtual std::vector<EmbeddingResult> embed_batch(const json& request,
+                                                     const json& inputs,
+                                                     std::function<bool()> cancelled = [] { return false; },
+                                                     EmbeddingPolicy policy = EmbeddingPolicy::Legacy);
 };

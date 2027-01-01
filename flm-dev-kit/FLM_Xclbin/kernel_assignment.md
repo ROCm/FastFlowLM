@@ -1456,6 +1456,35 @@ The text encoder (bidirectional attention, no LM head) runs every projection on 
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
 | `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
 
+### Fused BERT Embeddings
+
+#### `bge-small:en-v1.5` → `BGE-Small-EN-v1.5-NPU2`
+
+Single-dispatch int8 BERT encoder (width 384, 12 layers via RTP) across 32 cores: `bert_384_256.xclbin` handles inputs and packed batches up to 256 tokens directly, and `bert_384_512.xclbin` handles up to 512 tokens in two 256-token slots.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `bert_384_256.xclbin` | `xclbins-BertFused_encoder_BERT_384_256` | Peano |
+| `bert_384_512.xclbin` | `xclbins-BertFused_encoder_BERT_384_512` | Peano |
+
+#### `all-minilm:l6-v2` → `All-MiniLM-L6-v2-NPU2`
+
+Single-dispatch int8 BERT encoder (width 384, 6 layers via RTP) sharing the `BertFused/encoder` 384d bitstreams.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `bert_384_256.xclbin` | `xclbins-BertFused_encoder_BERT_384_256` | Peano |
+| `bert_384_512.xclbin` | `xclbins-BertFused_encoder_BERT_384_512` | Peano |
+
+#### `bge-base:en-v1.5` → `BGE-Base-EN-v1.5-NPU2`
+
+Single-dispatch int8 BERT encoder (width 768, 12 layers via RTP) across 16 compute cores with 16 north lender tiles: `bert_768_128.xclbin` handles up to 128 tokens directly, and `bert_768_512.xclbin` handles up to 512 tokens in four 128-token slots.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `bert_768_128.xclbin` | `xclbins-BertFused_encoder_BERT_768_128` | Peano |
+| `bert_768_512.xclbin` | `xclbins-BertFused_encoder_BERT_768_512` | Peano |
+
 ### Decision 3.0 (d3)
 
 #### `d3:lite` → `D3-Lite-NPU2`
