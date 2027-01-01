@@ -6,6 +6,7 @@
 ///       engine that writes a fixed text in fixed pieces. Record it again only when the shape of
 ///       the Chat Completions response is changed on purpose. No NPU needed.
 #include "chat_core.hpp"
+#include "openai_generation_params.hpp"
 #include "protocol_openai_chat.hpp"
 #include "protocol_responses.hpp"
 #include "streaming_ostream_openai.hpp"
@@ -837,6 +838,45 @@ int main(int argc, char* argv[]) {
                           json::array({"call_A:{\"city\":\"Paris\"}", "call_B:{\"city\":\"Rome\"}"}).dump());
         failures += check("reversed tool outputs", json(results).dump(),
                           json::array({"call_A:sun", "call_B:rain"}).dump());
+
+        // Regression for #749: omitting max_tokens / max_completion_tokens / max_output_tokens
+        // must not impose a hardcoded 4096 cap; it resolves to kUnboundedLengthLimit (-1) so
+        // generation is bounded only by the active context window (or backend capability).
+        const auto check_budget = [&](const std::string& label, const json& req,
+                                      std::optional<int> want_budget, int want_limit) {
+            const auto got_budget = flm::openai::output_budget(req);
+            const int got_limit = flm::openai::resolve_length_limit(got_budget);
+            failures += check(label + " budget",
+                              got_budget ? std::to_string(*got_budget) : "none",
+                              want_budget ? std::to_string(*want_budget) : "none");
+            failures += check(label + " length_limit",
+                              std::to_string(got_limit), std::to_string(want_limit));
+        };
+        check_budget("omitted max_tokens", json::parse(R"({"model":"m","messages":[]})"),
+                     std::nullopt, flm::openai::kUnboundedLengthLimit);
+        check_budget("null max_tokens", json::parse(R"({"model":"m","max_tokens":null,"max_completion_tokens":null})"),
+                     std::nullopt, flm::openai::kUnboundedLengthLimit);
+        check_budget("explicit max_tokens > 4096", json::parse(R"({"model":"m","max_tokens":12000})"),
+                     12000, 12000);
+        check_budget("explicit max_completion_tokens", json::parse(R"({"model":"m","max_completion_tokens":8192})"),
+                     8192, 8192);
+        check_budget("max_tokens precedence", json::parse(R"({"model":"m","max_tokens":6000,"max_completion_tokens":8192})"),
+                     6000, 6000);
+        check_budget("responses omitted max_output_tokens",
+                     flm::responses::to_chat_request(json::parse(R"({"model":"m","input":"hi"})")),
+                     std::nullopt, flm::openai::kUnboundedLengthLimit);
+        check_budget("responses explicit max_output_tokens",
+                     flm::responses::to_chat_request(json::parse(R"({"model":"m","input":"hi","max_output_tokens":12000})")),
+                     12000, 12000);
+        failures += check("ollama omitted num_predict",
+                          std::to_string(flm::openai::resolve_length_limit(std::nullopt)),
+                          std::to_string(flm::openai::kUnboundedLengthLimit));
+        failures += check("ollama num_predict=-1",
+                          std::to_string(flm::openai::resolve_length_limit(-1)),
+                          std::to_string(flm::openai::kUnboundedLengthLimit));
+        failures += check("ollama num_predict=0",
+                          std::to_string(flm::openai::resolve_length_limit(0)),
+                          std::to_string(flm::openai::kUnboundedLengthLimit));
     } catch (const std::exception& e) {
         std::printf("  FAIL: %s\n", e.what());
         failures++;
