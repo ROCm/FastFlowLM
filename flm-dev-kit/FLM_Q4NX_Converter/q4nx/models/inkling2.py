@@ -8,11 +8,18 @@ from ..gguf_tensor import GGUFTensor
 from .qwen38_dflash2 import _load_ggml, GGML_TYPE_Q4_K, Q4_K_BLOCK, Q4_K_BYTES
 
 from gguf import GGUFReader, GGMLQuantizationType, dequantize
+from gguf import quants as gguf_quants
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+
+
+# Q2_0 is newer than some gguf-py releases; without it Q2_0 sources are not recognized
+_Q2_0 = getattr(GGMLQuantizationType, "Q2_0", None)
+_IQ2_XXS_BYTES, _Q2_0_BYTES = 66, 18          # bytes per GGUF block: IQ2_XXS 256 values, Q2_0 64 values
 
 
 class Inkling2Loop(__Q4NX_Converter, model_arch=ModelArch.INKLING2_LOOP):
@@ -48,6 +55,21 @@ class Inkling2Loop(__Q4NX_Converter, model_arch=ModelArch.INKLING2_LOOP):
     * Router, expert bias, convolution taps, block-residual queries, norms
       and the loop controllers stay F32: transformers runs them in fp32, and
       the router's sigmoid top-8 picks are decided by near-ties.
+
+    Low-bit sources (e.g. a 2-3 bpw GGUF made with llama.cpp's own recipes):
+
+    * A tensor the config wants as Q4_K or Q8_0 may arrive in any other type
+      gguf-py can decode; it is decoded and re-quantized row chunk by row
+      chunk, with ggml (Q4_K) or gguf-py (Q8_0). A non-BF16 expert down goes
+      the same way (Q4_K, padded to 1280).
+    * IQ2_XXS gate_up and Q2_0 down experts are kept as they are, as raw GGUF
+      blocks in 32-row x 256-column tiles (_raw_tiles); down is zero-padded
+      1152 -> 1280 (FF_PAD) with two zero Q2_0 blocks per row. The engine tells
+      them apart from Q4_K by the block size.
+    * NVFP4 experts carry a per-expert `<name>.scale`; it is folded into the
+      decoded weights.
+    * INKLING2_SPILL=<dir> writes each packed tensor to a memory-mapped file
+      there as it goes, so a conversion fits in ~14 GB of RAM.
 
     Storage per tensor kind:
 
@@ -183,6 +205,75 @@ class Inkling2Loop(__Q4NX_Converter, model_arch=ModelArch.INKLING2_LOOP):
         self.q4nx_tensors = t
         self._export_q4nx_tensors(q4nx_path, filename="vision_weight.q4nx")
 
+    # ---- low-bit sources (see the class docstring)
+    def _spill_tensor(self, name, t):
+        if not self._spill or getattr(t, "_spilled", False):     # already file-backed (_chunked): writing the same
+            return t                                             # path again would truncate it first
+        os.makedirs(self._spill, exist_ok=True)
+        a = t.contiguous().view(torch.uint8).numpy() if t.dtype == torch.bfloat16 else t.contiguous().numpy()
+        path = os.path.join(self._spill, name.replace("/", "_") + ".bin")
+        mm = np.memmap(path, dtype=a.dtype, mode="w+", shape=a.shape)
+        mm[...] = a
+        mm.flush()
+        out = torch.from_numpy(np.memmap(path, dtype=a.dtype, mode="r+", shape=a.shape))
+        out = out.view(torch.bfloat16) if t.dtype == torch.bfloat16 else out
+        out._spilled = True
+        return out
+
+    def _chunked(self, name, gguf_tensor, scale, pack, chunk_rows=2304):
+        """Decode rows chunk by chunk (with an optional per-expert scale), pack each chunk with pack(w_float) and write it
+        into one memory-mapped output: whole tensors in float32 do not fit in 14 GB."""
+        cols = int(gguf_tensor.shape[0])
+        raw = np.asarray(gguf_tensor.data)
+        raw = raw.reshape(-1, raw.shape[-1])
+        rows = raw.shape[0]
+        s = None if scale is None else np.asarray(scale.data, np.float32).reshape(-1)
+        rows_per_expert = rows // len(s) if s is not None else None
+        out = None
+        if not self._spill:
+            self._spill = tempfile.mkdtemp(prefix="inkling2-")
+        os.makedirs(self._spill, exist_ok=True)
+        path = os.path.join(self._spill, name.replace("/", "_") + ".bin")
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(rows, r0 + chunk_rows)
+            w = dequantize(raw[r0:r1], gguf_tensor.tensor_type).astype(np.float32).reshape(r1 - r0, cols)
+            if s is not None:
+                w *= s[np.arange(r0, r1) // rows_per_expert][:, None]
+            p = pack(w).contiguous().numpy()
+            if out is None:
+                per_rb = p.shape[1:]
+                out = np.memmap(path, dtype=p.dtype, mode="w+", shape=(rows // 32, *per_rb))
+            out[r0 // 32:r0 // 32 + p.shape[0]] = p
+        out.flush()
+        t = torch.from_numpy(np.memmap(path, dtype=out.dtype, mode="r+", shape=out.shape))
+        t._spilled = True
+        return t
+
+    def _raw_tiles(self, gguf_tensor, block_bytes, pad_blocks):
+        """[rows, cols] of raw GGUF blocks -> int8 [rows / 32, cols_padded / 256, 32 rows x (256 / block) blocks]: each
+        32-row x 256-column tile is the 32 rows' blocks for those columns, row after row (decode_block's iq2xxs / q20)."""
+        raw = np.asarray(gguf_tensor.data).reshape(-1, np.asarray(gguf_tensor.data).shape[-1])   # [rows, bytes per row]
+        rows = raw.shape[0]
+        if pad_blocks:
+            pad = np.zeros((rows, pad_blocks * block_bytes), np.uint8)
+            raw = np.concatenate([raw, pad], axis=1)
+        per_tile = 256 // (256 if block_bytes == _IQ2_XXS_BYTES else 64)   # GGUF blocks per 256 columns
+        nb = raw.shape[1] // block_bytes
+        t = raw.reshape(rows // 32, 32, nb // per_tile, per_tile * block_bytes).transpose(0, 2, 1, 3)
+        return torch.from_numpy(np.ascontiguousarray(t).reshape(rows // 32, nb // per_tile, -1).view(np.int8))
+
+    def _q4k_from_float(self, w, cols, name):
+        if not hasattr(self, "ggml"):
+            self.ggml = _load_ggml(None)
+        padded = -(-cols // Q4_K_BLOCK) * Q4_K_BLOCK
+        src = np.zeros((w.shape[0], padded), np.float32)
+        src[:, :cols] = w
+        raw = np.empty(src.size // Q4_K_BLOCK * Q4_K_BYTES, dtype=np.uint8)
+        got = self.ggml.ggml_quantize_chunk(GGML_TYPE_Q4_K, src.ctypes.data, raw.ctypes.data, 0, src.shape[0], padded, None)
+        assert got == raw.size, (got, raw.size)
+        t, u, q = GGUFTensor.unpack_q4_k(raw, padded)
+        return self._pack(t, u, q, tensor_type=GGMLQuantizationType.Q4_K)
+
     def convert(self, q4nx_path: str, weights_type: str = 'language'):
         if weights_type == 'vision':
             return self._convert_vision(q4nx_path)
@@ -193,13 +284,40 @@ class Inkling2Loop(__Q4NX_Converter, model_arch=ModelArch.INKLING2_LOOP):
 
         self.q4nx_tensors = {}
         skipped = []
+        # Low-bit and mixed sources: see the class docstring.
+        self._spill = os.environ.get("INKLING2_SPILL")
+        scales = {t.name[:-len(".scale")]: t for t in self.gguf_tensors.values() if t.name.endswith("_exps.scale")}
         for gguf_tensor in self.gguf_tensors.values():
+            if gguf_tensor.name.endswith("_exps.scale"):
+                continue
             if gguf_tensor.name not in self.forward_name_map:
                 skipped.append(gguf_tensor.name)
                 continue
-
+            src_t = gguf_tensor.tensor_type
             q4nx_name = self.forward_name_map[gguf_tensor.name]
             target = self.tensor_q4nx_type_map[gguf_tensor.name]
+            base = gguf_tensor.name[:-len(".weight")] if gguf_tensor.name.endswith(".weight") else gguf_tensor.name
+            ext = None
+            if gguf_tensor.name.endswith("ffn_gate_up_exps.weight") and src_t == GGMLQuantizationType.IQ2_XXS:
+                ext = self._raw_tiles(gguf_tensor, _IQ2_XXS_BYTES, pad_blocks=0)
+            elif gguf_tensor.name.endswith("ffn_down_exps.weight") and _Q2_0 is not None and src_t == _Q2_0:
+                ext = self._raw_tiles(gguf_tensor, _Q2_0_BYTES, pad_blocks=2)   # 1152 -> 1280 (FF_PAD): 2 zero Q2_0 blocks
+            elif (gguf_tensor.name.endswith("ffn_down_exps.weight") and src_t != GGMLQuantizationType.BF16) or \
+                    (target == GGMLQuantizationType.Q4_K and src_t != target):
+                cols = int(gguf_tensor.shape[0])
+                ext = self._chunked(q4nx_name, gguf_tensor, scales.get(base),
+                                    lambda w, c=cols, n=gguf_tensor.name: self._q4k_from_float(w, c, n))
+            elif target == GGMLQuantizationType.Q8_0 and src_t != target:
+                cols = int(gguf_tensor.shape[0])
+                def q8pack(w, c=cols, n=gguf_tensor.name):
+                    q8 = gguf_quants.quantize(w, GGMLQuantizationType.Q8_0)
+                    return self._pack_quantized(GGUFTensor(n, (c, w.shape[0]), q8, GGMLQuantizationType.Q8_0), target)
+                ext = self._chunked(q4nx_name, gguf_tensor, None, q8pack, chunk_rows=4096)
+            if ext is not None:
+                print(f"[INFO] {gguf_tensor.name}: {src_t.name} -> {tuple(ext.shape)} {ext.dtype}")
+                self.q4nx_tensors[q4nx_name] = self._spill_tensor(q4nx_name, ext)
+                continue
+
             print(f"Processing tensor: {gguf_tensor.name} with type "
                   f"{gguf_tensor.tensor_type.name} -> {q4nx_name} with dtype {target.name}")
 
@@ -212,7 +330,7 @@ class Inkling2Loop(__Q4NX_Converter, model_arch=ModelArch.INKLING2_LOOP):
                 dtype = torch.float32 if target == GGMLQuantizationType.F32 else torch.bfloat16
                 packed = w.to(dtype).contiguous()
 
-            self.q4nx_tensors[q4nx_name] = packed
+            self.q4nx_tensors[q4nx_name] = self._spill_tensor(q4nx_name, packed)
 
         # Every GGUF tensor is used by the forward pass: an unmapped one is a config bug.
         if skipped:
