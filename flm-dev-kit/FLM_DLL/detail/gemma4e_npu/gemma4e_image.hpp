@@ -15,6 +15,7 @@ class Gemma4e_ImageEncoder{
 
         ~Gemma4e_ImageEncoder();
         void init_weights(SafeTensors &q4nx);
+        void release_weights();   // frees what init_weights loaded (init_weights can run again)
         Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_npu* parent_npu_ptr);
 
         std::vector<bf16> encode(  void* image_payload_ptr);

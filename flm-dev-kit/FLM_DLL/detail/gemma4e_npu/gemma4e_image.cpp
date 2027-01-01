@@ -118,6 +118,38 @@ Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager 
     layer_norm_2_weight.resize(this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
 }
 void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
+    // init_weights appends one value per layer to each of these; start empty so it can run again
+    // (release_weights() + init_weights() after the encoder sat idle).
+    for (auto* v : {&this->input_down_max,
+                    &this->input_down_min,
+                    &this->input_gate_max,
+                    &this->input_gate_min,
+                    &this->input_k_max,
+                    &this->input_k_min,
+                    &this->input_o_max,
+                    &this->input_o_min,
+                    &this->input_q_max,
+                    &this->input_q_min,
+                    &this->input_up_max,
+                    &this->input_up_min,
+                    &this->input_v_max,
+                    &this->input_v_min,
+                    &this->output_down_max,
+                    &this->output_down_min,
+                    &this->output_gate_max,
+                    &this->output_gate_min,
+                    &this->output_k_max,
+                    &this->output_k_min,
+                    &this->output_o_max,
+                    &this->output_o_min,
+                    &this->output_q_max,
+                    &this->output_q_min,
+                    &this->output_up_max,
+                    &this->output_up_min,
+                    &this->output_v_max,
+                    &this->output_v_min}) {
+        v->clear();
+    }
     DEBUG_BLOCK(1,
     std::cout << "HIT: init_weights of Gemma4e_ImageEncoder is called. Loading weights from " << this->model_path << std::endl;
     );
@@ -1964,4 +1996,24 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
 
     PROF_TICK("vis.pool_and_project");
     return final_res;
+}
+
+// drop the weights init_weights loaded (their BOs), sizes kept for the next init_weights
+void Gemma4e_ImageEncoder::release_weights(){
+    this->patch_embedder_position_embedding_table = buffer<bf16>();
+    this->patch_embd_weight = buffer<bf16>();
+    this->vision_to_language_input_projection_weight = buffer<bf16>();
+    for (auto& b : this->q_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->k_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->v_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->o_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->gate_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->up_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->down_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->q_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->k_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->post_o_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->post_ffn_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->layer_norm_1_weight) b = buffer<bf16>();
+    for (auto& b : this->layer_norm_2_weight) b = buffer<bf16>();
 }
