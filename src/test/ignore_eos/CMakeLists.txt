@@ -37,5 +37,31 @@ if(MSVC)
 endif()
 target_link_libraries(test_ignore_eos PRIVATE flm_xgrammar)
 
+add_executable(test_checkpoint_restore
+    test_checkpoint_restore.cpp
+    "${FLM_SOURCE_DIR}/common/AutoModel/automodel.cpp"
+    "${FLM_SOURCE_DIR}/common/AutoModel/model_backend.cpp"
+    "${FLM_SOURCE_DIR}/common/AutoModel/model_extension_backend.cpp"
+    "${FLM_SOURCE_DIR}/common/modules/sampler.cpp"
+    "${FLM_SOURCE_DIR}/common/prefix_slot_cache.cpp"
+    "${FLM_SOURCE_DIR}/common/utils.cpp"
+    ${FLM_CHAT_SOURCES})
+target_include_directories(test_checkpoint_restore PRIVATE
+    "${FLM_SOURCE_DIR}/test/model_frontend/stubs"
+    "${FLM_SOURCE_DIR}/include"
+    "${FLM_SOURCE_DIR}/../third_party/tokenizers-cpp/include")
+target_compile_definitions(test_checkpoint_restore PRIVATE
+    CMAKE_INSTALL_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets"
+    CMAKE_XCLBIN_PREFIX="${CMAKE_CURRENT_BINARY_DIR}/missing-assets")
+if(WIN32)
+    target_compile_definitions(test_checkpoint_restore PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+if(MSVC)
+    target_compile_options(test_checkpoint_restore PRIVATE /utf-8 /bigobj)
+endif()
+target_link_libraries(test_checkpoint_restore PRIVATE flm_xgrammar)
+
 enable_testing()
 add_test(NAME test_ignore_eos COMMAND test_ignore_eos)
+add_test(NAME test_checkpoint_restore COMMAND test_checkpoint_restore)

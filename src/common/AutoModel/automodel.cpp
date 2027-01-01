@@ -1439,6 +1439,24 @@ void AutoModel::clear_context() {
     this->_clear_live_context();
 }
 
+bool AutoModel::_restore_checkpoint() {
+    const int restore_idx = this->lm_engine->restore();
+    if (restore_idx >= 0 && static_cast<size_t>(restore_idx) == this->checkpoint_his.size()) {
+        this->total_tokens = static_cast<uint32_t>(restore_idx);
+        this->_restore_history();
+        return true;
+    }
+    // Restore failed (< 0, no valid checkpoint) or rewound to a length that does not
+    // match checkpoint_his. Never assign a negative index to uint32_t total_tokens
+    // (which wraps to UINT32_MAX and triggers a bogus "Max length reached" error).
+    // Clear live state if the engine was mutated to a mismatched length or if
+    // total_tokens is out of sync with token_history.
+    if (restore_idx >= 0 || this->total_tokens != this->token_history.size()) {
+        this->_clear_live_context();
+    }
+    return false;
+}
+
 void AutoModel::_clear_live_context() {
     this->total_tokens = 0;
     this->last_token = -1;

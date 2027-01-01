@@ -345,6 +345,13 @@ protected:
 		this->token_history = this->checkpoint_his;
 		this->history_media_ = this->checkpoint_media_;
 	}
+	/// \brief Restore the single engine checkpoint and synchronize total_tokens/token_history.
+	/// \return true if the engine restored a valid checkpoint matching checkpoint_his, false otherwise.
+	/// \note When restore() fails (< 0) or returns a length that does not match checkpoint_his,
+	///       never assigns a negative value to uint32_t total_tokens (which would wrap to UINT32_MAX
+	///       and trigger a bogus "Max length reached" rejection in _shared_insert), and clears live
+	///       state if the engine was rewound to a mismatched length or total_tokens is out of sync.
+	bool _restore_checkpoint();
 	/// \brief forget the media of token_history and checkpoint_his, and any plan (with the histories themselves)
 	void _forget_history_media() {
 		this->history_media_ = std::vector<prompt_media_t>{};
