@@ -398,8 +398,7 @@ class model_list {
             std::time_t now = std::time(nullptr);
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
-                if (flm::is_whisper_family(model_type)) continue;
-                else if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
+                if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
                 else if (model_type == "d3" || model_type == "d1-omni" || model_type == "d1") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {
                     // the entry as get_model_info resolves it, so the listing
