@@ -2097,6 +2097,7 @@ LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings"
 # or a family the given catalog does not list (a removed one, or no catalog at
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding", "embed-gemma2": "embedding",
+                          "bert-embed": "embedding",
                           "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr", "qwen3-asr": "asr",
                           "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "parakeet-tdt-v3": "asr",
                           "qwen3-reranker": "rerank", "qwen3-tts": "tts"}
