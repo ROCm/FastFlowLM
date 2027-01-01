@@ -236,11 +236,8 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
     }
 
     // hardware
-    int restore_idx = -1;
     if (!slot_mode && meta_info.restore_allowed) {
-        restore_idx = this->lm_engine->restore();
-        this->total_tokens = restore_idx;
-        this->_restore_history(); // restore the token history to be consistent with the restored KV cache, which is crucial for correct functioning of _shared_insert's prefix-matching logic
+        this->_restore_checkpoint();
     }
 
     size_t n = tokens.size();
@@ -301,8 +298,10 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
         ? this->_shared_insert(meta_info, tokens, is_cancelled, &image_payload, last_image_token_index)
         : this->_shared_insert(meta_info, tokens, is_cancelled, nullptr);
 
-    this->_checkpoint_history();
-    int checkpoint_idx = this->lm_engine->checkpoint();
+    if (success) {
+        this->_checkpoint_history();
+        this->lm_engine->checkpoint();
+    }
     return success;
 }
 
