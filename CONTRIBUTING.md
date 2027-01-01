@@ -25,6 +25,9 @@ still change behavior. Delete `src/build` when in doubt.
 Open a PR against `main`. Use Conventional Commits — `feat:`, `fix:`, `docs:`, `chore:`,
 `ci:`, `refactor:` — with an optional scope like `chore(hrx):`. No sign-off needed.
 
+Always add **`@zaneni6`** as a reviewer on every PR (`gh pr edit <number> --add-reviewer zaneni6`,
+also configured via `.github/CODEOWNERS`).
+
 Working in `flm-dev-kit/`? Read [flm-dev-kit/AGENTS.md](flm-dev-kit/AGENTS.md) first.
 
 Rebase before pushing, and match the surrounding code (files use `/// \file`, `/// \brief`
@@ -82,6 +85,17 @@ The walkthrough: "Adding a model" in [flm-dev-kit/AGENTS.md](flm-dev-kit/AGENTS.
 **Adding a docs page?** It's invisible until you add it to the hardcoded `docs_nav` list in
 `docs/_config.yml` — the sidebar is not generated from front matter. Give the URL a trailing
 slash; the active-page highlight is an exact match on `page.url`.
+
+**Updating benchmark docs (`docs/docs/benchmarks/*_results.md`)?** Keep every page concise,
+simple, and latest-only:
+- Show only the latest benchmark numbers per model and hardware. Remove "Before" / "After" rows,
+  legacy commented-out tables, old pre-release commit hashes, and low-level implementation prose.
+- Start with the YAML front matter, a short `> **Note:**` listing the test system(s), FLM version,
+  power mode, and a brief variant legend when a family has multiple variants (e.g., base, lowmem,
+  `-dflash2`).
+- Use compact tables grouped by hardware/model, merge Mid/High image resolution tables into one
+  table, and combine small Decode/Prefill/TTFT tables where clearer. Keep essential practical
+  notes (RAM limits, context caps, cold/warm cache, accuracy summary) as short bullets.
 
 ## Bug reports
 

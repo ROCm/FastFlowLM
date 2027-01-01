@@ -468,3 +468,13 @@ Kernel build: `iron/*_aie.py` → `build/[<MT>/]mlir/*.mlir` → `aiecc.py` → 
 
 - No exported-symbol contract for engine libraries; the ABI is the C++ headers.
 - Which of the two `FLM_DLL` model registries is authoritative per platform.
+
+## 10. Benchmark docs & PR reviewer
+
+- **Dedicated PR reviewer:** Always request **`@zaneni6`** as reviewer on every PR
+  (`gh pr edit <number> --add-reviewer zaneni6`, configured in `../.github/CODEOWNERS`).
+- **Benchmark docs (`../docs/docs/benchmarks/*_results.md`):** Keep pages concise, simple, and
+  latest-only — drop "Before"/"After" comparison rows, old commit hashes, commented-out tables,
+  and low-level kernel/implementation prose; show compact tables grouped by hardware/model with a
+  short note covering test system, FLM version, power mode, and variant legend (see
+  `../CONTRIBUTING.md`).

@@ -9,6 +9,9 @@
 # this file only asks for their review. The last matching line wins: a line
 # for a narrower path must list every owner it needs.
 
+# Dedicated reviewer for all PRs.
+*             @zaneni6
+
 /.github/     @zaneni6 @michyu-amd @tawei-amd
 
 # The CI manifest, once it exists.

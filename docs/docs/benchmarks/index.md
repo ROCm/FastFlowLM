@@ -51,4 +51,6 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Ornith](ornith1.5_results/) (FLM v1.0.17 or later; `ornith1.5-dflash:9b` with DFlash speculative decoding)
 - [Muse Glimmer](muse-glimmer1.5_results/) (FLM v1.0.17 or later; `muse-glimmer1.5-dflash2:30b` too)
 
-Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper and Qwen3-TTS) and notes about the test setup and hardware. 
+Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper and Qwen3-TTS) and notes about the test setup and hardware.
+
+> **Style convention:** Benchmark pages show the **latest** results only in a concise, easy-to-follow layout — compact tables grouped by hardware/model, a brief note with FLM version/power mode/variant legend, and no historical "Before"/"After" clutter. See [`CONTRIBUTING.md`](https://github.com/ROCm/FastFlowLM/blob/main/CONTRIBUTING.md) when updating benchmark pages. 
