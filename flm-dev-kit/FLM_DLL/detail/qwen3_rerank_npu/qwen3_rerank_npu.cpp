@@ -50,6 +50,7 @@ qwen3_rerank_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
         rms_weights[i] = layer.create_bo_buffer<bf16>(desc.rms_weights_byte_size / sizeof(bf16));
         kv_caches[i] = layer.create_bo_buffer<bf16>(kv_cache_size);
         rope_rms_weights[i] = layer.create_bo_buffer<bf16>(desc.rope_rms_weights_byte_size / sizeof(bf16));
+        this->kv_caches[i].memset((bf16)0.0f);
         this->kv_caches[i].sync_to_device();
     }
     x = layer.create_bo_buffer<bf16>(desc.D);
@@ -368,6 +369,9 @@ int qwen3_rerank_npu::Impl::restore()
         return -1;
     }
     header_print_r("FLM", "Restoring checkpoint at context length " + std::to_string(checkpoint_context_length));
+    // rows past the checkpoint hold what earlier prompts wrote there: put back the zeros of a fresh engine
+    kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(checkpoint_context_length), this->dirty_rows);
+    this->dirty_rows = static_cast<size_t>(checkpoint_context_length);
     this->set_context_length(checkpoint_context_length);
     return checkpoint_context_length;
 }
@@ -439,6 +443,7 @@ void qwen3_rerank_npu::Impl::update_max_length(uint32_t MAX_L)
         this->kv_caches[i].sync_from_device();
         memcpy(static_cast<void *>(kv_cache_temp.data()), static_cast<void *>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
         this->kv_caches[i] = layer.create_bo_buffer<bf16>(kv_cache_size);
+        this->kv_caches[i].memset((bf16)0.0f);
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K03_offset), static_cast<void *>(kv_cache_temp.data() + original_k03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->V03_offset), static_cast<void *>(kv_cache_temp.data() + original_v03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K47_offset), static_cast<void *>(kv_cache_temp.data() + original_k47_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));

@@ -199,7 +199,15 @@ private:
             mha_elems = elems;
         }
 
+        // Zero padding rows [0, L_offset) and [L_offset + seg.len, L_padded) so MHA never sees uninitialized or stale Q rows.
+        if (s.L_offset > 0) {
+            std::memset(q_mha.data(), 0, (size_t)s.L_offset * DQ * sizeof(bf16));
+        }
         memcpy(q_mha.data() + (size_t)s.L_offset * DQ, q.data() + (size_t)seg.row0 * DQ, (size_t)seg.len * DQ * sizeof(bf16));
+        const int tail_begin = s.L_offset + seg.len;
+        if (tail_begin < s.L_padded) {
+            std::memset(q_mha.data() + (size_t)tail_begin * DQ, 0, (size_t)(s.L_padded - tail_begin) * DQ * sizeof(bf16));
+        }
         q_mha.sync_to_device(elems);
 
         // the cache splits each row into two half-rows, one per core pair; only the rows written here are flushed (the NPU never
