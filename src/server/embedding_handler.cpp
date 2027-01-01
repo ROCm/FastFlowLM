@@ -120,6 +120,10 @@ void RestHandler::handle_embeddings(const json& request,
         };
         send_response(response);
     }
+    catch (const flm::backend::NpuUnavailable& e) {
+        header_print("ERROR", "Embedding request failed: " << e.what());
+        send_response(flm::error_model::make_error(500, flm::backend::kNoNpuDevice));
+    }
     catch (const std::exception& e) {
         if (cancelled() || dynamic_cast<const EmbeddingCancelled*>(&e)) {
             send_response({{"error", {{"message", "Embedding request cancelled"},

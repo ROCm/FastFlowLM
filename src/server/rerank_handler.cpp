@@ -128,6 +128,10 @@ void RestHandler::handle_rerank(const json& request,
             {"usage", {{"prompt_tokens", result.prompt_tokens}, {"total_tokens", result.prompt_tokens}}}
         });
     }
+    catch (const flm::backend::NpuUnavailable& e) {
+        header_print("ERROR", "Rerank request failed: " << e.what());
+        send_response(flm::error_model::make_error(500, flm::backend::kNoNpuDevice));
+    }
     catch (const std::exception& e) {
         if (cancelled() || dynamic_cast<const RerankCancelled*>(&e)) {
             header_print("❌ ", "Rerank Cancelled!");
