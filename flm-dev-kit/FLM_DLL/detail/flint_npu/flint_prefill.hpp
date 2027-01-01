@@ -99,7 +99,11 @@ private:
     bool experts_on_npu = false;// ... including the experts (FLINT_MM_NPU_MIN)
 
     /// \brief y[L][w.N] = x[L][w.K] W^T, on the overlay when it can take it
-    void _mm(bf16* y, const flint_cpu::q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf);
+    /// \param ybo, xbo the device buffers y and x point into, when they are the
+    ///        overlay's own: the run then binds them and no staging copy happens
+    void _mm(bf16* y, const flint_cpu::q4k_matrix& w, const bf16* x, int L, flint_layer_buffers& buf,
+             buffer<bf16>* ybo = nullptr, buffer<bf16>* xbo = nullptr, int ybit = 0, int xbit = 0,
+             bool x_on_device = false);
     /// \brief hid[L][w.N / 2] = silu(gate) * up of x W^T, W [up | gate] in pieces of
     ///        `piece` rows: fused into the overlay run, or _mm + silu_glu
     void _mm_glu(bf16* hid, const flint_cpu::q4k_matrix& w, const bf16* x, int L, int piece, flint_layer_buffers& buf);
@@ -111,6 +115,14 @@ private:
     int capacity = 0;
     std::vector<bf16> xn, kvq_out, attn_out, proj_out, fused, hid;
     std::vector<float> logits, moe_sum;
+    // The four the overlay reads or writes directly also live in device buffers when
+    // it is on, so a projection run binds them instead of staging through mm_x/mm_y.
+    // Null on the host path; xn_p() and friends pick whichever is live.
+    buffer<bf16>*xn_b = nullptr, *kvq_b = nullptr, *attn_b = nullptr, *proj_b = nullptr;
+    bf16* xn_p() { return xn_b ? xn_b->data() : xn.data(); }
+    bf16* kvq_p() { return kvq_b ? kvq_b->data() : kvq_out.data(); }
+    bf16* attn_p() { return attn_b ? attn_b->data() : attn_out.data(); }
+    bf16* proj_p() { return proj_b ? proj_b->data() : proj_out.data(); }
     flint_cpu::rope_table rope;   // this chunk's positions, every RoPE layer
     void _reserve(int L);
 

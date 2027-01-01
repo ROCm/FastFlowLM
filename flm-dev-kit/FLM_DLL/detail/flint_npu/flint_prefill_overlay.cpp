@@ -603,13 +603,22 @@ void flint_prefill_overlay::prepare_attention(int L, int pos0, uint32_t MAX_L) {
     std::fill(q_buf.data() + (size_t)L * desc.DQ, q_buf.data() + (size_t)attn_L_pad * desc.DQ, (bf16)0.0f);
 }
 
+int flint_prefill_overlay::attn_rows(int rows) { return round_up(rows, ATTN_ROWS_PER_ROUND); }
+
 void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache, int layer,
-                                      const float* sinks, bool sliding) {
+                                      const float* sinks, bool sliding, buffer<bf16>* obo) {
     const size_t DQ = desc.DQ;
+    buffer<bf16>& O = obo ? *obo : o_buf;
+    // a bound output must hold every row the run writes; a release build would DMA
+    // out of bounds otherwise, so this is a throw, not an assert (it is per call)
+    if (O.size() < (size_t)attn_L_pad * DQ)
+        throw std::runtime_error("flint_prefill_overlay: attention output buffer too small");
     stopwatch sw;
     flint_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
-    q_buf.sync_to_device((size_t)attn_L_pad * DQ);   // the buffer holds MAX_ROWS, this chunk is smaller
+    // the buffer holds MAX_ROWS, this chunk is smaller -- and the exact form is what
+    // makes that true of the flush too (sync_to_device(elems) widens to the whole bo)
+    q_buf.sync_range_to_device_exact(0, (size_t)attn_L_pad * DQ * sizeof(bf16));
     sw.lap(sync_us);
 
     // The layer's run, written again for a new chunk or another op the array comes
@@ -635,14 +644,17 @@ void flint_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, bu
             a.chunk = attn_chunk;
             a.from = configured;
         }
-        return a.app.run_for_state(o_buf, q_buf, kv_cache);
+        return a.app.run_for_state(O, q_buf, kv_cache);
     };
     sw.reset();
     run_again_on_failure("attention", run(), configured, run);
     configured = after(OP_ATTN);
     sw.lap(attn_us);
 
-    o_buf.sync_from_device((size_t)attn_L_pad * DQ);
+    // Bound directly, the rows are the next run's input as they stand: no invalidate,
+    // no copy, and no h2d flush on the way back in -- they never reach the host.
+    if (obo) return;
+    o_buf.sync_range_from_device_exact(0, (size_t)attn_L_pad * DQ * sizeof(bf16));
     sw.lap(sync_us);
     flint_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
     sw.lap(copy_us);
@@ -656,7 +668,8 @@ void flint_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_elems) {
 }
 
 void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights,
-                                        const dq_weight& w, int Din, int Dout, int glu_piece) {
+                                        const dq_weight& w, int Din, int Dout, int glu_piece,
+                                        buffer<bf16>* ybo, buffer<bf16>* xbo, bool x_on_device) {
     if (L <= 0) return;
     if (!fits(Din, Dout)) {
         throw std::runtime_error("flint_prefill_overlay: dequant_mm " + std::to_string(Din) + " -> "
@@ -664,17 +677,27 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
     }
     const int L_pad = dq_rows(L);
     const int Dy = glu_piece ? Dout / 2 : Dout;
-    _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dy);
+    // a side the caller gave us a device buffer for needs no staging buffer at all
+    _ensure_mm_buffers(xbo ? 0 : (size_t)L_pad * Din, ybo ? 0 : (size_t)L_pad * Dy);
+    buffer<bf16>& X = xbo ? *xbo : mm_x;
+    buffer<bf16>& Y = ybo ? *ybo : mm_y;
+    // a bound buffer must hold every row the run reads/writes; a release build would
+    // DMA out of bounds otherwise, so this is a throw, not an assert (it is per call)
+    if (X.size() < (size_t)L_pad * Din || Y.size() < (size_t)L_pad * Dy)
+        throw std::runtime_error("flint_prefill_overlay: dequant_mm bound buffer too small");
 
     // the padding rows only have to be finite; their output rows are dropped
     stopwatch sw;
-    flint_cpu::copy_rows(mm_x.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
-    std::fill(mm_x.data() + (size_t)L * Din, mm_x.data() + (size_t)L_pad * Din, (bf16)0.0f);
-    sw.lap(copy_us);
-    mm_x.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
-                                                  // sized for the largest call, and the
-                                                  // routed experts are the smallest
-    sw.lap(sync_us);
+    if (!x_on_device) {
+        if (!xbo) flint_cpu::copy_rows(X.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
+        std::fill(X.data() + (size_t)L * Din, X.data() + (size_t)L_pad * Din, (bf16)0.0f);
+        sw.lap(copy_us);
+        // really not the whole allocation: it is sized for the largest call, and the
+        // routed experts are the smallest. sync_to_device(elems) widens to the whole
+        // buffer (buffer.hpp), so the exact form is what the comment always meant.
+        X.sync_range_to_device_exact(0, (size_t)L_pad * Din * sizeof(bf16));
+        sw.lap(sync_us);
+    }
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
     auto run = [&]() {
@@ -686,16 +709,16 @@ void flint_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>
             gen_dq_seq(app.seq(), configured, {{0, L, w, glu_piece}}, (uint32_t)Din, (uint32_t)Dout, glu_piece != 0);
             it = dq_runs.emplace(key, std::move(app)).first;
         }
-        return it->second.run_for_state(mm_y, mm_x, weights);
+        return it->second.run_for_state(Y, X, weights);
     };
     sw.reset();
     run_again_on_failure("dequant_mm", run(), configured, run);
     configured = after(OP_DQ);
     sw.lap(mm_us);
 
-    mm_y.sync_from_device((size_t)L_pad * Dy);
+    Y.sync_range_from_device_exact(0, (size_t)L_pad * Dy * sizeof(bf16));
     sw.lap(sync_us);
-    flint_cpu::copy_rows(y, (size_t)Dy, mm_y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
+    if (!ybo) flint_cpu::copy_rows(y, (size_t)Dy, Y.data(), (size_t)Dy, L, Dy * sizeof(bf16));
     sw.lap(copy_us);
 }
 
