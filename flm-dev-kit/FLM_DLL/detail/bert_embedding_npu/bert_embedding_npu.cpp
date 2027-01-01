@@ -364,11 +364,14 @@ struct bert_embedding_npu::Impl {
         }
     }
 
-    std::vector<std::vector<float>> embed_batch_f32(const std::vector<std::vector<int>>& batch) {
+    std::vector<std::vector<float>> embed_batch_f32(
+        const std::vector<std::vector<int>>& batch,
+        const std::function<bool()>& cancelled = {}) {
         std::vector<std::vector<float>> results;
         results.reserve(batch.size());
         size_t i = 0;
         while (i < batch.size()) {
+            if (cancelled && cancelled()) return {};
             auto padded = [&](size_t idx) -> uint32_t {
                 const uint32_t len = static_cast<uint32_t>(batch[idx].size());
                 if (len == 0 || len > max_pos) {
@@ -408,6 +411,40 @@ struct bert_embedding_npu::Impl {
             if (end_slotted == i) {
                 throw std::invalid_argument("bert_embedding_npu: single input exceeds 512 tokens");
             }
+
+            // If every item in [i, end_slotted) fits in direct_tokens, compare the number of
+            // direct dispatches needed against the slotted-to-direct latency ratio (~4x for 768d,
+            // ~2x for 384d) so short-only batches avoid the slower slotted kernel.
+            bool prefer_direct = false;
+            if (end_direct > i) {
+                bool all_fit_direct = true;
+                uint32_t direct_bins = 0;
+                uint32_t cur = 0;
+                for (size_t k = i; k < end_slotted; ++k) {
+                    const uint32_t p = padded(k);
+                    if (p > direct_tokens) {
+                        all_fit_direct = false;
+                        break;
+                    }
+                    if (cur == 0 || cur + p > direct_tokens) {
+                        ++direct_bins;
+                        cur = p;
+                    } else {
+                        cur += p;
+                    }
+                }
+                const uint32_t slotted_cost_ratio = wide ? 4u : 2u;
+                if (all_fit_direct && direct_bins <= slotted_cost_ratio) {
+                    prefer_direct = true;
+                }
+            }
+
+            if (prefer_direct) {
+                run_bin(batch, i, end_direct, /*use_slotted=*/false, results);
+                i = end_direct;
+                continue;
+            }
+
             const bool use_slotted = (sum_slotted > direct_tokens);
             run_bin(batch, i, end_slotted, use_slotted, results);
             i = end_slotted;
@@ -440,8 +477,10 @@ std::vector<float> bert_embedding_npu::embed_f32(const std::vector<int>& ids) {
     return _impl->embed_batch_f32({ids})[0];
 }
 
-std::vector<std::vector<float>> bert_embedding_npu::embed_batch_f32(const std::vector<std::vector<int>>& batch) {
-    return _impl->embed_batch_f32(batch);
+std::vector<std::vector<float>> bert_embedding_npu::embed_batch_f32(
+    const std::vector<std::vector<int>>& batch,
+    const std::function<bool()>& cancelled) {
+    return _impl->embed_batch_f32(batch, cancelled);
 }
 
 int bert_embedding_npu::max_input_tokens() const {

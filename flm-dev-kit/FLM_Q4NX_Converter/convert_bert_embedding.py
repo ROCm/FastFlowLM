@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-FLM_VERSION = "1.0.17"
+FLM_VERSION = "1.0.19"
 F32 = np.float32
 PACKET = 4096
 GROUPS = 4
@@ -273,19 +273,22 @@ def main() -> None:
     cfg["flm_version"] = FLM_VERSION
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
+    for req_file in ("tokenizer.json", "tokenizer_config.json"):
+        if not (args.hf_dir / req_file).is_file():
+            raise SystemExit(f"Missing required tokenizer file {req_file} in {args.hf_dir}")
+
     for fname in ("tokenizer_config.json", "vocab.txt", "special_tokens_map.json"):
         src = args.hf_dir / fname
         if src.is_file():
             shutil.copy2(src, args.out_dir / fname)
 
     tok_src = args.hf_dir / "tokenizer.json"
-    if tok_src.is_file():
-        # Strip fixed-length padding/truncation baked into some HF checkpoints (e.g. all-MiniLM-L6-v2)
-        # so FLM enforces max_position_embeddings and packs unpadded tokens cleanly.
-        tok_cfg = json.loads(tok_src.read_text(encoding="utf-8"))
-        tok_cfg["padding"] = None
-        tok_cfg["truncation"] = None
-        (args.out_dir / "tokenizer.json").write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
+    # Strip fixed-length padding/truncation baked into some HF checkpoints (e.g. all-MiniLM-L6-v2)
+    # so FLM enforces max_position_embeddings and packs unpadded tokens cleanly.
+    tok_cfg = json.loads(tok_src.read_text(encoding="utf-8"))
+    tok_cfg["padding"] = None
+    tok_cfg["truncation"] = None
+    (args.out_dir / "tokenizer.json").write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
     print(
         f"[INFO] Converted {args.hf_dir.name} (d={d}, L={layers}, pooling={cfg['pooling_mode']}) -> {args.out_dir} "

@@ -42,17 +42,21 @@ void Bert_Embedding::validate_dimensions(const json& request, EmbeddingPolicy po
 }
 
 std::vector<int> Bert_Embedding::tokenize_item(const json& input, EmbeddingPolicy policy) {
+    if (input.is_object()) {
+        if (input.contains("task") && !input.at("task").is_null()) {
+            throw std::invalid_argument("BERT embedding models do not support the task option");
+        }
+        if (input.contains("title") && !input.at("title").is_null()) {
+            throw std::invalid_argument("BERT embedding models do not support the title option");
+        }
+    }
     const std::string text = (input.is_object() ? input.at("text") : input).get<std::string>();
-    std::vector<int> tokens = tokenizer->encode(text);
-    while (!tokens.empty() && tokens.back() == pad_token_id) {
-        tokens.pop_back();
-    }
-    if (tokens.empty() || tokens.front() != cls_token_id) {
-        tokens.insert(tokens.begin(), cls_token_id);
-    }
-    if (tokens.back() != sep_token_id) {
-        tokens.push_back(sep_token_id);
-    }
+    std::vector<int> encoded = tokenizer->encode(text);
+    std::vector<int> tokens;
+    tokens.reserve(encoded.size() + 2);
+    tokens.push_back(cls_token_id);
+    tokens.insert(tokens.end(), encoded.begin(), encoded.end());
+    tokens.push_back(sep_token_id);
     if (tokens.size() > max_tokens) {
         if (policy == EmbeddingPolicy::OpenAI) {
             throw std::invalid_argument(
@@ -88,7 +92,8 @@ std::vector<EmbeddingResult> Bert_Embedding::embed_batch(
         token_batch.push_back(tokenize_item(inputs[i], policy));
     }
 
-    auto vectors = engine->embed_batch_f32(token_batch);
+    auto vectors = engine->embed_batch_f32(token_batch, cancelled);
+    if (cancelled()) throw EmbeddingCancelled();
     std::vector<EmbeddingResult> out;
     out.reserve(vectors.size());
     for (size_t i = 0; i < vectors.size(); ++i) {

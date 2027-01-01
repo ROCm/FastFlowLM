@@ -39,7 +39,7 @@ SIMILARITY_TRIPLE = (
 # reference does: its vectors share a wider common direction, so its unrelated
 # bound is higher and the margin does the rest.
 MIN_SIMILARITY_MARGIN = 0.3
-MAX_UNRELATED_SIMILARITY = {"embed-gemma": 0.3, "embed-gemma2": 0.6, "bert-embed": 0.45}
+MAX_UNRELATED_SIMILARITY = {"embed-gemma": 0.3, "embed-gemma2": 0.6}
 # The same text through the same weights; anything below this is not noise.
 MIN_DETERMINISTIC_COSINE = 0.999
 

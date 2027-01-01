@@ -2644,7 +2644,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/BGE-Small-EN-v1.5-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/BGE-Small-EN-v1.5-NPU2",
                 "size": 76000000,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.19",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -2674,7 +2674,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/All-MiniLM-L6-v2-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/All-MiniLM-L6-v2-NPU2",
                 "size": 62000000,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.19",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -2704,7 +2704,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/BGE-Base-EN-v1.5-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/BGE-Base-EN-v1.5-NPU2",
                 "size": 210000000,
-                "flm_min_version": "1.0.17",
+                "flm_min_version": "1.0.19",
                 "files": [
                     "config.json",
                     "model.q4nx",

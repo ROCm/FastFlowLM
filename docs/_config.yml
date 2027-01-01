@@ -181,6 +181,8 @@ docs_nav:
         url: "/docs/models/qwen3-reranker/"
       - label: EmbeddingGemma 2
         url: "/docs/models/embeddinggemma2/"
+      - label: BERT Embeddings (BGE & MiniLM)
+        url: "/docs/models/bert-embeddings/"
       - label: Sweep Next-Edit
         url: "/docs/models/sweep-next-edit/"
       - label: Inkling
@@ -267,6 +269,8 @@ docs_nav:
         url: "/docs/benchmarks/qwen3-reranker_results/"
       - label: EmbeddingGemma 2
         url: "/docs/benchmarks/embed-gemma2_results/"
+      - label: BERT Embeddings (BGE & MiniLM)
+        url: "/docs/benchmarks/bert-embeddings_results/"
       - label: Sweep Next-Edit
         url: "/docs/benchmarks/sweep-next-edit_results/"
       - label: Inkling

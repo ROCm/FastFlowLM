@@ -6,6 +6,7 @@
 ///        (width 384 on 32 cores: 256t direct / 512t slotted; width 768 on 16+16 cores: 128t direct / 512t slotted).
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 #include "lm_config.hpp"
@@ -32,7 +33,9 @@ public:
     std::vector<float> embed_f32(const std::vector<int>& ids);
 
     /// \brief L2-normalised embeddings [batch][hidden_size] in fp32, packing multiple texts per NPU dispatch
-    std::vector<std::vector<float>> embed_batch_f32(const std::vector<std::vector<int>>& batch);
+    std::vector<std::vector<float>> embed_batch_f32(
+        const std::vector<std::vector<int>>& batch,
+        const std::function<bool()>& cancelled = {});
 
     int max_input_tokens() const;
     int embedding_dim() const;
