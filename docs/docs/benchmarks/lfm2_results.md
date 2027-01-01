@@ -7,91 +7,63 @@ nav_order: 7
 
 ## ⚡ Performance and Efficiency Benchmarks
 
-This section reports the performance on NPU with FastFlowLM (FLM).
+Latest benchmark results for LiquidAI LFM2 / LFM2.5 on NPU with FastFlowLM (FLM).
 
-> **Note:** 
-> - Results are based on FastFlowLM v0.9.30.
-> - Under FLM's default NPU power mode (Performance)  
-> - Newer versions may deliver improved performance.
-> - Fine-tuned models show performance comparable to their base models (e.g., LFM2-1.2B vs. LFM2.5-Instruct-1.2B/LFM2.5-Thinking-1.2B, and LFM2-2.6B vs. LFM2-2.6B-Transcript). 
+> **Note:**
+> - Under FLM's default **Performance** NPU power mode.
+> - **`lfm2.5-tk:2.6b`** measured on **v1.0.18** (Strix Halo, 128 GB); **LFM2-1.2B & 2.6B** from **v0.9.30**.
 
 ---
 
-### **Test System 1:** 
+## 🖥️ Strix Halo (Ryzen™ AI MAX+ PRO 395, 128 GB, v1.0.18)
 
-AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable to other Kraken Point systems.
+| **Metric (`lfm2.5-tk:2.6b`)** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|---|---:|---:|---:|---:|---:|---:|
+| **Decode (TPS)** | 30.8 | 30.5 | 29.8 | 28.4 | 25.9 | 22.1 |
+| **Prefill (TPS)** | 3,773 | 4,308 | 3,963 | 3,407 | 2,724 | 1,895 |
+
+---
+
+## 🖥️ Kraken Point (Ryzen™ AI 7 350, 32 GB, v0.9.30)
 
 <div style="display:flex; flex-wrap:wrap;">
   <img src="/assets/bench/lfm2_decoding_krk.png" style="width:15%; min-width:300px; margin:4px;">
   <img src="/assets/bench/lfm2_prefill_krk.png" style="width:15%; min-width:300px; margin:4px;">
 </div>
 
----
+### 🚀 Decoding Speed (TPS)
 
-### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+| **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **LFM2-1.2B** | XDNA2 | 62 | 61 | 59 | 56 | 52 | 46 |
+| **LFM2-2.6B** | XDNA2 | 30 | 30 | 30 | 29 | 27 | 25 |
 
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2-1.2B**  | XDNA2    | 62	|61	|59	|56	|52	|46|
-| **LFM2-2.6B**  | XDNA2    | 30	|30	|30	|29	|27	|25|
+### 🚀 Prefill Speed (TPS)
 
----
-
-### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
-
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2-1.2B**  | XDNA2    | 1537	| 2172	| 2521	| 2677	| 2359	| 1916 |
-| **LFM2-2.6B**  | XDNA2    | 747 |	1004 |	1193 |	1284 |	1210 |	1053 | 
+| **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **LFM2-1.2B** | XDNA2 | 1,537 | 2,172 | 2,521 | 2,677 | 2,359 | 1,916 |
+| **LFM2-2.6B** | XDNA2 | 747 | 1,004 | 1,193 | 1,284 | 1,210 | 1,053 |
 
 ---
 
-### **Test System 2:** 
-
-AMD Ryzen™ AI 9 370 (Strix Point) with 32 GB DRAM; performance is comparable to other Strix Point and Strix Halo systems.
+## 🖥️ Strix Point (Ryzen™ AI 9 370, 32 GB, v0.9.30)
 
 <div style="display:flex; flex-wrap:wrap;">
   <img src="/assets/bench/lfm2_decoding_stx.png" style="width:15%; min-width:300px; margin:4px;">
   <img src="/assets/bench/lfm2_prefill_stx.png" style="width:15%; min-width:300px; margin:4px;">
 </div>
 
----
+### 🚀 Decoding Speed (TPS)
 
-### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+| **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **LFM2-1.2B** | XDNA2 | 56 | 55 | 54 | 51 | 49 | 45 |
+| **LFM2-2.6B** | XDNA2 | 27 | 26 | 26 | 25 | 24 | 22 |
 
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2-1.2B**  | XDNA2    | 56	|55	|54	|51	|49	|45|
-| **LFM2-2.6B**  | XDNA2    | 27	|26	|26	|25	|24	|22|
+### 🚀 Prefill Speed (TPS)
 
----
-
-### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
-
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2-1.2B**  | XDNA2    | 1487	| 1992	| 2436	| 2518	| 2257	| 1839 |
-| **LFM2-2.6B**  | XDNA2    | 715	| 932	| 1107	|	1206	|	1152	|	1008	|
-
----
-
-## ⚡ LFM2.5-2.6B (`lfm2.5-tk:2.6b`)
-
-> **Note:**
-> - AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM, Ubuntu 24.04.
-> - FastFlowLM v1.0.18, default NPU power mode (Performance).
-> - `flm bench`, mean of 3 runs.
-
-### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
-
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2.5-2.6B**  | XDNA2    | 30.8 | 30.5 | 29.8 | 28.4 | 25.9 | 22.1 |
-
-### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
-
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **LFM2.5-2.6B**  | XDNA2    | 3773 | 4308 | 3963 | 3407 | 2724 | 1895 |
-
----
+| **Model** | **HW** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **LFM2-1.2B** | XDNA2 | 1,487 | 1,992 | 2,436 | 2,518 | 2,257 | 1,839 |
+| **LFM2-2.6B** | XDNA2 | 715 | 932 | 1,107 | 1,206 | 1,152 | 1,008 |
