@@ -23,3 +23,13 @@ ifeq ($(ENABLE_CHESSCC),1)
 else
 	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} ${EXTRA_KARGS} -c $< -o ${@F}
 endif
+# flags for decode_core.o only (CORE_KARGS=-Oz: program memory; -DNO_DEV_CTRL drops the device loop controllers)
+CORE_KARGS ?= -Oz
+${KERNEL_O_DIR}/decode_core.o: EXTRA_KARGS += ${CORE_KARGS}
+# the 2-bit expert tiles (kernel/tiles2.cpp) at -O2 (T2_KARGS: unroll counts), merged into decode_core.o
+T2_KARGS ?= -DT2_Q20_UNROLL=2 -DT2_IQ2_UNROLL=1
+${KERNEL_O_DIR}/decode_core.o: ${HOME_DIR}/kernel/decode_core.cc ${HOME_DIR}/kernel/tiles2.cpp ${KERNEL_HEADERS}
+	mkdir -p ${@D}
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} ${EXTRA_KARGS} -c $< -o decode_core_main.o
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} -O2 ${T2_KARGS} -c ${HOME_DIR}/kernel/tiles2.cpp -o tiles2.o
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/ld.lld -r decode_core_main.o tiles2.o -o ${@F}
