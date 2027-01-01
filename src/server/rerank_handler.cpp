@@ -135,10 +135,10 @@ void RestHandler::handle_rerank(const json& request,
                                       {"type", "request_cancelled"}, {"code", 499}}}});
             return;
         }
-        const int code = dynamic_cast<const std::invalid_argument*>(&e) ||
-                         dynamic_cast<const nlohmann::json::exception*>(&e) ? 400 : 500;
-        send_response({{"error", {{"message", e.what()},
-                                  {"type", code == 400 ? "invalid_request_error" : "server_error"},
-                                  {"code", code}}}});
+        const auto err = flm::error_model::exception_error(e);
+        if (err.message != e.what()) {
+            header_print("ERROR", "Rerank request failed: " << e.what());
+        }
+        send_response(flm::error_model::make_error(err));
     }
 }

@@ -108,6 +108,9 @@ chat_error staged_exception_error(const std::exception& error, flm::error_model:
     if (const auto* request_error = dynamic_cast<const ModelRequestError*>(&error))
         return model_error(*request_error);
     const auto ev = flm::error_model::exception_error(error, stage);
+    if (ev.message != error.what()) {
+        header_print("ERROR", std::string("Request failed: ") + error.what());
+    }
     return {ev.status, ev.type, ev.message, ev.param, ev.session_cleared};
 }
 
@@ -1616,7 +1619,7 @@ void RestHandler::handle_systemone(const std::string& raw_body,
     catch (const std::exception& e) {
         header_print("ERROR", "System One request failed: " << e.what());
         reply["__http_status"] = 500;
-        reply["__http_body"] = {{"detail", std::string("the server failed on this request (") + e.what() + ")"}};
+        reply["__http_body"] = {{"detail", "the server failed on this request"}};
     }
     send_response(reply);
 }
@@ -2099,7 +2102,8 @@ void RestHandler::handle_models(const json& request,
         json models = supported_models.get_all_models_ollama();
         send_response(models);
     } catch (const std::exception& e) {
-        send_response(flm::error_model::make_error(500, e.what()));
+        header_print("ERROR", "Failed to list models: " << e.what());
+        send_response(flm::error_model::make_error(500, "Internal server error"));
     }
 }
 
@@ -2502,12 +2506,6 @@ void RestHandler::handle_ps(const json& request,
                 if (record) entries.push_back(record->ps_entry);
             }
         }
-        // Keep the historical placeholder for a default single-slot server with no chat model.
-        if (entries.empty() && max_loaded_models == 1) {
-            auto info = supported_models.get_model_info("model-faker").second;
-            entries.push_back({{"name", "model-faker"}, {"model", "model-faker"},
-                               {"size", info["size"]}, {"details", info["details"]}});
-        }
         for (auto& entry : entries) entry["expires_at"] = expires_at;
         json response = {{"models", std::move(entries)}};
         send_response(response);
@@ -2524,8 +2522,7 @@ void RestHandler::handle_ps(const json& request,
 void RestHandler::handle_pull(const json& request,
                              std::function<void(const json&)> send_response,
                              StreamResponseCallback send_streaming_response) {
-    json error_response = {{"error", "Pull operation not implemented"}};
-    send_response(error_response);
+    send_response(flm::error_model::make_error(501, "Pull operation not implemented"));
 }
 
 ///@brief Handle the push request
@@ -2535,8 +2532,7 @@ void RestHandler::handle_pull(const json& request,
 void RestHandler::handle_push(const json& request,
                              std::function<void(const json&)> send_response,
                              StreamResponseCallback send_streaming_response) {
-    json error_response = {{"error", "Push operation not implemented"}};
-    send_response(error_response);
+    send_response(flm::error_model::make_error(501, "Push operation not implemented"));
 }
 
 ///@brief Handle the delete request
@@ -2546,8 +2542,7 @@ void RestHandler::handle_push(const json& request,
 void RestHandler::handle_delete(const json& request,
                                std::function<void(const json&)> send_response,
                                StreamResponseCallback send_streaming_response) {
-    json error_response = {{"error", "Delete operation not implemented"}};
-    send_response(error_response);
+    send_response(flm::error_model::make_error(501, "Delete operation not implemented"));
 }
 
 ///@brief Handle the copy request
@@ -2557,8 +2552,7 @@ void RestHandler::handle_delete(const json& request,
 void RestHandler::handle_copy(const json& request,
                              std::function<void(const json&)> send_response,
                              StreamResponseCallback send_streaming_response) {
-    json error_response = {{"error", "Copy operation not implemented"}};
-    send_response(error_response);
+    send_response(flm::error_model::make_error(501, "Copy operation not implemented"));
 }
 
 ///@brief Handle the create request
@@ -2568,8 +2562,7 @@ void RestHandler::handle_copy(const json& request,
 void RestHandler::handle_create(const json& request,
                                std::function<void(const json&)> send_response,
                                StreamResponseCallback send_streaming_response) {
-    json error_response = {{"error", "Create operation not implemented"}};
-    send_response(error_response);
+    send_response(flm::error_model::make_error(501, "Create operation not implemented"));
 }
 
 RestHandler::Target RestHandler::warm_chat_target(const json& request, bool backend_field) {

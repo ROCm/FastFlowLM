@@ -124,7 +124,7 @@ void test_extract_error() {
 
 void test_exceptions_and_prefill() {
     std::printf("exceptions and prefill\n");
-    // json::type_error, out_of_range, invalid_iterator, std::invalid_argument -> 400.
+    // json::type_error, out_of_range, invalid_iterator -> 400 with sanitized message (no nlohmann internals).
     try {
         ojson j = {{"stream", "yes"}};
         (void)j.at("stream").get<bool>();
@@ -132,6 +132,7 @@ void test_exceptions_and_prefill() {
     } catch (const std::exception& e) {
         const auto ev = exception_error(e);
         CHECK(ev.status == 400 && ev.type == "invalid_request_error");
+        CHECK(ev.message == "Invalid request" && ev.message.find("json.exception") == std::string::npos);
     }
     try {
         ojson j = ojson::object();
@@ -140,28 +141,31 @@ void test_exceptions_and_prefill() {
     } catch (const std::exception& e) {
         const auto ev = exception_error(e);
         CHECK(ev.status == 400 && ev.type == "invalid_request_error");
+        CHECK(ev.message == "Invalid request" && ev.message.find("json.exception") == std::string::npos);
     }
     {
         const std::invalid_argument e("bad argument");
         const auto ev = exception_error(e);
         CHECK(ev.status == 400 && ev.type == "invalid_request_error" && ev.message == "bad argument");
     }
-    // Internal parse_error (e.g. model file) and generic runtime_error stay 500.
+    // Internal parse_error (e.g. model file) and generic runtime_error stay 500 with sanitized message.
     try {
         (void)ojson::parse("{bad");
         CHECK(false);
     } catch (const std::exception& e) {
         const auto ev = exception_error(e);
         CHECK(ev.status == 500 && ev.type == "server_error");
+        CHECK(ev.message == "Internal server error" && ev.message.find("json.exception") == std::string::npos);
     }
     {
-        const std::runtime_error e("engine crash");
+        const std::runtime_error e("engine crash at /secret/path");
         const auto ev = exception_error(e);
-        CHECK(ev.status == 500 && ev.type == "server_error" && ev.message == "engine crash");
+        CHECK(ev.status == 500 && ev.type == "server_error");
+        CHECK(ev.message == "Internal server error" && ev.message.find("/secret/path") == std::string::npos);
     }
 
-    // Inside the engine, JSON access errors come from model files or output: 500. An engine's own
-    // std::invalid_argument rejection of the input stays 400.
+    // Inside the engine, JSON access errors come from model files or output: 500 with sanitized message.
+    // An engine's own std::invalid_argument rejection of the input stays 400.
     try {
         ojson j = ojson::object();
         (void)j.at("missing");
@@ -169,19 +173,31 @@ void test_exceptions_and_prefill() {
     } catch (const std::exception& e) {
         CHECK(exception_error(e, Stage::Request).status == 400);
         const auto ev = exception_error(e, Stage::Engine);
-        CHECK(ev.status == 500 && ev.type == "server_error");
+        CHECK(ev.status == 500 && ev.type == "server_error" && ev.message == "Internal server error");
     }
     try {
         ojson j = "text";
         (void)j.get<int>();
         CHECK(false);
     } catch (const std::exception& e) {
-        CHECK(exception_error(e, Stage::Engine).status == 500);
+        const auto ev = exception_error(e, Stage::Engine);
+        CHECK(ev.status == 500 && ev.message == "Internal server error");
     }
     {
         const std::invalid_argument e("this model does not support tool calling");
         const auto ev = exception_error(e, Stage::Engine);
         CHECK(ev.status == 400 && ev.type == "invalid_request_error" && ev.message == e.what());
+    }
+
+    // 501 stub errors extract cleanly and render Ollama's {"error": "..."} wire body.
+    {
+        const ojson stub = make_error(501, "Pull operation not implemented");
+        const auto ev = extract_error(stub);
+        CHECK(ev.has_value() && ev->status == 501 && ev->type == "not_supported_error");
+        if (ev) {
+            const ojson oll = body_for(Protocol::Ollama, *ev);
+            CHECK(oll.size() == 1 && oll["error"] == "Pull operation not implemented");
+        }
     }
 
     // A bare std::sto* failure is internal at either stage; a named field error is not.
