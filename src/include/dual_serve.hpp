@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "AutoModel/model_backend.hpp"
+#include "AutoModel/model_catalog_overlay.hpp"
 #include "model_list.hpp"
 #include "model_residency.hpp"
 #include "program_args.hpp"
@@ -42,6 +43,7 @@ inline std::uint64_t calibrated_peak_mib(const nlohmann::json& info, const flm::
     settings.has_device = !device_class.empty();
     settings.effective_ctx = effective_ctx;
     settings.default_ctx = info.value("default_context_length", 0LL);
+    settings.prefix_slots = flm::catalog::model_prefix_slots(info, settings.prefix_slots); // non-default, like the flag
     if (!settings_calibrated(settings)) return 0;
     const auto estimates = info.find("residency_peak_mib");
     if (estimates == info.end() || !estimates->is_object()) return 0;

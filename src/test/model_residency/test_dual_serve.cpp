@@ -110,6 +110,22 @@ void test_only_measured_models_and_settings() {
     refused(kNpu, kGpu, "its memory use", {}, "an-extension");
 }
 
+// A catalog entry's own limits count like the flags: prefix_slots was not measured, a lower context cap needs less.
+void test_catalog_limits_and_the_measured_peak() {
+    nlohmann::json info = {{"default_context_length", 32768}, {"residency_peak_mib", {{"flm", 10240u}}}};
+    program_args_t args;
+    args.max_loaded_models = 2;
+    const auto peak = [&](int ctx_length = -1) {
+        return flm::residency::calibrated_peak_mib(info, flm::backend::resolve_model_backend({{"details", {{"family", "qwen3.5"}}}}, "flm"),
+                                                   "builtin", flm::residency::requested_settings(args), ctx_length);
+    };
+    TEST_REQUIRE(peak() == 10240 && peak(65536) == 0);
+    info["max_context_length"] = 8192;
+    TEST_REQUIRE(peak() == 10240 && peak(65536) == 10240);  // capped to 8192
+    info["prefix_slots"] = 0;
+    TEST_REQUIRE(peak() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -118,5 +134,6 @@ int main() {
     RunTest(test_only_two_different_chat_models, "only two different chat models of the catalog");
     RunTest(test_one_model_for_each_device, "one model for the NPU and one for the GPU");
     RunTest(test_only_measured_models_and_settings, "only models and settings whose memory use was measured");
+    RunTest(test_catalog_limits_and_the_measured_peak, "a catalog entry's own limits and the measured memory use");
     return FailureCount() ? 1 : 0;
 }
