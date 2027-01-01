@@ -643,9 +643,15 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         // on a helper thread while acc16 runs! (acc16 only reads norm weights of rope_rms_weights, disjoint from
         // pli_embed / rope_cos_sin of layers 14..34; layer 14's q_norm/k_norm are never overwritten.)
         std::unique_ptr<xrt::runlist> prepared_skip_rl;
+        std::exception_ptr prep_ex;
         std::thread prep_thr;
+        struct join_on_exit {
+            std::thread& t;
+            ~join_on_exit() { if (t.joinable()) t.join(); }
+        } prep_guard{prep_thr};
         if (!this->npu->is_preemption_enabled()) {
             prep_thr = std::thread([&]() {
+                try {
                 const uint32_t last_ns = (uint32_t)(non_skip_layers - 1);
                 if (is_swa_layer(layer_types[last_ns]))
                     this->sequence->gen_layer_seq(this->swa_layer.seq(), s.L_end, e_gemma4e_swa_layer);
@@ -693,6 +699,9 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
                         cs_dst[j + dh / 2] = (bf16)sinf(ang);
                     }
                 }
+                } catch (...) {
+                    prep_ex = std::current_exception();
+                }
             });
         }
         this->prefill_ctx->acc16->run_non_skip_pass(
@@ -713,6 +722,7 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
             this->prefill_ctx->attn_block->sliding_scratch_rows
         );
         if (prep_thr.joinable()) prep_thr.join();
+        if (prep_ex) std::rethrow_exception(prep_ex);
         if (prepared_skip_rl) {
             PROF_SKIP();
             PROF_GROUP("decode");
