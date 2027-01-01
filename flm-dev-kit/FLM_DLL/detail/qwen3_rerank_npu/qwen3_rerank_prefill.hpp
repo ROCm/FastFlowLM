@@ -348,6 +348,14 @@ struct qwen3_rerank_attn_block_prefill_context {
         const uint32_t DV = desc->DV;
         const uint32_t DQ = desc->DQ;
         const size_t width = (size_t)DK + DV + DQ;
+        // Zero padding rows [0, L_offset) and [L_offset + L_in, L_padded) so MHA never sees uninitialized or stale Q rows.
+        if (s.L_offset > 0) {
+            std::memset(this->q.data(), 0, (size_t)s.L_offset * DQ * sizeof(bf16));
+        }
+        const int tail_begin = s.L_offset + s.L_in;
+        if (tail_begin < s.L_padded) {
+            std::memset(this->q.data() + (size_t)tail_begin * DQ, 0, (size_t)(s.L_padded - tail_begin) * DQ * sizeof(bf16));
+        }
         #pragma omp parallel for schedule(static) num_threads(qwen3_rerank_bfp::PACK_THREADS)
         for (int ll = 0; ll < s.L_in; ll++) {
             const size_t row = (size_t)s.L_offset + ll;
@@ -615,6 +623,9 @@ struct qwen3_rerank_prefill_context {
         // rows outside [L_offset, L_offset + L_in) are padding; they still take
         // part in every gemm, so leave no stale values in them.
         common_bufs.residual.memset((bf16)0.0f);
+        if (this->gemm_app_manager) {
+            common_bufs.x.memset((bf16)0.0f);
+        }
 
         common_bufs.x_2d.assign(common_bufs.x, desc->D, s.L_offset);
         common_bufs.residual_2d.assign(common_bufs.residual, desc->D, s.L_offset);
