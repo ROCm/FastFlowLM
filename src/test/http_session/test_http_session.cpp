@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "multipart.hpp"
 
 #include <atomic>
 #include <barrier>
@@ -1467,11 +1468,35 @@ void turn_workers_pinned_per_device() {
     require(*npu_threads.begin() != *gpu_threads.begin(), "NPU and GPU turns shared one worker thread");
 }
 
+// Clients write the same form in different ways: curl quotes the names, .NET quotes the boundary and not the names,
+// Dart writes the part headers in lower case.
+void multipart_form_parameters() {
+    struct Form { const char* client; const char* boundary; const char* file; const char* model; };
+    for (const auto& form : {
+             Form{"curl", "x=1", "Content-Disposition: form-data; name=\"file\"; filename=\"a;b.wav\"\r\nContent-Type: audio/wav",
+                  "Content-Disposition: form-data; name=\"model\""},
+             Form{".NET", "\"x=1\"", "Content-Type: audio/wav\r\nContent-Disposition: form-data; name=file; filename=\"a;b.wav\"; "
+                  "filename*=utf-8''a%3Bb.wav",
+                  "Content-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=model"},
+             Form{"Dart", "x=1", "content-type: audio/wav\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a;b.wav\"",
+                  "content-disposition: form-data; name=\"model\""}}) {
+        http::request<http::string_body> req;
+        req.set(http::field::content_type, std::string("multipart/form-data; boundary=") + form.boundary);
+        req.body() = std::string("--x=1\r\n") + form.file + "\r\n\r\nRIFF\r\n\r\n--x=1\r\n" + form.model +
+                     "\r\n\r\nwhisper-v3:turbo\r\n--x=1--\r\n";
+        auto parts = parse_multipart(req);
+        const bool same = parts.size() == 2 && parts["file"].content == "RIFF\r\n" && parts["file"].filename == "a;b.wav" &&
+                          parts["model"].content == "whisper-v3:turbo" && parts["model"].filename.empty();
+        require(same, form.client);
+    }
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
+             {"multipart_form_parameters", multipart_form_parameters},
              {"messages_and_responses_auto_route_headers", messages_and_responses_auto_route_headers},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
