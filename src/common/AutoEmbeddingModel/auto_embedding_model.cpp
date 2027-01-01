@@ -79,3 +79,21 @@ buffer<bf16> AutoEmbeddingModel::_shared_embed(std::vector<int>& tokens) {
     return y;
 }
 
+std::vector<EmbeddingResult> AutoEmbeddingModel::embed_batch(
+    const json& request,
+    const json& inputs,
+    std::function<bool()> cancelled,
+    EmbeddingPolicy policy) {
+    std::vector<EmbeddingResult> results;
+    results.reserve(inputs.size());
+    json item_request = json::object();
+    if (request.contains("dimensions") && !request["dimensions"].is_null())
+        item_request["dimensions"] = request["dimensions"];
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (cancelled()) throw EmbeddingCancelled();
+        item_request["input"] = inputs[i];
+        results.push_back(this->embed(item_request, cancelled, policy));
+    }
+    return results;
+}
+

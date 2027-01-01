@@ -990,6 +990,27 @@
         "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH"
       }
     },
+    "bge-small:en-v1.5": {
+      "folder": "BGE-Small-EN-v1.5-NPU2",
+      "kernels": {
+        "bert_384_256.xclbin": "xclbins-BertFused_encoder_BERT_384_256",
+        "bert_384_512.xclbin": "xclbins-BertFused_encoder_BERT_384_512"
+      }
+    },
+    "all-minilm:l6-v2": {
+      "folder": "All-MiniLM-L6-v2-NPU2",
+      "kernels": {
+        "bert_384_256.xclbin": "xclbins-BertFused_encoder_BERT_384_256",
+        "bert_384_512.xclbin": "xclbins-BertFused_encoder_BERT_384_512"
+      }
+    },
+    "bge-base:en-v1.5": {
+      "folder": "BGE-Base-EN-v1.5-NPU2",
+      "kernels": {
+        "bert_768_128.xclbin": "xclbins-BertFused_encoder_BERT_768_128",
+        "bert_768_512.xclbin": "xclbins-BertFused_encoder_BERT_768_512"
+      }
+    },
     "d3:lite": {
       "folder": "D3-Lite-NPU2",
       "kernels": {

@@ -71,7 +71,7 @@ def is_chat_catalog_package(family: str, package: dict) -> bool:
         return False
     return not ("whisper" in catalog_family or catalog_family == "r2t2"
                 or catalog_family in {"parakeet-tdt-v2", "parakeet-tdt-v3", "cohere-transcribe2", "qwen3-asr", "qwen3-tts"}
-                or catalog_family in {"d1", "d1-omni", "d3", "embed-gemma", "embed-gemma2"})
+                or catalog_family in {"d1", "d1-omni", "d3", "embed-gemma", "embed-gemma2", "bert-embed"})
 
 
 def source_dispositions() -> dict[str, int | str]:
