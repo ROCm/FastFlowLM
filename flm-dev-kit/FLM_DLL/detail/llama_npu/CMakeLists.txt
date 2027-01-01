@@ -57,6 +57,7 @@ set(HEADERS
     "llama_npu_sequence_detail.hpp"
     "llama_model_def.hpp"
     "llama_prefill.hpp"
+    "llama_acc16.hpp"
     "llama_cpu_functions.hpp"
 )
 

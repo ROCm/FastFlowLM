@@ -91,6 +91,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_1_8B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
 #### `llama3.2:1b` → `Llama-3.2-1B-NPU2`
 
@@ -100,6 +101,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_2_1B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
 #### `llama3.2:3b` → `Llama-3.2-3B-NPU2`
 
@@ -109,6 +111,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_2_3B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
 ### DeepSeek
 
@@ -120,6 +123,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_1_8B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
 #### `deepseek-r1-0528:8b` → `DeepSeek-R1-0528-Qwen3-8B-NPU2`
 
