@@ -30,8 +30,13 @@ class RoPE(AIE_CT_IP):
         comment_print(f"RoPE -- DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}")
         self.qkv_ty = np.ndarray[(self.DH, ), self.dtype]
         self.q_ty = np.ndarray[(self.DQ_PADDED,), self.dtype]
-        self.k_ty = np.ndarray[(self.DK,), self.dtype]
-        self.v_ty = np.ndarray[(self.DV,), self.dtype]
+        # Global layers emit one packed 1040-byte (520 bf16) kvbfp record per KV head.
+        # Pad k_ty to 64B (32 bf16s) and place v_buffer first so v_buffer is 64B-aligned for
+        # 512-bit vector loads in kvb_quant_row (DMA uses explicit len = KVBFP_REC_BF16).
+        self.KVBFP_REC_BF16 = self.DH + 8
+        k_padded_bf16 = ((model_config.num_kv_heads * self.KVBFP_REC_BF16 + 31) // 32) * 32
+        self.k_ty = np.ndarray[(k_padded_bf16,), self.dtype]
+        self.v_ty = np.ndarray[(self.DH,), self.dtype]
         rope_size = model_config.DH # 64, half cos, half sin
         
         if model_config.has_qk_norm:
@@ -46,8 +51,8 @@ class RoPE(AIE_CT_IP):
         self.qkv_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.qkv_ty, name = f"qkv_buffer_0_{self.ct_row}_{self.ct_col}")
         self.qkv_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.qkv_ty, name = f"qkv_buffer_1_{self.ct_row}_{self.ct_col}")
         self.q_buffer = ctx.buffer(tile = self.located_tile, dtype = self.q_ty, name = f"q_buffer_{self.ct_row}_{self.ct_col}")
-        self.k_buffer = ctx.buffer(tile = self.located_tile, dtype = self.k_ty, name = f"k_buffer_{self.ct_row}_{self.ct_col}")
         self.v_buffer = ctx.buffer(tile = self.located_tile, dtype = self.v_ty, name = f"v_buffer_{self.ct_row}_{self.ct_col}")
+        self.k_buffer = ctx.buffer(tile = self.located_tile, dtype = self.k_ty, name = f"k_buffer_{self.ct_row}_{self.ct_col}")
         self.rope_buffer = ctx.buffer(tile = self.located_tile, dtype = self.rope_ty,  name = f"rope_buffer_{self.ct_row}_{self.ct_col}")
         self.qkv_prod_lock = aie.lock(self.ct, lock_id = 0, init = 2)
         self.qkv_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
@@ -102,14 +107,8 @@ class RoPE(AIE_CT_IP):
 
             with block[5]:
                 lock_acquire(self.k_cons_lock, 1)
-                aie.dma_bd(self.k_buffer)
+                aie.dma_bd(self.k_buffer, offset = 0, len = self.KVBFP_REC_BF16)
                 lock_release(self.k_prod_lock, 1)
-                aie.next_bd(block[6])
-
-            with block[6]:
-                lock_acquire(self.v_cons_lock, 1)
-                aie.dma_bd(self.v_buffer)
-                lock_release(self.v_prod_lock, 1)
                 aie.next_bd(block[5])
 
             with block[9]:

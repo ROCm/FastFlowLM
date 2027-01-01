@@ -36,13 +36,18 @@ void gemma4_moe_npu_sequence::gen_layer_seq(npu_sequence* seq, uint32_t L, gemma
         seq->rtp_write(proj_tiles[i], proj_swa_address, is_swa ? 1 : 0);
         seq->rtp_write(proj_tiles[i], CT_lock_address_base + 16 * proj_rtp_lock_id, 1); // set lock to 1
     }
-    // attention length: global tiles all L tokens, sliding tiles the last window
+    // attention length: global kvbfp tiles receive per-slice (tail << 24) | nblk,
+    // sliding tiles receive the last window length
     const uint32_t L_global = std::min(L, MAX_L);
     const uint32_t L_swa = std::min(L, window);
-    for (int i = 0; i < 4; i++) {
-        const bool global_tile = i < 2;
-        seq->rtp_write(get_tile(attn_qk_rc[i][0], attn_qk_rc[i][1]), global_tile ? L_attn_qk_address : L_swa_attn_qk_address, global_tile ? L_global : L_swa);
-        seq->rtp_write(get_tile(attn_kv_rc[i][0], attn_kv_rc[i][1]), global_tile ? L_attn_kv_address : L_swa_attn_kv_address, global_tile ? L_global : L_swa);
+    const auto kvbfp_plan = gemma4_moe_kvbfp::slice_plan(L_global, desc.num_kv_heads, MAX_L);
+    seq->rtp_write(get_tile(attn_qk_rc[0][0], attn_qk_rc[0][1]), L_attn_kvbfp_south_address, kvbfp_plan[0].ctl);
+    seq->rtp_write(get_tile(attn_kv_rc[0][0], attn_kv_rc[0][1]), L_attn_kvbfp_north_address, kvbfp_plan[1].ctl);
+    seq->rtp_write(get_tile(attn_qk_rc[1][0], attn_qk_rc[1][1]), L_attn_kvbfp_south_address, kvbfp_plan[2].ctl);
+    seq->rtp_write(get_tile(attn_kv_rc[1][0], attn_kv_rc[1][1]), L_attn_kvbfp_north_address, kvbfp_plan[3].ctl);
+    for (int i = 2; i < 4; i++) {
+        seq->rtp_write(get_tile(attn_qk_rc[i][0], attn_qk_rc[i][1]), L_swa_attn_qk_address, L_swa);
+        seq->rtp_write(get_tile(attn_kv_rc[i][0], attn_kv_rc[i][1]), L_swa_attn_kv_address, L_swa);
     }
     seq->rtp_write(get_tile(rms_rc[0], rms_rc[1]), rms_swa_address, is_swa ? 1 : 0);
 
@@ -171,10 +176,31 @@ void gemma4_moe_npu_sequence::_send_router_weights(npu_sequence* seq){
 }
 
 void gemma4_moe_npu_sequence::_receive_kv_cache(npu_sequence* seq, uint32_t row, gemma4_moe_layer_type_t type){
-    // RoPE (global: IT2 S2MM 0) / SWA RoPE (S2MM 1) sends the new token's K row (all KV
-    // heads) then its V row
+    // RoPE (global: IT2 S2MM 0) sends NUM_KV_HEADS 1040-byte (520 bf16) kvbfp records;
+    // SWA RoPE (IT2 S2MM 1) sends the new token's BF16 K row then V row.
     const bool is_swa = gemma4_moe_is_swa_layer(type);
-    const npu_it_channel ch = is_swa ? it_channel_1 : it_channel_0;
+    if (!is_swa) {
+        const uint32_t blk = row / gemma4_moe_kvbfp::BLOCK_TOKENS;
+        const uint32_t slot = row % gemma4_moe_kvbfp::BLOCK_TOKENS;
+        const uint32_t hstride = static_cast<uint32_t>(gemma4_moe_kvbfp::head_stride_bf16(MAX_L));
+        for (uint32_t h = 0; h < desc.num_kv_heads; h++) {
+            const uint32_t dst_off = h * hstride + blk * gemma4_moe_kvbfp::BLOCK_BF16 + slot * 4;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                S2MM,
+                kv_in_tile,
+                h == 0 ? bd_0 : bd_1,
+                it_channel_0,
+                {0, 0, 0, dst_off},
+                {1, 1, gemma4_moe_kvbfp::CHUNKS_PER_RECORD, 4},
+                {0, 0, 32, 1},
+                -1, 0, true
+            );
+        }
+        return;
+    }
+    const npu_it_channel ch = it_channel_1;
     const uint32_t DK = desc.k_dim(type);
     const uint32_t row_offset = row * DK;
     const uint32_t v_offset = _kv_rows(type) * DK;
@@ -201,12 +227,37 @@ void gemma4_moe_npu_sequence::_wait_kv_cache(npu_sequence* seq, bool is_swa){
 }
 
 void gemma4_moe_npu_sequence::_move_kv_cache(npu_sequence* seq, uint32_t L, gemma4_moe_layer_type_t type){
-    // Four streams, whole 16-row chunks from row 0 (a sliding ring is read in row order:
-    // attention does not care about key order). CU0 takes the first half of every row's KV
-    // heads from the layer's own attention shim, CU1 the second half from the other attention
-    // column's shim (its memtile packet ids: sliding 13 / 14, global 12 / 16); K on channel 0,
-    // V on channel 1.
     const bool is_swa = gemma4_moe_is_swa_layer(type);
+    if (!is_swa) {
+        // Four linear kvbfp block streams: head 0 halves on IT2 MM2S 0/1 (pkt 12),
+        // head 1 halves on IT4 MM2S 0/1 (pkt 16).
+        const auto plan = gemma4_moe_kvbfp::slice_plan(L, desc.num_kv_heads, MAX_L);
+        const npu_tiles tiles[4] = {kv_out_tile_global, kv_out_tile_global, kv_out_tile_swa, kv_out_tile_swa};
+        const npu_bd_id bds[4] = {bd_8, bd_9, bd_8, bd_9};
+        const npu_it_channel chs[4] = {it_channel_0, it_channel_1, it_channel_0, it_channel_1};
+        const int pkts[4] = {12, 12, 16, 16};
+        for (int s = 0; s < 4; s++) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                MM2S,
+                tiles[s],
+                bds[s],
+                chs[s],
+                {0, 0, 0, plan[s].offset_bf16},
+                {1, 1, 1, plan[s].len_bf16},
+                {0, 0, 0, 1},
+                pkts[s], 0, true, aggressive_cache
+            );
+        }
+        for (int s = 0; s < 4; s++) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_wait(tiles[s], MM2S, chs[s]);
+        }
+        return;
+    }
+    // Sliding window: four BF16 streams, whole 16-row chunks from row 0.
     const uint32_t DK = desc.k_dim(type);
     const uint32_t half = DK / 2;
     const uint32_t L_padded = std::min((L + L_CHUNK - 1) / L_CHUNK * L_CHUNK, _kv_rows(type));

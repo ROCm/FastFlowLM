@@ -545,11 +545,17 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     attn_input_normed = false;
     lap(stage_us[S_NORM], t);
 
-    // the decode cache: a global layer keeps every position, a sliding one a ring
+    // the decode cache: a global layer stores kvbfp on device and uses transient BF16 scratch
+    // (global_kv_k/v) during prefill; a sliding layer keeps a BF16 ring in buf.kv_cache.
     const int rows = (int)desc.get_kv_rows(type, MAX_L);
     const int window = global ? 0 : (int)desc.sliding_window;
-    bf16* const ck = buf.kv_cache->data();
-    bf16* const cv = ck + (size_t)rows * k_dim;
+    if (global) {
+        const size_t need = (size_t)(pos0 + L) * k_dim;
+        if (global_kv_k.size() < need) global_kv_k.resize(need);
+        if (global_kv_v.size() < need) global_kv_v.resize(need);
+    }
+    bf16* const ck = global ? global_kv_k.data() : buf.kv_cache->data();
+    bf16* const cv = global ? global_kv_v.data() : ck + (size_t)rows * k_dim;
 
     // the attention on the NPU, q read from staging 1 and o written into staging 0. A
     // sliding layer whose chunk has an image block stays on the host (a block's rows
@@ -659,12 +665,12 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
         }
     }
     if (npu_attn) {   // it norms and ropes the rows as it needs them
-        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N, rope, qkv_split, &qkv_rest);
+        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N, rope, MAX_L, qkv_split, &qkv_rest);
         lap(stage_us[S_ATTN], t);
     } else {
         rope(0, L);
         lap(stage_us[S_ROPE_KV], t);
-        _attention_host(layer, L, pos0, buf, rows, blk, w_qkv.N, s_attn, s_qkv, t);
+        _attention_host(layer, L, pos0, buf, rows, blk, w_qkv.N, s_attn, s_qkv, t, MAX_L);
     }
 
     // o; on the NPU (GEMMA4_MOE_O_PARTS) in two runs, the host taking the first one's rows
@@ -803,7 +809,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
 
 void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows,
                                                  const int* blk, int q_stride, bf16* s_attn, const bf16* s_qkv,
-                                                 host_clock::time_point& t) {
+                                                 host_clock::time_point& t, uint32_t MAX_L) {
     const gemma4_moe_layer_type_t type = desc.layer_type(layer);
     const bool global = desc.is_global_layer_idx(layer);
     const int DH = desc.head_dim(type);
@@ -811,10 +817,19 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
     const int k_dim = desc.k_dim(type);
 
     // the cache rows before pos0 may have come from the NPU: see them first
-    if (pos0 > 0) buf.kv_cache->sync_from_device();
     kv_source kv;
-    kv.cache_k = buf.kv_cache->data();
-    kv.cache_v = kv.cache_k + (size_t)rows * k_dim;
+    if (global) {
+        if (pos0 > 0) {
+            gemma4_moe_kvbfp::unpack_prefill_global_prefix(
+                *buf.kv_cache, global_kv_k.data(), global_kv_v.data(), MAX_L, (uint32_t)pos0, (uint32_t)k_dim, (uint32_t)k_dim);
+        }
+        kv.cache_k = global_kv_k.data();
+        kv.cache_v = global_kv_v.data();
+    } else {
+        if (pos0 > 0) buf.kv_cache->sync_from_device();
+        kv.cache_k = buf.kv_cache->data();
+        kv.cache_v = kv.cache_k + (size_t)rows * k_dim;
+    }
     kv.cache_rows = rows;
     kv.ring = !global;
     kv.k_new = k_new.data();
@@ -826,14 +841,16 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
     _host_wrote(s_attn, (size_t)L * desc.q_dim(type));
     lap(stage_us[S_ATTN], t);
 
-    // this chunk's K/V into the decode cache: every row on a global layer, the last
-    // `rows` positions on a sliding one (each at its ring slot)
-    {
+    // this chunk's K/V into the decode cache: packed kvbfp on global layers, BF16 ring on sliding layers
+    if (global) {
+        gemma4_moe_kvbfp::pack_and_sync_global_cache(
+            k_new.data(), v_new.data(), *buf.kv_cache, MAX_L, (uint32_t)pos0, (uint32_t)L, (uint32_t)k_dim, (uint32_t)k_dim);
+    } else {
         bf16* ck = buf.kv_cache->data();
         bf16* cv = ck + (size_t)rows * k_dim;
-        const int first = global ? 0 : std::max(0, L - rows);
+        const int first = std::max(0, L - rows);
         for_rows(first, L, [&](int l) {
-            const size_t slot = global ? (size_t)(pos0 + l) : (size_t)((pos0 + l) % rows);
+            const size_t slot = (size_t)((pos0 + l) % rows);
             memcpy(ck + slot * k_dim, k_new.data() + (size_t)l * k_dim, k_dim * sizeof(bf16));
             memcpy(cv + slot * k_dim, v_new.data() + (size_t)l * k_dim, k_dim * sizeof(bf16));
         });
@@ -844,7 +861,7 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
 
 void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows,
                                                 int win_begin, int q_stride, const std::function<void(int, int)>& rope,
-                                                int split, flm_rt::run* qkv_rest) {
+                                                uint32_t MAX_L, int split, flm_rt::run* qkv_rest) {
     const gemma4_moe_layer_type_t type = desc.layer_type(layer);
     const bool global = desc.is_global_layer_idx(layer);
     const int DH = desc.head_dim(type);
@@ -852,8 +869,8 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
     const int q_dim = desc.q_dim(type), k_dim = desc.k_dim(type);
     const int window = global ? 0 : (int)desc.sliding_window;
     const size_t row_bytes = (size_t)k_dim * sizeof(bf16);
-    bf16* const ck = buf.kv_cache->data();
-    bf16* const cv = ck + (size_t)rows * k_dim;
+    bf16* const ck = global ? global_kv_k.data() : buf.kv_cache->data();
+    bf16* const cv = global ? global_kv_v.data() : ck + (size_t)rows * k_dim;
     buffer<bf16>& b_o = overlay->batch_buffer(0, 0);   // staging 0
     buffer<bf16>& b_q = overlay->batch_buffer(1, 0);   // staging 1
 
@@ -871,37 +888,29 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
     if (global) {
         int packed = 0;
         if (split) {
-            // the cache rows before pos0 first (they may have come from the NPU), then the
-            // first part's rows readied and packed while the NPU computes the rest
+            // unpack existing kvbfp prefix before pos0, then ready and pack the first part
+            // while the NPU computes the rest of qkv
             if (pos0 > 0) {
-                const size_t bytes = (size_t)pos0 * row_bytes;
-                for (const size_t off : {(size_t)0, (size_t)rows * row_bytes}) {
-                    sync_parallel(*buf.kv_cache, false, off, bytes,
-                                  [&] { buf.kv_cache->sync_range_from_device_exact(off, bytes); });
-                }
+                gemma4_moe_kvbfp::unpack_prefill_global_prefix(
+                    *buf.kv_cache, ck, cv, MAX_L, (uint32_t)pos0, (uint32_t)k_dim, (uint32_t)k_dim);
             }
             ready(0, split);
             packed = attn_npu->pack_global(ck, cv, pos0, L, KVH, DH, pos0 + split);
             overlay->wait_dq_rows(*qkv_rest);
             ready(split, L);
         } else {
+            if (pos0 > 0) {
+                gemma4_moe_kvbfp::unpack_prefill_global_prefix(
+                    *buf.kv_cache, ck, cv, MAX_L, (uint32_t)pos0, (uint32_t)k_dim, (uint32_t)k_dim);
+            }
             ready(0, L);
         }
         _flushed(1, (size_t)L * q_stride);
-        // this chunk's rows are already in the cache
-        for (const size_t off : {(size_t)pos0 * row_bytes, ((size_t)rows + pos0) * row_bytes}) {
-            sync_parallel(*buf.kv_cache, true, off, (size_t)L * row_bytes,
-                          [&] { buf.kv_cache->sync_range_to_device_exact(off, (size_t)L * row_bytes); });
-        }
+        // Pack this chunk's K/V rows into the device kvbfp decode cache.
+        gemma4_moe_kvbfp::pack_and_sync_global_cache(
+            ck + (size_t)pos0 * k_dim, cv + (size_t)pos0 * k_dim, *buf.kv_cache, MAX_L,
+            (uint32_t)pos0, (uint32_t)L, (uint32_t)k_dim, (uint32_t)k_dim);
         const host_clock::time_point t_run = host_clock::now();
-        // an overlay run: the o projection after it needs no full switch
-        if (pos0 > 0 && !split) {   // the rows before pos0 may have come from the NPU: see them first
-            const size_t bytes = (size_t)pos0 * row_bytes;
-            for (const size_t off : {(size_t)0, (size_t)rows * row_bytes}) {
-                sync_parallel(*buf.kv_cache, false, off, bytes,
-                              [&] { buf.kv_cache->sync_range_from_device_exact(off, bytes); });
-            }
-        }
         attn_npu->run_global(b_o, q_dim, b_q, q_stride, ck, cv, rows, pos0, L, H, KVH, DH, packed);
         attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     } else {

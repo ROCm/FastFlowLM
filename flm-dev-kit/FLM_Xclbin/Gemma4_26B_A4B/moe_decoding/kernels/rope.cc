@@ -4,6 +4,7 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 #include "flm_rsqrt.h"
+#include "kvbfp_quant.h"
 
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
@@ -256,25 +257,38 @@ void rope(
 
     _lock_release(q_cons_lock);
 
-    bf16* k_ptr = k;
-    bf16* v_ptr = v;
+    // global layers share K and V (k_eq_v): pack NUM_KV_HEADS 1040-byte kvbfp records into k,
+    // using v[0..DH-1] as 64B-aligned scratch. v_norm runs before _rotate modifies qkv_using.
+    static constexpr int kRecBytes = 2 * DH + 16;
+    alignas(64) int8_t tmp_m[DH];
+    uint8_t* rec_base = reinterpret_cast<uint8_t*>(k);
 
-    _lock_acquire(k_prod_lock, 1);
-    _lock_acquire(v_prod_lock, 1);
-    // global layers share K and V (k_eq_v): one projected head per KV head,
-    // V is its unscaled norm and K its q/k-normed, roped copy
+    _lock_acquire(k_prod_lock, NUM_KV_HEADS);
+#if !defined(__chess__)
+#pragma clang loop unroll(full)
+#endif
     for (int h = 0; h < NUM_KV_HEADS; h++) {
         is_qkv_ping = !is_qkv_ping;
         bf16* qkv_using = is_qkv_ping ? qkv_ping : qkv_pong;
         _lock_acquire(qkv_cons_lock);
-        v_norm(v_ptr, qkv_using);
-        v_ptr += DH;
-        _rotate(k_ptr, qkv_using, rope_w, rope_w + DH + DH);
-        k_ptr += DH;
+        v_norm(v, qkv_using);
+        const uint8_t ev = kvb_quant_row(v, tmp_m);
+        uint8_t* r = rec_base + h * kRecBytes;
+        for (int j = 0; j < DH; j += 4) {
+            *reinterpret_cast<uint32_t*>(r + DH + 8 + j) = *reinterpret_cast<const uint32_t*>(tmp_m + j);
+        }
+        _rotate(v, qkv_using, rope_w, rope_w + DH + DH);
         _lock_release(qkv_prod_lock);
+        const uint8_t ek = kvb_quant_row(v, tmp_m);
+        for (int j = 0; j < DH; j += 4) {
+            *reinterpret_cast<uint32_t*>(r + j) = *reinterpret_cast<const uint32_t*>(tmp_m + j);
+        }
+        reinterpret_cast<uint32_t*>(r + DH)[0] = (uint32_t)ek | ((uint32_t)ev << 8);
+        reinterpret_cast<uint32_t*>(r + DH)[1] = 0;
+        reinterpret_cast<uint32_t*>(r + 2 * DH + 8)[0] = 0;
+        reinterpret_cast<uint32_t*>(r + 2 * DH + 8)[1] = 0;
     }
-    _lock_release(k_cons_lock, 1);
-    _lock_release(v_cons_lock, 1);
+    _lock_release(k_cons_lock, NUM_KV_HEADS);
 
     _lock_release(rope_prod_lock);
 }

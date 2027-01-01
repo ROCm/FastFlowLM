@@ -800,10 +800,14 @@ window_size_attn_core_5_6 61600
 window_size_attn_core_5_7 61600
 
 [xclbins-Gemma4_12B_QAT_decoding/rtp_addresses.txt]
-RTP_L_attn_kv_core_3_2 14976
-RTP_L_attn_kv_core_5_2 14976
-RTP_L_attn_qk_core_2_2 57344
-RTP_L_attn_qk_core_4_2 57344
+RTP_L_attn_kvbfp_core_2_2 50048
+RTP_L_attn_kvbfp_core_2_5 50048
+RTP_L_attn_kvbfp_core_3_2 49792
+RTP_L_attn_kvbfp_core_3_5 49792
+RTP_L_attn_kvbfp_core_4_2 50048
+RTP_L_attn_kvbfp_core_4_5 50048
+RTP_L_attn_kvbfp_core_5_2 41600
+RTP_L_attn_kvbfp_core_5_5 41600
 RTP_L_swa_attn_kv_core_3_4 40960
 RTP_L_swa_attn_kv_core_5_4 40960
 RTP_L_swa_attn_qk_core_2_4 9216
@@ -827,10 +831,10 @@ RTP_PROJ_IS_SWA_BUFFER_5_7 33280
 RTP_RMS_IS_SWA_BUFFER 11776
 
 [xclbins-Gemma4_26B_A4B_moe_decoding/rtp_addresses.txt]
-RTP_L_attn_kv_core_3_2 14976
-RTP_L_attn_kv_core_5_2 14976
-RTP_L_attn_qk_core_2_2 57344
-RTP_L_attn_qk_core_4_2 57344
+RTP_L_attn_kvbfp_core_2_2 50048
+RTP_L_attn_kvbfp_core_3_2 45440
+RTP_L_attn_kvbfp_core_4_2 50048
+RTP_L_attn_kvbfp_core_5_2 45440
 RTP_L_swa_attn_kv_core_3_4 40960
 RTP_L_swa_attn_kv_core_5_4 40960
 RTP_L_swa_attn_qk_core_2_4 9216

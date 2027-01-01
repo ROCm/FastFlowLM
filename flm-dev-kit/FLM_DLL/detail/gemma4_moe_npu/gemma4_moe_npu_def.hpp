@@ -27,6 +27,7 @@
 #include <vector>
 #include "lm_config.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
+#include "gemma4_moe_kvbfp.hpp"
 #include "models/gemma4_moe/gemma4_moe_npu.hpp"
 
 namespace gemma4_moe_detail {
@@ -210,8 +211,12 @@ struct gemma4_moe_desc {
     inline size_t get_kv_rows(gemma4_moe_layer_type_t t, uint32_t MAX_L) const {
         return gemma4_moe_is_global_layer(t) ? (size_t)MAX_L : (size_t)std::min(MAX_L, sliding_window);
     }
-    /// \brief kv cache size of one layer, in bf16 elements: [K rows][V rows]
+    /// \brief kv cache size of one layer, in bf16 elements: kvbfp head-major 8-token blocks
+    ///        for global layers, [K rows][V rows] bf16 ring for sliding layers.
     inline size_t get_kv_cache_size(gemma4_moe_layer_type_t t, uint32_t MAX_L) const {
+        if (gemma4_moe_is_global_layer(t)) {
+            return gemma4_moe_kvbfp::cache_bf16_elems(MAX_L, num_kv_heads);
+        }
         return get_kv_rows(t, MAX_L) * 2 * k_dim(t);
     }
     inline size_t get_lm_head_w_size() const {
