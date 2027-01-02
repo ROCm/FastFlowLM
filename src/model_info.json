@@ -6594,8 +6594,8 @@
     "bge-small:en-v1.5": [
         {
             "path": "config.json",
-            "size": 827,
-            "oid": "011f8399771dd1bd0d4a97c3874429c54a21aeae"
+            "size": 862,
+            "oid": "40897fc011315cbfc80142656ee77bac1e37ff8a"
         },
         {
             "path": "model.q4nx",
@@ -6620,8 +6620,8 @@
     "all-minilm:l6-v2": [
         {
             "path": "config.json",
-            "size": 697,
-            "oid": "b31f011bceca9c9b9980bf66ef0af1a4efb48000"
+            "size": 732,
+            "oid": "2db0b70977366ebb669a6724d60dbac5c38c108a"
         },
         {
             "path": "model.q4nx",
@@ -6646,8 +6646,8 @@
     "bge-base:en-v1.5": [
         {
             "path": "config.json",
-            "size": 861,
-            "oid": "f7eff3c5abef7964903eebf4c27d4a7aca733ecb"
+            "size": 896,
+            "oid": "f0b973bced12813edf602df60c5cd8c47707238a"
         },
         {
             "path": "model.q4nx",

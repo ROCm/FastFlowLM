@@ -271,6 +271,7 @@ def main() -> None:
     cfg["pooling_mode"] = detect_pooling(args.hf_dir, args.pooling)
     cfg["normalize_embeddings"] = True
     cfg["flm_version"] = FLM_VERSION
+    cfg["flm_format"] = "bert_fused_int8"
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     for req_file in ("tokenizer.json", "tokenizer_config.json"):
