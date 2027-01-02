@@ -112,6 +112,7 @@ void llama_npu::Impl::set_context_length(int L){
 }
 
 buffer<bf16> llama_npu::Impl::forward(int ids){
+    llama_array_lock arr_lk(this->pctx->sw_ready());
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -143,15 +144,18 @@ buffer<bf16> llama_npu::Impl::prefill(std::vector<int>& ids, void* payload){
 }
 
 buffer<bf16> llama_npu::Impl::_prefill_with_mv(std::vector<int>& ids){
-    for (int i = 0; i < ids.size(); i++){
-        this->embedding->forward(ids[i], this->x);
-        this->x.sync_to_device();
+    {
+        llama_array_lock arr_lk(this->pctx->sw_ready());
+        for (int i = 0; i < ids.size(); i++){
+            this->embedding->forward(ids[i], this->x);
+            this->x.sync_to_device();
 
-        this->set_layer_rtp();
-        for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
-            this->layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_weights, this->kv_caches[i]);
+            this->set_layer_rtp();
+            for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
+                this->layer(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_weights, this->kv_caches[i]);
+            }
+            this->set_context_length(this->current_context_length + 1);
         }
-        this->set_context_length(this->current_context_length + 1);
     }
     buffer<bf16> logits = get_logits(this->x);
 
@@ -169,14 +173,18 @@ buffer<bf16> llama_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
         this->embedding->forward(ids[i], this->pctx->residual_row(i));
     }
 
-    for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
-        this->pctx->forward(
-            layer_idx,
-            shape,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->kv_caches[layer_idx]
-        );
+    {
+        llama_array_lock arr_lk(this->pctx->sw_ready());
+        this->pctx->begin_pass();
+        for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
+            this->pctx->forward(
+                layer_idx,
+                shape,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->kv_caches[layer_idx]
+            );
+        }
     }
 
     buffer<bf16> predict = this->pctx->residual_row(L_in - 1);
@@ -208,6 +216,7 @@ buffer<bf16> llama_npu::Impl::get_v_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> llama_npu::Impl::get_logits(buffer<bf16>& predict){
+    llama_array_lock arr_lk(this->pctx->sw_ready());
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();

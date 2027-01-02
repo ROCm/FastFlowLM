@@ -90,6 +90,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_1_8B` | Peano |
+| `llama_prefill.switches` | `xclbins-Llama_prefill_switches_LLAMA_8B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
@@ -100,6 +101,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_64_GQA_1_4` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_2_1B` | Peano |
+| `llama_prefill.switches` | `xclbins-Llama_prefill_switches_LLAMA_1B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
@@ -110,6 +112,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_3` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_2_3B` | Peano |
+| `llama_prefill.switches` | `xclbins-Llama_prefill_switches_LLAMA_3B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 
@@ -122,6 +125,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_LLAMA_3_1_8B` | Peano |
+| `llama_prefill.switches` | `xclbins-Llama_prefill_switches_LLAMA_8B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 

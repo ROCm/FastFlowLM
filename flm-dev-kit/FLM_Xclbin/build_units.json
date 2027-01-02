@@ -715,6 +715,18 @@
         "xclbins-LiquidAI_lfm_npu_bin_mixed"
       ]
     },
+    "Llama/prefill_switches": {
+      "model_types": [
+        "LLAMA_8B",
+        "LLAMA_3B",
+        "LLAMA_1B"
+      ],
+      "artifacts": [
+        "xclbins-Llama_prefill_switches_LLAMA_8B",
+        "xclbins-Llama_prefill_switches_LLAMA_3B",
+        "xclbins-Llama_prefill_switches_LLAMA_1B"
+      ]
+    },
     "MM/host7_mt_variant_bias": {
       "model_types": [
         "GENERIC",
