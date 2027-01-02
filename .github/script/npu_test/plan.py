@@ -162,7 +162,7 @@ RERANK_FAMILIES = {"qwen3-reranker"}
 TTS_FAMILIES = {"qwen3-tts"}
 
 # Embedding models: tested through /v1/embeddings by the embedding suite.
-EMBEDDING_FAMILIES = {"embed-gemma", "embed-gemma2"}
+EMBEDDING_FAMILIES = {"embed-gemma", "embed-gemma2", "bert-embed"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
 NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES | TTS_FAMILIES
