@@ -10,6 +10,7 @@
 #include "utils/utils.hpp"
 #include "tensor_2d.hpp"
 #include "embedding.hpp"
+#include "kvbfp.hpp"
 class decoding_layer {
 public:
     model_list::model_t model_type;
@@ -77,8 +78,9 @@ public:
     size_t w_inp_gate_offset;
     size_t w_inp_up_offset;
 
-    uint32_t l_qk_address;
-    uint32_t l_kv_address;
+    uint32_t l_kvbfp_south_address;
+    uint32_t l_kvbfp_north_a_address;
+    uint32_t l_kvbfp_north_b_address;
     uint32_t swa_l_qk_address;
     uint32_t swa_l_kv_address;
     uint32_t proj_swa_address;
@@ -97,12 +99,13 @@ public:
     static constexpr npu_tiles xyr_tile = IT3;
     static constexpr npu_tiles logits_out_tile = IT3;
     static constexpr npu_tiles attn_tile = IT2;
+    static constexpr npu_tiles attn_tile_1 = IT5;
     static constexpr npu_tiles swa_attn_tile = IT4;
     static constexpr npu_tiles mvm_tiles[4] = {IT0, IT1, IT6, IT7};
     static constexpr npu_tiles rope_ct = CT23;
     static constexpr npu_tiles swa_rope_ct = CT33;
-    static constexpr npu_tiles attn_qk_tile[] = {CT02, CT22};
-    static constexpr npu_tiles attn_kv_tile[] = {CT12, CT32};
+    static constexpr npu_tiles attn_kvbfp_col0_tiles[4] = {CT02, CT12, CT22, CT32};
+    static constexpr npu_tiles attn_kvbfp_col1_tiles[4] = {CT05, CT15, CT25, CT35};
     static constexpr npu_tiles swa_attn_qk_tile[] = {CT04, CT24};
     static constexpr npu_tiles swa_attn_kv_tile[] = {CT14, CT34};
     static constexpr npu_tiles proj_tiles[] = {CT00, CT10, CT20, CT30,

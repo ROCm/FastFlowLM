@@ -14,7 +14,7 @@ namespace model_list {
 
     inline model_t get_model_type(const std::string& model_name) {
         if (model_name == "GEMMA4_E2B") return GEMMA4_E2B;
-        else if (model_name == "GEMMA4_E4B") return GEMMA4_E4B;
+        else if (model_name == "GEMMA4_E4B" || model_name == "GEMMA4_E4B_KVBFP") return GEMMA4_E4B;
         else return UNKNOWN_MODEL;
     }
 
@@ -49,7 +49,7 @@ namespace model_list {
             case GEMMA4_E2B:
                 return base_path + "GEMMA4_E2B" + layer_suffix;
             case GEMMA4_E4B:
-                return base_path + "GEMMA4_E4B" + layer_suffix;
+                return base_path + "GEMMA4_E4B_KVBFP" + layer_suffix;
             default:
                 return "UNKNOWN_MODEL";
         }

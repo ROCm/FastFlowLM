@@ -43,7 +43,9 @@ decoding_layer::decoding_layer(model_list::model_t model_type, LM_Config& lm_con
     
     D = lm_config.hidden_size;
 
-    kv_cache_size = (size_t)MAX_L * (DK + DV);
+    kv_cache_size = is_swa_layer
+        ? (size_t)MAX_L * (DK + DV)
+        : gemma4_kvbfp::cache_bf16_elems((uint32_t)MAX_L, (uint32_t)num_kv_heads);
 
     // Gemma4-12B use q40
     w_qkv_offset = 0;
@@ -71,9 +73,10 @@ decoding_layer::decoding_layer(model_list::model_t model_type, LM_Config& lm_con
     header_print("info", "  Up offset: " << w_up_offset);
     header_print("info", "  Down offset: " << w_down_offset);
 
-    if (D == 3840) { // Gemma 12 B
-        l_qk_address = 57344;
-        l_kv_address = 14976;
+    if (D == 3840) { // Gemma 12 B (kvbfp)
+        l_kvbfp_south_address = 50048;
+        l_kvbfp_north_a_address = 49792;
+        l_kvbfp_north_b_address = 41600;
         swa_l_qk_address = 9216;
         swa_l_kv_address = 40960;
         proj_swa_address = 33280;
@@ -407,9 +410,18 @@ void decoding_layer::_gen_sequence(npu_sequence* seq, int L) {
         seq->rtp_write(proj_tiles[i], proj_swa_address, is_swa_layer? 1 : 0);
         seq->rtp_write(proj_tiles[i], CT_lock_address_base + 16 * proj_rtp_lock_id, 1); // set lock to 1
     }
+    const auto plan = gemma4_kvbfp::slice_plan((uint32_t)L, (uint32_t)num_kv_heads, (uint32_t)MAX_L);
+    const uint32_t kvbfp_addrs[4] = {
+        l_kvbfp_south_address,
+        l_kvbfp_north_a_address,
+        l_kvbfp_south_address,
+        l_kvbfp_north_b_address
+    };
+    for (int s = 0; s < 4; s++){
+        seq->rtp_write(attn_kvbfp_col0_tiles[s], kvbfp_addrs[s], plan[s].ctl);
+        seq->rtp_write(attn_kvbfp_col1_tiles[s], kvbfp_addrs[s], plan[s].ctl);
+    }
     for (int i = 0; i < 2; i++){
-        seq->rtp_write(attn_qk_tile[i], l_qk_address, L);
-        seq->rtp_write(attn_kv_tile[i], l_kv_address, L);
         seq->rtp_write(swa_attn_qk_tile[i], swa_l_qk_address, L);
         seq->rtp_write(swa_attn_kv_tile[i], swa_l_kv_address, L);
     }
@@ -534,6 +546,34 @@ void decoding_layer::_send_rope_rms_weights(npu_sequence* seq){
 }
 
 void decoding_layer::_receive_kv_cache(npu_sequence* seq, const int L){
+    if (!is_swa_layer) {
+        const uint32_t p = (uint32_t)(L - 1);
+        const uint32_t blk = p / gemma4_kvbfp::BLOCK_TOKENS;
+        const uint32_t slot = p % gemma4_kvbfp::BLOCK_TOKENS;
+        const uint32_t hstride = (uint32_t)gemma4_kvbfp::head_stride_bf16((uint32_t)MAX_L);
+        for (int h = 0; h < num_kv_heads; ++h) {
+            const uint32_t off = (uint32_t)h * hstride + blk * gemma4_kvbfp::BLOCK_BF16 + slot * 4;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                S2MM,
+                attn_tile,
+                npu_bd_id(bd_0 + h),
+                it_channel_0,
+                {0, 0, 0, off},
+                {1, 1, gemma4_kvbfp::CHUNKS_PER_RECORD, 4},
+                {0, 0, 32, 1},
+                -1, 0, true
+            );
+            seq->npu_dma_wait(
+                attn_tile,
+                S2MM,
+                it_channel_0
+            );
+        }
+        return;
+    }
+
     uint32_t data_per_chunk = num_kv_heads * DH;
     uint32_t v_offset = this->kv_cache_size / 2;
     uint32_t L_offset = (L - 1) * data_per_chunk;
@@ -647,6 +687,35 @@ void decoding_layer::_move_weights(npu_sequence* seq, const size_t Dout, const s
 }
 
 void decoding_layer::_move_kv_cache(npu_sequence* seq, const size_t L){
+    if (!is_swa_layer) {
+        const uint32_t l_eff = std::min((uint32_t)L, (uint32_t)MAX_L);
+        const auto plan = gemma4_kvbfp::slice_plan(l_eff, (uint32_t)num_kv_heads, (uint32_t)MAX_L);
+        const npu_tiles tiles[4] = {attn_tile, attn_tile, attn_tile_1, attn_tile_1};
+        const npu_bd_id bds[4] = {bd_8, bd_9, bd_8, bd_9};
+        const npu_it_channel chs[4] = {it_channel_0, it_channel_1, it_channel_0, it_channel_1};
+        const int pkt_id = 12;
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                MM2S,
+                tiles[s],
+                bds[s],
+                chs[s],
+                {0, 0, 0, plan[s].offset_bf16},
+                {1, 1, 1, plan[s].len_bf16},
+                {0, 0, 0, 1},
+                pkt_id, 0, true, aggressive_cache
+            );
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_wait(tiles[s], MM2S, chs[s]);
+        }
+        return;
+    }
+
     const int L_padded = (L + L_CHUNK - 1) / L_CHUNK * L_CHUNK;
     const uint32_t data2move = L_padded * DH * num_kv_heads;
     const uint32_t v_offset = this->kv_cache_size / 2;
@@ -693,9 +762,13 @@ void decoding_layer::_move_kv_cache(npu_sequence* seq, const size_t L){
 
 buffer<bf16> decoding_layer::get_k_cache(int idx){
     this->kv_cache.sync_from_device();
+    buffer<bf16> k_cache(DK);
+    if (!is_swa_layer) {
+        gemma4_kvbfp::unpack_token(this->kv_cache.data(), (uint32_t)MAX_L, (uint32_t)num_kv_heads, (uint32_t)DH, (size_t)idx, k_cache.data(), nullptr);
+        return k_cache;
+    }
     size_t data2copy = (size_t)DH * num_kv_heads * sizeof(bf16);
     bf16* k_cache_ptr = this->kv_cache.data() + idx * DH * num_kv_heads;
-    buffer<bf16> k_cache(DK);
     bf16* dst_ptr = k_cache.data();
     memcpy(dst_ptr, k_cache_ptr, data2copy);
     return k_cache;
@@ -703,10 +776,13 @@ buffer<bf16> decoding_layer::get_k_cache(int idx){
 
 buffer<bf16> decoding_layer::get_v_cache(int idx){
     this->kv_cache.sync_from_device();
-    size_t offset_per_group = (size_t)num_kv_heads * DH * this->MAX_L;
+    buffer<bf16> v_cache(DV);
+    if (!is_swa_layer) {
+        gemma4_kvbfp::unpack_token(this->kv_cache.data(), (uint32_t)MAX_L, (uint32_t)num_kv_heads, (uint32_t)DH, (size_t)idx, nullptr, v_cache.data());
+        return v_cache;
+    }
     size_t data2copy = (size_t)DH * num_kv_heads * sizeof(bf16);
     bf16* v_cache_ptr = this->kv_cache.data() + this->kv_cache_size / 2 + idx * DH * num_kv_heads;
-    buffer<bf16> v_cache(DV);
     bf16* dst_ptr = v_cache.data();
     memcpy(dst_ptr, v_cache_ptr, data2copy);
     return v_cache;
@@ -714,6 +790,22 @@ buffer<bf16> decoding_layer::get_v_cache(int idx){
 
 
 void decoding_layer::load_kv_cache(buffer<bf16>& k_cache, buffer<bf16>& v_cache, int L){
+    if (!is_swa_layer) {
+        this->kv_cache.memset((bf16)0.0f);
+        for (int p = 0; p < L; ++p) {
+            gemma4_kvbfp::pack_token(
+                this->kv_cache.data(),
+                (uint32_t)MAX_L,
+                (uint32_t)num_kv_heads,
+                (uint32_t)DH,
+                (size_t)p,
+                k_cache.data() + (size_t)p * DK,
+                v_cache.data() + (size_t)p * DV
+            );
+        }
+        this->kv_cache.sync_to_device();
+        return;
+    }
     size_t data2copy = (size_t)L * DK * sizeof(bf16);
     this->kv_cache.sync_from_device();
     bf16* k_cache_ptr = this->kv_cache.data();

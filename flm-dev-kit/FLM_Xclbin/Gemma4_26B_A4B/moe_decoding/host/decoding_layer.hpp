@@ -11,6 +11,7 @@
 #include "utils/utils.hpp"
 #include "tensor_2d.hpp"
 #include "weight_desc.hpp"
+#include "kvbfp.hpp"
 
 /// One Gemma 4 26B-A4B decoder layer for one token on layer.xclbin: sliding or
 /// global attention, then the dense MLP and the routed MoE.
@@ -90,16 +91,18 @@ public:
                                                CT01, CT11, CT21, CT31,
                                                CT06, CT16, CT26, CT36,
                                                CT07, CT17, CT27, CT37};
-    // attention tiles, AIE (row, col): global column 2, sliding column 4
-    static constexpr int attn_qk_rc[4][2]     = {{2, 2}, {4, 2}, {2, 4}, {4, 4}};
-    static constexpr int attn_kv_rc[4][2]     = {{3, 2}, {5, 2}, {3, 4}, {5, 4}};
+    // attention tiles, AIE (row, col): global kvbfp column 2, sliding column 4
+    static constexpr int attn_kvbfp_rc[4][2]  = {{2, 2}, {3, 2}, {4, 2}, {5, 2}};
+    static constexpr int swa_attn_qk_rc[2][2] = {{2, 4}, {4, 4}};
+    static constexpr int swa_attn_kv_rc[2][2] = {{3, 4}, {5, 4}};
     static constexpr int rms_rc[2] = {2, 3};
     static constexpr int router_rc[2] = {4, 5};
     int L_CHUNK = 16;
 
     // RTP addresses, from rtp_addresses.txt next to layer.xclbin
-    uint32_t l_qk_address[4];
-    uint32_t l_kv_address[4];
+    uint32_t l_kvbfp_address[4];
+    uint32_t swa_l_qk_address[2];
+    uint32_t swa_l_kv_address[2];
     uint32_t proj_swa_address;
     uint32_t rms_swa_address;
     uint32_t router_scale_address;
