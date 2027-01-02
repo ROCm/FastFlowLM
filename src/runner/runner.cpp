@@ -133,7 +133,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
                 this->whisper_engine->load_model(whisper_model_path, whisper_model_info, this->preemption);
             }
             catch (const std::exception& e) {
-                header_print("WARNING", "Failed to load ASR model: " + std::string(e.what()));
+                header_print("WARNING", "Failed to load ASR model: " + flm::residency::explain_load_failure(e.what()));
                 exit(EXIT_FAILURE);
             }
         }

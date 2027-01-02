@@ -30,8 +30,17 @@ void RestHandler::ensure_embed_model_loaded(const std::string& model_tag) {
     if (auto_embedding_engine && current_embedding_tag == tag) {
         if (embedding_parked_) {
             // release_idle_sidecar() lent this model's contexts to another load: take them back
-            with_contexts([&] { auto_embedding_engine->acquire_npu_contexts(); return 0; });
-            embedding_parked_ = false;
+            bool unused_released = false;
+            try {
+                flm::residency::restore_sidecar(
+                    embedding_parked_, unused_released,
+                    [&] { auto_embedding_engine->acquire_npu_contexts(); },
+                    [] {},
+                    [&] { return release_idle_sidecar(Sidecar::embedding); });
+            } catch (const std::exception& e) {
+                if (!flm::residency::hw_contexts_exhausted(e.what())) throw;
+                throw std::runtime_error("Failed to load " + tag + ": " + flm::residency::explain_load_failure(e.what()));
+            }
         }
         return;
     }

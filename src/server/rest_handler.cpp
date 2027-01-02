@@ -1341,32 +1341,43 @@ bool RestHandler::release_idle_sidecar(Sidecar loading) {
     static constexpr const char* lends = " lends its NPU hardware contexts to another model; its weights stay loaded";
     if (loading != Sidecar::embedding) {
         std::lock_guard lock(embedding_mutex);
-        if (auto_embedding_engine && !embedding_parked_) {
-            if (auto_embedding_engine->release_npu_contexts()) {
-                header_print("INFO", "Idle " << current_embedding_tag << lends);
-                embedding_parked_ = true;
-                return true;
-            }
-            header_print("INFO", "Unloading idle " << current_embedding_tag << why);
-            auto_embedding_engine.reset();
-            current_embedding_tag.clear();
+        const std::string tag = current_embedding_tag;
+        bool unloaded = false;
+        const auto action = flm::residency::yield_sidecar(
+            static_cast<bool>(auto_embedding_engine), embedding_parked_, unloaded,
+            [&] { return auto_embedding_engine->release_npu_contexts(); },
+            [&] {
+                auto_embedding_engine.reset();
+                current_embedding_tag.clear();
+            });
+        if (action == flm::residency::SidecarAction::Lent) {
+            header_print("INFO", "Idle " << tag << lends);
+            return true;
+        }
+        if (action == flm::residency::SidecarAction::Unloaded) {
+            header_print("INFO", "Unloading idle " << tag << why);
             return true;
         }
     }
 #ifndef FLM_NO_AUDIO
     // r2t2 (asr_sidecar_engine) is a chat-kind engine with a peer slot of its own: it stays.
-    if (loading != Sidecar::asr && !asr_parked_ && (whisper_engine || cohere_asr_engine || parakeet_asr_engine)) {
-        if (whisper_engine && whisper_engine->release_npu_contexts()) {
+    if (loading != Sidecar::asr) {
+        const auto action = flm::residency::yield_sidecar(
+            static_cast<bool>(whisper_engine || cohere_asr_engine || parakeet_asr_engine), asr_parked_, asr_released_,
+            [&] { return whisper_engine && whisper_engine->release_npu_contexts(); },
+            [&] {
+                whisper_engine.reset();
+                cohere_asr_engine.reset();
+                parakeet_asr_engine.reset();
+            });
+        if (action == flm::residency::SidecarAction::Lent) {
             header_print("INFO", "Idle " << asr_tag_ << lends);
-            asr_parked_ = true;
             return true;
         }
-        header_print("INFO", "Unloading idle " << asr_tag_ << why);
-        whisper_engine.reset();
-        cohere_asr_engine.reset();
-        parakeet_asr_engine.reset();
-        asr_released_ = true;
-        return true;
+        if (action == flm::residency::SidecarAction::Unloaded) {
+            header_print("INFO", "Unloading idle " << asr_tag_ << why);
+            return true;
+        }
     }
 #endif
     return false;
@@ -1570,8 +1581,7 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag, bool exi
                 asr_sidecar_prefill_chunk = prefill_chunk_len_arg != -1 ? prefill_chunk_len_arg : info.at("max_prefill_len").get<int>();
         }
         catch (const std::exception& e) {
-            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
-            exit(EXIT_FAILURE);
+            failed(e);
         }
         return;
     }
@@ -5147,17 +5157,17 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         // for a request it answers, and only for that: one that names a model that transcribes by itself (r2t2) is
         // not held up by, or refused for, a Whisper it does not use.
         const auto take_back_sidecar = [&] {
-            if (asr_parked_) {
-                try {
-                    flm::residency::load_with_context_retry([&] { whisper_engine->acquire_npu_contexts(); return 0; },
-                                                            [&] { return release_idle_sidecar(Sidecar::asr); });
-                } catch (const std::exception& e) {
+            try {
+                flm::residency::restore_sidecar(
+                    asr_parked_, asr_released_,
+                    [&] { whisper_engine->acquire_npu_contexts(); },
+                    [&] { ensure_asr_model_loaded(asr_tag_, /*exit_on_failure=*/false); },
+                    [&] { return release_idle_sidecar(Sidecar::asr); });
+            } catch (const std::exception& e) {
+                if (asr_parked_) {
                     throw std::runtime_error("Failed to load ASR model: " + flm::residency::explain_load_failure(e.what()));
                 }
-                asr_parked_ = false;
-            } else if (asr_released_) {
-                ensure_asr_model_loaded(asr_tag_, /*exit_on_failure=*/false);
-                asr_released_ = false;
+                throw;
             }
         };
         // Cohere and Parakeet answer every transcription, so they come back now. Whisper waits until the model that

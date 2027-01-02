@@ -230,4 +230,34 @@ auto load_with_context_retry(Load load, Release release) {
         }
     }
 }
+
+enum class SidecarAction { None, Lent, Unloaded };
+
+// Borrow hardware contexts from one idle sidecar: prefer lending (weights stay loaded, parked=true)
+// and fall back to unloading (released=true) when the engine cannot lend.
+template<class TryLend, class Unload>
+SidecarAction yield_sidecar(bool loaded, bool& parked, bool& released, TryLend try_lend, Unload unload) {
+    if (!loaded || parked) return SidecarAction::None;
+    if (try_lend()) {
+        parked = true;
+        return SidecarAction::Lent;
+    }
+    unload();
+    released = true;
+    return SidecarAction::Unloaded;
+}
+
+// Reclaim a sidecar's hardware contexts before answering a request: a parked sidecar reacquires its
+// contexts (retrying by releasing another idle sidecar if needed), while an unloaded sidecar reloads.
+// State flags clear only after the restore succeeds, so a failed attempt retries on the next request.
+template<class Acquire, class Reload, class ReleaseOther>
+void restore_sidecar(bool& parked, bool& released, Acquire acquire, Reload reload, ReleaseOther release_other) {
+    if (parked) {
+        load_with_context_retry([&] { acquire(); return 0; }, release_other);
+        parked = false;
+    } else if (released) {
+        reload();
+        released = false;
+    }
+}
 }  // namespace flm::residency
