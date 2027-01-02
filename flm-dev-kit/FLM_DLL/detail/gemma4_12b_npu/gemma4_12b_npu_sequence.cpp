@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "gemma4_12b_npu_sequence.hpp"
+#include "gemma4_12b_kvbfp.hpp"
 #include "weight_desc.hpp" // flm_q40 / get_quantization_byte_size, for gen_dequant_mm_512
 
 #include <algorithm>
@@ -57,8 +58,9 @@ gemma4_12b_npu_sequence::gemma4_12b_npu_sequence(gemma4_12b_seq_gen_parameters_t
     )
     DEBUG_BLOCK(1,
     header_print_g("info", "RTP ADDRESS BOOK: ");
-    std::cout << "\tl_qk_address: " << rtp_addresses.l_qk_address << std::endl;
-    std::cout << "\tl_kv_address: " << rtp_addresses.l_kv_address << std::endl;
+    std::cout << "\tl_kvbfp_south_address: " << rtp_addresses.l_kvbfp_south_address << std::endl;
+    std::cout << "\tl_kvbfp_north_a_address: " << rtp_addresses.l_kvbfp_north_a_address << std::endl;
+    std::cout << "\tl_kvbfp_north_b_address: " << rtp_addresses.l_kvbfp_north_b_address << std::endl;
     std::cout << "\tswa_l_qk_address: " << rtp_addresses.swa_l_qk_address << std::endl;
     std::cout << "\tswa_l_kv_address: " << rtp_addresses.swa_l_kv_address << std::endl;
     std::cout << "\tproj_swa_address: " << rtp_addresses.proj_swa_address << std::endl;
@@ -93,9 +95,19 @@ void gemma4_12b_npu_sequence::gen_layer_scale_seq(npu_sequence* seq, const bf16 
         // into the swa engine (the ring is only that big), so telling the cores more makes
         // them read past what was sent. gemma4e does the same clamp.
         const uint32_t l_swa    = std::min((uint32_t)L, SLIDING_LENGTH);
+        const auto plan = gemma4_12b_kvbfp::slice_plan(
+            l_global, static_cast<uint32_t>(num_kv_heads), MAX_L);
+        const uint32_t kvbfp_addrs[4] = {
+            rtp_addresses.l_kvbfp_south_address,
+            rtp_addresses.l_kvbfp_north_a_address,
+            rtp_addresses.l_kvbfp_south_address,
+            rtp_addresses.l_kvbfp_north_b_address
+        };
+        for (int s = 0; s < 4; s++){
+            seq->rtp_write(attn_kvbfp_col0_tiles[s], kvbfp_addrs[s], plan[s].ctl);
+            seq->rtp_write(attn_kvbfp_col1_tiles[s], kvbfp_addrs[s], plan[s].ctl);
+        }
         for (int i = 0; i < 2; i++){
-            seq->rtp_write(attn_qk_tile[i],     rtp_addresses.l_qk_address,      l_global);
-            seq->rtp_write(attn_kv_tile[i],     rtp_addresses.l_kv_address,      l_global);
             seq->rtp_write(swa_attn_qk_tile[i], rtp_addresses.swa_l_qk_address,  l_swa);
             seq->rtp_write(swa_attn_kv_tile[i], rtp_addresses.swa_l_kv_address,  l_swa);
         }
@@ -416,6 +428,35 @@ void gemma4_12b_npu_sequence::_receive_kv_cache(npu_sequence* seq, const int L, 
     std::cout << "\t_ MAX_L: " << MAX_L << std::endl;
     )
     int L_local = L - 1;
+    if (!is_swa_layer(layer_type)) {
+        const uint32_t p = static_cast<uint32_t>(L_local);
+        const uint32_t blk = p / gemma4_12b_kvbfp::BLOCK_TOKENS;
+        const uint32_t slot = p % gemma4_12b_kvbfp::BLOCK_TOKENS;
+        const uint32_t hstride = static_cast<uint32_t>(gemma4_12b_kvbfp::head_stride_bf16(MAX_L));
+        for (int h = 0; h < num_kv_heads; ++h) {
+            const uint32_t off = static_cast<uint32_t>(h) * hstride
+                               + blk * gemma4_12b_kvbfp::BLOCK_BF16
+                               + slot * 4u;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                S2MM,
+                attn_tile,
+                npu_bd_id(bd_0 + h),
+                it_channel_0,
+                {0, 0, 0, off},
+                {1, 1, gemma4_12b_kvbfp::CHUNKS_PER_RECORD, 4},
+                {0, 0, 32, 1},
+                -1, 0, true
+            );
+            seq->npu_dma_wait(
+                attn_tile,
+                S2MM,
+                it_channel_0
+            );
+        }
+        return;
+    }
     if (is_swa_layer(layer_type)) {
         L_local = L_local % SLIDING_LENGTH;
     }
@@ -586,6 +627,34 @@ void gemma4_12b_npu_sequence::_move_kv_cache(npu_sequence* seq, const size_t L, 
     DEBUG_BLOCK(2,
     std::cout << "Single phase move for layer type (Fall back path) " << layer_type << std::endl;
     )
+    if (!is_swa_layer(layer_type)) {
+        const uint32_t l_eff = std::min(static_cast<uint32_t>(L), MAX_L);
+        const auto plan = gemma4_12b_kvbfp::slice_plan(
+            l_eff, static_cast<uint32_t>(num_kv_heads), MAX_L);
+        const npu_tiles tiles[4] = {attn_tile, attn_tile, attn_tile_1, attn_tile_1};
+        const npu_bd_id bds[4]   = {bd_8, bd_9, bd_8, bd_9};
+        const npu_it_channel chs[4] = {it_channel_0, it_channel_1, it_channel_0, it_channel_1};
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                kv_cache_arg_id,
+                MM2S,
+                tiles[s],
+                bds[s],
+                chs[s],
+                {0, 0, 0, plan[s].offset_bf16},
+                {1, 1, 1, plan[s].len_bf16},
+                {0, 0, 0, 1},
+                pkt_id, 0, true, aggressive_cache
+            );
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (plan[s].len_bf16 == 0) continue;
+            seq->npu_dma_wait(tiles[s], MM2S, chs[s]);
+        }
+        return;
+    }
     // fallback path, single phase, from zero to L.
     // L is rounded up to a whole L_CHUNK, which can push it past the number of rows the
     // cache physically holds (MAX_L for global layers, SLIDING_LENGTH for sliding ones).

@@ -29,7 +29,7 @@ from rms_residual import rms_residual_tile
 from linear_aux_tile import linear_aux_memtile
 from glu import glu_tile
 from RoPE import RoPE, SWA_RoPE
-from attn import attn_column
+from attn_kvbfp import attn_kvbfp_columns
 from swa_attn import SWA_attn_column
 # from Gemma4.decoding.iron.bf16_proj_engine import AB_tile
 from utils import dma_port, connect_port
@@ -80,17 +80,17 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
                 proj_shim_tiles.append(IT[col])
             proj_engine = q4_proj_engine(proj_cores, proj_assemble_mts, proj_shim_tiles, 10 * 1024, ["proj_main.o", "proj.o"], ctx, model_config)
 
-            _attn_column = attn_column(
-                attn_qk_tiles = [CT[0][2], CT[2][2]],
-                attn_kv_tiles = [CT[1][2], CT[3][2]],
-                memtile = MT[2],
-                shim_tile = IT[2],
+            _attn_column = attn_kvbfp_columns(
+                col0_tiles = [CT[0][2], CT[1][2], CT[2][2], CT[3][2]],
+                col1_tiles = [CT[0][5], CT[1][5], CT[2][5], CT[3][5]],
+                memtile_0 = MT[2],
+                memtile_1 = MT[5],
+                shim_tile_0 = IT[2],
+                shim_tile_1 = IT[5],
                 model_config = model_config,
                 ctx = ctx,
-                qk_stack_size = 1024,
-                kv_stack_size = 1024,
-                qk_link_with = model_config.attn_qk_link_with,
-                kv_link_with = model_config.attn_kv_link_with
+                stack_size = 4096,
+                link_with = "attn_kvbfp.o"
             )
 
             _swa_attn_column = SWA_attn_column(
@@ -132,9 +132,6 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             connect_port(linear_aux_mt.SWA_q_out0, _swa_attn_column.SWA_Q_in0)
             connect_port(linear_aux_mt.SWA_q_out1, _swa_attn_column.SWA_Q_in1)
 
-            connect_port(linear_aux_mt.q_out0, _attn_column.Q0_in)
-            connect_port(linear_aux_mt.q_out1, _attn_column.Q1_in)
-
             connect_port(rope_core.KV_out, IT[2].S2MM[0])
             connect_port(swa_rope_core.KV_out, IT[2].S2MM[1])
 
@@ -150,7 +147,7 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             
                         
             ### debug
-            _attn_column.route()
+            _attn_column.route(linear_aux_mt.q_out0, linear_aux_mt.q_out1)
             _swa_attn_column.route()
             connect_port(rms_core.Y_out, TB_PORT, pkt_id = rms_pkt_id.to_st, keep_pkt_header = False)
             # connect_port(proj_engine.Y_out, TB_PORT, pkt_id = proj_pkt_id.to_rms, keep_pkt_header = False)

@@ -3,9 +3,9 @@
 # Portions of this file consist of AI-generated content.
 #
 # The control-packet switches of the Gemma-4-26B-A4B decode (see ../../../FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu.cpp):
-# the decode layer (../moe_decoding) and the q8_0 lm_head (../lm_head_npu_bin) built as aie2p-launchlib packages, and
-# from them cold_layer, layer_then_lm and lm_then_layer, packed into gemma4_moe_decode.switches (the Q35SW1 format of
-# ../../Qwen3_5/prefill_switches/switch_files.cpp).
+# the decode layer (../moe_decoding, using kvbfp global decode attention) and the q8_0 lm_head (../lm_head_npu_bin) built
+# as aie2p-launchlib packages, and from them cold_layer, layer_then_lm and lm_then_layer, packed into
+# gemma4_moe_decode.switches (the Q35SW1 format of ../../Qwen3_5/prefill_switches/switch_files.cpp).
 #
 #   build.sh <out dir>        out/: gemma4_moe_decode.switches, gemma4_moe_decode_switches_base.xclbin (the layer build's xclbin)
 #

@@ -59,8 +59,9 @@ struct gemma4_12b_npu_sequence{
 
     typedef struct {
         // for decoding layer
-        uint32_t l_qk_address;
-        uint32_t l_kv_address;
+        uint32_t l_kvbfp_south_address;
+        uint32_t l_kvbfp_north_a_address;
+        uint32_t l_kvbfp_north_b_address;
         uint32_t swa_l_qk_address;
         uint32_t swa_l_kv_address;
         uint32_t proj_swa_address;
@@ -118,8 +119,9 @@ struct gemma4_12b_npu_sequence{
     };
 
     static constexpr rtp_address_book_t rtp_addresses = {
-        .l_qk_address = 57344,
-        .l_kv_address = 14976,
+        .l_kvbfp_south_address = 50048,
+        .l_kvbfp_north_a_address = 49792,
+        .l_kvbfp_north_b_address = 41600,
         .swa_l_qk_address = 9216,
         .swa_l_kv_address = 40960,
         .proj_swa_address = 33280,
@@ -133,17 +135,18 @@ struct gemma4_12b_npu_sequence{
     /// @brief constexprs
     static constexpr npu_tiles xr_tile  = IT3;
     static constexpr npu_tiles out_tile = IT3;
-    // The kv cache is always written back through the global attention tile, but it is
-    // read back by whichever engine owns the layer, see decoding_layer.hpp of the xclbin.
-    static constexpr npu_tiles attn_tile     = IT2; //!< global attention
+    // The kv cache is always written back through IT2 S2MM, and replayed over 4 MM2S
+    // channels (IT2 ch0/ch1 + IT5 ch0/ch1) for global kvbfp layers or IT4 for SWA.
+    static constexpr npu_tiles attn_tile     = IT2; //!< global attention shim 0 (slices 0, 1 + S2MM)
+    static constexpr npu_tiles attn_tile_1   = IT5; //!< global attention shim 1 (slices 2, 3)
     static constexpr npu_tiles swa_attn_tile = IT4; //!< sliding window attention
     static constexpr npu_tiles mvm_tiles[4] = {IT0, IT1, IT6, IT7};
     static constexpr npu_tiles rms_tile = CT03;
     static constexpr npu_tiles glu_tile = CT13;
     static constexpr npu_tiles rope_ct = CT23;
     static constexpr npu_tiles swa_rope_ct = CT33;
-    static constexpr npu_tiles attn_qk_tile[] = {CT02, CT22};
-    static constexpr npu_tiles attn_kv_tile[] = {CT12, CT32};
+    static constexpr npu_tiles attn_kvbfp_col0_tiles[4] = {CT02, CT12, CT22, CT32};
+    static constexpr npu_tiles attn_kvbfp_col1_tiles[4] = {CT05, CT15, CT25, CT35};
     static constexpr npu_tiles swa_attn_qk_tile[] = {CT04, CT24};
     static constexpr npu_tiles swa_attn_kv_tile[] = {CT14, CT34};
     static constexpr npu_tiles proj_tiles[] = {CT00, CT10, CT20, CT30,

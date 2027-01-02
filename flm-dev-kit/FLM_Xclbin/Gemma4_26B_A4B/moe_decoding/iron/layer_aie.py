@@ -24,7 +24,7 @@ from linear_aux_tile import linear_aux_memtile
 from aux_memtile import aux_memtile
 from glu import glu_tile
 from RoPE import RoPE, SWA_RoPE
-from attn import attn_column
+from attn_kvbfp import attn_kvbfp_column
 from kv_memtile import kv_memtile
 from swa_attn import SWA_attn_column
 from router_tile import Router_tile
@@ -111,19 +111,17 @@ def flow_arch(model_type: str):
             kv_mt2 = kv_memtile(MT[2])
             kv_mt4 = kv_memtile(MT[4])
 
-            # global attention: one KV head per CU
-            _attn_column = attn_column(
-                attn_qk_tiles = [CT[0][2], CT[2][2]],
-                attn_kv_tiles = [CT[1][2], CT[3][2]],
+            # global attention: 4-core, 4-shim-channel fused 8-bit block-float (kvbfp)
+            _attn_column = attn_kvbfp_column(
+                south_tiles = [CT[0][2], CT[2][2]],
+                north_tiles = [CT[1][2], CT[3][2]],
                 memtiles = [kv_mt2, kv_mt4],
                 shim_tile = IT[2],
                 shim_tile_1 = IT[4],
                 model_config = model_config,
                 ctx = ctx,
-                qk_stack_size = 1024,
-                kv_stack_size = 1024,
-                qk_link_with = model_config.attn_qk_link_with,
-                kv_link_with = model_config.attn_kv_link_with
+                stack_size = 4096,
+                link_with = "attn_kvbfp.o"
             )
 
             _swa_attn_column = SWA_attn_column(

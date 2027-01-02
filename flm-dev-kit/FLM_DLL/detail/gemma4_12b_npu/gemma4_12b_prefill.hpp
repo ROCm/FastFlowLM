@@ -7,6 +7,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "gemma4_12b_npu_sequence.hpp"
 #include "gemma4_12b_npu_def.hpp"
+#include "gemma4_12b_kvbfp.hpp"
 #include "gemma4_12b_prefill_xref.hpp"
 #include "avx512_util.hpp"
 #include "cpu_functions.hpp"
@@ -706,9 +707,31 @@ struct gemma4_12b_mm_attn_buffers {
     buffer<bf16> swa_kv;
     int swa_rows = 0;     //!< row capacity of each half of swa_kv
 
+    //!< Shared transient bf16 global KV staging buffer ([global_rows][_DK] | [global_rows][_DV])
+    //!< used by the global prefill attention overlays while the persistent per-layer decoding
+    //!< caches remain packed in 8-bit kvbfp format. Lazily grown to cover the prompt extent.
+    buffer<bf16> global_kv;
+    int global_rows = 0;
+
     //!< the two halves of swa_kv. Equal sized, because SWA_DV == SWA_DK.
     bf16* swa_k_ptr() { return swa_kv.data(); }
     bf16* swa_v_ptr() { return swa_kv.data() + (size_t)swa_rows * _DK; }
+
+    //!< the two halves of global_kv. Equal sized, because DV == DK.
+    bf16* global_k_ptr() { return global_kv.data(); }
+    bf16* global_v_ptr() { return global_kv.data() + (size_t)global_rows * _DK; }
+
+    /// \brief Ensure global_kv holds at least `needed_rows` per half (K and V).
+    void ensure_global_kv(npu_app_manager* mgr, int needed_rows) {
+        if (needed_rows <= this->global_rows) return;
+        const int aligned = (needed_rows + gemma4_12b_prefill_mm_shape::L_ATTN_ALIGN - 1)
+                          / gemma4_12b_prefill_mm_shape::L_ATTN_ALIGN
+                          * gemma4_12b_prefill_mm_shape::L_ATTN_ALIGN;
+        this->global_kv = gemma4_12b_scratch_alloc(mgr, (size_t)aligned * (_DK + _DV));
+        this->global_kv.memset((bf16)0);
+        gemma4_12b_scratch_push(this->global_kv);
+        this->global_rows = aligned;
+    }
 
     // dims of the layer kind that owns this, set by init()
     int _DQ = 0, _DK = 0, _DV = 0;
@@ -1491,10 +1514,16 @@ struct gemma4_12b_mm_attn_block {
         //!< last query row, which sits past L_end whenever L is not a multiple of 128.
         //!< The causal mask drops every one of those rows, but the dma still reads them,
         //!< so they have to be inside the cache.
+        static constexpr int max_overlay_kv_rows = 1024 * 128;
         const int kv_end = (shape.L_begin + shape.L_attn + 127) / 128 * 128;
-        if (kv_end > kv_rows) {
-            //!< only reachable within 128 rows of the context cap; the host kernel reads
-            //!< exactly L_end rows and has no such tail
+        if (kv_end > kv_rows || kv_end > max_overlay_kv_rows) {
+            if (kv_end > max_overlay_kv_rows) {
+                header_print("warning", "gemma4_12b global prefill: kv tail read (" + std::to_string(kv_end)
+                             + " rows) exceeds the NPU overlay limit (" + std::to_string(max_overlay_kv_rows)
+                             + " rows); falling back to slow CPU attention");
+            }
+            //!< only reachable within 128 rows of the context cap or when --ctx-len > 131072;
+            //!< the host kernel reads exactly L_end rows and has no such tail
             DEBUG_BLOCK(1,
             header_print("info", "global attention: kv tail read to " + std::to_string(kv_end)
                          + " exceeds the " + std::to_string(kv_rows)
@@ -1546,34 +1575,45 @@ struct gemma4_12b_mm_attn_block {
 #endif
     }
 
-    /// \brief Global layer: the cache is [MAX_L * DK | MAX_L * DV], indexed by absolute
-    ///        position, so the new rows are appended and the whole prefix is attended.
+    /// \brief Global layer: persistent decoding cache holds 8-bit kvbfp blocks. Unpack any
+    ///        existing prefix [0, L_begin) into the shared transient bf16 staging buffer,
+    ///        append the new prefill rows, quantize & pack the new rows into `cache` for
+    ///        subsequent decode, and attend over the transient bf16 buffer.
     void _attend_global(const gemma4_12b_prefill_mm_shape& shape, buffer<bf16>& cache) {
-        cache.sync_from_device();
-        bf16* k_cache = cache.data();
-        //!< the halves are equal sized (DV == DK), so the V base is the midpoint of
-        //!< whatever the layer currently owns -- never a MAX_L captured at build time,
-        //!< which update_max_length() would leave stale
-        bf16* v_cache = cache.data() + cache.size() / 2;
+        const uint32_t max_l = seq_gen->MAX_L;
+        const int needed_rows = (shape.L_begin + shape.L_attn + 127) / 128 * 128;
+        bufs.ensure_global_kv(bo_manager, needed_rows);
+
+        bf16* k_cache = bufs.global_k_ptr();
+        bf16* v_cache = bufs.global_v_ptr();
+
+        gemma4_12b_kvbfp::unpack_prefill_global_prefix(
+            cache, k_cache, v_cache, max_l,
+            static_cast<uint32_t>(shape.L_begin),
+            static_cast<uint32_t>(_DK), static_cast<uint32_t>(_DV));
+
         memcpy(k_cache + (size_t)shape.L_begin * _DK, bufs.k.data(),
                (size_t)shape.L * _DK * sizeof(bf16));
         memcpy(v_cache + (size_t)shape.L_begin * _DV, bufs.v.data(),
                (size_t)shape.L * _DV * sizeof(bf16));
 
-        cache.sync_to_device();
+        if (bufs.global_rows > shape.L_end) {
+            memset(k_cache + (size_t)shape.L_end * _DK, 0,
+                   (size_t)(bufs.global_rows - shape.L_end) * _DK * sizeof(bf16));
+            memset(v_cache + (size_t)shape.L_end * _DV, 0,
+                   (size_t)(bufs.global_rows - shape.L_end) * _DV * sizeof(bf16));
+        }
+        gemma4_12b_scratch_push(bufs.global_kv);
 
-        //!< extract the block fix-up's inputs before the standard attention runs. It reads
-        //!< the cache through the host mapping, which the sync above has just made
-        //!< coherent, and the attention never writes k or v.
-        //!<
-        //!< The row count is what decides whether the fix-up goes to attn_global_image: the
-        //!< overlay reads this very cache, so its capacity is the constraint. It is derived
-        //!< from what the layer owns right now, like the V base above, and never from a
-        //!< MAX_L captured at build time.
-        const int cache_rows = (int)(cache.size() / 2 / (size_t)_DK);
+        gemma4_12b_kvbfp::pack_and_sync_global_cache(
+            bufs.k.data(), bufs.v.data(), cache, max_l,
+            static_cast<uint32_t>(shape.L_begin), static_cast<uint32_t>(shape.L),
+            static_cast<uint32_t>(_DK), static_cast<uint32_t>(_DV));
+
+        const int cache_rows = bufs.global_rows;
         _stage_vision_blocks(shape, k_cache, v_cache, 0, shape.L_end, /*window*/ 0, cache_rows);
 
-        if (!_attend_global_npu(shape, cache)) {
+        if (!_attend_global_npu(shape, bufs.global_kv)) {
             gemma4_12b_cpu::attention(bufs.attn.data(), bufs.q.data(), k_cache, v_cache,
                                       shape.L, shape.L_end, num_attn_heads, num_kv_heads, _DH,
                                       shape.L_begin, /*kv_pos_begin*/ 0, /*window*/ 0,
@@ -1582,9 +1622,7 @@ struct gemma4_12b_mm_attn_block {
             gemma4_12b_scratch_push(bufs.attn);
         }
 
-        //!< the standard attention has finished with the cache, so the image run is free to
-        //!< read it -- the same buffer, unmodified since the sync above
-        _patch_vision_blocks(shape, /*window*/ 0, &cache);
+        _patch_vision_blocks(shape, /*window*/ 0, &bufs.global_kv);
     }
 
     /// \brief Run the sliding window prefill attention on the array, if it is compiled in

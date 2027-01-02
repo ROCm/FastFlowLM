@@ -45,6 +45,19 @@ class kv_memtile(AIE_MT_IP):
         self.slots.append((bufs, locks, (k_order, v_order), lc * row))
         return s
 
+    def add_kvbfp(self, name: str, block_bytes: int) -> int:
+        """A kvbfp pair reading raw 8-token blocks on two independent channels (no transpose)."""
+        s = len(self.slots)
+        assert s < 3, "a memtile has 6 S2MM / MM2S channels"
+        mem_ty = np.ndarray[(block_bytes,), np.dtype[np.uint8]]
+        bufs = [[aie.buffer(self.mt, mem_ty, name = f"{name}_{kv}_mem_buffer_{p}_{self.mt_row}_{self.mt_col}") for p in range(2)]
+                for kv in ("s0", "s1")]
+        locks = [(aie.lock(self.mt, lock_id = 4 * s + 2 * i, init = 2), aie.lock(self.mt, lock_id = 4 * s + 2 * i + 1, init = 0))
+                 for i in range(2)]
+        comment_print(f"kv_memtile ({self.mt_row}, {self.mt_col}) slot {s}: {name} kvbfp, {block_bytes} B/block")
+        self.slots.append((bufs, locks, (None, None), None))
+        return s
+
     def __call__(self):
         pass
 

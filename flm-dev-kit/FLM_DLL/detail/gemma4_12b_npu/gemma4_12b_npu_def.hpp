@@ -20,6 +20,7 @@
 #include "weight_desc.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "models/gemma4_12b/gemma4_12b_npu.hpp"
+#include "gemma4_12b_kvbfp.hpp"
 
 /// minimum tail padding (in bf16 elements) of the rope/rms buffer, kept in sync
 /// with gemma4_12b_npu_sequence.hpp.
@@ -197,10 +198,12 @@ struct gemma4_12b_desc {
         return get_layer_scale_offset(type) + MIN_BF16_PAD;
     }
     /// \brief kv cache size of one layer, in bf16 elements.
-    /// \note Sliding layers only ever keep `sliding_window` positions.
+    /// \note Global layers store packed 8-bit block-float (kvbfp) 8-token blocks;
+    ///       sliding layers keep `sliding_window` bf16 positions.
     inline size_t get_kv_cache_size(gemma4_12b_layer_type_t type, uint32_t MAX_L) const {
-        return is_global_layer(type) ? (size_t)MAX_L * (DK + DV)
-                                     : (size_t)sliding_window * (SWA_DK + SWA_DV);
+        return is_global_layer(type)
+            ? gemma4_12b_kvbfp::cache_bf16_elems(MAX_L, num_kv_heads)
+            : (size_t)sliding_window * (SWA_DK + SWA_DV);
     }
     inline size_t get_lm_head_w_size() {
         return get_quantization_byte_size((size_t)vocab_size_padded * D, lm_head.dtype);
