@@ -4,6 +4,7 @@
 /// \file modeling_bert_embedding.cpp
 /// \brief Bert_Embedding frontend implementation with multi-text batch packing.
 #include "AutoEmbeddingModel/modeling_bert_embedding.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,7 +24,10 @@ void Bert_Embedding::load_model(std::string model_path, json model_info, bool en
         cls_token_id = static_cast<int>(this->lm_config->get<uint32_t>("cls_token_id", 101));
         sep_token_id = static_cast<int>(this->lm_config->get<uint32_t>("sep_token_id", 102));
         pad_token_id = static_cast<int>(this->lm_config->get<uint32_t>("pad_token_id", 0));
-        max_tokens = static_cast<size_t>(engine ? engine->max_input_tokens() : 512);
+        const size_t engine_max = static_cast<size_t>(engine ? engine->max_input_tokens() : 512);
+        const size_t cfg_max = static_cast<size_t>(
+            this->lm_config->get<uint32_t>("max_seq_length", static_cast<uint32_t>(engine_max)));
+        max_tokens = std::min(engine_max, cfg_max > 0 ? cfg_max : engine_max);
     }
 }
 

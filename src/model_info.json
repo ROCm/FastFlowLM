@@ -6620,8 +6620,8 @@
     "all-minilm:l6-v2": [
         {
             "path": "config.json",
-            "size": 732,
-            "oid": "2db0b70977366ebb669a6724d60dbac5c38c108a"
+            "size": 803,
+            "oid": "a0e0a2a77dfb7c0ed281d3a22f193b097f889a9f"
         },
         {
             "path": "model.q4nx",

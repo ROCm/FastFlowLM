@@ -19,7 +19,7 @@ Latest results for **BERT Embeddings** (`all-minilm:l6-v2`, `bge-small:en-v1.5`,
 
 | **Model** | **Dims** | **56 tok** | **110 tok** | **218 tok** | **434 tok** | **32-text batch** |
 |---|---:|---:|---:|---:|---:|---:|
-| `all-minilm:l6-v2` | 384 | 2.04 ms | 2.23 ms | 2.50 ms | 5.90 ms | 2,717 texts/s |
+| `all-minilm:l6-v2` | 384 | 2.04 ms | 2.23 ms | 2.50 ms | — (max 256) | 2,717 texts/s |
 | `bge-small:en-v1.5` | 384 | 3.55 ms | 3.37 ms | 3.28 ms | 9.38 ms | 2,800 texts/s |
 | `bge-base:en-v1.5` | 768 | 7.93 ms | 7.54 ms | 40.37 ms | 41.31 ms | 775 texts/s |
 

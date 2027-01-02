@@ -243,7 +243,23 @@ def main() -> None:
     ap.add_argument("--pooling", choices=["cls", "mean"], default=None, help="Override pooling mode")
     args = ap.parse_args()
 
+    for req_file in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        if not (args.hf_dir / req_file).is_file():
+            raise SystemExit(f"Missing required file {req_file} in {args.hf_dir}")
+
     cfg = json.loads((args.hf_dir / "config.json").read_text(encoding="utf-8"))
+    model_type = cfg.get("model_type", "")
+    if model_type != "bert":
+        raise SystemExit(f"Unsupported model_type={model_type!r} (expected 'bert')")
+    hidden_act = cfg.get("hidden_act", "gelu")
+    if hidden_act != "gelu":
+        raise SystemExit(f"Unsupported hidden_act={hidden_act!r} (expected 'gelu')")
+    max_pos = int(cfg.get("max_position_embeddings", 512))
+    if max_pos != 512:
+        raise SystemExit(f"Unsupported max_position_embeddings={max_pos} (expected 512)")
+    ln_eps = float(cfg.get("layer_norm_eps", 1e-12))
+    if not (1e-13 <= ln_eps <= 1e-5):
+        raise SystemExit(f"Unsupported layer_norm_eps={ln_eps} (expected BERT ~1e-12..1e-5)")
     d = int(cfg["hidden_size"])
     layers = int(cfg["num_hidden_layers"])
     heads = int(cfg["num_attention_heads"])
@@ -272,11 +288,15 @@ def main() -> None:
     cfg["normalize_embeddings"] = True
     cfg["flm_version"] = FLM_VERSION
     cfg["flm_format"] = "bert_fused_int8"
+    sb_cfg = args.hf_dir / "sentence_bert_config.json"
+    if sb_cfg.is_file():
+        sb = json.loads(sb_cfg.read_text(encoding="utf-8"))
+        if isinstance(sb.get("max_seq_length"), int) and sb["max_seq_length"] > 0:
+            cfg["max_seq_length"] = min(max_pos, sb["max_seq_length"])
+    cfg.setdefault("cls_token_id", 101)
+    cfg.setdefault("sep_token_id", 102)
+    cfg.setdefault("pad_token_id", 0)
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-
-    for req_file in ("tokenizer.json", "tokenizer_config.json"):
-        if not (args.hf_dir / req_file).is_file():
-            raise SystemExit(f"Missing required tokenizer file {req_file} in {args.hf_dir}")
 
     for fname in ("tokenizer_config.json", "vocab.txt", "special_tokens_map.json"):
         src = args.hf_dir / fname

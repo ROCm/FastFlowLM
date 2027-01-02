@@ -2681,7 +2681,7 @@
                     "tokenizer.json",
                     "tokenizer_config.json"
                 ],
-                "default_context_length": 512,
+                "default_context_length": 256,
                 "details": {
                     "format": "NPU2",
                     "family": "bert-embed",
