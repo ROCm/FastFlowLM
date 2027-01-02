@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-FLM_VERSION = "1.0.19"
+FLM_VERSION = "1.0.18"
 F32 = np.float32
 PACKET = 4096
 GROUPS = 4

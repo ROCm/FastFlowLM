@@ -10,7 +10,7 @@ nav_order: 29
 Latest results for **BERT Embeddings** (`all-minilm:l6-v2`, `bge-small:en-v1.5`, `bge-base:en-v1.5`) on NPU with FastFlowLM (FLM).
 
 > **Note:**
-> - **Test system:** AMD Ryzen™ AI MAX+ 395 (Strix Halo, XRT), FLM **v1.0.19** (pre-release build), default NPU power mode.
+> - **Test system:** AMD Ryzen™ AI MAX+ 395 (Strix Halo, XRT), FLM **v1.0.18** (pre-release build), default NPU power mode.
 > - End-to-end median HTTP latency via `POST /v1/embeddings`. Short text = 63 tokens; 32-text batch averages 17 tokens/text.
 
 ---

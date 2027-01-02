@@ -18,7 +18,7 @@ FastFlowLM includes a fused single-dispatch INT8 BERT encoder on AMD Ryzen™ AI
 - **Type:** Text Embedding (L2-normalized, multi-text batch packing)
 - **Quantization:** Row-wise INT8 weights with BF16 scales + FP32 LayerNorm/biases
 - **Max Input Size:** 512 tokens (including `[CLS]` and `[SEP]`)
-- **Requires FLM >= v1.0.19**
+- **Requires FLM >= v1.0.18**
 
 ### Server Mode
 

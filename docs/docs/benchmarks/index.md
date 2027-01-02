@@ -44,7 +44,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Qwen3-TTS](qwen3-tts_results/) (FLM v1.0.18 or later)
 - [Qwen3-Reranker](qwen3-reranker_results/) (FLM v1.0.17 or later)
 - [EmbeddingGemma 2](embed-gemma2_results/) (FLM v1.0.17 or later)
-- [BERT Embeddings (BGE & MiniLM)](bert-embeddings_results/) (FLM v1.0.19 or later)
+- [BERT Embeddings (BGE & MiniLM)](bert-embeddings_results/) (FLM v1.0.18 or later)
 - [Sweep Next-Edit](sweep-next-edit_results/) (FLM v1.0.17 or later)
 - [Inkling](inkling_results/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 - [Bonsai](bonsai_results/) (`bonsai:8b` FLM v1.0.17 or later; `bonsai2.5:27b` FLM v1.0.18 or later)
