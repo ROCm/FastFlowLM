@@ -1514,8 +1514,9 @@ struct gemma4_12b_mm_attn_block {
         //!< last query row, which sits past L_end whenever L is not a multiple of 128.
         //!< The causal mask drops every one of those rows, but the dma still reads them,
         //!< so they have to be inside the cache.
+        static constexpr int max_overlay_kv_rows = 1024 * 128;
         const int kv_end = (shape.L_begin + shape.L_attn + 127) / 128 * 128;
-        if (kv_end > kv_rows) {
+        if (kv_end > kv_rows || kv_end > max_overlay_kv_rows) {
             //!< only reachable within 128 rows of the context cap; the host kernel reads
             //!< exactly L_end rows and has no such tail
             DEBUG_BLOCK(1,

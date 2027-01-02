@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #endif
 #include "buffer.hpp"
+#include "gemma4_moe_prefill_ops.hpp"
 #include "typedef.hpp"
 #include "utils/hybrid_state.hpp"
 
@@ -286,17 +287,27 @@ inline void unpack_prefill_global_prefix(
     const uint32_t dh = DH_GLOBAL;
     const uint32_t num_kv_heads = static_cast<uint32_t>(DK) / dh;
     const size_t hbytes = head_stride_bytes(max_l);
+#if defined(FLM_USE_HRX)
+    // Full sync clears HRX dev_dirty once so later prefill chunks do not
+    // invalidate newly packed rows whose range flushes are deferred until decode.
+    decoding_cache.sync_from_device();
+#else
     const size_t sync_blks = (static_cast<size_t>(L_begin) + BLOCK_TOKENS - 1) / BLOCK_TOKENS;
     for (uint32_t h = 0; h < num_kv_heads; ++h) {
         sync_buf_from_device(decoding_cache, h * hbytes, sync_blks * BLOCK_BYTES);
     }
-    #pragma omp parallel for schedule(static) if(L_begin >= 64)
-    for (int64_t p = 0; p < static_cast<int64_t>(L_begin); ++p) {
+#endif
+    auto unpack_one = [&](int p) {
         unpack_token(
             decoding_cache.data(), max_l, num_kv_heads, dh, static_cast<size_t>(p),
             prefill_k + static_cast<size_t>(p) * DK,
             prefill_v + static_cast<size_t>(p) * DV
         );
+    };
+    if (L_begin >= 64) {
+        gemma4_moe_cpu::for_rows(0, static_cast<int>(L_begin), unpack_one);
+    } else {
+        for (int p = 0; p < static_cast<int>(L_begin); ++p) unpack_one(p);
     }
 }
 
@@ -320,6 +331,11 @@ inline void pack_and_sync_global_cache(
     const uint32_t blk_end   = (L_end + BLOCK_TOKENS - 1) / BLOCK_TOKENS;
     const uint32_t n_blks    = blk_end - blk_first;
 
+#if defined(FLM_USE_HRX)
+    // Clear dev_dirty before host-packing so deferred range flushes are not
+    // invalidated by a subsequent prefill chunk's prefix read on HRX.
+    decoding_cache.sync_from_device();
+#else
     if ((L_begin % BLOCK_TOKENS) != 0) {
         for (uint32_t h = 0; h < num_kv_heads; ++h) {
             sync_buf_from_device(
@@ -329,9 +345,9 @@ inline void pack_and_sync_global_cache(
             );
         }
     }
+#endif
 
-    #pragma omp parallel for schedule(static) if(n_blks >= 8)
-    for (int64_t bi = 0; bi < static_cast<int64_t>(n_blks); ++bi) {
+    auto pack_blk = [&](int bi) {
         const uint32_t b = blk_first + static_cast<uint32_t>(bi);
         for (uint32_t s = 0; s < BLOCK_TOKENS; ++s) {
             const uint32_t pos = b * BLOCK_TOKENS + s;
@@ -348,6 +364,11 @@ inline void pack_and_sync_global_cache(
                 }
             }
         }
+    };
+    if (n_blks >= 8) {
+        gemma4_moe_cpu::for_rows(0, static_cast<int>(n_blks), pack_blk);
+    } else {
+        for (int bi = 0; bi < static_cast<int>(n_blks); ++bi) pack_blk(bi);
     }
 
     for (uint32_t h = 0; h < num_kv_heads; ++h) {
