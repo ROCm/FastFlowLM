@@ -321,13 +321,22 @@ ModelDownloader::ModelStatus ModelDownloader::check_model_compatibility(const st
     };
     const auto local = triplet(flm_version), required = triplet(flm_min_version), runtime = triplet(__FLM_VERSION__);
     if (!required || !runtime) return ModelStatus::Incompatible;
-    if (!local) return ModelStatus::Outdated; // an ordinary pull can repair the local config
-    if (*local > *runtime) {
+    if (*required > *runtime) {
         if (!sub_process_mode) {
-            header_print("WARNING", "Local model " + model_tag + " version: " + flm_version + " > " + __FLM_VERSION__);
+            header_print("WARNING", "Model " + model_tag + " requires FLM " + flm_min_version + " > " + __FLM_VERSION__);
             header_print("WARNING", "Please update FLM to the latest version.");
         }
         return ModelStatus::Incompatible;
+    }
+    if (!local) return ModelStatus::Outdated; // an ordinary pull can repair the local config
+    if (*local > *runtime) {
+        // The catalog floor (flm_min_version) fits this runtime, so a newer local
+        // config.json is a stale/republished package rather than an unsupported model.
+        if (!sub_process_mode) {
+            header_print("WARNING", "Local model " + model_tag + " version: " + flm_version + " > " + __FLM_VERSION__ +
+                         " (catalog requires " + flm_min_version + "); marking outdated for refresh.");
+        }
+        return ModelStatus::Outdated;
     }
     if (*local < *required) {
         if (!sub_process_mode) {
@@ -370,8 +379,8 @@ std::string ModelDownloader::preview_pull(const std::string& model_tag, bool use
         const auto path = supported_models.get_model_path(resolved);
         const auto status = own_model_status(resolved, /*sub_process_mode=*/true, /*fast_check=*/true);
         plan << resolved << ":\n";
-        if (status == ModelStatus::Incompatible) {
-            // A pull leaves files made for a newer FastFlowLM alone and goes on.
+        if (status == ModelStatus::Incompatible && !force) {
+            // A non-forced pull leaves files made for a newer FastFlowLM alone and goes on.
             plan << "  keep installed files: they need a newer FastFlowLM, so pull downloads nothing\n";
             return;
         }
@@ -454,7 +463,8 @@ bool ModelDownloader::pull_own_model(const std::string& model_tag, bool use_mode
             case ModelStatus::Outdated:
                 break;
             case ModelStatus::Incompatible:
-                return true;
+                if (!force_redownload) return true;
+                break;
         }
         
         // Get missing files

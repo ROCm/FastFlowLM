@@ -608,7 +608,8 @@ struct BaseModelFixture {
     }
 
     explicit BaseModelFixture(std::string_view name, bool with_hf_sources = true,
-                              nlohmann::json dependant_overrides = nlohmann::json::object())
+                              nlohmann::json dependant_overrides = nlohmann::json::object(),
+                              std::string base_min_version = "1.0.3")
         : root(TempDirectory(name)) {
         const std::string base_config = ConfigWithVersion("qwen3", "1.0.3");
         const std::string dep_config = ConfigWithVersion("dflash", "1.0.3");
@@ -639,7 +640,7 @@ struct BaseModelFixture {
                     {"url", FileUrl(root / "hf" / "base" / "resolve")},
                     {"ms_url", FileUrl(root / "ms" / "base" / "resolve")},
                     {"file_url", "https://example.invalid/api"},
-                    {"flm_min_version", "1.0.3"},
+                    {"flm_min_version", base_min_version},
                     {"details", {{"family", "qwen3"}}},
                     {"files", {"config.json", "main.bin"}}}}}},
                 {"dep-model", {{"1b", dependant}}}}}};
@@ -680,8 +681,17 @@ void TestInvalidPackageVersionIsNotInstalled() {
     }
     TEST_REQUIRE(downloader.pull_model(kBaseTag));
     TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Ready);
+    // Local config newer than runtime when catalog floor fits runtime is Outdated (repairable by pull).
     fixture.InstallBase("99999999999999.0.0");
-    TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Incompatible);
+    TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Outdated);
+    TEST_REQUIRE(downloader.pull_model(kBaseTag));
+    TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Ready);
+    // Catalog floor newer than runtime is Incompatible.
+    BaseModelFixture incompat_fixture("incompatible-catalog-version", true, nlohmann::json::object(), "99999999999999.0.0");
+    incompat_fixture.InstallBase("99999999999999.0.0");
+    ModelDownloader incompat_downloader(incompat_fixture.models);
+    TEST_REQUIRE(incompat_downloader.is_model_downloaded(kBaseTag, true, true) ==
+                 ModelDownloader::ModelStatus::Incompatible);
 }
 
 /// \brief run f with std::cout captured
@@ -762,19 +772,37 @@ void TestForcedPreviewKeepsPartFiles() {
 }
 
 void TestPreviewMatchesPullOnIncompatibleAndOutdatedPackages() {
+    // A non-forced pull skips a base whose catalog floor requires a newer FastFlowLM, and still pulls the tag.
+    {
+        BaseModelFixture fixture("dry-run-incompatible", true, nlohmann::json::object(), "9.9.9");
+        ModelDownloader downloader(fixture.models);
+        const auto own_bytes = fs::file_size(fixture.root / "hf/dep/resolve/config.json") + 13;
+        fixture.InstallBase("9.9.9");
+        const auto plan = downloader.preview_pull(kDependantTag);
+        RequireContains(plan, "keep installed files");
+        RequireContains(plan, "Total download: " + std::to_string(own_bytes) + " B");
+        bool pulled = false;
+        Captured([&] { pulled = downloader.pull_model(kDependantTag); });
+        TEST_REQUIRE(pulled);
+        TEST_REQUIRE(Read(fixture.base_path() / "config.json") == ConfigWithVersion("qwen3", "9.9.9"));
+        TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin") == "draft-weights");
+        // Forced pull replaces even an Incompatible package.
+        RequireContains(downloader.preview_pull(kBaseTag, false, true), "download config.json");
+        Captured([&] { pulled = downloader.pull_model(kBaseTag, false, true); });
+        TEST_REQUIRE(pulled);
+        TEST_REQUIRE(Read(fixture.base_path() / "config.json") == ConfigWithVersion("qwen3", "1.0.3"));
+    }
+    // Stale local config newer than runtime when catalog floor fits runtime is repaired by a normal pull.
     BaseModelFixture fixture("dry-run-status");
     ModelDownloader downloader(fixture.models);
-    const auto own_bytes = fs::file_size(fixture.root / "hf/dep/resolve/config.json") + 13;
-    // A pull skips a base made for a newer FastFlowLM and still pulls the tag.
     fixture.InstallBase("9.9.9");
-    const auto plan = downloader.preview_pull(kDependantTag);
-    RequireContains(plan, "keep installed files");
-    RequireContains(plan, "Total download: " + std::to_string(own_bytes) + " B");
+    const auto stale = downloader.preview_pull(kBaseTag);
+    RequireContains(stale, "download config.json");
+    RequireContains(stale, "reuse main.bin");
     bool pulled = false;
-    Captured([&] { pulled = downloader.pull_model(kDependantTag); });
+    Captured([&] { pulled = downloader.pull_model(kBaseTag); });
     TEST_REQUIRE(pulled);
-    TEST_REQUIRE(Read(fixture.base_path() / "config.json") == ConfigWithVersion("qwen3", "9.9.9"));
-    TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin") == "draft-weights");
+    TEST_REQUIRE(Read(fixture.base_path() / "config.json") == ConfigWithVersion("qwen3", "1.0.3"));
     // An outdated base under --modelscope: the stale config is fetched again, the weights are kept.
     fixture.InstallBase("1.0.2");
     const auto outdated = downloader.preview_pull(kBaseTag, true);
