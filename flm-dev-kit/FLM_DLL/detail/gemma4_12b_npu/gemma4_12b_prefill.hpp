@@ -1517,8 +1517,13 @@ struct gemma4_12b_mm_attn_block {
         static constexpr int max_overlay_kv_rows = 1024 * 128;
         const int kv_end = (shape.L_begin + shape.L_attn + 127) / 128 * 128;
         if (kv_end > kv_rows || kv_end > max_overlay_kv_rows) {
-            //!< only reachable within 128 rows of the context cap; the host kernel reads
-            //!< exactly L_end rows and has no such tail
+            if (kv_end > max_overlay_kv_rows) {
+                header_print("warning", "gemma4_12b global prefill: kv tail read (" + std::to_string(kv_end)
+                             + " rows) exceeds the NPU overlay limit (" + std::to_string(max_overlay_kv_rows)
+                             + " rows); falling back to slow CPU attention");
+            }
+            //!< only reachable within 128 rows of the context cap or when --ctx-len > 131072;
+            //!< the host kernel reads exactly L_end rows and has no such tail
             DEBUG_BLOCK(1,
             header_print("info", "global attention: kv tail read to " + std::to_string(kv_end)
                          + " exceeds the " + std::to_string(kv_rows)
