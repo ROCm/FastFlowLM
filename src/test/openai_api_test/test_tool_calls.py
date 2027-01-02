@@ -129,7 +129,8 @@ def required_stream(api: Api) -> None:
 @case(tier="core")
 def required_even_when_off_topic(api: Api) -> None:
     """required forces a call even when the prompt does not need a tool."""
-    expect_calls(api.ok(api.body(user("Tell me a joke about cats."), tools=WEATHER_TOOLS, tool_choice="required")),
+    expect_calls(api.ok(api.body(user("Tell me a joke about cats."), tools=WEATHER_TOOLS,
+                                 tool_choice="required", parallel_tool_calls=False)),
                  WEATHER_TOOLS)
 
 
