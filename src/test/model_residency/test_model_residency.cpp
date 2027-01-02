@@ -171,6 +171,127 @@ int main() {
     catch (const std::bad_alloc&) { failed = true; }
     if (!(failed && tries == 2 && evictions == 1)) return 7;
 
+
+    // Hardware contexts: the Linux/XRT text of a refused context, and nothing else, starts a retry.
+    const std::string refused = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22): Invalid argument";
+    if (!hw_contexts_exhausted(refused) || hw_contexts_exhausted("std::bad_alloc") || hw_contexts_exhausted("")) return 30;
+    // the same ioctl failing for another reason is not a full device: nothing is unloaded for it
+    const std::string no_device = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-19): No such device";
+    const std::string no_memory = "DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-12): Cannot allocate memory";
+    if (hw_contexts_exhausted(no_device) || hw_contexts_exhausted(no_memory)) return 31;
+    if (explain_load_failure(no_device) != no_device) return 32;
+    if (explain_load_failure("bad package") != "bad package") return 33;
+    if (explain_load_failure(refused).find(refused) != 0 ||
+        explain_load_failure(refused).find("out of hardware contexts") == std::string::npos) return 34;
+    // Two idle sidecars: the load succeeds once both are gone, and each is released once.
+    int idle = 2, released = 0;
+    tries = 0;
+    auto release = [&] { if (!idle) return false; --idle; ++released; return true; };
+    auto needs_both = [&] { ++tries; if (idle) throw std::runtime_error(refused); return 9; };
+    if (load_with_context_retry(needs_both, release) != 9 || tries != 3 || released != 2) return 35;
+    // Nothing left to release: the refusal reaches the caller as it was.
+    tries = released = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::runtime_error(refused); }, release); }
+    catch (const std::runtime_error& e) { failed = e.what() == refused; }
+    if (!failed || tries != 1 || released) return 36;
+    // Any other failure releases nothing.
+    idle = 2;
+    tries = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::logic_error("bad package"); }, release); }
+    catch (const std::logic_error&) { failed = true; }
+    if (!failed || tries != 1 || released || idle != 2) return 37;
+    tries = 0;
+    failed = false;
+    try { load_with_context_retry([&]() -> int { ++tries; throw std::runtime_error(no_device); }, release); }
+    catch (const std::runtime_error& e) { failed = e.what() == no_device; }
+    if (!failed || tries != 1 || released || idle != 2) return 38;
+    // A load that fits releases nothing.
+    if (load_with_context_retry([] { return 3; }, release) != 3 || released) return 39;
+
+    // Sidecar context state machine: lend vs unload, parked take-back, failure keeps state, and alternation.
+    {
+        bool emb_loaded = true, emb_parked = false, emb_released = false;
+        bool asr_loaded = true, asr_parked = false, asr_released = false;
+        int emb_unloads = 0, asr_unloads = 0, emb_acquires = 0, asr_acquires = 0, asr_reloads = 0;
+
+        // Lendable embedding sidecar parks without unloading; calling again while parked is a no-op.
+        if (yield_sidecar(emb_loaded, emb_parked, emb_released, [] { return true; }, [&] { emb_loaded = false; ++emb_unloads; }) != SidecarAction::Lent) return 40;
+        if (!emb_loaded || !emb_parked || emb_released || emb_unloads != 0) return 41;
+        if (yield_sidecar(emb_loaded, emb_parked, emb_released, [] { return true; }, [&] { emb_loaded = false; ++emb_unloads; }) != SidecarAction::None) return 42;
+
+        // Non-lendable ASR sidecar falls back to unloading and marks released=true; calling again while unloaded is a no-op.
+        if (yield_sidecar(asr_loaded, asr_parked, asr_released, [] { return false; }, [&] { asr_loaded = false; ++asr_unloads; }) != SidecarAction::Unloaded) return 43;
+        if (asr_loaded || asr_parked || !asr_released || asr_unloads != 1) return 44;
+        if (yield_sidecar(asr_loaded, asr_parked, asr_released, [] { return false; }, [&] { asr_loaded = false; ++asr_unloads; }) != SidecarAction::None) return 45;
+
+        // Restoring an unloaded ASR sidecar invokes reload() and clears released only on success.
+        bool reload_fail = true;
+        failed = false;
+        try {
+            restore_sidecar(asr_parked, asr_released,
+                [&] { ++asr_acquires; },
+                [&] { ++asr_reloads; if (reload_fail) throw std::runtime_error(refused); asr_loaded = true; },
+                [] { return false; });
+        } catch (const std::runtime_error&) { failed = true; }
+        if (!failed || !asr_released || asr_loaded || asr_reloads != 1 || asr_acquires != 0) return 46;
+        reload_fail = false;
+        restore_sidecar(asr_parked, asr_released,
+            [&] { ++asr_acquires; },
+            [&] { ++asr_reloads; asr_loaded = true; },
+            [] { return false; });
+        if (asr_released || !asr_loaded || asr_reloads != 2 || asr_acquires != 0) return 47;
+
+        // Restoring a parked embedding sidecar borrows contexts from the idle ASR sidecar and clears parked.
+        // If borrowing fails, parked remains true so a later request retries.
+        bool external_full = true;
+        failed = false;
+        try {
+            restore_sidecar(emb_parked, emb_released,
+                [&] { ++emb_acquires; if (external_full || !asr_parked) throw std::runtime_error(refused); },
+                [] {},
+                [&] { return yield_sidecar(asr_loaded, asr_parked, asr_released, [] { return true; }, [] {}) != SidecarAction::None; });
+        } catch (const std::runtime_error&) { failed = true; }
+        if (!failed || !emb_parked || !asr_parked || emb_acquires != 2) return 48;
+
+        // Once the external holder clears, embedding reacquires cleanly; then ASR takes back by parking embedding.
+        external_full = false;
+        restore_sidecar(emb_parked, emb_released,
+            [&] { ++emb_acquires; if (!asr_parked) throw std::runtime_error(refused); },
+            [] {},
+            [&] { return yield_sidecar(asr_loaded, asr_parked, asr_released, [] { return true; }, [] {}) != SidecarAction::None; });
+        if (emb_parked || !asr_parked || emb_acquires != 3) return 49;
+
+        restore_sidecar(asr_parked, asr_released,
+            [&] { ++asr_acquires; if (!emb_parked) throw std::runtime_error(refused); },
+            [] {},
+            [&] { return yield_sidecar(emb_loaded, emb_parked, emb_released, [] { return true; }, [] {}) != SidecarAction::None; });
+        if (asr_parked || !emb_parked || asr_acquires != 2) return 50;
+    }
+
+    // Composition used by RestHandler::ensure_model_loaded:
+    // load_with_context_retry wrapping load_with_peer_retry with a dynamic peer check.
+    {
+        bool has_peer = true;
+        bool sidecar_loaded = true, sidecar_parked = false, sidecar_released = false;
+        int peer_evicts = 0, load_calls = 0;
+        const int result = load_with_context_retry([&] {
+            return load_with_peer_retry([&] {
+                ++load_calls;
+                if (has_peer) throw std::bad_alloc();
+                if (!sidecar_parked) throw std::runtime_error(refused);
+                return 77;
+            }, has_peer, [&] {
+                has_peer = false;
+                ++peer_evicts;
+            });
+        }, [&] {
+            return yield_sidecar(sidecar_loaded, sidecar_parked, sidecar_released, [] { return true; }, [] {}) != SidecarAction::None;
+        });
+        if (result != 77 || has_peer || peer_evicts != 1 || !sidecar_parked || load_calls != 3) return 51;
+    }
+
     // Unified production plan_load_eviction() checks (shared by ensure_model_loaded and collect_route_snapshot).
     {
         const SlotSnapshot empty_slot{};

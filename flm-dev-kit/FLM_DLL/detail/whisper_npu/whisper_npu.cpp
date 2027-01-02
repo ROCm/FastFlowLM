@@ -68,6 +68,23 @@ int whisper_npu::Impl::get_current_context_length(){
     return this->current_context_length;
 }
 
+void whisper_npu::Impl::release_contexts(){
+    this->encoder->release_contexts();
+    this->decoder->release_contexts();
+    this->lm_head->release_contexts();
+}
+
+void whisper_npu::Impl::acquire_contexts(){
+    try {
+        this->encoder->acquire_contexts();
+        this->decoder->acquire_contexts();
+        this->lm_head->acquire_contexts();
+    } catch (...) {
+        this->release_contexts();
+        throw;
+    }
+}
+
 ///@brief destructor of whisper_npu
 whisper_npu::Impl::~Impl() = default;
 /*
@@ -112,6 +129,14 @@ void whisper_npu::clear_context(){
 
 int whisper_npu::get_current_context_length(){
     return this->_impl->get_current_context_length();
+}
+
+void whisper_npu::release_contexts(){
+    this->_impl->release_contexts();
+}
+
+void whisper_npu::acquire_contexts(){
+    this->_impl->acquire_contexts();
 }
 
 whisper_npu::~whisper_npu(){

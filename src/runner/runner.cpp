@@ -8,6 +8,7 @@
 */
 #include "runner.hpp"
 #include "model_loader.hpp"
+#include "model_residency.hpp"
 #include "harmony_filter.hpp"
 #include "inkling_filter.hpp"
 #include "muse_filter.hpp"
@@ -81,7 +82,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
         report_load_time(load_started);
     }
     catch (const std::exception& e) {
-        header_print("ERROR", "Failed to load model: " + std::string(e.what()));
+        header_print("ERROR", "Failed to load model: " + flm::residency::explain_load_failure(e.what()));
         exit(EXIT_FAILURE);
     }
 
@@ -132,7 +133,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
                 this->whisper_engine->load_model(whisper_model_path, whisper_model_info, this->preemption);
             }
             catch (const std::exception& e) {
-                header_print("WARNING", "Failed to load ASR model: " + std::string(e.what()));
+                header_print("WARNING", "Failed to load ASR model: " + flm::residency::explain_load_failure(e.what()));
                 exit(EXIT_FAILURE);
             }
         }
@@ -495,7 +496,7 @@ void Runner::cmd_load(std::vector<std::string>& input_list) {
             report_load_time(load_started);
         }
         catch (const std::exception& e) {
-            header_print("ERROR", "Failed to load model: " + std::string(e.what()));
+            header_print("ERROR", "Failed to load model: " + flm::residency::explain_load_failure(e.what()));
             exit(EXIT_FAILURE);
         }
 

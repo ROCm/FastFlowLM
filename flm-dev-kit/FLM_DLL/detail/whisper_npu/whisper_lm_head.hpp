@@ -4,6 +4,7 @@
 #include "lm_config.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "npu_utils/npu_utils.hpp"
+#include "whisper_contexts.hpp"
 
 struct WhisperLMHead {
 public:
@@ -14,6 +15,8 @@ public:
     void sync_from_device();
     void execute();
     buffer<bf16> wait();
+    void release_contexts();
+    void acquire_contexts();
 
     static constexpr int lm_head_y_group_id = 3;
     static constexpr int lm_head_w_group_id = 4;
@@ -49,6 +52,7 @@ public:
     buffer<bf16> logits;
 
     void _generate_seq();
+    void _create_app();
 };
 
 WhisperLMHead::WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu) : config(config), npu(npu){
@@ -64,10 +68,7 @@ WhisperLMHead::WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu) : c
     // assert(a_block_size * blocks_per_row <= 1024);
     lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "whisper_head.xclbin"));
 
-    app = lm_head_app_manager->create_app();
-    if (!this->npu->is_preemption_enabled()){
-        lm_head_run = lm_head_app_manager->create_runlist();
-    }
+    _create_app();
 
     lm_head_x = app.create_bo_buffer<bf16>(hidden_size);
     lm_head_y = app.create_bo_buffer<bf16>(vocab_size_padded);
@@ -79,6 +80,30 @@ WhisperLMHead::WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu) : c
     _generate_seq();
 
     logits = buffer<bf16>(vocab_size);
+}
+
+void WhisperLMHead::_create_app(){
+    app = lm_head_app_manager->create_app();
+    if (!this->npu->is_preemption_enabled()){
+        lm_head_run = lm_head_app_manager->create_runlist();
+    }
+}
+
+void WhisperLMHead::release_contexts(){
+#ifndef FLM_USE_HRX
+    app = lm_head_app_manager->create_app();
+    final_run = flm_rt::run();
+    lm_head_run = flm_rt::runlist();
+    release_context(lm_head_app_manager);
+#endif
+}
+
+void WhisperLMHead::acquire_contexts(){
+#ifndef FLM_USE_HRX
+    acquire_context(lm_head_app_manager);
+    _create_app();
+    _generate_seq();
+#endif
 }
 
 void WhisperLMHead::_generate_seq(){

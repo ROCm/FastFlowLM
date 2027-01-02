@@ -2,10 +2,12 @@
 // Portions of this file consist of AI-generated content.
 
 #pragma once
+#include <array>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "whisper_params.hpp"
+#include "whisper_contexts.hpp"
 #include "tensor_2d.hpp"
 #include "modules/embedding.hpp"
 
@@ -603,6 +605,13 @@ private:
     }
 
     void prepare_proj(npu_sequence* seq, const uint32_t D_in, const uint32_t D_out, const uint32_t weight_offset);
+    /// the apps, all on the one xclbin
+    std::array<npu_app*, 10> apps() {
+        return {&proj_self_attn_qkv, &proj_self_attn_o, &proj_cross_attn_q, &proj_cross_attn_o, &self_attn_qkT,
+                &self_attn_sv, &cross_attn_qkT, &cross_attn_sv, &proj_up, &proj_down};
+    }
+    /// the sequences that do not change with the context length (forward() writes the others)
+    void prepare_proj_sequences();
     void prepare_qkt(npu_sequence* seq, const uint32_t L_padded, const uint32_t DK, const uint32_t L_MAX, const uint32_t m, const uint32_t k, const uint32_t batch_size, const uint32_t weight_offset);
     void prepare_sv(npu_sequence* seq, const uint32_t DV, const uint32_t L_MAX, const uint32_t L_padded, const uint32_t m, const uint32_t k, const uint32_t batch_size, const uint32_t weight_offset);
     inline int _ceil_to_multiple(int value, int multiple) {
@@ -681,6 +690,9 @@ public:
     void final_layernorm(buffer<bf16>& dest, buffer<bf16>& weight, buffer<bf16>& bias){
         apply_layernorm_f32(dest, residual_f32.data(), 1, weight, bias, 1e-5f);
     }
+
+    void release_contexts();
+    void acquire_contexts();
 
     void set_context_length(int context_length) {
         this->context_length = context_length;
