@@ -6591,6 +6591,84 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "bge-small:en-v1.5": [
+        {
+            "path": "config.json",
+            "size": 862,
+            "oid": "40897fc011315cbfc80142656ee77bac1e37ff8a"
+        },
+        {
+            "path": "model.q4nx",
+            "size": 76186568,
+            "oid": "d644b4ef8020f8f83942c9a9dc43eff22cf163d3",
+            "lfs": {
+                "oid": "a8f4c1e2a00cc6b2d57c3a838823d3253daf6806a82d656fb511fb9107609afb",
+                "size": 76186568
+            }
+        },
+        {
+            "path": "tokenizer.json",
+            "size": 717708,
+            "oid": "9e9b1ab51ddff1a13f9acf6ad0678a7d4037be6b"
+        },
+        {
+            "path": "tokenizer_config.json",
+            "size": 366,
+            "oid": "37fca74771bc76a8e01178ce3a6055a0995f8093"
+        }
+    ],
+    "all-minilm:l6-v2": [
+        {
+            "path": "config.json",
+            "size": 803,
+            "oid": "a0e0a2a77dfb7c0ed281d3a22f193b097f889a9f"
+        },
+        {
+            "path": "model.q4nx",
+            "size": 61932488,
+            "oid": "3489fb8e9690bc8a191cc1e071f077632154bce6",
+            "lfs": {
+                "oid": "f998fdbf2cfc62592813926523a8960dc61d2a5889a068a9279cd2331b140ad8",
+                "size": 61932488
+            }
+        },
+        {
+            "path": "tokenizer.json",
+            "size": 717708,
+            "oid": "06d74a94f8c8e424a89eb344e2b0cb31c8c5e855"
+        },
+        {
+            "path": "tokenizer_config.json",
+            "size": 350,
+            "oid": "c79f2b6a0cea6f4b564fed1938984bace9d30ff0"
+        }
+    ],
+    "bge-base:en-v1.5": [
+        {
+            "path": "config.json",
+            "size": 896,
+            "oid": "f0b973bced12813edf602df60c5cd8c47707238a"
+        },
+        {
+            "path": "model.q4nx",
+            "size": 208790984,
+            "oid": "5491d8bbdf1ac3838b03d145bd1158d419c91420",
+            "lfs": {
+                "oid": "c7ca1c8502ae25dd61de8e34369a88c640a479044f11f04b6ae11b4249874c6d",
+                "size": 208790984
+            }
+        },
+        {
+            "path": "tokenizer.json",
+            "size": 717708,
+            "oid": "9e9b1ab51ddff1a13f9acf6ad0678a7d4037be6b"
+        },
+        {
+            "path": "tokenizer_config.json",
+            "size": 366,
+            "oid": "37fca74771bc76a8e01178ce3a6055a0995f8093"
+        }
+    ],
     "embed-gemma2:740m": [
         {
             "type": "file",

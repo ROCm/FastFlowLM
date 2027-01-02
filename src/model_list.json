@@ -2635,6 +2635,96 @@
                 "footprint": 1.8
             }
         },
+        "bge-small": {
+            "en-v1.5": {
+                "model_kind": "embedding",
+                "supported_platforms": ["aie2p"],
+                "name": "BGE-Small-EN-v1.5-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/BGE-Small-EN-v1.5-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/BGE-Small-EN-v1.5-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/BGE-Small-EN-v1.5-NPU2",
+                "size": 76000000,
+                "flm_min_version": "1.0.18",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 512,
+                "details": {
+                    "format": "NPU2",
+                    "family": "bert-embed",
+                    "think": false,
+                    "parameter_size": "33M",
+                    "quantization_level": "INT8"
+                },
+                "label": [
+                    "embeddings"
+                ],
+                "footprint": 0.15
+            }
+        },
+        "all-minilm": {
+            "l6-v2": {
+                "model_kind": "embedding",
+                "supported_platforms": ["aie2p"],
+                "name": "All-MiniLM-L6-v2-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/All-MiniLM-L6-v2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/All-MiniLM-L6-v2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/All-MiniLM-L6-v2-NPU2",
+                "size": 62000000,
+                "flm_min_version": "1.0.18",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 256,
+                "details": {
+                    "format": "NPU2",
+                    "family": "bert-embed",
+                    "think": false,
+                    "parameter_size": "22M",
+                    "quantization_level": "INT8"
+                },
+                "label": [
+                    "embeddings"
+                ],
+                "footprint": 0.12
+            }
+        },
+        "bge-base": {
+            "en-v1.5": {
+                "model_kind": "embedding",
+                "supported_platforms": ["aie2p"],
+                "name": "BGE-Base-EN-v1.5-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/BGE-Base-EN-v1.5-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/BGE-Base-EN-v1.5-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/BGE-Base-EN-v1.5-NPU2",
+                "size": 210000000,
+                "flm_min_version": "1.0.18",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 512,
+                "details": {
+                    "format": "NPU2",
+                    "family": "bert-embed",
+                    "think": false,
+                    "parameter_size": "109M",
+                    "quantization_level": "INT8"
+                },
+                "label": [
+                    "embeddings"
+                ],
+                "footprint": 0.35
+            }
+        },
         "d3": {
             "edge": {
                 "supported_platforms": ["aie2p"],

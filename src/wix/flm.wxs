@@ -157,6 +157,9 @@
       <Component Id="Comp_embedding_gemma2_npu.dll" Guid="*">
         <File Id="File_embedding_gemma2_npu.dll" Source="$(SourceDir)\embedding_gemma2_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_bert_embedding_npu.dll" Guid="*">
+        <File Id="File_bert_embedding_npu.dll" Source="$(SourceDir)\bert_embedding_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_d3_npu.dll" Guid="*">
         <File Id="File_d3_npu.dll" Source="$(SourceDir)\d3_npu.dll" KeyPath="yes" />
       </Component>

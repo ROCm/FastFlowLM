@@ -25,6 +25,111 @@
 # So does the MuseGlimmer_dense_decoding stanza.
 # The Sweep_Next_Edit_check_switches stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 # The EXAONE3_5_decoding stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
+# The BertFused_encoder stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
+
+[xclbins-BertFused_encoder_BERT_384_256/rtp_addresses.txt]
+RTP_depth_core_2_0 58560
+RTP_depth_core_2_1 58560
+RTP_depth_core_2_2 58560
+RTP_depth_core_2_3 58560
+RTP_depth_core_2_4 58560
+RTP_depth_core_2_5 58560
+RTP_depth_core_2_6 58560
+RTP_depth_core_2_7 58560
+RTP_depth_core_3_0 58560
+RTP_depth_core_3_1 58560
+RTP_depth_core_3_2 58560
+RTP_depth_core_3_3 58560
+RTP_depth_core_3_4 58560
+RTP_depth_core_3_5 58560
+RTP_depth_core_3_6 58560
+RTP_depth_core_3_7 58560
+RTP_depth_core_4_0 58560
+RTP_depth_core_4_1 58560
+RTP_depth_core_4_2 58560
+RTP_depth_core_4_3 58560
+RTP_depth_core_4_4 58560
+RTP_depth_core_4_5 58560
+RTP_depth_core_4_6 58560
+RTP_depth_core_4_7 58560
+RTP_depth_core_5_0 58560
+RTP_depth_core_5_1 58560
+RTP_depth_core_5_2 58560
+RTP_depth_core_5_3 58560
+RTP_depth_core_5_4 58560
+RTP_depth_core_5_5 58560
+RTP_depth_core_5_6 58560
+RTP_depth_core_5_7 58560
+
+[xclbins-BertFused_encoder_BERT_384_512/rtp_addresses.txt]
+RTP_depth_core_2_0 57024
+RTP_depth_core_2_1 57024
+RTP_depth_core_2_2 57024
+RTP_depth_core_2_3 57024
+RTP_depth_core_2_4 57024
+RTP_depth_core_2_5 57024
+RTP_depth_core_2_6 57024
+RTP_depth_core_2_7 57024
+RTP_depth_core_3_0 57024
+RTP_depth_core_3_1 57024
+RTP_depth_core_3_2 57024
+RTP_depth_core_3_3 57024
+RTP_depth_core_3_4 57024
+RTP_depth_core_3_5 57024
+RTP_depth_core_3_6 57024
+RTP_depth_core_3_7 57024
+RTP_depth_core_4_0 57024
+RTP_depth_core_4_1 57024
+RTP_depth_core_4_2 57024
+RTP_depth_core_4_3 57024
+RTP_depth_core_4_4 57024
+RTP_depth_core_4_5 57024
+RTP_depth_core_4_6 57024
+RTP_depth_core_4_7 57024
+RTP_depth_core_5_0 57024
+RTP_depth_core_5_1 57024
+RTP_depth_core_5_2 57024
+RTP_depth_core_5_3 57024
+RTP_depth_core_5_4 57024
+RTP_depth_core_5_5 57024
+RTP_depth_core_5_6 57024
+RTP_depth_core_5_7 57024
+
+[xclbins-BertFused_encoder_BERT_768_128/rtp_addresses.txt]
+RTP_depth_core_2_0 46912
+RTP_depth_core_2_1 46912
+RTP_depth_core_2_2 46912
+RTP_depth_core_2_3 46912
+RTP_depth_core_2_4 46912
+RTP_depth_core_2_5 46912
+RTP_depth_core_2_6 46912
+RTP_depth_core_2_7 46912
+RTP_depth_core_4_0 46912
+RTP_depth_core_4_1 46912
+RTP_depth_core_4_2 46912
+RTP_depth_core_4_3 46912
+RTP_depth_core_4_4 46912
+RTP_depth_core_4_5 46912
+RTP_depth_core_4_6 46912
+RTP_depth_core_4_7 46912
+
+[xclbins-BertFused_encoder_BERT_768_512/rtp_addresses.txt]
+RTP_depth_core_2_0 44864
+RTP_depth_core_2_1 44864
+RTP_depth_core_2_2 44864
+RTP_depth_core_2_3 44864
+RTP_depth_core_2_4 44864
+RTP_depth_core_2_5 44864
+RTP_depth_core_2_6 44864
+RTP_depth_core_2_7 44864
+RTP_depth_core_4_0 44864
+RTP_depth_core_4_1 44864
+RTP_depth_core_4_2 44864
+RTP_depth_core_4_3 44864
+RTP_depth_core_4_4 44864
+RTP_depth_core_4_5 44864
+RTP_depth_core_4_6 44864
+RTP_depth_core_4_7 44864
 
 [xclbins-Bonsai_decoding/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 39424

@@ -9,6 +9,17 @@
     "vision_common"
   ],
   "engines": {
+    "bert_embedding_npu": {
+      "families": [
+        "bert-embed"
+      ],
+      "models": [
+        "bge-small:en-v1.5",
+        "all-minilm:l6-v2",
+        "bge-base:en-v1.5"
+      ],
+      "uses": []
+    },
     "bonsai_npu": {
       "families": [
         "bonsai"

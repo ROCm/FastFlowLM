@@ -553,7 +553,9 @@ class Cli(unittest.TestCase):
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
             "src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp": {"embed-gemma2"},
             "src/include/AutoEmbeddingModel/modeling_embedding_gemma2.hpp": {"embed-gemma2"},
-            "src/common/AutoEmbeddingModel/auto_embedding_model.cpp": {"embed-gemma", "embed-gemma2"},
+            "src/common/AutoEmbeddingModel/modeling_bert_embedding.cpp": {"bert-embed"},
+            "src/include/AutoEmbeddingModel/modeling_bert_embedding.hpp": {"bert-embed"},
+            "src/common/AutoEmbeddingModel/auto_embedding_model.cpp": {"embed-gemma", "embed-gemma2", "bert-embed"},
             "src/lib/xrt/libembedding_gemma2_npu.so": engine_fams("embedding_gemma2_npu"),
             "src/include/models/embedding_gemma2/flm/aie2p/embedding_gemma2_npu.hpp":
                 engine_fams("embedding_gemma2_npu"),
@@ -2834,7 +2836,7 @@ class Decide(unittest.TestCase):
         chat, prefix_cache and api, and asr too when one has audio."""
         real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         for fams, want in (({"d1"}, {"decision"}), ({"d3"}, {"decision"}),
-                           ({"embed-gemma"}, {"embedding"}), ({"embed-gemma2"}, {"embedding"}),
+                           ({"embed-gemma"}, {"embedding"}), ({"embed-gemma2"}, {"embedding"}), ({"bert-embed"}, {"embedding"}),
                            ({"whisper-v3"}, {"asr"}),
                            ({"r2t2"}, {"asr"}), ({"cohere-transcribe2"}, {"asr"}),
                            ({"qwen3"}, {"chat", "prefix_cache", "api"}),
@@ -4007,6 +4009,7 @@ SNAPSHOT_ENGINES = {
     ("phi4",): ("phi4",),
     ("gemma_embedding",): ("embed-gemma",),
     ("embedding_gemma2",): ("embed-gemma2",),
+    ("bert_embedding",): ("bert-embed",),
     ("d3",): ("d3",),
     ("whisper",): ("whisper-v3", "whisper"),
     ("qwen3_asr", "qwen3_asr_stream"): ("r2t2",),
