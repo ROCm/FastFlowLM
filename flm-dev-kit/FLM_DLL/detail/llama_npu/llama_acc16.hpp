@@ -176,7 +176,7 @@ inline void swiglu_interleaved_and_pack_x_bf16(
     const uint32_t slabs = I / 512;
     const uint16_t* ug_u16 = reinterpret_cast<const uint16_t*>(up_gate);
     const __m512 vone = _mm512_set1_ps(1.0f);
-    const __m512 vneg = _mm512_set1_ps(-0.0f);
+    const __m512 vzero = _mm512_setzero_ps();
 
     #pragma omp parallel for schedule(static) if(ng >= 4)
     for (int g = 0; g < ng; g++) {
@@ -201,7 +201,7 @@ inline void swiglu_interleaved_and_pack_x_bf16(
                 for (uint32_t j = 0; j < 512; j += 16, d += 2 * TILE_BYTES) {
                     __m512 u = bf16_to_f32_16(up_p + j);
                     __m512 gv = bf16_to_f32_16(gate_p + j);
-                    __m512 neg_g = _mm512_xor_ps(gv, vneg);
+                    __m512 neg_g = _mm512_sub_ps(vzero, gv);
                     __m512 silu_g = _mm512_div_ps(gv, _mm512_add_ps(vone, fast_exp_ps(neg_g)));
                     pack16_f32(_mm512_mul_ps(u, silu_g), d, d + TILE_BYTES);
                 }
