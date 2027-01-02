@@ -6,6 +6,7 @@
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
         "layer.xclbin": "xclbins-generic_decoding_layer_LLAMA_3_1_8B",
+        "llama_prefill.switches": "xclbins-Llama_prefill_switches_LLAMA_8B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "mm_acc16_q41.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1"
       }
@@ -16,6 +17,7 @@
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_64_GQA_1_4",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
         "layer.xclbin": "xclbins-generic_decoding_layer_LLAMA_3_2_1B",
+        "llama_prefill.switches": "xclbins-Llama_prefill_switches_LLAMA_1B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "mm_acc16_q41.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1"
       }
@@ -26,6 +28,7 @@
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_3",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
         "layer.xclbin": "xclbins-generic_decoding_layer_LLAMA_3_2_3B",
+        "llama_prefill.switches": "xclbins-Llama_prefill_switches_LLAMA_3B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "mm_acc16_q41.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1"
       }
@@ -36,6 +39,7 @@
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
         "layer.xclbin": "xclbins-generic_decoding_layer_LLAMA_3_1_8B",
+        "llama_prefill.switches": "xclbins-Llama_prefill_switches_LLAMA_8B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "mm_acc16_q41.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1"
       }
