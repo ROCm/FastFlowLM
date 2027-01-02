@@ -174,11 +174,12 @@ void test_embedding_handler() {
     idle_sidecars = 2;
     check("contexts-once:1", 0.5f);
     TEST_REQUIRE(released_sidecars == 1 && idle_sidecars == 1);
-    // Still refused with nothing left to take: the client is told what ran out.
+    // Still refused with nothing left to take: returns 500 server_error (the detailed hardware-context
+    // explanation is logged server-side; wire 500 messages are sanitized by error_model::exception_error).
     const auto exhausted = request("contexts-never:1").at("error");
     TEST_REQUIRE(exhausted.at("code") == 500);
-    TEST_REQUIRE(exhausted.at("message").get<std::string>().find("CREATE_HWCTX") != std::string::npos);
-    TEST_REQUIRE(exhausted.at("message").get<std::string>().find("out of hardware contexts") != std::string::npos);
+    TEST_REQUIRE(exhausted.at("type") == "server_error");
+    TEST_REQUIRE(exhausted.at("message") == "Internal server error");
     TEST_REQUIRE(released_sidecars == 2 && idle_sidecars == 0);
     check("first", 0.5f);
     statuses["second:1"] = Status::Outdated;
