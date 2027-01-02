@@ -70,4 +70,5 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" \
     --pairs mm:attn,attn:mm \
     --file llama_prefill.switches
 
+cp "$MM_OUT/mm.xclbin" "$OUT/llama_prefill_switches_base.xclbin"
 ls -lh "$OUT"
