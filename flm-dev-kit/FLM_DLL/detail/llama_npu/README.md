@@ -138,6 +138,13 @@ the mha. Buffers grow but never shrink (`L_max`). `set_kv_layout` and
   single-threaded whole-buffer sync path. Keep `_rope` and `_rms_norm`
   arithmetic verbatim (rewriting `_rope` into a helper triggers GCC
   `-ffast-math` FMA contraction and shifts KLD).
+* When `mm_acc16_q41.xclbin` (`dequant_mm_bfp16_acc16_512x1024` `MODEL_TYPE=SHARE_Q4_1`)
+  is present, prefill runs directly on `flm_q41` weights (zero `dequant.xclbin`,
+  zero extra weight RAM, fused K|V|Q and 512-col interleaved UP|GATE projections,
+  `L_MIN = 512`). Set `LLAMA_NO_ACC16=1` to fall back to the legacy `mm.xclbin` +
+  `dequant.xclbin` path. Keep `acc16_qkv` read-only on the host (copy K to a stack
+  buffer before `_rope`) so dirty host cache lines cannot overwrite subsequent
+  layers' DMA writes.
 
 ## Refactor record (2026-09-02)
 

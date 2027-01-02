@@ -8,6 +8,9 @@
 #include "tensor_2d.hpp"
 #include "llama_model_def.hpp"
 #include "llama_cpu_functions.hpp"
+#include "llama_acc16.hpp"
+#include <filesystem>
+#include <map>
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -446,14 +449,53 @@ struct llama_prefill_context {
     std::unique_ptr<llama_mlp_prefill_context> mlp;
 
     // for xclbins
-    npu_app_manager* gemm_app_manager;
-    npu_app_manager* dequant_app_manager;
-    npu_app_manager* mha_app_manager;
+    npu_app_manager* gemm_app_manager = nullptr;
+    npu_app_manager* dequant_app_manager = nullptr;
+    npu_app_manager* mha_app_manager = nullptr;
+    npu_app_manager* acc16_app_manager = nullptr;
+
+    /// @brief SHARE_Q4_1 acc16 prefill path (zero extra weight RAM, bypasses dequant.xclbin & MM_host7).
+    bool use_acc16 = false;
+    uint32_t acc16_max_l = 0;
+    size_t acc16_K03_offset = 0;
+    size_t acc16_K47_offset = 0;
+    size_t acc16_V03_offset = 0;
+    size_t acc16_V47_offset = 0;
+    int acc16_mha_begin_old = -1;
+    int acc16_mha_end_old = -1;
+    int acc16_cap_rows = 0;
+
+    struct acc16_shape_apps {
+        npu_app qkv;
+        npu_app o;
+        npu_app up_gate;
+        npu_app down;
+    };
+    std::map<int, std::unique_ptr<acc16_shape_apps>> acc16_apps;
+    acc16_shape_apps* acc16_cur = nullptr;
+    npu_app acc16_mha;
+
+    buffer<uint8_t> acc16_x_bfp;
+    buffer<uint8_t> acc16_hid_bfp;
+    buffer<bf16> acc16_qkv;
+    buffer<bf16> acc16_q;
+    buffer<bf16> acc16_attn_out;
+    buffer<bf16> acc16_up_gate;
 
     /// @brief the mha kernel refuses batches shorter than this
     static constexpr int L_MIN = 256;
 
     int L_padded_old = -1;
+
+    static bool acc16_shapes_supported(const llama_desc& d) {
+        return (d.D % llama_acc16::ROUND_N == 0) &&
+               (d.DQ % llama_acc16::ROUND_N == 0) &&
+               ((d.DK + d.DV + d.DQ) % llama_acc16::ROUND_N == 0) &&
+               (d.intermediate_size % llama_acc16::ROUND_N == 0) &&
+               (d.D % llama_acc16::K_SLICE == 0) &&
+               (d.DQ % llama_acc16::K_SLICE == 0) &&
+               (d.intermediate_size % llama_acc16::K_SLICE == 0);
+    }
 
     llama_prefill_context() {}
     llama_prefill_context(
@@ -461,14 +503,32 @@ struct llama_prefill_context {
         llama_desc* model_desc,
         LM_Config& config,
         uint32_t MAX_L
-    ) : desc(model_desc) {
-        this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
-        this->dequant_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant.xclbin"));
-        this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
+    ) : desc(model_desc), acc16_max_l(MAX_L) {
+        const char* xdir = std::getenv("LLAMA_XCLBIN_DIR");
+        const std::string dir = (xdir && xdir[0])
+            ? std::string(xdir)
+            : utils::path_join(config.exec_path, "xclbins", config.model_name);
+        const std::string acc16_path = utils::path_join(dir, "mm_acc16_q41.xclbin");
+        const char* no_acc16 = std::getenv("LLAMA_NO_ACC16");
+        const bool want_acc16 = !(no_acc16 && no_acc16[0] == '1') &&
+                                acc16_shapes_supported(*desc) &&
+                                std::filesystem::exists(acc16_path);
+
+        this->mha_app_manager = npu->register_xclbin(utils::path_join(dir, "attn.xclbin"));
+        this->mha_seq_gen = std::make_unique<MHA>(desc->mha_type, desc->num_kv_heads);
+
+        if (want_acc16) {
+            this->use_acc16 = true;
+            this->acc16_app_manager = npu->register_xclbin(acc16_path);
+            this->acc16_mha = this->mha_app_manager->create_app();
+            return;
+        }
+
+        this->gemm_app_manager = npu->register_xclbin(utils::path_join(dir, "mm.xclbin"));
+        this->dequant_app_manager = npu->register_xclbin(utils::path_join(dir, "dequant.xclbin"));
 
         this->gemm_seq_gen = std::make_unique<Gemm>(config);
         this->dequant_seq_gen = std::make_unique<Dequant>(config);
-        this->mha_seq_gen = std::make_unique<MHA>(desc->mha_type, desc->num_kv_heads);
 
         this->dequant_block = std::make_unique<llama_dequant_prefill_context>(
             desc,
@@ -496,9 +556,18 @@ struct llama_prefill_context {
         this->attn_block->set_max_length(MAX_L);
     }
 
-    void set_max_length(uint32_t MAX_L) { this->attn_block->set_max_length(MAX_L); }
+    void set_max_length(uint32_t MAX_L) {
+        this->acc16_max_l = MAX_L;
+        this->acc16_mha_begin_old = -1;
+        if (this->attn_block) this->attn_block->set_max_length(MAX_L);
+    }
     void set_kv_layout(size_t K03, size_t K47, size_t V03, size_t V47) {
-        this->attn_block->set_kv_layout(K03, K47, V03, V47);
+        this->acc16_K03_offset = K03;
+        this->acc16_K47_offset = K47;
+        this->acc16_V03_offset = V03;
+        this->acc16_V47_offset = V47;
+        this->acc16_mha_begin_old = -1;
+        if (this->attn_block) this->attn_block->set_kv_layout(K03, K47, V03, V47);
     }
 
     /// @brief Computes the row geometry of a prefill call and readies every block.
@@ -509,11 +578,53 @@ struct llama_prefill_context {
         s.L_in = L_in;
         s.L_begin = L_begin;
 
+        const int l_min = this->use_acc16 ? (int)llama_acc16::ROUND_M : L_MIN;
         uint32_t L_chunk = this->mha_seq_gen->get_chunk_size();
         s.L_begin_chunked = (L_begin / L_chunk) * L_chunk;
         s.L_offset = L_begin - s.L_begin_chunked;
-        s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + L_MIN - 1) / L_MIN * L_MIN;
+        s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + l_min - 1) / l_min * l_min;
         s.L_padded = s.L_end_chunked - s.L_begin_chunked;
+
+        if (this->use_acc16) {
+            const uint32_t D = desc->D, DQ = desc->DQ, DK = desc->DK, DV = desc->DV, I = desc->intermediate_size;
+            if (s.L_padded > this->acc16_cap_rows) {
+                this->acc16_cap_rows = s.L_padded;
+                const uint32_t max_in = std::max(D, DQ);
+                this->acc16_x_bfp    = this->acc16_app_manager->create_bo_buffer<uint8_t>(llama_acc16::x_bytes(this->acc16_cap_rows, max_in));
+                this->acc16_hid_bfp  = this->acc16_app_manager->create_bo_buffer<uint8_t>(llama_acc16::x_bytes(this->acc16_cap_rows, I));
+                this->acc16_qkv      = this->acc16_app_manager->create_bo_buffer<bf16>((size_t)this->acc16_cap_rows * (DK + DV + DQ));
+                this->acc16_q        = this->mha_app_manager->create_bo_buffer<bf16>((size_t)this->acc16_cap_rows * DQ);
+                this->acc16_attn_out = this->mha_app_manager->create_bo_buffer<bf16>((size_t)this->acc16_cap_rows * DQ);
+                this->acc16_up_gate  = this->acc16_app_manager->create_bo_buffer<bf16>((size_t)this->acc16_cap_rows * (2 * I));
+                common_bufs.o        = this->acc16_app_manager->create_bo_buffer<bf16>((size_t)this->acc16_cap_rows * D);
+                common_bufs.residual = buffer<bf16>((size_t)this->acc16_cap_rows * D);
+            }
+            // Zero only the active L_padded rows of residual & q padding
+            std::memset(common_bufs.residual.data(), 0, (size_t)s.L_padded * D * sizeof(bf16));
+            common_bufs.residual_2d.assign(common_bufs.residual, D, s.L_offset);
+
+            auto it = this->acc16_apps.find(s.L_padded);
+            if (it == this->acc16_apps.end()) {
+                auto apps = std::make_unique<acc16_shape_apps>();
+                apps->qkv     = this->acc16_app_manager->create_app();
+                apps->o       = this->acc16_app_manager->create_app();
+                apps->up_gate = this->acc16_app_manager->create_app();
+                apps->down    = this->acc16_app_manager->create_app();
+                llama_acc16::gen_seq(apps->qkv.seq(),     s.L_padded, D,  DK + DV + DQ, desc->get_qkvo_offset(),   0, 0);
+                llama_acc16::gen_seq(apps->o.seq(),       s.L_padded, DQ, D,            desc->get_attn_o_offset(), 0, 0);
+                llama_acc16::gen_seq(apps->up_gate.seq(), s.L_padded, D,  2 * I,        desc->get_upgate_offset(), 0, 0);
+                llama_acc16::gen_seq(apps->down.seq(),    s.L_padded, I,  D,            desc->get_down_offset(),   0, 0, 0, 0, true);
+                it = this->acc16_apps.emplace(s.L_padded, std::move(apps)).first;
+            }
+            this->acc16_cur = it->second.get();
+
+            if (this->acc16_mha_begin_old != s.L_begin_chunked || this->acc16_mha_end_old != s.L_end_chunked) {
+                this->mha_seq_gen->generate_mha_sequence(this->acc16_mha.seq(), s.L_begin_chunked, s.L_end_chunked, this->acc16_max_l, false);
+                this->acc16_mha_begin_old = s.L_begin_chunked;
+                this->acc16_mha_end_old   = s.L_end_chunked;
+            }
+            return s;
+        }
 
         if (L_padded_old != s.L_padded) {
             common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
@@ -537,6 +648,134 @@ struct llama_prefill_context {
     /// @brief Row `i` of the residual stream, where the embeddings are written.
     buffer<bf16>& residual_row(int i) { return common_bufs.residual_2d[i]; }
 
+    /// @brief SHARE_Q4_1 acc16 forward pass for one decoder layer.
+    buffer<bf16> forward_acc16(
+        const llama_prefill_shape& s,
+        buffer<u8>& proj_weights,
+        buffer<bf16>& rms_weights,
+        buffer<bf16>& kv_cache
+    ) {
+        PREFILL_PROF_INIT();
+        const uint32_t D = desc->D, DQ = desc->DQ, DK = desc->DK, DV = desc->DV, I = desc->intermediate_size;
+        const uint32_t QKV_DIM = DK + DV + DQ;
+        const size_t x_sz   = llama_acc16::x_bytes(s.L_padded, D);
+        const size_t qkv_sz = (size_t)s.L_padded * QKV_DIM * sizeof(bf16);
+        const size_t q_sz   = (size_t)s.L_padded * DQ * sizeof(bf16);
+        const size_t o_sz   = (size_t)s.L_padded * D * sizeof(bf16);
+        const size_t ug_sz  = (size_t)s.L_padded * (2 * I) * sizeof(bf16);
+        const size_t hid_sz = llama_acc16::x_bytes(s.L_padded, I);
+
+        // 1. Input RMSNorm + bfp16 pack -> QKV projection (K | V | Q contiguous)
+        llama_acc16::rms_norm_and_pack_x_bf16(
+            this->acc16_x_bfp.data(), common_bufs.residual.data(), rms_weights.data(),
+            s.L_padded, s.L_offset, s.L_in, D
+        );
+        this->acc16_x_bfp.sync_to_device_bytes(x_sz);
+        this->acc16_cur->qkv(this->acc16_qkv, this->acc16_x_bfp, proj_weights);
+        this->acc16_qkv.sync_from_device_bytes(qkv_sz);
+        PREFILL_PROF_TICK("acc16:qkv_proj");
+
+        // 2. Extract K|V|Q, apply RoPE to Q & K, scatter K/V into striped kv_cache
+        const size_t k_half_elems = DK / 2;
+        const size_t v_half_elems = DV / 2;
+        const size_t k_bytes = (size_t)s.L_in * k_half_elems * sizeof(bf16);
+        const size_t v_bytes = (size_t)s.L_in * v_half_elems * sizeof(bf16);
+        kv_cache.sync_range_from_device_exact((this->acc16_K03_offset + (size_t)s.L_begin * k_half_elems) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_from_device_exact((this->acc16_K47_offset + (size_t)s.L_begin * k_half_elems) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_from_device_exact((this->acc16_V03_offset + (size_t)s.L_begin * v_half_elems) * sizeof(bf16), v_bytes);
+        kv_cache.sync_range_from_device_exact((this->acc16_V47_offset + (size_t)s.L_begin * v_half_elems) * sizeof(bf16), v_bytes);
+
+        if (s.L_offset > 0)
+            std::memset(this->acc16_q.data(), 0, (size_t)s.L_offset * DQ * sizeof(bf16));
+        if (s.L_offset + s.L_in < s.L_padded)
+            std::memset(this->acc16_q.data() + (size_t)(s.L_offset + s.L_in) * DQ, 0,
+                        (size_t)(s.L_padded - s.L_offset - s.L_in) * DQ * sizeof(bf16));
+
+        bf16* k03_base = kv_cache.data() + this->acc16_K03_offset + (size_t)s.L_begin * k_half_elems;
+        bf16* k47_base = kv_cache.data() + this->acc16_K47_offset + (size_t)s.L_begin * k_half_elems;
+        bf16* v03_base = kv_cache.data() + this->acc16_V03_offset + (size_t)s.L_begin * v_half_elems;
+        bf16* v47_base = kv_cache.data() + this->acc16_V47_offset + (size_t)s.L_begin * v_half_elems;
+
+        #pragma omp parallel for schedule(static) if(s.L_in >= 32)
+        for (int l = 0; l < s.L_in; l++) {
+            const int row = s.L_offset + l;
+            bf16* qkv_row = this->acc16_qkv.data() + (size_t)row * QKV_DIM;
+            bf16* k_src = qkv_row;
+            bf16* v_src = qkv_row + DK;
+            bf16* q_src = qkv_row + DK + DV;
+            bf16* q_dst = this->acc16_q.data() + (size_t)row * DQ;
+
+            std::memcpy(q_dst, q_src, DQ * sizeof(bf16));
+            buffer<bf16> q_view(q_dst, DQ);
+            llama_cpu_func::_rope(q_view, l + s.L_begin, desc->DH, desc->inv_freq);
+
+            bf16 k_tmp_arr[2048];
+            assert(DK <= 2048);
+            std::memcpy(k_tmp_arr, k_src, DK * sizeof(bf16));
+            buffer<bf16> k_view(k_tmp_arr, DK);
+            llama_cpu_func::_rope(k_view, l + s.L_begin, desc->DH, desc->inv_freq);
+
+            std::memcpy(k03_base + (size_t)l * k_half_elems, k_tmp_arr,                k_half_elems * sizeof(bf16));
+            std::memcpy(k47_base + (size_t)l * k_half_elems, k_tmp_arr + k_half_elems, k_half_elems * sizeof(bf16));
+            std::memcpy(v03_base + (size_t)l * v_half_elems, v_src,                v_half_elems * sizeof(bf16));
+            std::memcpy(v47_base + (size_t)l * v_half_elems, v_src + v_half_elems, v_half_elems * sizeof(bf16));
+        }
+
+        this->acc16_q.sync_to_device_bytes(q_sz);
+        kv_cache.sync_range_to_device_exact((this->acc16_K03_offset + (size_t)s.L_begin * k_half_elems) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((this->acc16_K47_offset + (size_t)s.L_begin * k_half_elems) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((this->acc16_V03_offset + (size_t)s.L_begin * v_half_elems) * sizeof(bf16), v_bytes);
+        kv_cache.sync_range_to_device_exact((this->acc16_V47_offset + (size_t)s.L_begin * v_half_elems) * sizeof(bf16), v_bytes);
+        PREFILL_PROF_TICK("acc16:rope+kv");
+
+        // 3. Attention (MHA)
+        this->acc16_mha(this->acc16_attn_out, this->acc16_q, kv_cache);
+        this->acc16_attn_out.sync_from_device_bytes(q_sz);
+        PREFILL_PROF_TICK("acc16:mha");
+
+        // 4. O projection + residual add
+        llama_acc16::pack_x_bf16(this->acc16_x_bfp.data(), this->acc16_attn_out.data(), s.L_padded, s.L_offset, s.L_in, DQ);
+        this->acc16_x_bfp.sync_to_device_bytes(llama_acc16::x_bytes(s.L_padded, DQ));
+        this->acc16_cur->o(common_bufs.o, this->acc16_x_bfp, proj_weights);
+        common_bufs.o.sync_from_device_bytes(o_sz);
+        {
+            const size_t n = (size_t)s.L_in * D;
+            bf16* res_p = common_bufs.residual.data() + (size_t)s.L_offset * D;
+            bf16* o_p   = common_bufs.o.data()        + (size_t)s.L_offset * D;
+            buffer<bf16> rv(res_p, n), ov(o_p, n);
+            llama_cpu_func::_residual_add(rv, ov, rv);
+        }
+        PREFILL_PROF_TICK("acc16:o_proj");
+
+        // 5. Post-attention RMSNorm + bfp16 pack -> fused UP|GATE projection
+        llama_acc16::rms_norm_and_pack_x_bf16(
+            this->acc16_x_bfp.data(), common_bufs.residual.data(), rms_weights.data() + D,
+            s.L_padded, s.L_offset, s.L_in, D
+        );
+        this->acc16_x_bfp.sync_to_device_bytes(x_sz);
+        this->acc16_cur->up_gate(this->acc16_up_gate, this->acc16_x_bfp, proj_weights);
+        this->acc16_up_gate.sync_from_device_bytes(ug_sz);
+        PREFILL_PROF_TICK("acc16:up_gate_proj");
+
+        // 6. SwiGLU + bfp16 pack -> DOWN projection + residual add
+        llama_acc16::swiglu_interleaved_and_pack_x_bf16(
+            this->acc16_hid_bfp.data(), this->acc16_up_gate.data(), s.L_padded, s.L_offset, s.L_in, I
+        );
+        this->acc16_hid_bfp.sync_to_device_bytes(hid_sz);
+        this->acc16_cur->down(common_bufs.o, this->acc16_hid_bfp, proj_weights);
+        common_bufs.o.sync_from_device_bytes(o_sz);
+        {
+            const size_t n = (size_t)s.L_in * D;
+            bf16* res_p = common_bufs.residual.data() + (size_t)s.L_offset * D;
+            bf16* o_p   = common_bufs.o.data()        + (size_t)s.L_offset * D;
+            buffer<bf16> rv(res_p, n), ov(o_p, n);
+            llama_cpu_func::_residual_add(rv, ov, rv);
+        }
+        PREFILL_PROF_TICK("acc16:down_proj");
+
+        return common_bufs.residual;
+    }
+
     /// @brief Runs one decoder layer over the whole batch, in place on the residual.
     buffer<bf16> forward(
         int layer_idx,
@@ -545,6 +784,9 @@ struct llama_prefill_context {
         buffer<bf16>& rms_weights,
         buffer<bf16>& kv_cache
     ) {
+        if (this->use_acc16) {
+            return this->forward_acc16(s, proj_weights, rms_weights, kv_cache);
+        }
         PREFILL_PROF_INIT();
         tensor_2d<bf16> rms_w(rms_weights, desc->D);
 
