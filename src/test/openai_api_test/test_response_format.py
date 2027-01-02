@@ -97,7 +97,7 @@ def schema_flat(api: Api) -> None:
 def schema_enum(api: Api) -> None:
     """A string enum only lets the listed labels through."""
     body = api.body(user("Classify the sentiment of: 'I loved this movie!'"),
-                    response_format=json_schema_format("sentiment", SENTIMENT_SCHEMA), max_tokens=96)
+                    response_format=json_schema_format("sentiment", SENTIMENT_SCHEMA))
     nonstream_json(api, body, SENTIMENT_SCHEMA)
 
 
