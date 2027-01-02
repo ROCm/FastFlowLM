@@ -46,6 +46,7 @@ has_children: true
 - [Qwen3-TTS](qwen3-tts/) (text to speech, voice cloning; FLM v1.0.18 or later)
 - [Qwen3-Reranker](qwen3-reranker/) (FLM v1.0.17 or later)
 - [EmbeddingGemma 2](embeddinggemma2/) (FLM v1.0.17 or later)
+- [BERT Embeddings (BGE & MiniLM)](bert-embeddings/) (`bge-small:en-v1.5`, `all-minilm:l6-v2`, `bge-base:en-v1.5`; FLM v1.0.18 or later)
 - [Sweep Next-Edit](sweep-next-edit/) (FLM v1.0.17 or later)
 - [Inkling](inkling/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 - [Bonsai](bonsai/) (`bonsai:8b` FLM v1.0.17 or later; `bonsai2.5:27b` FLM v1.0.18 or later)

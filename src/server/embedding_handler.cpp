@@ -84,13 +84,10 @@ void RestHandler::handle_embeddings(const json& request,
         ensure_embed_model_loaded(model);
         json embedding_data = json::array();
         uint64_t prompt_tokens = 0;
-        json item_request = json::object();
-        if (request.contains("dimensions") && !request["dimensions"].is_null())
-            item_request["dimensions"] = request["dimensions"];
-        for (size_t i = 0; i < inputs.size(); ++i) {
+        auto results = auto_embedding_engine->embed_batch(request, inputs, cancelled, policy);
+        for (size_t i = 0; i < results.size(); ++i) {
             if (cancelled()) throw EmbeddingCancelled();
-            item_request["input"] = inputs[i];
-            auto result = auto_embedding_engine->embed(item_request, cancelled, policy);
+            auto& result = results[i];
             prompt_tokens += result.prompt_tokens;
             json vector;
             if (as_base64) {

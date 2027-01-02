@@ -9,6 +9,7 @@
 #include "llama_model_def.hpp"
 #include "llama_cpu_functions.hpp"
 #include "llama_acc16.hpp"
+#include "llama_launch.hpp"
 #include <filesystem>
 #include <map>
 
@@ -456,6 +457,17 @@ struct llama_prefill_context {
 
     /// @brief SHARE_Q4_1 acc16 prefill path (zero extra weight RAM, bypasses dequant.xclbin & MM_host7).
     bool use_acc16 = false;
+    llama_launch sw{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "LLAMA"};
+    bool sw_ready() const { return sw.ready; }
+    void begin_pass() {
+#if !defined(FLM_USE_HRX)
+        if (this->sw.ready) {
+            auto r = this->sw.make_run("cold_mm");
+            r.start();
+            flm::npu::wait_for_completion(r, "llama_cold_mm");
+        }
+#endif
+    }
     uint32_t acc16_max_l = 0;
     size_t acc16_K03_offset = 0;
     size_t acc16_K47_offset = 0;
@@ -514,15 +526,22 @@ struct llama_prefill_context {
                                 acc16_shapes_supported(*desc) &&
                                 std::filesystem::exists(acc16_path);
 
-        this->mha_app_manager = npu->register_xclbin(utils::path_join(dir, "attn.xclbin"));
         this->mha_seq_gen = std::make_unique<MHA>(desc->mha_type, desc->num_kv_heads);
 
         if (want_acc16) {
             this->use_acc16 = true;
             this->acc16_app_manager = npu->register_xclbin(acc16_path);
+            if (!npu->is_preemption_enabled()) {
+                this->sw.ensure(this->acc16_app_manager, utils::path_join(dir, "llama_prefill.switches"));
+            }
+            this->mha_app_manager = this->sw.ready
+                ? this->acc16_app_manager
+                : npu->register_xclbin(utils::path_join(dir, "attn.xclbin"));
             this->acc16_mha = this->mha_app_manager->create_app();
             return;
         }
+
+        this->mha_app_manager = npu->register_xclbin(utils::path_join(dir, "attn.xclbin"));
 
         this->gemm_app_manager = npu->register_xclbin(utils::path_join(dir, "mm.xclbin"));
         this->dequant_app_manager = npu->register_xclbin(utils::path_join(dir, "dequant.xclbin"));
@@ -729,7 +748,17 @@ struct llama_prefill_context {
         PREFILL_PROF_TICK("acc16:rope+kv");
 
         // 3. Attention (MHA)
+#if !defined(FLM_USE_HRX)
+        if (this->sw.ready) {
+            std::vector<llama_launch::hop> hops;
+            hops.push_back({"mm_then_attn", {this->acc16_mha.create_run(this->acc16_attn_out, this->acc16_q, kv_cache)}});
+            this->sw.window_warm(this->acc16_app_manager, hops, "attn_then_mm");
+        } else {
+            this->acc16_mha(this->acc16_attn_out, this->acc16_q, kv_cache);
+        }
+#else
         this->acc16_mha(this->acc16_attn_out, this->acc16_q, kv_cache);
+#endif
         this->acc16_attn_out.sync_from_device_bytes(q_sz);
         PREFILL_PROF_TICK("acc16:mha");
 

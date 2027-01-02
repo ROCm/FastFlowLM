@@ -145,6 +145,11 @@ the mha. Buffers grow but never shrink (`L_max`). `set_kv_layout` and
   `dequant.xclbin` path. Keep `acc16_qkv` read-only on the host (copy K to a stack
   buffer before `_rope`) so dirty host cache lines cannot overwrite subsequent
   layers' DMA writes.
+* When `llama_prefill.switches` is present (XRT, non-preemption), attention runs
+  as a control-packet guest inside `mm_acc16_q41.xclbin`'s `hw_context` under the
+  system-wide `llama_array_lock` (`Global\flm_d3_array` / `/tmp/flm_d3_array.lock`).
+  Set `LLAMA_NO_SWITCH=1` to restore separate `attn.xclbin` context switches
+  (HRX falls back automatically).
 
 ## Refactor record (2026-09-02)
 

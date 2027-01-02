@@ -649,6 +649,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     whisper_npu
     gemma_embedding
     embedding_gemma2_npu
+    bert_embedding_npu
     lfm2_npu
     lfm3_npu
     phi4_npu

@@ -1,6 +1,20 @@
 {
   "_doc": "Every FLM_Xclbin build unit (a directory owning a Makefile, path relative to FLM_Xclbin/) -> model_types: the MODEL_TYPE values it is built for, one build each (make bitstream MODEL_TYPE=<t>; [] = built once, no MODEL_TYPE); artifacts: the CI artifact names those builds produce, xclbins-<unit with / as _>[_<MODEL_TYPE>], the names kernel_assignment.json refers to. Checked by .github/script/ci/devkit_check.py.",
   "units": {
+    "BertFused/encoder": {
+      "model_types": [
+        "BERT_384_256",
+        "BERT_384_512",
+        "BERT_768_128",
+        "BERT_768_512"
+      ],
+      "artifacts": [
+        "xclbins-BertFused_encoder_BERT_384_256",
+        "xclbins-BertFused_encoder_BERT_384_512",
+        "xclbins-BertFused_encoder_BERT_768_128",
+        "xclbins-BertFused_encoder_BERT_768_512"
+      ]
+    },
     "Bonsai/decoding": {
       "model_types": [],
       "artifacts": [
@@ -713,6 +727,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-LiquidAI_lfm_npu_bin_mixed"
+      ]
+    },
+    "Llama/prefill_switches": {
+      "model_types": [
+        "LLAMA_8B",
+        "LLAMA_3B",
+        "LLAMA_1B"
+      ],
+      "artifacts": [
+        "xclbins-Llama_prefill_switches_LLAMA_8B",
+        "xclbins-Llama_prefill_switches_LLAMA_3B",
+        "xclbins-Llama_prefill_switches_LLAMA_1B"
       ]
     },
     "MM/host7_mt_variant_bias": {

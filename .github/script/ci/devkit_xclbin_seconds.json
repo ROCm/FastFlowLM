@@ -5,6 +5,10 @@
     "VisionAttention": 230
   },
   "builds": {
+    "xclbins-BertFused_encoder_BERT_384_256": 15,
+    "xclbins-BertFused_encoder_BERT_384_512": 15,
+    "xclbins-BertFused_encoder_BERT_768_128": 15,
+    "xclbins-BertFused_encoder_BERT_768_512": 15,
     "xclbins-Bonsai_decoding": 72,
     "xclbins-Bonsai_prefill_attn": 11,
     "xclbins-Bonsai_prefill_mm": 9,

@@ -1680,6 +1680,7 @@ ENGINES = {
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("embedding_gemma2",):                   ("embed-gemma2",),
+    ("bert_embedding",):                     ("bert-embed",),
     ("d3",):                                 ("d3",),
     ("whisper",):                            ("whisper-v3", "whisper"),
     # r2t2 (Confucius4-R2T2) and qwen3-asr (Qwen3-ASR-1.7B) run on the qwen3_asr
@@ -1761,8 +1762,10 @@ SUBSYSTEMS = (
     ("embed-gemma frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_gemma_embedding\.", ("embed-gemma",)),
     ("embed-gemma2 frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_embedding_gemma2\.",
      ("embed-gemma2",)),
+    ("bert-embed frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_bert_embedding\.",
+     ("bert-embed",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
-     ("embed-gemma", "embed-gemma2")),
+     ("embed-gemma", "embed-gemma2", "bert-embed")),
     # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
     ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1o?_"
      r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
